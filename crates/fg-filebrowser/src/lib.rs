@@ -2,7 +2,7 @@
 //! Quantum（`gtsteffaniak/filebrowser`；原版已归档）。模块布局与分层遵循
 //! `docs/plan/00-conventions.md` §2，行为细节见 `docs/plan/WP-66-filebrowser.md`。
 //!
-//! 根进程在 `filebrowser.json` 存在时准备模块，再注册只读管理接口：
+//! 根进程在 `filebrowser.json` 存在时准备模块，再注册管理接口。启停变更保存后随根进程重启应用：
 //!
 //! ```ignore
 //! if let Some(module) = fg_filebrowser::Module::configured(store)? {
@@ -56,6 +56,7 @@ pub struct Deps {
 pub struct Module {
     runtime: Arc<InstanceRuntime>,
     state: Arc<RoutesState>,
+    managed_store: Option<Arc<ConfigStore>>,
 }
 
 impl Module {
@@ -134,7 +135,11 @@ impl Module {
             installer,
             persist,
         });
-        Ok(Self { runtime, state })
+        Ok(Self {
+            runtime,
+            state,
+            managed_store: managed.then_some(store),
+        })
     }
 
     /// Adds the management routes (`/api/filebrowser/…`) to the
@@ -143,9 +148,9 @@ impl Module {
         routes::mount(router, Arc::clone(&self.state))
     }
 
-    /// Registers the local configuration and process status on the guarded API.
+    /// Registers the local configuration, process status and staged toggles.
     pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
-        routes::mount_admin(router, Arc::clone(&self.state))
+        routes::mount_admin(router, Arc::clone(&self.state), self.managed_store.clone())
     }
 
     /// The instance runtime handle (status probes, tests).

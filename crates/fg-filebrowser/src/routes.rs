@@ -7,20 +7,24 @@
 //! Authentication comes from the surrounding management router (domain
 //! `filebrowser`).
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path as FsPath, PathBuf},
+    sync::Arc,
+};
 
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, rejection::PathRejection},
-    http::{Method, StatusCode, Uri},
+    http::{HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use fg_admin::ApiRouter;
+use fg_admin::{ApiError, ApiJson, ApiRouter};
+use fg_config::ConfigStore;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     model::{FileConfig, Instance, limits},
@@ -251,9 +255,13 @@ pub fn mount(router: Router, state: Arc<RoutesState>) -> Router {
         )
 }
 
-pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
+pub(crate) fn mount_admin(
+    router: ApiRouter,
+    state: Arc<RoutesState>,
+    store: Option<Arc<ConfigStore>>,
+) -> ApiRouter {
     let instances = state.clone();
-    router
+    let router = router
         .route(
             Method::GET,
             "/api/filebrowser/instances",
@@ -271,7 +279,108 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
                     "install": { "proxy": masked(&config.install.proxy) },
                 }))
             },
+        );
+    let Some(store) = store else {
+        return router;
+    };
+    let worker = Arc::new(Semaphore::new(1));
+    router.route(
+        Method::PUT,
+        "/api/filebrowser/instances/{key}/enable",
+        "Save File Browser instance activation for the next restart",
+        move |Path(key): Path<String>, ApiJson(Enable { enable }): ApiJson<Enable>| async move {
+            if !validate::safe_key(&key) {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+            }
+            let permit = worker.try_acquire_owned().map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "File Browser configuration is busy",
+                )
+            })?;
+            let changed = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                stage_enable(&store, &key, enable)
+            })
+            .await
+            .map_err(|_| config_error())??;
+            let mut response = Json(json!({ "ok": true, "enable": enable })).into_response();
+            if changed {
+                response.headers_mut().insert(
+                    "x-ferrumgate-activation",
+                    HeaderValue::from_static("restart"),
+                );
+            }
+            Ok(response)
+        },
+    )
+}
+
+fn stage_enable(store: &ConfigStore, key: &str, enable: bool) -> Result<bool, ApiError> {
+    let conflict = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "File Browser configuration changed; read it and retry",
         )
+    };
+    let raw = store
+        .load_raw(crate::CONFIG_NAME)
+        .map_err(|_| config_error())?
+        .ok_or_else(conflict)?;
+    let mut candidate: FileConfig = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    let index = candidate
+        .instances
+        .iter()
+        .position(|instance| instance.key == key)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
+    if candidate.instances[index].enable == enable {
+        return Ok(false);
+    }
+    candidate.instances[index].enable = enable;
+
+    // Validate the startup representation without normalizing other fields on disk.
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid File Browser configuration",
+        )
+    };
+    validate::normalize_managed(&mut candidate).map_err(|_| invalid())?;
+    if !validate::validate_overlaps(&candidate, store.dir()).is_empty() {
+        return Err(invalid());
+    }
+    if enable {
+        crate::instance::trusted_program(
+            Some(FsPath::new(&candidate.settings.program_path)),
+            store.dir(),
+        )
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "File Browser requires a trusted binPath",
+            )
+        })?;
+    }
+
+    let mut disk: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    let entry = disk
+        .get_mut("instances")
+        .and_then(|instances| instances.get_mut(index))
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(config_error)?;
+    entry.insert("enable".into(), enable.into());
+    store
+        .save_if_unchanged(crate::CONFIG_NAME, Some(&raw), &disk)
+        .map_err(|_| config_error())?
+        .map(|saved| saved.changed)
+        .ok_or_else(conflict)
+}
+
+fn config_error() -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "File Browser configuration operation failed",
+    )
 }
 
 /// Serializes writers, applies the change to the live config, persists and

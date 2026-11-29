@@ -310,7 +310,7 @@ impl InstanceRuntime {
     }
 }
 
-fn trusted_program(path: Option<&Path>, config_dir: &Path) -> Result<PathBuf, String> {
+pub(crate) fn trusted_program(path: Option<&Path>, config_dir: &Path) -> Result<PathBuf, String> {
     let path = path
         .filter(|path| path.is_absolute())
         .and_then(|path| path.canonicalize().ok())
