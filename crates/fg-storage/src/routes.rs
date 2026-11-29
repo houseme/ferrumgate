@@ -1,0 +1,1247 @@
+//! Management HTTP routes for storage mounts and online file management (WP-67 §4).
+//!
+//! Mount collection endpoints (permission domain `storage`):
+//! - `GET|POST /api/storage/mounts`
+//! - `PUT|DELETE /api/storage/mounts/{key}`
+//! - `POST /api/storage/mounts/{key}/copy`
+//! - `PUT /api/storage/mounts/{key}/enable`
+//! - `GET /api/storage/mounts/{key}/secrets`
+//! - `POST /api/storage/mounts/{key}/test`
+//! - `POST /api/storage/mounts/test`
+//! - `POST /api/storage/mounts-delete`
+//! - `PUT /api/storage/mounts-enable`
+//! - `PUT /api/storage/mounts-group`
+//! - `PUT /api/storage/mounts-order`
+//!
+//! Online file manager endpoints (mounted under both `/api/storage/mounts/{key}/*`
+//! and upstream `/api/storage/files/{key}/*` paths):
+//! - `GET  /api/storage/{mounts,files}/{key}/list?path=...`
+//! - `GET  /api/storage/{mounts,files}/{key}/download?path=...` (streaming + HTTP `Range`)
+//! - `POST /api/storage/{mounts,files}/{key}/upload?path=...` (constant-memory streaming)
+//! - `POST /api/storage/{mounts,files}/{key}/mkdir`
+//! - `POST /api/storage/{mounts,files}/{key}/rename`
+//! - `DELETE /api/storage/mounts/{key}/delete` & `DELETE /api/storage/files/{key}`
+
+use std::{
+    collections::HashSet,
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+};
+
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{Path, rejection::PathRejection},
+    http::{
+        HeaderMap, HeaderValue, StatusCode, Uri,
+        header::{
+            ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+        },
+    },
+    response::{IntoResponse, Response},
+    routing::{delete, get, post, put},
+};
+use hyper::body::{Body as HttpBody, Frame};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::io::{AsyncRead, ReadBuf};
+
+use crate::{
+    fs::{ByteRange, FsError, join_segments, normalize_rel_path},
+    manager::{ManagerError, StorageManager},
+    model::{Mount, limits},
+    validate,
+};
+
+/// Mounts all storage collection and online file management routes onto `router`.
+pub fn mount(router: Router, manager: Arc<StorageManager>) -> Router {
+    let m_list = Arc::clone(&manager);
+    let m_create = Arc::clone(&manager);
+    let m_replace = Arc::clone(&manager);
+    let m_remove = Arc::clone(&manager);
+    let m_copy = Arc::clone(&manager);
+    let m_enable = Arc::clone(&manager);
+    let m_secrets = Arc::clone(&manager);
+    let m_test_key = Arc::clone(&manager);
+    let m_test_body = Arc::clone(&manager);
+    let m_batch_del = Arc::clone(&manager);
+    let m_batch_en = Arc::clone(&manager);
+    let m_order = Arc::clone(&manager);
+    let m_group = Arc::clone(&manager);
+
+    // File manager clones (mounted under both `/api/storage/mounts/{key}/*` and `/api/storage/files/{key}/*`).
+    let fm_list_1 = Arc::clone(&manager);
+    let fm_dl_1 = Arc::clone(&manager);
+    let fm_ul_1 = Arc::clone(&manager);
+    let fm_ul_1_put = Arc::clone(&manager);
+    let fm_mkdir_1 = Arc::clone(&manager);
+    let fm_rename_1 = Arc::clone(&manager);
+    let fm_del_1 = Arc::clone(&manager);
+    let fm_del_1_post = Arc::clone(&manager);
+
+    let fm_list_2 = Arc::clone(&manager);
+    let fm_dl_2 = Arc::clone(&manager);
+    let fm_ul_2 = Arc::clone(&manager);
+    let fm_ul_2_put = Arc::clone(&manager);
+    let fm_mkdir_2 = Arc::clone(&manager);
+    let fm_rename_2 = Arc::clone(&manager);
+    let fm_del_2 = manager;
+
+    router
+        // Mount collection routes.
+        .route(
+            "/api/storage/mounts",
+            get(move || async move { list_mounts(m_list).await })
+                .post(move |body: Bytes| async move { create_mount(m_create, body).await }),
+        )
+        .route(
+            "/api/storage/mounts/test",
+            post(move |body: Bytes| async move { test_mount_payload(m_test_body, body).await }),
+        )
+        .route(
+            "/api/storage/mounts/{key}",
+            put(
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| async move {
+                    replace_mount(m_replace, path, body).await
+                },
+            )
+            .delete(
+                move |path: Result<Path<String>, PathRejection>| async move {
+                    remove_mount(m_remove, path).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/copy",
+            post(
+                move |path: Result<Path<String>, PathRejection>| async move {
+                    copy_mount(m_copy, path).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/enable",
+            put(
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| async move {
+                    enable_mount(m_enable, path, body).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/secrets",
+            get(
+                move |path: Result<Path<String>, PathRejection>| async move {
+                    mount_secrets(m_secrets, path).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/test",
+            post(
+                move |path: Result<Path<String>, PathRejection>| async move {
+                    test_mount_by_key(m_test_key, path).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts-delete",
+            post(move |body: Bytes| async move { batch_delete(m_batch_del, body).await }),
+        )
+        .route(
+            "/api/storage/mounts-enable",
+            put(move |body: Bytes| async move { batch_enable(m_batch_en, body).await }),
+        )
+        .route(
+            "/api/storage/mounts-order",
+            put(move |body: Bytes| async move { reorder_mounts(m_order, body).await }),
+        )
+        .route(
+            "/api/storage/mounts-group",
+            put(move |body: Bytes| async move { regroup_mounts(m_group, body).await }),
+        )
+        // Online file manager under `/api/storage/mounts/{key}/*`.
+        .route(
+            "/api/storage/mounts/{key}/list",
+            get(
+                move |path: Result<Path<String>, PathRejection>, uri: Uri| async move {
+                    file_list(fm_list_1, path, parse_path_query(&uri)).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/download",
+            get(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      headers: HeaderMap| async move {
+                    file_download(fm_dl_1, path, parse_path_query(&uri), headers).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/upload",
+            post(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      body: Body| async move {
+                    file_upload(fm_ul_1, path, parse_path_query(&uri), headers, body).await
+                },
+            )
+            .put(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      body: Body| async move {
+                    file_upload(fm_ul_1_put, path, parse_path_query(&uri), headers, body).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/mkdir",
+            post(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      body: Bytes| async move {
+                    file_mkdir(fm_mkdir_1, path, parse_path_query(&uri), body).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/rename",
+            post(
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| async move {
+                    file_rename(fm_rename_1, path, body).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/mounts/{key}/delete",
+            delete(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      body: Bytes| async move {
+                    file_delete(fm_del_1, path, parse_delete_query(&uri), body).await
+                },
+            )
+            .post(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      body: Bytes| async move {
+                    file_delete(fm_del_1_post, path, parse_delete_query(&uri), body).await
+                },
+            ),
+        )
+        // Online file manager under upstream `/api/storage/files/{key}/*` (WP-67 §4).
+        .route(
+            "/api/storage/files/{key}/list",
+            get(
+                move |path: Result<Path<String>, PathRejection>, uri: Uri| async move {
+                    file_list(fm_list_2, path, parse_path_query(&uri)).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/files/{key}/download",
+            get(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      headers: HeaderMap| async move {
+                    file_download(fm_dl_2, path, parse_path_query(&uri), headers).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/files/{key}/upload",
+            post(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      body: Body| async move {
+                    file_upload(fm_ul_2, path, parse_path_query(&uri), headers, body).await
+                },
+            )
+            .put(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      body: Body| async move {
+                    file_upload(fm_ul_2_put, path, parse_path_query(&uri), headers, body).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/files/{key}/mkdir",
+            post(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      body: Bytes| async move {
+                    file_mkdir(fm_mkdir_2, path, parse_path_query(&uri), body).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/files/{key}/rename",
+            post(
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| async move {
+                    file_rename(fm_rename_2, path, body).await
+                },
+            ),
+        )
+        .route(
+            "/api/storage/files/{key}",
+            delete(
+                move |path: Result<Path<String>, PathRejection>,
+                      uri: Uri,
+                      body: Bytes| async move {
+                    file_delete(fm_del_2, path, parse_delete_query(&uri), body).await
+                },
+            ),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Mount collection handlers
+// ---------------------------------------------------------------------------
+
+async fn list_mounts(manager: Arc<StorageManager>) -> Response {
+    let mounts = manager.list_mounts_masked();
+    Json(json!({ "mounts": mounts })).into_response()
+}
+
+async fn create_mount(manager: Arc<StorageManager>, body: Bytes) -> Response {
+    let incoming: Mount = match serde_json::from_slice(&body) {
+        Ok(m) => m,
+        Err(err) => return bad_request(&format!("invalid mount payload: {err}")),
+    };
+    match manager
+        .mutate(true, move |cfg| {
+            let mut m = incoming;
+            validate::normalize_mount(&mut m);
+            let key = m.key.clone();
+            cfg.mounts.push(m);
+            Ok((key, true))
+        })
+        .await
+    {
+        Ok(key) => Json(json!({ "key": key, "ok": true })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+async fn replace_mount(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let incoming: Mount = match serde_json::from_slice(&body) {
+        Ok(m) => m,
+        Err(err) => return bad_request(&format!("invalid mount payload: {err}")),
+    };
+    match manager
+        .mutate(true, move |cfg| {
+            let idx = locate(&cfg.mounts, &key)?;
+            let mut updated = incoming;
+            updated.key = key;
+            validate::normalize_mount(&mut updated);
+            validate::merge_mount_secrets(&mut updated, &cfg.mounts[idx]);
+            cfg.mounts[idx] = updated;
+            Ok(((), true))
+        })
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+async fn remove_mount(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    match manager
+        .mutate(false, move |cfg| {
+            let idx = locate(&cfg.mounts, &key)?;
+            cfg.mounts.remove(idx);
+            Ok(((), true))
+        })
+        .await
+    {
+        Ok(()) => Json(json!({ "removed": 1 })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+async fn copy_mount(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    match manager
+        .mutate(false, move |cfg| {
+            let idx = locate(&cfg.mounts, &key)?;
+            let mut cloned = cfg.mounts[idx].clone();
+            cloned.key = String::new();
+            cloned.name = format!("{}-copy", cfg.mounts[idx].name);
+            cloned.enable = false;
+            validate::normalize_mount(&mut cloned);
+            let new_key = cloned.key.clone();
+            cfg.mounts.push(cloned);
+            Ok((new_key, true))
+        })
+        .await
+    {
+        Ok(new_key) => Json(json!({ "key": new_key, "ok": true })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+async fn enable_mount(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let payload: EnableBody = match serde_json::from_slice(&body) {
+        Ok(p) => p,
+        Err(_) => return bad_request("invalid enable payload"),
+    };
+    match manager
+        .mutate(false, move |cfg| {
+            let idx = locate(&cfg.mounts, &key)?;
+            let changed = cfg.mounts[idx].enable != payload.enable;
+            cfg.mounts[idx].enable = payload.enable;
+            Ok(((), changed))
+        })
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+async fn mount_secrets(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    match manager.get_mount(&key) {
+        Some(m) => Json(json!({
+            "key": m.key,
+            "username": m.username,
+            "password": m.password,
+        }))
+        .into_response(),
+        None => not_found("mount not found"),
+    }
+}
+
+async fn test_mount_by_key(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let Some(mount) = manager.get_mount(&key) else {
+        return not_found("mount not found");
+    };
+    match manager.test_mount(&mount).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => fs_error_response(err),
+    }
+}
+
+async fn test_mount_payload(manager: Arc<StorageManager>, body: Bytes) -> Response {
+    let mut mount: Mount = match serde_json::from_slice(&body) {
+        Ok(m) => m,
+        Err(err) => return bad_request(&format!("invalid mount payload: {err}")),
+    };
+    if !mount.key.is_empty()
+        && let Some(existing) = manager.get_mount(&mount.key)
+    {
+        validate::merge_mount_secrets(&mut mount, &existing);
+    }
+    match manager.test_mount(&mount).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => fs_error_response(err),
+    }
+}
+
+async fn batch_delete(manager: Arc<StorageManager>, body: Bytes) -> Response {
+    let KeysBody { keys } = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return bad_request("invalid keys payload"),
+    };
+    let keys = match validate_batch_keys(keys) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    match manager
+        .mutate(false, move |cfg| {
+            for key in &keys {
+                locate(&cfg.mounts, key)?;
+            }
+            let set: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            cfg.mounts.retain(|m| !set.contains(m.key.as_str()));
+            Ok((keys.len(), true))
+        })
+        .await
+    {
+        Ok(removed) => Json(json!({ "removed": removed })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+async fn batch_enable(manager: Arc<StorageManager>, body: Bytes) -> Response {
+    let EnableKeysBody { keys, enable } = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return bad_request("invalid batch enable payload"),
+    };
+    let keys = match validate_batch_keys(keys) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    match manager
+        .mutate(false, move |cfg| {
+            for key in &keys {
+                locate(&cfg.mounts, key)?;
+            }
+            let set: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            let mut changed = 0usize;
+            for mount in &mut cfg.mounts {
+                if set.contains(mount.key.as_str()) && mount.enable != enable {
+                    mount.enable = enable;
+                    changed += 1;
+                }
+            }
+            Ok((changed, changed > 0))
+        })
+        .await
+    {
+        Ok(changed) => Json(json!({ "changed": changed })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+async fn reorder_mounts(manager: Arc<StorageManager>, body: Bytes) -> Response {
+    let KeysBody { keys } = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return bad_request("invalid order payload"),
+    };
+    match manager
+        .mutate(false, move |cfg| {
+            if keys.len() != cfg.mounts.len() {
+                return Err(ManagerError::BadRequest(
+                    "order must include every mount key once".to_string(),
+                ));
+            }
+            let mut seen = HashSet::with_capacity(keys.len());
+            let mut reordered = Vec::with_capacity(keys.len());
+            for key in &keys {
+                if !seen.insert(key.as_str()) {
+                    return Err(ManagerError::BadRequest(
+                        "duplicate key in order list".to_string(),
+                    ));
+                }
+                let idx = locate(&cfg.mounts, key)?;
+                reordered.push(cfg.mounts[idx].clone());
+            }
+            let changed = reordered
+                .iter()
+                .zip(cfg.mounts.iter())
+                .any(|(a, b)| a.key != b.key);
+            if changed {
+                cfg.mounts = reordered;
+            }
+            Ok(((), changed))
+        })
+        .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+async fn regroup_mounts(manager: Arc<StorageManager>, body: Bytes) -> Response {
+    let GroupKeysBody { keys, group } = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return bad_request("invalid group payload"),
+    };
+    let keys = match validate_batch_keys(keys) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let group = group.trim().to_string();
+    match manager
+        .mutate(false, move |cfg| {
+            for key in &keys {
+                locate(&cfg.mounts, key)?;
+            }
+            let set: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            let mut changed = 0usize;
+            for mount in &mut cfg.mounts {
+                if set.contains(mount.key.as_str()) && mount.group != group {
+                    mount.group = group.clone();
+                    changed += 1;
+                }
+            }
+            Ok((changed, changed > 0))
+        })
+        .await
+    {
+        Ok(changed) => Json(json!({ "changed": changed })).into_response(),
+        Err(err) => manager_error_response(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Online file manager handlers
+// ---------------------------------------------------------------------------
+
+async fn file_list(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    q: PathQuery,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let rel = q.path.unwrap_or_default();
+    let clean = match normalize_rel_path(&rel) {
+        Ok(segs) => join_segments(&segs),
+        Err(err) => return fs_error_response(err),
+    };
+    let fs = match manager.open_mount(&key) {
+        Ok(fs) => fs,
+        Err(err) => return fs_error_response(err),
+    };
+    match fs.list(&clean).await {
+        Ok(entries) => Json(json!({
+            "path": clean,
+            "readOnly": fs.read_only(),
+            "entries": entries,
+        }))
+        .into_response(),
+        Err(err) => fs_error_response(err),
+    }
+}
+
+async fn file_download(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    q: PathQuery,
+    headers: HeaderMap,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let rel = q.path.unwrap_or_default();
+    let segments = match normalize_rel_path(&rel) {
+        Ok(s) => s,
+        Err(err) => return fs_error_response(err),
+    };
+    let Some(filename) = segments.last().cloned() else {
+        return fs_error_response(FsError::IsADirectory("/".to_string()));
+    };
+    let clean = join_segments(&segments);
+    let fs = match manager.open_mount(&key) {
+        Ok(fs) => fs,
+        Err(err) => return fs_error_response(err),
+    };
+
+    let parsed_range = if let Some(raw_range) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+        match parse_range_header(raw_range) {
+            Ok(ParsedRange::FromStart(r)) => Some(r),
+            Ok(ParsedRange::Suffix(suffix_len)) => {
+                let info = match fs.stat(&clean).await {
+                    Ok(info) => info,
+                    Err(err) => return fs_error_response(err),
+                };
+                if info.size == 0 || suffix_len == 0 {
+                    return fs_error_response(FsError::RangeNotSatisfiable {
+                        total_size: info.size,
+                    });
+                }
+                let start = info.size.saturating_sub(suffix_len);
+                Some(ByteRange {
+                    start,
+                    end: Some(info.size - 1),
+                })
+            }
+            Err(()) => {
+                return (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    Json(json!({ "error": "invalid Range header" })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+
+    let stream = match fs.read_stream(&clean, parsed_range).await {
+        Ok(s) => s,
+        Err(err) => return fs_error_response(err),
+    };
+
+    let status = if stream.range.is_some() {
+        StatusCode::PARTIAL_CONTENT
+    } else {
+        StatusCode::OK
+    };
+
+    let body = Body::new(AsyncReadHttpBody::new(stream.reader));
+    let mut resp = Response::new(body);
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(ct) = stream
+        .content_type
+        .as_deref()
+        .and_then(|v| HeaderValue::from_str(v).ok())
+    {
+        h.insert(CONTENT_TYPE, ct);
+    } else {
+        h.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+    }
+    if let Some(cl) = stream.content_length
+        && let Ok(val) = HeaderValue::from_str(&cl.to_string())
+    {
+        h.insert(CONTENT_LENGTH, val);
+    }
+    if let Some((start, end)) = stream.range {
+        let total = stream
+            .total_size
+            .map_or_else(|| "*".to_string(), |t| t.to_string());
+        if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            h.insert(CONTENT_RANGE, val);
+        }
+    }
+    let safe_name = filename.replace(['"', '\\', '\r', '\n'], "_");
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
+        h.insert(CONTENT_DISPOSITION, cd);
+    }
+    resp
+}
+
+async fn file_upload(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    q: PathQuery,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let rel = q.path.unwrap_or_default();
+    let segments = match normalize_rel_path(&rel) {
+        Ok(s) => s,
+        Err(err) => return fs_error_response(err),
+    };
+    if segments.is_empty() {
+        return bad_request("upload path is required");
+    }
+    let clean = join_segments(&segments);
+    let fs = match manager.open_mount(&key) {
+        Ok(fs) => fs,
+        Err(err) => return fs_error_response(err),
+    };
+    if fs.read_only() {
+        return fs_error_response(FsError::ReadOnly);
+    }
+
+    let max_bytes = manager.snapshot().effective_max_upload_bytes();
+    let content_len = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let reader = Box::new(AxumBodyAsyncReader::new(body));
+    match fs
+        .write_stream(&clean, reader, content_len, Some(max_bytes))
+        .await
+    {
+        Ok(size) => Json(json!({
+            "ok": true,
+            "path": clean,
+            "size": size,
+        }))
+        .into_response(),
+        Err(err) => fs_error_response(err),
+    }
+}
+
+async fn file_mkdir(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    q: PathQuery,
+    body: Bytes,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let target_raw = if let Some(p) = q.path.filter(|s| !s.is_empty()) {
+        p
+    } else if !body.is_empty() {
+        match serde_json::from_slice::<PathBody>(&body) {
+            Ok(pb) => pb.path,
+            Err(_) => return bad_request("invalid mkdir payload"),
+        }
+    } else {
+        return bad_request("path is required");
+    };
+
+    let segments = match normalize_rel_path(&target_raw) {
+        Ok(s) => s,
+        Err(err) => return fs_error_response(err),
+    };
+    if segments.is_empty() {
+        return bad_request("path is required");
+    }
+    let clean = join_segments(&segments);
+    let fs = match manager.open_mount(&key) {
+        Ok(fs) => fs,
+        Err(err) => return fs_error_response(err),
+    };
+    match fs.mkdir(&clean).await {
+        Ok(()) => Json(json!({ "ok": true, "path": clean })).into_response(),
+        Err(err) => fs_error_response(err),
+    }
+}
+
+async fn file_rename(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let RenameBody { from, to } = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => return bad_request("invalid rename payload"),
+    };
+    let from_clean = match normalize_rel_path(&from) {
+        Ok(s) if !s.is_empty() => join_segments(&s),
+        Ok(_) => return bad_request("source path is required"),
+        Err(err) => return fs_error_response(err),
+    };
+    let to_clean = match normalize_rel_path(&to) {
+        Ok(s) if !s.is_empty() => join_segments(&s),
+        Ok(_) => return bad_request("destination path is required"),
+        Err(err) => return fs_error_response(err),
+    };
+    let fs = match manager.open_mount(&key) {
+        Ok(fs) => fs,
+        Err(err) => return fs_error_response(err),
+    };
+    match fs.rename(&from_clean, &to_clean).await {
+        Ok(()) => Json(json!({ "ok": true, "from": from_clean, "to": to_clean })).into_response(),
+        Err(err) => fs_error_response(err),
+    }
+}
+
+async fn file_delete(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    q: DeleteQuery,
+    body: Bytes,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+
+    let (target_raw, recursive) = if let Some(p) = q.path.filter(|s| !s.is_empty()) {
+        (p, q.recursive.unwrap_or(true))
+    } else if !body.is_empty() {
+        match serde_json::from_slice::<DeleteBody>(&body) {
+            Ok(db) => (db.path, db.recursive.unwrap_or(true)),
+            Err(_) => return bad_request("invalid delete payload"),
+        }
+    } else {
+        return bad_request("path is required");
+    };
+
+    let segments = match normalize_rel_path(&target_raw) {
+        Ok(s) => s,
+        Err(err) => return fs_error_response(err),
+    };
+    if segments.is_empty() {
+        return bad_request("cannot delete mount root");
+    }
+    let clean = join_segments(&segments);
+    let fs = match manager.open_mount(&key) {
+        Ok(fs) => fs,
+        Err(err) => return fs_error_response(err),
+    };
+    match fs.remove(&clean, recursive).await {
+        Ok(()) => Json(json!({ "ok": true, "path": clean })).into_response(),
+        Err(err) => fs_error_response(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming body adapters (constant-memory request upload & response download)
+// ---------------------------------------------------------------------------
+
+/// Constant-memory [`AsyncRead`] adapter over an incoming Axum [`Body`].
+struct AxumBodyAsyncReader {
+    body: Body,
+    current: Bytes,
+}
+
+impl AxumBodyAsyncReader {
+    fn new(body: Body) -> Self {
+        Self {
+            body,
+            current: Bytes::new(),
+        }
+    }
+}
+
+impl AsyncRead for AxumBodyAsyncReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if !self.current.is_empty() {
+                let n = self.current.len().min(buf.remaining());
+                let chunk = self.current.split_to(n);
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+            match Pin::new(&mut self.body).poll_frame(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
+                Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(data) = frame.into_data()
+                        && !data.is_empty()
+                    {
+                        self.current = data;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Constant-memory [`hyper::body::Body`] adapter over a boxed [`AsyncRead`].
+struct AsyncReadHttpBody {
+    reader: Box<dyn AsyncRead + Send + Unpin>,
+    buf: Vec<u8>,
+}
+
+impl AsyncReadHttpBody {
+    fn new(reader: Box<dyn AsyncRead + Send + Unpin>) -> Self {
+        Self {
+            reader,
+            buf: vec![0u8; limits::STREAM_CHUNK_BYTES],
+        }
+    }
+}
+
+impl HttpBody for AsyncReadHttpBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let mut read_buf = ReadBuf::new(&mut this.buf);
+        match Pin::new(&mut this.reader).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 {
+                    Poll::Ready(None)
+                } else {
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(
+                        read_buf.filled(),
+                    )))))
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request payloads, Range parsing, and error mapping
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct PathQuery {
+    path: Option<String>,
+}
+
+#[derive(Default)]
+struct DeleteQuery {
+    path: Option<String>,
+    recursive: Option<bool>,
+}
+
+fn parse_path_query(uri: &Uri) -> PathQuery {
+    let mut out = PathQuery::default();
+    if let Some(q) = uri.query() {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            if k == "path" {
+                out.path = Some(v.into_owned());
+            }
+        }
+    }
+    out
+}
+
+fn parse_delete_query(uri: &Uri) -> DeleteQuery {
+    let mut out = DeleteQuery::default();
+    if let Some(q) = uri.query() {
+        for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+            match k.as_ref() {
+                "path" => out.path = Some(v.into_owned()),
+                "recursive" => {
+                    out.recursive = match v.as_ref() {
+                        "true" | "1" => Some(true),
+                        "false" | "0" => Some(false),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PathBody {
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeleteBody {
+    path: String,
+    #[serde(default)]
+    recursive: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RenameBody {
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnableBody {
+    enable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeysBody {
+    keys: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnableKeysBody {
+    keys: Vec<String>,
+    enable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GroupKeysBody {
+    keys: Vec<String>,
+    group: String,
+}
+
+enum ParsedRange {
+    FromStart(ByteRange),
+    Suffix(u64),
+}
+
+fn parse_range_header(raw: &str) -> Result<ParsedRange, ()> {
+    let spec = raw.trim().strip_prefix("bytes=").ok_or(())?;
+    // Multi-range requests are rejected cleanly; single range is supported.
+    if spec.contains(',') {
+        return Err(());
+    }
+    let (start_s, end_s) = spec.split_once('-').ok_or(())?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        let suffix = end_s.parse::<u64>().map_err(|_| ())?;
+        return Ok(ParsedRange::Suffix(suffix));
+    }
+    let start = start_s.parse::<u64>().map_err(|_| ())?;
+    let end = if end_s.is_empty() {
+        None
+    } else {
+        let e = end_s.parse::<u64>().map_err(|_| ())?;
+        if e < start {
+            return Err(());
+        }
+        Some(e)
+    };
+    Ok(ParsedRange::FromStart(ByteRange { start, end }))
+}
+
+#[allow(clippy::result_large_err)]
+fn extract_key(path: Result<Path<String>, PathRejection>) -> Result<String, Response> {
+    let Ok(Path(key)) = path else {
+        return Err(bad_request("invalid mount key"));
+    };
+    if !validate::is_valid_key(&key) {
+        return Err(bad_request("invalid mount key"));
+    }
+    Ok(key)
+}
+
+#[allow(clippy::result_large_err)]
+fn validate_batch_keys(keys: Vec<String>) -> Result<Vec<String>, Response> {
+    if keys.is_empty() || keys.len() > limits::MAX_BATCH_KEYS {
+        return Err(bad_request("expected between 1 and 500 valid keys"));
+    }
+    let mut seen = HashSet::with_capacity(keys.len());
+    for key in &keys {
+        if !validate::is_valid_key(key) || !seen.insert(key.as_str()) {
+            return Err(bad_request("expected between 1 and 500 unique valid keys"));
+        }
+    }
+    Ok(keys)
+}
+
+fn locate(mounts: &[Mount], key: &str) -> Result<usize, ManagerError> {
+    mounts
+        .iter()
+        .position(|m| m.key == key)
+        .ok_or_else(|| ManagerError::NotFound(format!("mount {key:?} not found")))
+}
+
+fn bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
+fn not_found(message: &str) -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({ "error": message }))).into_response()
+}
+
+fn manager_error_response(err: ManagerError) -> Response {
+    match err {
+        ManagerError::NotFound(msg) => not_found(&msg),
+        ManagerError::BadRequest(msg) => bad_request(&msg),
+        ManagerError::Validation(problems) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid storage configuration",
+                "problems": problems,
+            })),
+        )
+            .into_response(),
+        ManagerError::Persist(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+fn fs_error_response(err: FsError) -> Response {
+    match err {
+        FsError::NotFound(msg) => not_found(&msg),
+        FsError::ReadOnly => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "mount is read-only" })),
+        )
+            .into_response(),
+        FsError::Protected => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "access to protected configuration directory is denied" })),
+        )
+            .into_response(),
+        FsError::PathTraversal(msg) => {
+            (StatusCode::FORBIDDEN, Json(json!({ "error": msg }))).into_response()
+        }
+        FsError::AlreadyExists(msg) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("already exists: {msg}") })),
+        )
+            .into_response(),
+        FsError::NotADirectory(msg) => bad_request(&format!("not a directory: {msg}")),
+        FsError::IsADirectory(msg) => bad_request(&format!("is a directory: {msg}")),
+        FsError::TooLarge { limit } => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({
+                "error": format!("payload exceeds maximum upload size of {limit} bytes"),
+                "limit": limit,
+            })),
+        )
+            .into_response(),
+        FsError::RangeNotSatisfiable { total_size } => {
+            let mut resp = (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Json(json!({ "error": "range not satisfiable" })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
+                resp.headers_mut().insert(CONTENT_RANGE, val);
+            }
+            resp
+        }
+        FsError::Disabled(key) => (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": format!("mount {key:?} is disabled") })),
+        )
+            .into_response(),
+        FsError::Unsupported(msg) => {
+            (StatusCode::NOT_IMPLEMENTED, Json(json!({ "error": msg }))).into_response()
+        }
+        FsError::Backend(msg) => {
+            (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response()
+        }
+    }
+}

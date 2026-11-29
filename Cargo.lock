@@ -1222,6 +1222,7 @@ dependencies = [
  "fg-perf",
  "fg-protoroute",
  "fg-smb",
+ "fg-storage",
  "fg-stun",
  "fg-tailscale",
  "fg-waf",
@@ -1931,6 +1932,36 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "fg-storage"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "base64 0.23.1",
+ "cap-std",
+ "fg-config",
+ "fg-core",
+ "fg-files",
+ "fg-net",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "mime_guess",
+ "percent-encoding",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
 ]
 
 [[package]]

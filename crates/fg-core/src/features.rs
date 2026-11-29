@@ -77,6 +77,7 @@ pub fn built(id: &str) -> bool {
         || (matches!(id, "ftp") && cfg!(feature = "mod-ftp"))
         || (matches!(id, "smb") && cfg!(feature = "mod-smb"))
         || (matches!(id, "filebrowser") && cfg!(feature = "mod-filebrowser"))
+        || (matches!(id, "storage") && cfg!(feature = "mod-storage"))
         || (matches!(id, "notify") && cfg!(feature = "mod-notify"))
         || (matches!(id, "perf") && cfg!(feature = "mod-perf"))
         || (matches!(id, "nettools") && cfg!(feature = "mod-nettools"))

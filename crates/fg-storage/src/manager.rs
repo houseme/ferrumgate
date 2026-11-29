@@ -1,0 +1,468 @@
+//! Storage mount manager (`ArcSwap<FileConfig>` + `ConfigStore`, WP-67).
+//!
+//! Provides lock-free configuration reads, atomic validated mutations persisted to
+//! `storage.json`, mount opening (`open_mount` / `open_mount_for_backup`),
+//! connectivity testing (`test_mount`), and high-level backup file helpers consumed
+//! by WP-70 (`fg-backup`).
+
+use std::{io::Cursor, sync::Arc};
+
+use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
+use fg_config::{ConfigStore, Loaded};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::Mutex,
+};
+
+use crate::{
+    fs::{
+        FileEntry, FsError, ReadStream, StorageFs, join_segments,
+        local::LocalFs,
+        normalize_rel_path,
+        smb::{SmbClientFactory, SmbFs},
+        webdav::WebDavFs,
+    },
+    model::{CONFIG_NAME, FileConfig, Mount, MountKind},
+    validate::{self, Problem},
+};
+
+/// Result returned by [`StorageManager::test_mount`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MountTestResult {
+    pub ok: bool,
+    pub kind: MountKind,
+    pub read_only: bool,
+    pub entry_count: usize,
+}
+
+/// Errors returned by configuration mutations on [`StorageManager`].
+#[derive(Clone, Debug)]
+pub enum ManagerError {
+    NotFound(String),
+    BadRequest(String),
+    Validation(Vec<Problem>),
+    Persist(String),
+}
+
+/// Manages configured storage mounts, their live `ArcSwap` snapshot, and backend instantiation.
+pub struct StorageManager {
+    config: Arc<ArcSwap<FileConfig>>,
+    store: Option<Arc<ConfigStore>>,
+    write_lock: Mutex<()>,
+    smb_factory: ArcSwap<Option<Arc<dyn SmbClientFactory>>>,
+}
+
+impl StorageManager {
+    /// Loads `storage.json` from `store` (or starts empty if missing).
+    pub fn load(store: Arc<ConfigStore>) -> Result<Self> {
+        let mut cfg = match store.load::<FileConfig>(CONFIG_NAME)? {
+            Loaded::Found(cfg) => cfg,
+            Loaded::Missing => FileConfig::default(),
+        };
+        validate::normalize_config(&mut cfg);
+        Ok(Self {
+            config: Arc::new(ArcSwap::from_pointee(cfg)),
+            store: Some(store),
+            write_lock: Mutex::new(()),
+            smb_factory: ArcSwap::from_pointee(None),
+        })
+    }
+
+    /// Creates an in-memory manager without disk persistence (useful for unit tests).
+    pub fn in_memory(mut config: FileConfig) -> Self {
+        validate::normalize_config(&mut config);
+        Self {
+            config: Arc::new(ArcSwap::from_pointee(config)),
+            store: None,
+            write_lock: Mutex::new(()),
+            smb_factory: ArcSwap::from_pointee(None),
+        }
+    }
+
+    /// Attaches an SMB client factory before wrapping in `Arc`.
+    pub fn with_smb_factory(self, factory: Arc<dyn SmbClientFactory>) -> Self {
+        self.smb_factory.store(Arc::new(Some(factory)));
+        self
+    }
+
+    /// Attaches or replaces the SMB client factory at runtime.
+    pub fn set_smb_factory(&self, factory: Option<Arc<dyn SmbClientFactory>>) {
+        self.smb_factory.store(Arc::new(factory));
+    }
+
+    /// Lock-free snapshot of the current `storage.json` configuration.
+    pub fn snapshot(&self) -> Arc<FileConfig> {
+        self.config.load_full()
+    }
+
+    /// Returns a copy of a mount by `key`, if present.
+    pub fn get_mount(&self, key: &str) -> Option<Mount> {
+        self.snapshot()
+            .mounts
+            .iter()
+            .find(|m| m.key == key)
+            .cloned()
+    }
+
+    /// Returns all configured mounts with password fields masked (`********`).
+    pub fn list_mounts_masked(&self) -> Vec<Mount> {
+        self.snapshot()
+            .mounts
+            .iter()
+            .map(validate::mask_mount)
+            .collect()
+    }
+
+    /// Serializes writers, applies `change` to a cloned candidate config, validates,
+    /// persists to `storage.json` (when backed by a [`ConfigStore`]), and atomically
+    /// publishes the new snapshot to `ArcSwap`.
+    pub async fn mutate<T>(
+        &self,
+        check_local_exists: bool,
+        change: impl FnOnce(&mut FileConfig) -> std::result::Result<(T, bool), ManagerError>,
+    ) -> std::result::Result<T, ManagerError> {
+        let _guard = self.write_lock.lock().await;
+        let current = self.config.load_full();
+        let mut candidate = (*current).clone();
+
+        let (value, changed) = change(&mut candidate)?;
+        if !changed {
+            return Ok(value);
+        }
+
+        validate::normalize_config(&mut candidate);
+        let problems = validate::validate_config(&candidate, check_local_exists);
+        if !problems.is_empty() {
+            return Err(ManagerError::Validation(problems));
+        }
+
+        if let Some(store) = self.store.as_ref().map(Arc::clone) {
+            let to_save = candidate.clone();
+            tokio::task::spawn_blocking(move || {
+                store
+                    .save(CONFIG_NAME, &to_save)
+                    .with_context(|| format!("save {CONFIG_NAME}.json"))
+            })
+            .await
+            .map_err(|err| ManagerError::Persist(format!("config save task failed: {err}")))?
+            .map_err(|err| ManagerError::Persist(err.to_string()))?;
+        }
+
+        self.config.store(Arc::new(candidate));
+        Ok(value)
+    }
+
+    /// Opens an enabled mount by `key` for file browsing or operations.
+    ///
+    /// Returns [`FsError::NotFound`] if the key does not exist and [`FsError::Disabled`]
+    /// if the mount is disabled. Read-only mounts can be opened here; write operations
+    /// on them return [`FsError::ReadOnly`].
+    pub fn open_mount(&self, key: &str) -> std::result::Result<Arc<dyn StorageFs>, FsError> {
+        let cfg = self.snapshot();
+        let mount = cfg
+            .mounts
+            .iter()
+            .find(|m| m.key == key)
+            .ok_or_else(|| FsError::NotFound(format!("mount {key:?}")))?;
+        if !mount.enable {
+            return Err(FsError::Disabled(key.to_string()));
+        }
+        self.open_mount_spec(mount, cfg.effective_max_list_entries())
+    }
+
+    /// Opens an enabled, **writable** mount by `key` for WP-70 (`fg-backup`).
+    ///
+    /// Rejects disabled mounts ([`FsError::Disabled`]) and read-only mounts ([`FsError::ReadOnly`]).
+    pub fn open_mount_for_backup(
+        &self,
+        key: &str,
+    ) -> std::result::Result<Arc<dyn StorageFs>, FsError> {
+        let fs = self.open_mount(key)?;
+        if fs.read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(fs)
+    }
+
+    /// Instantiates a [`StorageFs`] directly from a [`Mount`] specification.
+    pub fn open_mount_spec(
+        &self,
+        mount: &Mount,
+        max_list_entries: usize,
+    ) -> std::result::Result<Arc<dyn StorageFs>, FsError> {
+        match mount.kind {
+            MountKind::Local => {
+                let local = LocalFs::open(&mount.path, mount.read_only, max_list_entries)?;
+                Ok(Arc::new(local))
+            }
+            MountKind::Webdav => {
+                let dav = WebDavFs::open(mount, max_list_entries)?;
+                Ok(Arc::new(dav))
+            }
+            MountKind::Smb => {
+                let factory = self.smb_factory.load_full();
+                let smb = SmbFs::open(mount, factory.as_ref().as_ref(), max_list_entries)?;
+                Ok(Arc::new(smb))
+            }
+        }
+    }
+
+    /// Validates and tests live connectivity to a mount by opening it and listing its root.
+    pub async fn test_mount(&self, mount: &Mount) -> std::result::Result<MountTestResult, FsError> {
+        let problems = validate::validate_mount(mount, "", true);
+        if let Some(first) = problems.first() {
+            return Err(FsError::Backend(format!(
+                "{}: {}",
+                first.field, first.reason
+            )));
+        }
+        let max_entries = self.snapshot().effective_max_list_entries();
+        let fs = self.open_mount_spec(mount, max_entries)?;
+        let entries = fs.list("").await?;
+        Ok(MountTestResult {
+            ok: true,
+            kind: mount.kind,
+            read_only: fs.read_only(),
+            entry_count: entries.len(),
+        })
+    }
+
+    /// Writes a backup artifact into `dir/filename` on an enabled, writable mount (WP-70 helper).
+    ///
+    /// Automatically creates missing subdirectories along `dir`.
+    pub async fn write_backup_file(
+        &self,
+        mount_key: &str,
+        dir: &str,
+        filename: &str,
+        data: Vec<u8>,
+    ) -> std::result::Result<u64, FsError> {
+        let len = data.len() as u64;
+        self.write_backup_stream(
+            mount_key,
+            dir,
+            filename,
+            Box::new(Cursor::new(data)),
+            Some(len),
+        )
+        .await
+    }
+
+    /// Streams a backup artifact into `dir/filename` on an enabled, writable mount (WP-70 helper).
+    pub async fn write_backup_stream(
+        &self,
+        mount_key: &str,
+        dir: &str,
+        filename: &str,
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        content_len: Option<u64>,
+    ) -> std::result::Result<u64, FsError> {
+        let cfg = self.snapshot();
+        let fs = self.open_mount_for_backup(mount_key)?;
+        let dir_segs = normalize_rel_path(dir)?;
+        let file_segs = validate_backup_filename(filename)?;
+
+        ensure_dir_chain(fs.as_ref(), &dir_segs).await?;
+
+        let mut target_segs = dir_segs;
+        target_segs.extend(file_segs);
+        let target = join_segments(&target_segs);
+        let max_upload = cfg.effective_max_upload_bytes();
+        fs.write_stream(&target, reader, content_len, Some(max_upload))
+            .await
+    }
+
+    /// Lists backup files (non-directory entries) stored in `dir` on an enabled mount (WP-70 helper).
+    pub async fn list_backup_files(
+        &self,
+        mount_key: &str,
+        dir: &str,
+    ) -> std::result::Result<Vec<FileEntry>, FsError> {
+        let fs = self.open_mount(mount_key)?;
+        let dir_clean = join_segments(&normalize_rel_path(dir)?);
+        let entries = fs.list(&dir_clean).await?;
+        Ok(entries.into_iter().filter(|e| !e.is_dir).collect())
+    }
+
+    /// Reads a backup file from `dir/filename` into memory on an enabled mount (WP-70 helper).
+    pub async fn read_backup_file(
+        &self,
+        mount_key: &str,
+        dir: &str,
+        filename: &str,
+    ) -> std::result::Result<Vec<u8>, FsError> {
+        let mut stream = self.read_backup_stream(mount_key, dir, filename).await?;
+        let mut out = Vec::new();
+        stream
+            .reader
+            .read_to_end(&mut out)
+            .await
+            .map_err(|err| FsError::Backend(format!("failed to read backup file: {err}")))?;
+        Ok(out)
+    }
+
+    /// Opens a streaming reader for a backup file at `dir/filename` (WP-70 helper).
+    pub async fn read_backup_stream(
+        &self,
+        mount_key: &str,
+        dir: &str,
+        filename: &str,
+    ) -> std::result::Result<ReadStream, FsError> {
+        let fs = self.open_mount(mount_key)?;
+        let target = backup_target_path(dir, filename)?;
+        fs.read_stream(&target, None).await
+    }
+
+    /// Deletes a backup file at `dir/filename` on an enabled, writable mount (WP-70 helper).
+    pub async fn delete_backup_file(
+        &self,
+        mount_key: &str,
+        dir: &str,
+        filename: &str,
+    ) -> std::result::Result<(), FsError> {
+        let fs = self.open_mount_for_backup(mount_key)?;
+        let target = backup_target_path(dir, filename)?;
+        fs.remove(&target, false).await
+    }
+}
+
+fn validate_backup_filename(filename: &str) -> std::result::Result<Vec<String>, FsError> {
+    let segs = normalize_rel_path(filename)?;
+    if segs.len() != 1 {
+        return Err(FsError::PathTraversal(
+            "backup filename must be a single path segment".to_string(),
+        ));
+    }
+    Ok(segs)
+}
+
+fn backup_target_path(dir: &str, filename: &str) -> std::result::Result<String, FsError> {
+    let mut segs = normalize_rel_path(dir)?;
+    segs.extend(validate_backup_filename(filename)?);
+    Ok(join_segments(&segs))
+}
+
+async fn ensure_dir_chain(
+    fs: &dyn StorageFs,
+    dir_segs: &[String],
+) -> std::result::Result<(), FsError> {
+    let mut cur = Vec::with_capacity(dir_segs.len());
+    for seg in dir_segs {
+        cur.push(seg.clone());
+        let path = join_segments(&cur);
+        match fs.mkdir(&path).await {
+            Ok(()) | Err(FsError::AlreadyExists(_)) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn open_mount_for_backup_rejects_read_only_and_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = FileConfig {
+            mounts: vec![
+                Mount {
+                    key: "writable0001".into(),
+                    name: "Writable".into(),
+                    enable: true,
+                    kind: MountKind::Local,
+                    path: PathBuf::from(tmp.path()),
+                    read_only: false,
+                    ..Default::default()
+                },
+                Mount {
+                    key: "readonly0002".into(),
+                    name: "ReadOnly".into(),
+                    enable: true,
+                    kind: MountKind::Local,
+                    path: PathBuf::from(tmp.path()),
+                    read_only: true,
+                    ..Default::default()
+                },
+                Mount {
+                    key: "disabled0003".into(),
+                    name: "Disabled".into(),
+                    enable: false,
+                    kind: MountKind::Local,
+                    path: PathBuf::from(tmp.path()),
+                    read_only: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mgr = StorageManager::in_memory(cfg);
+        assert!(mgr.open_mount_for_backup("writable0001").is_ok());
+        assert_eq!(
+            mgr.open_mount_for_backup("readonly0002").err(),
+            Some(FsError::ReadOnly)
+        );
+        assert!(matches!(
+            mgr.open_mount_for_backup("disabled0003"),
+            Err(FsError::Disabled(_))
+        ));
+        assert!(matches!(
+            mgr.open_mount_for_backup("missing00000"),
+            Err(FsError::NotFound(_))
+        ));
+
+        // Backup write / list / read / delete roundtrip.
+        let written = mgr
+            .write_backup_file(
+                "writable0001",
+                "backups/daily",
+                "snap-1.zip",
+                b"zipdata".to_vec(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(written, 7);
+
+        let files = mgr
+            .list_backup_files("writable0001", "backups/daily")
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "snap-1.zip");
+
+        let data = mgr
+            .read_backup_file("writable0001", "backups/daily", "snap-1.zip")
+            .await
+            .unwrap();
+        assert_eq!(data, b"zipdata");
+
+        // Read-only mount rejects backup writes and deletes.
+        assert_eq!(
+            mgr.write_backup_file("readonly0002", "backups/daily", "snap-2.zip", b"x".to_vec())
+                .await,
+            Err(FsError::ReadOnly)
+        );
+        assert_eq!(
+            mgr.delete_backup_file("readonly0002", "backups/daily", "snap-1.zip")
+                .await,
+            Err(FsError::ReadOnly)
+        );
+
+        mgr.delete_backup_file("writable0001", "backups/daily", "snap-1.zip")
+            .await
+            .unwrap();
+        assert!(
+            mgr.list_backup_files("writable0001", "backups/daily")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

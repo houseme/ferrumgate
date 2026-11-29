@@ -1,0 +1,952 @@
+//! Pure-Rust WebDAV client backend (`reqwest` + Basic auth + `skipVerify`, WP-67).
+//!
+//! Supports `PROPFIND` (Depth 0 & Depth 1 XML multistatus parsing), streaming `GET`
+//! (with `Range`), streaming `PUT`, `MKCOL`, `MOVE`, and `DELETE`.
+
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::{Duration, SystemTime},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use hyper::{
+    Method, StatusCode,
+    body::{Body, Bytes, Frame},
+    header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderValue, RANGE},
+};
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+use time::{
+    OffsetDateTime,
+    format_description::well_known::{Rfc2822, Rfc3339},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    sync::mpsc,
+};
+use url::Url;
+
+use crate::{
+    fs::{
+        BoxFuture, ByteRange, ChannelAsyncReader, FileEntry, FsError, ReadStream, StorageFs,
+        guess_mime, join_segments, normalize_rel_path,
+    },
+    model::{Mount, limits},
+    validate,
+};
+
+/// RFC 3986 path segment percent-encoding set for WebDAV request URLs.
+const PATH_SEG_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'/')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
+const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:">
+  <D:prop>
+    <D:resourcetype/>
+    <D:getcontentlength/>
+    <D:getlastmodified/>
+    <D:getcontenttype/>
+  </D:prop>
+</D:propfind>"#;
+
+/// WebDAV remote client backend.
+#[derive(Clone, Debug)]
+pub struct WebDavFs {
+    base_url: Url,
+    base_path_segments: Vec<String>,
+    client: reqwest::Client,
+    auth_header: Option<HeaderValue>,
+    read_only: bool,
+    skip_verify: bool,
+    max_list_entries: usize,
+}
+
+impl WebDavFs {
+    /// Builds a [`WebDavFs`] client from a [`Mount`] specification.
+    pub fn open(mount: &Mount, max_list_entries: usize) -> Result<Self, FsError> {
+        let mut base_url = validate::validate_webdav_url(&mount.url).map_err(FsError::Backend)?;
+        // Strip trailing slash from base path for predictable segment joining.
+        let base_path_segments = decode_url_path_segments(base_url.path());
+        let normalized_base_path = if base_path_segments.is_empty() {
+            "/".to_string()
+        } else {
+            format!(
+                "/{}",
+                base_path_segments
+                    .iter()
+                    .map(|s| utf8_percent_encode(s, PATH_SEG_ENCODE_SET).to_string())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            )
+        };
+        base_url.set_path(&normalized_base_path);
+
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(mount.skip_verify)
+            .connect_timeout(Duration::from_secs(limits::DEFAULT_CONNECT_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(limits::DEFAULT_REMOTE_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|err| {
+                FsError::Backend(format!("failed to build WebDAV HTTP client: {err}"))
+            })?;
+
+        let auth_header = if !mount.username.is_empty() || !mount.password.is_empty() {
+            let encoded = BASE64.encode(format!("{}:{}", mount.username, mount.password));
+            let val = HeaderValue::from_str(&format!("Basic {encoded}"))
+                .map_err(|err| FsError::Backend(format!("invalid Basic auth header: {err}")))?;
+            Some(val)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            base_url,
+            base_path_segments,
+            client,
+            auth_header,
+            read_only: mount.read_only,
+            skip_verify: mount.skip_verify,
+            max_list_entries: max_list_entries.max(1),
+        })
+    }
+
+    pub fn skip_verify(&self) -> bool {
+        self.skip_verify
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    fn build_url(&self, segments: &[String], trailing_slash: bool) -> Result<Url, FsError> {
+        let mut url = self.base_url.clone();
+        let all_segs: Vec<String> = self
+            .base_path_segments
+            .iter()
+            .chain(segments.iter())
+            .map(|s| utf8_percent_encode(s, PATH_SEG_ENCODE_SET).to_string())
+            .collect();
+        let mut path = if all_segs.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", all_segs.join("/"))
+        };
+        if trailing_slash && !path.ends_with('/') {
+            path.push('/');
+        }
+        url.set_path(&path);
+        Ok(url)
+    }
+
+    fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+        let mut req = self.client.request(method, url);
+        if let Some(auth) = &self.auth_header {
+            req = req.header(AUTHORIZATION, auth.clone());
+        }
+        req
+    }
+
+    async fn propfind(
+        &self,
+        segments: &[String],
+        depth: &str,
+        trailing_slash: bool,
+    ) -> Result<String, FsError> {
+        let method = Method::from_bytes(b"PROPFIND")
+            .map_err(|err| FsError::Backend(format!("invalid PROPFIND method: {err}")))?;
+        let url = self.build_url(segments, trailing_slash)?;
+        let resp = self
+            .request(method, url)
+            .header("Depth", depth)
+            .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+            .body(PROPFIND_BODY)
+            .send()
+            .await
+            .map_err(|err| FsError::Backend(format!("WebDAV PROPFIND failed: {err}")))?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(FsError::NotFound(join_segments(segments)));
+        }
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(FsError::Backend(format!(
+                "WebDAV authentication/permission error (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() && status != StatusCode::MULTI_STATUS {
+            return Err(FsError::Backend(format!(
+                "WebDAV PROPFIND returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        resp.text()
+            .await
+            .map_err(|err| FsError::Backend(format!("failed to read WebDAV PROPFIND body: {err}")))
+    }
+}
+
+impl StorageFs for WebDavFs {
+    fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    fn list<'a>(&'a self, rel: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>, FsError>> {
+        Box::pin(async move {
+            let segments = normalize_rel_path(rel)?;
+            let xml = self.propfind(&segments, "1", true).await?;
+            let mut entries = parse_multistatus(&xml, &self.base_path_segments, &segments, false)?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            if entries.len() > self.max_list_entries {
+                entries.truncate(self.max_list_entries);
+            }
+            Ok(entries)
+        })
+    }
+
+    fn stat<'a>(&'a self, rel: &'a str) -> BoxFuture<'a, Result<FileEntry, FsError>> {
+        Box::pin(async move {
+            let segments = normalize_rel_path(rel)?;
+            let xml = self.propfind(&segments, "0", segments.is_empty()).await?;
+            let mut entries = parse_multistatus(&xml, &self.base_path_segments, &segments, true)?;
+            entries
+                .pop()
+                .ok_or_else(|| FsError::NotFound(join_segments(&segments)))
+        })
+    }
+
+    fn read_stream<'a>(
+        &'a self,
+        rel: &'a str,
+        range: Option<ByteRange>,
+    ) -> BoxFuture<'a, Result<ReadStream, FsError>> {
+        Box::pin(async move {
+            let segments = normalize_rel_path(rel)?;
+            if segments.is_empty() {
+                return Err(FsError::IsADirectory("/".to_string()));
+            }
+            let clean = join_segments(&segments);
+            let filename = segments.last().cloned().unwrap_or_default();
+            let url = self.build_url(&segments, false)?;
+            let mut req = self.request(Method::GET, url);
+            if let Some(r) = range {
+                let header = match r.end {
+                    Some(end) => format!("bytes={}-{end}", r.start),
+                    None => format!("bytes={}-", r.start),
+                };
+                req = req.header(RANGE, header);
+            }
+
+            let mut resp = req
+                .send()
+                .await
+                .map_err(|err| FsError::Backend(format!("WebDAV GET failed: {err}")))?;
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
+                return Err(FsError::NotFound(clean));
+            }
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                let total_size = resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+                    .unwrap_or(0);
+                return Err(FsError::RangeNotSatisfiable { total_size });
+            }
+            if !status.is_success() {
+                return Err(FsError::Backend(format!(
+                    "WebDAV GET returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+
+            let content_length = resp
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let content_type = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string)
+                .or_else(|| Some(guess_mime(&filename)));
+
+            let (resolved_range, total_size) = if status == StatusCode::PARTIAL_CONTENT {
+                if let Some((start, end, total)) = resp
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range)
+                {
+                    (Some((start, end)), total)
+                } else {
+                    (None, content_length)
+                }
+            } else {
+                (None, content_length)
+            };
+
+            let (tx, rx) = mpsc::channel::<io::Result<Bytes>>(limits::STREAM_CHANNEL_CAPACITY);
+            tokio::spawn(async move {
+                loop {
+                    match resp.chunk().await {
+                        Ok(Some(chunk)) => {
+                            if tx.send(Ok(chunk)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            let _ = tx.send(Err(io::Error::other(err.to_string()))).await;
+                            break;
+                        }
+                    }
+                }
+            });
+
+            Ok(ReadStream {
+                reader: Box::new(ChannelAsyncReader::new(rx)),
+                total_size,
+                content_length,
+                range: resolved_range,
+                content_type,
+            })
+        })
+    }
+
+    fn write_stream<'a>(
+        &'a self,
+        rel: &'a str,
+        mut reader: Box<dyn AsyncRead + Send + Unpin>,
+        content_len: Option<u64>,
+        max_bytes: Option<u64>,
+    ) -> BoxFuture<'a, Result<u64, FsError>> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(FsError::ReadOnly);
+            }
+            let segments = normalize_rel_path(rel)?;
+            if segments.is_empty() {
+                return Err(FsError::IsADirectory("/".to_string()));
+            }
+            if let (Some(cl), Some(limit)) = (content_len, max_bytes)
+                && cl > limit
+            {
+                return Err(FsError::TooLarge { limit });
+            }
+
+            let url = self.build_url(&segments, false)?;
+            let (tx, rx) =
+                mpsc::channel::<Result<Bytes, io::Error>>(limits::STREAM_CHANNEL_CAPACITY);
+            let body = reqwest::Body::wrap(ChannelHttpBody { rx });
+
+            let mut req = self.request(Method::PUT, url).body(body);
+            if let Some(cl) = content_len {
+                req = req.header(CONTENT_LENGTH, cl);
+            }
+
+            let pump = tokio::spawn(async move {
+                let mut buf = vec![0u8; limits::STREAM_CHUNK_BYTES];
+                let mut total: u64 = 0;
+                loop {
+                    match reader.read(&mut buf).await {
+                        Ok(0) => return Ok(total),
+                        Ok(n) => {
+                            let next = total.saturating_add(n as u64);
+                            if let Some(limit) = max_bytes
+                                && next > limit
+                            {
+                                let _ = tx
+                                    .send(Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "upload size limit exceeded",
+                                    )))
+                                    .await;
+                                return Err(FsError::TooLarge { limit });
+                            }
+                            if tx
+                                .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                                .await
+                                .is_err()
+                            {
+                                return Ok(total);
+                            }
+                            total = next;
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = tx.send(Err(err)).await;
+                            return Err(FsError::Backend(format!("upload read error: {msg}")));
+                        }
+                    }
+                }
+            });
+
+            let send_res = req.send().await;
+            let pump_res = pump
+                .await
+                .map_err(|err| FsError::Backend(format!("upload pump task failed: {err}")))?;
+
+            // Surface TooLarge / reader errors before HTTP transport errors caused by aborting the body.
+            let written = pump_res?;
+
+            let resp =
+                send_res.map_err(|err| FsError::Backend(format!("WebDAV PUT failed: {err}")))?;
+            let status = resp.status();
+            if status == StatusCode::FORBIDDEN {
+                return Err(FsError::ReadOnly);
+            }
+            if status == StatusCode::CONFLICT || status == StatusCode::NOT_FOUND {
+                return Err(FsError::NotFound(join_segments(&segments)));
+            }
+            if !status.is_success() {
+                return Err(FsError::Backend(format!(
+                    "WebDAV PUT returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            Ok(written)
+        })
+    }
+
+    fn mkdir<'a>(&'a self, rel: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(FsError::ReadOnly);
+            }
+            let segments = normalize_rel_path(rel)?;
+            if segments.is_empty() {
+                return Err(FsError::AlreadyExists("/".to_string()));
+            }
+            let clean = join_segments(&segments);
+            let method = Method::from_bytes(b"MKCOL")
+                .map_err(|err| FsError::Backend(format!("invalid MKCOL method: {err}")))?;
+            let url = self.build_url(&segments, true)?;
+            let resp = self
+                .request(method, url)
+                .send()
+                .await
+                .map_err(|err| FsError::Backend(format!("WebDAV MKCOL failed: {err}")))?;
+            match resp.status() {
+                s if s.is_success() => Ok(()),
+                StatusCode::METHOD_NOT_ALLOWED => Err(FsError::AlreadyExists(clean)),
+                StatusCode::CONFLICT | StatusCode::NOT_FOUND => Err(FsError::NotFound(clean)),
+                StatusCode::FORBIDDEN => Err(FsError::ReadOnly),
+                other => Err(FsError::Backend(format!(
+                    "WebDAV MKCOL returned HTTP {}",
+                    other.as_u16()
+                ))),
+            }
+        })
+    }
+
+    fn rename<'a>(&'a self, from: &'a str, to: &'a str) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(FsError::ReadOnly);
+            }
+            let from_segs = normalize_rel_path(from)?;
+            let to_segs = normalize_rel_path(to)?;
+            if from_segs.is_empty() || to_segs.is_empty() {
+                return Err(FsError::PathTraversal(
+                    "cannot rename mount root".to_string(),
+                ));
+            }
+            let method = Method::from_bytes(b"MOVE")
+                .map_err(|err| FsError::Backend(format!("invalid MOVE method: {err}")))?;
+            let src_url = self.build_url(&from_segs, false)?;
+            let dst_url = self.build_url(&to_segs, false)?;
+            let resp = self
+                .request(method, src_url)
+                .header("Destination", dst_url.as_str())
+                .header("Overwrite", "T")
+                .send()
+                .await
+                .map_err(|err| FsError::Backend(format!("WebDAV MOVE failed: {err}")))?;
+
+            match resp.status() {
+                s if s.is_success() => Ok(()),
+                StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
+                    Err(FsError::NotFound(join_segments(&from_segs)))
+                }
+                StatusCode::PRECONDITION_FAILED => {
+                    Err(FsError::AlreadyExists(join_segments(&to_segs)))
+                }
+                StatusCode::FORBIDDEN => Err(FsError::ReadOnly),
+                other => Err(FsError::Backend(format!(
+                    "WebDAV MOVE returned HTTP {}",
+                    other.as_u16()
+                ))),
+            }
+        })
+    }
+
+    fn remove<'a>(&'a self, rel: &'a str, recursive: bool) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(async move {
+            if self.read_only {
+                return Err(FsError::ReadOnly);
+            }
+            let segments = normalize_rel_path(rel)?;
+            if segments.is_empty() {
+                return Err(FsError::PathTraversal(
+                    "cannot remove mount root".to_string(),
+                ));
+            }
+            let clean = join_segments(&segments);
+            if !recursive {
+                let info = self.stat(&clean).await?;
+                if info.is_dir {
+                    let children = self.list(&clean).await?;
+                    if !children.is_empty() {
+                        return Err(FsError::Backend(format!(
+                            "directory {clean:?} is not empty"
+                        )));
+                    }
+                }
+            }
+
+            let url = self.build_url(&segments, false)?;
+            let resp = self
+                .request(Method::DELETE, url)
+                .send()
+                .await
+                .map_err(|err| FsError::Backend(format!("WebDAV DELETE failed: {err}")))?;
+
+            match resp.status() {
+                s if s.is_success() => Ok(()),
+                StatusCode::NOT_FOUND => Err(FsError::NotFound(clean)),
+                StatusCode::FORBIDDEN => Err(FsError::ReadOnly),
+                other => Err(FsError::Backend(format!(
+                    "WebDAV DELETE returned HTTP {}",
+                    other.as_u16()
+                ))),
+            }
+        })
+    }
+}
+
+/// Bounded streaming HTTP request body adapter for `reqwest::Body::wrap`.
+struct ChannelHttpBody {
+    rx: mpsc::Receiver<Result<Bytes, io::Error>>,
+}
+
+impl Body for ChannelHttpBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+        }
+    }
+}
+
+fn decode_url_path_segments(path: &str) -> Vec<String> {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| percent_decode_str(s).decode_utf8_lossy().into_owned())
+        .collect()
+}
+
+fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = header.trim().strip_prefix("bytes ")?;
+    let (span, total_str) = rest.split_once('/')?;
+    let (start_s, end_s) = span.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    let total = if total_str.trim() == "*" {
+        None
+    } else {
+        Some(total_str.trim().parse::<u64>().ok()?)
+    };
+    Some((start, end, total))
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let rest = header.trim().strip_prefix("bytes ")?;
+    let (_, total_str) = rest.split_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
+/// Parses a WebDAV RFC 4918 `<multistatus>` XML document into [`FileEntry`] records.
+///
+/// Handles arbitrary XML namespace prefixes (`D:`, `d:`, `dav:`, unprefixed),
+/// multiple `<propstat>` elements (selecting only HTTP 200 property blocks),
+/// and relative or absolute `<href>` URLs.
+pub fn parse_multistatus(
+    xml: &str,
+    base_path_segments: &[String],
+    requested_rel_segments: &[String],
+    include_self: bool,
+) -> Result<Vec<FileEntry>, FsError> {
+    let mut expected_prefix: Vec<String> = base_path_segments.to_vec();
+    expected_prefix.extend(requested_rel_segments.iter().cloned());
+
+    let mut entries = Vec::new();
+    for response_block in extract_all_elements(xml, "response") {
+        let Some(href_raw) = extract_first_element(&response_block, "href") else {
+            continue;
+        };
+        let href = unescape_xml(href_raw.trim());
+        let href_path = if href.starts_with("http://") || href.starts_with("https://") {
+            match Url::parse(&href) {
+                Ok(u) => u.path().to_string(),
+                Err(_) => continue,
+            }
+        } else {
+            href.split(['?', '#']).next().unwrap_or(&href).to_string()
+        };
+
+        let href_segments = decode_url_path_segments(&href_path);
+
+        // Ensure href lives under base_path_segments.
+        if href_segments.len() < base_path_segments.len()
+            || !href_segments[..base_path_segments.len()]
+                .iter()
+                .eq(base_path_segments.iter())
+        {
+            continue;
+        }
+        let rel_segments = &href_segments[base_path_segments.len()..];
+        let is_self = rel_segments == requested_rel_segments;
+
+        if include_self {
+            if !is_self {
+                continue;
+            }
+        } else {
+            if is_self {
+                continue;
+            }
+            // Only include direct children of the requested directory.
+            if rel_segments.len() != requested_rel_segments.len() + 1
+                || !rel_segments[..requested_rel_segments.len()]
+                    .iter()
+                    .eq(requested_rel_segments.iter())
+            {
+                continue;
+            }
+        }
+
+        // Guard against servers injecting `..` in hrefs.
+        if rel_segments
+            .iter()
+            .any(|s| s == ".." || s.contains('\\') || s.contains('\0'))
+        {
+            continue;
+        }
+
+        // Inspect propstat blocks; keep properties from HTTP 200 blocks (or if status omitted).
+        let propstats = extract_all_elements(&response_block, "propstat");
+        let mut is_dir = href_path.ends_with('/');
+        let mut size: u64 = 0;
+        let mut modified: Option<SystemTime> = None;
+        let mut content_type: Option<String> = None;
+
+        for ps in propstats {
+            if let Some(status_text) = extract_first_element(&ps, "status")
+                && !status_text.contains(" 200")
+            {
+                continue;
+            }
+            let prop_body = extract_first_element(&ps, "prop").unwrap_or(ps);
+            if let Some(rt) = extract_first_element(&prop_body, "resourcetype")
+                && has_element(&rt, "collection")
+            {
+                is_dir = true;
+            }
+            if let Some(len_str) = extract_first_element(&prop_body, "getcontentlength")
+                && let Ok(parsed) = unescape_xml(len_str.trim()).parse::<u64>()
+            {
+                size = parsed;
+            }
+            if let Some(mod_str) = extract_first_element(&prop_body, "getlastmodified") {
+                let cleaned = unescape_xml(mod_str.trim());
+                if let Some(st) = parse_dav_timestamp(&cleaned) {
+                    modified = Some(st);
+                }
+            }
+            if let Some(ct_str) = extract_first_element(&prop_body, "getcontenttype") {
+                let cleaned = unescape_xml(ct_str.trim());
+                if !cleaned.is_empty() {
+                    content_type = Some(cleaned);
+                }
+            }
+        }
+
+        let name = rel_segments.last().cloned().unwrap_or_default();
+        let path = rel_segments.join("/");
+        let mime = if is_dir {
+            None
+        } else {
+            content_type.or_else(|| Some(guess_mime(&name)))
+        };
+
+        entries.push(FileEntry {
+            name,
+            path,
+            is_dir,
+            size: if is_dir { 0 } else { size },
+            modified,
+            mime,
+        });
+    }
+    Ok(entries)
+}
+
+fn parse_dav_timestamp(raw: &str) -> Option<SystemTime> {
+    if let Ok(dt) = OffsetDateTime::parse(raw, &Rfc2822) {
+        return Some(SystemTime::from(dt));
+    }
+    if let Ok(dt) = OffsetDateTime::parse(raw, &Rfc3339) {
+        return Some(SystemTime::from(dt));
+    }
+    None
+}
+
+/// Checks if `xml` contains an opening or self-closing tag with local name `local_name`.
+fn has_element(xml: &str, local_name: &str) -> bool {
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some((is_close, _is_self_close, name, end_idx)) = parse_tag(xml, i)
+        {
+            if !is_close && strip_ns(name).eq_ignore_ascii_case(local_name) {
+                return true;
+            }
+            i = end_idx;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extracts inner XML content of the first matching element with local name `local_name`.
+fn extract_first_element(xml: &str, local_name: &str) -> Option<String> {
+    extract_all_elements(xml, local_name).into_iter().next()
+}
+
+/// Extracts inner XML content of every top-level matching element with local name `local_name`.
+fn extract_all_elements(xml: &str, local_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = xml.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some((is_close, is_self_close, name, end_idx)) = parse_tag(xml, i)
+        {
+            if !is_close && strip_ns(name).eq_ignore_ascii_case(local_name) {
+                if is_self_close {
+                    out.push(String::new());
+                    i = end_idx;
+                    continue;
+                }
+                // Scan forward to matching closing tag (tracking nesting depth).
+                let content_start = end_idx;
+                let mut depth = 1usize;
+                let mut j = end_idx;
+                while j < bytes.len() {
+                    if bytes[j] == b'<'
+                        && let Some((c_close, c_self, c_name, c_end)) = parse_tag(xml, j)
+                    {
+                        if strip_ns(c_name).eq_ignore_ascii_case(local_name) {
+                            if c_close {
+                                depth -= 1;
+                                if depth == 0 {
+                                    out.push(xml[content_start..j].to_string());
+                                    i = c_end;
+                                    break;
+                                }
+                            } else if !c_self {
+                                depth += 1;
+                            }
+                        }
+                        j = c_end;
+                        continue;
+                    }
+                    j += 1;
+                }
+                if depth != 0 {
+                    // Unclosed tag; stop scanning.
+                    break;
+                }
+                continue;
+            }
+            i = end_idx;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Parses a single `<...>` XML tag starting at `start` (which points to `<`).
+/// Returns `(is_closing, is_self_closing, raw_tag_name, index_after_gt)`.
+fn parse_tag(xml: &str, start: usize) -> Option<(bool, bool, &str, usize)> {
+    let rest = &xml[start + 1..];
+    if rest.starts_with("!--") {
+        let end = rest.find("-->")?;
+        return Some((false, true, "", start + 1 + end + 3));
+    }
+    if rest.starts_with("![CDATA[") {
+        let end = rest.find("]]>")?;
+        return Some((false, true, "", start + 1 + end + 3));
+    }
+    if rest.starts_with('?') || rest.starts_with('!') {
+        let end = rest.find('>')?;
+        return Some((false, true, "", start + 1 + end + 1));
+    }
+    let close_pos = rest.find('>')?;
+    let inside = rest[..close_pos].trim();
+    if inside.is_empty() {
+        return None;
+    }
+    let (is_close, after_slash) = if let Some(stripped) = inside.strip_prefix('/') {
+        (true, stripped.trim_start())
+    } else {
+        (false, inside)
+    };
+    let is_self_close = !is_close && after_slash.ends_with('/');
+    let trimmed = after_slash.trim_end_matches('/').trim_end();
+    let name_end = trimmed
+        .find(|c: char| c.is_ascii_whitespace() || c == '/')
+        .unwrap_or(trimmed.len());
+    let name = &trimmed[..name_end];
+    Some((is_close, is_self_close, name, start + 1 + close_pos + 1))
+}
+
+fn strip_ns(name: &str) -> &str {
+    name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+fn unescape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            match entity {
+                "amp" => out.push('&'),
+                "lt" => out.push('<'),
+                "gt" => out.push('>'),
+                "quot" => out.push('"'),
+                "apos" => out.push('\''),
+                num if num.starts_with("#x") || num.starts_with("#X") => {
+                    if let Some(ch) = u32::from_str_radix(&num[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        out.push(ch);
+                    }
+                }
+                num if num.starts_with('#') => {
+                    if let Some(ch) = num[1..].parse::<u32>().ok().and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                }
+                _ => {
+                    out.push('&');
+                    out.push_str(entity);
+                    out.push(';');
+                }
+            }
+            rest = &after[semi + 1..];
+        } else {
+            out.push_str(&rest[amp..]);
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_multistatus_handles_prefixes_entities_and_filters_self() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/docs/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:resourcetype><D:collection/></D:resourcetype>
+        <D:getlastmodified>Sat, 28 Nov 2026 12:00:00 GMT</D:getlastmodified>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/docs/hello%20&amp;%20world.txt</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:resourcetype/>
+        <D:getcontentlength>42</D:getcontentlength>
+        <D:getcontenttype>text/plain</D:getcontenttype>
+        <D:getlastmodified>Sat, 28 Nov 2026 12:34:56 GMT</D:getlastmodified>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+    <D:propstat>
+      <D:prop><D:getetag/></D:prop>
+      <D:status>HTTP/1.1 404 Not Found</D:status>
+    </D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/docs/sub/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:resourcetype><D:collection></D:collection></D:resourcetype>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"#;
+
+        let base = vec!["dav".to_string()];
+        let req = vec!["docs".to_string()];
+        let list = parse_multistatus(xml, &base, &req, false).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name, "hello & world.txt");
+        assert_eq!(list[0].path, "docs/hello & world.txt");
+        assert!(!list[0].is_dir);
+        assert_eq!(list[0].size, 42);
+        assert_eq!(list[0].mime.as_deref(), Some("text/plain"));
+        assert!(list[0].modified.is_some());
+
+        assert_eq!(list[1].name, "sub");
+        assert_eq!(list[1].path, "docs/sub");
+        assert!(list[1].is_dir);
+
+        let self_stat = parse_multistatus(xml, &base, &req, true).unwrap();
+        assert_eq!(self_stat.len(), 1);
+        assert!(self_stat[0].is_dir);
+        assert_eq!(self_stat[0].path, "docs");
+    }
+}
