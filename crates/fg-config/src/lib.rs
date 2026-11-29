@@ -88,11 +88,20 @@ impl ConfigStore {
     }
 
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<Saved> {
-        validate_name(name)?;
-        let mut bytes = serde_json::to_vec_pretty(value)
-            .map_err(|_| anyhow!("serialize configuration {name}"))?;
-        bytes.push(b'\n');
-        self.write_raw(name, &bytes)
+        self.write_raw(name, &serialize_config(name, value)?)
+    }
+
+    /// Saves a candidate using the configured history policy if the current
+    /// file still exactly matches `expected`. `None` expects an absent file.
+    /// A successful match returns `Some`, including on a no-op.
+    pub fn save_if_unchanged<T: Serialize>(
+        &self,
+        name: &str,
+        expected: Option<&[u8]>,
+        value: &T,
+    ) -> Result<Option<Saved>> {
+        let bytes = serialize_config(name, value)?;
+        self.replace_if_unchanged(name, expected, &bytes, true)
     }
 
     pub fn write_raw(&self, name: &str, bytes: &[u8]) -> Result<Saved> {
@@ -109,18 +118,40 @@ impl ConfigStore {
         expected: &[u8],
         replacement: &[u8],
     ) -> Result<bool> {
+        Ok(self
+            .replace_if_unchanged(name, Some(expected), replacement, false)?
+            .is_some())
+    }
+
+    fn replace_if_unchanged(
+        &self,
+        name: &str,
+        expected: Option<&[u8]>,
+        replacement: &[u8],
+        record_history: bool,
+    ) -> Result<Option<Saved>> {
         let path = self.path(name)?;
         check_size(name, replacement.len())?;
-        let _lock = self.lock.lock().expect("config store lock poisoned");
-        let Some(mut file) = open_config(&path)? else {
-            return Ok(false);
+        let mut history = self.lock.lock().expect("config store lock poisoned");
+        let matches = match (open_config(&path)?, expected) {
+            (Some(mut file), Some(expected)) => {
+                file.metadata()?.len() == expected.len() as u64
+                    && same_contents(&mut file, expected)?
+            }
+            (None, None) => true,
+            _ => false,
         };
-        if file.metadata()?.len() != expected.len() as u64 || !same_contents(&mut file, expected)? {
-            return Ok(false);
+        if !matches {
+            return Ok(None);
         }
-        drop(file);
-        self.write_locked(name, &path, replacement, &mut History::default())?;
-        Ok(true)
+        let mut unversioned = History::default();
+        let history = if record_history {
+            &mut *history
+        } else {
+            &mut unversioned
+        };
+        self.write_locked(name, &path, replacement, history)
+            .map(Some)
     }
 
     fn write_locked(
@@ -204,6 +235,14 @@ fn validate_name(name: &str) -> Result<()> {
 fn check_size(name: &str, len: usize) -> Result<()> {
     ensure!(len <= MAX_BYTES, "configuration {name} exceeds 64 MiB");
     Ok(())
+}
+
+fn serialize_config<T: Serialize>(name: &str, value: &T) -> Result<Vec<u8>> {
+    validate_name(name)?;
+    let mut bytes =
+        serde_json::to_vec_pretty(value).map_err(|_| anyhow!("serialize configuration {name}"))?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 fn open_config(path: &Path) -> io::Result<Option<File>> {
@@ -335,6 +374,40 @@ mod tests {
         drop(candidate.persist(&blocked).unwrap_err());
         assert_eq!(fs::read(blocked.join("existing"))?, b"keep");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_save_rejects_stale_bytes_and_keeps_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        store.enable_history(5, &[]);
+        let name = "webservice";
+
+        assert_eq!(
+            store.save_if_unchanged(name, None, &1)?,
+            Some(Saved { changed: true })
+        );
+        let original = store.load_raw(name)?.unwrap();
+        store.save(name, &2)?;
+        let current = store.load_raw(name)?.unwrap();
+        assert_eq!(original.len(), current.len());
+        assert!(
+            store
+                .save_if_unchanged(name, Some(&original), &3)?
+                .is_none()
+        );
+        assert!(store.save_if_unchanged(name, None, &3)?.is_none());
+        assert_eq!(store.load_raw(name)?.as_deref(), Some(current.as_slice()));
+        assert_eq!(store.versions(name)?.len(), 1);
+
+        assert_eq!(
+            store.save_if_unchanged(name, Some(&current), &3)?,
+            Some(Saved { changed: true })
+        );
+        let versions = store.versions(name)?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(store.read_version(name, &versions[0].id)?, current);
         Ok(())
     }
 }
