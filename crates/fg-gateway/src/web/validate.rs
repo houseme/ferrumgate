@@ -130,6 +130,16 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
     for (listener_index, listener) in config.listeners.iter().enumerate() {
         let field = |name: &str| format!("listeners[{listener_index}].{name}");
 
+        if config.settings.enable
+            && config.settings.stats_enabled
+            && listener.enable
+            && let Err(error) = super::obs::passive::validate_listener(listener)
+        {
+            problems.push(Problem {
+                field: field("sites"),
+                reason: error.to_string(),
+            });
+        }
         if listener.port == 0 {
             problems.push(Problem {
                 field: field("port"),

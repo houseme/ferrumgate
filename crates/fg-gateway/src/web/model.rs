@@ -19,6 +19,8 @@ pub struct FileConfig {
 pub struct Settings {
     /// Module switch; false stops all listeners.
     pub enable: bool,
+    /// Retain bounded, anonymous per-site response statistics in memory.
+    pub stats_enabled: bool,
     /// Default response header timeout milliseconds for proxy sites.
     pub response_header_timeout_ms: u64,
     /// WP-24: HMAC key for session cookies; empty = generated at first
@@ -37,6 +39,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enable: false,
+            stats_enabled: false,
             response_header_timeout_ms: 30_000,
             auth_secret: String::new(),
             auth_users: Vec::new(),
@@ -550,6 +553,7 @@ mod tests {
         let original = FileConfig {
             settings: Settings {
                 enable: true,
+                stats_enabled: true,
                 response_header_timeout_ms: 45_000,
                 auth_secret: String::new(),
                 auth_users: Vec::new(),

@@ -60,12 +60,14 @@ pub(crate) struct Routes {
     pub(crate) wildcards: Vec<String>,
     pub(crate) panels: Option<Arc<crate::web::panel::PanelStore>>,
     pub(crate) default_error_page: Option<Arc<crate::web::error_pages::ErrorPageOptions>>,
+    pub(crate) observations: Option<Arc<crate::web::obs::ObsHub>>,
 }
 
 pub(crate) struct Route {
     pub prefix: String,
     pub action: RouteAction,
     pub error_page: Option<Arc<crate::web::error_pages::ErrorPageOptions>>,
+    pub observation: Option<Arc<crate::web::obs::SiteObs>>,
 }
 
 pub(crate) enum RouteAction {
@@ -500,6 +502,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             prefix,
             action,
             error_page: None,
+            observation: None,
         });
     }
     for list in by_host.values_mut() {
@@ -533,6 +536,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             wildcards,
             panels: None,
             default_error_page: None,
+            observations: None,
         },
         certs,
         authenticator: None,

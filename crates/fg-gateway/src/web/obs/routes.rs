@@ -65,7 +65,7 @@ pub fn mount(router: axum::Router, hub: Arc<ObsHub>) -> axum::Router {
     router
         .route(
             "/api/webservice/stats",
-            get(move |uri: Uri| async move { handle_stats(s_stats, uri) }),
+            get(move |uri: Uri| async move { handle_stats(&s_stats, uri) }),
         )
         .route(
             "/api/webservice/connections",
@@ -184,7 +184,7 @@ struct SiteStatsResponse {
     backends: Vec<SiteBackendStats>,
 }
 
-fn handle_stats(hub: Arc<ObsHub>, uri: Uri) -> Response {
+pub(crate) fn handle_stats(hub: &ObsHub, uri: Uri) -> Response {
     let q = parse_query(&uri);
     let Some(listener_key) = q.get("listener").filter(|s| !s.is_empty()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing listener parameter");

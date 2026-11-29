@@ -8,6 +8,7 @@ pub mod connections;
 pub mod latency;
 pub mod metrics;
 pub mod minute_ring;
+pub(crate) mod passive;
 pub mod recorder;
 pub mod replay;
 pub mod routes;

@@ -33,6 +33,7 @@ use crate::{
         auth::{self, AuthPathReply, AuthSite, Authenticator, BasicOutcome},
         error_pages::{self, ErrorPageOptions, RequestMeta},
         identity::{self, Visitor},
+        obs::{ObsHub, SiteObs, passive},
         panel::{PanelServeRequest, serve_panel_body},
         proxy::{
             cors, headers,
@@ -194,12 +195,39 @@ impl Proxy {
             .is_ok_and(|response| response.status().as_u16() < 400)
     }
 
+    pub(crate) fn observations(&self) -> Option<&Arc<ObsHub>> {
+        self.routes.observations.as_ref()
+    }
+
     pub async fn forward(
         &self,
+        request: Request<Incoming>,
+        peer: SocketAddr,
+        tls_identity: Option<&ConnectionIdentity>,
+        tunnel: Option<&OnceLock<Tunnel>>,
+    ) -> Reply {
+        if self.routes.observations.is_none() {
+            return self
+                .forward_request(request, peer, tls_identity, tunnel, None)
+                .await;
+        }
+        let mut observed = None;
+        let response = self
+            .forward_request(request, peer, tls_identity, tunnel, Some(&mut observed))
+            .await;
+        if let Some((site, started)) = observed {
+            passive::record(site, response.status().as_u16(), started.elapsed());
+        }
+        response
+    }
+
+    async fn forward_request<'a>(
+        &'a self,
         mut request: Request<Incoming>,
         peer: SocketAddr,
         tls_identity: Option<&ConnectionIdentity>,
         tunnel: Option<&OnceLock<Tunnel>>,
+        observed: Option<&mut Option<(&'a SiteObs, Instant)>>,
     ) -> Reply {
         let downstream_version = request.version();
         let downstream_h2 = downstream_version == Version::HTTP_2;
@@ -275,6 +303,9 @@ impl Proxy {
                     StatusCode::NOT_FOUND,
                 );
             };
+            if let (Some(slot), Some(site)) = (observed, route.observation.as_deref()) {
+                *slot = Some((site, Instant::now()));
+            }
             let error_page = route.error_page.as_deref();
             let options: &config::SiteProxyOptions = match &route.action {
                 RouteAction::Proxy(route) => &route.options,

@@ -65,6 +65,22 @@ pub struct ManagementReady {
     pub registry: Registry,
     pub enabled: Enabled,
     pub drain: watch::Receiver<bool>,
+    pub web_observations: Option<WebObservations>,
+}
+
+/// Read access to opt-in site statistics for the currently serving generation.
+#[derive(Clone)]
+pub struct WebObservations(Arc<ArcSwap<Generation>>);
+
+impl WebObservations {
+    /// Renders the site statistics view after the caller authorizes access.
+    pub fn stats(&self, uri: axum::http::Uri) -> axum::response::Response {
+        let current = self.0.load();
+        match current.proxy.observations() {
+            Some(hub) => crate::web::obs::routes::handle_stats(hub, uri),
+            None => axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND),
+        }
+    }
 }
 
 pub async fn serve_with_ready(
@@ -91,7 +107,7 @@ async fn serve_gateway(
     // WP-39: the path is either the legacy TOML file or the new
     // configuration directory (ferrumgate.json + webservice.json + …).
     let config = if path.is_dir() {
-        crate::dir_config::load(&path, managed.clone()).await?
+        crate::dir_config::load(&path, managed.clone(), None).await?
     } else {
         config::load(&path, managed.clone()).await?
     };
@@ -235,6 +251,8 @@ async fn serve_gateway(
             registry: REGISTRY,
             enabled,
             drain: management_drain,
+            web_observations: (http_addr.is_some() && state.load().proxy.observations().is_some())
+                .then(|| WebObservations(state.clone())),
         });
     }
 
@@ -242,11 +260,21 @@ async fn serve_gateway(
         #[cfg(unix)]
         while hangup.recv().await.is_some() {
             let candidate = async {
+                let previous_observations = state.load().proxy.observations().cloned();
                 let next = if path.is_dir() {
-                    crate::dir_config::load(&path, managed.clone()).await?
+                    crate::dir_config::load(
+                        &path,
+                        managed.clone(),
+                        previous_observations.as_deref(),
+                    )
+                    .await?
                 } else {
                     config::load(&path, managed.clone()).await?
                 };
+                anyhow::ensure!(
+                    next.routes.observations.is_some() == previous_observations.is_some(),
+                    "enabling or disabling Web statistics requires restart"
+                );
                 anyhow::ensure!(
                     next.settings == settings
                         && next.disabled_modules == disabled_modules

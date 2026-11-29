@@ -17,6 +17,7 @@ use crate::config::{Config, Settings as LegacySettings};
 use crate::web::model::{FileConfig as WebFileConfig, Listener};
 use crate::web::{
     auth::{Authenticator, shared::AuthUser},
+    obs::{ObsHub, passive},
     panel::{PanelStore, validate_panels},
 };
 
@@ -48,7 +49,11 @@ async fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Resu
 /// Assembles the runtime config from a configuration directory.
 /// `managed` mirrors the TOML loader's signature; the new model has no
 /// ACME section to restore into it yet (WP-32).
-pub(crate) async fn load(dir: &Path, _managed: Arc<Managed>) -> Result<Config> {
+pub(crate) async fn load(
+    dir: &Path,
+    _managed: Arc<Managed>,
+    previous_observations: Option<&ObsHub>,
+) -> Result<Config> {
     ensure!(dir.is_dir(), "配置目录 {} 不存在或不是目录", dir.display());
     let management: ManagementSettings =
         read_json(dir, "ferrumgate.json").await?.unwrap_or_default();
@@ -77,7 +82,10 @@ pub(crate) async fn load(dir: &Path, _managed: Arc<Managed>) -> Result<Config> {
     .await
     .context("编译 TLS 失败")?;
 
-    let mut routes = crate::web::bridge::compile_routes(listener)
+    let observations = (webservice.settings.enable && webservice.settings.stats_enabled)
+        .then(|| passive::prepare(listener, previous_observations))
+        .transpose()?;
+    let mut routes = crate::web::bridge::compile_routes_with_observations(listener, observations)
         .await
         .map_err(|errors| anyhow::anyhow!("webservice.json 校验失败：{}", errors.join("；")))?;
     let authenticator = if listener

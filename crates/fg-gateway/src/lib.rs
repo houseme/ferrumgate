@@ -29,13 +29,15 @@ mod websocket;
 
 use std::path::Path;
 
-pub use server::{ManagementReady, REGISTRY, serve, serve_with_management, serve_with_ready};
+pub use server::{
+    ManagementReady, REGISTRY, WebObservations, serve, serve_with_management, serve_with_ready,
+};
 
 /// Load and validate the gateway configuration and referenced TLS material.
 /// The path is the legacy TOML file or (WP-39) a configuration directory.
 pub async fn check_config(path: &Path) -> anyhow::Result<()> {
     let config = if path.is_dir() {
-        dir_config::load(path, std::sync::Arc::default()).await?
+        dir_config::load(path, std::sync::Arc::default(), None).await?
     } else {
         config::load(path, std::sync::Arc::default()).await?
     };

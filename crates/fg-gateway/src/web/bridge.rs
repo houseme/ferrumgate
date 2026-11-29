@@ -25,6 +25,7 @@ use crate::{
     web::{
         identity,
         model::{Listener, Site},
+        obs::ObsHub,
         proxy::{
             cors::Cors,
             headers::{self, HeaderEdit},
@@ -284,6 +285,13 @@ fn compile_forward_auth(
 /// wildcard host `*`. Every problem is collected and returned as a
 /// non-empty error list.
 pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> {
+    compile_routes_with_observations(listener, None).await
+}
+
+pub(crate) async fn compile_routes_with_observations(
+    listener: &Listener,
+    observations: Option<Arc<ObsHub>>,
+) -> Result<Routes, Vec<String>> {
     let mut errors = Vec::new();
     let mut by_host: HashMap<String, Vec<Route>> = HashMap::new();
     let mut wildcards: Vec<String> = Vec::new();
@@ -317,6 +325,9 @@ pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> 
         if !site.enable {
             continue;
         }
+        let observation = observations
+            .as_ref()
+            .and_then(|hub| hub.site(&listener.key, &site.key));
         let mut domains: Vec<&String> = site.domains.iter().collect();
         if site.domains.is_empty() {
             domains.push(&catch_all);
@@ -354,6 +365,7 @@ pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> 
                 prefix: "/".to_owned(),
                 action,
                 error_page: error_page.clone(),
+                observation: observation.clone(),
             });
         }
     }
@@ -369,6 +381,7 @@ pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> 
         wildcards,
         panels: None,
         default_error_page,
+        observations,
     })
 }
 
