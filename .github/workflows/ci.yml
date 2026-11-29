@@ -2,9 +2,8 @@
 #
 # 原则（WP-91 §3.3 / §8）：工作流只负责「在哪个系统上、装什么工具、按什么顺序
 # 触发」；检查逻辑都在 `cargo xtask ci <job>`，本地用同一条命令即可复现 CI 的
-# 失败。本期接入 fmt / clippy / test / modules 四个基础 job（WP-91 实施步骤
-# 1～2，外加 WP-90 要求进 CI 的 modules check）；matrix、each-feature、cross、
-# x86、ui、e2e、supply-chain、msrv、pebble、openwrt 随对应工作包
+# 失败。默认特性由 workspace test 覆盖，其他构建组合由 xtask 生成。
+# cross、x86、ui、e2e、msrv、pebble、openwrt 随对应工作包
 # （WP-32/65/80/92 等）逐步加入。
 #
 # 平台：全部 job 运行在 ubuntu（部署目标，WP-91 §3.3 job 表）；macOS arm64 是
@@ -141,6 +140,70 @@ jobs:
           cache: false
       - name: Module manifest consistency
         run: cargo run --locked -p xtask -- ci modules-check
+
+  matrix-plan:
+    name: Resolve build variants
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      variants: ${{ steps.plan.outputs.variants }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          build-warnings: warn
+          cache: false
+      - name: Generate the non-default build matrix
+        id: plan
+        run: |
+          matrix=$(cargo run --locked -p xtask -- ci matrix --json)
+          variants=$(jq -cer '[.variant[] | select(.id != "default") | .id] | select(length > 0)' <<< "$matrix")
+          printf 'variants=%s\n' "$variants" >> "$GITHUB_OUTPUT"
+
+  matrix:
+    name: Build variant / ${{ matrix.variant }}
+    needs: matrix-plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: ${{ fromJSON(needs.matrix-plan.outputs.variants) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          build-warnings: warn
+          cache: false
+      - name: Check or test variant
+        env:
+          BUILD_VARIANT: ${{ matrix.variant }}
+        run: cargo run --locked -p xtask -- ci matrix --variant "$BUILD_VARIANT"
+
+  each-feature:
+    name: Optional features in isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          build-warnings: warn
+          cache: false
+      - name: Check optional features
+        run: cargo run --locked -p xtask -- ci each-feature
 
   # WP-91 §3.3 supply-chain：许可证白名单（deny.toml 逐项列出）与来源限制
   # 经 cargo-deny，RustSec 安全公告经 cargo-audit，重复依赖以

@@ -10,7 +10,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::ci::env::has_binary;
+use crate::ci::env::{PebbleBinaries, has_binary, pebble_binaries};
 use crate::ci::matrix;
 use crate::modules::manifest::Manifest;
 
@@ -33,6 +33,19 @@ pub const DOC_ARGS: &[&str] = &[
     "--locked",
     "--no-deps",
     "--document-private-items",
+];
+const PEBBLE_ARGS: &[&str] = &[
+    "test",
+    "--locked",
+    "--offline",
+    "-p",
+    "ferrumgate",
+    "--test",
+    "gateway",
+    "acme::pebble_",
+    "--",
+    "--ignored",
+    "--test-threads=1",
 ];
 /// `cargo doc` must fail on warnings just like clippy does.
 pub const RUSTDOCFLAGS_DENY_WARNINGS: &str = "-D warnings";
@@ -130,13 +143,7 @@ impl Job {
     pub fn needs_network(self) -> bool {
         matches!(
             self,
-            Job::Cross
-                | Job::X86
-                | Job::Ui
-                | Job::SupplyChain
-                | Job::Msrv
-                | Job::Pebble
-                | Job::OpenwrtSmoke
+            Job::Cross | Job::X86 | Job::Ui | Job::SupplyChain | Job::Msrv | Job::OpenwrtSmoke
         )
     }
 
@@ -158,6 +165,7 @@ impl Job {
                 | Job::EachFeature
                 | Job::Docs
                 | Job::SupplyChain
+                | Job::Pebble
         )
     }
 
@@ -174,7 +182,6 @@ impl Job {
             Job::Msrv => {
                 "no minimum supported toolchain declared yet; per AGENT.md a lower toolchain must run CI before it is announced"
             }
-            Job::Pebble => "waiting on WP-32: the Pebble ACME end-to-end tests",
             Job::OpenwrtSmoke => "waiting on WP-92: the OpenWrt .ipk/.apk packaging",
             _ => "",
         }
@@ -209,8 +216,12 @@ impl Job {
             Job::Clippy => cargo(root, CLIPPY_ARGS)?,
             Job::Test => cargo(root, TEST_ARGS)?,
             Job::ModulesCheck => crate::modules::check::run(root)?,
-            Job::Matrix => run_matrix_job(root)?,
+            Job::Matrix => run_matrix_job(root, None)?,
             Job::EachFeature => run_each_feature_job(root)?,
+            Job::Pebble => {
+                let binaries = pebble_binaries().map_err(anyhow::Error::msg)?;
+                run_command(&mut pebble_command(root, &binaries), "cargo test (Pebble)")?;
+            }
             Job::Docs => {
                 let mut doc = cargo_command(root, DOC_ARGS);
                 doc.env("RUSTDOCFLAGS", RUSTDOCFLAGS_DENY_WARNINGS);
@@ -252,6 +263,14 @@ impl Job {
     }
 }
 
+fn pebble_command(root: &Path, binaries: &PebbleBinaries) -> Command {
+    let mut command = cargo_command(root, PEBBLE_ARGS);
+    command
+        .env("FGATE_PEBBLE", &binaries.pebble)
+        .env("FGATE_PEBBLE_DNS", &binaries.dns);
+    command
+}
+
 fn cargo(root: &Path, args: &[&str]) -> Result<()> {
     let mut command = cargo_command(root, args);
     let what = format!("cargo {}", args.join(" "));
@@ -278,20 +297,25 @@ fn run_command(command: &mut Command, what: &str) -> Result<()> {
 /// like `modules gen` is) as `cargo check --locked`, plus full tests for the
 /// default and `minimal` variants, plus one check per language tier
 /// (WP-91 §3.3 job table).
-fn run_matrix_job(root: &Path) -> Result<()> {
+pub(super) fn run_matrix_job(root: &Path, selected: Option<&str>) -> Result<()> {
     let manifest = Manifest::load(&root.join("features.toml"))?;
     let implemented = crate::modules::implemented_modules(root, &manifest);
     let variants = matrix::variants(&manifest, &implemented)?;
-    for variant in &variants {
-        let mut args: Vec<&str> = vec!["check", "--locked", "-p", "ferrumgate"];
+    let variants = match selected {
+        Some(id) => std::slice::from_ref(
+            variants
+                .iter()
+                .find(|variant| variant.id == id)
+                .with_context(|| format!("unknown build variant `{id}`; see `ci matrix --json`"))?,
+        ),
+        None => &variants[..],
+    };
+    for variant in variants {
+        // Tests also compile the selected variant, so skip a duplicate check.
+        let subcommand = if variant.run_tests { "test" } else { "check" };
+        let mut args = vec![subcommand, "--locked", "-p", "ferrumgate"];
         args.extend(variant.cargo_args.iter().map(String::as_str));
-        println!("ci matrix: check {} …", variant.id);
-        cargo(root, &args)?;
-    }
-    for variant in variants.iter().filter(|variant| variant.run_tests) {
-        let mut args: Vec<&str> = vec!["test", "--locked", "-p", "ferrumgate"];
-        args.extend(variant.cargo_args.iter().map(String::as_str));
-        println!("ci matrix: test {} …", variant.id);
+        println!("ci matrix: {subcommand} {} …", variant.id);
         cargo(root, &args)?;
     }
     println!("ci matrix: {} variants ok", variants.len());
@@ -366,7 +390,7 @@ mod tests {
 
         // The default plan is the doc's local sequence (plus modules-check,
         // a non-external job) and is a subset of all jobs; it includes every
-        // ready job.
+        // ready job without external setup.
         let plan: Vec<&str> = Job::default_plan().iter().map(|job| job.name()).collect();
         assert_eq!(
             plan,
@@ -386,7 +410,7 @@ mod tests {
             assert!(Job::all().contains(job));
         }
         for job in Job::all() {
-            if job.available() {
+            if job.available() && *job != Job::Pebble {
                 assert!(
                     Job::default_plan().contains(job),
                     "{} ready but not planned",
@@ -427,6 +451,43 @@ mod tests {
     }
 
     #[test]
+    fn pebble_command_selects_only_the_offline_loopback_fixtures() {
+        let root = Path::new("workspace");
+        let pebble = PebbleBinaries {
+            pebble: "fixtures/pebble".into(),
+            dns: "fixtures/pebble-challtestsrv".into(),
+        };
+        let command = pebble_command(root, &pebble);
+        assert_eq!(command.get_current_dir(), Some(root));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "test",
+                "--locked",
+                "--offline",
+                "-p",
+                "ferrumgate",
+                "--test",
+                "gateway",
+                "acme::pebble_",
+                "--",
+                "--ignored",
+                "--test-threads=1",
+            ]
+        );
+        for (name, path) in [
+            ("FGATE_PEBBLE", &pebble.pebble),
+            ("FGATE_PEBBLE_DNS", &pebble.dns),
+        ] {
+            assert_eq!(
+                command.get_envs().find(|(key, _)| *key == name),
+                Some((std::ffi::OsStr::new(name), Some(path.as_os_str())))
+            );
+        }
+        assert!(!Job::default_plan().contains(&Job::Pebble));
+    }
+
+    #[test]
     fn unwired_jobs_declare_requirements() {
         for job in Job::all() {
             if job.available() {
@@ -441,7 +502,7 @@ mod tests {
         }
         assert!(Job::OpenwrtSmoke.needs_docker());
         assert!(!Job::Clippy.needs_docker());
-        assert!(Job::Pebble.needs_network());
+        assert!(!Job::Pebble.needs_network());
         assert!(
             Job::SupplyChain.needs_network(),
             "advisory databases need the network"

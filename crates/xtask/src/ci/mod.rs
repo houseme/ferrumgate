@@ -73,7 +73,7 @@ fn run_plan(root: &Path, plan: &[Job], env: &Env) -> Result<()> {
 /// 「需要外部环境的测试：默认跳过并在输出里写明原因」).
 fn skip_notice(job: Job, env: &Env) -> Option<String> {
     if job.available() {
-        return None;
+        return env.ready_for(job).err();
     }
     let mut reason = job.pending_reason().to_string();
     if let Err(setup) = env.ready_for(job) {
@@ -82,25 +82,19 @@ fn skip_notice(job: Job, env: &Env) -> Option<String> {
     Some(reason)
 }
 
-/// `ci matrix` runs the build matrix; `ci matrix --json` only prints the
-/// expansion for the workflow file to consume via `fromJSON` (WP-91 §3.3/§4).
+/// Run all variants locally or select one variant on a CI runner.
 fn run_matrix(root: &Path, args: &[String]) -> Result<()> {
-    let mut json = false;
-    for flag in args {
-        match flag.as_str() {
-            "--json" => json = true,
-            other => bail!("ci matrix: unknown flag `{other}`; only --json is supported"),
+    match args {
+        [] => Job::Matrix.run(root),
+        [flag] if flag == "--json" => {
+            let expansion = matrix::matrix_json(root)?;
+            println!("{}", serde_json::to_string(&expansion)?);
+            Ok(())
         }
+        [flag, id] if flag == "--variant" => jobs::run_matrix_job(root, Some(id)),
+        _ => bail!("usage: cargo xtask ci matrix [--json | --variant <id>]"),
     }
-    if json {
-        let expansion = matrix::matrix_json(root)?;
-        println!("{}", serde_json::to_string(&expansion)?);
-        Ok(())
-    } else {
-        let job = Job::Matrix;
-        job.run(root)
-            .with_context(|| format!("ci job `{}` failed", job.name()))
-    }
+    .context("ci job `matrix` failed")
 }
 
 fn print_help() {
@@ -113,6 +107,8 @@ fn print_help() {
     println!("                  or a browser; missing setups are reported as skips");
     println!("  matrix --json   print the build matrix as one line of JSON for the");
     println!("                  workflow file (fromJSON), never hand-written in YAML");
+    println!("  matrix --variant <id>   run just the named build variant");
+    println!("  pebble          run the offline ACME fixtures using local Pebble binaries");
     println!();
     println!("jobs:");
     for job in Job::all() {
@@ -140,14 +136,39 @@ mod tests {
         // Ready jobs never skip.
         assert_eq!(skip_notice(Job::Clippy, &env), None);
         assert_eq!(skip_notice(Job::ModulesCheck, &env), None);
-        // Pending jobs skip with the waiting work package named.
+        // The local ACME tests are wired and wait only for a valid installation.
         let pebble = skip_notice(Job::Pebble, &env).expect("pebble skips");
-        assert!(pebble.contains("WP-32"), "{pebble}");
-        // … and the external setup it will need is spelled out too.
-        assert!(pebble.contains("GATELY_PEBBLE_BIN"), "{pebble}");
+        if cfg!(unix) {
+            assert!(pebble.contains("FGATE_PEBBLE_DNS"), "{pebble}");
+            assert!(
+                skip_notice(
+                    Job::Pebble,
+                    &Env {
+                        has_pebble: true,
+                        ..env.clone()
+                    }
+                )
+                .is_none()
+            );
+        } else {
+            assert!(pebble.contains("Unix"), "{pebble}");
+        }
+        // Pending jobs skip with the waiting work package and setup named.
         let smoke = skip_notice(Job::OpenwrtSmoke, &env).expect("openwrt-smoke skips");
         assert!(smoke.contains("WP-92"), "{smoke}");
         assert!(smoke.contains("Docker"), "{smoke}");
+    }
+
+    #[test]
+    fn matrix_rejects_invalid_variant_and_conflicting_flags() {
+        for (args, expected) in [
+            (&["--variant", "missing"][..], "unknown build variant"),
+            (&["--json", "--variant", "minimal"][..], "usage:"),
+        ] {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            let error = run_matrix(&repo_root(), &args).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
     }
 
     #[test]
@@ -206,7 +227,16 @@ mod tests {
         // through `cargo xtask ci <job>` so CI is locally reproducible.
         let text =
             std::fs::read_to_string(repo_root().join(".github/workflows/ci.yml")).expect("ci.yml");
-        for job in ["fmt", "clippy", "test", "modules-check", "supply-chain"] {
+        for job in [
+            "fmt",
+            "clippy",
+            "test",
+            "modules-check",
+            "supply-chain",
+            "matrix --json",
+            "matrix --variant",
+            "each-feature",
+        ] {
             let expected = format!("cargo run --locked -p xtask -- ci {job}");
             assert!(
                 text.contains(&expected),

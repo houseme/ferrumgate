@@ -1,7 +1,7 @@
 //! The build-matrix expansion for WP-91: six builds × representative language
 //! tiers, one flag per optional feature, and the release cross-compilation
 //! targets — all derived from `features.toml` here, never hand-written in the
-//! YAML (WP-91 §3.3「特性矩阵的展开」/ §8). The workflow later reads the
+//! YAML (WP-91 §3.3「特性矩阵的展开」/ §8). The workflow reads the
 //! expansion via `cargo xtask ci matrix --json` + `fromJSON`.
 
 use serde::Serialize;
@@ -79,9 +79,18 @@ pub fn variants(manifest: &Manifest, implemented: &[String]) -> anyhow::Result<V
         if tier.feature == default_tier.feature {
             continue;
         }
+        let resolved = resolve::resolve(
+            manifest,
+            &ResolveOptions {
+                modules: Some(implemented.join(",")),
+                lang: Some(tier.id.clone()),
+                ..ResolveOptions::default()
+            },
+            implemented,
+        )?;
         variants.push(BuildVariant {
             id: format!("default-{}", tier.id),
-            cargo_args: vec!["--features".to_string(), tier.feature.clone()],
+            cargo_args: resolved.cargo_args,
             run_tests: false,
             lang: tier.id.clone(),
         });
@@ -130,44 +139,19 @@ pub fn each_feature_flags(implemented: &[String]) -> Vec<String> {
     implemented.iter().map(|id| format!("mod-{id}")).collect()
 }
 
-/// The release target table (WP-91 §3.2 `cross_targets`). The triples are
-/// provisional until WP-92 picks `cargo-zigbuild` vs `cross` and finalizes
-/// gnu/musl per target; the ids come from `features.toml`, which is already
-/// the single source. `docker` is a container build, not a Rust triple.
+/// Uses the same target triples as release packaging while preserving the
+/// manifest order. The Docker target has no single Rust triple.
 pub fn cross_targets(manifest: &Manifest) -> anyhow::Result<Vec<CrossTarget>> {
-    const TRIPLES: &[(&str, &str)] = &[
-        ("linux-amd64", "x86_64-unknown-linux-musl"),
-        ("linux-arm64", "aarch64-unknown-linux-musl"),
-        ("linux-arm", "arm-unknown-linux-musleabihf"),
-        ("linux-mipsle", "mipsel-unknown-linux-musl"),
-        ("linux-mips", "mips-unknown-linux-musl"),
-        ("linux-riscv64", "riscv64gc-unknown-linux-musl"),
-        ("windows-amd64", "x86_64-pc-windows-msvc"),
-        ("darwin-amd64", "x86_64-apple-darwin"),
-        ("darwin-arm64", "aarch64-apple-darwin"),
-        ("freebsd-amd64", "x86_64-unknown-freebsd"),
-        ("fnos-x86", "x86_64-unknown-linux-gnu"),
-        ("fnos-arm", "aarch64-unknown-linux-gnu"),
-        ("openwrt-amd64", "x86_64-unknown-linux-musl"),
-        ("openwrt-arm64", "aarch64-unknown-linux-musl"),
-        ("openwrt-arm", "arm-unknown-linux-musleabihf"),
-        ("openwrt-mipsle", "mipsel-unknown-linux-musl"),
-        ("openwrt-mips", "mips-unknown-linux-musl"),
-        ("openwrt-riscv64", "riscv64gc-unknown-linux-musl"),
-    ];
     let mut targets = Vec::new();
     for id in manifest.target_ids() {
-        if id == "docker" {
+        let target = crate::package::targets::find_target(id)
+            .ok_or_else(|| anyhow::anyhow!("target `{id}` has no release target mapping"))?;
+        if target.triple.is_empty() {
             continue;
         }
-        let triple = TRIPLES
-            .iter()
-            .find(|(known, _)| *known == id)
-            .map(|(_, triple)| *triple)
-            .ok_or_else(|| anyhow::anyhow!("target `{id}` has no Rust triple mapping"))?;
         targets.push(CrossTarget {
             target: id.to_string(),
-            triple: triple.to_string(),
+            triple: target.triple.to_string(),
         });
     }
     Ok(targets)
@@ -295,13 +279,21 @@ mod tests {
             );
         }
 
-        // One extra check per non-default language tier.
-        assert_eq!(
-            by_id("default-cjk-en").cargo_args,
-            ["--features", "lang-cjk-en"]
-        );
-        assert_eq!(by_id("default-cjk-en").lang, "cjk-en");
-        assert_eq!(by_id("default-zh").cargo_args, ["--features", "lang-zh-cn"]);
+        // Each language build keeps the default modules and selects only its own tier.
+        for (id, feature) in [("cjk-en", "lang-cjk-en"), ("zh", "lang-zh-cn")] {
+            let variant = by_id(&format!("default-{id}"));
+            assert_eq!(variant.lang, id);
+            assert_eq!(
+                variant.cargo_args[..2],
+                ["--no-default-features", "--features"]
+            );
+            assert_eq!(mod_features(variant), each_feature_flags(&implemented));
+            let languages: Vec<_> = variant.cargo_args[2]
+                .split(',')
+                .filter(|flag| flag.starts_with("lang-"))
+                .collect();
+            assert_eq!(languages, [feature]);
+        }
     }
 
     #[test]
@@ -331,7 +323,11 @@ mod tests {
         let got: Vec<&str> = targets.iter().map(|t| t.target.as_str()).collect();
         assert_eq!(got, expected);
         assert_eq!(targets.len(), 18);
-        assert!(targets.iter().all(|t| !t.triple.is_empty()));
+        for target in &targets {
+            let release =
+                crate::package::targets::find_target(&target.target).expect("release target");
+            assert_eq!(target.triple, release.triple, "{}", target.target);
+        }
         assert!(
             targets
                 .iter()
