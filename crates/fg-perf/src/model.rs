@@ -18,6 +18,9 @@ pub mod limits {
 
     /// Upstream `SampleInterval`: sampling and evaluation cadence.
     pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+    /// Maximum time to wait for the macOS process sampling helper.
+    #[cfg(target_os = "macos")]
+    pub const PROCESS_READ_TIMEOUT: Duration = Duration::from_millis(500);
     /// Upstream `shortSlots`: 60 s / 5 s = samples in the short ring.
     pub const SHORT_SLOTS: usize = 12;
     /// 1-hour ring: one point per minute.

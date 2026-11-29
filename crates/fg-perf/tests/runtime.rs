@@ -22,7 +22,7 @@ use fg_perf::{
     AlertRule, BackendSnapshot, CmpOp, Deps, FileConfig, Level, Metric, Module, PerfService,
     PersistFn, ProcHandle, RawProc, SiteSnapshot, Window,
 };
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{RwLock, oneshot, watch};
 
 struct FakeSysstat {
     host: Mutex<HostStats>,
@@ -50,6 +50,96 @@ impl Sysstat for FakeSysstat {
     fn proc(&self) -> ProcStats {
         self.proc_stats.lock().unwrap().clone()
     }
+}
+
+#[tokio::test]
+async fn production_views_require_explicit_valid_config_and_read_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(dir.path()).unwrap();
+    let bus = EventBus::default();
+    assert!(
+        Module::configured(store.clone(), bus.clone())
+            .unwrap()
+            .is_none()
+    );
+
+    store.write_raw("perf", b"{\"unknown\":true}").unwrap();
+    assert!(Module::configured(store.clone(), bus.clone()).is_err());
+
+    store.save("perf", &FileConfig::default()).unwrap();
+    let module = Module::configured(store, bus).unwrap().unwrap();
+    let admin = module.mount_admin(fg_admin::ApiRouter::default()).finish();
+    let paths = admin.document()["paths"].as_object().unwrap();
+    for path in [
+        "overview",
+        "sites",
+        "processes",
+        "rules",
+        "alerts",
+        "metrics",
+    ] {
+        let operations = paths[&format!("/api/perf/{path}")].as_object().unwrap();
+        assert_eq!(operations.len(), 1);
+        assert_eq!(operations["get"]["x-required-scope"], "perf:read");
+    }
+}
+
+#[tokio::test]
+async fn module_run_drains_while_the_sampler_is_blocked() {
+    struct WaitingStats {
+        started: Mutex<Option<oneshot::Sender<()>>>,
+        release: Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl Sysstat for WaitingStats {
+        fn host(&self) -> HostStats {
+            self.started
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(())
+                .unwrap();
+            let _ = self.release.lock().unwrap().take().unwrap().blocking_recv();
+            HostStats::default()
+        }
+
+        fn proc(&self) -> ProcStats {
+            ProcStats::default()
+        }
+    }
+
+    let (started, observed) = oneshot::channel();
+    let (release, waiting) = oneshot::channel();
+    let dir = tempfile::tempdir().unwrap();
+    let module = Module::new(
+        ConfigStore::open(dir.path()).unwrap(),
+        EventBus::default(),
+        Deps {
+            sysstat: Arc::new(WaitingStats {
+                started: Mutex::new(Some(started)),
+                release: Mutex::new(Some(waiting)),
+            }),
+            ..Deps::default()
+        },
+    )
+    .unwrap();
+    let service = module.service();
+    let (stop, drain) = watch::channel(false);
+    let task = tokio::spawn(module.run(drain));
+    tokio::time::timeout(Duration::from_secs(2), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send(true).unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(2), task).await;
+    let _ = release.send(());
+    stopped.unwrap().unwrap().unwrap();
+    assert!(
+        service.overview(Window::Min).series["procRss"]
+            .points
+            .is_empty()
+    );
 }
 
 #[tokio::test]

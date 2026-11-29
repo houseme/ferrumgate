@@ -9,14 +9,17 @@
 //! processes; the production reader keeps per-PID tick baselines for the
 //! Linux CPU percentage.
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::Instant;
 use std::{
     collections::BTreeMap,
     sync::Arc,
     time::{Duration, SystemTime},
 };
 #[cfg(target_os = "linux")]
-use std::{fs, sync::Mutex, time::Instant};
+use std::{fs, sync::Mutex};
 
+use fg_core::sysstat::{HostStats, ProcStats, Procfs, Sysstat};
 use serde::Serialize;
 
 use crate::model::limits;
@@ -157,12 +160,46 @@ pub fn sys_reader() -> RawReader {
     }
 }
 
+/// Uses the same process reader for the current PID as for managed programs.
+pub(crate) fn self_stats() -> Arc<dyn Sysstat> {
+    Arc::new(SelfStats {
+        reader: sys_reader(),
+        process: ProcHandle {
+            key: String::new(),
+            name: String::new(),
+            pid: Some(std::process::id()),
+        },
+    })
+}
+
+struct SelfStats {
+    reader: RawReader,
+    process: ProcHandle,
+}
+
+impl Sysstat for SelfStats {
+    fn host(&self) -> HostStats {
+        Procfs.host()
+    }
+
+    fn proc(&self) -> ProcStats {
+        let raw = (self.reader)(&self.process);
+        ProcStats {
+            cpu_percent: raw.cpu_percent,
+            rss_bytes: raw.rss_bytes.unwrap_or_default(),
+            ..ProcStats::default()
+        }
+    }
+}
+
 /// Linux `/proc/<pid>` reading: utime+stime deltas against the previous
 /// sample give the CPU percentage; statm gives the resident set.
 #[cfg(target_os = "linux")]
 fn linux_reader() -> RawReader {
     // baselines: pid → (total ticks, monotonic sample instant)
     let baselines: Mutex<BTreeMap<u32, (u64, Instant)>> = Mutex::new(BTreeMap::new());
+    let page_size = rustix::param::page_size() as u64;
+    let clock_ticks_per_second = rustix::param::clock_ticks_per_second() as f64;
     Arc::new(move |handle: &ProcHandle| {
         let Some(pid) = handle.pid else {
             return RawProc::default();
@@ -175,7 +212,8 @@ fn linux_reader() -> RawReader {
                     .nth(1)
                     .and_then(|pages| pages.parse::<u64>().ok())
             })
-            .map(|pages| pages * 4096);
+            .filter(|_| page_size > 0)
+            .and_then(|pages| pages.checked_mul(page_size));
         let ticks = fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
             .and_then(|stat| cpu_ticks(&stat));
@@ -184,7 +222,8 @@ fn linux_reader() -> RawReader {
         let cpu_percent = match (ticks, baselines.get(&pid).copied()) {
             (Some(total), Some((previous, at))) if total >= previous => {
                 let elapsed = now.duration_since(at).as_secs_f64();
-                (elapsed > 0.0).then(|| (total - previous) as f64 / USER_HZ / elapsed * 100.0)
+                (elapsed > 0.0 && clock_ticks_per_second > 0.0)
+                    .then(|| (total - previous) as f64 / clock_ticks_per_second / elapsed * 100.0)
             }
             _ => None, // first sighting or counter reset: no percentage yet
         };
@@ -200,11 +239,6 @@ fn linux_reader() -> RawReader {
     })
 }
 
-/// Linux USER_HZ; effectively every build ships CONFIG_HZ=100/250/1000
-/// exported to userspace as 100 via AT_CLKTCK — good enough for a panel.
-#[cfg(target_os = "linux")]
-const USER_HZ: f64 = 100.0;
-
 /// Field 14 (utime) and 15 (stime), 1-based, counted after the
 /// parenthesized command (which may contain spaces).
 #[cfg(target_os = "linux")]
@@ -219,20 +253,43 @@ fn cpu_ticks(stat: &str) -> Option<u64> {
 /// macOS `ps` reading: `%cpu` is provided directly, `rss` is kilobytes.
 #[cfg(target_os = "macos")]
 fn ps_reader() -> RawReader {
+    use std::process::{Command, Stdio};
+
     Arc::new(|handle: &ProcHandle| {
         let Some(pid) = handle.pid else {
             return RawProc::default();
         };
-        let output = std::process::Command::new("ps")
+        let child = Command::new("/bin/ps")
             .args(["-p", &pid.to_string(), "-o", "%cpu=,rss="])
-            .output();
-        let Ok(output) = output else {
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
             return RawProc::default();
         };
-        if !output.status.success() {
-            return RawProc::default();
+        let deadline = Instant::now() + limits::PROCESS_READ_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    // The fixed arguments produce one short row; the child has exited.
+                    return child.wait_with_output().map_or_else(
+                        |_| RawProc::default(),
+                        |output| parse_ps_output(&String::from_utf8_lossy(&output.stdout)),
+                    );
+                }
+                Ok(Some(_)) => return RawProc::default(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return RawProc::default();
+                }
+            }
         }
-        parse_ps_output(&String::from_utf8_lossy(&output.stdout))
     })
 }
 
@@ -240,7 +297,10 @@ fn ps_reader() -> RawReader {
 #[cfg(any(target_os = "macos", test))]
 fn parse_ps_output(text: &str) -> RawProc {
     let mut fields = text.split_whitespace();
-    let cpu_percent = fields.next().and_then(|cpu| cpu.parse::<f64>().ok());
+    let cpu_percent = fields
+        .next()
+        .and_then(|cpu| cpu.parse::<f64>().ok())
+        .filter(|cpu| cpu.is_finite() && *cpu >= 0.0);
     let rss_bytes = fields
         .next()
         .and_then(|kb| kb.parse::<u64>().ok())

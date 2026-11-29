@@ -273,8 +273,11 @@ impl PerfService {
     pub async fn sample_once(&self) -> Vec<AlertEvent> {
         let rules = self.config.read().await.rules.clone();
         let deps = self.deps.clone();
-        let gathered = tokio::task::spawn_blocking(move || gather_raw(&deps)).await;
-        let Ok(raw) = gathered else {
+        // Dropping the wait on drain also aborts a sampler still queued for
+        // a blocking worker. A started platform probe can finish its bounded read.
+        let mut sampler = tokio::task::JoinSet::new();
+        sampler.spawn_blocking(move || gather_raw(&deps));
+        let Some(Ok(raw)) = sampler.join_next().await else {
             tracing::warn!("perf sampling task aborted");
             return Vec::new();
         };
@@ -479,7 +482,11 @@ impl PerfService {
                 biased;
                 _ = wait_drain(&mut drain) => break,
                 _ = ticker.tick() => {
-                    self.sample_once().await;
+                    tokio::select! {
+                        biased;
+                        _ = wait_drain(&mut drain) => break,
+                        _ = self.sample_once() => {}
+                    }
                 }
             }
         }

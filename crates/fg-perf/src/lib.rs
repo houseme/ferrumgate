@@ -9,7 +9,7 @@
 //!
 //! ```ignore
 //! let module = fg_perf::Module::new(store, events, fg_perf::Deps { .. })?;
-//! let router = module.mount(router);       // 挂到管理路由（/api/perf/…）
+//! let router = module.mount_admin(router); // 挂到受保护的管理路由（/api/perf/…）
 //! let service = module.service();          // 供指标导出与站点改名回调
 //! registry.spawn(module, drain);           // Module::run 每 5 秒采样并评估
 //! ```
@@ -79,7 +79,7 @@ impl Module {
     /// Loads `perf.json` (missing file → empty rule list), normalizes it,
     /// logs any validation problems so the UI can repair them, and prepares
     /// [`PerfService`] and the management routes.
-    pub fn new(store: Arc<ConfigStore>, events: EventBus, mut deps: Deps) -> Result<Self> {
+    pub fn new(store: Arc<ConfigStore>, events: EventBus, deps: Deps) -> Result<Self> {
         let config = match store.load::<FileConfig>(CONFIG_NAME)? {
             Loaded::Found(config) => normalize(config),
             Loaded::Missing => FileConfig::default(),
@@ -91,6 +91,35 @@ impl Module {
                 "perf.json has a problem; fix it in the management UI"
             );
         }
+        Ok(Self::from_config(store, events, deps, config))
+    }
+
+    /// Prepares production sampling when `perf.json` exists. Unavailable
+    /// platform metrics remain unset.
+    pub fn configured(store: Arc<ConfigStore>, events: EventBus) -> Result<Option<Self>> {
+        let Loaded::Found(config) = store.load::<FileConfig>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+        let config = normalize(config);
+        let problems = validate(&config);
+        anyhow::ensure!(
+            problems.is_empty(),
+            "invalid perf.json ({} validation problems)",
+            problems.len()
+        );
+        let deps = Deps {
+            sysstat: procs::self_stats(),
+            ..Deps::default()
+        };
+        Ok(Some(Self::from_config(store, events, deps, config)))
+    }
+
+    fn from_config(
+        store: Arc<ConfigStore>,
+        events: EventBus,
+        mut deps: Deps,
+        config: FileConfig,
+    ) -> Self {
         if deps.config_mount.is_none() {
             deps.config_mount = Some(store.dir().to_path_buf());
         }
@@ -107,12 +136,18 @@ impl Module {
         let state = Arc::new(RoutesState {
             service: Arc::clone(&service),
         });
-        Ok(Self { service, state })
+        Self { service, state }
     }
 
     /// Mounts the management routes (`/api/perf/…`) onto `router`.
     pub fn mount(&self, router: axum::Router) -> axum::Router {
         routes::mount(router, Arc::clone(&self.state))
+    }
+
+    /// Mounts the production performance views through the shared management
+    /// authorization, audit and OpenAPI pipeline.
+    pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
+        routes::mount_admin(router, Arc::clone(&self.state))
     }
 
     /// Handle to the underlying [`PerfService`] (for Prometheus scrapes,

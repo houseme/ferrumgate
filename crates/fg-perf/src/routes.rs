@@ -31,10 +31,11 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, rejection::PathRejection},
-    http::{HeaderValue, StatusCode, Uri, header::CONTENT_TYPE},
+    http::{HeaderValue, Method, StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use fg_admin::{ApiRouter, StreamPolicy};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -144,6 +145,54 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
         .route(
             "/api/perf/metrics",
             get(move || async move { metrics_view(metrics_state).await }),
+        )
+}
+
+/// Registers the production read views with scopes, audit and OpenAPI.
+pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
+    let overview = Arc::clone(&state);
+    let sites = Arc::clone(&state);
+    let processes = Arc::clone(&state);
+    let rules = Arc::clone(&state);
+    let alerts = Arc::clone(&state);
+    router
+        .route(
+            Method::GET,
+            "/api/perf/overview",
+            "Read performance history",
+            move |uri: Uri| overview_view(overview, uri),
+        )
+        .route(
+            Method::GET,
+            "/api/perf/sites",
+            "Read site performance",
+            move || sites_view(sites),
+        )
+        .route(
+            Method::GET,
+            "/api/perf/processes",
+            "Read managed process performance",
+            move |uri: Uri| processes_view(processes, uri),
+        )
+        .route(
+            Method::GET,
+            "/api/perf/rules",
+            "List performance alert rules",
+            move || rules_list(rules),
+        )
+        .route(
+            Method::GET,
+            "/api/perf/alerts",
+            "List active performance alerts",
+            move || alerts_view(alerts),
+        )
+        // Only fixed and aggregated numbers are emitted by the sampler.
+        .stream_route(
+            Method::GET,
+            "/api/perf/metrics",
+            "Read performance alert counters",
+            StreamPolicy::ReadOnlySafe,
+            move || metrics_view(state),
         )
 }
 
