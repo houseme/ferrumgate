@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::Router;
 use axum::extract::Path;
@@ -19,7 +20,7 @@ use hyper::{StatusCode, header::CONTENT_TYPE};
 use serde_json::{Value, json};
 
 use crate::certs::model::Settings as ModelSettings;
-use crate::certs::model::{Cert, CertSource};
+use crate::certs::model::{Cert, CertSource, FileConfig};
 use crate::certs::{SslState, validate};
 
 pub struct CertsRoutesState {
@@ -75,16 +76,31 @@ fn error(status: StatusCode, message: &str) -> hyper::Response<axum::body::Body>
     reply(status, json!({ "error": message }))
 }
 
-/// View projection: masked secrets + read-only display fields.
-fn view_cert(cert: &Cert) -> Value {
-    let now = std::time::SystemTime::now();
+/// The certificate collection view masks stored PEM and exposes only
+/// known public fields of the untyped ACME configuration.
+pub fn list_view(config: &FileConfig, now: SystemTime) -> Value {
+    let mut settings = config.settings.clone();
+    validate::normalize_settings(&mut settings);
+    let certs: Vec<_> = config
+        .certs
+        .iter()
+        .map(|cert| view_cert(cert, &settings, now))
+        .collect();
+    json!({"certs": certs})
+}
+
+fn view_cert(cert: &Cert, settings: &ModelSettings, now: SystemTime) -> Value {
     let info = crate::certs::info::CertInfo::parse(&cert.cert_pem).ok();
     let not_after = info.as_ref().and_then(|info| info.not_after);
     let issuer = info
         .as_ref()
         .map(|info| info.issuer.clone())
         .unwrap_or_default();
-    let domains = info.map(|info| info.dns_names).unwrap_or_default();
+    let mut domains = Vec::new();
+    if let Some(info) = info {
+        domains = info.dns_names;
+        domains.extend(info.ip_addresses.iter().map(ToString::to_string));
+    }
     let masked = |pem: &str| {
         if pem.is_empty() {
             Value::String(String::new())
@@ -98,7 +114,7 @@ fn view_cert(cert: &Cert) -> Value {
         "group": cert.group,
         "enable": cert.enable,
         "source": cert.source,
-        "acme": cert.acme,
+        "acme": acme_view(cert),
         "certFile": cert.cert_file,
         "keyFile": cert.key_file,
         "fnosDomain": cert.fnos_domain,
@@ -111,13 +127,24 @@ fn view_cert(cert: &Cert) -> Value {
         "daysRemaining": not_after
             .and_then(|t| t.duration_since(now).ok())
             .map(|left| left.as_secs() / 86_400),
-        "needsRenewal": crate::certs::needs_renewal(cert, &state_settings(cert), now),
+        "needsRenewal": cert.source == CertSource::Acme
+            && crate::certs::needs_renewal(cert, settings, now),
         "updatedAt": cert.updated_at.map(humantime),
     })
 }
 
-fn state_settings(_cert: &Cert) -> ModelSettings {
-    ModelSettings::default()
+fn acme_view(cert: &Cert) -> serde_json::Map<String, Value> {
+    let mut view = serde_json::Map::new();
+    for field in ["ca", "challenge", "email", "keyType", "profile", "provider"] {
+        if let Some(value) = cert.acme.get(field).and_then(Value::as_str) {
+            view.insert(field.to_owned(), Value::String(value.to_owned()));
+        }
+    }
+    if let Some(domains) = cert.acme.get("domains").and_then(Value::as_array) {
+        let domains: Vec<_> = domains.iter().filter_map(Value::as_str).collect();
+        view.insert("domains".to_owned(), json!(domains));
+    }
+    view
 }
 
 fn humantime(time: std::time::SystemTime) -> String {
@@ -213,10 +240,7 @@ use axum::body::Bytes;
 
 async fn certs_list(state: Arc<CertsRoutesState>) -> hyper::Response<axum::body::Body> {
     let config = read_config(&state.config_dir);
-    reply(
-        StatusCode::OK,
-        json!({ "certs": config.certs.iter().map(view_cert).collect::<Vec<_>>() }),
-    )
+    reply(StatusCode::OK, list_view(&config, SystemTime::now()))
 }
 
 async fn certs_create(
