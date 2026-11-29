@@ -45,7 +45,7 @@ use crate::model::limits;
 use anyhow::{Context, Result};
 use fg_config::{ConfigStore, Loaded};
 use fg_core::events::{Event, EventBus, Subscription};
-use tokio::sync::{Notify, RwLock, watch};
+use tokio::sync::{Notify, RwLock, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 pub use channels::Message;
@@ -341,6 +341,18 @@ impl Dispatcher {
         let mut attempt = 1u32;
         let last_error: String;
         loop {
+            if !channel_enabled(&*self.config.read().await, &channel.key) {
+                let completed = attempt - 1;
+                self.record(
+                    &mut self.lock(),
+                    &channel.key,
+                    event_name,
+                    Outcome::Dropped(completed),
+                    completed,
+                    Some("渠道已删除或停用".to_owned()),
+                );
+                return;
+            }
             match self.send_channel(&channel, &message, &effective).await {
                 Ok(()) => {
                     let had_backlog = self.lock().pending.has_backlog(&channel.key);
@@ -382,7 +394,19 @@ impl Dispatcher {
             }
         }
         // Retries exhausted (or shut down mid-retry): pending or dropped.
+        let config = self.config.read().await;
         let mut state = self.lock();
+        if !channel_enabled(&config, &channel.key) {
+            self.record(
+                &mut state,
+                &channel.key,
+                event_name,
+                Outcome::Dropped(attempt),
+                attempt,
+                Some("渠道已删除或停用".to_owned()),
+            );
+            return;
+        }
         if !pending_on {
             self.record(
                 &mut state,
@@ -434,7 +458,7 @@ impl Dispatcher {
         if self.root.is_cancelled() || self.outbound_restricted() {
             return;
         }
-        let config = self.config.read().await.clone();
+        let config = self.config.read().await;
         let retention =
             Duration::from_secs(u64::from(config.settings.effective_pending_hours()) * 3600);
         let now = SystemTime::now();
@@ -496,6 +520,7 @@ impl Dispatcher {
             }
             state.pending.channel_keys()
         };
+        drop(config);
         // Phase 2 (unlocked sends): per channel, earliest first, stop on
         // the first failure (the next attempt waits doubled).
         for key in keys {
@@ -515,13 +540,14 @@ impl Dispatcher {
                     break;
                 };
                 let Some((channel, effective)) = ({
-                    let found = config
+                    let live = self.config.read().await;
+                    let found = live
                         .channels
                         .iter()
                         .find(|channel| channel.key == key && channel.enable)
                         .cloned();
                     found.map(|channel| {
-                        let effective = self.effective_proxy(&config.settings, &channel);
+                        let effective = self.effective_proxy(&live.settings, &channel);
                         (channel, effective)
                     })
                 }) else {
@@ -645,18 +671,31 @@ impl Dispatcher {
     /// Drops one channel's backlog (its channel was deleted or disabled);
     /// returns how many messages were given up.
     pub fn drop_channel_backlog(&self, key: &str) -> usize {
+        self.drop_channels_backlog([key])
+    }
+
+    pub(crate) fn drop_channels_backlog<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> usize {
+        let mut keys = keys.into_iter().peekable();
+        if keys.peek().is_none() {
+            return 0;
+        }
         let mut state = self.lock();
-        let dropped = state.pending.drop_channel(key);
-        let count = dropped.len();
-        for message in dropped {
-            self.record(
-                &mut state,
-                key,
-                &message.event,
-                Outcome::Dropped(0),
-                0,
-                Some("渠道已删除或停用".to_owned()),
-            );
+        let mut count = 0;
+        for key in keys {
+            for message in state.pending.drop_channel(key) {
+                count += 1;
+                self.record(
+                    &mut state,
+                    key,
+                    &message.event,
+                    Outcome::Dropped(0),
+                    0,
+                    Some("渠道已删除或停用".to_owned()),
+                );
+            }
         }
         if count > 0 {
             self.persist_pending(&state);
@@ -711,6 +750,13 @@ impl Dispatcher {
 /// Builds the message for one event before the rule template renders the
 /// body: translated title (with the server-name prefix), translated
 /// message text and the event variables.
+fn channel_enabled(config: &FileConfig, key: &str) -> bool {
+    config
+        .channels
+        .iter()
+        .any(|channel| channel.key == key && channel.enable)
+}
+
 fn build_message(event: &Event, settings: &Settings, lang: &str) -> Message {
     let info = event.kind.info();
     let mut title = fg_i18n::tr(lang, info.title_key);
@@ -844,10 +890,51 @@ impl Module {
         let pending_path = notify_dir.join(model::limits::PENDING_FILE_NAME);
         let dispatcher = Dispatcher::new(Arc::clone(&config), pending_path, deps);
         let persist_store = Arc::clone(&store);
-        let persist: PersistFn = Arc::new(move |config: &FileConfig| {
+        let persist: PersistFn = Arc::new(move |current, candidate| {
+            let raw = persist_store.load_raw(CONFIG_NAME)?;
+            let disk: FileConfig = match raw.as_deref() {
+                Some(bytes) => match serde_json::from_slice(bytes) {
+                    Ok(disk) => disk,
+                    Err(_) => return Ok(false),
+                },
+                None => FileConfig::default(),
+            };
+            if normalize(disk.clone()) != *current {
+                return Ok(false);
+            }
+            let mut disk = disk;
+            if candidate.channels != current.channels {
+                // An activation edit leaves other stored fields untouched,
+                // including their original spelling and defaults.
+                let enable_only =
+                    current.channels.len() == candidate.channels.len()
+                        && current.channels.iter().zip(&candidate.channels).all(
+                            |(before, after)| {
+                                if before == after {
+                                    return true;
+                                }
+                                let mut enabled = before.clone();
+                                enabled.enable = after.enable;
+                                &enabled == after
+                            },
+                        );
+                if enable_only {
+                    for (saved, candidate) in disk.channels.iter_mut().zip(&candidate.channels) {
+                        saved.enable = candidate.enable;
+                    }
+                } else {
+                    disk.channels.clone_from(&candidate.channels);
+                }
+            }
+            if candidate.rules != current.rules {
+                disk.rules.clone_from(&candidate.rules);
+            }
+            if candidate.settings != current.settings {
+                disk.settings.clone_from(&candidate.settings);
+            }
             persist_store
-                .save(CONFIG_NAME, config)
-                .map(|_| ())
+                .save_if_unchanged(CONFIG_NAME, raw.as_deref(), &disk)
+                .map(|saved| saved.is_some())
                 .with_context(|| format!("save {CONFIG_NAME}.json"))
         });
         let on_change_dispatcher = Arc::clone(&dispatcher);
@@ -858,6 +945,7 @@ impl Module {
         });
         let state = Arc::new(RoutesState {
             config: Arc::clone(&config),
+            writer: Arc::new(Semaphore::new(1)),
             persist,
             on_change,
             dispatcher: Arc::clone(&dispatcher),

@@ -1,8 +1,7 @@
 //! Notify management routes (WP-68 §4): the channel and rule collections,
 //! test-send, the event-type catalog, recent deliveries, the pending queue
-//! and the settings, served with plain axum while mirroring the fg-admin
-//! `Collection<T>` contract (JSON shapes, status codes, key handling) —
-//! the module cannot depend on fg-admin.
+//! and the settings. The rule collection and diagnostic operations are
+//! also registered on the authenticated management API.
 //!
 //! Endpoints (permission domain `notify`; upstream carries 32 operations
 //! for this path prefix including the 4 generic log endpoints
@@ -38,8 +37,8 @@
 //! | GET | `/api/notify/history` | — | `[{"at","event","channel","outcome","attempts","error"}]` |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
 //! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
-//! | GET | `/api/notify/settings` | — | normalized `Settings` |
-//! | PUT | `/api/notify/settings` | `Settings` | normalized `Settings` |
+//! | GET | `/api/notify/settings` | — | normalized `Settings` (custom proxy masked) |
+//! | PUT | `/api/notify/settings` | `Settings` (masked custom proxy keeps the stored URL) | normalized `Settings` (custom proxy masked) |
 //!
 //! Every mutation runs normalize → validate → apply → persist → on_change;
 //! validation problems are returned as `400` with the collected list
@@ -65,25 +64,26 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use fg_admin::ApiRouter;
+use fg_admin::{ApiJson, ApiRouter};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     Dispatcher,
-    model::{Channel, FileConfig, Rule, Settings, limits},
+    model::{Channel, FileConfig, Rule, Settings, SettingsProxy, limits},
     rfc3339,
-    validate::{merge_channel, normalize, validate},
+    validate::{SECRET_MASK, is_masked, merge_channel, normalize, validate},
 };
 
-/// Writes the whole [`FileConfig`] to `notify.json`.
-pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
+/// Persists a candidate against the live base. Returns false on a conflict.
+pub type PersistFn = Arc<dyn Fn(&FileConfig, &FileConfig) -> anyhow::Result<bool> + Send + Sync>;
 
 /// Shared state behind the notify management routes.
 pub struct RoutesState {
     /// The live desired snapshot (already normalized once loaded).
     pub config: Arc<RwLock<FileConfig>>,
+    pub writer: Arc<Semaphore>,
     pub persist: PersistFn,
     pub on_change: Arc<dyn Fn() + Send + Sync>,
     /// Answers history/pending reads and the test send.
@@ -258,17 +258,21 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
         )
         .route(
             "/api/notify/settings",
-            get(move || async move { settings_view(settings_get).await })
-                .put(move |body: Bytes| async move { settings_save(settings_put, body).await }),
+            get(move || settings_view(settings_get)).put(move |body: Bytes| async move {
+                match serde_json::from_slice::<Settings>(&body) {
+                    Ok(settings) => settings_save(settings_put, settings).await,
+                    Err(_) => decode_error(),
+                }
+            }),
         )
 }
 
-/// Exposes notification diagnostics and explicit test deliveries through the
-/// authenticated management API. Configuration is supplied in notify.json.
+/// Exposes channel activation, settings, rules, diagnostics and test deliveries.
 pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let (channels, rules) = (state.clone(), state.clone());
     let (history, pending) = (state.clone(), state.clone());
-    let (clear, settings) = (state.clone(), state.clone());
+    let clear = state.clone();
+    let (settings_get, settings_put) = (state.clone(), state.clone());
     router
         .route(
             Method::GET,
@@ -277,10 +281,119 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
             move || managed_channels_view(channels),
         )
         .route(
+            Method::PUT,
+            "/api/notify/channels/{key}/enable",
+            "Set notification channel enabled state",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    collection_enable(state, path, body, Which::Channels)
+                }
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/channels-enable",
+            "Set notification channels enabled state",
+            {
+                let state = state.clone();
+                move |body: Bytes| collection_batch_enable(state, body, Which::Channels)
+            },
+        )
+        .route(
             Method::GET,
             "/api/notify/rules",
             "List notification rules",
             move || collection_list(rules, Which::Rules),
+        )
+        .route(
+            Method::POST,
+            "/api/notify/rules",
+            "Create notification rule",
+            {
+                let state = state.clone();
+                move |body: Bytes| collection_create(state, body, Which::Rules)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/rules/{key}",
+            "Replace notification rule",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    collection_replace(state, path, body, Which::Rules)
+                }
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/notify/rules/{key}",
+            "Delete notification rule",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>| {
+                    collection_delete(state, path, Which::Rules)
+                }
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/notify/rules/{key}/copy",
+            "Copy notification rule",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    collection_copy(state, path, body, Which::Rules)
+                }
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/rules/{key}/enable",
+            "Set notification rule enabled state",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    collection_enable(state, path, body, Which::Rules)
+                }
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/rules-order",
+            "Reorder notification rules",
+            {
+                let state = state.clone();
+                move |body: Bytes| collection_order(state, body, Which::Rules)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/rules-enable",
+            "Set notification rules enabled state",
+            {
+                let state = state.clone();
+                move |body: Bytes| collection_batch_enable(state, body, Which::Rules)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/rules-group",
+            "Set notification rule group",
+            {
+                let state = state.clone();
+                move |body: Bytes| collection_group(state, body, Which::Rules)
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/notify/rules-delete",
+            "Delete notification rules",
+            {
+                let state = state.clone();
+                move |body: Bytes| collection_batch_delete(state, body, Which::Rules)
+            },
         )
         .route(
             Method::GET,
@@ -310,7 +423,13 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
             Method::GET,
             "/api/notify/settings",
             "Read notification settings",
-            move || managed_settings_view(settings),
+            move || settings_view(settings_get),
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/settings",
+            "Replace notification settings",
+            move |ApiJson(settings): ApiJson<Settings>| settings_save(settings_put, settings),
         )
         .route(
             Method::POST,
@@ -382,35 +501,76 @@ impl IntoResponse for Failure {
 
 type Change<T> = Result<(T, bool), Failure>;
 
-/// Serializes writers, applies the change to a candidate, persists the
-/// normalized candidate before publishing it, and notifies afterwards
-/// (the fg-admin `Collection::change` commit order: a failed write leaves
-/// the desired state untouched).
+/// The blocking job owns the write permit through persistence and publication.
+/// Dispatcher reads can continue while the candidate is being saved.
 #[allow(clippy::result_large_err)]
-async fn mutate<T>(
-    state: &RoutesState,
+async fn mutate<T: Send + 'static>(
+    state: &Arc<RoutesState>,
     change: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
 ) -> Result<T, Response> {
-    let mut guard = state.config.write().await;
-    let mut candidate = guard.clone();
-    let (value, changed) = change(&mut candidate).map_err(Response::from)?;
-    if changed {
-        let persist = state.persist.clone();
-        let saved = candidate.clone();
-        tokio::task::spawn_blocking(move || persist(&saved))
-            .await
-            .map_err(|_| internal())?
-            .map_err(|error| {
-                tracing::warn!(%error, "persisting notify.json failed");
-                internal()
-            })?;
-        *guard = candidate;
-        drop(guard);
+    let permit = state.writer.clone().try_acquire_owned().map_err(|_| {
+        Failure::Api(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "notification configuration is busy".into(),
+        )
+        .into_response()
+    })?;
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let current = state.config.blocking_read();
+        let mut candidate = current.clone();
+        let (value, changed) = change(&mut candidate)?;
+        if !changed || candidate == *current {
+            return Ok(value);
+        }
+        let committed = (state.persist)(&current, &candidate).map_err(|error| {
+            tracing::warn!(%error, "persisting notify.json failed");
+            Failure::Api(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "configuration operation failed".into(),
+            )
+        })?;
+        if !committed {
+            return Err(Failure::Api(
+                StatusCode::CONFLICT,
+                "notification configuration changed on disk".into(),
+            ));
+        }
+        let dropped = if current.channels != candidate.channels {
+            let enabled: HashMap<_, _> = candidate
+                .channels
+                .iter()
+                .map(|channel| (channel.key.as_str(), channel.enable))
+                .collect();
+            current
+                .channels
+                .iter()
+                .filter(|channel| {
+                    enabled
+                        .get(channel.key.as_str())
+                        .is_none_or(|next| channel.enable && !next)
+                })
+                .map(|channel| channel.key.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        drop(current);
+        // Deliveries check the live config before enqueuing. Holding the write
+        // guard here prevents a delivery from recreating a purged backlog.
+        let mut live = state.config.blocking_write();
+        state
+            .dispatcher
+            .drop_channels_backlog(dropped.iter().map(String::as_str));
+        *live = candidate;
+        drop(live);
         (state.on_change)();
-        return Ok(value);
-    }
-    drop(guard);
-    Ok(value)
+        Ok(value)
+    })
+    .await
+    .map_err(|_| internal())?
+    .map_err(Response::from)
 }
 
 fn internal() -> Response {
@@ -736,7 +896,6 @@ async fn collection_delete(
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key".into()).into();
     };
-    let deleted_key = key.clone();
     match mutate(&state, move |config| {
         let index = locate(config, which, &key)?;
         match which {
@@ -751,14 +910,7 @@ async fn collection_delete(
     })
     .await
     {
-        Ok(removed) => {
-            // A deleted channel also loses its pending backlog (with a
-            // failure record each).
-            if which == Which::Channels {
-                state.dispatcher.drop_channel_backlog(&deleted_key);
-            }
-            removed.into_response()
-        }
+        Ok(removed) => removed.into_response(),
         Err(response) => response,
     }
 }
@@ -823,7 +975,6 @@ async fn collection_enable(
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key".into()).into();
     };
-    let backlog_key = key.clone();
     match mutate(&state, move |config| {
         let index = locate(config, which, &key)?;
         let changed = *enable_of(which, config, index) != enable;
@@ -832,12 +983,7 @@ async fn collection_enable(
     })
     .await
     {
-        Ok(ok) => {
-            if which == Which::Channels && !enable {
-                state.dispatcher.drop_channel_backlog(&backlog_key);
-            }
-            ok.into_response()
-        }
+        Ok(ok) => ok.into_response(),
         Err(response) => response,
     }
 }
@@ -862,7 +1008,6 @@ async fn collection_batch_enable(state: Arc<RoutesState>, body: Bytes, which: Wh
         )
         .into();
     };
-    let keys_for_drop = keys.clone();
     match mutate(&state, move |config| {
         let indices = find_indices(&item_keys(config, which), &keys).ok_or_else(missing_item)?;
         let mut changed = 0;
@@ -876,14 +1021,7 @@ async fn collection_batch_enable(state: Arc<RoutesState>, body: Bytes, which: Wh
     })
     .await
     {
-        Ok(changed) => {
-            if which == Which::Channels && !enable {
-                for key in &keys_for_drop {
-                    state.dispatcher.drop_channel_backlog(key);
-                }
-            }
-            changed.into_response()
-        }
+        Ok(changed) => changed.into_response(),
         Err(response) => response,
     }
 }
@@ -991,7 +1129,6 @@ async fn collection_batch_delete(state: Arc<RoutesState>, body: Bytes, which: Wh
         )
         .into();
     };
-    let keys_for_drop = keys.clone();
     match mutate(&state, move |config| {
         // Every requested key must exist, mirroring the fg-admin batch
         // delete: no partial removals.
@@ -1003,14 +1140,7 @@ async fn collection_batch_delete(state: Arc<RoutesState>, body: Bytes, which: Wh
     })
     .await
     {
-        Ok(removed) => {
-            if which == Which::Channels {
-                for key in &keys_for_drop {
-                    state.dispatcher.drop_channel_backlog(key);
-                }
-            }
-            removed.into_response()
-        }
+        Ok(removed) => removed.into_response(),
         Err(response) => response,
     }
 }
@@ -1113,29 +1243,39 @@ async fn pending_clear_view(state: Arc<RoutesState>) -> Response {
 }
 
 async fn settings_view(state: Arc<RoutesState>) -> Response {
-    Json(state.config.read().await.settings.clone()).into_response()
+    Json(mask_settings(state.config.read().await.settings.clone())).into_response()
 }
 
-async fn managed_settings_view(state: Arc<RoutesState>) -> Response {
-    let mut settings = state.config.read().await.settings.clone();
-    if let crate::SettingsProxy::Custom(url) = &mut settings.proxy {
-        *url = crate::validate::SECRET_MASK.to_owned();
+fn mask_settings(mut settings: Settings) -> Settings {
+    if let SettingsProxy::Custom(url) = &mut settings.proxy {
+        SECRET_MASK.clone_into(url);
     }
-    Json(settings).into_response()
+    settings
 }
 
-/// Normalize → validate → persist → publish, echoing the settings; a
-/// no-op save echoes the settings without persisting.
-async fn settings_save(state: Arc<RoutesState>, body: Bytes) -> Response {
-    let Ok(settings) = serde_json::from_slice::<Settings>(&body) else {
-        return decode_error();
-    };
-    let current = state.config.read().await.settings.clone();
+/// Replaces settings and returns the same masked view as GET.
+async fn settings_save(state: Arc<RoutesState>, mut settings: Settings) -> Response {
     match mutate(&state, move |config| {
-        config.settings = settings;
+        if let (SettingsProxy::Custom(submitted), SettingsProxy::Custom(stored)) =
+            (&mut settings.proxy, &config.settings.proxy)
+            && is_masked(submitted)
+        {
+            submitted.clone_from(stored);
+        }
+        if settings.proxy != config.settings.proxy
+            && let SettingsProxy::Custom(url) = &settings.proxy
+            && !crate::proxy::parse_proxy(url)
+                .is_ok_and(|proxy| !proxy.host.is_empty() && proxy.port != 0)
+        {
+            return Err(Failure::Api(
+                StatusCode::BAD_REQUEST,
+                "invalid notification proxy URL".into(),
+            ));
+        }
+        let current = std::mem::replace(&mut config.settings, settings);
         settle(config)?;
         let changed = config.settings != current;
-        Ok((Json(config.settings.clone()), changed))
+        Ok((Json(mask_settings(config.settings.clone())), changed))
     })
     .await
     {
@@ -1183,6 +1323,86 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn channel_activation_preserves_configuration_and_drops_only_affected_backlog()
+    -> anyhow::Result<()> {
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(dir.path())?;
+        let fg_config::Loaded::Found(original) = ({
+            store.save(
+                "notify",
+                &json!({
+                    "channels": [
+                        {"key":"first","name":"  preserved  ","enable":true,"kind":"webhook",
+                         "config":{"url":"http://127.0.0.1:1/local-fixture","method":" post "}},
+                        {"key":"second","name":"other","enable":true,"kind":"webhook",
+                         "config":{"url":"http://127.0.0.1:1/other-fixture"}}
+                    ],
+                    "settings":{"serverName":"  local fixture  "}
+                }),
+            )?;
+            store.load::<FileConfig>("notify")?
+        }) else {
+            anyhow::bail!("missing fixture config");
+        };
+        store.enable_history(4, &[]);
+        let pending_path = dir.path().join("notify/pending.json");
+        std::fs::create_dir_all(pending_path.parent().expect("pending parent"))?;
+        let mut pending = crate::PendingQueue::default();
+        for key in ["first", "second"] {
+            assert!(
+                pending
+                    .push(
+                        key,
+                        crate::PendingMessage {
+                            enqueued_at: SystemTime::now(),
+                            event: "test.event".into(),
+                            title: "fixture title".into(),
+                            body: "fixture body".into(),
+                        },
+                    )
+                    .is_none()
+            );
+        }
+        pending.save(&pending_path)?;
+        let module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        let batch = |body| collection_batch_enable(module.state.clone(), body, Which::Channels);
+
+        let missing = batch(Bytes::from_static(
+            br#"{"keys":["first","missing"],"enable":false}"#,
+        ))
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(module.dispatcher.pending_total(), 2);
+        assert!(store.versions("notify")?.is_empty());
+
+        let disable = Bytes::from_static(br#"{"keys":["first"],"enable":false}"#);
+        assert_eq!(batch(disable.clone()).await.status(), StatusCode::OK);
+        assert_eq!(batch(disable).await.status(), StatusCode::OK);
+        assert_eq!(store.versions("notify")?.len(), 1);
+        let mut expected = original;
+        expected.channels[0].enable = false;
+        assert!(matches!(
+            store.load::<FileConfig>("notify")?,
+            fg_config::Loaded::Found(found) if found == expected
+        ));
+        let live = module.config();
+        assert!(!live.read().await.channels[0].enable);
+        assert!(live.read().await.channels[1].enable);
+        let reopened = crate::PendingQueue::load(&pending_path)?;
+        assert_eq!(reopened.backlog("first"), 0);
+        assert_eq!(reopened.backlog("second"), 1);
+        assert_eq!(module.dispatcher.history().len(), 1);
+        Ok(())
+    }
+
     /// A mounted router over an in-memory store, counting persist calls.
     struct Harness {
         addr: std::net::SocketAddr,
@@ -1195,14 +1415,15 @@ mod tests {
         let config = Arc::new(RwLock::new(FileConfig::default()));
         let dispatcher = Dispatcher::for_tests(config.clone());
         let count_persist = persists.clone();
-        let persist: PersistFn = Arc::new(move |config: &FileConfig| {
+        let persist: PersistFn = Arc::new(move |_, config| {
             serde_json::to_vec_pretty(config)?;
             count_persist.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(true)
         });
         let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let state = Arc::new(RoutesState {
             config,
+            writer: Arc::new(Semaphore::new(1)),
             persist,
             on_change,
             dispatcher: Arc::clone(&dispatcher),
@@ -1222,6 +1443,290 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn cancelling_a_rule_request_does_not_cancel_publication() -> anyhow::Result<()> {
+        use std::{sync::Condvar, sync::Mutex, time::Duration};
+        use tokio::{sync::Notify, time::timeout};
+
+        let config = Arc::new(RwLock::new(FileConfig::default()));
+        let dispatcher = Dispatcher::for_tests(config.clone());
+        let started = Arc::new(Notify::new());
+        let published = Arc::new(Notify::new());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let state = Arc::new(RoutesState {
+            config: config.clone(),
+            writer: Arc::new(Semaphore::new(1)),
+            persist: {
+                let started = started.clone();
+                let gate = gate.clone();
+                Arc::new(move |_, _| {
+                    started.notify_one();
+                    let (unblock, condition) = &*gate;
+                    let (released, _) = condition
+                        .wait_timeout_while(
+                            unblock.lock().unwrap(),
+                            Duration::from_secs(5),
+                            |released| !*released,
+                        )
+                        .unwrap();
+                    anyhow::ensure!(*released, "writer was not released by the fixture");
+                    Ok(true)
+                })
+            },
+            on_change: {
+                let published = published.clone();
+                Arc::new(move || published.notify_one())
+            },
+            dispatcher,
+        });
+        let request = tokio::spawn({
+            let state = state.clone();
+            async move {
+                mutate(&state, |config| {
+                    config.rules.push(Rule {
+                        key: "cancelled-request".into(),
+                        ..Rule::default()
+                    });
+                    Ok(((), true))
+                })
+                .await
+            }
+        });
+        timeout(Duration::from_secs(5), started.notified()).await?;
+        assert!(
+            timeout(Duration::from_secs(1), config.read())
+                .await?
+                .rules
+                .is_empty()
+        );
+        let busy = mutate(&state, |_| Ok(((), false))).await.unwrap_err();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_one();
+        timeout(Duration::from_secs(5), published.notified()).await?;
+        assert_eq!(config.read().await.rules[0].key, "cancelled-request");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rule_save_preserves_unrelated_disk_values_and_rejects_conflicts() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let original = json!({
+            "channels": [{
+                "key":"fixture",
+                "name":"  fixture whitespace  ",
+                "kind":"webhook",
+                "config":{"url":"http://127.0.0.1:1/notify"}
+            }],
+            "rules": [{
+                "key":"rule",
+                "name":"notification",
+                "channels":["fixture"],
+                "events":["upstream.down"]
+            }],
+            "settings":{"serverName":"  fixture server  "}
+        });
+        store.save("notify", &original)?;
+        store.enable_history(4, &[]);
+        let module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+
+        let set_group = |config: &mut FileConfig| {
+            "on-call".clone_into(&mut config.rules[0].group);
+            Ok(((), true))
+        };
+        assert!(mutate(&module.state, set_group).await.is_ok());
+        let fg_config::Loaded::Found(mut saved) = store.load::<FileConfig>("notify")? else {
+            anyhow::bail!("notify settings missing");
+        };
+        assert_eq!(saved.channels[0].name, "  fixture whitespace  ");
+        assert_eq!(saved.settings.server_name, "  fixture server  ");
+        assert_eq!(saved.rules[0].group, "on-call");
+        assert_eq!(store.versions("notify")?.len(), 1);
+
+        saved.rules[0].enable = !saved.rules[0].enable;
+        store.save("notify", &saved)?;
+        let active = module.config().read().await.rules[0].clone();
+        let conflict = mutate(&module.state, |config| {
+            config.rules.clear();
+            Ok(((), true))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(module.config().read().await.rules, vec![active]);
+        let reloaded = store.load::<FileConfig>("notify")?;
+        assert!(matches!(reloaded, fg_config::Loaded::Found(reread) if reread == saved));
+        assert_eq!(store.versions("notify")?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_settings_writes_masked_cas_and_preserve_collections() -> anyhow::Result<()> {
+        use fg_admin::Principal;
+
+        const PATH: &str = "/api/notify/settings";
+        const CUSTOM_PROXY: &str = "http://fixture:local-test-password@127.0.0.1:3128";
+        const CHANGED_PROXY: &str = "socks5://fixture:rotated-test-password@127.0.0.1:1080";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let original = json!({
+            "channels": [{
+                "key":"fixture",
+                "name":"  channel whitespace  ",
+                "kind":"webhook",
+                "config":{"url":"http://127.0.0.1:1/notify"}
+            }],
+            "rules": [{
+                "key":"rule",
+                "name":"  rule whitespace  ",
+                "channels":["fixture"],
+                "events":["upstream.down"]
+            }],
+            "settings":{"proxy":{"custom":CUSTOM_PROXY}}
+        });
+        store.save("notify", &original)?;
+        store.enable_history(4, &[]);
+        let module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        let app = module
+            .mount_admin(ApiRouter::new(|headers| {
+                let scope = match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => "notify:read",
+                    "writer" => "notify:write",
+                    _ => return None,
+                };
+                Some(Principal::Token {
+                    scopes: vec![scope.into()],
+                })
+            }))
+            .finish()
+            .router;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let request = |method, identity, body| send_request(addr, method, PATH, identity, body);
+
+        let (status, mut settings) = request("GET", "reader", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(settings["proxy"], json!({"custom": SECRET_MASK}));
+        assert_eq!(
+            request("PUT", "", Some(settings.clone())).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request("PUT", "reader", Some(settings.clone())).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request("PUT", "writer", Some(settings.clone())).await,
+            (StatusCode::OK, settings.clone())
+        );
+        assert!(store.versions("notify")?.is_empty());
+
+        settings["serverName"] = json!("  new fixture server  ");
+        let (status, saved) = request("PUT", "writer", Some(settings.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["serverName"], "new fixture server");
+        assert_eq!(saved["proxy"], json!({"custom": SECRET_MASK}));
+        assert_eq!(
+            module.config().read().await.settings.proxy,
+            SettingsProxy::Custom(CUSTOM_PROXY.into())
+        );
+
+        settings["proxy"] = json!({"custom": CHANGED_PROXY});
+        let (status, saved) = request("PUT", "writer", Some(settings.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["proxy"], json!({"custom": SECRET_MASK}));
+        assert_eq!(
+            module.config().read().await.settings.proxy,
+            SettingsProxy::Custom(CHANGED_PROXY.into())
+        );
+        let fg_config::Loaded::Found(mut disk) = store.load::<FileConfig>("notify")? else {
+            anyhow::bail!("missing notify settings");
+        };
+        assert_eq!(
+            disk.settings.proxy,
+            SettingsProxy::Custom(CHANGED_PROXY.into())
+        );
+        assert_eq!(disk.channels[0].name, "  channel whitespace  ");
+        assert_eq!(disk.rules[0].name, "  rule whitespace  ");
+        assert_eq!(store.versions("notify")?.len(), 2);
+
+        settings["proxy"] = json!({"custom":"socks5://fixture:do-not-echo@"});
+        let (status, reason) = request("PUT", "writer", Some(settings)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reason, json!({"error":"invalid notification proxy URL"}));
+        assert_eq!(store.versions("notify")?.len(), 2);
+
+        disk.rules[0].enable = !disk.rules[0].enable;
+        store.save("notify", &disk)?;
+        let mut next = saved.clone();
+        next["retries"] = json!(7);
+        assert_eq!(
+            request("PUT", "writer", Some(next)).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            request("GET", "reader", None).await,
+            (StatusCode::OK, saved)
+        );
+        assert!(
+            matches!(store.load::<FileConfig>("notify")?, fg_config::Loaded::Found(reread) if reread == disk)
+        );
+        assert_eq!(store.versions("notify")?.len(), 3);
+        server.abort();
+        Ok(())
+    }
+
+    async fn send_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        identity: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .expect("handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let builder = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("x-notify-test-id", identity);
+        let request = match body {
+            Some(body) => builder.body(Body::from(body.to_string())).expect("body"),
+            None => builder.body(Body::empty()).expect("body"),
+        };
+        let response = sender.send_request(request).await.expect("send");
+        let status = response.status();
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .expect("collect")
+            .to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
     impl Harness {
         async fn send(
             &self,
@@ -1229,34 +1734,7 @@ mod tests {
             path: &str,
             body: Option<serde_json::Value>,
         ) -> (StatusCode, serde_json::Value) {
-            let stream = tokio::net::TcpStream::connect(self.addr)
-                .await
-                .expect("connect");
-            let (mut sender, connection) =
-                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                    .await
-                    .expect("handshake");
-            tokio::spawn(async move {
-                let _ = connection.await;
-            });
-            let builder = hyper::Request::builder()
-                .method(method)
-                .uri(path)
-                .header("content-type", "application/json");
-            let request = match body {
-                Some(body) => builder.body(Body::from(body.to_string())).expect("body"),
-                None => builder.body(Body::empty()).expect("body"),
-            };
-            let response = sender.send_request(request).await.expect("send");
-            let status = response.status();
-            let bytes = http_body_util::BodyExt::collect(response.into_body())
-                .await
-                .expect("collect")
-                .to_bytes();
-            (
-                status,
-                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
-            )
+            send_request(self.addr, method, path, "", body).await
         }
 
         async fn create(&self, item: serde_json::Value) -> serde_json::Value {
