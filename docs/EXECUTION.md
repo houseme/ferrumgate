@@ -1540,3 +1540,29 @@ cargo run --locked --offline -p xtask -- modules check
 macOS arm64、Rust stable 1.100.0。用 `cargo test --workspace --locked --offline --no-run --message-format=json` 编译后，按产物清单以两个测试线程运行 183 个测试二进制，2769 项通过。默认跳过的 9 项回环 Pebble ACME 测试单独运行并全部通过。文档测试命令通过，13 个文档示例标为忽略。
 
 新用例验证配置写入和重载、脱敏权限、Web 错误页与流式转发、诊断 ZIP、通知投递、macOS 进程内存采样和分组期间保持 TCP 连接。最小与全功能构建、模块清单、格式和 Git 差异检查通过。工作区严格 Clippy 仍报告 `fg-wol` 和 `fg-gateway` 的既有 lint。吞吐和延迟对照及真实供应商联调待验收。
+
+### WP-28 站点请求统计
+
+在 `webservice.json` 的 `settings` 中将 `statsEnabled` 设为 `true` 并重启。目录模式最多统计 64 个启用站点。`GET /api/webservice/stats` 需要 `webservice:read`，可按 `listener`、`site` 与 `range` 查询。统计包含匹配站点的请求次数、响应状态及响应头延迟。别名共用同一站点，身份和展示信息未变时可跨 SIGHUP 延续。访问者地址、查询串和正文不进入统计。字节数、实时连接、访客审计和性能监控的站点数据待接。
+
+### WP-40 DDNS 运行入口
+
+默认构建支持 `mod-ddns`。启动时读取显式 `ddns.json`，可通过全局 `disabledModules` 停用。任务、设置、提供商及默认值通过 `ddns:read` 查询。输出隐藏 DNS 记录值、凭据、探测命令和 Webhook 信息。本模块连接事件总线并编译 36 个提供商。演示和限制出站暂停任务，策略收紧会取消本地运行中的同步。外部提供商、自定义 DNS 和在线配置写入仍待联调。
+
+### WP-63 WebDAV 运行入口
+
+显式 `webdav.json` 启用管理入口，`enable: true` 启动业务监听，可按配置复用 `fileusers.json` 的共享用户。HTTP Basic 服务只绑定回环，缺省 `listenIp` 使用 `127.0.0.1`，默认端口 18800。打开的共享目录受保护域检查，相应凭据在 `/api/webdav/settings` 和 `/api/fileusers` 中脱敏。运行状态见 `/api/webdav/status`。连接上限 256 个，认证与目录操作的阻塞工作上限 16 个。排空时停止接入。TLS 和共享证书接线待完成。
+
+### WP-66 File Browser 运行入口
+
+显式 `filebrowser.json` 及绝对 `settings.binPath` 可启动操作员指定的 File Browser 程序。默认实例监听回环，`proxy` 和 `noauth` 模式限定为回环，配置目录和共享目录的隔离规则保持生效。`filebrowser:read` 可查询实例和设置，响应遮蔽管理员密码。演示模式停用该模块。程序安装、自动下载、配置写入和真实 Quantum 联调待完成。
+
+### WP-94 更新缓存状态
+
+`GET /api/system/update/state` 以 `status:read` 读取启动时取得的 `update-check.json` 快照。文件上限 1 MiB，损坏或超限时显示空状态。响应只提供版本、时间和归一化的发布及公告信息。接口开放时 `autoCheck` 和 `selfUpgrade.supported` 均为 false。主动获取发布信息、在线升级和信任密钥配置待接。
+
+### 2026-11-29 可选模块与站点统计验收
+
+macOS arm64、Rust stable 1.100.0。通过 Cargo 离线编译并运行 187 个测试二进制，2781 项通过，9 项 Pebble ACME 按默认配置跳过。回环用例覆盖 DDNS 脱敏查询、WebDAV 共享用户和关停、File Browser 本地夹具启动和关停、站点统计和热重载、更新缓存只读权限。最小构建、全功能构建、文档测试命令、模块清单、格式和差异检查通过。
+
+修正 Linux 文件描述符统计的路径参数类型，并通过 `cargo check --locked --offline -p fg-core --target x86_64-unknown-linux-gnu`。畸形点分 IPv4 在本地校验时拒绝，避免交给系统 DNS。工作区严格 Clippy 仍有 `fg-wol` 和 `fg-gateway` 的既有告警。真实 DNS 提供商、Quantum、Linux 工作区运行及性能对照仍待验收。
