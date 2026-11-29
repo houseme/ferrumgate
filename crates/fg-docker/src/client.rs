@@ -13,9 +13,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
-use hyper::header::{CONTENT_TYPE, HOST, UPGRADE};
+use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::de::DeserializeOwned;
@@ -238,6 +238,47 @@ impl DockerClient {
         Self {
             transport,
             host_header: "localhost".to_owned(),
+        }
+    }
+
+    /// A bounded inventory read. Both the request and the connection driver
+    /// belong to this future, so dropping it closes the socket immediately.
+    pub(crate) async fn inventory_json<T: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        max_bytes: usize,
+    ) -> Result<T, DockerError> {
+        let io = self.transport.connect().await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(|error| DockerError::Unavailable(error.to_string()))?;
+        let operation = async {
+            let request = Request::get(path)
+                .header(HOST, &self.host_header)
+                .header(CONNECTION, "close")
+                .body(Full::new(Bytes::new()))
+                .map_err(|error| DockerError::Protocol(error.to_string()))?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|error| DockerError::Protocol(error.to_string()))?;
+            if !response.status().is_success() {
+                return Err(DockerError::Api {
+                    status: response.status().as_u16(),
+                    message: String::new(),
+                });
+            }
+            let bytes = Limited::new(response.into_body(), max_bytes)
+                .collect()
+                .await
+                .map_err(|error| DockerError::Protocol(error.to_string()))?
+                .to_bytes();
+            serde_json::from_slice(&bytes).map_err(|error| DockerError::Protocol(error.to_string()))
+        };
+        tokio::pin!(operation);
+        tokio::select! {
+            result = &mut operation => result,
+            _ = connection => operation.await,
         }
     }
 

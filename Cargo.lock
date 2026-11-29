@@ -1507,6 +1507,7 @@ dependencies = [
  "arc-swap",
  "axum",
  "base64 0.23.1",
+ "fg-admin",
  "fg-config",
  "fg-core",
  "fg-webterminal",

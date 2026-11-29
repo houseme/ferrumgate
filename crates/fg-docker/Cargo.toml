@@ -11,6 +11,7 @@ anyhow.workspace = true
 arc-swap.workspace = true
 axum = { workspace = true, features = ["json", "ws"] }
 base64.workspace = true
+fg-admin.workspace = true
 fg-config.workspace = true
 fg-core.workspace = true
 fg-webterminal.workspace = true

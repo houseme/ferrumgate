@@ -10,6 +10,7 @@
 pub mod client;
 pub mod compose;
 pub mod events;
+mod inventory;
 pub mod model;
 pub mod redact;
 pub mod routes;
@@ -17,6 +18,8 @@ pub mod self_protect;
 pub mod tasks;
 pub mod upgrade;
 pub mod validate;
+
+pub use inventory::Inventory;
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
