@@ -116,10 +116,10 @@ mod tests {
         );
         assert!(report.implemented.contains(&"cron".to_string()));
         assert!(report.implemented.contains(&"guard".to_string()));
-        // Everything except cron/guard is still planned.
+        assert!(report.implemented.contains(&"protoroute".to_string()));
         assert_eq!(report.implemented.len() + report.planned.len(), 24);
         assert!(!report.planned.contains(&"cron".to_string()));
-        assert!(report.planned.contains(&"protoroute".to_string()));
+        assert!(!report.planned.contains(&"protoroute".to_string()));
     }
 
     #[test]

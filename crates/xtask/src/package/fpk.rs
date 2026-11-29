@@ -117,10 +117,10 @@ pub fn stage_fpk_project(
             .with_context(|| format!("failed to create staging subdir `{subdir}`"))?;
     }
 
-    if let Some(tpl) = template_dir {
-        if tpl.is_dir() {
-            copy_dir_contents(tpl, staging_dir)?;
-        }
+    if let Some(tpl) = template_dir
+        && tpl.is_dir()
+    {
+        copy_dir_contents(tpl, staging_dir)?;
     }
 
     let manifest = render_manifest(version, platform)?;
@@ -163,11 +163,11 @@ pub fn build_fpk(fnpack_bin: &Path, staging_dir: &Path, output_fpk: &Path) -> Re
         "fnpack binary does not exist: {}",
         fnpack_bin.display()
     );
-    if let Some(parent) = output_fpk.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create {}", parent.display()))?;
-        }
+    if let Some(parent) = output_fpk.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let args = fnpack_args(staging_dir, output_fpk);
     let status = Command::new(fnpack_bin)

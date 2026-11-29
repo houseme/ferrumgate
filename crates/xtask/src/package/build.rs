@@ -124,10 +124,10 @@ pub fn build_binary(
     driver: CargoDriver,
 ) -> Result<PathBuf> {
     let mut args = cargo_build_args(spec, target)?;
-    if driver == CargoDriver::Zigbuild {
-        if let Some(first) = args.first_mut() {
-            *first = "zigbuild".to_string();
-        }
+    if driver == CargoDriver::Zigbuild
+        && let Some(first) = args.first_mut()
+    {
+        *first = "zigbuild".to_string();
     }
 
     let env = cargo_env(spec, target);
@@ -160,12 +160,12 @@ pub fn build_binary(
             .with_context(|| format!("failed to create output directory {}", out.display()))?;
         out.join(target.exe_name())
     } else {
-        if let Some(parent) = out.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create parent directory {}", parent.display())
-                })?;
-            }
+        if let Some(parent) = out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create parent directory {}", parent.display())
+            })?;
         }
         out.to_path_buf()
     };
