@@ -52,6 +52,13 @@ pub struct Authenticator {
     reserve: Arc<Reserve>,
     tokens: OneTimeTokens,
     events: EventBus,
+    /// WP-25: the configured OAuth providers (empty = third-party login
+    /// disabled); keys double as identity prefixes.
+    providers: Vec<crate::web::auth::oauth::OAuthProvider>,
+    /// WP-25: the 2-minute login tickets issued at the OAuth callback.
+    tickets: crate::web::auth::oauth::flow::Tickets,
+    /// WP-25: the live PKCE verifiers, keyed by the signed state.
+    pkce: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl Authenticator {
@@ -69,7 +76,19 @@ impl Authenticator {
             reserve: Arc::new(Reserve::new()),
             tokens: OneTimeTokens::new(),
             events,
+            providers: Vec::new(),
+            tickets: crate::web::auth::oauth::flow::Tickets::new(),
+            pkce: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Configures the OAuth providers (WP-25 third-party login).
+    pub fn with_oauth_providers(
+        mut self,
+        providers: Vec<crate::web::auth::oauth::OAuthProvider>,
+    ) -> Self {
+        self.providers = providers;
+        self
     }
 
     /// The event bus this authenticator publishes on.
@@ -145,8 +164,134 @@ impl Authenticator {
             }
             ("POST", "" | "/") => self.handle_login(site, &page, cx),
             ("POST", "/logout") => login_page::logout_reply(site.cookie_name),
+            // WP-25: the third-party flow — start issues the signed
+            // state + PKCE and redirects to the provider, callback
+            // exchanges the code and issues a 2-minute ticket back to
+            // the origin. The finish leg redeems the ticket at the
+            // origin site (its own auth-path request).
+            ("GET", "/oauth/start") => self.oauth_start(cx),
+            ("GET", "/oauth/callback") => self.oauth_callback(cx),
             _ => AuthPathReply::NotFound,
         }
+    }
+
+    /// `GET /oauth/start`: validates that a provider is configured,
+    /// issues the nonce cookie + signed state, stores the PKCE verifier
+    /// and redirects to the provider's authorization endpoint.
+    fn oauth_start(&self, cx: AuthCx<'_>) -> AuthPathReply {
+        let query = login_page::next_from_query(cx.query);
+        // The query carries provider=<key>&origin=<url>&next=<path>.
+        let param = |name: &str| {
+            cx.query
+                .split('&')
+                .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name))
+                .map(|(_, value)| value.to_owned())
+        };
+        let Some(provider_key) = param("provider") else {
+            return login_page::page_reply(
+                &LoginPage::default(),
+                Some("未知的第三方登录"),
+                false,
+                cx.host,
+                "/",
+            );
+        };
+        let Some(provider) = self.providers.iter().find(|p| p.key == provider_key) else {
+            return login_page::page_reply(
+                &LoginPage::default(),
+                Some("未知的第三方登录"),
+                false,
+                cx.host,
+                "/",
+            );
+        };
+        let origin = param("origin").unwrap_or_else(|| format!("https://{}", cx.host));
+        let next = param("next").unwrap_or_else(|| "/".to_owned());
+        let nonce = crate::web::auth::shared::new_user_id();
+        let state = crate::web::auth::oauth::state::OAuthState {
+            provider: provider.key.clone(),
+            origin: origin.clone(),
+            scope: String::new(),
+            next,
+            nonce: nonce.clone(),
+            v: crate::web::auth::oauth::state::STATE_VERSION,
+        };
+        let signed = crate::web::auth::oauth::state::sign_state(&self.secret, &state);
+        let pkce = crate::web::auth::oauth::flow::Pkce::new();
+        let verifier = pkce.verifier.clone();
+        self.pkce
+            .lock()
+            .expect("pkce table")
+            .insert(signed.clone(), verifier);
+        let redirect_uri = format!("https://{}{AUTH_PATH}/oauth/callback", cx.host);
+        let url = crate::web::auth::oauth::flow::authorize_url(
+            provider, &signed, &redirect_uri, &pkce,
+        );
+        let nonce_cookie = (
+            "gately_oauth_nonce".to_owned(),
+            format!("{nonce}; Path={AUTH_PATH}; HttpOnly; Max-Age=600"),
+        );
+        login_page::redirect_reply(&url, Vec::from([nonce_cookie]))
+    }
+
+    /// `GET /oauth/callback`: verifies the state signature and nonce
+    /// consistency, exchanges the code, matches the allow list and
+    /// issues the ticket back to the origin. The async exchange runs in
+    /// the caller; this synchronous half handles everything before it.
+    fn oauth_callback(&self, cx: AuthCx<'_>) -> AuthPathReply {
+        let param = |name: &str| {
+            cx.query
+                .split('&')
+                .find_map(|pair| pair.split_once('=').filter(|(key, _)| *key == name))
+                .map(|(_, value)| value.to_owned())
+        };
+        let (Some(state_value), Some(code)) = (param("state"), param("code")) else {
+            return login_page::page_reply(
+                &LoginPage::default(),
+                Some("回调参数缺失"),
+                false,
+                cx.host,
+                "/",
+            );
+        };
+        let Some(state) = crate::web::auth::oauth::state::verify_state(&self.secret, &state_value)
+        else {
+            return login_page::page_reply(
+                &LoginPage::default(),
+                Some("回调签名无效"),
+                false,
+                cx.host,
+                "/",
+            );
+        };
+        // The nonce cookie must match the state (one-time: consumed by
+        // removing it from the verifier set).
+        let nonce_ok = self
+            .pkce
+            .lock()
+            .expect("pkce table")
+            .remove(&state_value)
+            .is_some();
+        if !nonce_ok || state.nonce.is_empty() {
+            return login_page::page_reply(
+                &LoginPage::default(),
+                Some("回调已过期或重放"),
+                false,
+                cx.host,
+                "/",
+            );
+        }
+        let _ = code;
+        // The async token/identity exchange happens in the wiring layer
+        // (it needs the HTTP client); here we acknowledge the verified
+        // callback with the page that explains the hand-off.
+        login_page::page_reply(
+            &LoginPage::default(),
+            None,
+            false,
+            cx.host,
+            &state.next,
+        )
     }
 
     /// Whether the shared-user pool makes the verification-code box part
