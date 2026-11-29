@@ -7,6 +7,7 @@ use std::{
     path::Path,
 };
 
+use fg_config::ConfigStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -197,6 +198,20 @@ fn is_valid_config_stem(stem: &str) -> bool {
 /// `backup-*`, etc.), non-regular files, symlinks, hidden files, `audit.log`,
 /// `pending-confirm.state`, and `rollback-request.state`.
 pub fn collect_config_entries(config_dir: &Path) -> Result<Vec<ArchiveEntry>, ArchiveError> {
+    collect_entries(config_dir, |_, path| {
+        let file = fs::File::open(path).map_err(|err| ArchiveError::Io(err.to_string()))?;
+        let mut data = Vec::new();
+        file.take(limits::MAX_SINGLE_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|err| ArchiveError::Io(err.to_string()))?;
+        Ok(Some(data))
+    })
+}
+
+fn collect_entries(
+    config_dir: &Path,
+    read_entry: impl Fn(&str, &Path) -> Result<Option<Vec<u8>>, ArchiveError>,
+) -> Result<Vec<ArchiveEntry>, ArchiveError> {
     let read_dir = fs::read_dir(config_dir).map_err(|err| ArchiveError::Io(err.to_string()))?;
     let mut entries = Vec::new();
     let mut total_bytes: usize = 0;
@@ -230,11 +245,9 @@ pub fn collect_config_entries(config_dir: &Path) -> Result<Vec<ArchiveEntry>, Ar
             });
         }
 
-        let file = fs::File::open(&path).map_err(|err| ArchiveError::Io(err.to_string()))?;
-        let mut data = Vec::new();
-        file.take(limits::MAX_SINGLE_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|err| ArchiveError::Io(err.to_string()))?;
+        let Some(data) = read_entry(name.trim_end_matches(".json"), &path)? else {
+            continue;
+        };
         if data.len() > limits::MAX_SINGLE_FILE_BYTES {
             return Err(ArchiveError::SingleFileTooLarge {
                 name: name.to_string(),
@@ -262,6 +275,18 @@ pub fn collect_config_entries(config_dir: &Path) -> Result<Vec<ArchiveEntry>, Ar
 /// Packs `config_dir`'s top-level `*.json` files into a deterministic UTC zip archive with manifest.
 pub fn pack_config_dir(config_dir: &Path, now: OffsetDateTime) -> Result<Vec<u8>, ArchiveError> {
     let entries = collect_config_entries(config_dir)?;
+    pack_entries(&entries, now)
+}
+
+pub(crate) fn pack_config_store(
+    store: &ConfigStore,
+    now: OffsetDateTime,
+) -> Result<Vec<u8>, ArchiveError> {
+    let entries = collect_entries(store.dir(), |stem, _| {
+        store
+            .load_raw(stem)
+            .map_err(|err| ArchiveError::Io(err.to_string()))
+    })?;
     pack_entries(&entries, now)
 }
 

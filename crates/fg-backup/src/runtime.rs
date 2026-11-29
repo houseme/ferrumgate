@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use fg_config::{ConfigStore, Loaded};
 use fg_core::{
@@ -21,7 +21,7 @@ use fg_core::{
 };
 use fg_storage::{FsError, StorageManager};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -107,18 +107,22 @@ pub struct BackupManager {
     clock: ClockFn,
     kdf_params: KdfParams,
     config_lock: AsyncMutex<()>,
-    run_lock: AsyncMutex<()>,
+    run_lock: Arc<AsyncMutex<()>>,
+    metadata_slots: Arc<Semaphore>,
     running: Arc<AtomicBool>,
     last_run: StdMutex<Option<BackupRunResult>>,
     digest_cache: StdMutex<HashMap<String, String>>,
     cancel: CancellationToken,
 }
 
-struct RunningGuard(Arc<AtomicBool>);
+struct RunningGuard {
+    running: Arc<AtomicBool>,
+    _lock: OwnedMutexGuard<()>,
+}
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.running.store(false, Ordering::Release);
     }
 }
 
@@ -130,7 +134,43 @@ impl BackupManager {
             Loaded::Missing => Settings::default(),
         };
         validate::normalize_settings(&mut settings);
-        Ok(Self {
+        Ok(Self::from_settings(store, deps, settings))
+    }
+
+    pub(crate) fn configured(store: Arc<ConfigStore>, events: EventBus) -> Result<Option<Self>> {
+        let Loaded::Found(FileConfig { mut settings }) = store.load::<FileConfig>(CONFIG_NAME)?
+        else {
+            return Ok(None);
+        };
+        validate::normalize_settings(&mut settings);
+        let problems = validate::validate_settings(&settings);
+        ensure!(
+            problems.is_empty(),
+            "invalid backup.json ({} validation problems)",
+            problems.len()
+        );
+        ensure!(
+            settings.target == BackupTarget::Local,
+            "only local backup targets are configured"
+        );
+        ensure!(
+            !settings.include_history,
+            "including configuration history is not supported"
+        );
+        check_local_backup_dir(&store.dir().join(limits::LOCAL_BACKUP_DIR))
+            .map_err(anyhow::Error::msg)?;
+        Ok(Some(Self::from_settings(
+            store,
+            Deps {
+                events: Some(events),
+                ..Deps::default()
+            },
+            settings,
+        )))
+    }
+
+    fn from_settings(store: Arc<ConfigStore>, deps: Deps, settings: Settings) -> Self {
+        Self {
             store,
             settings: Arc::new(ArcSwap::from_pointee(settings)),
             storage: deps.storage,
@@ -141,12 +181,13 @@ impl BackupManager {
                 .unwrap_or_else(|| Arc::new(OffsetDateTime::now_utc)),
             kdf_params: deps.kdf_params.unwrap_or_default(),
             config_lock: AsyncMutex::new(()),
-            run_lock: AsyncMutex::new(()),
+            run_lock: Arc::new(AsyncMutex::new(())),
+            metadata_slots: Arc::new(Semaphore::new(2)),
             running: Arc::new(AtomicBool::new(false)),
             last_run: StdMutex::new(None),
             digest_cache: StdMutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
-        })
+        }
     }
 
     /// Returns a lock-free snapshot of the active [`Settings`].
@@ -250,20 +291,33 @@ impl BackupManager {
         &self,
         trigger: BackupTrigger,
     ) -> std::result::Result<BackupRunResult, ManagerError> {
-        let Ok(_run_guard) = self.run_lock.try_lock() else {
+        let Ok(lock) = self.run_lock.clone().try_lock_owned() else {
             return Err(ManagerError::Conflict(
                 "a backup is already in progress".to_string(),
             ));
         };
 
+        if self.cancel.is_cancelled() {
+            return Err(ManagerError::Conflict(
+                "backup runtime is draining".to_string(),
+            ));
+        }
+
         self.running.store(true, Ordering::Release);
-        let _flag_guard = RunningGuard(Arc::clone(&self.running));
+        // A disconnected caller must not release the lock while its blocking worker is alive.
+        let guard = Arc::new(RunningGuard {
+            running: Arc::clone(&self.running),
+            _lock: lock,
+        });
 
         let settings = self.settings.load_full();
         let started_dt = (self.clock)();
         let started_at = format_rfc3339(started_dt);
 
-        match self.execute_backup_inner(&settings, started_dt).await {
+        match self
+            .execute_backup_inner(&settings, started_dt, &guard)
+            .await
+        {
             Ok((entry, pruned)) => {
                 let finished_at = format_rfc3339((self.clock)());
                 let result = BackupRunResult {
@@ -302,6 +356,7 @@ impl BackupManager {
         &self,
         settings: &Settings,
         now: OffsetDateTime,
+        guard: &Arc<RunningGuard>,
     ) -> std::result::Result<(BackupEntry, usize), ManagerError> {
         if settings.encrypt && settings.password.is_empty() {
             return Err(ManagerError::BadRequest(
@@ -310,28 +365,42 @@ impl BackupManager {
         }
 
         // Pack configuration directory (and optionally encrypt) on a blocking thread.
-        let config_dir = self.store.dir().to_path_buf();
+        let store = self.store.clone();
         let encrypt = settings.encrypt;
         let password = settings.password.clone();
         let kdf_params = self.kdf_params;
+        let worker_guard = guard.clone();
+        let cancel = self.cancel.clone();
 
-        let payload =
-            tokio::task::spawn_blocking(move || -> std::result::Result<Vec<u8>, String> {
-                let zip_bytes =
-                    archive::pack_config_dir(&config_dir, now).map_err(|err| err.to_string())?;
-                if encrypt {
-                    crypto::encrypt_with_params(&zip_bytes, &password, kdf_params)
-                        .map_err(|err| err.to_string())
-                } else {
-                    Ok(zip_bytes)
+        let (payload, sha256) = tokio::task::spawn_blocking(
+            move || -> std::result::Result<(Vec<u8>, String), String> {
+                let _guard = worker_guard;
+                if cancel.is_cancelled() {
+                    return Err("backup runtime is draining".to_string());
                 }
-            })
-            .await
-            .map_err(|err| ManagerError::Io(format!("backup worker panicked: {err}")))?
-            .map_err(ManagerError::Io)?;
+                let zip_bytes =
+                    archive::pack_config_store(&store, now).map_err(|err| err.to_string())?;
+                let payload = if encrypt {
+                    crypto::encrypt_with_params(&zip_bytes, &password, kdf_params)
+                        .map_err(|err| err.to_string())?
+                } else {
+                    zip_bytes
+                };
+                let sha256 = archive::sha256_hex(&payload);
+                Ok((payload, sha256))
+            },
+        )
+        .await
+        .map_err(|err| ManagerError::Io(format!("backup worker panicked: {err}")))?
+        .map_err(ManagerError::Io)?;
+
+        if self.cancel.is_cancelled() {
+            return Err(ManagerError::Conflict(
+                "backup runtime is draining".to_string(),
+            ));
+        }
 
         let name = archive::format_backup_filename(now, settings.encrypt);
-        let sha256 = archive::sha256_hex(&payload);
         let size = payload.len() as u64;
         let created_at = format_rfc3339(now);
 
@@ -345,8 +414,14 @@ impl BackupManager {
                 let backup_dir = self.local_backup_dir();
                 let filename = name.clone();
                 let bytes = payload;
+                let worker_guard = guard.clone();
+                let cancel = self.cancel.clone();
                 tokio::task::spawn_blocking(move || -> std::result::Result<usize, String> {
-                    write_local_backup_atomic(&backup_dir, &filename, &bytes)?;
+                    let _guard = worker_guard;
+                    if cancel.is_cancelled() {
+                        return Err("backup runtime is draining".to_string());
+                    }
+                    write_local_backup_atomic(&backup_dir, &filename, &bytes, &cancel)?;
                     prune_local_backups(&backup_dir, policy, now)
                 })
                 .await
@@ -443,7 +518,7 @@ impl BackupManager {
         match settings.target {
             BackupTarget::Local => {
                 let dir = self.local_backup_dir();
-                tokio::task::spawn_blocking(move || list_local_backups(&dir))
+                tokio::task::spawn_blocking(move || list_local_backups(&dir, true))
                     .await
                     .map_err(|err| ManagerError::Io(format!("list backups task failed: {err}")))?
                     .map_err(ManagerError::Io)
@@ -522,6 +597,23 @@ impl BackupManager {
                 Ok(entries)
             }
         }
+    }
+
+    /// Lists local backup metadata without opening or reading any archived configuration.
+    pub async fn local_metadata(&self) -> std::result::Result<Vec<BackupEntry>, ManagerError> {
+        let permit = self
+            .metadata_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ManagerError::Conflict("backup metadata readers are busy".to_string()))?;
+        let dir = self.local_backup_dir();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            list_local_backups(&dir, false)
+        })
+        .await
+        .map_err(|err| ManagerError::Io(format!("list backup metadata task failed: {err}")))?
+        .map_err(ManagerError::Io)
     }
 
     /// Reads raw bytes of a named backup from the active target.
@@ -622,6 +714,7 @@ impl BackupManager {
     /// Runs the background scheduled backup loop until `drain` signals `true`
     /// or [`Self::cancellation_token`] is cancelled.
     pub async fn run_scheduler(self: Arc<Self>, mut drain: watch::Receiver<bool>) {
+        let _cancel_on_drop = self.cancel.clone().drop_guard();
         let mut last_spec = String::new();
         let mut next_due: Option<OffsetDateTime> = None;
 
@@ -682,6 +775,9 @@ impl BackupManager {
                 _ = tokio::time::sleep(wait_dur) => {}
             }
         }
+
+        self.cancel.cancel();
+        let _guard = self.run_lock.lock().await;
     }
 
     fn emit_done_event(&self, entry: &BackupEntry, pruned: usize, trigger: BackupTrigger) {
@@ -755,7 +851,9 @@ fn write_local_backup_atomic(
     backup_dir: &Path,
     filename: &str,
     data: &[u8],
+    cancel: &CancellationToken,
 ) -> std::result::Result<(), String> {
+    check_local_backup_dir(backup_dir)?;
     fsperm::mkdir_all(backup_dir, 0o700).map_err(|err| format!("create backups dir: {err}"))?;
 
     let mut rand_bytes = [0u8; 8];
@@ -764,15 +862,17 @@ fn write_local_backup_atomic(
     let tmp_path = backup_dir.join(format!(".{filename}.{suffix:016x}.tmp"));
     let final_path = backup_dir.join(filename);
 
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|err| format!("stage local backup: {err}"))?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -781,12 +881,17 @@ fn write_local_backup_atomic(
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&tmp_path, &final_path)?;
+        if cancel.is_cancelled() {
+            return Err(std::io::Error::other("backup runtime is draining"));
+        }
+        // The timestamp is only second-granular. Publishing must not replace
+        // a completed backup when two runs finish under the same name.
+        fs::hard_link(&tmp_path, &final_path)?;
         Ok(())
     })();
+    let _ = fs::remove_file(&tmp_path);
 
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
         return Err(format!("write local backup '{filename}': {err}"));
     }
     Ok(())
@@ -797,6 +902,7 @@ fn prune_local_backups(
     policy: RetentionPolicy,
     now: OffsetDateTime,
 ) -> std::result::Result<usize, String> {
+    check_local_backup_dir(backup_dir)?;
     let read_dir = match fs::read_dir(backup_dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -804,12 +910,18 @@ fn prune_local_backups(
     };
 
     let mut candidates = Vec::new();
-    for item in read_dir {
+    for (index, item) in read_dir.enumerate() {
+        if index >= limits::MAX_LOCAL_DIRECTORY_ENTRIES {
+            return Err("backup directory has too many entries".to_string());
+        }
         let entry = item.map_err(|err| format!("read backup entry: {err}"))?;
         let os_name = entry.file_name();
         let Some(name) = os_name.to_str() else {
             continue;
         };
+        if retention::parse_backup_timestamp(name).is_none() {
+            continue;
+        }
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -839,7 +951,20 @@ fn prune_local_backups(
     Ok(pruned)
 }
 
-fn list_local_backups(backup_dir: &Path) -> std::result::Result<Vec<BackupEntry>, String> {
+fn check_local_backup_dir(backup_dir: &Path) -> std::result::Result<(), String> {
+    match fs::symlink_metadata(backup_dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err("backups must be a regular directory".to_string()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("inspect backups dir: {err}")),
+    }
+}
+
+fn list_local_backups(
+    backup_dir: &Path,
+    include_digest: bool,
+) -> std::result::Result<Vec<BackupEntry>, String> {
+    check_local_backup_dir(backup_dir)?;
     let read_dir = match fs::read_dir(backup_dir) {
         Ok(rd) => rd,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -847,7 +972,10 @@ fn list_local_backups(backup_dir: &Path) -> std::result::Result<Vec<BackupEntry>
     };
 
     let mut entries = Vec::new();
-    for item in read_dir {
+    for (index, item) in read_dir.enumerate() {
+        if index >= limits::MAX_LOCAL_DIRECTORY_ENTRIES {
+            return Err("backup directory has too many entries".to_string());
+        }
         let entry = item.map_err(|err| format!("read backup dir entry: {err}"))?;
         let os_name = entry.file_name();
         let Some(name) = os_name.to_str() else {
@@ -862,16 +990,21 @@ fn list_local_backups(backup_dir: &Path) -> std::result::Result<Vec<BackupEntry>
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
-        let bytes = fs::read(&path).map_err(|err| format!("read backup '{name}': {err}"))?;
+        let sha256 = if include_digest {
+            let bytes = fs::read(&path).map_err(|err| format!("read backup '{name}': {err}"))?;
+            archive::sha256_hex(&bytes)
+        } else {
+            String::new()
+        };
         let created_dt = retention::parse_backup_timestamp(name)
             .or_else(|| meta.modified().ok().map(OffsetDateTime::from))
             .unwrap_or_else(OffsetDateTime::now_utc);
         entries.push(BackupEntry {
             encrypted: name.ends_with(".enc"),
             name: name.to_string(),
-            size: bytes.len() as u64,
+            size: meta.len(),
             created_at: format_rfc3339(created_dt),
-            sha256: archive::sha256_hex(&bytes),
+            sha256,
             target: BackupTarget::Local,
         });
     }

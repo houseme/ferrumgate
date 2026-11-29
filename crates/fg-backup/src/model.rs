@@ -25,6 +25,8 @@ pub mod limits {
     pub const MIN_KEEP_COUNT: u32 = 1;
     /// Maximum allowed retention count.
     pub const MAX_KEEP_COUNT: u32 = 365;
+    /// Maximum entries inspected in the local backup directory per listing or pruning pass.
+    pub const MAX_LOCAL_DIRECTORY_ENTRIES: usize = 4096;
     /// Maximum allowed retention age in days (`0` disables age-based pruning).
     pub const MAX_KEEP_DAYS: u32 = 3650;
     /// Maximum encryption password length in bytes.

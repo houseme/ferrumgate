@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use fg_config::ConfigStore;
+use fg_core::events::EventBus;
 use tokio::sync::watch;
 
 pub use archive::{
@@ -53,6 +54,15 @@ impl Module {
         Ok(Self {
             manager: Arc::new(manager),
         })
+    }
+
+    /// Prepares the local backup runtime only for an explicit `backup.json`.
+    pub fn configured(store: Arc<ConfigStore>, events: EventBus) -> Result<Option<Self>> {
+        Ok(
+            BackupManager::configured(store, events)?.map(|manager| Self {
+                manager: Arc::new(manager),
+            }),
+        )
     }
 
     /// Mounts all `/api/backup/*` management API routes onto `router`.

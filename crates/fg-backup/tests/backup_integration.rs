@@ -528,6 +528,45 @@ async fn restore_creates_snapshot_honors_keep_account_and_discards_pending_confi
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn same_second_backup_preserves_the_published_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(tmp.path()).unwrap();
+    seed_config_dir(&store);
+    let clock = StepClock::new(fixed_time());
+    let mgr = BackupManager::load(
+        store.clone(),
+        Deps {
+            clock: Some(clock.as_fn()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let first = mgr.run_backup_now().await.unwrap().entry.unwrap();
+    let bytes = mgr.read_backup(&first.name).await.unwrap();
+    store.save("fixture", &json!({"changed": true})).unwrap();
+    assert!(mgr.run_backup_now().await.is_err());
+    assert_eq!(mgr.read_backup(&first.name).await.unwrap(), bytes);
+    assert_eq!(fs::read_dir(mgr.local_backup_dir()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn configured_backups_reject_a_linked_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(tmp.path()).unwrap();
+    assert!(
+        Module::configured(store.clone(), EventBus::default())
+            .unwrap()
+            .is_none()
+    );
+    store.save("backup", &json!({})).unwrap();
+    std::os::unix::fs::symlink(external.path(), tmp.path().join("backups")).unwrap();
+    assert!(Module::configured(store, EventBus::default()).is_err());
+    assert_eq!(fs::read_dir(external.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
 async fn retention_prunes_by_count_and_age_preserving_foreign_files() {
     let tmp = tempfile::tempdir().unwrap();
     let store = ConfigStore::open(tmp.path()).unwrap();
