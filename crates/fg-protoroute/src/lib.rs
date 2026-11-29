@@ -16,7 +16,7 @@ pub mod validate;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use axum::Router;
 use fg_config::{ConfigStore, Loaded};
 use fg_core::metrics::Sample;
@@ -57,6 +57,7 @@ pub struct Deps {
 pub struct Module {
     store: Arc<ConfigStore>,
     manager: Arc<Manager>,
+    shutdown_grace: std::time::Duration,
 }
 
 impl Module {
@@ -67,8 +68,33 @@ impl Module {
             Loaded::Found(cfg) => cfg,
             Loaded::Missing => FileConfig::default(),
         };
-        let manager = Arc::new(Manager::new(config, deps));
-        Ok(Self { store, manager })
+        Ok(Self {
+            store,
+            manager: Arc::new(Manager::new(config, deps)),
+            shutdown_grace: model::limits::SHUTDOWN_DEADLINE,
+        })
+    }
+
+    /// Prepares the explicit directory-mode configuration without external
+    /// firewall or knock capabilities.
+    pub fn configured(store: Arc<ConfigStore>) -> Result<Option<Self>> {
+        let Loaded::Found(config) = store.load::<FileConfig>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+        let config = validate::normalize_managed(config)?;
+        ensure!(
+            !config.settings.enable
+                || !config
+                    .rules
+                    .iter()
+                    .any(|rule| rule.enable && rule.auto_firewall),
+            "protocol routing autoFirewall requires the firewall runtime"
+        );
+        Ok(Some(Self {
+            store,
+            manager: Arc::new(Manager::new(config, Deps::default())),
+            shutdown_grace: model::limits::MANAGED_SHUTDOWN_GRACE,
+        }))
     }
 
     /// Handle to the runtime manager for status, hot-reloads, and tests.
@@ -101,11 +127,15 @@ impl fg_core::module::Module for Module {
     const ID: &'static str = "protoroute";
 
     async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
+        let _cancel = self.manager.cancel_on_drop();
+        if *drain.borrow_and_update() {
+            return Ok(());
+        }
         self.manager.start().await?;
         if !*drain.borrow() {
             let _ = drain.wait_for(|&draining| draining).await;
         }
-        self.manager.shutdown().await;
+        self.manager.shutdown_with_grace(self.shutdown_grace).await;
         Ok(())
     }
 }

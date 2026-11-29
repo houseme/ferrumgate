@@ -8,6 +8,7 @@
 
 use crate::model::{AccessConfig, FileConfig, Protocol, Route, Rule, Settings, limits};
 use crate::router;
+use anyhow::{Result, ensure};
 
 /// A collected validation problem: the offending field path and reason.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,6 +43,90 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
         normalize_rule(rule);
     }
     config
+}
+
+/// Reject managed input that the legacy normalizer would silently drop or
+/// broaden, then validate the resulting TCP configuration with no knock hook.
+pub(crate) fn normalize_managed(config: FileConfig) -> Result<FileConfig> {
+    ensure!(
+        config.rules.len() <= limits::RULES_MAX,
+        "too many protocol routing rules"
+    );
+    for (rule_index, rule) in config.rules.iter().enumerate() {
+        let path = format!("rules[{rule_index}]");
+        ensure!(
+            rule.routes.len() <= limits::ROUTES_MAX,
+            "too many {path}.routes"
+        );
+        ensure!(
+            rule.target_addresses.len() <= limits::TARGETS_MAX
+                && rule.target_addresses.iter().all(|entry| {
+                    split_target(entry)
+                        .is_some_and(|(host, port)| port != Some(0) && managed_host(&host))
+                }),
+            "invalid {path}.targetAddresses"
+        );
+        ensure!(
+            rule.target_ports
+                .split([',', ';', ' '])
+                .filter(|part| !part.trim().is_empty())
+                .all(|part| { part.trim().parse::<u16>().is_ok_and(|port| port != 0) }),
+            "invalid {path}.targetPorts"
+        );
+        for (route_index, route) in rule.routes.iter().enumerate() {
+            let path = format!("{path}.routes[{route_index}]");
+            ensure!(
+                route.target_addresses.len() <= limits::TARGETS_MAX
+                    && route.target_addresses.iter().all(|entry| {
+                        split_target(entry)
+                            .is_some_and(|(host, port)| port.is_none() && managed_host(&host))
+                    }),
+                "invalid {path}.targetAddresses"
+            );
+            ensure!(
+                route.domains.len() <= limits::DOMAINS_MAX
+                    && route.domains.iter().all(|domain| {
+                        let domain = domain.trim().trim_end_matches('.');
+                        domain.split('.').all(|label| !label.is_empty())
+                            && punycode_domain(domain).is_some_and(|domain| !domain.is_empty())
+                    }),
+                "invalid {path}.domains"
+            );
+            ensure!(
+                route.alpn.len() <= limits::ALPN_MAX
+                    && route
+                        .alpn
+                        .iter()
+                        .all(|alpn| !alpn.trim().is_empty() && alpn.trim().len() <= 255),
+                "invalid {path}.alpn"
+            );
+        }
+        ensure!(
+            effective_limits(rule, &config.settings).0 <= i32::MAX as u32,
+            "invalid {path}.maxConnections"
+        );
+    }
+    let config = normalize(config);
+    let problems = validate_with_caps(&config, false);
+    // Validation of legacy fields can carry arbitrary operator-entered text.
+    // Report the count here rather than logging untrusted field values.
+    ensure!(
+        problems.is_empty(),
+        "invalid protoroute.json ({} validation problems)",
+        problems.len()
+    );
+    Ok(config)
+}
+
+fn managed_host(raw: &str) -> bool {
+    raw.len() <= limits::TARGET_MAX_CHARS
+        && punycode_domain(raw).is_some_and(|host| {
+            is_host(&host)
+                && (host.parse::<std::net::IpAddr>().is_ok()
+                    || host.rsplit('.').next().is_some_and(|suffix| {
+                        suffix.bytes().any(|byte| byte.is_ascii_alphabetic())
+                    }))
+        })
 }
 
 fn normalize_settings(settings: &mut Settings) {
@@ -791,6 +876,33 @@ mod tests {
             routes,
             ..Rule::default()
         }
+    }
+
+    #[test]
+    fn managed_validation_rejects_inputs_that_would_change_routing_intent() {
+        let rule = rule_with(vec![domain_route(
+            "web",
+            Protocol::Http,
+            &["app.test"],
+            &[],
+        )]);
+        let valid = FileConfig {
+            rules: vec![rule],
+            ..FileConfig::default()
+        };
+        assert!(normalize_managed(valid.clone()).is_ok());
+
+        let mut malformed_domain = valid.clone();
+        malformed_domain.rules[0].routes[0].domains = vec![" ... ".to_owned()];
+        assert!(normalize_managed(malformed_domain).is_err());
+
+        let mut malformed_target = valid.clone();
+        malformed_target.rules[0].routes[0].target_addresses = vec!["999.9.9.9".to_owned()];
+        assert!(normalize_managed(malformed_target).is_err());
+
+        let mut unavailable_knock = valid;
+        unavailable_knock.rules[0].knock = Some("required".to_owned());
+        assert!(normalize_managed(unavailable_knock).is_err());
     }
 
     fn domain_route(name: &str, protocol: Protocol, domains: &[&str], alpn: &[&str]) -> Route {

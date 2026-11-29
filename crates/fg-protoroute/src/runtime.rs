@@ -20,7 +20,7 @@ use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::Deps;
 use crate::model::{FileConfig, Net, Protocol, ProxyProtocol, Rule, Settings, limits};
@@ -374,6 +374,10 @@ impl Manager {
         &self.deps
     }
 
+    pub(crate) fn cancel_on_drop(&self) -> DropGuard {
+        self.relay_cancel.clone().drop_guard()
+    }
+
     /// Returns a clone of the current normalized configuration.
     pub async fn config(&self) -> FileConfig {
         self.state.lock().await.config.clone()
@@ -472,6 +476,10 @@ impl Manager {
     /// Stops all listeners and drains in-flight connections within
     /// [`limits::SHUTDOWN_DEADLINE`].
     pub async fn shutdown(&self) {
+        self.shutdown_with_grace(limits::SHUTDOWN_DEADLINE).await;
+    }
+
+    pub(crate) async fn shutdown_with_grace(&self, grace: Duration) {
         let stopped: Vec<ActiveRule> = {
             let mut st = self.state.lock().await;
             st.running = false;
@@ -489,21 +497,21 @@ impl Manager {
             fw.clear_all();
         }
 
-        let tasks: Vec<JoinHandle<()>> = {
+        let mut tasks: Vec<JoinHandle<()>> = {
             let mut guard = self.conn_tasks.lock().expect("conn_tasks lock");
             std::mem::take(&mut *guard)
         };
         if !tasks.is_empty() {
             let drain = async {
-                for task in tasks {
+                for task in &mut tasks {
                     let _ = task.await;
                 }
             };
-            if tokio::time::timeout(limits::SHUTDOWN_DEADLINE, drain)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout(grace, drain).await.is_err() {
                 self.relay_cancel.cancel();
+                for task in tasks {
+                    task.abort();
+                }
             }
         }
     }
@@ -622,7 +630,7 @@ impl Manager {
             .filter_map(|e| validate::parse_ip_or_cidr(e))
             .collect();
 
-        let accept_cancel = CancellationToken::new();
+        let accept_cancel = self.relay_cancel.child_token();
         let mut listeners = Vec::new();
         let mut bound_ports = Vec::new();
         let mut accept_tasks = Vec::new();
@@ -718,6 +726,7 @@ fn spawn_accept_loop(
                 _ = accept_cancel.cancelled() => break,
                 res = listener.accept() => res,
             };
+
             let (stream, peer_addr) = match accepted {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -733,6 +742,29 @@ fn spawn_accept_loop(
                     }
                 }
             };
+            let rt = runtime.load_full();
+            let Some(port_permit) = port_quota.try_acquire() else {
+                rt.counters.denied.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let peer_ip = peer_addr.ip().to_canonical();
+            let source_permit = match source_quota.try_acquire(peer_ip) {
+                QuotaResult::Acquired(permit) => Some(permit),
+                QuotaResult::Exempt => None,
+                QuotaResult::Full => {
+                    if source_quota.should_warn(Instant::now()) {
+                        tracing::warn!(
+                            target: "fg_protoroute::runtime",
+                            rule = %rt.rule.key,
+                            ip = %peer_ip,
+                            "per-source connection quota reached"
+                        );
+                    }
+                    rt.counters.denied.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
+
             let local_addr = stream.local_addr().unwrap_or_else(|_| {
                 SocketAddr::new(
                     match peer_addr {
@@ -743,27 +775,17 @@ fn spawn_accept_loop(
                 )
             });
 
-            let rt = runtime.load_full();
-            let port_quota = Arc::clone(&port_quota);
-            let source_quota = Arc::clone(&source_quota);
             let deps = deps.clone();
             let sniff_cancel = accept_cancel.clone();
             let relay_cancel = relay_cancel.clone();
 
             let handle = tokio::spawn(async move {
-                handle_connection(
-                    stream,
-                    peer_addr,
-                    local_addr,
-                    listen_port,
-                    rt,
-                    port_quota,
-                    source_quota,
-                    deps,
-                    sniff_cancel,
-                    relay_cancel,
-                )
-                .await;
+                let _permits = (port_permit, source_permit);
+                tokio::select! {
+                    biased;
+                    _ = relay_cancel.cancelled() => {}
+                    () = handle_connection(stream, peer_addr, local_addr, listen_port, rt, deps, sniff_cancel) => {}
+                }
             });
 
             // Prune finished connection handles periodically so the vec stays bounded.
@@ -791,44 +813,19 @@ impl Drop for ActiveGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut client: TcpStream,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     listen_port: u16,
     rt: Arc<RuleRuntime>,
-    port_quota: Arc<PortQuota>,
-    source_quota: Arc<SourceQuota>,
     deps: Deps,
     sniff_cancel: CancellationToken,
-    relay_cancel: CancellationToken,
 ) {
     let _active = ActiveGuard::enter(&rt.counters.active);
     let peer_ip = peer_addr.ip().to_canonical();
 
-    // 1. Quotas & source access control BEFORE reading any client byte.
-    let Some(_port_permit) = port_quota.try_acquire() else {
-        rt.counters.denied.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
-    let _source_permit = match source_quota.try_acquire(peer_ip) {
-        QuotaResult::Acquired(permit) => Some(permit),
-        QuotaResult::Exempt => None,
-        QuotaResult::Full => {
-            if source_quota.should_warn(Instant::now()) {
-                tracing::warn!(
-                    target: "fg_protoroute::runtime",
-                    rule = %rt.rule.key,
-                    ip = %peer_ip,
-                    "per-source connection quota reached"
-                );
-            }
-            rt.counters.denied.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    };
-
+    // 1. Source access control BEFORE reading any client byte.
     if !rt.access.admits(peer_ip) {
         rt.counters.denied.fetch_add(1, Ordering::Relaxed);
         return;
@@ -872,7 +869,6 @@ async fn handle_connection(
                 rt.rule.proxy_protocol,
                 rt.dial_timeout,
                 &raw,
-                &relay_cancel,
             )
             .await;
             return;
@@ -924,7 +920,6 @@ async fn handle_connection(
                 route.proxy_protocol,
                 rt.dial_timeout,
                 &result.raw,
-                &relay_cancel,
             )
             .await;
         }
@@ -944,7 +939,6 @@ async fn handle_connection(
                 rt.rule.proxy_protocol,
                 rt.dial_timeout,
                 &result.raw,
-                &relay_cancel,
             )
             .await;
         }
@@ -1032,7 +1026,6 @@ async fn forward(
     proxy_protocol: ProxyProtocol,
     dial_timeout: Duration,
     raw: &[u8],
-    relay_cancel: &CancellationToken,
 ) {
     let Some(mut upstream) = dial_failover(targets, port, dial_timeout).await else {
         tracing::warn!(
@@ -1054,11 +1047,7 @@ async fn forward(
         return;
     }
 
-    let _ = tokio::select! {
-        biased;
-        _ = relay_cancel.cancelled() => Ok((0, 0)),
-        res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => res,
-    };
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
 }
 
 /// Dials each target address in order until one succeeds (failover).

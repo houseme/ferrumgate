@@ -319,17 +319,21 @@ struct DeletedBody {
 }
 
 async fn list_rules(State(state): State<ApiState>) -> Response {
-    let config = state.manager.config().await;
-    let statuses = state.manager.all_statuses().await;
-    let views: Vec<RuleView> = config
+    ok_json(&rule_views(&state.manager).await)
+}
+
+/// Returns configured rules and their live listener and hit status.
+pub async fn rule_views(manager: &Manager) -> Vec<RuleView> {
+    let config = manager.config().await;
+    let statuses = manager.all_statuses().await;
+    config
         .rules
         .into_iter()
         .map(|rule| {
             let status = statuses.get(&rule.key).cloned().unwrap_or_default();
             RuleView::from_parts(rule, status)
         })
-        .collect();
-    ok_json(&views)
+        .collect()
 }
 
 async fn create_rule(

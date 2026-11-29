@@ -64,6 +64,8 @@ pub mod limits {
     pub const ALPN_MAX: usize = 16;
     /// Grace period for in-flight connections when the module drains.
     pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(15);
+    /// Grace period within the root management server's three-second deadline.
+    pub const MANAGED_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
     /// Pause between accept-error retries before a listener is declared
     /// failed.
     pub const ACCEPT_RETRY: Duration = Duration::from_millis(200);
