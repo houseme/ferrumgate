@@ -28,6 +28,7 @@ members = [
     "crates/fg-net",
     "crates/fg-proc",
     "crates/fg-protoroute",
+    "crates/fg-release-sig",
     "crates/fg-smb",
     "crates/fg-storage",
     "crates/fg-stun",
@@ -82,6 +83,7 @@ fg-filebrowser = { path = "crates/fg-filebrowser", version = "0.1.0" }
 fg-files = { path = "crates/fg-files", version = "0.1.0" }
 fg-proc = { path = "crates/fg-proc", version = "0.1.0" }
 fg-protoroute = { path = "crates/fg-protoroute", version = "0.1.0" }
+fg-release-sig = { path = "crates/fg-release-sig", version = "0.1.0" }
 fg-smb = { path = "crates/fg-smb", version = "0.1.0" }
 fg-storage = { path = "crates/fg-storage", version = "0.1.0" }
 fg-stun = { path = "crates/fg-stun", version = "0.1.0" }
@@ -99,9 +101,11 @@ aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sy
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 base64 = "0.23"
 bcrypt = "0.19"
+blake2 = "0.11"
 cap-std = "4"
 clap = { version = "4", features = ["derive", "env"] }
 data-encoding = "2"
+ed25519-dalek = "3"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"

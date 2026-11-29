@@ -1938,6 +1938,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fg-release-sig"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "blake2",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "scrypt",
+ "subtle",
+ "tempfile",
+]
+
+[[package]]
 name = "fg-smb"
 version = "0.1.0"
 dependencies = [
