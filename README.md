@@ -6,11 +6,14 @@ FerrumGate 是 Rust 编写的自托管网关，按模块参考 Gately 的公开�
 
 ```bash
 cargo build --release --locked -p ferrumgate
-./target/release/fgate check --config ferrumgate.example.toml
-./target/release/fgate serve --config ferrumgate.example.toml
+./target/release/fgate run -c ./data
 ```
 
-样例监听 `127.0.0.1:8080`，将 `app.test` 转发至 `127.0.0.1:9000`。完整演练包含测试后端、curl 和证书轮换命令。[执行手册](docs/EXECUTION.md)
+默认在回环地址 `127.0.0.1:16680` 提供管理 API。首次启动时若未预设管理员密码，进程会生成密码并打印到终端。配置目录可通过 `-c` 或 `FERRUMGATE_CONFIG_DIR` 指定。`fgate check --dir ./data` 校验目录中的数据面配置。
+
+要运行代理样例，可先用 `fgate migrate --config ferrumgate.example.toml --dir ./demo-data` 转换配置，再用 `fgate run -c ./demo-data` 启动。样例将 `app.test:8080` 转发至 `127.0.0.1:9000`。[执行手册](docs/EXECUTION.md)
+
+目录模式支持导航站点、Nginx 导入、监听器管理和可选的计划任务、通知中心及性能监控。Linux 和 macOS 可用 `fgate service --help` 查看服务管理命令。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
 
 ## WebSocket
 
@@ -28,13 +31,13 @@ TLS 监听器通过 ALPN 提供 HTTP/2 和 HTTP/1.1。明文 HTTP/2 后端的路
 
 根包 `ferrumgate` 生成 `fgate`，`crates/fg-gateway` 负责数据面。每个功能模块单独提交，同时更新本页的能力说明和相应验证记录。[架构设计](docs/DESIGN.md) · [贡献规范](AGENT.md)
 
-P0 已实现模块 JSON 配置存储。`fg-config` 负责原子读写，`fg-core` 登记受保护目录。部署继续使用 `fgate check/serve --config <TOML>`，配置目录入口由 WP-03 接入。[配置目录设计](docs/DESIGN.md#10-配置目录存储wp-00)
+`fg-config` 负责原子读写模块 JSON，`fg-core` 登记受保护目录。已有 TOML 部署可继续使用 `fgate check/serve --config <TOML>`，也可用 `fgate migrate` 转换到配置目录。[配置目录设计](docs/DESIGN.md#10-配置目录存储wp-00)
 
 `fgate serve` 按模块运行 Web、证书和 TCP/UDP 转发。TOML 顶层 `disabled_modules` 可在启动时关闭已编译模块。模块间依赖由 `fgate check` 校验。[模块框架](docs/DESIGN.md#11-模块框架与注册表wp-01)
 
 为 `fgate serve --config <TOML>` 加上 `--log-dir <绝对路径>` 可启用运行日志落盘，保存当前和上一份日志，并在重启后恢复近期记录。[运行日志验证](docs/EXECUTION.md#wp-09-运行日志基础链路)
 
-`fgate api-docs <目录>` 离线导出当前已注册管理路由的 `openapi.json` 和 `API.md`。[管理 API 验收](docs/EXECUTION.md#wp-11-管理-api-基础链路)
+运行中的 `GET /api/openapi.json` 提供该实例已注册的管理路由。[管理 API 验收](docs/EXECUTION.md#wp-11-管理-api-基础链路)
 
 在根目录运行 `cargo test --workspace --locked`，可执行 Rust 单元测试和真实回环端到端测试。
 

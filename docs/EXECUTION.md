@@ -4,6 +4,8 @@
 
 ## 1. 本地启动
 
+目录模式通过 `fgate run -c ./data` 启动，可先运行 `fgate check --dir ./data` 校验数据面配置。空目录会初始化管理凭据并启动回环管理 API。以下 TOML 演练仍适用于原有部署。迁移到目录模式可先运行 `fgate migrate --config ferrumgate.example.toml --dir ./demo-data`，再运行 `fgate run -c ./demo-data`。
+
 在仓库根目录执行。需要 Rust stable、Cargo 和 curl。样例用业务端口 8080、后端端口 9000。端口冲突时同时修改后端端口和配置，先运行校验。
 
 终端一启动 Rust 编写的演练后端。
@@ -1452,3 +1454,89 @@ macOS arm64、Rust stable 1.100.0 上通过 439 项工作区测试和 9 项本�
 ### WP-53 诱饵端口、端口扫描检测与 IPv6 严格模式（完整交付，主会话收割）
 
 - 2026-11-28 交付 7491239（agent 撞周/月配额于测试编写阶段中断，主会话接手收割）。fg-guard 新增：trap 设置（enable/ports/banSeconds）与 scan 设置（enable/threshold/excludePorts/banSeconds/ipv6Strict）进 guard.json；端口区间纯函数（解析/合并/相减/计数，take_ports 的 cap=0 返回空）；nftables 表扩展 redir 链与 trap/sus 集（legacy iptables 对应物），由 WP-51 引擎对账；内核无 nf_tables 时用户态诱饵端口自行绑定，完成握手即 `on_trap` 立即封禁。扫描检测：非开放端口上的完成握手按滑窗计数——IPv4 /32（v4-mapped 归并）、IPv6 /64 聚合（修复 IpNet 需显式 trunc 否则同前缀两地址不成同键）；白名单/ignorePrivate/登录信任/frpc 可信来源/16 秒启动宽限五重误报防护；IPv6 严格模式在 /proc 可读时首个非开放端口命中即封。fg-net openports 扩展启动屏障与 Hold 引用计数。设置块、guard 状态快照含 userTrapPorts、自有只读 `/api/guard/ports`（与上游差异已注明）。**测试收割修复**：handshake 测试补 tokio runtime（EventBus::new 需 Handle）、GuardService 增加时钟接缝（`open_memory_with_clock`，查询面 `is_banned`/`trust_login` 同源评估）、scan 计数测试按实现语义重写（阈值 N = 窗口内第 N 个端口触发并列出全部端口）、proc_net 合并区间期望、coalesce 测试按唤醒语义重写、trust_src 全局注册测试补 clear。254 项测试跨 fg-guard/fg-net（零回归）、三轮稳定；clippy -D warnings、fmt 干净。真实防火墙验证与根进程接线随 CI/接线批次。
+
+### WP-03 配置目录启动
+
+`fgate run -c DIR` 和省略子命令的启动方式共享同一目录装配。优先读取命令行目录，再读 `FERRUMGATE_CONFIG_DIR`，最后使用 `./data`。可用 `--admin-listen 127.0.0.1:0` 让系统分配回环管理端口。已有 Passkey 或第三方登录配置时，通过 `--admin-origin` 提供外部管理地址。首次启动设置缺失时使用默认值，Web 配置缺失时关闭业务 HTTP。用 `fgate check --dir DIR` 校验已有目录。Unix 回归用例使用真实子进程登录并发送 SIGINT，检查进程和监听均已退出。
+
+### WP-29 导航站点
+
+目录模式在 `webservice.json` 中配置 `panels[]`，再以 `siteType: "panel"` 和 `panel` 字段引用面板条目的标识。面板沿用站点认证和访问规则。LAN 与外网链接根据业务监听器的 TCP 对端选择，受信代理的访客来源还待接入。SIGHUP 加载新配置代，失败时继续使用旧配置。未设置 `authSecret` 时，每次加载生成新密钥，热重载后站点会话需要重新登录。面板管理接口和 STUN 动态变量仍待接入。
+
+### WP-30 Nginx 配置导入
+
+管理与业务共用配置目录时，向 `POST /api/webservice/import/nginx` 提交 `{"config":"…","apply":false,"enable":false}` 预览。该路由使用 `webservice:write` 权限。显式填写 `apply:true` 保存配置，默认保持导入项停用。配置在导入期间被更新时返回 409，操作者可基于新配置重新预览。启用导入时需满足当前单业务监听器限制，无法映射的站点记录在报告中。Unix 站点变更可通过 SIGHUP 加载，监听拓扑变更需要重启。Nginx Proxy Manager、Lucky、保存确认和批量操作待接入。
+
+### WP-62 计划任务运行入口
+
+默认构建包含 `mod-cron`。在配置目录中创建 `cron.json`，可从 `{"tasks":[]}` 开始，再启动 `fgate`。有配置且全局设置未禁用时，实例提供 `/api/cron/*`，使用 `cron:read` 和 `cron:write` 权限。计划任务默认停用，手动运行需要写权限。调度随进程排空停止。启用 `restrictOutbound` 时，计划任务 HTTP 执行会返回受限错误，统一出站策略和时区集成待接入。
+
+### WP-86 服务端页面响应
+
+管理安全入口与网关错误页渲染器共用 `fg-page` 的 HTML 响应契约。保留原状态码、内容长度和安全响应头。网关渲染器处理 HEAD 和 Accept 协商，仍待接入代理错误拦截。管理入口保持匿名 404。
+
+### WP-93 离线产物签名与校验
+
+```bash
+cargo run --locked -p xtask -- sign verify \
+  --checksums checksums.txt --signature checksums.txt.minisig \
+  --public-key fgate.pub --artifact release.tar.gz
+```
+
+验证命令先校验清单的 minisign 签名，再以产物文件名定位受签名保护的 SHA-256 并流式读取产物。验证使用从可信渠道取得的公钥。
+
+`xtask sign keygen --dir DIR --password-file FILE` 生成 `fgate.key` 和 `fgate.pub`。`xtask sign checksums --output checksums.txt ARTIFACT...` 生成排序后的清单。`xtask sign sign --checksums checksums.txt --key DIR/fgate.key --password-file FILE --trusted-comment TEXT` 写入分离签名。密钥生成和签名使用 Unix 权限受限的普通文件，签名产物拒绝覆盖。供应链证明、发布流水线和外部 minisign 互验仍待接入。
+
+### WP-95 Unix 服务管理
+
+`fgate service install -c DIR --listen 127.0.0.1:16680` 注册服务，`--no-start` 只注册。macOS 可加 `--user` 管理当前用户的 LaunchAgent。用 `fgate service status` 查看状态，通过 `start`、`stop`、`restart` 控制，`uninstall` 保留配置目录。重复安装 systemd 单元后重启服务应用新参数。Linux 使用 systemd 日志，macOS 使用配置目录下的 `launchd.log`。自动测试使用模拟管理器，Linux 和 macOS 实机注册、Windows SCM 及安装脚本仍待验收。
+
+### 2026-11-29 模块接线验收
+
+macOS arm64、Rust stable 1.100.0。工作区测试通过 2763 项，默认跳过 22 项。用本机 Pebble 补跑了其中 9 项 ACME 测试，全部通过。另 13 项为文档中的 `ignore` 示例。最小构建、全功能构建、模块清单、格式和 Git 差异检查通过。
+
+```bash
+RUST_TEST_THREADS=2 cargo test --locked --offline --workspace --no-fail-fast
+cargo test --locked --offline -p ferrumgate --test gateway pebble_ -- --ignored --test-threads=1
+cargo check --locked --offline -p ferrumgate --no-default-features
+cargo check --locked --offline -p ferrumgate --all-features
+cargo run --locked --offline -p xtask -- modules check
+```
+
+本轮验证涵盖真实回环请求、重载、排空和本机测试 CA。工作区严格 Clippy 仍受既有告警影响，包括 `fg-wol` 的嵌套分支、`web/access` 的参数数量和 `web/obs` 的手动 `Default`。吞吐、延迟对照及真实系统服务和局域网设备仍待实测。
+
+### WP-20 Web 监听器管理
+
+管理与业务共用配置目录时，`/api/webservice/listeners` 支持读取、创建、替换、删除、复制、排序及批量启停或删除。读写分别要求 `webservice:read` 与 `webservice:write`。接口返回监听器元数据，更新时保留已有站点。复制创建一个独立的监听器配置。站点配置与配置中的凭据继续由配置文件管理。
+
+写入先校验配置和可编译的站点，随后在共享存储内按原始版本提交，并保留历史。配置发生并发变化时返回 409。已保存的响应带 `X-Ferrumgate-Activation: reload-or-restart`，可热重载的修改通过 Unix SIGHUP 应用，监听地址等拓扑变更需要重启。当前仍要求启用了 Web 服务的配置恰有一个启用的监听器。
+
+### WP-27 与 WP-86 代理错误页
+
+在目录配置的站点项加入 `"errorPage":{"style":"terminal","intercept":"404,5xx"}` 启用内置错误页。`intercept` 为空时只处理网关生成的错误。拦截尊重访客的 Accept，保留错误状态、CORS 以及适用的上游非正文头。HEAD 返回相同的表示头。普通代理响应继续流式转发。自定义模板管理、压缩、缓存及限流待接入。
+
+### WP-31 证书管理只读接口
+
+管理与业务共用配置目录时，`GET /api/ssl/certs` 和 `GET /api/ssl/settings` 通过 `ssl:read` 读取存储快照。证书和 ACME 凭据按明确字段生成脱敏视图，内嵌证书可解析 SAN 和到期时间。读取最多并发 2 次。文件来源的运行态信息、写入和 TLS 索引协调待接。
+
+### WP-68 通知中心运行入口
+
+默认构建的 `mod-notify` 随显式 `notify.json` 启用，使用运行实例的事件总线。通知 API 支持脱敏的渠道、规则、事件类型、设置、历史、待推队列、清空和显式测试投递。读写分别使用 `notify:read` 和 `notify:write`。演示模式或限制出站开启时停止投递，普通投递、手动测试和重试共享并发预算并随进程排空。回环验证使用临时 HTTP 接收器。真实提供商及配置管理写入待接。
+
+### WP-69 性能监控运行入口
+
+默认构建的 `mod-perf` 随显式 `perf.json` 启用，可从 `{"rules":[]}` 开始。使用 `perf:read` 查看概览、站点、托管进程、规则、告警及 Prometheus 指标。Linux 和 macOS 采集本进程 CPU 和 RSS，采样周期 5 秒。缺少数据来源的指标保持空值。站点、托管进程采集和在线规则编辑待接。
+
+### WP-17 本地诊断包
+
+管理员会话可访问 `GET /api/system/diagnostics` 或 `?preview=1` 预览，`?preview=0` 下载 ZIP。两个格式使用同一组固定文件，包含说明、进程与构建摘要、模块状态。内容上限 16 KiB，ZIP 上限 32 KiB。生成只使用明确选择的状态信息，无配置目录扫描、环境变量、账号凭据或日志读取。保留管理审计及演示模式限制。
+
+### WP-34 端口转发查询与分组
+
+管理与业务共用配置目录时，可用 `portforward:read` 读取 `/api/portforward/rules` 和 `/api/portforward/settings`。损坏的已保存配置报告读取失败。用 `portforward:write` 调用 `PUT /api/portforward/rules-group` 可批量设置分组。保存校验原始快照并保留历史。分组只修改元数据，已建立连接和监听保持运行。转发目标或监听地址修改、全量规则操作与防火墙集成待接。
+
+### 2026-11-29 管理、通知与观测接线验收
+
+macOS arm64、Rust stable 1.100.0。用 `cargo test --workspace --locked --offline --no-run --message-format=json` 编译后，按产物清单以两个测试线程运行 183 个测试二进制，2769 项通过。默认跳过的 9 项回环 Pebble ACME 测试单独运行并全部通过。文档测试命令通过，13 个文档示例标为忽略。
+
+新用例验证配置写入和重载、脱敏权限、Web 错误页与流式转发、诊断 ZIP、通知投递、macOS 进程内存采样和分组期间保持 TCP 连接。最小与全功能构建、模块清单、格式和 Git 差异检查通过。工作区严格 Clippy 仍报告 `fg-wol` 和 `fg-gateway` 的既有 lint。吞吐和延迟对照及真实供应商联调待验收。

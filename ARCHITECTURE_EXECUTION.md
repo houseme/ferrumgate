@@ -2,19 +2,22 @@
 
 ## 当前对齐状态
 
-按 Gately README、官方文档和构建清单核对。上游将 Web 服务、证书和端口转发列为核心模块。FerrumGate 目前覆盖下表所列子集。每项状态以本地入口和可执行测试为依据。 [Gately 仓库](https://github.com/wangwanjie/gately) · [Web 服务文档](https://gately.cn/en/docs/modules/web) · [上游构建清单](https://github.com/wangwanjie/gately/blob/main/modules.json)
+基线为 Gately `442162e4d0b6`。下表对照当前源码的运行入口、Cargo feature 和已记录的测试。各子功能的验收证据和剩余依赖见 [79 个工作包的进度表](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表) 和 [执行手册](docs/EXECUTION.md)。
 
-| 模块域 | FerrumGate 已实现 | 完成对齐还需交付 |
+| 模块 ID | 当前实现 | 剩余验收 |
 |---|---|---|
-| Web 服务 | HTTP/1.1、HTTP/2、h2c、gRPC、WebSocket；精确域名、通配域名和路径；加权池、备用、被动和主动 HTTP/TCP 检查；重定向、固定文本和静态文件 | HTTP/3、多 Web 监听、导航面板、路径重写、访问策略、请求重试、其他负载策略、缓存、压缩、限流、拓扑 |
-| 证书 | PEM 手动加载、精确和通配 SNI、IP 证书与无 SNI 选择、原子轮换、HTTPS 上游验证；ACME HTTP-01（DNS 名、IPv4 和 IPv6）、Cloudflare DNS-01、CNAME 委托、SOA 区域发现与通配证书、EAB、证书 profile、账户复用、续期、在线换证和本地文件部署 | 其他 DNS 提供商、未完成订单恢复、ARI、部署命令、SSH／容器部署和到期告警 |
-| 端口转发与协议分流 | 独立或 Web 并行的 TCP/UDP 转发，支持端口列表及范围；TCP 顺序目标切换、半关闭、排空、首次数据超时、每源并发配额及出站 PROXY v1/v2；UDP 多目标轮询、建立会话时故障切换、独立会话、按需分配回包缓冲与空闲回收；TCP/UDP 来源 IP／CIDR 访问控制可热重载及按监听端口采集转发指标 | 订阅地址列表、受信任来源的 PROXY 接收、SNI/ALPN 和其他协议分类 |
-| 管理、认证与运维 | TOML、CLI 校验、Unix 原子重载、结构化运行日志、本地回滚步骤、回环 Prometheus 端点 | 独立管理 API、Web UI、会话与角色、OIDC/TOTP/Passkeys、审计、配置历史、备份、其他业务指标和通知 |
-| WAF 与入侵防护 | 按固定路由配置上游，逐跳字段与转发身份边界已实现 | 站点 ACL、CRS 检测与阻断、日志 jail、受限防火墙组件、端口敲门 |
-| DDNS、STUN 与隧道 | 当前路线记录了提供商和运行生命周期的验收要求 | DDNS 提供商与真实读回、STUN/TCP/UDP 穿透、frp、Cloudflare Tunnel、Tailscale、NetBird、EasyTier |
-| 外围服务与发布 | Cargo workspace 产出单进程 `fgate`，Rust 测试经 Cargo 执行 | Docker、终端、文件和任务工具、配置迁移、定制构建、软件包、签名与跨平台发行 |
+| `webservice` | `fgate` 运行 Web 代理和本地站点，支持 HTTP/1.1、HTTP/2、gRPC、WebSocket、后端池、健康检查和内置错误页。管理 API 可保存监听器配置 | 多监听、HTTP/3、站点配置管理、压缩、缓存、限流和可观测性（WP-20、21、27、28） |
+| `ssl` | `fgate` 加载证书并按 SNI/IP 选择，支持热换证、HTTP-01、Cloudflare DNS-01 和本地部署。管理 API 提供脱敏的证书列表及续签设置 | 全 DNS 提供商、证书写入与运行态协调、SSH 与 Docker 部署（WP-31～33） |
+| `portforward` | `fgate` 运行 TCP/UDP 转发，支持多目标、来源规则、配额、出站 PROXY、回环指标和管理 API 查询及分组 | 转发规则写入、Lucky 导入及防火墙实机联调（WP-34、37） |
+| `protoroute`、`ddns`、`stun`、`frp`、`tailscale`、`netbird`、`easytier`、`cloudflared` | 各有可选 crate 和 Cargo feature | 根进程装配、真实 DNS/NAT/隧道联调（WP-35、40～46） |
+| `waf`、`guard`、`knock` | 已有规则引擎、防护和单包授权组件及测试 | 站点和根进程装配、CRS 回归、真实防火墙（WP-50～55） |
+| `docker`、`webterminal`、`webdav`、`ftp`、`smb`、`filebrowser`、`storage`、`backup` | 各有可选 crate 和 Cargo feature | 根进程装配、权限和生产后端联调（WP-60、61、63～67、70） |
+| `notify` | `fgate` 按 `notify.json` 启动事件投递，提供脱敏的管理 API、历史和待重试队列（WP-68） | 配置写入、渠道格式对齐和真实服务商联调 |
+| `perf` | `fgate` 按 `perf.json` 启动采样，在支持的平台采集进程 CPU/RSS，提供历史、规则、告警和指标读接口（WP-69） | 站点和托管进程数据、规则写入、跨平台采样 |
+| `nettools`、`wol` | 各有可选 crate 和 Cargo feature | 根进程装配、系统组件与设备联调（WP-71、72） |
+| `cron` | `fgate` 从显式 `cron.json` 装配计划任务调度和受保护的管理接口（WP-62） | 自定义 DNS、统一时区与日志来源 |
 
-当前交付优先闭合核心模块中的证书自动化和端口转发剩余能力，再接通管理与安全策略。逐模块的全量对齐执行方案见 [GATELY_PARITY_PLAN_ZH.md](docs/GATELY_PARITY_PLAN_ZH.md)，其中按工作包给出上游依据、行为契约、Rust 设计、验收标准与进度表；每个工作包另有一份细化文档，索引在 [docs/plan/README.md](docs/plan/README.md)，实现某个工作包时从它开始；与下方保留的原始架构规划冲突时，以该方案为准。部署契约和复验命令见 [DESIGN.md](docs/DESIGN.md) 与 [EXECUTION.md](docs/EXECUTION.md)。以下保留原始架构规划。
+平台已接入配置历史、回滚、管理 API、会话与 API 令牌、审计、本地诊断 ZIP 和 `ctl`/MCP。管理 SPA 和各业务页面仍待交付。部署契约见 [DESIGN.md](docs/DESIGN.md)。以下为原始架构规划，当前执行顺序以上方进度表为准。
 
 # 项目命名
 
