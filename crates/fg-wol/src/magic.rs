@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
+use tokio::sync::OnceCell;
 
 use crate::model::limits;
 
@@ -212,7 +213,10 @@ pub trait PacketSender: Send + Sync {
 
 /// Real UDP broadcast sender using `socket2` with `SO_BROADCAST`.
 #[derive(Debug, Default)]
-pub struct UdpBroadcastSender;
+pub struct UdpBroadcastSender {
+    ipv4: OnceCell<UdpSocket>,
+    ipv6: OnceCell<UdpSocket>,
+}
 
 impl UdpBroadcastSender {
     fn create_udp_socket(is_v6: bool) -> Result<UdpSocket, WakeError> {
@@ -248,8 +252,12 @@ impl PacketSender for UdpBroadcastSender {
         packet: &'a [u8; 102],
     ) -> BoxFuture<'a, Result<(), WakeError>> {
         Box::pin(async move {
-            let sock = Self::create_udp_socket(target.is_ipv6())?;
-            let written = sock
+            let ipv6 = target.is_ipv6();
+            let socket = if ipv6 { &self.ipv6 } else { &self.ipv4 };
+            let socket = socket
+                .get_or_try_init(|| async { Self::create_udp_socket(ipv6) })
+                .await?;
+            let written = socket
                 .send_to(packet, target)
                 .await
                 .map_err(|e| WakeError::SendFailed(format!("send_to {target}: {e}")))?;
@@ -270,7 +278,7 @@ pub async fn wake(
     broadcast: &[SocketAddr],
     repeat: u8,
 ) -> Result<WakeResult, WakeError> {
-    let sender = UdpBroadcastSender;
+    let sender = UdpBroadcastSender::default();
     wake_with_sender(&sender, macs, broadcast, repeat).await
 }
 
@@ -324,7 +332,7 @@ pub async fn wake_with_sender(
 
 /// Convenience helper for wrapping a custom sender in an `Arc`.
 pub fn default_sender() -> Arc<dyn PacketSender> {
-    Arc::new(UdpBroadcastSender)
+    Arc::new(UdpBroadcastSender::default())
 }
 
 #[cfg(test)]

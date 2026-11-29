@@ -108,15 +108,18 @@ async fn magic_packet_broadcast_and_repeat() {
     assert_eq!(res.repeat, 3);
 
     let mut received = Vec::new();
+    let mut peers = HashSet::new();
     let mut buf = [0u8; 256];
     for _ in 0..6 {
-        let (n, _) = tokio::time::timeout(Duration::from_secs(2), recv_sock.recv_from(&mut buf))
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), recv_sock.recv_from(&mut buf))
             .await
             .expect("timed out waiting for magic packet")
             .unwrap();
         assert_eq!(n, 102);
+        peers.insert(peer);
         received.push(buf[..102].to_vec());
     }
+    assert_eq!(peers.len(), 1);
 
     assert_eq!(
         received
@@ -1262,6 +1265,13 @@ async fn module_loads_defaults_and_drains_cleanly() {
     assert!(dev.enable);
     assert_eq!(dev.macs, vec!["11:22:33:44:55:66"]);
     assert_eq!(dev.agent_token.len(), 64);
+
+    // Configuration saved before background startup must be retained by the watch.
+    let state = module.state();
+    let mut config = (*state.snapshot()).clone();
+    config.devices[0].name = "updated".into();
+    state.save_config(config).unwrap();
+    assert_eq!(state.cfg_tx.subscribe().borrow().devices[0].name, "updated");
 
     // Run module task and drain cleanly.
     let (drain_tx, drain_rx) = watch::channel(false);

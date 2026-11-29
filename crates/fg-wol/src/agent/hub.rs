@@ -287,6 +287,9 @@ impl AgentHub {
                 drop_guard.armed = false;
                 let mut guard = self.inner.lock().expect("agent hub mutex poisoned");
                 if let Some(state) = guard.devices.get_mut(device) {
+                    if state.generation != expected_generation {
+                        return Err(PollError::Revoked);
+                    }
                     if state
                         .active_poller
                         .as_ref()
@@ -323,12 +326,19 @@ impl AgentHub {
     /// Acknowledge a pending command. Returns `true` only if `cmd_id` matches the active
     /// pending command and has not exceeded its 10-second TTL.
     pub async fn ack(&self, device: &str, cmd_id: &str) -> bool {
+        self.ack_with_generation(device, cmd_id, self.generation(device))
+    }
+
+    /// Acknowledge using the revocation generation observed during authentication.
+    pub fn ack_with_generation(&self, device: &str, cmd_id: &str, generation: u64) -> bool {
         let now = self.clock.now();
         let mut guard = self.inner.lock().expect("agent hub mutex poisoned");
         let Some(state) = guard.devices.get_mut(device) else {
             return false;
         };
-        state.last_seen = Some(now);
+        if state.generation != generation {
+            return false;
+        }
 
         let Some(pending) = state.pending_cmd.as_ref() else {
             return false;
@@ -347,10 +357,11 @@ impl AgentHub {
             return false;
         }
 
-        if let Some(acked) = state.pending_cmd.take() {
-            if let Some(ack_tx) = acked.ack_tx {
-                let _ = ack_tx.send(Ok(()));
-            }
+        if let Some(acked) = state.pending_cmd.take()
+            && let Some(ack_tx) = acked.ack_tx
+            && ack_tx.send(Ok(())).is_ok()
+        {
+            state.last_seen = Some(now);
             return true;
         }
         false
@@ -693,6 +704,7 @@ mod tests {
     #[tokio::test]
     async fn hub_token_regenerate_disconnects_old() {
         let hub = Arc::new(AgentHub::new());
+        let old_generation = hub.generation("dev1");
         let hub_poll = Arc::clone(&hub);
         let poller = tokio::spawn(async move {
             hub_poll
@@ -706,5 +718,23 @@ mod tests {
         let res = poller.await.unwrap();
         assert_eq!(res, Err(PollError::Revoked));
         assert!(!hub.online("dev1", SystemTime::now()));
+
+        let generation = hub.generation("dev1");
+        let ((), result) = tokio::join!(
+            biased;
+            async {
+                let command = hub
+                    .poll_with_generation("dev1", "machine-b", Duration::from_secs(1), generation)
+                    .await
+                    .unwrap();
+                let PollResult::Command { id, .. } = command else {
+                    panic!("expected command for the new agent");
+                };
+                assert!(!hub.ack_with_generation("dev1", &id, old_generation));
+                assert!(hub.ack_with_generation("dev1", &id, generation));
+            },
+            hub.send("dev1", Action::Shutdown),
+        );
+        assert_eq!(result, Ok(()));
     }
 }

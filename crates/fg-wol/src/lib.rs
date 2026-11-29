@@ -138,7 +138,7 @@ impl WolState {
             .save(CONFIG_NAME, &cfg)
             .map_err(|e| ApiError::internal(format!("failed to save wol.json: {e}")))?;
         self.config.store(Arc::new(cfg.clone()));
-        let _ = self.cfg_tx.send(cfg);
+        self.cfg_tx.send_replace(cfg);
         Ok(())
     }
 
@@ -180,11 +180,18 @@ impl WolState {
             .devices
             .iter()
             .find(|d| d.key == key)
-            .cloned()
             .ok_or_else(|| ApiError::not_found(format!("device '{key}' not found")))?;
 
+        self.shutdown_configured_device(dev, action).await
+    }
+
+    async fn shutdown_configured_device(
+        &self,
+        device: &model::Device,
+        action: Action,
+    ) -> Result<ShutdownOutcome, ApiError> {
         self.shutdown_mgr
-            .execute(&dev, action, &self.hub, self.deps.ssh_exec.as_ref())
+            .execute(device, action, &self.hub, self.deps.ssh_exec.as_ref())
             .await
             .map_err(ApiError::from)
     }
@@ -215,10 +222,13 @@ impl WolState {
 
     /// Authenticate a raw agent token across all configured `agent` devices using
     /// constant-time comparison (`subtle`), returning `(device_key, current_hub_generation)`.
-    pub fn find_device_by_agent_token(&self, token: &str) -> Option<(String, u64)> {
+    pub async fn find_device_by_agent_token(&self, token: &str) -> Option<(String, u64)> {
         if token.is_empty() {
             return None;
         }
+        // Read the token and generation together with respect to configuration
+        // updates, which persist the new token before revoking the old generation.
+        let _guard = self.write_lock.lock().await;
         let cfg = self.snapshot();
         let mut matched: Option<String> = None;
         for dev in &cfg.devices {

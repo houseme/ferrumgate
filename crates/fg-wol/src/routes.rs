@@ -77,8 +77,9 @@ pub fn required_scopes(
     // Creating, modifying, or copying a device may reference Web Terminal SSH connections.
     if (method == Method::POST && path == "/api/wol/devices")
         || (method == Method::PUT
-            && path.starts_with("/api/wol/devices/")
-            && !path.ends_with("/enable"))
+            && path
+                .strip_prefix("/api/wol/devices/")
+                .is_some_and(|tail| !tail.contains('/')))
         || (method == Method::POST && path.ends_with("/copy"))
     {
         return Some(&["wol:write", "webterminal:write"]);
@@ -468,7 +469,7 @@ async fn update_device(
 ) -> Result<Response, ApiError> {
     evaluate_access(
         &Method::PUT,
-        &format!("/api/wol/devices/{key}"),
+        "/api/wol/devices/{key}",
         ctx.as_deref(),
         Some(incoming.shutdown_mode),
         false,
@@ -829,7 +830,6 @@ async fn shutdown_device(
         .devices
         .iter()
         .find(|d| d.key == key)
-        .cloned()
         .ok_or_else(|| ApiError::not_found(format!("device '{key}' not found")))?;
 
     evaluate_access(
@@ -840,7 +840,9 @@ async fn shutdown_device(
         false,
     )?;
 
-    let outcome: ShutdownOutcome = state.shutdown_device(&key, req.action).await?;
+    // Authorize and dispatch using the same configuration snapshot, even
+    // when a configuration update changes which backend the device uses.
+    let outcome: ShutdownOutcome = state.shutdown_configured_device(dev, req.action).await?;
     Ok(json_response(StatusCode::OK, &outcome))
 }
 
@@ -1119,10 +1121,10 @@ async fn public_agent_poll(
     headers: HeaderMap,
     ctx: Option<Extension<RequestContext>>,
 ) -> Result<Response, ApiError> {
-    let token = extract_agent_token(&headers);
-    let auth_match = token
-        .as_deref()
-        .and_then(|t| state.find_device_by_agent_token(t));
+    let auth_match = match extract_agent_token(&headers) {
+        Some(token) => state.find_device_by_agent_token(&token).await,
+        None => None,
+    };
 
     evaluate_access(
         &Method::POST,
@@ -1163,10 +1165,10 @@ async fn public_agent_ack(
     ctx: Option<Extension<RequestContext>>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let token = extract_agent_token(&headers);
-    let auth_match = token
-        .as_deref()
-        .and_then(|t| state.find_device_by_agent_token(t));
+    let auth_match = match extract_agent_token(&headers) {
+        Some(token) => state.find_device_by_agent_token(&token).await,
+        None => None,
+    };
 
     evaluate_access(
         &Method::POST,
@@ -1176,7 +1178,7 @@ async fn public_agent_ack(
         auth_match.is_some(),
     )?;
 
-    let Some((device_key, _generation)) = auth_match else {
+    let Some((device_key, generation)) = auth_match else {
         return Ok(plain_response(StatusCode::UNAUTHORIZED, "unauthorized"));
     };
 
@@ -1209,7 +1211,10 @@ async fn public_agent_ack(
         ));
     }
 
-    if state.hub.ack(&device_key, &cmd_id).await {
+    if state
+        .hub
+        .ack_with_generation(&device_key, &cmd_id, generation)
+    {
         Ok(plain_response(StatusCode::OK, "ok"))
     } else {
         Ok(plain_response(
