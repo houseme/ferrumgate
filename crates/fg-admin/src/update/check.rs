@@ -198,9 +198,11 @@ impl UpdateChecker {
                 tokio::spawn(async move {
                     let (_cancel_tx, cancel_rx) = watch::channel(false);
                     let view = checker.execute_check(cancel_rx).await;
+                    {
+                        let mut guard = checker.in_flight.lock().await;
+                        *guard = None;
+                    }
                     let _ = tx.send(Some(view));
-                    let mut guard = checker.in_flight.lock().await;
-                    *guard = None;
                 });
                 rx
             }
@@ -366,10 +368,7 @@ impl UpdateChecker {
 
         let fetched = tokio::select! {
             biased;
-            changed = cancel.changed() => {
-                if changed.is_ok() && *cancel.borrow() {
-                    return self.view();
-                }
+            () = super::programs::wait_for_cancel(&mut cancel) => {
                 return self.view();
             }
             res = tokio::time::timeout(self.config.check_timeout, fetch_future) => res,
@@ -429,6 +428,7 @@ impl UpdateChecker {
         let (view, pending, snapshot_to_save) = {
             let mut cache = self.cache.lock().expect("update cache lock poisoned");
             cache.checked_at = Some(now);
+            cache.failed_at = None;
             cache.error = None;
             cache.latest = latest;
             cache.notes = notes;

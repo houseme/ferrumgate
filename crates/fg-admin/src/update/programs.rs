@@ -48,6 +48,23 @@ impl ProgramChecker {
     }
 }
 
+/// Waits until `cancel` transitions to `true`. If all senders are dropped
+/// without signaling cancellation, parks indefinitely so ongoing work can
+/// finish normally.
+pub(crate) async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            if *cancel.borrow() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Runs all registered program checkers sequentially with per-program timeout
 /// and cooperative cancellation.
 ///
@@ -68,11 +85,8 @@ pub async fn check_programs(
         }
         let outcome = tokio::select! {
             biased;
-            changed = cancel.changed() => {
-                if changed.is_ok() && *cancel.borrow() {
-                    break;
-                }
-                continue;
+            () = wait_for_cancel(cancel) => {
+                break;
             }
             res = tokio::time::timeout(per_program_timeout, (checker.check)()) => res,
         };

@@ -44,15 +44,9 @@ pub type KeyVerifyFn = Arc<dyn Fn(&[u8], &[u8]) -> Result<()> + Send + Sync>;
 
 /// Injectable release-signature verifier supporting multiple trusted keys
 /// (e.g., primary key + rotation key from WP-93).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SignatureVerifier {
     keys: Vec<KeyVerifyFn>,
-}
-
-impl Default for SignatureVerifier {
-    fn default() -> Self {
-        Self { keys: Vec::new() }
-    }
 }
 
 impl SignatureVerifier {

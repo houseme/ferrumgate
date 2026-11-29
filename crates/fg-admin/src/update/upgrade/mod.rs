@@ -297,6 +297,11 @@ impl UpgradeManager {
                 releases_resp.status
             )));
         }
+        if releases_resp.body.len() as u64 > MAX_RELEASES_BODY {
+            return Err(FlowAbort::Failed(anyhow!(
+                "releases response exceeds {MAX_RELEASES_BODY} bytes"
+            )));
+        }
         let releases: Vec<GhRelease> = serde_json::from_slice(&releases_resp.body)
             .context("parse releases JSON")
             .map_err(FlowAbort::Failed)?;
@@ -364,10 +369,15 @@ impl UpgradeManager {
             cancel,
         )
         .await?;
-        if checksums_resp.status != 200 || checksums_resp.body.len() as u64 > MAX_CHECKSUMS_BODY {
+        if checksums_resp.status != 200 {
             return Err(FlowAbort::Failed(anyhow!(
                 "failed to download checksums.txt (HTTP {})",
                 checksums_resp.status
+            )));
+        }
+        if checksums_resp.body.len() as u64 > MAX_CHECKSUMS_BODY {
+            return Err(FlowAbort::Failed(anyhow!(
+                "checksums.txt exceeds {MAX_CHECKSUMS_BODY} bytes"
             )));
         }
 
@@ -385,7 +395,12 @@ impl UpgradeManager {
                     cancel,
                 )
                 .await?;
-                if resp.status == 200 && resp.body.len() as u64 <= MAX_SIGNATURE_BODY {
+                if resp.status == 200 {
+                    if resp.body.len() as u64 > MAX_SIGNATURE_BODY {
+                        return Err(FlowAbort::Failed(anyhow!(
+                            "release signature exceeds {MAX_SIGNATURE_BODY} bytes"
+                        )));
+                    }
                     Some(resp.body)
                 } else if resp.status == 404 {
                     None
@@ -496,13 +511,7 @@ async fn fetch_cancelable(
     check_canceled(cancel)?;
     tokio::select! {
         biased;
-        changed = cancel.changed() => {
-            if changed.is_ok() && *cancel.borrow() {
-                Err(FlowAbort::Canceled)
-            } else {
-                Err(FlowAbort::Canceled)
-            }
-        }
+        () = super::programs::wait_for_cancel(cancel) => Err(FlowAbort::Canceled),
         res = fetcher(req) => res.map_err(FlowAbort::Failed),
     }
 }
@@ -749,7 +758,7 @@ fn extract_upload_file(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>> {
         let mut data_end = data_start + next_boundary_rel;
         if data_end >= data_start + 2 && &body[data_end - 2..data_end] == b"\r\n" {
             data_end -= 2;
-        } else if data_end >= data_start + 1 && body[data_end - 1] == b'\n' {
+        } else if data_end > data_start && body[data_end - 1] == b'\n' {
             data_end -= 1;
         }
 
