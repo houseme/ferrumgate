@@ -386,7 +386,7 @@ mod linux {
     /// Probes the host: nftables first, iptables legacy + ipset when the
     /// kernel has no nf_tables. Probe failures are reported with a stable
     /// reason code; nothing is written here.
-    pub(super) fn detect() -> Result<Arc<dyn BanBackend>, FwUnavailable> {
+    pub(crate) fn detect() -> Result<Arc<dyn BanBackend>, FwUnavailable> {
         let nft = look_path("nft");
         if let Some(path) = &nft {
             match run(Some("list tables\n"), path, &["-f", "-"]) {
@@ -443,6 +443,16 @@ mod linux {
         match path.metadata() {
             Ok(metadata) => metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
             Err(_) => false,
+        }
+    }
+
+    fn classify(message: &str) -> FwError {
+        let lowercase = message.to_ascii_lowercase();
+        if lowercase.contains("operation not permitted") || lowercase.contains("permission denied")
+        {
+            FwError::Permission
+        } else {
+            FwError::CommandFailed(message.trim().chars().take(300).collect())
         }
     }
 

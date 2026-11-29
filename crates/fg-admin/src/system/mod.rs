@@ -103,7 +103,7 @@ fn local_interfaces() -> Vec<selfcheck::InterfaceAddress> {
                 let address = parts.next();
                 let name = parts.nth(4);
                 if let (Some(address), Some(name)) = (address, name) {
-                    if let Ok(address) = parse_packed_v6(address) {
+                    if let Some(address) = parse_packed_v6(address) {
                         found.push(selfcheck::InterfaceAddress {
                             address,
                             name: name.to_owned(),
@@ -122,7 +122,7 @@ fn local_interfaces() -> Vec<selfcheck::InterfaceAddress> {
 
 #[cfg(target_os = "linux")]
 fn parse_packed_v6(hex: &str) -> Option<std::net::IpAddr> {
-    use std::net::Ipv6Addr;
+    use std::net::{IpAddr, Ipv6Addr};
     if hex.len() != 32 {
         return None;
     }

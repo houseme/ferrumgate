@@ -110,6 +110,9 @@ impl Process {
 fn host_linux() -> HostStats {
     let mut stats = HostStats::default();
     if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        let mut mem_available = None;
+        let mut swap_total: u64 = 0;
+        let mut swap_free = 0;
         for line in meminfo.lines() {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
@@ -121,25 +124,15 @@ fn host_linux() -> HostStats {
             let Some(kb) = kilobytes else { continue };
             match name {
                 "MemTotal" => stats.mem_total = kb * 1024,
-                "MemAvailable" => stats.mem_used = stats.mem_total.saturating_sub(kb * 1024),
-                "SwapTotal" => stats.swap_used = stats.swap_used.max(0) + 0, // replaced below
+                "MemAvailable" => mem_available = Some(kb * 1024),
+                "SwapTotal" => swap_total = kb * 1024,
+                "SwapFree" => swap_free = kb * 1024,
                 _ => {}
             }
         }
-        // Swap usage needs both fields; recompute from the raw map.
-        let totals: std::collections::HashMap<_, u64> = meminfo
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .filter_map(|(name, value)| {
-                value
-                    .split_whitespace()
-                    .next()
-                    .and_then(|kb| kb.parse::<u64>().ok())
-                    .map(|kb| (name, kb * 1024))
-            })
-            .collect();
-        let swap_total = totals.get("SwapTotal").copied().unwrap_or(0);
-        let swap_free = totals.get("SwapFree").copied().unwrap_or(0);
+        if let Some(available) = mem_available {
+            stats.mem_used = stats.mem_total.saturating_sub(available);
+        }
         stats.swap_used = swap_total.saturating_sub(swap_free);
     }
     if let Ok(loadavg) = fs::read_to_string("/proc/loadavg") {
