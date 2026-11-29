@@ -23,6 +23,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
     time::timeout,
@@ -966,13 +967,25 @@ async fn boundary_checks_origin_credentials_and_body_before_writing() -> Result<
             StatusCode::BAD_REQUEST
         );
     }
-    assert_eq!(
-        server
-            .call("POST", path, &EDIT, vec![b'x'; (4 << 20) + 1])
-            .await?
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
-    );
+    // Expect the rejection from headers alone. A server that closes an
+    // oversized request can race a client that is still sending its body.
+    let status_line = timeout(Duration::from_secs(5), async {
+        let mut stream = TcpStream::connect(server.listen).await?;
+        let headers = format!(
+            "POST {path} HTTP/1.1\r\nHost: admin.test\r\n{}: {}\r\n{}: {}\r\nContent-Length: {}\r\n\r\n",
+            EDIT[0].0,
+            EDIT[0].1,
+            EDIT[1].0,
+            EDIT[1].1,
+            (4 << 20) + 1
+        );
+        stream.write_all(headers.as_bytes()).await?;
+        let mut status = String::new();
+        BufReader::new(stream).read_line(&mut status).await?;
+        Ok::<_, std::io::Error>(status)
+    })
+    .await??;
+    assert!(status_line.starts_with("HTTP/1.1 413 "), "{status_line}");
     assert!(store.load_raw("ddns")?.is_none());
     let (status, headers, _) = server
         .call(

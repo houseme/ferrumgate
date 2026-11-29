@@ -2303,37 +2303,33 @@ mod tests {
 
     #[test]
     fn trusted_sources_exempt_from_trap_and_scan() {
+        // Use a source unique to this test: the trust registry is process-global.
+        const TRUSTED_IP: &str = "198.51.100.55";
+        let addr = TRUSTED_IP.parse().unwrap();
         let (table, _fake) = make_table(BanPolicy::default(), 0);
         let owner = "banlist-test-trusted";
         crate::trust_src::set(
             owner,
             vec![crate::trust_src::TrustedSource {
                 owner: owner.to_owned(),
-                addr: "5.5.5.5".parse().unwrap(),
+                addr,
                 until: None,
                 note: "frpc".to_owned(),
             }],
         );
 
         assert_eq!(
-            auto(&table, "5.5.5.5", 0),
+            auto(&table, TRUSTED_IP, 0),
             BanOutcome::Rejected(RejectReason::TrustedSource)
         );
         assert_eq!(
-            table.ban_auto(
-                "5.5.5.5".parse().unwrap(),
-                None,
-                false,
-                Source::Scan,
-                "r".to_owned(),
-                at(1),
-            ),
+            table.ban_auto(addr, None, false, Source::Scan, "r".to_owned(), at(1)),
             BanOutcome::Rejected(RejectReason::TrustedSource)
         );
         // Non trap/scan sources still ban it.
         assert!(matches!(
             table.ban_auto(
-                "5.5.5.5".parse().unwrap(),
+                addr,
                 None,
                 false,
                 Source::Jail("auth".to_owned()),
@@ -2344,12 +2340,9 @@ mod tests {
         ));
         crate::trust_src::clear(owner);
         assert!(matches!(
-            auto(&table, "5.5.5.5", 3),
+            auto(&table, TRUSTED_IP, 3),
             BanOutcome::Banned { .. }
         ));
-        // The registry is process-global; clear it so later tests in
-        // this binary see a clean slate even when ordering changes.
-        crate::trust_src::clear(owner);
     }
 
     #[test]
