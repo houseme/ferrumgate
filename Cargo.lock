@@ -1221,6 +1221,7 @@ dependencies = [
  "fg-protoroute",
  "fg-stun",
  "fg-tailscale",
+ "fg-waf",
  "fg-webdav",
  "fg-webterminal",
  "futures-util",
@@ -1900,6 +1901,27 @@ name = "fg-testkit"
 version = "0.1.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "fg-waf"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "fg-config",
+ "fg-core",
+ "fg-waf-engine",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

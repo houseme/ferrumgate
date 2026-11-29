@@ -67,6 +67,7 @@ pub fn built(id: &str) -> bool {
         || (matches!(id, "easytier") && cfg!(feature = "mod-easytier"))
         || (matches!(id, "frp") && cfg!(feature = "mod-frp"))
         || (matches!(id, "cloudflared") && cfg!(feature = "mod-cloudflared"))
+        || (matches!(id, "waf") && cfg!(feature = "mod-waf"))
         || (matches!(id, "guard") && cfg!(feature = "mod-guard"))
         || (matches!(id, "knock") && cfg!(feature = "mod-knock"))
         || (matches!(id, "webterminal") && cfg!(feature = "mod-webterminal"))
