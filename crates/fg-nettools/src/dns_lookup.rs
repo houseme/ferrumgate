@@ -67,7 +67,13 @@ pub async fn resolve_target(target: &str) -> Result<IpAddr, String> {
     if let Ok(ip) = target.parse::<IpAddr>() {
         return Ok(ip);
     }
-    if !validate::valid_hostname(target) {
+    // A malformed dotted-quad must not be resolved as a hostname.
+    let numeric = target.strip_suffix('.').unwrap_or(target);
+    let invalid_ipv4 = numeric.split('.').count() == 4
+        && numeric
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.');
+    if invalid_ipv4 || !validate::valid_hostname(target) {
         return Err(format!("无效的目标 {target}"));
     }
     let lookup =
