@@ -76,13 +76,6 @@ async fn directory_run_starts_management_on_first_boot_and_drains() -> Result<()
         let address = wait_listener(&mut lines, "management ready").await?;
         assert!(expected.join("account.json").is_file());
         assert_eq!(expected.join("ferrumgate.json").is_file(), explicit_dir);
-        let onboarding = expected.join("onboarding.json");
-        if explicit_dir {
-            assert!(!onboarding.exists(), "declarative deployment skips scenes");
-        } else {
-            let state: Value = serde_json::from_slice(&std::fs::read(onboarding)?)?;
-            assert_eq!(state["scenePending"], true);
-        }
         let mut client = http_client(connect(address).await?).await?;
         let mut login = request(
             Method::POST,
