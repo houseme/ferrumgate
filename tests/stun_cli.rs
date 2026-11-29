@@ -1,0 +1,217 @@
+#![cfg(all(unix, feature = "mod-stun"))]
+
+use std::{
+    net::SocketAddr,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use fg_auth::{
+    AccountManager,
+    token::{TokenInput, TokenManager},
+};
+use fg_config::ConfigStore;
+use fg_stun::stun::message::{self, MAX_MESSAGE_SIZE};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode, body::Bytes, header};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::{TcpStream, UdpSocket},
+    process::Command,
+    time::{sleep, timeout},
+};
+
+const DEADLINE: Duration = Duration::from_secs(10);
+const RULES: &str = "/api/stun/rules";
+const SETTINGS: &str = "/api/system/settings";
+
+async fn call(
+    admin: SocketAddr,
+    method: Method,
+    path: &str,
+    credentials: Option<(header::HeaderName, &str)>,
+    body: Bytes,
+) -> Result<(StatusCode, Value)> {
+    timeout(DEADLINE, async {
+        let stream = TcpStream::connect(admin).await?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, admin.to_string())
+            .header(header::CONNECTION, "close");
+        if let Some((name, value)) = credentials {
+            request = request.header(name, value);
+        }
+        if !body.is_empty() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let answer = sender.send_request(request.body(Full::new(body))?).await?;
+        let status = answer.status();
+        let bytes = answer.into_body().collect().await?.to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        Ok((status, body))
+    })
+    .await?
+}
+
+async fn update_policy(admin: SocketAddr, cookie: &str, restricted: bool) -> Result<()> {
+    let (status, response) = call(
+        admin,
+        Method::PUT,
+        SETTINGS,
+        Some((header::COOKIE, cookie)),
+        Bytes::from(json!({ "restrictOutbound": restricted }).to_string()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response:?}");
+    assert_eq!(response["restrictOutbound"], restricted);
+    Ok(())
+}
+
+async fn await_mapping(admin: SocketAddr, bearer: &str, mapping: Option<&str>) -> Result<()> {
+    timeout(DEADLINE, async {
+        loop {
+            let (status, response) = call(
+                admin,
+                Method::GET,
+                RULES,
+                Some((header::AUTHORIZATION, bearer)),
+                Bytes::new(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{response:?}");
+            let status = &response[0]["status"];
+            if status["publicAddr"].as_str() == mapping
+                && (mapping.is_some() || status["state"] == "stopped")
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save("ferrumgate", &json!({ "restrictOutbound": true }))?;
+    store.save(
+        "stun",
+        &json!({
+            "settings": {"enable": true, "stunServers": [peer.local_addr()?.to_string()]},
+            "rules": [{
+                "key": "012345abcdef", "name": "loopback fixture", "enable": true,
+                "protocol": "udp", "bind": {"mode": "ip", "ip": "127.0.0.1"},
+                "useGlobalServers": true, "heartbeatInterval": 500,
+                "disableCheck": true, "disableForward": true,
+            }],
+        }),
+    )?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-stun$123"))?;
+    accounts.change_credentials("Fixture-stun$123", "operator", "Local-stun$Fixture123")?;
+    let session = accounts
+        .login("operator", "Local-stun$Fixture123")?
+        .context("fixture admin session")?;
+    let cookie = format!("gately_token={}", session.token);
+    drop(accounts);
+    let manager = TokenManager::open(store, ["stun".into()], Instant::now())?;
+    let (_, token) = manager.create(
+        TokenInput {
+            name: "stun-reader".into(),
+            scopes: vec!["stun:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let bearer = format!("Bearer {token}");
+    drop(manager);
+
+    let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(directory.path())
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_DEMO")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut output = BufReader::new(fgate.stderr.take().context("fgate stderr")?).lines();
+    let admin = timeout(DEADLINE, async {
+        while let Some(line) = output.next_line().await? {
+            if line.contains("management ready") {
+                return line
+                    .split_whitespace()
+                    .find_map(|part| part.strip_prefix("listen="))
+                    .context("management address")?
+                    .parse::<SocketAddr>()
+                    .map_err(anyhow::Error::from);
+            }
+        }
+        anyhow::bail!("management listener did not start")
+    })
+    .await??;
+    assert_eq!(
+        call(admin, Method::GET, RULES, None, Bytes::new()).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    await_mapping(admin, &bearer, None).await?;
+    let mut packet = [0; MAX_MESSAGE_SIZE];
+    assert!(
+        timeout(Duration::from_millis(250), peer.recv_from(&mut packet))
+            .await
+            .is_err()
+    );
+
+    update_policy(admin, &cookie, false).await?;
+    let (length, source) = timeout(DEADLINE, peer.recv_from(&mut packet)).await??;
+    let tx = message::message_tx_id(&packet[..length]).context("expected STUN transaction")?;
+    let mapping = "198.51.100.42:4001";
+    peer.send_to(
+        &message::encode_binding_response(tx, mapping.parse()?),
+        source,
+    )
+    .await?;
+    await_mapping(admin, &bearer, Some(mapping)).await?;
+
+    update_policy(admin, &cookie, true).await?;
+    await_mapping(admin, &bearer, None).await?;
+    while peer.try_recv_from(&mut packet).is_ok() {}
+    assert!(
+        timeout(Duration::from_millis(650), peer.recv_from(&mut packet))
+            .await
+            .is_err()
+    );
+    let pid = fgate.id().context("fgate pid")?.to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(
+        timeout(Duration::from_secs(4), fgate.wait())
+            .await??
+            .success()
+    );
+    Ok(())
+}

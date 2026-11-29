@@ -1,0 +1,248 @@
+#![cfg(all(unix, feature = "mod-nettools"))]
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use fg_auth::token::{TokenInput, TokenManager};
+use fg_config::ConfigStore;
+use hickory_proto::{
+    op::{Message, MessageType, OpCode},
+    rr::{RData, Record, rdata::A},
+};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode, body::Bytes, header};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader, Lines},
+    net::{TcpStream, UdpSocket},
+    process::{Child, ChildStderr, Command},
+    time::timeout,
+};
+
+const DEADLINE: Duration = Duration::from_secs(5);
+const START: &str = "/api/nettools/run";
+
+async fn launch(directory: &Path) -> Result<(Child, Lines<BufReader<ChildStderr>>, SocketAddr)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(directory)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
+        .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut output = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
+    let admin = timeout(DEADLINE, async {
+        while let Some(line) = output.next_line().await? {
+            if line.contains("management ready") {
+                return line
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("listen="))
+                    .context("management address")?
+                    .parse::<SocketAddr>()
+                    .map_err(anyhow::Error::from);
+            }
+            if line.starts_with("Error:") {
+                anyhow::bail!("fgate startup failed: {line}");
+            }
+        }
+        anyhow::bail!("management listener did not start")
+    })
+    .await??;
+    Ok((child, output, admin))
+}
+
+async fn request(
+    admin: SocketAddr,
+    token: Option<&str>,
+    method: Method,
+    path: &str,
+    input: Value,
+) -> Result<(StatusCode, Value)> {
+    timeout(DEADLINE, async {
+        let stream = TcpStream::connect(admin).await?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, admin.to_string())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONNECTION, "close");
+        if let Some(token) = token {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = sender
+            .send_request(request.body(Full::new(Bytes::from(input.to_string())))?)
+            .await?;
+        let status = response.status();
+        let bytes = response.into_body().collect().await?.to_bytes();
+        Ok((status, serde_json::from_slice(&bytes)?))
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-nettools$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-managed-dns"
+        }),
+    )?;
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    store.save(
+        "nettools",
+        &json!({"settings": {"dnsServer": udp.local_addr()?.to_string()}}),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["nettools".into()], Instant::now())?;
+    let (_, writer) = tokens.create(
+        TokenInput {
+            name: "dns-writer".into(),
+            scopes: vec!["nettools:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let (_, reader) = tokens.create(
+        TokenInput {
+            name: "dns-reader".into(),
+            scopes: vec!["nettools:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+
+    let (mut child, _output, admin) = launch(directory.path()).await?;
+    let query = json!({"tool": "dns", "name": "fixture.example.test", "record": "A"});
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(admin, token, Method::POST, START, query.clone())
+                .await?
+                .0,
+            expected
+        );
+    }
+    for rejected in [
+        json!({"tool": "ping", "name": "fixture.example.test"}),
+        json!({"tool": "dns", "name": "fixture.example.test", "server": "127.0.0.1"}),
+    ] {
+        assert_eq!(
+            request(admin, Some(&writer), Method::POST, START, rejected)
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(75), udp.recv_from(&mut [0; 512]))
+            .await
+            .is_err(),
+        "rejected requests contacted the resolver"
+    );
+
+    let (status, job) = request(admin, Some(&writer), Method::POST, START, query.clone()).await?;
+    assert!(status.is_success(), "{status} {job}");
+    let id = job["id"].as_str().context("job id")?;
+    let mut wire = [0; 512];
+    let (size, source) = timeout(DEADLINE, udp.recv_from(&mut wire)).await??;
+    let received = Message::from_vec(&wire[..size])?;
+    let question = received.queries.first().context("DNS question")?;
+    assert_eq!(question.name.to_utf8(), "fixture.example.test.");
+    let mut reply = Message::new(received.metadata.id, MessageType::Response, OpCode::Query);
+    reply.add_query(question.clone());
+    reply.answers.push(Record::from_rdata(
+        question.name.clone(),
+        60,
+        RData::A(A(Ipv4Addr::LOCALHOST)),
+    ));
+    udp.send_to(&reply.to_vec()?, source).await?;
+
+    let path = format!("/api/nettools/tasks/{id}");
+    let final_job = timeout(DEADLINE, async {
+        loop {
+            let (status, job) =
+                request(admin, Some(&reader), Method::GET, &path, Value::Null).await?;
+            assert_eq!(status, StatusCode::OK);
+            if job["status"] != "running" {
+                return Ok::<_, anyhow::Error>(job);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(final_job["status"], "done", "{final_job}");
+    assert!(final_job["lines"].to_string().contains("A 127.0.0.1"));
+    assert!(
+        timeout(Duration::from_millis(75), udp.recv_from(&mut wire))
+            .await
+            .is_err(),
+        "managed DNS performed more than one exchange"
+    );
+    let (_, pending) = request(admin, Some(&writer), Method::POST, START, query.clone()).await?;
+    let pending = format!(
+        "/api/nettools/tasks/{}",
+        pending["id"].as_str().context("pending job id")?
+    );
+    timeout(DEADLINE, udp.recv_from(&mut wire)).await??;
+    assert_eq!(
+        request(admin, Some(&writer), Method::DELETE, &pending, Value::Null)
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    timeout(DEADLINE, async {
+        loop {
+            let (status, job) =
+                request(admin, Some(&reader), Method::GET, &pending, Value::Null).await?;
+            assert_eq!(status, StatusCode::OK);
+            if job["status"] != "running" {
+                assert_eq!(job["status"], "cancelled", "{job}");
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    child.kill().await?;
+
+    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    let (mut child, _output, admin) = launch(directory.path()).await?;
+    assert_eq!(
+        request(admin, Some(&writer), Method::POST, START, query)
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        timeout(Duration::from_millis(75), udp.recv_from(&mut wire))
+            .await
+            .is_err(),
+        "restricted query contacted the resolver"
+    );
+    child.kill().await?;
+    Ok(())
+}

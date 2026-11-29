@@ -46,15 +46,23 @@ mod ddns;
 #[cfg(feature = "mod-ftp")]
 mod ftp;
 mod modules;
+#[cfg(feature = "mod-nettools")]
+mod nettools;
 mod nginx_import;
 #[cfg(feature = "mod-notify")]
 mod notify;
 mod portforward_admin;
 #[cfg(feature = "mod-protoroute")]
 mod protoroute;
+#[cfg(feature = "mod-smb")]
+mod smb;
+#[cfg(feature = "mod-stun")]
+mod stun;
 mod web_admin;
 #[cfg(feature = "mod-webdav")]
 mod webdav;
+#[cfg(feature = "mod-webterminal")]
+mod webterminal;
 
 /// How `bootstrap::serve` finished: a normal drain or a restart request.
 pub enum Outcome {

@@ -1,0 +1,216 @@
+#![cfg(all(unix, feature = "mod-docker"))]
+
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use fg_auth::token::{TokenInput, TokenManager};
+use fg_config::ConfigStore;
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::{Method, Request, Response, StatusCode, body::Bytes, header, service::service_fn};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use time::OffsetDateTime;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::{TcpStream, UnixListener},
+    process::Command,
+    time::timeout,
+};
+
+const DEADLINE: Duration = Duration::from_secs(8);
+const CONTAINERS: &str = "/api/docker/containers";
+
+async fn call(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+) -> Result<(StatusCode, Bytes)> {
+    timeout(DEADLINE, async {
+        let stream = TcpStream::connect(address).await?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(conn);
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "localhost")
+            .header(header::CONNECTION, "close");
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = sender
+            .send_request(req.body(Empty::<Bytes>::new())?)
+            .await?;
+        Ok((
+            response.status(),
+            response.into_body().collect().await?.to_bytes(),
+        ))
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let socket = directory.path().join("engine.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let container_mode = Arc::new(AtomicUsize::new(0));
+    let engine = tokio::spawn({
+        let reads = reads.clone();
+        let container_mode = container_mode.clone();
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let reads = reads.clone();
+                let container_mode = container_mode.clone();
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(move |req| {
+                        assert_eq!(req.method(), Method::GET);
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        let (status, body) = match req.uri().path() {
+                            "/info" => (StatusCode::OK, Bytes::from_static(br#"{"ID":"daemon-id-fixture","Name":"daemon-name-fixture","Containers":2}"#)),
+                            "/version" => (StatusCode::OK, Bytes::from_static(br#"{"Version":"29.0.0","ApiVersion":"1.52"}"#)),
+                            "/containers/json" => {
+                                assert_eq!(req.uri().query(), Some("all=1"));
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+                                    _ => (StatusCode::OK, Bytes::from_static(br#"[{"Id":"one","Names":["/fixture"],"Image":"local/fixture","State":"running","Command":"serve --password=container-secret-fixture","Labels":{"secret":"label-secret-fixture"}},{"Id":"two","State":"exited"}]"#)),
+                                }
+                            }
+                            path => panic!("unexpected Docker fixture path {path}"),
+                        };
+                        async move {
+                            Ok::<_, Infallible>(Response::builder().status(status).body(Full::new(body)).unwrap())
+                        }
+                    }))
+                    .await;
+            }
+        }
+    });
+
+    let config = directory.path().join("config");
+    let store = ConfigStore::open(&config)?;
+    fg_auth::AccountManager::open(store.clone(), Some("Docker-admin-fixture$123"))?;
+    store.save(
+        "docker",
+        &json!({"host":format!("unix://{}", socket.display())}),
+    )?;
+    let tokens = TokenManager::open(store, ["docker".into(), "status".into()], Instant::now())?;
+    let token = |name: &str, scope: &str| -> Result<String> {
+        Ok(tokens
+            .create(
+                TokenInput {
+                    name: name.to_owned(),
+                    scopes: vec![scope.to_owned()],
+                    disabled: false,
+                    expires_at: None,
+                    group: None,
+                },
+                OffsetDateTime::now_utc(),
+            )?
+            .1)
+    };
+    let reader = token("docker-reader", "docker:read")?;
+    let writer = token("docker-writer", "docker:write")?;
+    let wrong_scope = token("status-reader", "status:read")?;
+    drop(tokens);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(&config)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_DEMO")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stderr.take().context("management stderr")?).lines();
+    let address = timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("management ready") {
+                return Ok::<_, anyhow::Error>(
+                    line.split_whitespace()
+                        .find_map(|field| field.strip_prefix("listen="))
+                        .context("management address")?
+                        .parse()?,
+                );
+            }
+        }
+        anyhow::bail!("management did not start")
+    })
+    .await??;
+
+    assert_eq!(
+        call(address, Method::GET, CONTAINERS, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(address, Method::GET, CONTAINERS, Some(&wrong_scope))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        call(address, Method::POST, CONTAINERS, Some(&writer))
+            .await?
+            .0
+            .is_client_error()
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+    let (status, document) = call(address, Method::GET, "/api/openapi.json", Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let document: Value = serde_json::from_slice(&document)?;
+    assert_eq!(
+        document["paths"][CONTAINERS]["get"]["x-required-scope"],
+        "docker:read"
+    );
+    assert!(document["paths"][CONTAINERS]["post"].is_null());
+
+    let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&info).contains("daemon-"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&info)?["version"]["version"],
+        "29.0.0"
+    );
+    for credential in [&reader, &writer] {
+        let (status, bytes) = call(
+            address,
+            Method::GET,
+            "/api/docker/containers?status=running",
+            Some(credential),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!String::from_utf8_lossy(&bytes).contains("secret-fixture"));
+        let result: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(result.as_array().context("container collection")?.len(), 1);
+        assert_eq!(result[0]["id"], "one");
+        assert_eq!(result[0]["command"], "********");
+        assert_eq!(result[0]["labels"], json!({}));
+    }
+
+    for mode in [1, 2] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, CONTAINERS, Some(&reader)).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+    }
+    child.kill().await?;
+    engine.abort();
+    Ok(())
+}

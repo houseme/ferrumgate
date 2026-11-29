@@ -558,13 +558,21 @@ async fn management_applies_settings_live_and_restarts_with_saved_listener_and_m
         "protoroute",
         #[cfg(feature = "mod-ddns")]
         "ddns",
+        #[cfg(feature = "mod-stun")]
+        "stun",
         "webservice",
+        #[cfg(feature = "mod-webterminal")]
+        "webterminal",
         #[cfg(feature = "mod-cron")]
         "cron",
+        #[cfg(feature = "mod-docker")]
+        "docker",
         #[cfg(feature = "mod-webdav")]
         "webdav",
         #[cfg(feature = "mod-ftp")]
         "ftp",
+        #[cfg(feature = "mod-smb")]
+        "smb",
         #[cfg(feature = "mod-filebrowser")]
         "filebrowser",
         #[cfg(feature = "mod-storage")]
@@ -573,6 +581,8 @@ async fn management_applies_settings_live_and_restarts_with_saved_listener_and_m
         "notify",
         #[cfg(feature = "mod-perf")]
         "perf",
+        #[cfg(feature = "mod-nettools")]
+        "nettools",
         #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
         "backup",
     ];

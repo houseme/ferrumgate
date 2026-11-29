@@ -12,12 +12,20 @@ use super::backup;
 use super::ddns;
 #[cfg(feature = "mod-ftp")]
 use super::ftp;
+#[cfg(feature = "mod-nettools")]
+use super::nettools;
 #[cfg(feature = "mod-notify")]
 use super::notify;
 #[cfg(feature = "mod-protoroute")]
 use super::protoroute;
+#[cfg(feature = "mod-smb")]
+use super::smb;
+#[cfg(feature = "mod-stun")]
+use super::stun;
 #[cfg(feature = "mod-webdav")]
 use super::webdav;
+#[cfg(feature = "mod-webterminal")]
+use super::webterminal;
 
 pub(super) const MANAGEMENT_REGISTRY: fg_core::registry::Registry =
     fg_core::registry::Registry::new(&[
@@ -44,6 +52,16 @@ pub(super) const MANAGEMENT_REGISTRY: fg_core::registry::Registry =
         "storage",
         #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
         "backup",
+        #[cfg(feature = "mod-stun")]
+        "stun",
+        #[cfg(feature = "mod-webterminal")]
+        "webterminal",
+        #[cfg(feature = "mod-docker")]
+        "docker",
+        #[cfg(feature = "mod-smb")]
+        "smb",
+        #[cfg(feature = "mod-nettools")]
+        "nettools",
     ]);
 
 pub(super) struct ManagementModules {
@@ -67,6 +85,16 @@ pub(super) struct ManagementModules {
     storage: Option<fg_storage::Module>,
     #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
     backup: Option<fg_backup::Module>,
+    #[cfg(feature = "mod-stun")]
+    stun: Option<fg_stun::Module>,
+    #[cfg(feature = "mod-webterminal")]
+    webterminal: Option<fg_webterminal::WebTerminalInventory>,
+    #[cfg(feature = "mod-docker")]
+    docker: Option<fg_docker::Inventory>,
+    #[cfg(feature = "mod-smb")]
+    smb: Option<fg_smb::Module>,
+    #[cfg(feature = "mod-nettools")]
+    nettools: Option<fg_nettools::DnsDiagnostics>,
 }
 
 impl ManagementModules {
@@ -127,6 +155,24 @@ impl ManagementModules {
             storage,
             #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
             backup,
+            #[cfg(feature = "mod-stun")]
+            stun: stun::prepare(store.clone(), settings, events.clone(), demo)
+                .context("prepare STUN")?,
+            #[cfg(feature = "mod-webterminal")]
+            webterminal: webterminal::prepare(store, settings, demo)
+                .context("prepare Web terminal inventory")?,
+            #[cfg(feature = "mod-docker")]
+            docker: if demo || disabled("docker") {
+                None
+            } else {
+                fg_docker::Inventory::configured(store).context("prepare Docker inventory")?
+            },
+            #[cfg(feature = "mod-smb")]
+            smb: smb::prepare(store.clone(), settings, events.clone(), demo)
+                .context("prepare SMB")?,
+            #[cfg(feature = "mod-nettools")]
+            nettools: nettools::prepare(store.clone(), settings, demo)
+                .context("prepare DNS diagnostics")?,
         })
     }
 
@@ -158,6 +204,16 @@ impl ManagementModules {
             ("storage", self.storage.is_some()),
             #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
             ("backup", self.backup.is_some()),
+            #[cfg(feature = "mod-stun")]
+            ("stun", self.stun.is_some()),
+            #[cfg(feature = "mod-webterminal")]
+            ("webterminal", self.webterminal.is_some()),
+            #[cfg(feature = "mod-docker")]
+            ("docker", self.docker.is_some()),
+            #[cfg(feature = "mod-smb")]
+            ("smb", self.smb.is_some()),
+            #[cfg(feature = "mod-nettools")]
+            ("nettools", self.nettools.is_some()),
         ]
         .into_iter()
         .filter(|(_, enabled)| !enabled)
@@ -217,6 +273,31 @@ impl ManagementModules {
             Some(module) => backup::mount(router, module),
             None => router,
         };
+        #[cfg(feature = "mod-stun")]
+        let router = match &self.stun {
+            Some(module) => stun::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-webterminal")]
+        let router = match &self.webterminal {
+            Some(module) => webterminal::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-docker")]
+        let router = match &self.docker {
+            Some(module) => module.mount_admin(router),
+            None => router,
+        };
+        #[cfg(feature = "mod-smb")]
+        let router = match &self.smb {
+            Some(module) => smb::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-nettools")]
+        let router = match &self.nettools {
+            Some(module) => nettools::mount(router, module),
+            None => router,
+        };
         router
     }
 
@@ -260,6 +341,18 @@ impl ManagementModules {
         }
         #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
         if let Some(module) = self.backup {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-stun")]
+        if let Some(module) = self.stun {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-smb")]
+        if let Some(module) = self.smb {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-nettools")]
+        if let Some(module) = self.nettools {
             tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
         }
         drop(drain);
