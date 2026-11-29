@@ -207,6 +207,12 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
             reason,
         });
     }
+    if let Err(reason) = site.validate_compression() {
+        problems.push(Problem {
+            field: field("compression"),
+            reason: reason.to_owned(),
+        });
+    }
 
     match site.site_type.trim() {
         "proxy" if site.targets.is_empty() => problems.push(Problem {

@@ -34,6 +34,9 @@ mod udp;
 #[path = "gateway/websocket.rs"]
 mod websocket;
 #[cfg(unix)]
+#[path = "gateway/wp27_compression.rs"]
+mod wp27_compression;
+#[cfg(unix)]
 #[path = "gateway/wp27_error_pages.rs"]
 mod wp27_error_pages;
 #[cfg(unix)]

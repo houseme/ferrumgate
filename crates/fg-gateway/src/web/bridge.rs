@@ -61,6 +61,8 @@ pub(crate) type CompiledSiteHandler = RouteAction;
 /// this function is async. Unknown `site_type` values are rejected.
 pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Vec<String>> {
     let label = site_label(site);
+    site.validate_compression()
+        .map_err(|error| vec![format!("site {label}: compression: {error}")])?;
     match site.site_type.as_str() {
         "proxy" => compile_proxy_site(site, &label),
         "redirect" => {
@@ -332,6 +334,7 @@ pub(crate) async fn compile_routes_with_observations(
         if site.domains.is_empty() {
             domains.push(&catch_all);
         }
+        let mut fixed_text_gzip = None;
         for domain in domains {
             let Some(host) = legacy_normalize(domain) else {
                 errors.push(format!("site {label}: invalid domain {domain:?}"));
@@ -350,7 +353,7 @@ pub(crate) async fn compile_routes_with_observations(
             if host.contains('*') && !by_host.contains_key(&host) {
                 wildcards.push(host.clone());
             }
-            let action = match compile_site_handler(site).await {
+            let mut action = match compile_site_handler(site).await {
                 Ok(action) => action,
                 Err(site_errors) => {
                     errors.extend(
@@ -361,6 +364,18 @@ pub(crate) async fn compile_routes_with_observations(
                     continue;
                 }
             };
+            if site.compression.is_some_and(|config| config.enabled)
+                && let RouteAction::Response(SiteResponse::Text {
+                    status,
+                    content_type,
+                    body,
+                    gzip,
+                }) = &mut action
+            {
+                gzip.clone_from(fixed_text_gzip.get_or_insert_with(|| {
+                    super::compress::prepare_fixed_text(*status, content_type, body)
+                }));
+            }
             by_host.entry(host).or_default().push(Route {
                 prefix: "/".to_owned(),
                 action,

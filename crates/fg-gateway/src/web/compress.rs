@@ -14,7 +14,7 @@ use std::io::Write;
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::Response,
 };
 use flate2::{Compression, write::GzEncoder};
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 /// Responses smaller than this byte threshold are left uncompressed.
 pub const MIN_COMPRESS_SIZE: usize = 256;
+const MAX_FIXED_TEXT_BYTES: usize = 64 * 1024;
 
 /// Site-level compression toggle (applicable to proxy, static, and text sites;
 /// redirect sites are excluded).
@@ -72,21 +73,29 @@ struct AcceptWeights {
     star: Option<f32>,
 }
 
-fn parse_accept_encoding(accept_encoding: Option<&HeaderValue>) -> AcceptWeights {
+fn parse_accept_encoding<'a>(
+    accept_encoding: impl IntoIterator<Item = &'a HeaderValue>,
+) -> AcceptWeights {
     let mut weights = AcceptWeights::default();
-    let Some(raw) = accept_encoding.and_then(|v| v.to_str().ok()) else {
-        return weights;
-    };
-
-    for item in raw.split(',') {
+    for item in accept_encoding
+        .into_iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|line| line.split(','))
+    {
         let mut parts = item.split(';');
         let Some(coding_raw) = parts.next() else {
             continue;
         };
-        let coding = coding_raw.trim().to_ascii_lowercase();
-        if coding.is_empty() {
+        let coding = coding_raw.trim();
+        let weight = if coding.eq_ignore_ascii_case("br") {
+            &mut weights.br
+        } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            &mut weights.gzip
+        } else if coding == "*" {
+            &mut weights.star
+        } else {
             continue;
-        }
+        };
 
         let mut q: f32 = 1.0;
         let mut valid_q = true;
@@ -105,14 +114,14 @@ fn parse_accept_encoding(accept_encoding: Option<&HeaderValue>) -> AcceptWeights
             continue;
         }
 
-        match coding.as_str() {
-            "br" => weights.br = Some(q),
-            "gzip" | "x-gzip" => {
-                weights.gzip = Some(weights.gzip.map_or(q, |prev| prev.max(q)));
+        // Preserve an explicit refusal even across duplicate header lines.
+        *weight = Some(weight.map_or(q, |prior| {
+            if prior == 0.0 || q == 0.0 {
+                0.0
+            } else {
+                prior.max(q)
             }
-            "*" => weights.star = Some(q),
-            _ => {}
-        }
+        }));
     }
     weights
 }
@@ -178,7 +187,10 @@ pub fn negotiate(accept_encoding: Option<&HeaderValue>) -> Encoding {
 /// via `*` without `gzip;q=0`). Falls back to `Identity` when only `br` is
 /// accepted (since no brotli encoder crate is in the workspace dependencies).
 pub fn negotiate_runtime(accept_encoding: Option<&HeaderValue>) -> Encoding {
-    let w = parse_accept_encoding(accept_encoding);
+    runtime_encoding(parse_accept_encoding(accept_encoding))
+}
+
+fn runtime_encoding(w: AcceptWeights) -> Encoding {
     if w.gzip.is_some_and(|q| q > 0.0) {
         return Encoding::Gzip;
     }
@@ -186,6 +198,37 @@ pub fn negotiate_runtime(accept_encoding: Option<&HeaderValue>) -> Encoding {
         return Encoding::Gzip;
     }
     Encoding::Identity
+}
+
+/// Prepare one optional representation per site at configuration load time.
+pub(crate) fn prepare_fixed_text(
+    status: StatusCode,
+    content_type: &HeaderValue,
+    body: &Bytes,
+) -> Option<Bytes> {
+    if status != StatusCode::OK
+        || !(MIN_COMPRESS_SIZE..=MAX_FIXED_TEXT_BYTES).contains(&body.len())
+        || !content_type.to_str().is_ok_and(compressible)
+    {
+        return None;
+    }
+    let gzip = gzip_compress(body).ok()?;
+    (gzip.len() < body.len()).then(|| Bytes::from(gzip))
+}
+
+pub(crate) fn accepts_fixed_text_gzip(method: &Method, headers: &HeaderMap) -> bool {
+    (method == Method::GET || method == Method::HEAD)
+        && ![
+            header::AUTHORIZATION,
+            header::PROXY_AUTHORIZATION,
+            header::COOKIE,
+            header::RANGE,
+        ]
+        .iter()
+        .any(|name| headers.contains_key(name))
+        && runtime_encoding(parse_accept_encoding(
+            headers.get_all(header::ACCEPT_ENCODING),
+        )) == Encoding::Gzip
 }
 
 /// Returns `true` when `content_type` represents a compressible text-like type.

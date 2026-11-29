@@ -148,6 +148,9 @@ pub struct Site {
     /// Opt in to the site's built-in error page and upstream interception.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_page: Option<ErrorPageSite>,
+    /// Opt in to gzip for a public fixed-text site.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compression: Option<super::compress::CompressConfig>,
     /// Empty allow list = CORS disabled.
     pub cors: CorsSite,
     /// At most 16 entries.
@@ -258,6 +261,7 @@ impl Default for Site {
             request_headers: Vec::new(),
             response_headers: Vec::new(),
             error_page: None,
+            compression: None,
             cors: Default::default(),
             identity_headers: Vec::new(),
             user_routes: Vec::new(),
@@ -291,6 +295,19 @@ impl Site {
     /// Serde field default: forwarding headers stay on unless disabled.
     fn default_true() -> bool {
         true
+    }
+
+    pub(crate) fn validate_compression(&self) -> Result<(), &'static str> {
+        if self.compression.is_some_and(|config| config.enabled)
+            && (self.site_type != "text"
+                || self.basic_auth
+                || self.web_auth
+                || self.shared_users
+                || self.forward_auth.is_some())
+        {
+            return Err("compression requires a fixed-text site without authentication");
+        }
+        Ok(())
     }
 }
 

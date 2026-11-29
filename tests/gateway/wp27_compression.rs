@@ -1,0 +1,123 @@
+use anyhow::Result;
+use fg_gateway::web::compress::gzip_compress;
+use http_body_util::BodyExt;
+use hyper::{Method, StatusCode, header};
+use serde_json::json;
+use tokio::time::timeout;
+
+use crate::common::{DEADLINE, Gateway, connect, full, http_client, request, send};
+
+#[tokio::test]
+async fn directory_fixed_text_gzip_respects_variants_and_bypasses() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let public = "A public fixture served without request interpolation.\n".repeat(20);
+    let small = "a".repeat(255);
+    let large = "a".repeat(64 * 1024 + 1);
+    let site = |host: &str, text: &str| {
+        json!({
+            "name": host,
+            "domains": [host],
+            "siteType": "text",
+            "textBody": text,
+            "compression": {"enabled": true}
+        })
+    };
+    let mut enabled = site("enabled.test", &public);
+    enabled["domains"] = json!(["enabled.test", "alias.test"]);
+    let mut no_option = site("default.test", &public);
+    no_option.as_object_mut().unwrap().remove("compression");
+    let mut stream = site("events.test", &public);
+    stream["textContentType"] = json!("text/event-stream");
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "key": "text", "enable": true, "listenIp": "127.0.0.1", "port": 0,
+                "sites": [enabled, no_option, stream, site("short.test", &small), site("large.test", &large)]
+            }]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    let gzip = |method, host| {
+        let mut req = request(method, "/", host, full(""));
+        req.headers_mut()
+            .insert(header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
+        req
+    };
+
+    let response = send(&mut client, gzip(Method::GET, "enabled.test")).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+    let length = response.headers()[header::CONTENT_LENGTH]
+        .to_str()?
+        .parse::<usize>()?;
+    let vary = response.headers()[header::VARY].clone();
+    assert!(vary.to_str()?.contains("Accept-Encoding"));
+    assert!(vary.to_str()?.contains("Authorization"));
+    assert!(vary.to_str()?.contains("Cookie"));
+    assert!(vary.to_str()?.contains("Range"));
+    let encoded = timeout(DEADLINE, response.into_body().collect())
+        .await??
+        .to_bytes();
+    assert_eq!(encoded.len(), length);
+    assert!(encoded.len() < public.len());
+    assert_eq!(encoded.as_ref(), gzip_compress(public.as_bytes())?);
+
+    let head = send(&mut client, gzip(Method::HEAD, "alias.test")).await?;
+    assert_eq!(head.headers()[header::CONTENT_ENCODING], "gzip");
+    assert_eq!(head.headers()[header::VARY], vary);
+    assert_eq!(
+        head.headers()[header::CONTENT_LENGTH]
+            .to_str()?
+            .parse::<usize>()?,
+        length
+    );
+    assert!(
+        timeout(DEADLINE, head.into_body().collect())
+            .await??
+            .to_bytes()
+            .is_empty()
+    );
+
+    for (name, value) in [
+        (header::RANGE, "bytes=0-19"),
+        (header::COOKIE, "session=fixture"),
+        (header::AUTHORIZATION, "Bearer fixture"),
+        (header::PROXY_AUTHORIZATION, "Bearer fixture"),
+        (header::ACCEPT_ENCODING, "gzip;q=0, *"),
+    ] {
+        let mut req = gzip(Method::GET, "enabled.test");
+        req.headers_mut().append(name, value.parse()?);
+        let response = send(&mut client, req).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::VARY], vary);
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(
+            timeout(DEADLINE, response.into_body().collect())
+                .await??
+                .to_bytes(),
+            public.as_bytes()
+        );
+    }
+
+    for (host, expected) in [
+        ("default.test", &public),
+        ("events.test", &public),
+        ("short.test", &small),
+        ("large.test", &large),
+    ] {
+        let response = send(&mut client, gzip(Method::GET, host)).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+        assert!(!response.headers().contains_key(header::VARY));
+        assert_eq!(
+            timeout(DEADLINE, response.into_body().collect())
+                .await??
+                .to_bytes(),
+            expected.as_bytes()
+        );
+    }
+    Ok(())
+}

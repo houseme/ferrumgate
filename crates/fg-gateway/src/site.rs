@@ -5,7 +5,9 @@ use http_body_util::{Either, Full};
 use hyper::{
     Method, Response, StatusCode, Uri,
     body::Bytes,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION},
+    header::{
+        CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, VARY,
+    },
     http::uri::{Authority, PathAndQuery},
 };
 use serde::Deserialize;
@@ -13,6 +15,7 @@ use serde::Deserialize;
 use crate::{
     config::valid_authority,
     static_files::{LocalBody, RawStatic, StaticFiles},
+    web::compress,
 };
 
 #[derive(Deserialize, serde::Serialize)]
@@ -44,6 +47,7 @@ pub(crate) enum SiteResponse {
         status: StatusCode,
         content_type: HeaderValue,
         body: Bytes,
+        gzip: Option<Bytes>,
     },
 }
 
@@ -126,6 +130,7 @@ impl SiteResponse {
                     status: StatusCode::from_u16(status)?,
                     content_type: HeaderValue::from_str(content_type)?,
                     body: Bytes::from(body),
+                    gzip: None,
                 })
             }
         }
@@ -203,21 +208,34 @@ impl SiteResponse {
                 status,
                 content_type,
                 body,
+                gzip,
             } => {
+                let encoded = gzip
+                    .as_ref()
+                    .filter(|_| compress::accepts_fixed_text_gzip(method, headers));
+                let representation = encoded.unwrap_or(body);
                 let content = if method == Method::HEAD {
                     Bytes::new()
                 } else {
-                    body.clone()
+                    representation.clone()
                 };
                 let mut reply = Response::new(Full::new(content));
                 *reply.status_mut() = *status;
-                reply
-                    .headers_mut()
-                    .insert(CONTENT_TYPE, content_type.clone());
+                let output_headers = reply.headers_mut();
+                output_headers.insert(CONTENT_TYPE, content_type.clone());
+                if gzip.is_some() {
+                    output_headers.insert(
+                        VARY,
+                        HeaderValue::from_static(
+                            "Accept-Encoding, Authorization, Proxy-Authorization, Cookie, Range",
+                        ),
+                    );
+                }
+                if encoded.is_some() {
+                    output_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                }
                 if !matches!(*status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED) {
-                    reply
-                        .headers_mut()
-                        .insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+                    output_headers.insert(CONTENT_LENGTH, HeaderValue::from(representation.len()));
                 }
                 Ok(reply.map(Either::Left))
             }
