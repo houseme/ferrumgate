@@ -1556,6 +1556,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "fg-admin",
  "fg-config",
  "fg-core",
  "fg-logging",

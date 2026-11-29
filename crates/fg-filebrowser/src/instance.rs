@@ -34,9 +34,10 @@ pub struct InstanceStatus {
 /// (configured `binPath` → config dir `bin/` → `PATH`).
 pub struct InstanceRuntime {
     config_dir: PathBuf,
-    proc: Arc<fg_proc::Proc>,
+    proc: Option<Arc<fg_proc::Proc>>,
     logs: fg_proc::supervise::LogHandle,
-    supervisors: Mutex<HashMap<String, Arc<fg_proc::supervise::Supervisor>>>,
+    supervisors: Mutex<HashMap<String, SupervisedInstance>>,
+    failures: Mutex<HashMap<String, String>>,
     /// The configured `binPath` mirror (set by the module on load and on
     /// settings saves); `None` → config dir `bin/` → `PATH`.
     configured_program_path: Mutex<Option<PathBuf>>,
@@ -45,13 +46,23 @@ pub struct InstanceRuntime {
     op_lock: AsyncMutex<()>,
 }
 
+struct SupervisedInstance {
+    process: Arc<fg_proc::supervise::Supervisor>,
+    _published: Vec<Arc<Path>>,
+}
+
 impl InstanceRuntime {
     pub fn new(config_dir: PathBuf, proc: Arc<fg_proc::Proc>) -> Self {
+        Self::with_proc(config_dir, Some(proc))
+    }
+
+    pub(crate) fn with_proc(config_dir: PathBuf, proc: Option<Arc<fg_proc::Proc>>) -> Self {
         Self {
             config_dir,
             proc,
             logs: fg_proc::supervise::LogHandle::tracing(),
             supervisors: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
             configured_program_path: Mutex::new(None),
             op_lock: AsyncMutex::new(()),
         }
@@ -68,42 +79,32 @@ impl InstanceRuntime {
     }
 
     /// Writes the rendered Quantum config (0600, atomic replace).
-    fn write_config(&self, instance: &Instance) -> std::io::Result<PathBuf> {
+    fn write_config(config_dir: &Path, instance: &Instance) -> std::io::Result<PathBuf> {
         use std::io::Write;
 
-        let dir = self.data_dir(&instance.key);
-        std::fs::create_dir_all(&dir)?;
+        let root = config_dir.canonicalize()?.join(limits::DATA_DIR_NAME);
+        let dir = root.join(&instance.key);
+        for path in [&root, &dir] {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(std::io::Error::other("unsafe File Browser data directory"));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            fg_core::fsperm::mkdir_all(path, 0o700)?;
+            if path.canonicalize()? != *path {
+                return Err(std::io::Error::other("unsafe File Browser data directory"));
+            }
+        }
         let path = dir.join("config.json");
         let rendered = crate::render::render_config(instance, &dir);
         let bytes = serde_json::to_vec_pretty(&rendered)
             .map_err(|error| std::io::Error::other(error.to_string()))?;
-        let temp = dir.join("config.json.tmp");
-        {
-            #[cfg(unix)]
-            let mut file = {
-                use std::os::unix::fs::OpenOptionsExt;
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&temp)?
-            };
-            #[cfg(not(unix))]
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&temp)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&temp, &path)?;
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        temp.write_all(&bytes)?;
+        temp.persist(&path).map_err(|error| error.error)?;
         Ok(path)
     }
 
@@ -113,10 +114,11 @@ impl InstanceRuntime {
         instance: &Instance,
         exe: &Path,
         config_path: &Path,
+        published: Vec<Arc<Path>>,
     ) -> Arc<fg_proc::supervise::Supervisor> {
         let mut supervisors = self.supervisors.lock().expect("supervisors lock");
         if let Some(existing) = supervisors.get(&instance.key) {
-            return Arc::clone(existing);
+            return Arc::clone(&existing.process);
         }
         let owner = Owner::new("filebrowser", instance.key.clone());
         let mut spec = ProcSpec::new(owner, exe);
@@ -129,8 +131,21 @@ impl InstanceRuntime {
             instance.admin_password.clone().into(),
         ));
         spec.cwd = Some(self.data_dir(&instance.key));
-        let supervisor = self.proc.supervisor(spec, self.logs.clone());
-        supervisors.insert(instance.key.clone(), Arc::clone(&supervisor));
+        let logs = if self.proc.is_none() {
+            // Child output can contain arbitrary filenames or credentials.
+            // The managed routes expose only supervisor state.
+            fg_proc::supervise::LogHandle::new(|_, _| {})
+        } else {
+            self.logs.clone()
+        };
+        let supervisor = fg_proc::supervise::Supervisor::new(spec, logs);
+        supervisors.insert(
+            instance.key.clone(),
+            SupervisedInstance {
+                process: Arc::clone(&supervisor),
+                _published: published,
+            },
+        );
         supervisor
     }
 
@@ -139,27 +154,69 @@ impl InstanceRuntime {
             .lock()
             .expect("supervisors lock")
             .get(key)
-            .cloned()
+            .map(|value| value.process.clone())
     }
 
     /// Starts (or restarts with fresh settings) an enabled instance.
     /// Missing sources or a missing binary end up in the card's `failed`.
     pub async fn start(&self, instance: &Instance) -> Result<(), String> {
         let _op = self.op_lock.lock().await;
-        for source in &instance.sources {
-            if !Path::new(&source.path).is_dir() {
-                return Err(format!("共享目录不存在：{}", source.path));
+        let result = self.start_locked(instance).await;
+        let mut failures = self.failures.lock().expect("instance failures lock");
+        match &result {
+            Ok(()) => {
+                failures.remove(&instance.key);
+            }
+            Err(reason) => {
+                failures.insert(instance.key.clone(), reason.clone());
             }
         }
-        let Some((_, exe)) = self
-            .proc
-            .resolve(self.program_path().as_deref(), "filebrowser")
-            .filter(|(_, exe)| exe.is_file())
-        else {
-            return Err("程序未安装".to_string());
-        };
-        let config_path = self.write_config(instance).map_err(|e| e.to_string())?;
-        let supervisor = self.supervisor_for(instance, &exe, &config_path);
+        result
+    }
+
+    async fn start_locked(&self, instance: &Instance) -> Result<(), String> {
+        if !crate::validate::safe_key(&instance.key) {
+            return Err("invalid File Browser instance key".into());
+        }
+        let config_dir = self.config_dir.clone();
+        let proc = self.proc.clone();
+        let configured = self.program_path();
+        let mut effective = instance.clone();
+        let (exe, config_path, published) = tokio::task::spawn_blocking(move || {
+            let mut published = Vec::with_capacity(effective.sources.len());
+            for source in &mut effective.sources {
+                let root = Path::new(&source.path)
+                    .canonicalize()
+                    .ok()
+                    .filter(|path| path.is_dir())
+                    .ok_or_else(|| "共享目录不存在".to_owned())?;
+                let display = root
+                    .to_str()
+                    .filter(|path| proc.is_some() || !path.contains('$'))
+                    .ok_or_else(|| "invalid File Browser source directory".to_owned())?;
+                if crate::validate::source_overlaps_config_dir(&root, &config_dir) {
+                    return Err("File Browser source overlaps the configuration directory".into());
+                }
+                source.path = display.to_owned();
+                published.push(
+                    fg_core::fsperm::publish_static_root(&root)
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+            let exe = if let Some(proc) = &proc {
+                proc.resolve(configured.as_deref(), "filebrowser")
+                    .map(|(_, exe)| exe)
+                    .ok_or_else(|| "程序未安装".to_owned())?
+            } else {
+                trusted_program(configured.as_deref(), &config_dir)?
+            };
+            let config_path =
+                Self::write_config(&config_dir, &effective).map_err(|e| e.to_string())?;
+            Ok::<_, String>((exe, config_path, published))
+        })
+        .await
+        .map_err(|_| "File Browser preparation worker stopped".to_owned())??;
+        let supervisor = self.supervisor_for(instance, &exe, &config_path, published);
         supervisor.start().await.map_err(|e| e.to_string())
     }
 
@@ -183,6 +240,10 @@ impl InstanceRuntime {
             .lock()
             .expect("supervisors lock")
             .remove(key);
+        self.failures
+            .lock()
+            .expect("instance failures lock")
+            .remove(key);
     }
 
     pub async fn restart(&self, instance: &Instance) -> Result<(), String> {
@@ -203,31 +264,43 @@ impl InstanceRuntime {
             status.restarts = state.restarts;
             status.failed = state.failed;
             status.since = state.since.map(rfc3339)
-        } else if !instance.enable {
-            status.failed = None;
+        }
+        if status.failed.is_none() && instance.enable {
+            status.failed = self
+                .failures
+                .lock()
+                .expect("instance failures lock")
+                .get(&instance.key)
+                .cloned();
         }
         status
     }
 
     /// Stops everything under a bounded drain deadline.
     pub async fn stop_all(&self) {
-        let keys: Vec<String> = {
-            self.supervisors
-                .lock()
-                .expect("supervisors lock")
-                .keys()
-                .cloned()
-                .collect()
-        };
-        for key in keys {
-            self.stop(&key).await;
+        let _op = self.op_lock.lock().await;
+        let instances = std::mem::take(&mut *self.supervisors.lock().expect("supervisors lock"));
+        let mut stopping = tokio::task::JoinSet::new();
+        for instance in instances.into_values() {
+            stopping.spawn(async move {
+                let _ = instance.process.stop().await;
+                drop(instance);
+            });
         }
+        while stopping.join_next().await.is_some() {}
+    }
+
+    pub(crate) fn abort_all(&self) {
+        self.supervisors.lock().expect("supervisors lock").clear();
     }
 
     /// 「恢复默认配置」: delete every instance's data directory (shared
     /// directories' contents are untouched) and keep the installed program.
     pub fn reset_data(&self, keys: &[String]) {
         for key in keys {
+            if !crate::validate::safe_key(key) {
+                continue;
+            }
             let dir = self.data_dir(key);
             if dir.exists() {
                 let _ = std::fs::remove_dir_all(&dir);
@@ -235,6 +308,40 @@ impl InstanceRuntime {
         }
         self.supervisors.lock().expect("supervisors lock").clear();
     }
+}
+
+fn trusted_program(path: Option<&Path>, config_dir: &Path) -> Result<PathBuf, String> {
+    let path = path
+        .filter(|path| path.is_absolute())
+        .and_then(|path| path.canonicalize().ok())
+        .ok_or_else(|| "File Browser requires an explicit absolute binPath".to_owned())?;
+    if !path.is_file() {
+        return Err("File Browser binPath must name an executable file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let owner = config_dir
+            .metadata()
+            .map_err(|error| error.to_string())?
+            .uid();
+        for component in path.ancestors() {
+            let metadata = component.metadata().map_err(|error| error.to_string())?;
+            let mode = metadata.mode();
+            let sticky_directory = metadata.is_dir() && mode & 0o1000 != 0;
+            if (metadata.uid() != 0 && metadata.uid() != owner)
+                || (mode & 0o022 != 0 && !sticky_directory)
+                || (metadata.is_file() && (mode & 0o111 == 0 || mode & 0o6000 != 0))
+            {
+                return Err(
+                    "File Browser binPath permissions do not allow trusted execution".into(),
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = config_dir;
+    Ok(path)
 }
 
 fn rfc3339(time: std::time::SystemTime) -> String {

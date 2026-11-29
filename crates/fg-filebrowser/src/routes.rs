@@ -13,10 +13,11 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, rejection::PathRejection},
-    http::StatusCode,
+    http::{Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use fg_admin::ApiRouter;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -151,7 +152,7 @@ pub fn mount(router: Router, state: Arc<RoutesState>) -> Router {
     router
         .route(
             "/api/filebrowser/instances",
-            get(move || async move { list_instances(list).await })
+            get(move || async move { list_instances(list, false).await })
                 .post(move |body: Bytes| async move { create_instance(create, body).await }),
         )
         .route(
@@ -250,6 +251,29 @@ pub fn mount(router: Router, state: Arc<RoutesState>) -> Router {
         )
 }
 
+pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
+    let instances = state.clone();
+    router
+        .route(
+            Method::GET,
+            "/api/filebrowser/instances",
+            "List File Browser instances and process status",
+            move || list_instances(instances, true),
+        )
+        .route(
+            Method::GET,
+            "/api/filebrowser/settings",
+            "Read File Browser configuration",
+            move || async move {
+                let config = state.config.read().await;
+                Json(json!({
+                    "settings": config.settings,
+                    "install": { "proxy": masked(&config.install.proxy) },
+                }))
+            },
+        )
+}
+
 /// Serializes writers, applies the change to the live config, persists and
 /// only then publishes. Mutations restart the owning instance on change.
 #[allow(clippy::result_large_err)]
@@ -289,13 +313,31 @@ fn internal() -> Response {
         .into_response()
 }
 
-async fn list_instances(state: Arc<RoutesState>) -> Response {
+async fn list_instances(state: Arc<RoutesState>, managed: bool) -> Response {
     let config = state.config.read().await;
     let views: Vec<serde_json::Value> = config
         .instances
         .iter()
         .map(|instance| {
             let mut view = view_instance(instance);
+            if managed {
+                let origins: Vec<String> = instance
+                    .access_urls
+                    .iter()
+                    .filter_map(|url| access_origin(url))
+                    .collect();
+                let listen = instance
+                    .listen_ip
+                    .unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+                let effective_url = origins.first().cloned().unwrap_or_else(|| {
+                    format!(
+                        "http://{}",
+                        std::net::SocketAddr::new(listen, instance.effective_port())
+                    )
+                });
+                view["accessUrls"] = json!(origins);
+                view["effectiveUrl"] = json!(effective_url);
+            }
             let status = state.runtime.status(instance);
             view["running"] = json!(status.running);
             view["pid"] = json!(status.pid);
@@ -306,6 +348,14 @@ async fn list_instances(state: Arc<RoutesState>) -> Response {
         })
         .collect();
     Json(json!({ "instances": views })).into_response()
+}
+
+fn access_origin(url: &str) -> Option<String> {
+    let uri: Uri = url.split('#').next()?.parse().ok()?;
+    let scheme = uri.scheme_str()?;
+    let authority = uri.authority()?;
+    (matches!(scheme, "http" | "https") && !authority.as_str().contains('@'))
+        .then(|| format!("{scheme}://{authority}"))
 }
 
 async fn create_instance(state: Arc<RoutesState>, body: Bytes) -> Response {

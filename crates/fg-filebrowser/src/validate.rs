@@ -3,7 +3,7 @@
 //! auth-method constraints. Pure functions — the config dir comes in as a
 //! parameter and source existence is checked at start time, not here.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::model::{AuthMethod, FileConfig, Instance, limits};
 
@@ -63,6 +63,57 @@ pub fn normalize(config: &mut FileConfig) -> Result<(), Problem> {
     Ok(())
 }
 
+pub(crate) fn safe_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+pub(crate) fn normalize_managed(config: &mut FileConfig) -> anyhow::Result<()> {
+    use anyhow::ensure;
+
+    ensure!(
+        config.instances.len() <= limits::INSTANCES_MAX,
+        "too many File Browser instances"
+    );
+    let mut keys = std::collections::HashSet::new();
+    for instance in &mut config.instances {
+        ensure!(
+            safe_key(&instance.key) && keys.insert(instance.key.to_ascii_lowercase()),
+            "File Browser instances require distinct path-safe keys"
+        );
+        ensure!(
+            instance.sources.len() <= limits::SOURCES_MAX,
+            "too many File Browser sources"
+        );
+        ensure!(
+            instance.access_urls.len() <= limits::ACCESS_URLS_MAX,
+            "too many File Browser access URLs"
+        );
+        ensure!(
+            !instance.enable || !instance.sources.is_empty(),
+            "enabled File Browser instances require a source directory"
+        );
+        let listen_ip = instance
+            .listen_ip
+            .get_or_insert(std::net::Ipv4Addr::LOCALHOST.into());
+        ensure!(
+            listen_ip.is_loopback()
+                || (instance.auth_method == AuthMethod::Password && !instance.trust_proxy_headers),
+            "File Browser proxy authentication, trusted proxy headers and noauth require a loopback listener"
+        );
+    }
+    normalize(config).map_err(|problem| anyhow::anyhow!("{problem}"))?;
+    let program = Path::new(&config.settings.program_path);
+    ensure!(
+        config.settings.program_path.is_empty() || program.is_absolute(),
+        "File Browser binPath must be absolute"
+    );
+    Ok(())
+}
+
 /// Validates one instance against the documented constraints.
 pub fn validate_instance(instance: &Instance) -> Result<(), Problem> {
     for (index, source) in instance.sources.iter().enumerate() {
@@ -89,9 +140,7 @@ pub fn validate_instance(instance: &Instance) -> Result<(), Problem> {
 /// direction: equal, inside it, or containing it — File Browser reads the
 /// directory directly and cannot hide a subtree.
 pub fn source_overlaps_config_dir(source: &Path, config_dir: &Path) -> bool {
-    let config_dir = absolutize(config_dir);
-    let source = absolutize(source);
-    source == config_dir || source.starts_with(&config_dir) || config_dir.starts_with(&source)
+    fg_core::fsperm::overlap(source, config_dir)
 }
 
 /// Collects overlap problems for every source against `config_dir`.
@@ -152,18 +201,6 @@ pub fn new_key(taken: &mut std::collections::HashSet<String>) -> String {
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
     format!("{nanos:012x}")
-}
-
-/// Lexical absolutization (no I/O): resolves `.`/`..` without touching the
-/// filesystem, so the overlap check works for not-yet-existing paths too.
-fn absolutize(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("/"))
-            .join(path)
-    }
 }
 
 #[cfg(test)]
@@ -258,5 +295,31 @@ mod tests {
 
         config.instances[0].listen_ip = Some("127.0.0.1".parse().unwrap());
         assert!(warnings(&config).is_empty(), "loopback proxy auth is fine");
+    }
+
+    #[test]
+    fn managed_configuration_rejects_ambiguous_keys_and_untrusted_listener_settings() {
+        let local = Instance {
+            key: "local".into(),
+            ..instance()
+        };
+        let mut config = FileConfig {
+            instances: vec![
+                local.clone(),
+                Instance {
+                    key: "LOCAL".into(),
+                    ..local.clone()
+                },
+            ],
+            ..FileConfig::default()
+        };
+        assert!(normalize_managed(&mut config).is_err());
+
+        config.instances = vec![Instance {
+            auth_method: AuthMethod::NoAuth,
+            listen_ip: Some(std::net::Ipv4Addr::UNSPECIFIED.into()),
+            ..local
+        }];
+        assert!(normalize_managed(&mut config).is_err());
     }
 }

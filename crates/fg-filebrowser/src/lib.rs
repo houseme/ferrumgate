@@ -2,12 +2,13 @@
 //! Quantum（`gtsteffaniak/filebrowser`；原版已归档）。模块布局与分层遵循
 //! `docs/plan/00-conventions.md` §2，行为细节见 `docs/plan/WP-66-filebrowser.md`。
 //!
-//! 装配方式（根包统一接线，本包不进 REGISTRY/bootstrap）：
+//! 根进程在 `filebrowser.json` 存在时准备模块，再注册只读管理接口：
 //!
 //! ```ignore
-//! let module = fg_filebrowser::Module::new(store, deps)?;
-//! let router = module.mount(router);            // /api/filebrowser/…
-//! registry.spawn(module, drain);
+//! if let Some(module) = fg_filebrowser::Module::configured(store)? {
+//!     let router = module.mount_admin(router);
+//!     fg_core::module::Module::run(module, drain).await?;
+//! }
 //! ```
 //!
 //! 每个实例一个独立的 Quantum 进程（fg-proc 监督）：配置文件写入实例
@@ -27,7 +28,7 @@ pub mod validate;
 
 use std::{path::PathBuf, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use fg_config::{ConfigStore, Loaded};
 use tokio::sync::{RwLock, watch};
 
@@ -65,6 +66,24 @@ impl Module {
             Loaded::Found(config) => config,
             Loaded::Missing => FileConfig::default(),
         };
+        Self::from_config(store, Some(deps), config)
+    }
+
+    /// Prepares a locally configured File Browser with no installer or program discovery.
+    pub fn configured(store: Arc<ConfigStore>) -> Result<Option<Self>> {
+        let Loaded::Found(mut config) = store.load::<FileConfig>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+        validate::normalize_managed(&mut config)?;
+        Self::from_config(store, None, config).map(Some)
+    }
+
+    fn from_config(
+        store: Arc<ConfigStore>,
+        deps: Option<Deps>,
+        config: FileConfig,
+    ) -> Result<Self> {
+        let managed = deps.is_none();
         let config_dir: PathBuf = store.dir().to_path_buf();
         let mut config = config;
         // Overlaps cannot be fixed automatically — refuse the file loudly
@@ -77,7 +96,14 @@ impl Module {
                 "filebrowser.json shares overlap the config dir; refusing to start instances"
             );
         }
-        let _ = validate::normalize(&mut config);
+        if managed {
+            ensure!(
+                overlaps.is_empty(),
+                "filebrowser.json has an overlapping share"
+            );
+        } else {
+            let _ = validate::normalize(&mut config);
+        }
         for warning in validate::warnings(&config) {
             tracing::warn!(
                 field = %warning.field,
@@ -85,14 +111,15 @@ impl Module {
                 "filebrowser.json warning"
             );
         }
+        let program_path = (!config.settings.program_path.is_empty())
+            .then(|| PathBuf::from(&config.settings.program_path));
         let config = Arc::new(RwLock::new(config));
-        let runtime = Arc::new(InstanceRuntime::new(
+        let runtime = Arc::new(InstanceRuntime::with_proc(
             config_dir.clone(),
-            Arc::clone(&deps.proc),
+            deps.as_ref().map(|deps| deps.proc.clone()),
         ));
-        runtime.set_program_path(None);
-        let installer = Arc::clone(&deps.proc).installer(&install::SPEC);
-        let installer = Some((installer, deps.fetch));
+        runtime.set_program_path(program_path);
+        let installer = deps.map(|deps| (deps.proc.installer(&install::SPEC), deps.fetch));
         let persist_store = Arc::clone(&store);
         let persist: PersistFn = Arc::new(move |config: &FileConfig| {
             persist_store
@@ -116,6 +143,11 @@ impl Module {
         routes::mount(router, Arc::clone(&self.state))
     }
 
+    /// Registers the local configuration and process status on the guarded API.
+    pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
+        routes::mount_admin(router, Arc::clone(&self.state))
+    }
+
     /// The instance runtime handle (status probes, tests).
     pub fn runtime(&self) -> Arc<InstanceRuntime> {
         Arc::clone(&self.runtime)
@@ -124,6 +156,9 @@ impl Module {
     /// Starts every enabled instance whose sources exist; missing sources
     /// surface in the card's `failed`. Called by `run` on startup.
     async fn reconcile(&self) {
+        if self.state.installer.is_none() && fg_admin::demo::enabled() {
+            return;
+        }
         let enabled: Vec<Instance> = {
             let config = self.state.config.read().await;
             config
@@ -149,21 +184,21 @@ impl fg_core::module::Module for Module {
     const ID: &'static str = "filebrowser";
 
     async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
-        self.reconcile().await;
         tokio::select! {
-            // Nothing else to poll: fg-proc supervises the processes and
-            // route handlers reconcile on change.
-            () = std::future::pending::<()>() => {}
-            _ = drain.changed() => {
-                // Bounded drain: stop everything within the deadline; a
-                // hung stop cannot hold the shutdown hostage.
-                let _ = tokio::time::timeout(
-                    model::limits::SHUTDOWN_DEADLINE,
-                    self.runtime.stop_all(),
-                )
-                .await;
+            biased;
+            () = async { let _ = drain.wait_for(|stopping| *stopping).await; } => {}
+            () = self.reconcile() => {
+                let _ = drain.wait_for(|stopping| *stopping).await;
             }
         }
+        let _ =
+            tokio::time::timeout(model::limits::SHUTDOWN_DEADLINE, self.runtime.stop_all()).await;
         Ok(())
+    }
+}
+
+impl Drop for Module {
+    fn drop(&mut self) {
+        self.runtime.abort_all();
     }
 }
