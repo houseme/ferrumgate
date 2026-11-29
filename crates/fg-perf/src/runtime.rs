@@ -18,7 +18,7 @@ use fg_core::{
     sysstat::{DiskUsage, HostStats, Procfs, Sysstat},
 };
 use serde::Serialize;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{RwLock, Semaphore, watch};
 
 use crate::{
     alerts::{AlertEvent, AlertState, Evaluator, Readings, SiteReading},
@@ -42,6 +42,21 @@ pub type ManagedProcsReader = Arc<dyn Fn() -> Vec<ProcHandle> + Send + Sync>;
 /// Writes the whole [`FileConfig`] to `perf.json`.
 pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
 
+#[derive(Debug)]
+pub(crate) enum ConfigWriteFailure {
+    Busy,
+    Conflict,
+}
+
+impl std::fmt::Display for ConfigWriteFailure {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str(match self {
+            Self::Busy => "performance configuration is busy",
+            Self::Conflict => "performance configuration changed on disk",
+        })
+    }
+}
+
 /// Per-backend status and active connection count provided by WP-28.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,7 +70,7 @@ pub struct BackendSnapshot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SiteSnapshot {
     pub name: String,
-    pub active: u64,
+    pub active: Option<u64>,
     pub qps: Option<f64>,
     pub err5xx: Option<f64>,
     pub latency_p95: Option<f64>,
@@ -69,7 +84,7 @@ pub struct SiteSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct SiteView {
     pub name: String,
-    pub active: u64,
+    pub active: Option<u64>,
     pub qps: Option<f64>,
     pub err5xx: Option<f64>,
     pub latency_p95: Option<f64>,
@@ -230,9 +245,11 @@ struct PerfState {
 /// `site_removed`).
 pub struct PerfService {
     config: Arc<RwLock<FileConfig>>,
+    writer: Arc<Semaphore>,
     persist: PersistFn,
     events: EventBus,
     deps: Deps,
+    site_stats: std::sync::OnceLock<SiteStatsReader>,
     state: Mutex<PerfState>,
 }
 
@@ -244,16 +261,22 @@ impl PerfService {
         initial_rules: &[AlertRule],
         persist: PersistFn,
         events: EventBus,
-        deps: Deps,
+        mut deps: Deps,
     ) -> Arc<Self> {
         let mut state = PerfState::default();
         update_rule_counts(&mut state, initial_rules);
         record_rule_meta(&mut state, initial_rules);
+        let site_stats = deps
+            .site_stats
+            .take()
+            .map_or_else(std::sync::OnceLock::new, std::sync::OnceLock::from);
         Arc::new(Self {
             config,
+            writer: Arc::new(Semaphore::new(1)),
             persist,
             events,
             deps,
+            site_stats,
             state: Mutex::new(state),
         })
     }
@@ -268,11 +291,50 @@ impl PerfService {
         &self.persist
     }
 
+    /// A started write owns the permit until persistence and publication finish,
+    /// even when the client stops waiting. Readers can use the previous snapshot
+    /// while disk I/O is in progress.
+    pub(crate) async fn change_config<T: Send + 'static, E: Send + 'static>(
+        self: &Arc<Self>,
+        change: impl FnOnce(&mut FileConfig) -> Result<(T, bool), E> + Send + 'static,
+    ) -> anyhow::Result<Result<T, E>> {
+        let permit = self
+            .writer
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::Error::msg(ConfigWriteFailure::Busy))?;
+        let service = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let current = service.config.blocking_read();
+            let mut candidate = current.clone();
+            let (value, changed) = match change(&mut candidate) {
+                Ok(result) => result,
+                Err(error) => return Ok(Err(error)),
+            };
+            if changed && candidate != *current {
+                drop(current);
+                (service.persist)(&candidate)?;
+                let mut live = service.config.blocking_write();
+                *live = candidate;
+                service.sync_rules(&live.rules);
+            }
+            Ok(Ok(value))
+        })
+        .await
+        .context("join perf.json write task")?
+    }
+
+    /// Installs the gateway reader before the production sampler starts.
+    pub fn set_site_stats(&self, reader: SiteStatsReader) -> bool {
+        self.site_stats.set(reader).is_ok()
+    }
+
     /// Runs one sampling & alert-evaluation pass. Blocking OS readers run on
     /// Tokio's blocking pool so the state mutex is never held across I/O.
     pub async fn sample_once(&self) -> Vec<AlertEvent> {
-        let rules = self.config.read().await.rules.clone();
-        let deps = self.deps.clone();
+        let mut deps = self.deps.clone();
+        deps.site_stats = self.site_stats.get().cloned();
         // Dropping the wait on drain also aborts a sampler still queued for
         // a blocking worker. A started platform probe can finish its bounded read.
         let mut sampler = tokio::task::JoinSet::new();
@@ -282,10 +344,14 @@ impl PerfService {
             return Vec::new();
         };
         let now = (self.deps.clock)();
+        // Take the rules after collecting readings. Hold the snapshot through
+        // publication so a config write cannot race with an older evaluation.
+        let config = self.config.read().await;
+        let rules = &config.rules;
         let (emitted, metas) = {
             let mut state = self.lock();
-            update_rule_counts(&mut state, &rules);
-            record_rule_meta(&mut state, &rules);
+            update_rule_counts(&mut state, rules);
+            record_rule_meta(&mut state, rules);
 
             let (net_rx_bps, net_tx_bps) = compute_net_rates(&mut state.last_net, &raw.host, now);
             let proc_raw_map: BTreeMap<String, RawProc> = raw
@@ -318,7 +384,7 @@ impl PerfService {
                 sample_sites.insert(
                     site.name.clone(),
                     SiteValues {
-                        active: Some(site.active as f64),
+                        active: site.active.map(|value| value as f64),
                         qps: site.qps,
                         err5xx: site.err5xx,
                         latency_p95: site.latency_p95,
@@ -328,7 +394,7 @@ impl PerfService {
                 reading_sites.insert(
                     site.name.clone(),
                     SiteReading {
-                        active: Some(site.active as f64),
+                        active: site.active.map(|value| value as f64),
                         qps: site.qps,
                         err5xx: site.err5xx,
                         latency_p95: site.latency_p95,
@@ -380,9 +446,9 @@ impl PerfService {
                 sites: reading_sites,
                 backends: reading_backends,
             };
-            let events = state.evaluator.evaluate(&rules, &readings, now);
+            let events = state.evaluator.evaluate(rules, &readings, now);
             let metas = state.rule_meta.clone();
-            prune_rule_meta(&mut state, &rules);
+            prune_rule_meta(&mut state, rules);
             (events, metas)
         };
         self.publish_events(&emitted, &metas, now);
@@ -417,51 +483,44 @@ impl PerfService {
     /// Propagates web-site renames into `rules[].sites` and persists
     /// `perf.json`. Returns `Ok(false)` when no rule references any renamed
     /// site (no-op); leaves in-memory state untouched if persistence fails.
-    pub async fn rename_sites(&self, renames: &BTreeMap<String, String>) -> anyhow::Result<bool> {
+    pub async fn rename_sites(
+        self: &Arc<Self>,
+        renames: &BTreeMap<String, String>,
+    ) -> anyhow::Result<bool> {
         if renames.is_empty() {
             return Ok(false);
         }
-        let mut guard = self.config.write().await;
-        let mut candidate = guard.clone();
-        let mut changed = false;
-        for rule in &mut candidate.rules {
-            let mut updated = Vec::with_capacity(rule.sites.len());
-            let mut seen = HashSet::with_capacity(rule.sites.len());
-            for site in &rule.sites {
-                let next = renames.get(site).cloned().unwrap_or_else(|| site.clone());
-                if next != *site {
-                    changed = true;
+        let renames = renames.clone();
+        self.change_config(move |candidate| {
+            let mut changed = false;
+            for rule in &mut candidate.rules {
+                let mut updated = Vec::with_capacity(rule.sites.len());
+                let mut seen = HashSet::with_capacity(rule.sites.len());
+                for site in &rule.sites {
+                    let next = renames.get(site).unwrap_or(site);
+                    changed |= next != site;
+                    if seen.insert(next) {
+                        updated.push(next.clone());
+                    } else {
+                        changed = true;
+                    }
                 }
-                if seen.insert(next.clone()) {
-                    updated.push(next);
-                } else {
-                    changed = true;
+                rule.sites = updated;
+            }
+            if changed {
+                *candidate = validate::normalize(std::mem::take(candidate));
+                let problems = validate::validate(candidate);
+                if let Some(first) = problems.first() {
+                    anyhow::bail!(
+                        "invalid perf configuration after site rename: {} {}",
+                        first.field,
+                        first.reason
+                    );
                 }
             }
-            rule.sites = updated;
-        }
-        if !changed {
-            return Ok(false);
-        }
-        candidate = validate::normalize(candidate);
-        let problems = validate::validate(&candidate);
-        if let Some(first) = problems.first() {
-            anyhow::bail!(
-                "invalid perf configuration after site rename: {} {}",
-                first.field,
-                first.reason
-            );
-        }
-        let persist = Arc::clone(&self.persist);
-        let saved = candidate.clone();
-        tokio::task::spawn_blocking(move || persist(&saved))
-            .await
-            .context("join perf.json persist task")??;
-        let rules_snapshot = candidate.rules.clone();
-        *guard = candidate;
-        drop(guard);
-        self.sync_rules(&rules_snapshot);
-        Ok(true)
+            Ok((changed, changed))
+        })
+        .await?
     }
 
     /// Runs the periodic 5-second sampling and evaluation loop until `drain`

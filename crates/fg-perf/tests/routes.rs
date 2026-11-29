@@ -189,7 +189,7 @@ async fn harness() -> Harness {
         site_stats: Some(Arc::new(|| {
             vec![SiteSnapshot {
                 name: "blog".to_owned(),
-                active: 2,
+                active: Some(2),
                 qps: Some(5.0),
                 err5xx: Some(0.0),
                 latency_p95: Some(12.0),

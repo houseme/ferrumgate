@@ -53,7 +53,7 @@ impl Sysstat for FakeSysstat {
 }
 
 #[tokio::test]
-async fn production_views_require_explicit_valid_config_and_read_scope() {
+async fn production_routes_require_explicit_valid_config_and_scope() {
     let dir = tempfile::tempdir().unwrap();
     let store = ConfigStore::open(dir.path()).unwrap();
     let bus = EventBus::default();
@@ -79,8 +79,23 @@ async fn production_views_require_explicit_valid_config_and_read_scope() {
         "metrics",
     ] {
         let operations = paths[&format!("/api/perf/{path}")].as_object().unwrap();
-        assert_eq!(operations.len(), 1);
         assert_eq!(operations["get"]["x-required-scope"], "perf:read");
+    }
+    for (method, suffix) in [
+        ("post", "rules"),
+        ("put", "rules/{key}"),
+        ("delete", "rules/{key}"),
+        ("post", "rules/{key}/copy"),
+        ("put", "rules/{key}/enable"),
+        ("put", "rules-order"),
+        ("put", "rules-enable"),
+        ("put", "rules-group"),
+        ("post", "rules-delete"),
+    ] {
+        assert_eq!(
+            paths[&format!("/api/perf/{suffix}")][method]["x-required-scope"],
+            "perf:write"
+        );
     }
 }
 
@@ -203,7 +218,7 @@ async fn sample_loop_reads_site_stats_and_proc_registry() {
 
     let sites_data = Arc::new(Mutex::new(vec![SiteSnapshot {
         name: "docs".to_owned(),
-        active: 4,
+        active: Some(4),
         qps: Some(12.5),
         err5xx: Some(0.5),
         latency_p95: Some(45.0),
@@ -504,6 +519,58 @@ async fn rename_sites_persists_and_handles_noop_and_save_failure() {
         config.read().await.rules[0].sites,
         vec!["new-site".to_owned(), "keep".to_owned()]
     );
+}
+
+#[tokio::test]
+async fn cancelled_config_writer_still_publishes_and_rejects_overlap() {
+    let rules = vec![AlertRule {
+        key: "abcdef012345".to_owned(),
+        name: "Site 5xx".to_owned(),
+        sites: vec!["old-site".to_owned()],
+        ..AlertRule::default()
+    }];
+    let config = Arc::new(RwLock::new(FileConfig {
+        rules: rules.clone(),
+    }));
+    let (started, observed) = oneshot::channel();
+    let (release, waiting) = oneshot::channel();
+    let control = Mutex::new(Some((started, waiting)));
+    let persist: PersistFn = Arc::new(move |_| {
+        let (started, waiting) = control.lock().unwrap().take().expect("single writer");
+        started.send(()).unwrap();
+        waiting.blocking_recv().expect("release persistence");
+        Ok(())
+    });
+    let service = PerfService::new(
+        Arc::clone(&config),
+        &rules,
+        persist,
+        EventBus::default(),
+        Deps::default(),
+    );
+    let rename = BTreeMap::from([("old-site".to_owned(), "next-site".to_owned())]);
+    let task = {
+        let service = Arc::clone(&service);
+        let rename = rename.clone();
+        tokio::spawn(async move { service.rename_sites(&rename).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), observed)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(config.read().await.rules[0].sites, ["old-site"]);
+    let error = service.rename_sites(&rename).await.unwrap_err();
+    assert_eq!(error.to_string(), "performance configuration is busy");
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while config.read().await.rules[0].sites != ["next-site"] {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

@@ -6,6 +6,9 @@ use fg_config::ConfigStore;
 use fg_core::events::EventBus;
 use tokio::sync::watch;
 
+#[cfg(feature = "mod-perf")]
+mod perf;
+
 #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
 use super::backup;
 #[cfg(feature = "mod-ddns")]
@@ -178,6 +181,16 @@ impl ManagementModules {
             nettools: nettools::prepare(store.clone(), settings, demo)
                 .context("prepare DNS diagnostics")?,
         })
+    }
+
+    #[cfg(feature = "mod-perf")]
+    pub(super) fn attach_perf_sites(&self, observations: fg_gateway::WebObservations) {
+        if let Some(module) = &self.perf {
+            let installed = module
+                .service()
+                .set_site_stats(perf::site_reader(observations));
+            debug_assert!(installed);
+        }
     }
 
     pub(super) fn enabled(

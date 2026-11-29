@@ -25,7 +25,10 @@ pub mod runtime;
 pub mod series;
 pub mod validate;
 
-use std::{sync::Arc, time::SystemTime};
+use std::{
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
 
 use anyhow::{Context as _, Result};
 use fg_config::{ConfigStore, Loaded};
@@ -81,15 +84,17 @@ impl Module {
     /// [`PerfService`] and the management routes.
     pub fn new(store: Arc<ConfigStore>, events: EventBus, deps: Deps) -> Result<Self> {
         let config = match store.load::<FileConfig>(CONFIG_NAME)? {
-            Loaded::Found(config) => normalize(config),
-            Loaded::Missing => FileConfig::default(),
+            Loaded::Found(config) => Some(normalize(config)),
+            Loaded::Missing => None,
         };
-        for problem in validate(&config) {
-            tracing::warn!(
-                field = %problem.field,
-                reason = %problem.reason,
-                "perf.json has a problem; fix it in the management UI"
-            );
+        if let Some(config) = &config {
+            for problem in validate(config) {
+                tracing::warn!(
+                    field = %problem.field,
+                    reason = %problem.reason,
+                    "perf.json has a problem; fix it in the management UI"
+                );
+            }
         }
         Ok(Self::from_config(store, events, deps, config))
     }
@@ -111,26 +116,52 @@ impl Module {
             sysstat: procs::self_stats(),
             ..Deps::default()
         };
-        Ok(Some(Self::from_config(store, events, deps, config)))
+        Ok(Some(Self::from_config(store, events, deps, Some(config))))
     }
 
     fn from_config(
         store: Arc<ConfigStore>,
         events: EventBus,
         mut deps: Deps,
-        config: FileConfig,
+        previous: Option<FileConfig>,
     ) -> Self {
         if deps.config_mount.is_none() {
             deps.config_mount = Some(store.dir().to_path_buf());
         }
-        let initial_rules = config.rules.clone();
-        let config = Arc::new(RwLock::new(config));
-        let persist_store = Arc::clone(&store);
+        let active = previous.clone().unwrap_or_default();
+        let initial_rules = active.rules.clone();
+        let config = Arc::new(RwLock::new(active));
+        let previous = Mutex::new(previous);
         let persist: PersistFn = Arc::new(move |config: &FileConfig| {
-            persist_store
-                .save(CONFIG_NAME, config)
-                .map(|_| ())
-                .with_context(|| format!("save {CONFIG_NAME}.json"))
+            let mut previous = previous.lock().expect("perf persistence lock poisoned");
+            let raw = store.load_raw(CONFIG_NAME)?;
+            let disk = raw
+                .as_deref()
+                .map(serde_json::from_slice::<FileConfig>)
+                .transpose()
+                .map_err(|_| anyhow::Error::msg(runtime::ConfigWriteFailure::Conflict))?
+                .map(normalize);
+            if disk != *previous {
+                return Err(anyhow::Error::msg(runtime::ConfigWriteFailure::Conflict));
+            }
+            match store.save_if_unchanged(CONFIG_NAME, raw.as_deref(), config) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(anyhow::Error::msg(runtime::ConfigWriteFailure::Conflict));
+                }
+                Err(error) => {
+                    // The file can already have been replaced if syncing the
+                    // directory or pruning history failed. Keep the sampler
+                    // aligned with the committed file in that case.
+                    if !matches!(store.load::<FileConfig>(CONFIG_NAME), Ok(Loaded::Found(ref written)) if written == config)
+                    {
+                        return Err(error).with_context(|| format!("save {CONFIG_NAME}.json"));
+                    }
+                    tracing::warn!(%error, "perf.json replaced with storage warning");
+                }
+            }
+            *previous = Some(normalize(config.clone()));
+            Ok(())
         });
         let service = PerfService::new(config, &initial_rules, persist, events, deps);
         let state = Arc::new(RoutesState {

@@ -241,13 +241,13 @@ fn linux_reader() -> RawReader {
 
 /// Field 14 (utime) and 15 (stime), 1-based, counted after the
 /// parenthesized command (which may contain spaces).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn cpu_ticks(stat: &str) -> Option<u64> {
     let after_command = stat.rsplit_once(')')?.1;
-    let fields: Vec<_> = after_command.split_whitespace().collect();
-    let utime: u64 = fields.get(11)?.parse().ok()?;
-    let stime: u64 = fields.get(12)?.parse().ok()?;
-    Some(utime + stime)
+    let mut fields = after_command.split_whitespace().skip(11);
+    let utime: u64 = fields.next()?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    utime.checked_add(stime)
 }
 
 /// macOS `ps` reading: `%cpu` is provided directly, `rss` is kilobytes.
@@ -405,12 +405,11 @@ mod tests {
         assert_eq!(parse_ps_output("bad data"), RawProc::default());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn cpu_ticks_parses_after_command_with_spaces() {
-        let stat = "123 (my proc) R 1 2 3 4 5 6 7 8 9 10 11 40 15 17 0 0 0";
+        let stat = "123 (my proc) R 1 2 3 4 5 6 7 8 9 10 40 15 17 0 0 0";
         assert_eq!(cpu_ticks(stat), Some(55));
-        assert_eq!(cpu_ticks("1 (init) S 0 1 1 0 1 0 0 0 0 0 0 0 5 1"), Some(6));
+        assert_eq!(cpu_ticks("1 (init) S 0 1 1 0 1 0 0 0 0 0 5 1"), Some(6));
         assert_eq!(cpu_ticks("garbage"), None);
     }
 }

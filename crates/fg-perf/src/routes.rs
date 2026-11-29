@@ -41,7 +41,7 @@ use serde_json::json;
 
 use crate::{
     model::{AlertRule, FileConfig, Window, limits},
-    runtime::PerfService,
+    runtime::{ConfigWriteFailure, PerfService},
     validate::{normalize, random_key, valid_key, validate},
 };
 
@@ -148,7 +148,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
         )
 }
 
-/// Registers the production read views with scopes, audit and OpenAPI.
+/// Registers the production routes with scopes, audit and OpenAPI.
 pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let overview = Arc::clone(&state);
     let sites = Arc::clone(&state);
@@ -179,6 +179,93 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
             "/api/perf/rules",
             "List performance alert rules",
             move || rules_list(rules),
+        )
+        .route(
+            Method::POST,
+            "/api/perf/rules",
+            "Create a performance alert rule",
+            {
+                let state = state.clone();
+                move |body: Bytes| rules_create(state, body)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/perf/rules/{key}",
+            "Replace a performance alert rule",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    rule_replace(state, path, body)
+                }
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/perf/rules/{key}",
+            "Delete a performance alert rule",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>| rule_delete(state, path)
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/perf/rules/{key}/copy",
+            "Copy a performance alert rule",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    rule_copy(state, path, body)
+                }
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/perf/rules/{key}/enable",
+            "Set performance alert rule enabled state",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    rule_enable(state, path, body)
+                }
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/perf/rules-order",
+            "Reorder performance alert rules",
+            {
+                let state = state.clone();
+                move |body: Bytes| rules_order(state, body)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/perf/rules-enable",
+            "Set multiple performance alert rules enabled state",
+            {
+                let state = state.clone();
+                move |body: Bytes| rules_batch_enable(state, body)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/perf/rules-group",
+            "Group performance alert rules",
+            {
+                let state = state.clone();
+                move |body: Bytes| rules_group(state, body)
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/perf/rules-delete",
+            "Delete multiple performance alert rules",
+            {
+                let state = state.clone();
+                move |body: Bytes| rules_batch_delete(state, body)
+            },
         )
         .route(
             Method::GET,
@@ -278,32 +365,29 @@ impl IntoResponse for Failure {
 type Change<T> = Result<(T, bool), Failure>;
 
 #[allow(clippy::result_large_err)]
-async fn mutate<T>(
+async fn mutate<T: Send + 'static>(
     state: &RoutesState,
     change: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
 ) -> Result<T, Response> {
-    let config_lock = state.service.config();
-    let mut guard = config_lock.write().await;
-    let mut candidate = guard.clone();
-    let (value, changed) = change(&mut candidate).map_err(Response::from)?;
-    if changed {
-        let persist = Arc::clone(state.service.persist());
-        let saved = candidate.clone();
-        tokio::task::spawn_blocking(move || persist(&saved))
-            .await
-            .map_err(|_| internal())?
-            .map_err(|error| {
+    state
+        .service
+        .change_config(change)
+        .await
+        .map_err(|error| match error.downcast_ref::<ConfigWriteFailure>() {
+            Some(cause) => Failure::Api(
+                match cause {
+                    ConfigWriteFailure::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                    ConfigWriteFailure::Conflict => StatusCode::CONFLICT,
+                },
+                cause.to_string(),
+            )
+            .into_response(),
+            None => {
                 tracing::warn!(%error, "persisting perf.json failed");
                 internal()
-            })?;
-        let rules_snapshot = candidate.rules.clone();
-        *guard = candidate;
-        drop(guard);
-        state.service.sync_rules(&rules_snapshot);
-        return Ok(value);
-    }
-    drop(guard);
-    Ok(value)
+            }
+        })?
+        .map_err(Response::from)
 }
 
 fn internal() -> Response {

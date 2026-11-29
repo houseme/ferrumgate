@@ -398,6 +398,10 @@ impl ManagementService {
                 });
             }));
         }
+        #[cfg(feature = "mod-perf")]
+        if let Some(observations) = &ready.web_observations {
+            modules.attach_perf_sites(observations.clone());
+        }
         let enabled = modules.enabled(&ready.enabled);
         let module_status = Arc::new((MANAGEMENT_REGISTRY, enabled.clone()));
         let router = ApiRouter::default()
