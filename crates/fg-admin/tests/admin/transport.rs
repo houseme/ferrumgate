@@ -73,16 +73,37 @@ async fn uploads_stream_past_json_limit_and_reject_sizes_and_unauthorized_writes
         })
     };
 
-    let (status, headers, _) = server
-        .call("POST", path, &[("x-test-id", "viewer")], upload(1))
-        .await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(headers["connection"], "close");
-    let declared = server
-        .call("POST", path, &EDIT, vec![0u8; (6 << 20) + 1])
-        .await?;
-    assert_eq!(declared.0, StatusCode::PAYLOAD_TOO_LARGE);
-    assert_eq!(declared.1["connection"], "close");
+    // These two requests are rejected from their headers. Withhold the
+    // body until the server replies so an eager write cannot race the close.
+    for (identity, length, expected) in [
+        ("viewer", 1 << 20, StatusCode::FORBIDDEN),
+        ("admin", (6 << 20) + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        timeout(Duration::from_secs(5), async {
+            let mut stream = TcpStream::connect(server.listen).await?;
+            stream
+                .write_all(
+                    format!(
+                        "POST {path} HTTP/1.1\r\nHost: admin.test\r\nX-Test-Id: {identity}\r\nContent-Length: {length}\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            let mut lines = BufReader::new(stream).lines();
+            let status = lines.next_line().await?.unwrap_or_default();
+            assert_eq!(status.split_whitespace().nth(1), Some(expected.as_str()));
+            let mut closes = false;
+            while let Some(line) = lines.next_line().await? {
+                if line.is_empty() {
+                    break;
+                }
+                closes |= line.eq_ignore_ascii_case("connection: close");
+            }
+            assert!(closes);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    }
     assert_eq!(calls.load(Ordering::Relaxed), 0);
 
     let successful = server

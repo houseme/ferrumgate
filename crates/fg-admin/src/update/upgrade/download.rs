@@ -37,6 +37,9 @@ pub const FIRST_SIGNED_RELEASE: &str = "v0.1.0";
 const MAX_TAR_META_BYTES: usize = 64 << 10;
 const MAX_DECOMPRESSED_STREAM_BYTES: u64 = MAX_UPGRADE_BINARY + (16 << 20);
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
+const ZIP_LOCAL_MAGIC: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+const ZIP_EMPTY_MAGIC: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+const ZIP_SPANNED_MAGIC: [u8; 4] = [0x50, 0x4b, 0x07, 0x08];
 
 /// Single key verification closure: returns `Ok(())` iff `signature` is a valid
 /// signature over `payload`.
@@ -176,15 +179,17 @@ pub fn verify_sha256(data: &[u8], expected_hex: &str) -> Result<()> {
     }
 }
 
-/// Extracts the FerrumGate executable from either a gzipped tar archive
-/// (`.tar.gz`) or a raw binary payload.
+/// Extracts the FerrumGate executable from a gzipped tar archive (`.tar.gz`),
+/// a `.zip` archive, or a raw binary payload.
 ///
 /// Enforces a strict 256 MiB extracted binary limit and rejects path traversal
-/// entries inside tar archives.
+/// entries inside archives.
 pub fn extract_binary(archive: &[u8]) -> Result<Vec<u8>> {
     ensure!(!archive.is_empty(), "upgrade payload is empty");
     if archive.len() >= 2 && archive[..2] == GZIP_MAGIC {
         extract_binary_from_tar_gz(archive)
+    } else if is_zip_magic(archive) {
+        extract_binary_from_zip(archive)
     } else {
         ensure!(
             archive.len() as u64 <= MAX_UPGRADE_BINARY,
@@ -195,6 +200,76 @@ pub fn extract_binary(archive: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+fn is_zip_magic(archive: &[u8]) -> bool {
+    archive.len() >= 4
+        && matches!(
+            [archive[0], archive[1], archive[2], archive[3]],
+            ZIP_LOCAL_MAGIC | ZIP_EMPTY_MAGIC | ZIP_SPANNED_MAGIC
+        )
+}
+
+fn extract_binary_from_zip(archive: &[u8]) -> Result<Vec<u8>> {
+    let mut zip = zip::ZipArchive::new(io::Cursor::new(archive)).context("open zip archive")?;
+    let mut named_candidate: Option<Vec<u8>> = None;
+    let mut fallback_candidate: Option<Vec<u8>> = None;
+
+    for idx in 0..zip.len() {
+        let entry = zip.by_index(idx).context("read zip archive entry")?;
+        let raw_name = entry
+            .name()
+            .context("zip entry name is not valid UTF-8")?
+            .into_owned();
+        let basename = validate_tar_path(&raw_name)?.to_owned();
+
+        if entry.is_dir() || entry.is_symlink() {
+            continue;
+        }
+
+        let declared_size = entry.size();
+        ensure!(
+            declared_size <= MAX_UPGRADE_BINARY,
+            "zip entry {raw_name:?} exceeds {} bytes",
+            MAX_UPGRADE_BINARY
+        );
+
+        let unix_exec = entry.unix_mode().is_some_and(|mode| (mode & 0o111) != 0);
+        if named_candidate.is_none() && is_named_binary(&basename) {
+            ensure!(
+                declared_size > 0,
+                "binary entry {raw_name:?} in archive is empty"
+            );
+            let mut reader = LimitedReader::new(entry, MAX_UPGRADE_BINARY);
+            let mut bin = Vec::with_capacity((declared_size as usize).min(1 << 20));
+            reader
+                .read_to_end(&mut bin)
+                .context("read binary entry from zip")?;
+            ensure!(
+                !bin.is_empty(),
+                "binary entry {raw_name:?} in archive is empty"
+            );
+            named_candidate = Some(bin);
+        } else if named_candidate.is_none()
+            && fallback_candidate.is_none()
+            && unix_exec
+            && !is_non_binary_doc(&basename)
+            && declared_size > 0
+        {
+            let mut reader = LimitedReader::new(entry, MAX_UPGRADE_BINARY);
+            let mut bin = Vec::with_capacity((declared_size as usize).min(1 << 20));
+            reader
+                .read_to_end(&mut bin)
+                .context("read executable entry from zip")?;
+            if !bin.is_empty() {
+                fallback_candidate = Some(bin);
+            }
+        }
+    }
+
+    named_candidate
+        .or(fallback_candidate)
+        .ok_or_else(|| anyhow!("no executable binary found in archive"))
+}
+
 fn extract_binary_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>> {
     let gz = GzDecoder::new(archive);
     let mut reader = LimitedReader::new(gz, MAX_DECOMPRESSED_STREAM_BYTES);
@@ -203,6 +278,7 @@ fn extract_binary_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>> {
     let mut next_long_name: Option<String> = None;
     let mut next_pax_path: Option<String> = None;
     let mut next_pax_size: Option<u64> = None;
+    let mut named_candidate: Option<Vec<u8>> = None;
     let mut fallback_candidate: Option<Vec<u8>> = None;
 
     loop {
@@ -278,16 +354,16 @@ fn extract_binary_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>> {
                     MAX_UPGRADE_BINARY
                 );
 
-                if is_named_binary(basename) {
+                if named_candidate.is_none() && is_named_binary(basename) {
                     ensure!(size > 0, "binary entry {raw_name:?} in archive is empty");
                     let mut bin = vec![0u8; size as usize];
                     reader
                         .read_exact(&mut bin)
                         .context("read binary entry from tar.gz")?;
-                    return Ok(bin);
-                }
-
-                if fallback_candidate.is_none()
+                    skip_exact(&mut reader, padded_skip)?;
+                    named_candidate = Some(bin);
+                } else if named_candidate.is_none()
+                    && fallback_candidate.is_none()
                     && (mode & 0o111) != 0
                     && !is_non_binary_doc(basename)
                     && size > 0
@@ -310,7 +386,9 @@ fn extract_binary_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>> {
         }
     }
 
-    fallback_candidate.ok_or_else(|| anyhow!("no executable binary found in archive"))
+    named_candidate
+        .or(fallback_candidate)
+        .ok_or_else(|| anyhow!("no executable binary found in archive"))
 }
 
 struct LimitedReader<R> {
