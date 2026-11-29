@@ -1200,6 +1200,7 @@ dependencies = [
  "data-encoding",
  "fg-admin",
  "fg-auth",
+ "fg-backup",
  "fg-cloudflared",
  "fg-config",
  "fg-core",
@@ -1326,6 +1327,33 @@ dependencies = [
  "tokio",
  "webauthn-authenticator-rs",
  "webauthn-rs",
+]
+
+[[package]]
+name = "fg-backup"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "fg-config",
+ "fg-core",
+ "fg-storage",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "scrypt",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "zip",
 ]
 
 [[package]]

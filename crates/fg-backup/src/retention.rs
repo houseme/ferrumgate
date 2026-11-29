@@ -1,0 +1,202 @@
+//! Retention policy pruning by count (`keepCount`) and age (`keepDays`) for WP-70.
+
+use std::collections::HashSet;
+
+use time::{Date, Month, OffsetDateTime, Time, ext::NumericalDuration};
+
+use crate::{archive, model::limits};
+
+/// Retention limits evaluated against backups matching [`limits::BACKUP_PREFIX`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// Keep at most the newest `keep_count` backups (`0` disables count pruning).
+    pub keep_count: u32,
+    /// Prune backups strictly older than `now - keep_days` (`0` disables age pruning).
+    pub keep_days: u32,
+}
+
+/// A single candidate backup file evaluated by [`select_to_prune`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetentionCandidate {
+    pub name: String,
+    pub created_at: OffsetDateTime,
+}
+
+/// Parses the UTC timestamp encoded in a FerrumGate backup filename:
+/// `ferrumgate-backup-YYYYMMDD-HHMMSS.zip[.enc]`.
+pub fn parse_backup_timestamp(name: &str) -> Option<OffsetDateTime> {
+    let rest = name.strip_prefix(limits::BACKUP_PREFIX)?;
+    let ts_part = rest
+        .strip_suffix(".zip.enc")
+        .or_else(|| rest.strip_suffix(".zip"))?;
+    // Expected format: YYYYMMDD-HHMMSS (15 ASCII bytes).
+    if ts_part.len() != 15 || ts_part.as_bytes()[8] != b'-' {
+        return None;
+    }
+    let year: i32 = ts_part[0..4].parse().ok()?;
+    let month_u8: u8 = ts_part[4..6].parse().ok()?;
+    let day: u8 = ts_part[6..8].parse().ok()?;
+    let hour: u8 = ts_part[9..11].parse().ok()?;
+    let minute: u8 = ts_part[11..13].parse().ok()?;
+    let second: u8 = ts_part[13..15].parse().ok()?;
+
+    let month = Month::try_from(month_u8).ok()?;
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    let time = Time::from_hms(hour, minute, second).ok()?;
+    Some(OffsetDateTime::new_utc(date, time))
+}
+
+/// Selects backup filenames to prune according to `policy` at reference time `now`.
+///
+/// Only files matching [`archive::is_own_backup_name`] are ever selected; upstream
+/// `gately-backup-*` and arbitrary user files are left untouched.
+/// Returned filenames are ordered oldest-first.
+pub fn select_to_prune(
+    candidates: &[RetentionCandidate],
+    policy: RetentionPolicy,
+    now: OffsetDateTime,
+) -> Vec<String> {
+    let mut own: Vec<&RetentionCandidate> = candidates
+        .iter()
+        .filter(|c| archive::is_own_backup_name(&c.name))
+        .collect();
+
+    // Sort newest first; break ties deterministically by filename descending.
+    own.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.name.cmp(&a.name))
+    });
+
+    let now_utc = now.to_offset(time::UtcOffset::UTC);
+    let cutoff = if policy.keep_days > 0 {
+        now_utc.checked_sub(i64::from(policy.keep_days).days())
+    } else {
+        None
+    };
+
+    let mut to_prune = Vec::new();
+    let mut seen = HashSet::new();
+
+    for (idx, candidate) in own.iter().enumerate() {
+        let over_count = policy.keep_count > 0 && idx >= policy.keep_count as usize;
+        let over_age = cutoff.is_some_and(|c| candidate.created_at < c);
+        if (over_count || over_age) && seen.insert(candidate.name.as_str()) {
+            to_prune.push(candidate.name.clone());
+        }
+    }
+
+    // Reverse so oldest backups are pruned first.
+    to_prune.reverse();
+    to_prune
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc(year: i32, month: Month, day: u8, hour: u8) -> OffsetDateTime {
+        OffsetDateTime::new_utc(
+            Date::from_calendar_date(year, month, day).unwrap(),
+            Time::from_hms(hour, 0, 0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn parse_backup_timestamp_roundtrips() {
+        let dt = utc(2026, Month::November, 29, 15);
+        let name = archive::format_backup_filename(dt, true);
+        assert_eq!(parse_backup_timestamp(&name), Some(dt));
+        assert_eq!(
+            parse_backup_timestamp("gately-backup-20261129-150000.zip"),
+            None
+        );
+    }
+
+    #[test]
+    fn retention_keeps_newest_n_and_ignores_foreign_files() {
+        let now = utc(2026, Month::November, 29, 12);
+        let candidates = vec![
+            RetentionCandidate {
+                name: archive::format_backup_filename(utc(2026, Month::November, 25, 3), false),
+                created_at: utc(2026, Month::November, 25, 3),
+            },
+            RetentionCandidate {
+                name: archive::format_backup_filename(utc(2026, Month::November, 26, 3), false),
+                created_at: utc(2026, Month::November, 26, 3),
+            },
+            RetentionCandidate {
+                name: archive::format_backup_filename(utc(2026, Month::November, 27, 3), false),
+                created_at: utc(2026, Month::November, 27, 3),
+            },
+            RetentionCandidate {
+                name: archive::format_backup_filename(utc(2026, Month::November, 28, 3), false),
+                created_at: utc(2026, Month::November, 28, 3),
+            },
+            // Foreign / upstream files must never be pruned.
+            RetentionCandidate {
+                name: "gately-backup-20200101-000000.zip".into(),
+                created_at: utc(2020, Month::January, 1, 0),
+            },
+            RetentionCandidate {
+                name: "manual-keep.zip".into(),
+                created_at: utc(2020, Month::January, 1, 0),
+            },
+        ];
+
+        let pruned = select_to_prune(
+            &candidates,
+            RetentionPolicy {
+                keep_count: 2,
+                keep_days: 0,
+            },
+            now,
+        );
+        assert_eq!(
+            pruned,
+            vec![
+                "ferrumgate-backup-20261125-030000.zip",
+                "ferrumgate-backup-20261126-030000.zip",
+            ]
+        );
+    }
+
+    #[test]
+    fn retention_prunes_by_age_and_count_combined() {
+        let now = utc(2026, Month::November, 29, 12);
+        let candidates = vec![
+            RetentionCandidate {
+                name: archive::format_backup_filename(utc(2026, Month::November, 10, 3), false),
+                created_at: utc(2026, Month::November, 10, 3),
+            },
+            RetentionCandidate {
+                name: archive::format_backup_filename(utc(2026, Month::November, 20, 3), false),
+                created_at: utc(2026, Month::November, 20, 3),
+            },
+            RetentionCandidate {
+                name: archive::format_backup_filename(utc(2026, Month::November, 27, 3), false),
+                created_at: utc(2026, Month::November, 27, 3),
+            },
+            RetentionCandidate {
+                name: archive::format_backup_filename(utc(2026, Month::November, 29, 3), false),
+                created_at: utc(2026, Month::November, 29, 3),
+            },
+        ];
+
+        let pruned = select_to_prune(
+            &candidates,
+            RetentionPolicy {
+                keep_count: 10,
+                keep_days: 7,
+            },
+            now,
+        );
+        assert_eq!(
+            pruned,
+            vec![
+                "ferrumgate-backup-20261110-030000.zip",
+                "ferrumgate-backup-20261120-030000.zip",
+            ]
+        );
+    }
+}

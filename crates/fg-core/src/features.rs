@@ -81,6 +81,7 @@ pub fn built(id: &str) -> bool {
         || (matches!(id, "notify") && cfg!(feature = "mod-notify"))
         || (matches!(id, "perf") && cfg!(feature = "mod-perf"))
         || (matches!(id, "nettools") && cfg!(feature = "mod-nettools"))
+        || (matches!(id, "backup") && cfg!(feature = "mod-backup"))
 }
 
 /// All module ids compiled into this build, in display order.
