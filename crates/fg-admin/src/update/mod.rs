@@ -5,6 +5,7 @@ pub mod advisories;
 pub mod cache;
 pub mod check;
 pub mod programs;
+mod state;
 pub mod upgrade;
 pub mod version;
 
@@ -25,6 +26,7 @@ pub use check::{
     UpdateCheckerConfig, UpdateSettingsSnapshot,
 };
 pub use programs::{PROGRAM_CHECK_TIMEOUT, ProgramCheckFuture, ProgramCheckResult, ProgramChecker};
+pub use state::mount_cached_state;
 pub use upgrade::{
     UPGRADE_TIMEOUT, UpgradeManager, UpgradeManagerConfig,
     download::{

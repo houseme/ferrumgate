@@ -1290,6 +1290,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "rustix",
  "schemars 1.2.3",
  "serde",
  "serde_json",

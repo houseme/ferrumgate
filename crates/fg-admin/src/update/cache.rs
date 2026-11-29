@@ -5,12 +5,12 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::Write,
+    io::{self, Read, Write},
     path::Path,
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -33,6 +33,8 @@ pub const CHECK_DELAY: Duration = Duration::from_secs(3 * 60);
 
 /// Runtime state file stored in the configuration directory (not tracked in config history).
 pub const CACHE_FILE: &str = "update-check.json";
+
+const MAX_CACHE_BYTES: u64 = 1 << 20;
 
 /// Cached upstream version status for a managed third-party program (WP-43).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -154,25 +156,66 @@ impl PendingNotification {
     }
 }
 
-/// Loads `update-check.json` from `config_dir`. Missing or corrupted files fall
-/// back cleanly to an empty [`UpdateCache`].
+/// Loads a regular `update-check.json` file of at most 1 MiB from
+/// `config_dir`. Missing, oversized or invalid files fall back to an empty
+/// [`UpdateCache`].
 pub fn load_cache(config_dir: &Path) -> UpdateCache {
     let path = config_dir.join(CACHE_FILE);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return UpdateCache::default(),
-        Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "failed to read update cache; starting empty");
-            return UpdateCache::default();
-        }
-    };
-    match serde_json::from_slice(&bytes) {
+    match read_cache(&path) {
         Ok(cache) => cache,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => UpdateCache::default(),
         Err(err) => {
-            tracing::warn!(path = %path.display(), error = %err, "corrupted update cache; starting empty");
+            tracing::warn!(error = %err, "could not load update cache; starting empty");
             UpdateCache::default()
         }
     }
+}
+
+fn read_cache(path: &Path) -> io::Result<UpdateCache> {
+    let file = open_cache(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "update cache must be a regular file",
+        ));
+    }
+    if metadata.len() > MAX_CACHE_BYTES {
+        return Err(cache_too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CACHE_BYTES {
+        return Err(cache_too_large());
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid update cache JSON"))
+}
+
+fn cache_too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "update cache exceeds 1 MiB")
+}
+
+#[cfg(unix)]
+fn open_cache(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+
+    Ok(File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?))
+}
+
+#[cfg(not(unix))]
+fn open_cache(path: &Path) -> io::Result<File> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "update cache must be a regular file",
+        ));
+    }
+    File::open(path)
 }
 
 /// Atomically persists `update-check.json` directly in `config_dir` without
@@ -182,6 +225,7 @@ pub fn save_cache(config_dir: &Path, cache: &UpdateCache) -> Result<()> {
         .with_context(|| format!("create config directory {}", config_dir.display()))?;
     let mut bytes = serde_json::to_vec_pretty(cache).context("serialize update cache")?;
     bytes.push(b'\n');
+    ensure!(bytes.len() as u64 <= MAX_CACHE_BYTES, cache_too_large());
 
     let mut temp = tempfile::Builder::new()
         .prefix(".update-check.")
@@ -456,5 +500,45 @@ mod tests {
         fs::write(dir.path().join(CACHE_FILE), b"{not valid json").unwrap();
         let cache = load_cache(dir.path());
         assert_eq!(cache, UpdateCache::default());
+    }
+
+    #[test]
+    fn oversized_cache_falls_back_without_replacing_last_result() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(load_cache(dir.path()), UpdateCache::default());
+        let cache = UpdateCache {
+            checked_at: Some(OffsetDateTime::UNIX_EPOCH),
+            ..UpdateCache::default()
+        };
+        save_cache(dir.path(), &cache)?;
+        assert_eq!(load_cache(dir.path()), cache);
+        let oversized = UpdateCache {
+            notes: "a".repeat(MAX_CACHE_BYTES as usize),
+            ..UpdateCache::default()
+        };
+        assert!(save_cache(dir.path(), &oversized).is_err());
+        assert_eq!(load_cache(dir.path()), cache);
+
+        File::options()
+            .write(true)
+            .open(dir.path().join(CACHE_FILE))?
+            .set_len(MAX_CACHE_BYTES + 1)?;
+        assert_eq!(load_cache(dir.path()), UpdateCache::default());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_does_not_follow_symlinks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let cache = UpdateCache {
+            checked_at: Some(OffsetDateTime::UNIX_EPOCH),
+            ..UpdateCache::default()
+        };
+        save_cache(outside.path(), &cache)?;
+        std::os::unix::fs::symlink(outside.path().join(CACHE_FILE), dir.path().join(CACHE_FILE))?;
+        assert_eq!(load_cache(dir.path()), UpdateCache::default());
+        Ok(())
     }
 }
