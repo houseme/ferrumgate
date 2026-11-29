@@ -1205,6 +1205,7 @@ dependencies = [
  "fg-core",
  "fg-cron",
  "fg-ddns",
+ "fg-docker",
  "fg-easytier",
  "fg-filebrowser",
  "fg-frp",
@@ -1459,6 +1460,34 @@ dependencies = [
  "sha2 0.11.2",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "fg-docker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "base64 0.23.1",
+ "fg-config",
+ "fg-core",
+ "fg-webterminal",
+ "flate2",
+ "futures-util",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
 ]
 
 [[package]]
