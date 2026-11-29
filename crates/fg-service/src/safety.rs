@@ -7,9 +7,10 @@
 //! These checks **warn only** and never block installation, giving the user specific
 //! details on which path is unsafe, why, and where to move it.
 
-use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::{collections::HashSet, path::PathBuf};
 
 use crate::unit::{PROTECTED_DIR_SDDL, Spec};
 
@@ -230,5 +231,35 @@ mod tests {
         // Group-writable by regular group (gid 1000) is unsafe everywhere.
         let r = mode_unsafe_reason(0, 1000, 0o775, true, true).unwrap();
         assert!(r.contains("gid 1000"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_warns_about_unsafe_paths_except_for_user_services() -> anyhow::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("fgate");
+        std::fs::write(&exe, b"fixture")?;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o666))?;
+        let mut spec = Spec {
+            exe,
+            config_dir: dir.path().join("config"),
+            listen: None,
+            user: false,
+            no_start: true,
+        };
+        let mut warnings = Vec::new();
+        check_install_safety(&spec, &mut warnings);
+        let warnings = String::from_utf8(warnings)?;
+        assert!(warnings.contains(spec.exe.to_str().unwrap()));
+        assert!(warnings.contains("root-owned directories"));
+        assert!(unsafe_for_root(&spec.exe));
+
+        spec.user = true;
+        let mut warnings = Vec::new();
+        check_install_safety(&spec, &mut warnings);
+        assert!(warnings.is_empty());
+        Ok(())
     }
 }

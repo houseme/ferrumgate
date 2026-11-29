@@ -151,7 +151,7 @@ pub fn current_euid() -> Option<u32> {
 
     #[cfg(unix)]
     {
-        if let Ok(out) = Command::new("id").arg("-u").output()
+        if let Ok(out) = Command::new("/usr/bin/id").arg("-u").output()
             && out.status.success()
         {
             let text = String::from_utf8_lossy(&out.stdout);

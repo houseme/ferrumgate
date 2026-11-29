@@ -77,7 +77,7 @@ pub struct Spec {
     pub exe: PathBuf,
     /// Absolute path to the configuration directory.
     pub config_dir: PathBuf,
-    /// Optional admin/gateway listen address override (`-listen <addr>`).
+    /// Optional management listen address override.
     pub listen: Option<String>,
     /// macOS only: install as current user's LaunchAgent instead of system LaunchDaemon.
     pub user: bool,
@@ -87,16 +87,17 @@ pub struct Spec {
 
 impl Spec {
     /// Build the argument vector passed to the FerrumGate binary by the service manager:
-    /// `["-c", <config_dir>]` plus optional `["-listen", <addr>]`.
+    /// `["run", "-c", <config_dir>]` plus optional `["--admin-listen", <addr>]`.
     #[must_use]
     pub fn args(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(4);
+        let mut out = Vec::with_capacity(5);
+        out.push("run".to_owned());
         out.push("-c".to_owned());
         out.push(self.config_dir.to_string_lossy().into_owned());
         if let Some(listen) = self.listen.as_deref()
             && !listen.is_empty()
         {
-            out.push("-listen".to_owned());
+            out.push("--admin-listen".to_owned());
             out.push(listen.to_owned());
         }
         out
@@ -332,20 +333,115 @@ pub fn default_config_dir(user: bool) -> PathBuf {
     )
 }
 
-/// Create the configuration directory if missing and tighten its permissions to `0700` on Unix.
+/// Create a private configuration directory without changing existing directory permissions.
 pub fn ensure_config_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
+    builder.create(dir)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec() -> Spec {
+        Spec {
+            exe: PathBuf::from("/usr/local/bin/fgate"),
+            config_dir: PathBuf::from("/etc/ferrumgate"),
+            listen: None,
+            user: false,
+            no_start: false,
+        }
+    }
+
+    #[test]
+    fn systemd_unit_matches_deployment_snapshot() {
+        assert_eq!(
+            systemd_unit(&spec()),
+            include_str!("../../../deploy/systemd/ferrumgate.service")
+        );
+    }
+
+    #[test]
+    fn launchd_plist_keeps_crash_recovery_and_escapes_paths() {
+        let spec = Spec {
+            config_dir: PathBuf::from("/Library/Application Support/FG & Co"),
+            listen: Some("127.0.0.1:16680".into()),
+            ..spec()
+        };
+        let plist = launchd_plist(&spec, Path::new("/var/log/fgate.log"));
+        for expected in [
+            "<string>cn.ferrumgate.ferrumgate</string>",
+            "<string>/usr/local/bin/fgate</string>",
+            "<string>run</string>",
+            "<string>-c</string>",
+            "<string>/Library/Application Support/FG &amp; Co</string>",
+            "<string>--admin-listen</string>",
+            "<string>127.0.0.1:16680</string>",
+            "<key>RunAtLoad</key>\n\t<true/>",
+            "<key>SuccessfulExit</key>\n\t\t<false/>",
+            "<string>/var/log/fgate.log</string>",
+        ] {
+            assert!(plist.contains(expected), "missing {expected}");
+        }
+    }
+
+    #[test]
+    fn run_args_include_config_directory_and_management_override() {
+        let mut spec = spec();
+        assert_eq!(spec.args(), ["run", "-c", "/etc/ferrumgate"]);
+        spec.listen = Some("[::1]:16680".into());
+        assert_eq!(
+            spec.args(),
+            [
+                "run",
+                "-c",
+                "/etc/ferrumgate",
+                "--admin-listen",
+                "[::1]:16680"
+            ],
+        );
+    }
+
+    #[test]
+    fn validates_control_characters_before_rendering() {
+        assert!(validate_spec(&spec()).is_ok());
+        for invalid in [
+            Spec {
+                exe: "/tmp/a\t".into(),
+                ..spec()
+            },
+            Spec {
+                config_dir: "/tmp/a\n".into(),
+                ..spec()
+            },
+            Spec {
+                listen: Some("127.0.0.1:16680\x7f".into()),
+                ..spec()
+            },
+        ] {
+            assert!(validate_spec(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn systemd_quotes_specifiers_variables_and_special_characters() {
+        let spec = Spec {
+            exe: PathBuf::from("/opt/fg%20ate"),
+            config_dir: PathBuf::from(r#"/data/$HOME/a'b\"c"#),
+            ..spec()
+        };
+        assert!(
+            systemd_unit(&spec)
+                .contains(r#"ExecStart=/opt/fg%%20ate run -c "/data/$$HOME/a'b\\\"c""#)
+        );
+    }
 
     #[test]
     fn xml_escape_handles_all_special_entities() {
