@@ -10,11 +10,12 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use common::{fixture, sh_quote};
 use fg_config::{ConfigStore, Loaded};
-use fg_cron::model::{FileConfig, Task, TaskKind, limits};
+use fg_cron::exec::http::HttpResponse;
+use fg_cron::model::{FileConfig, HttpTask, Task, TaskKind, limits};
 use fg_cron::runtime::{RunNow, Scheduler};
 
 fn task_with(key: &str, spec: &str, command: String, enable: bool) -> Task {
@@ -89,29 +90,54 @@ async fn overlap_skipped() {
 
 #[tokio::test]
 async fn run_now_manual_flag() {
-    let program = sh_quote(&fixture());
-    let scheduler = new_scheduler(vec![task_with(
-        "manual",
-        "@daily",
-        format!("{program} emit 3"),
-        false,
-    )]);
-    // Start a long manual run in the background.
+    let started = Arc::new(Notify::new());
+    let complete = Arc::new(Notify::new());
+    let task = Task {
+        key: "manual".into(),
+        spec: "@daily".into(),
+        kind: TaskKind::Http,
+        http: Some(HttpTask::default()),
+        ..Task::default()
+    };
+    let scheduler = Arc::new(Scheduler::new(
+        Arc::new(tokio::sync::RwLock::new(FileConfig { tasks: vec![task] })),
+        Some(Arc::new({
+            let started = started.clone();
+            let complete = complete.clone();
+            move |_| {
+                let started = started.clone();
+                let complete = complete.clone();
+                Box::pin(async move {
+                    started.notify_one();
+                    complete.notified().await;
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: "xxx".into(),
+                    })
+                })
+            }
+        })),
+    ));
     let busy_scheduler = Arc::clone(&scheduler);
     let first = tokio::spawn(async move { busy_scheduler.run_now("manual").await });
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("manual executor started");
+    assert_eq!(scheduler.inflight(), 1);
     // A second attempt while it runs is skipped (manual flag kept).
     match scheduler.run_now("manual").await {
         RunNow::Busy => {}
         other => panic!("expected busy, got {other:?}"),
     }
+    complete.notify_one();
     let record = match first.await.expect("first run") {
         RunNow::Record(record) => record,
         other => panic!("expected a record, got {other:?}"),
     };
     assert!(record.manual);
     assert!(record.success);
-    assert_eq!(record.output.trim_end(), "xxx");
+    assert_eq!(record.output, "HTTP 200\nxxx");
+    assert_eq!(scheduler.inflight(), 0);
     // The busy attempt was recorded as a manual skip.
     let history = scheduler.history("manual");
     assert_eq!(history.len(), 2);

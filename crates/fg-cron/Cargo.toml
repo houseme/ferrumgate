@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 axum = { workspace = true, features = ["json"] }
+fg-admin.workspace = true
 fg-config.workspace = true
 fg-core.workspace = true
 fg-logging.workspace = true

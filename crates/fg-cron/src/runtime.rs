@@ -75,11 +75,13 @@ impl Inner {
 /// Marks a task as running; releases the flag on drop.
 struct RunningGuard {
     flag: Arc<AtomicBool>,
+    inner: Arc<Inner>,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         self.flag.store(false, Ordering::SeqCst);
+        self.inner.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -171,6 +173,10 @@ impl Scheduler {
     /// Runs the module: spawns a loop per enabled task and restarts them on
     /// config changes until `drain` fires.
     pub async fn run(self: Arc<Self>, mut drain: watch::Receiver<bool>) -> anyhow::Result<()> {
+        let _cancel_on_exit = self.inner.exec_root.clone().drop_guard();
+        if *drain.borrow() {
+            return Ok(());
+        }
         let mut reload_rx = self.reload_rx.clone();
         let mut generation = *reload_rx.borrow_and_update();
         let mut loops = JoinSet::new();
@@ -254,7 +260,13 @@ impl Scheduler {
             .clone();
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
-            .map(|_| RunningGuard { flag })
+            .map(|_| {
+                self.inner.inflight.fetch_add(1, Ordering::SeqCst);
+                RunningGuard {
+                    flag,
+                    inner: Arc::clone(&self.inner),
+                }
+            })
     }
 
     /// One wait-trigger loop per enabled task.
@@ -354,12 +366,10 @@ impl Scheduler {
         let inner = Arc::clone(&self.inner);
         let token = inner.exec_root.child_token();
         let started = inner.now();
-        inner.inflight.fetch_add(1, Ordering::SeqCst);
         tokio::spawn(async move {
             let record = exec::run_record(&task, false, inner.http.clone(), &token, started).await;
             tracing::debug!(task = %task.name, success = record.success, "cron run finished");
             inner.push_record(&task.key, record);
-            inner.inflight.fetch_sub(1, Ordering::SeqCst);
             drop(_guard);
         });
     }

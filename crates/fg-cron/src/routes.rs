@@ -1,8 +1,6 @@
 //! Cron management routes (WP-62 §4): the task collection, run-now and the
-//! spec parser, served with plain axum while mirroring the fg-admin
-//! `Collection<T>` contract (JSON shapes, status codes, key handling) —
-//! the module cannot depend on fg-admin, so the shapes are reimplemented
-//! here against [`crate::model::FileConfig`] instead of `ConfigStore`.
+//! spec parser. The task collection uses [`crate::model::FileConfig`]
+//! and shares handlers between the standalone and authenticated routers.
 //!
 //! Endpoints (permission domain `cron`; the 4 generic log endpoints
 //! `GET|DELETE /api/cron/logs`, `GET /api/cron/logs/export`,
@@ -35,22 +33,20 @@
 //! lowercase hex characters generated on create/copy; a client-supplied
 //! valid unique key is kept on create and always regenerated on copy.
 //!
-//! Authentication is NOT performed here: [`mount`] routes are meant to be
-//! mounted under the management router built by the assembler, whose
-//! per-route `authorize` layer authenticates sessions/tokens and maps the
-//! first path segment to the `cron` domain (GET → `cron:read`, every
-//! mutation → `cron:write`).
+//! [`mount_admin`] installs these handlers with session/token permissions
+//! (GET → `cron:read`, mutations → `cron:write`) and auditing.
 
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, rejection::PathRejection},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use fg_admin::{ApiRouter, ReadOnly, SECRET_MASK};
 use serde::Deserialize;
 use serde_json::json;
 use time::format_description::well_known::Rfc3339;
@@ -127,20 +123,19 @@ fn task_view(task: Task, scheduler: &Scheduler) -> TaskView {
 
 /// Adds the cron collection, run-now and parser routes to `router`.
 ///
-/// See the module docs for the endpoint contract and the authentication
-/// assumption: the returned routes carry no auth of their own and rely on
-/// the management router's authorize layer being applied to them.
+/// This standalone router requires authorization from its caller. Use
+/// [`mount_admin`] for the management API.
 pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
     let (list, create) = (state.clone(), state.clone());
     let (replace, remove) = (state.clone(), state.clone());
     let (copy, enable) = (state.clone(), state.clone());
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
-    let (batch_delete, parse) = (state.clone(), state);
+    let batch_delete = state;
     router
         .route(
             "/api/cron/tasks",
-            get(move || async move { tasks_list(list).await })
+            get(move || async move { tasks_list(list, false).await })
                 .post(move |body: Bytes| async move { tasks_create(create, body).await }),
         )
         .route(
@@ -196,9 +191,94 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             "/api/cron/tasks-delete",
             post(move |body: Bytes| async move { tasks_batch_delete(batch_delete, body).await }),
         )
+        .route("/api/cron/parse", post(parse_spec))
+}
+
+/// Adds cron operations to the authenticated management API and its OpenAPI document.
+pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
+    let (list, create) = (state.clone(), state.clone());
+    let (replace, remove) = (state.clone(), state.clone());
+    let (copy, enable) = (state.clone(), state.clone());
+    let (run, order) = (state.clone(), state.clone());
+    let (batch_enable, group) = (state.clone(), state.clone());
+    router
         .route(
+            Method::GET,
+            "/api/cron/tasks",
+            "List scheduled tasks",
+            move |Extension(ReadOnly(read_only)): Extension<ReadOnly>| tasks_list(list, read_only),
+        )
+        .route(
+            Method::POST,
+            "/api/cron/tasks",
+            "Create a scheduled task",
+            move |body: Bytes| tasks_create(create, body),
+        )
+        .route(
+            Method::PUT,
+            "/api/cron/tasks/{key}",
+            "Update a scheduled task",
+            move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                tasks_update(replace, path, body)
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/cron/tasks/{key}",
+            "Delete a scheduled task",
+            move |path: Result<Path<String>, PathRejection>| tasks_delete(remove, path),
+        )
+        .route(
+            Method::POST,
+            "/api/cron/tasks/{key}/copy",
+            "Copy a scheduled task",
+            move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                tasks_copy(copy, path, body)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/cron/tasks/{key}/enable",
+            "Enable or disable a scheduled task",
+            move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                tasks_enable(enable, path, body)
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/cron/tasks/{key}/run",
+            "Run a scheduled task now",
+            move |path: Result<Path<String>, PathRejection>| tasks_run(run, path),
+        )
+        .route(
+            Method::PUT,
+            "/api/cron/tasks-order",
+            "Reorder scheduled tasks",
+            move |body: Bytes| tasks_order(order, body),
+        )
+        .route(
+            Method::PUT,
+            "/api/cron/tasks-enable",
+            "Enable or disable multiple scheduled tasks",
+            move |body: Bytes| tasks_batch_enable(batch_enable, body),
+        )
+        .route(
+            Method::PUT,
+            "/api/cron/tasks-group",
+            "Change the group of scheduled tasks",
+            move |body: Bytes| tasks_group(group, body),
+        )
+        .route(
+            Method::POST,
+            "/api/cron/tasks-delete",
+            "Delete multiple scheduled tasks",
+            move |body: Bytes| tasks_batch_delete(state, body),
+        )
+        .route(
+            Method::POST,
             "/api/cron/parse",
-            post(move |body: Bytes| async move { parse_spec(parse, body).await }),
+            "Validate a cron expression",
+            parse_spec,
         )
 }
 
@@ -379,13 +459,21 @@ fn random_key(tasks: &[Task]) -> Result<String, Failure> {
     ))
 }
 
-async fn tasks_list(state: Arc<RoutesState>) -> Response {
+async fn tasks_list(state: Arc<RoutesState>, read_only: bool) -> Response {
     let guard = state.config.read().await;
     let config = normalize(guard.clone());
     let views: Vec<TaskView> = config
         .tasks
-        .iter()
-        .map(|task| task_view(task.clone(), &state.scheduler))
+        .into_iter()
+        .map(|task| {
+            let mut view = task_view(task, &state.scheduler);
+            if read_only {
+                for record in &mut view.history {
+                    record.output = SECRET_MASK.to_owned();
+                }
+            }
+            view
+        })
         .collect();
     Json(views).into_response()
 }
@@ -698,7 +786,7 @@ async fn tasks_group(state: Arc<RoutesState>, body: Bytes) -> Response {
     }
 }
 
-async fn parse_spec(_state: Arc<RoutesState>, body: Bytes) -> Response {
+async fn parse_spec(body: Bytes) -> Response {
     let Ok(ParseRequest { spec }) = serde_json::from_slice::<ParseRequest>(&body) else {
         return decode_error();
     };

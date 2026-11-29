@@ -26,6 +26,8 @@ pub mod limits {
     pub const HTTP_HEADERS_MAX: usize = 32;
     /// FerrumGate protection: response body excerpt kept in the summary.
     pub const HTTP_BODY_EXCERPT_CHARS: usize = 512;
+    /// Maximum downloaded response size for success-content matching.
+    pub const HTTP_RESPONSE_MAX_BYTES: usize = 1024 * 1024;
     /// FerrumGate protection: task name length.
     pub const NAME_MAX_CHARS: usize = 128;
     /// FerrumGate protection: group name length (same cap as the collection

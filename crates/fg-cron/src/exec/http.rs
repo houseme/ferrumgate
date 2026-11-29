@@ -66,8 +66,7 @@ pub async fn run(
     cancel: &CancellationToken,
 ) -> Outcome {
     let request = HttpRequest::from_task(task);
-    let executor =
-        executor.unwrap_or_else(|| Arc::new(|request| Box::pin(default_executor(request))));
+    let executor = executor.unwrap_or_else(|| Arc::new(|request| Box::pin(execute(request))));
     let send = executor(request);
     let result = tokio::select! {
         biased;
@@ -135,8 +134,8 @@ fn excerpt(body: &str) -> String {
     excerpt
 }
 
-/// The built-in reqwest-based executor.
-async fn default_executor(request: HttpRequest) -> anyhow::Result<HttpResponse> {
+/// Executes a request with the built-in reqwest client. The response body is bounded.
+pub async fn execute(request: HttpRequest) -> anyhow::Result<HttpResponse> {
     let method = reqwest::Method::from_bytes(request.method.as_bytes())
         .map_err(|error| anyhow::anyhow!("无效的 HTTP 方法：{error}"))?;
     let mut builder = reqwest::Client::builder().timeout(request.timeout);
@@ -151,10 +150,24 @@ async fn default_executor(request: HttpRequest) -> anyhow::Result<HttpResponse> 
     if !request.body.is_empty() {
         out = out.body(request.body);
     }
-    let response = out.send().await?;
+    let mut response = out.send().await.map_err(reqwest::Error::without_url)?;
     let status = response.status().as_u16();
-    let body = response.text().await?;
-    Ok(HttpResponse { status, body })
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        anyhow::ensure!(
+            chunk.len() <= limits::HTTP_RESPONSE_MAX_BYTES - body.len(),
+            "cron HTTP response is too large"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(HttpResponse {
+        status,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
 }
 
 #[cfg(test)]

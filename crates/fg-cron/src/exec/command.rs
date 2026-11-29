@@ -30,6 +30,13 @@ pub async fn run(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Outcome {
+    let canceled = || Outcome {
+        success: false,
+        output: "任务在模块关闭时被终止".into(),
+    };
+    if cancel.is_cancelled() {
+        return canceled();
+    }
     let child = match spawn(command, task_name).await {
         Ok(child) => child,
         Err(error) => {
@@ -42,10 +49,7 @@ pub async fn run(
     let waited = tokio::time::timeout(timeout, child.wait_with_output());
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => Outcome {
-            success: false,
-            output: "任务在模块关闭时被终止".into(),
-        },
+        _ = cancel.cancelled() => canceled(),
         result = waited => match result {
             Ok(Ok(output)) => Outcome {
                 success: output.status.success(),

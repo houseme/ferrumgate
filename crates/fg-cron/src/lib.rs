@@ -2,12 +2,13 @@
 //! 或发起 HTTP 请求。模块布局与分层遵循 `docs/plan/00-conventions.md` §2，
 //! 行为细节见 `docs/plan/WP-62-cron.md`。
 //!
-//! 装配方式（根包统一接线，本包不进 REGISTRY/bootstrap）：
+//! 根进程使用 [`Module::configured`] 打开显式配置，再注册管理接口和调度任务：
 //!
 //! ```ignore
-//! let module = fg_cron::Module::new(store, fg_cron::Deps::default())?;
-//! let router = module.mount(router);            // 挂到管理路由（/api/cron/…）
-//! registry.spawn(module, drain);                 // Module::run 跑调度循环
+//! if let Some(module) = fg_cron::Module::configured(store, fg_cron::Deps::default())? {
+//!     let router = module.mount_admin(router);
+//!     fg_core::module::Module::run(module, drain).await?;
+//! }
 //! ```
 //!
 //! HTTP 任务的出站请求默认由内置 reqwest 执行；WP-14/WP-40 的
@@ -54,7 +55,7 @@ pub struct Deps {
 }
 
 /// The cron module: owns the loaded config, the scheduler and the routes.
-/// The assembler calls [`Module::mount`] before running it.
+/// The assembler calls [`Module::mount_admin`] before running it.
 pub struct Module {
     scheduler: Arc<Scheduler>,
     state: Arc<RoutesState>,
@@ -76,6 +77,25 @@ impl Module {
                 "cron.json has a problem; fix it in the management UI"
             );
         }
+        Ok(Self::from_config(store, deps, config))
+    }
+
+    /// Opens an explicitly configured module. A missing file keeps the
+    /// module disabled. Invalid configuration is rejected before any task
+    /// can be scheduled.
+    pub fn configured(store: Arc<ConfigStore>, deps: Deps) -> Result<Option<Self>> {
+        let Loaded::Found(config) = store.load::<FileConfig>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+        let config = normalize(config);
+        let problems = validate(&config);
+        if !problems.is_empty() {
+            anyhow::bail!("invalid cron.json ({} validation problems)", problems.len());
+        }
+        Ok(Some(Self::from_config(store, deps, config)))
+    }
+
+    fn from_config(store: Arc<ConfigStore>, deps: Deps, config: FileConfig) -> Self {
         let config = Arc::new(RwLock::new(config));
         let scheduler = match deps.clock {
             Some(clock) => Scheduler::with_clock(config.clone(), deps.http, clock),
@@ -96,7 +116,13 @@ impl Module {
             persist,
             scheduler: Arc::clone(&scheduler),
         });
-        Ok(Self { scheduler, state })
+        Self { scheduler, state }
+    }
+
+    /// Registers the cron routes under the management API's authorization,
+    /// audit and OpenAPI machinery.
+    pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
+        routes::mount_admin(router, Arc::clone(&self.state))
     }
 
     /// Adds the management routes (`/api/cron/…`) to the assembler's
