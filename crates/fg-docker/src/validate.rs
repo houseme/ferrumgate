@@ -531,8 +531,10 @@ mod tests {
             "http://docker.internal:2375",
             "https://docker.internal:2376",
         ] {
-            let mut s = Settings::default();
-            s.host = good.into();
+            let s = Settings {
+                host: good.into(),
+                ..Default::default()
+            };
             assert!(validate_settings(&s).is_ok(), "expected valid host: {good}");
         }
 
@@ -543,19 +545,23 @@ mod tests {
             "ssh://root@host",
             "tcp://",
         ] {
-            let mut s = Settings::default();
-            s.host = bad.into();
+            let s = Settings {
+                host: bad.into(),
+                ..Default::default()
+            };
             assert!(
                 validate_settings(&s).is_err(),
                 "expected invalid host: {bad}"
             );
         }
 
-        let mut s = Settings::default();
-        s.mirrors = vec![
-            "https://mirror.example.com".into(),
-            "hub.mirror.local:5000".into(),
-        ];
+        let mut s = Settings {
+            mirrors: vec![
+                "https://mirror.example.com".into(),
+                "hub.mirror.local:5000".into(),
+            ],
+            ..Default::default()
+        };
         assert!(validate_settings(&s).is_ok());
 
         s.mirrors = vec!["https://mirror.example.com/../evil".into()];

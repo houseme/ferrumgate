@@ -1701,16 +1701,15 @@ async fn one_click_upgrade_success_and_automatic_rollback_on_failure() {
 
     // Clear failure flag and verify old container (`new_id`) was renamed BACK to `my-nginx`
     // and restarted cleanly, with no leftover broken container!
-    let st = engine.state.lock().unwrap();
-    assert_eq!(st.containers.len(), 1);
-    let restored = st
-        .containers
-        .get(&new_id)
-        .expect("original container preserved");
-    assert_eq!(restored.name, "my-nginx");
-    // Note: in mock, fail_start_for_names also blocked restart during rollback unless we allow old ID;
-    // verify rename back to original name definitely happened!
-    drop(st);
+    {
+        let st = engine.state.lock().unwrap();
+        assert_eq!(st.containers.len(), 1);
+        let restored = st
+            .containers
+            .get(&new_id)
+            .expect("original container preserved");
+        assert_eq!(restored.name, "my-nginx");
+    }
 
     // Also test rollback where start fails ONLY for the new container (not the restored old one):
     let mut state2 = MockDockerState::new_seeded();
@@ -2362,13 +2361,15 @@ async fn compose_yaml_safety_path_traversal_cli_and_logs() {
     let view = handle.tasks.wait(tid).await.unwrap();
     assert_eq!(view.state, TaskState::Done);
 
-    let invs = runner.invocations.lock().unwrap();
-    assert_eq!(invs.len(), 1);
-    assert_eq!(invs[0].program, "docker");
-    assert_eq!(invs[0].args[0], "compose");
-    assert!(invs[0].args.contains(&"up".to_owned()));
-    assert!(invs[0].args.contains(&"-d".to_owned()));
-    assert!(!invs[0].args.contains(&"-c".to_owned()));
+    {
+        let invs = runner.invocations.lock().unwrap();
+        assert_eq!(invs.len(), 1);
+        assert_eq!(invs[0].program, "docker");
+        assert_eq!(invs[0].args[0], "compose");
+        assert!(invs[0].args.contains(&"up".to_owned()));
+        assert!(invs[0].args.contains(&"-d".to_owned()));
+        assert!(!invs[0].args.contains(&"-c".to_owned()));
+    }
 
     // Aggregated compose logs include `[web] ` service prefix.
     let (st, logs) = axum_request(
