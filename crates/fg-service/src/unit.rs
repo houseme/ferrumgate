@@ -211,6 +211,79 @@ pub fn systemd_unit(sp: &Spec) -> String {
     )
 }
 
+/// Quote a single command-line argument according to Windows `CommandLineToArgvW` rules.
+///
+/// Arguments without spaces, tabs, or double quotes are returned unchanged (when non-empty).
+/// Otherwise the argument is enclosed in `"..."`, doubling backslashes that immediately
+/// precede a `"` or the closing quote and escaping `"` as `\"`.
+#[must_use]
+pub fn windows_quote(s: &str) -> String {
+    let needs_quotes = s.is_empty() || s.chars().any(|c| matches!(c, ' ' | '\t' | '"'));
+    if !needs_quotes {
+        return s.to_owned();
+    }
+
+    let mut out = String::with_capacity(s.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push('"');
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Render the Windows SCM `binPath=` command line (`ImagePath`) for `sp`.
+///
+/// The executable path is always enclosed in double quotes (via [`windows_quote`] or explicit
+/// quoting when needed; always quoting paths with spaces prevents Windows Unquoted Service Path
+/// privilege escalation), followed by quoted [`Spec::args`].
+#[must_use]
+pub fn windows_bin_path(sp: &Spec) -> String {
+    let exe_str = sp.exe.to_string_lossy();
+    let quoted_exe = if exe_str.contains([' ', '\t', '"']) {
+        windows_quote(&exe_str)
+    } else {
+        // Always wrap executable path in quotes to harden against unquoted service path audits,
+        // doubling any trailing backslashes so the closing quote is not escaped.
+        let trailing_bs = exe_str.chars().rev().take_while(|&c| c == '\\').count();
+        let mut s = String::with_capacity(exe_str.len() + trailing_bs + 2);
+        s.push('"');
+        s.push_str(&exe_str);
+        for _ in 0..trailing_bs {
+            s.push('\\');
+        }
+        s.push('"');
+        s
+    };
+
+    let mut parts = Vec::with_capacity(6);
+    parts.push(quoted_exe);
+    for arg in sp.args() {
+        parts.push(windows_quote(&arg));
+    }
+    parts.join(" ")
+}
+
 /// Escape XML special characters for safe embedding in a macOS launchd `.plist` file.
 #[must_use]
 pub fn xml_escape(s: &str) -> String {

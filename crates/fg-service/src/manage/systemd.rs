@@ -11,11 +11,13 @@ use crate::{
 
 use super::{checked, remove_registration, report_install, write_registration};
 
-pub(super) const SYSTEMCTL: &str = "/usr/bin/systemctl";
+/// Primary `systemctl` binary path on modern Linux distributions.
+pub const SYSTEMCTL: &str = "/usr/bin/systemctl";
 const LEGACY_SYSTEMCTL: &str = "/bin/systemctl";
 const UNIT: &str = "ferrumgate.service";
 
-pub(crate) fn run(
+/// Execute a Linux `systemd` service operation against `unit` using `runner`.
+pub fn run(
     runner: &impl CommandRunner,
     unit: &Path,
     action: Action,

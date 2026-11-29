@@ -34,3 +34,59 @@ fn service_cli_rejects_non_loopback_listener_before_install() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("management listener"));
     assert!(!config_dir.exists());
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn service_cli_previews_registration_without_creating_files() -> anyhow::Result<()> {
+    use std::path::PathBuf;
+
+    use fg_service::unit::{Platform, Spec};
+
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_fgate")).canonicalize()?;
+    let fixture = tempfile::tempdir()?;
+    let working = fixture.path().canonicalize()?;
+    let config = "test config & $HOME %i";
+    let command = |config: &str, listen: &str| {
+        Command::new(&executable)
+            .current_dir(&working)
+            .args([
+                "service",
+                "install",
+                "--dry-run",
+                "--listen",
+                listen,
+                "-c",
+                config,
+            ])
+            .output()
+    };
+    let result = command(config, ":16680")?;
+    assert!(result.status.success(), "{result:?}");
+    let spec = Spec {
+        exe: executable.clone(),
+        config_dir: working.join(config),
+        listen: Some("127.0.0.1:16680".into()),
+        user: false,
+        no_start: false,
+    };
+    let descriptor = match Platform::current() {
+        Platform::Linux => fg_service::unit::systemd_unit(&spec),
+        Platform::Darwin => {
+            fg_service::unit::launchd_plist(&spec, &spec.config_dir.join("launchd.log"))
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(result.stdout, descriptor.as_bytes());
+
+    for (config, listen, error) in [
+        ("bad\nname", ":16680", "forbidden control characters"),
+        (config, "0.0.0.0:16680", "management listener"),
+    ] {
+        let result = command(config, listen)?;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(error));
+    }
+    assert!(working.read_dir()?.next().is_none());
+    Ok(())
+}

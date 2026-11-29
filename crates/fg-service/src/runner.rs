@@ -121,8 +121,38 @@ impl CommandRunner for SystemRunner {
     }
 
     fn is_root(&self) -> bool {
-        current_euid().is_some_and(|uid| uid == 0)
+        #[cfg(unix)]
+        {
+            current_euid().is_some_and(|uid| uid == 0)
+        }
+        #[cfg(windows)]
+        {
+            is_windows_admin()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
     }
+}
+
+/// Check whether the current Windows process holds elevated Administrator or LocalSystem
+/// privileges without any `unsafe` Win32 FFI.
+///
+/// Inspects `whoami /groups` for High Mandatory Level (`S-1-16-12288`) or System Mandatory
+/// Level (`S-1-16-16384`), falling back to `fltmc` exit status.
+#[cfg(windows)]
+#[must_use]
+fn is_windows_admin() -> bool {
+    if let Ok(out) = Command::new("whoami").arg("/groups").output()
+        && out.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return stdout.contains("S-1-16-12288") || stdout.contains("S-1-16-16384");
+    }
+    Command::new("fltmc")
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 /// Query the current effective user ID on Unix without any `unsafe` code.

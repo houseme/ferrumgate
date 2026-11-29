@@ -11,12 +11,14 @@ use crate::{
 
 use super::{checked, remove_registration, report_install, write_registration};
 
-pub(super) const LAUNCHCTL: &str = "/bin/launchctl";
+/// `launchctl` binary path on macOS.
+pub const LAUNCHCTL: &str = "/bin/launchctl";
 const NO_DOMAIN: i32 = 112;
 const NO_SERVICE: i32 = 113;
 
+/// Execute a macOS `launchd` service operation using standard system/user plist locations.
 #[cfg(target_os = "macos")]
-pub(crate) fn run(
+pub fn run(
     runner: &impl CommandRunner,
     action: Action,
     user: bool,
@@ -45,7 +47,8 @@ pub(crate) fn run(
     }
 }
 
-pub(super) fn run_in(
+/// Execute a macOS `launchd` service operation against an explicit `plist` and `domain`.
+pub fn run_in(
     runner: &impl CommandRunner,
     action: Action,
     plist: &Path,

@@ -26,6 +26,9 @@ enum ServiceAction {
         /// Register automatic startup without starting immediately.
         #[arg(long)]
         no_start: bool,
+        /// Print the registration descriptor without installing (Linux and macOS).
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Stop and unregister the service, keeping the configuration directory.
     Uninstall,
@@ -51,7 +54,21 @@ pub(crate) fn run(args: ServiceArgs) -> Result<()> {
         ServiceAction::Install {
             config_dir,
             listen,
+            dry_run: true,
+            ..
+        } => {
+            return fg_service::preview_install(
+                config_dir,
+                listen,
+                args.user,
+                &mut io::stdout().lock(),
+            );
+        }
+        ServiceAction::Install {
+            config_dir,
+            listen,
             no_start,
+            dry_run: false,
         } => Action::Install {
             config_dir,
             listen,

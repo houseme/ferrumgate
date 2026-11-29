@@ -1,0 +1,295 @@
+//! Windows Service Control Manager (`sc.exe`) and configuration directory ACL (`icacls`)
+//! service lifecycle implementation.
+
+use std::io::Write;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Error, Result, anyhow, bail, ensure};
+
+use crate::{
+    Action, resolve_spec,
+    runner::{CommandOutput, CommandRunner},
+    safety::windows_install_safety_advisory,
+    unit::{
+        DESCRIPTION, DISPLAY_NAME, NAME, PROTECTED_DIR_SDDL, Spec, validate_spec, windows_bin_path,
+    },
+};
+
+use super::report_install;
+
+/// Windows Service Control Manager CLI utility.
+pub const SC: &str = "sc.exe";
+
+/// Windows filesystem ACL management utility.
+pub const ICACLS: &str = "icacls";
+
+/// Failure counter reset window in seconds (24 hours).
+pub const FAILURE_RESET_SECONDS: &str = "86400";
+
+/// SCM failure recovery schedule: restart after 3s, 3s, then 10s on subsequent failures.
+pub const FAILURE_ACTIONS: &str = "restart/3000/restart/3000/restart/10000";
+
+/// LocalSystem (`SY`) object+container-inherit full-control ACE for `icacls`.
+pub const SYSTEM_ACE: &str = "*S-1-5-18:(OI)(CI)F";
+
+/// Built-in Administrators (`BA`) object+container-inherit full-control ACE for `icacls`.
+pub const ADMINS_ACE: &str = "*S-1-5-32-544:(OI)(CI)F";
+
+/// Win32 `ERROR_ACCESS_DENIED`.
+pub const ERROR_ACCESS_DENIED: i32 = 5;
+
+/// Win32 `ERROR_SERVICE_ALREADY_RUNNING`.
+pub const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
+
+/// Win32 `ERROR_SERVICE_DOES_NOT_EXIST`.
+pub const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+/// Win32 `ERROR_SERVICE_NOT_ACTIVE`.
+pub const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
+
+const ADMIN_REQUIRED_MSG: &str =
+    "administrator privileges are required; please run the terminal as Administrator";
+
+/// Execute a Windows SCM operation using `runner`.
+pub fn run(runner: &impl CommandRunner, action: Action, out: &mut dyn Write) -> Result<()> {
+    ensure!(runner.has_command(SC), "{SC} is unavailable on this system");
+    ensure!(
+        matches!(action, Action::Status) || runner.is_root(),
+        "{ADMIN_REQUIRED_MSG}"
+    );
+
+    match action {
+        Action::Install {
+            config_dir,
+            listen,
+            no_start,
+        } => {
+            let spec = resolve_spec(config_dir, listen, no_start, false)?;
+            install_spec(runner, &spec, out)
+        }
+        Action::Uninstall => uninstall(runner, out),
+        Action::Start => start(runner),
+        Action::Stop => stop_and_wait(runner),
+        Action::Restart => {
+            stop_and_wait(runner)?;
+            start(runner)
+        }
+        Action::Status => status(runner, out),
+    }
+}
+
+/// Install and optionally start the Windows service from an explicit [`Spec`].
+///
+/// Exposed so callers and cross-platform tests can supply deterministic Windows paths
+/// alongside a mock [`CommandRunner`].
+pub fn install_spec(runner: &impl CommandRunner, spec: &Spec, out: &mut dyn Write) -> Result<()> {
+    ensure!(runner.has_command(SC), "{SC} is unavailable on this system");
+    ensure!(
+        runner.has_command(ICACLS),
+        "{ICACLS} is unavailable on this system"
+    );
+    ensure!(runner.is_root(), "{ADMIN_REQUIRED_MSG}");
+
+    validate_spec(spec)?;
+    windows_install_safety_advisory(spec, out);
+
+    let query = runner.run(SC, &["query", NAME])?;
+    if query.success() {
+        bail!("service '{NAME}' is already installed; run `fgate service uninstall` first");
+    }
+    if !is_not_installed(&query) {
+        return Err(format_win_error(SC, &["query", NAME], &query));
+    }
+
+    protect_config_dir(runner, &spec.config_dir)?;
+
+    let bin_path = windows_bin_path(spec);
+    run_checked_win(
+        runner,
+        SC,
+        &[
+            "create",
+            NAME,
+            "binPath=",
+            &bin_path,
+            "start=",
+            "delayed-auto",
+            "DisplayName=",
+            DISPLAY_NAME,
+        ],
+    )?;
+    run_checked_win(runner, SC, &["description", NAME, DESCRIPTION])?;
+    run_checked_win(
+        runner,
+        SC,
+        &[
+            "failure",
+            NAME,
+            "reset=",
+            FAILURE_RESET_SECONDS,
+            "actions=",
+            FAILURE_ACTIONS,
+        ],
+    )?;
+    run_checked_win(runner, SC, &["failureflag", NAME, "1"])?;
+
+    if !spec.no_start {
+        run_checked_win(runner, SC, &["start", NAME])?;
+    }
+
+    report_install(spec, NAME, out)
+}
+
+/// Create `dir` and lock down its DACL via `icacls` to match [`PROTECTED_DIR_SDDL`]
+/// (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` — inheritance disabled, full access only for
+/// `LocalSystem` and `Administrators`).
+pub fn protect_config_dir(runner: &impl CommandRunner, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("create service configuration directory {}", dir.display()))?;
+    let dir_str = dir
+        .to_str()
+        .context("configuration directory path must be valid UTF-8")?;
+    run_checked_win(
+        runner,
+        ICACLS,
+        &[
+            dir_str,
+            "/inheritance:r",
+            "/grant:r",
+            SYSTEM_ACE,
+            ADMINS_ACE,
+        ],
+    )
+    .with_context(|| {
+        format!(
+            "restrict configuration directory '{}' permissions ({PROTECTED_DIR_SDDL})",
+            dir.display()
+        )
+    })
+}
+
+fn uninstall(runner: &impl CommandRunner, out: &mut dyn Write) -> Result<()> {
+    let query = runner.run(SC, &["query", NAME])?;
+    if !is_not_installed(&query) {
+        if !query.success() {
+            return Err(format_win_error(SC, &["query", NAME], &query));
+        }
+        if !is_stopped_state(&query.stdout) {
+            stop_and_wait(runner)?;
+        }
+        run_checked_win(runner, SC, &["delete", NAME])?;
+    }
+
+    writeln!(
+        out,
+        "Removed {NAME}. The configuration directory is retained."
+    )?;
+    Ok(())
+}
+
+fn start(runner: &impl CommandRunner) -> Result<()> {
+    let output = runner.run(SC, &["start", NAME])?;
+    if output.success() || output.status_code == ERROR_SERVICE_ALREADY_RUNNING {
+        return Ok(());
+    }
+    if is_not_installed(&output) {
+        bail!("service '{NAME}' is not installed; run `fgate service install`");
+    }
+    Err(format_win_error(SC, &["start", NAME], &output))
+}
+
+fn stop_and_wait(runner: &impl CommandRunner) -> Result<()> {
+    let output = runner.run(SC, &["stop", NAME])?;
+    if output.status_code == ERROR_SERVICE_NOT_ACTIVE {
+        return Ok(());
+    }
+    if is_not_installed(&output) {
+        bail!("service '{NAME}' is not installed; run `fgate service install`");
+    }
+    if !output.success() {
+        return Err(format_win_error(SC, &["stop", NAME], &output));
+    }
+
+    if !needs_stop_poll(&output.stdout) {
+        return Ok(());
+    }
+
+    for _ in 0..75 {
+        let query = runner.run(SC, &["query", NAME])?;
+        if is_not_installed(&query) || (query.success() && is_stopped_state(&query.stdout)) {
+            return Ok(());
+        }
+        runner.sleep(Duration::from_millis(200));
+    }
+
+    let final_query = runner.run(SC, &["query", NAME])?;
+    ensure!(
+        is_not_installed(&final_query)
+            || (final_query.success() && is_stopped_state(&final_query.stdout)),
+        "Windows service '{NAME}' remained active after 15 seconds"
+    );
+    Ok(())
+}
+
+fn status(runner: &impl CommandRunner, out: &mut dyn Write) -> Result<()> {
+    let output = runner.run(SC, &["query", NAME])?;
+    if is_not_installed(&output) {
+        writeln!(out, "Service is not installed.")?;
+        return Ok(());
+    }
+    if !output.success() {
+        return Err(format_win_error(SC, &["query", NAME], &output));
+    }
+    let report = if output.stdout.trim().is_empty() {
+        &output.stderr
+    } else {
+        &output.stdout
+    };
+    writeln!(out, "{}", report.trim_end())?;
+    Ok(())
+}
+
+fn run_checked_win(runner: &impl CommandRunner, program: &str, args: &[&str]) -> Result<()> {
+    let output = runner.run(program, args)?;
+    if output.success() {
+        return Ok(());
+    }
+    Err(format_win_error(program, args, &output))
+}
+
+fn format_win_error(program: &str, args: &[&str], output: &CommandOutput) -> Error {
+    let detail = output.detail();
+    if is_access_denied(output) {
+        anyhow!(
+            "{program} {}: {detail} ({ADMIN_REQUIRED_MSG})",
+            args.join(" ")
+        )
+    } else {
+        anyhow!("{program} {}: {detail}", args.join(" "))
+    }
+}
+
+fn is_access_denied(output: &CommandOutput) -> bool {
+    if output.status_code == ERROR_ACCESS_DENIED {
+        return true;
+    }
+    let combined = format!("{}\n{}", output.stdout, output.stderr).to_ascii_lowercase();
+    combined.contains("access is denied") || combined.contains("failed 5:")
+}
+
+fn is_not_installed(output: &CommandOutput) -> bool {
+    if output.status_code == ERROR_SERVICE_DOES_NOT_EXIST {
+        return true;
+    }
+    let combined = format!("{}\n{}", output.stdout, output.stderr).to_ascii_lowercase();
+    combined.contains("1060") || combined.contains("does not exist as an installed service")
+}
+
+fn is_stopped_state(stdout: &str) -> bool {
+    stdout.contains("STOPPED")
+}
+
+fn needs_stop_poll(stdout: &str) -> bool {
+    stdout.contains("STOP_PENDING") || stdout.contains("RUNNING")
+}
