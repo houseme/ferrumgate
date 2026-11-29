@@ -227,6 +227,15 @@ fn lower_offset(lower: &str, needle: &str) -> Option<usize> {
 /// Renders the denial response for a decided request (not used for
 /// `Close`/`Drop`, which never reach HTTP).
 pub fn render(reason: DenyReason, cfg: &AccessConfig) -> Response {
+    let status = match cfg.deny_mode {
+        DenyMode::Custom => cfg.deny_status,
+        // The stealth mode answers every denial with the same generic 404.
+        DenyMode::NotFound => StatusCode::NOT_FOUND,
+        _ => match reason {
+            DenyReason::EntryNotPassed => StatusCode::NOT_FOUND,
+            _ => StatusCode::FORBIDDEN,
+        },
+    };
     let mut response = match cfg.deny_mode {
         DenyMode::Custom => {
             let body = if cfg.deny_page.is_empty() {
@@ -234,31 +243,24 @@ pub fn render(reason: DenyReason, cfg: &AccessConfig) -> Response {
             } else {
                 cfg.deny_page.clone()
             };
-            (
-                [
-                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                    (header::CONTENT_SECURITY_POLICY, DENY_PAGE_CSP),
-                ],
+            fg_page::html(
+                status,
                 body,
+                false,
+                Some(HeaderValue::from_static(DENY_PAGE_CSP)),
             )
-                .into_response()
         }
-        DenyMode::NotFound => (
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        DenyMode::NotFound => fg_page::html(
+            status,
             "<html>\r\n<head><title>404 Not Found</title></head>\r\n\
              <body>\r\n<center><h1>404 Not Found</h1></center>\r\n\
              <hr><center>web server</center>\r\n</body>\r\n</html>\r\n",
-        )
-            .into_response(),
+            false,
+            None,
+        ),
         DenyMode::Blank => (HeaderMap::new(), String::new()).into_response(),
         DenyMode::Default => match reason {
-            DenyReason::EntryNotPassed => (
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                "<!DOCTYPE html><html><head><title>404 Not Found</title>\
-                 <meta name=\"robots\" content=\"noindex\"></head>\
-                 <body><h1>404 Not Found</h1></body></html>",
-            )
-                .into_response(),
+            DenyReason::EntryNotPassed => fg_page::management_entry_not_found(),
             _ => (
                 [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
                 "403 Forbidden".to_owned(),
@@ -271,15 +273,6 @@ pub fn render(reason: DenyReason, cfg: &AccessConfig) -> Response {
             "403 Forbidden".to_owned(),
         )
             .into_response(),
-    };
-    let status = match cfg.deny_mode {
-        DenyMode::Custom => cfg.deny_status,
-        // The stealth mode answers every denial with the same generic 404.
-        DenyMode::NotFound => StatusCode::NOT_FOUND,
-        _ => match reason {
-            DenyReason::EntryNotPassed => StatusCode::NOT_FOUND,
-            _ => StatusCode::FORBIDDEN,
-        },
     };
     *response.status_mut() = status;
     {

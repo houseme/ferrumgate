@@ -21,6 +21,7 @@ members = [
     "crates/fg-files",
     "crates/fg-guard",
     "crates/fg-notify",
+    "crates/fg-page",
     "crates/fg-perf",
     "crates/fg-i18n",
     "crates/fg-logging",
@@ -77,6 +78,7 @@ fg-logging = { path = "crates/fg-logging", version = "0.1.0" }
 fg-net = { path = "crates/fg-net", version = "0.1.0" }
 fg-nettools = { path = "crates/fg-nettools", version = "0.1.0" }
 fg-notify = { path = "crates/fg-notify", version = "0.1.0" }
+fg-page = { path = "crates/fg-page", version = "0.1.0" }
 fg-perf = { path = "crates/fg-perf", version = "0.1.0" }
 fg-waf = { path = "crates/fg-waf", version = "0.1.0" }
 fg-waf-engine = { path = "crates/fg-waf-engine", version = "0.1.0" }

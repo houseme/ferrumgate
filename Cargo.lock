@@ -1280,6 +1280,7 @@ dependencies = [
  "fg-core",
  "fg-logging",
  "fg-net",
+ "fg-page",
  "flate2",
  "getrandom 0.4.3",
  "hmac 0.13.0",
@@ -1869,6 +1870,21 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "fg-page"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "fg-i18n",
+ "getrandom 0.4.3",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
 ]
 
 [[package]]

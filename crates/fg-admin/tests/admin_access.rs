@@ -123,9 +123,14 @@ async fn entry_not_passed_is_404_by_default() -> Result<()> {
     };
     let address = serve(service(config)).await?;
     // Without the marker every other path answers the minimal 404 page.
-    let (status, body, _) = get(address, "/panel", None).await?;
+    let (status, body, headers) = get(address, "/panel", None).await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert!(body.contains("404 Not Found"), "{body}");
+    assert!(!body.contains("/hidden"), "{body}");
+    assert!(!body.contains("FerrumGate"), "{body}");
+    assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     // The entry path itself stays reachable: visiting it plants the cookie.
     let (status, body, _) = get(address, "/hidden", None).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
