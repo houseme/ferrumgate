@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -24,6 +24,7 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(8);
 const LOCAL_FILES: &str = "/api/storage/files/local";
 const MOUNTS: &str = "/api/storage/mounts";
+const MKDIR: &str = "/api/storage/files/writable/mkdir";
 
 async fn get(
     address: SocketAddr,
@@ -31,13 +32,24 @@ async fn get(
     token: Option<&str>,
     range: Option<&str>,
 ) -> Result<(StatusCode, HeaderMap, Bytes)> {
+    request(address, Method::GET, path, token, range, None).await
+}
+
+async fn request(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    range: Option<&str>,
+    json: Option<&str>,
+) -> Result<(StatusCode, HeaderMap, Bytes)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection);
         let mut request = Request::builder()
-            .method(Method::GET)
+            .method(method)
             .uri(path)
             .header(header::HOST, address.to_string())
             .header(header::CONNECTION, "close");
@@ -47,9 +59,11 @@ async fn get(
         if let Some(range) = range {
             request = request.header(header::RANGE, range);
         }
-        let response = sender
-            .send_request(request.body(Empty::<Bytes>::new())?)
-            .await?;
+        if json.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let body = Bytes::copy_from_slice(json.unwrap_or_default().as_bytes());
+        let response = sender.send_request(request.body(Full::new(body))?).await?;
         let (parts, body) = response.into_parts();
         Ok((
             parts.status,
@@ -96,7 +110,9 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
             "mounts":[
                 {"key":"local","name":"Local fixture","enable":true,"path":fixture.path(),"readOnly":true},
                 {"key":"dav","name":"Deferred remote","enable":true,"kind":"webdav",
-                 "url":"http://remote-credential.example.test/","username":"remote-user","password":"remote-password"}
+                 "url":"http://remote-credential.example.test/","username":"remote-user","password":"remote-password"},
+                {"key":"writable","name":"Writable fixture","enable":true,"path":fixture.path()},
+                {"key":"disabled","name":"Disabled fixture","enable":false,"path":fixture.path()}
             ]
         }),
     )?;
@@ -198,6 +214,82 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         .await?
         .0,
         StatusCode::NOT_FOUND
+    );
+
+    let create = |endpoint, token, body| request(admin, Method::POST, endpoint, token, None, body);
+    const CREATE: &str = r#"{"path":"many/new"}"#;
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(create(MKDIR, token, Some(CREATE)).await?.0, expected);
+        assert!(!many.join("new").exists());
+    }
+    for (route, expected) in [
+        ("/api/storage/files/local/mkdir", StatusCode::FORBIDDEN),
+        ("/api/storage/files/disabled/mkdir", StatusCode::FORBIDDEN),
+        ("/api/storage/files/dav/mkdir", StatusCode::NOT_IMPLEMENTED),
+    ] {
+        assert_eq!(
+            create(route, Some(&writer), Some(CREATE)).await?.0,
+            expected
+        );
+        assert!(!many.join("new").exists());
+    }
+    let (code, _, body) = create(MKDIR, Some(&writer), Some(CREATE)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"ok":true, "path":"many/new"})
+    );
+    assert!(many.join("new").is_dir());
+    assert_eq!(
+        create(MKDIR, Some(&writer), Some(CREATE)).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        create(
+            "/api/storage/files/writable/mkdir?path=many%2Ffrom-query",
+            Some(&writer),
+            None,
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert!(many.join("from-query").is_dir());
+
+    // Existing entries and intermediate links stay untouched.
+    let link = fixture.path().join("alias");
+    std::os::unix::fs::symlink(&many, &link)?;
+    for (payload, failure) in [
+        (r#"{"path":"visible.txt"}"#, Some(StatusCode::CONFLICT)),
+        (r#"{"path":"alias"}"#, Some(StatusCode::CONFLICT)),
+        (r#"{"path":"alias/from-link"}"#, None),
+        (
+            r#"{"path":"private-config/new"}"#,
+            Some(StatusCode::FORBIDDEN),
+        ),
+        (
+            r#"{"path":"missing-parent/new"}"#,
+            Some(StatusCode::NOT_FOUND),
+        ),
+        (r#"{"path":"/"}"#, Some(StatusCode::BAD_REQUEST)),
+    ] {
+        let code = create(MKDIR, Some(&writer), Some(payload)).await?.0;
+        if let Some(expected) = failure {
+            assert_eq!(code, expected, "{payload}");
+        } else {
+            assert!(!code.is_success(), "{payload}");
+        }
+    }
+    assert!(link.is_symlink());
+    assert!(!many.join("from-link").exists());
+    assert!(!directory.join("new").exists());
+    assert!(!fixture.path().join("missing-parent").exists());
+    assert_eq!(
+        std::fs::read(fixture.path().join("visible.txt"))?,
+        b"0123456789"
     );
     fgate.kill().await?;
     Ok(())

@@ -27,6 +27,10 @@ pub mod limits {
     pub const MAX_LIST_ENTRIES: usize = 10_000;
     /// Concurrent management reads including active download streams.
     pub const MAX_MANAGED_READS: usize = 8;
+    /// Concurrent management directory creation calls.
+    pub const MAX_MANAGED_MKDIRS: usize = 4;
+    /// Maximum length of an unnormalized management directory path.
+    pub const MAX_MANAGED_MKDIR_PATH_BYTES: usize = 4096;
     /// Default upload size limit (10 GiB) enforced during streaming uploads.
     pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
     /// Fixed chunk buffer size (64 KiB) for constant-memory streaming reads and writes.

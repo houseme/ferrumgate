@@ -61,7 +61,7 @@ impl Module {
         )
     }
 
-    /// Registers the authenticated inventory, file lists and streamed downloads.
+    /// Registers the authenticated inventory and supported local file operations.
     pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
         routes::mount_admin(router, self.manager())
     }

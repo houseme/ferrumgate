@@ -351,6 +351,24 @@ impl ConfinedRoot {
         self.dir.create_dir(&resolved).map_err(DirError::from)
     }
 
+    /// Creates one directory, refusing links in every requested parent component.
+    #[cfg(unix)]
+    pub fn create_dir_no_follow(&self, rel: &str) -> Result<(), DirError> {
+        use rustix::fs::{Mode, mkdirat};
+
+        let segments = parse_rel_segments(rel)?;
+        let (leaf, parents) = segments.split_last().ok_or(DirError::AlreadyExists)?;
+        let parent: PathBuf = parents.iter().collect();
+        if self.is_hidden_rel(&parent.join(leaf)) {
+            return Err(DirError::Protected);
+        }
+        let directory = self.open_resolved_directory(&parent)?;
+        // mkdirat fails when the leaf already exists, including dangling symlinks.
+        mkdirat(&directory, leaf.as_str(), Mode::RWXU)
+            .map_err(io::Error::from)
+            .map_err(DirError::from)
+    }
+
     /// Lists entries of a directory at `rel`, omitting any protected
     /// configuration directory and any symlink pointing outside the root.
     pub fn list_dir(&self, rel: &str) -> Result<Vec<EntryInfo>, DirError> {

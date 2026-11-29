@@ -59,12 +59,25 @@ use crate::{
     validate,
 };
 
-/// The production surface is limited to inventory and confined local reads.
+/// The production surface is limited to inventory and supported local file operations.
 pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> ApiRouter {
     let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_READS));
     let inventory = manager.clone();
     let listing = manager.clone();
     let list_budget = budget.clone();
+    #[cfg(unix)]
+    let router = {
+        let create = manager.clone();
+        let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_MKDIRS));
+        router.route(
+            Method::POST,
+            "/api/storage/files/{key}/mkdir",
+            "Create a confined local directory",
+            move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| async move {
+                managed_mkdir(create, budget, path, parse_path_query(&uri), body).await
+            },
+        )
+    };
     router
         .route(
             Method::GET,
@@ -112,6 +125,53 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 managed_read(file_download(manager, path, parse_path_query(&uri), headers, Some(permit))).await
             },
         )
+}
+
+#[cfg(unix)]
+async fn managed_mkdir(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    path: Result<Path<String>, PathRejection>,
+    query: PathQuery,
+    body: Bytes,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let raw = match mkdir_target(query, &body) {
+        Ok(path) => path,
+        Err(message) => return bad_request(message),
+    };
+    if raw.len() > limits::MAX_MANAGED_MKDIR_PATH_BYTES {
+        return bad_request("path exceeds 4096 bytes");
+    }
+    let segments = match normalize_rel_path(&raw) {
+        Ok(segments) if segments.is_empty() => return bad_request("path is required"),
+        Ok(segments) => segments,
+        Err(error) => return fs_error_response(error),
+    };
+    let clean = join_segments(&segments);
+    let Ok(permit) = budget.try_acquire_owned() else {
+        return fg_admin::ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "directory creation is busy",
+        )
+        .into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        // The permit stays with the filesystem call if the client disconnects.
+        let _permit = permit;
+        manager.create_local_directory(&key, &clean)?;
+        Ok::<_, FsError>(clean)
+    })
+    .await
+    {
+        Ok(Ok(path)) => Json(json!({ "ok": true, "path": path })).into_response(),
+        Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
+        _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local directory creation failed")
+            .into_response(),
+    }
 }
 
 async fn managed_read(
@@ -896,15 +956,9 @@ async fn file_mkdir(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let target_raw = if let Some(p) = q.path.filter(|s| !s.is_empty()) {
-        p
-    } else if !body.is_empty() {
-        match serde_json::from_slice::<PathBody>(&body) {
-            Ok(pb) => pb.path,
-            Err(_) => return bad_request("invalid mkdir payload"),
-        }
-    } else {
-        return bad_request("path is required");
+    let target_raw = match mkdir_target(q, &body) {
+        Ok(path) => path,
+        Err(message) => return bad_request(message),
     };
 
     let segments = match normalize_rel_path(&target_raw) {
@@ -923,6 +977,18 @@ async fn file_mkdir(
         Ok(()) => Json(json!({ "ok": true, "path": clean })).into_response(),
         Err(err) => fs_error_response(err),
     }
+}
+
+fn mkdir_target(query: PathQuery, body: &[u8]) -> Result<String, &'static str> {
+    if let Some(path) = query.path.filter(|path| !path.is_empty()) {
+        return Ok(path);
+    }
+    if body.is_empty() {
+        return Err("path is required");
+    }
+    serde_json::from_slice::<PathBody>(body)
+        .map(|payload| payload.path)
+        .map_err(|_| "invalid mkdir payload")
 }
 
 async fn file_rename(

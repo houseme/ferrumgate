@@ -187,15 +187,28 @@ impl StorageManager {
     /// on them return [`FsError::ReadOnly`].
     pub fn open_mount(&self, key: &str) -> std::result::Result<Arc<dyn StorageFs>, FsError> {
         let cfg = self.snapshot();
-        let mount = cfg
-            .mounts
-            .iter()
-            .find(|m| m.key == key)
-            .ok_or_else(|| FsError::NotFound(format!("mount {key:?}")))?;
-        if !mount.enable {
-            return Err(FsError::Disabled(key.to_string()));
-        }
+        let mount = enabled_mount(&cfg, key)?;
         self.open_mount_spec(mount, cfg.effective_max_list_entries())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn create_local_directory(&self, key: &str, path: &str) -> Result<(), FsError> {
+        use crate::fs::local::map_dir_error;
+
+        let config = self.snapshot();
+        let mount = enabled_mount(&config, key)?;
+        if mount.kind != MountKind::Local {
+            return Err(FsError::Unsupported(
+                "remote storage mounts are unavailable in this runtime".into(),
+            ));
+        }
+        if mount.read_only {
+            return Err(FsError::ReadOnly);
+        }
+        let root =
+            fg_files::ConfinedRoot::open(&mount.path).map_err(|err| map_dir_error(err, key))?;
+        root.create_dir_no_follow(path)
+            .map_err(|err| map_dir_error(err, path))
     }
 
     /// Opens an enabled, **writable** mount by `key` for WP-70 (`fg-backup`).
@@ -369,6 +382,18 @@ impl StorageManager {
     }
 }
 
+fn enabled_mount<'a>(config: &'a FileConfig, key: &str) -> Result<&'a Mount, FsError> {
+    let mount = config
+        .mounts
+        .iter()
+        .find(|mount| mount.key == key)
+        .ok_or_else(|| FsError::NotFound(format!("mount {key:?}")))?;
+    if !mount.enable {
+        return Err(FsError::Disabled(key.to_owned()));
+    }
+    Ok(mount)
+}
+
 fn validate_backup_filename(filename: &str) -> std::result::Result<Vec<String>, FsError> {
     let segs = normalize_rel_path(filename)?;
     if segs.len() != 1 {
@@ -406,6 +431,44 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn local_directory_creation_refuses_parent_links_and_preserves_existing_entries() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("parent")).unwrap();
+        symlink("parent", root.path().join("link")).unwrap();
+        let manager = StorageManager::in_memory(FileConfig {
+            mounts: vec![Mount {
+                key: "local".into(),
+                name: "Local".into(),
+                enable: true,
+                kind: MountKind::Local,
+                path: root.path().into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(
+            manager
+                .create_local_directory("local", "link/refused")
+                .is_err()
+        );
+        assert!(!root.path().join("parent/refused").exists());
+        assert!(matches!(
+            manager.create_local_directory("local", "link"),
+            Err(FsError::AlreadyExists(_))
+        ));
+        assert!(root.path().join("link").is_symlink());
+        manager
+            .create_local_directory("local", "parent/fresh")
+            .unwrap();
+        let created = root.path().join("parent/fresh").metadata().unwrap();
+        assert!(created.is_dir());
+        assert_eq!(created.permissions().mode() & 0o077, 0);
+    }
 
     #[tokio::test]
     async fn open_mount_for_backup_rejects_read_only_and_disabled() {

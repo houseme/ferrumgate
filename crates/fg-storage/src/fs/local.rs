@@ -400,7 +400,7 @@ impl StorageFs for LocalFs {
     }
 }
 
-fn map_dir_error(err: DirError, path: &str) -> FsError {
+pub(crate) fn map_dir_error(err: DirError, path: &str) -> FsError {
     match err {
         DirError::NotFound => FsError::NotFound(path.to_string()),
         DirError::Protected => FsError::Protected,
