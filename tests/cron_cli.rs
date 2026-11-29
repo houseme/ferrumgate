@@ -15,7 +15,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode, body::Bytes};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -26,14 +26,17 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 const TASK: &str = "012345abcdef";
 
-async fn start(directory: &Path) -> Result<(Child, SocketAddr)> {
+async fn start(directory: &Path, extra_args: &[&str]) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["run", "--config-dir"])
         .arg(directory)
         .args(["--admin-listen", "127.0.0.1:0"])
+        .args(extra_args)
         .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
         .env_remove("FERRUMGATE_LOG_LEVEL")
         .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+        .env("TZ", "UTC")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -78,6 +81,16 @@ async fn request(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Value)> {
+    request_with_body(address, method, path, token, Bytes::new()).await
+}
+
+async fn request_with_body(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Bytes,
+) -> Result<(StatusCode, Value)> {
     let stream = timeout(DEADLINE, TcpStream::connect(address)).await??;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -90,14 +103,117 @@ async fn request(
     if let Some(token) = token {
         request = request.header("authorization", format!("Bearer {token}"));
     }
+    if !body.is_empty() {
+        request = request.header("content-type", "application/json");
+    }
     let response = timeout(
         DEADLINE,
-        sender.send_request(request.body(Full::<Bytes>::default())?),
+        sender.send_request(request.body(Full::new(body))?),
     )
     .await??;
     let status = response.status();
     let data = timeout(DEADLINE, response.into_body().collect()).await??;
     Ok((status, serde_json::from_slice(&data.to_bytes())?))
+}
+
+#[tokio::test]
+async fn calendar_task_uses_configured_time_zone_in_fgate() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save("ferrumgate", &json!({"timeZone": "Asia/Kathmandu"}))?;
+    store.save("cron", &json!({"tasks": []}))?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let backend = listener.local_addr()?;
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+
+    let upcoming = (OffsetDateTime::now_utc() + time::Duration::seconds(4))
+        .to_offset(UtcOffset::from_hms(5, 45, 0)?);
+    let spec = format!(
+        "{} {} {} * * *",
+        upcoming.second(),
+        upcoming.minute(),
+        upcoming.hour()
+    );
+    let task = json!({
+        "key": TASK,
+        "name": "calendar callback",
+        "enable": true,
+        "spec": spec,
+        "type": "http",
+        "http": {"method": "GET", "url": format!("http://{backend}/calendar")},
+    });
+    let (status, response) = request_with_body(
+        admin,
+        Method::POST,
+        "/api/cron/tasks",
+        Some(&write),
+        serde_json::to_vec(&task)?.into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    timeout(DEADLINE, async {
+        let (stream, _) = listener.accept().await?;
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(
+                TokioIo::new(stream),
+                hyper::service::service_fn(|request: Request<hyper::body::Incoming>| async move {
+                    assert_eq!(request.uri().path(), "/calendar");
+                    Ok::<_, io::Error>(Response::new(Full::new(Bytes::from_static(b"done"))))
+                }),
+            )
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    child.kill().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn demo_does_not_start_configured_cron_commands() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let marker = directory.path().join("task-executed");
+    let quoted = marker.display().to_string().replace('\'', "'\"'\"'");
+    store.save(
+        "cron",
+        &json!({"tasks": [{
+            "key": TASK,
+            "name": "local marker",
+            "spec": "@every 50ms",
+            "enable": true,
+            "type": "command",
+            "command": format!("printf ran > '{quoted}'"),
+        }]}),
+    )?;
+    let (mut child, _) = start(directory.path(), &["--demo"]).await?;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!marker.exists(), "demo executed a configured cron command");
+    child.kill().await?;
+
+    let (mut child, _) = start(directory.path(), &[]).await?;
+    timeout(DEADLINE, async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("the same cron command must run outside demo mode")?;
+    child.kill().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -112,12 +228,26 @@ async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
             "sessionSecret": "fixture-session-secret-for-cron-tests",
         }),
     )?;
-    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let tokens = TokenManager::open(
+        store.clone(),
+        ["cron".into(), "logs".into()],
+        Instant::now(),
+    )?;
     let read = token(&tokens, "read")?;
     let write = token(&tokens, "write")?;
+    let (_, logs_read) = tokens.create(
+        TokenInput {
+            name: "cron-log-reader".into(),
+            scopes: vec!["logs:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
     drop(tokens);
 
-    let (mut child, admin) = start(directory.path()).await?;
+    let (mut child, admin) = start(directory.path(), &[]).await?;
     let (status, _) = request(admin, Method::GET, "/api/cron/tasks", Some(&write)).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
     child.kill().await?;
@@ -128,13 +258,18 @@ async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
         "cron",
         &json!({"tasks": [{
             "key": TASK,
-            "name": "local callback",
+            "name": "fixture-private-task-name",
             "spec": "@every 1s",
             "type": "http",
-            "http": {"method": "GET", "url": format!("http://{backend}/callback")},
+            "http": {
+                "method": "POST",
+                "url": format!("http://{backend}/callback?key=fixture-target-key"),
+                "headers": ["Authorization: Bearer fixture-request-auth"],
+                "body": "fixture-request-body"
+            },
         }]}),
     )?;
-    let (mut child, admin) = start(directory.path()).await?;
+    let (mut child, admin) = start(directory.path(), &[]).await?;
     let (status, _) = request(admin, Method::GET, "/api/cron/tasks", None).await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
@@ -147,34 +282,96 @@ async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
             .is_err()
     );
 
-    let downstream = async {
-        let (stream, _) = listener.accept().await?;
-        hyper::server::conn::http1::Builder::new()
-            .keep_alive(false)
-            .serve_connection(
-                TokioIo::new(stream),
-                hyper::service::service_fn(|request: Request<hyper::body::Incoming>| async move {
-                    assert_eq!(request.uri().path(), "/callback");
-                    Ok::<_, io::Error>(Response::new(Full::new(Bytes::from_static(b"local reply"))))
-                }),
+    for (backend_status, expected) in [
+        (StatusCode::OK, StatusCode::OK),
+        (StatusCode::BAD_GATEWAY, StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let downstream = async {
+            let (stream, _) = listener.accept().await?;
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper::service::service_fn(
+                        move |request: Request<hyper::body::Incoming>| async move {
+                            assert_eq!(request.uri().path(), "/callback");
+                            assert_eq!(
+                                request.headers()["authorization"],
+                                "Bearer fixture-request-auth"
+                            );
+                            assert_eq!(
+                                request
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map_err(io::Error::other)?
+                                    .to_bytes(),
+                                "fixture-request-body"
+                            );
+                            let mut response = Response::new(Full::new(Bytes::from_static(
+                                b"fixture-response-body",
+                            )));
+                            *response.status_mut() = backend_status;
+                            Ok::<_, io::Error>(response)
+                        },
+                    ),
+                )
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let ((status, record), ()) = timeout(DEADLINE, async {
+            tokio::try_join!(
+                request(admin, Method::POST, &path, Some(&write)),
+                downstream
             )
-            .await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let ((status, record), ()) = timeout(DEADLINE, async {
-        tokio::try_join!(
-            request(admin, Method::POST, &path, Some(&write)),
-            downstream
-        )
-    })
-    .await??;
-    assert_eq!(status, StatusCode::OK, "{record}");
-    assert_eq!(record["success"], true);
-    assert_eq!(record["manual"], true);
+        })
+        .await??;
+        assert_eq!(status, expected, "{record}");
+        if status == StatusCode::OK {
+            assert_eq!(record["success"], true);
+            assert_eq!(record["manual"], true);
+        }
+    }
     let (status, tasks) = request(admin, Method::GET, "/api/cron/tasks", Some(&read)).await?;
     assert_eq!(status, StatusCode::OK, "{tasks}");
     assert_eq!(tasks[0]["history"][0]["output"], "********");
     assert_eq!(tasks[0]["enable"], false);
+
+    let log_path = "/api/logs?source=fg_core::cron";
+    let (status, _) = request(admin, Method::GET, log_path, Some(&write)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, entries) = request(admin, Method::GET, log_path, Some(&logs_read)).await?;
+    assert_eq!(status, StatusCode::OK, "{entries}");
+    let runs = entries.as_array().context("cron log array")?;
+    assert_eq!(runs.len(), 2);
+    for (outcome, level) in [("succeeded", "info"), ("failed", "warn")] {
+        let event = runs
+            .iter()
+            .find(|run| run["fields"]["status"] == outcome)
+            .with_context(|| format!("missing {outcome} log"))?;
+        assert_eq!(event["source"], "fg_core::cron");
+        assert_eq!(event["level"], level);
+        assert_eq!(
+            event["fields"],
+            json!({"status": outcome, "kind": "http", "source": "manual"})
+        );
+        assert!(
+            event["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("cron run finished in "))
+        );
+    }
+    let serialized = entries.to_string();
+    assert!(!serialized.contains("fixture-"));
+    assert!(!serialized.contains("/callback"));
+    let (status, sources) =
+        request(admin, Method::GET, "/api/logs/sources", Some(&logs_read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        sources
+            .as_array()
+            .is_some_and(|values| values.iter().any(|source| source == "fg_core::cron"))
+    );
 
     child.kill().await?;
     Ok(())

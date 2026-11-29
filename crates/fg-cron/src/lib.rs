@@ -13,8 +13,7 @@
 //!
 //! HTTP 任务的出站请求默认由内置 reqwest 执行；WP-14/WP-40 的
 //! `fg-net::http::OutboundHttp` 就绪后，经 [`Deps::http`] 注入以获得自定义
-//! DNS 与出站请求限制。时区暂为 UTC（WP-07 全局设置的时区句柄就绪后接入
-//! [`Scheduler`](runtime::Scheduler) 的时钟）。
+//! DNS 与出站请求限制。日历表达式可经 [`Deps::settings`] 订阅全局时区。
 
 #![forbid(unsafe_code)]
 
@@ -30,6 +29,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use fg_config::{ConfigStore, Loaded};
+use fg_core::settings::Settings;
 use tokio::sync::{RwLock, watch};
 
 pub use exec::http::HttpExecutor;
@@ -52,6 +52,9 @@ pub struct Deps {
     pub http: Option<HttpExecutor>,
     /// Injectable clock; `None` uses UTC system time.
     pub clock: Option<runtime::NowFn>,
+    /// Global settings containing the calendar time zone. An empty setting
+    /// follows the system zone. With no subscription, schedules use UTC.
+    pub settings: Option<watch::Receiver<Arc<Settings>>>,
 }
 
 /// The cron module: owns the loaded config, the scheduler and the routes.
@@ -101,7 +104,7 @@ impl Module {
             Some(clock) => Scheduler::with_clock(config.clone(), deps.http, clock),
             None => Scheduler::new(config.clone(), deps.http),
         };
-        let scheduler = Arc::new(scheduler);
+        let scheduler = Arc::new(scheduler.with_settings(deps.settings));
         let persist_store = Arc::clone(&store);
         let persist: PersistFn = Arc::new(move |config: &FileConfig| {
             persist_store

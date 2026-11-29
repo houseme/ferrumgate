@@ -122,7 +122,11 @@ impl ManagementModules {
         };
         Ok(Self {
             #[cfg(feature = "mod-cron")]
-            cron: crate::cron::prepare(store.clone(), settings).context("prepare Cron")?,
+            cron: if demo {
+                None
+            } else {
+                crate::cron::prepare(store.clone(), settings).context("prepare Cron")?
+            },
             #[cfg(feature = "mod-notify")]
             notify: notify::prepare(store.clone(), events.clone(), settings)
                 .context("prepare notifications")?,

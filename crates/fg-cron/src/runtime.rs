@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use fg_core::settings::Settings;
+use jiff::tz::TimeZone;
 use time::OffsetDateTime;
 use tokio::{
     sync::{RwLock as AsyncRwLock, watch},
@@ -28,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     exec,
     history::{History, RunRecord},
-    model::{FileConfig, Task, limits},
+    model::{FileConfig, Task, TaskKind, limits},
     schedule,
 };
 
@@ -58,17 +60,54 @@ struct Inner {
 }
 
 impl Inner {
-    fn push_record(&self, key: &str, record: RunRecord) {
+    fn push_record(&self, task: &Task, record: RunRecord) {
+        log_run(task.kind, &record);
         self.history
             .write()
             .expect("history lock")
-            .entry(key.to_owned())
+            .entry(task.key.clone())
             .or_default()
             .push(record);
     }
 
     fn now(&self) -> OffsetDateTime {
         (self.now)()
+    }
+}
+
+fn log_run(kind: TaskKind, record: &RunRecord) {
+    let kind = match kind {
+        TaskKind::Command => "command",
+        TaskKind::Http => "http",
+    };
+    let source = if record.manual { "manual" } else { "scheduled" };
+    let status = if record.skipped {
+        "skipped"
+    } else if record.success {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    let duration = record.duration.as_millis();
+    let level = if !record.success && !record.skipped {
+        tracing::Level::WARN
+    } else if record.manual {
+        tracing::Level::INFO
+    } else {
+        tracing::Level::DEBUG
+    };
+    // Keep output summaries in the scoped job history. The system log
+    // only gets the outcome, trigger type and elapsed time.
+    match level {
+        tracing::Level::WARN => tracing::warn!(
+            target: "fg_core::cron", kind, source, status, "cron run finished in {duration} ms"
+        ),
+        tracing::Level::INFO => tracing::info!(
+            target: "fg_core::cron", kind, source, status, "cron run finished in {duration} ms"
+        ),
+        _ => tracing::debug!(
+            target: "fg_core::cron", kind, source, status, "cron run finished in {duration} ms"
+        ),
     }
 }
 
@@ -94,6 +133,7 @@ pub struct Scheduler {
     loops: Mutex<HashMap<String, CancellationToken>>,
     reload_tx: watch::Sender<u64>,
     reload_rx: watch::Receiver<u64>,
+    settings: Option<watch::Receiver<Arc<Settings>>>,
 }
 
 impl Scheduler {
@@ -126,7 +166,16 @@ impl Scheduler {
             loops: Mutex::new(HashMap::new()),
             reload_tx,
             reload_rx,
+            settings: None,
         }
+    }
+
+    pub(crate) fn with_settings(
+        mut self,
+        settings: Option<watch::Receiver<Arc<Settings>>>,
+    ) -> Self {
+        self.settings = settings;
+        self
     }
 
     /// The change hook for the routes: bumps the generation so the module
@@ -179,8 +228,17 @@ impl Scheduler {
         }
         let mut reload_rx = self.reload_rx.clone();
         let mut generation = *reload_rx.borrow_and_update();
+        let mut settings = self.settings.clone();
+        let mut applied = settings
+            .as_mut()
+            .map(|receiver| Arc::clone(&receiver.borrow_and_update()));
+        let initial_zone = match &applied {
+            Some(settings) => load_time_zone(&settings.time_zone).await,
+            None => TimeZone::UTC,
+        };
+        let (zone_tx, zone_rx) = watch::channel(initial_zone);
         let mut loops = JoinSet::new();
-        self.spawn_enabled(&mut loops).await;
+        self.spawn_enabled(&mut loops, &zone_rx).await;
         loop {
             tokio::select! {
                 biased;
@@ -192,12 +250,29 @@ impl Scheduler {
                     let current = *reload_rx.borrow_and_update();
                     if current != generation {
                         generation = current;
-                        self.restart_loops(&mut loops).await;
+                        self.stop_loops();
+                        self.spawn_enabled(&mut loops, &zone_rx).await;
+                    }
+                }
+                current = async {
+                    let Some(receiver) = &mut settings else {
+                        return std::future::pending().await;
+                    };
+                    receiver.changed().await.ok()?;
+                    Some(Arc::clone(&receiver.borrow_and_update()))
+                } => {
+                    if let Some(current) = current {
+                        if applied.as_ref().is_some_and(|old| old.time_zone != current.time_zone) {
+                            zone_tx.send_replace(load_time_zone(&current.time_zone).await);
+                        }
+                        applied = Some(current);
+                    } else {
+                        settings = None;
                     }
                 }
                 Some(result) = loops.join_next(), if !loops.is_empty() => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "cron task loop failed");
+                    if result.is_err() {
+                        tracing::warn!(target: "fg_core::cron", "cron task loop failed");
                     }
                 }
             }
@@ -212,6 +287,7 @@ impl Scheduler {
         }
         if self.inflight() > 0 {
             tracing::warn!(
+                target: "fg_core::cron",
                 "cron shutdown deadline reached with {} run(s) still active",
                 self.inflight()
             );
@@ -237,13 +313,13 @@ impl Scheduler {
         };
         let Some(_guard) = self.try_start(&task.key) else {
             self.inner
-                .push_record(&task.key, skipped_record(&self.inner, true));
+                .push_record(&task, skipped_record(&self.inner, true));
             return RunNow::Busy;
         };
         let started = self.inner.now();
         let token = self.inner.exec_root.child_token();
         let record = exec::run_record(&task, true, self.inner.http.clone(), &token, started).await;
-        self.inner.push_record(&task.key, record.clone());
+        self.inner.push_record(&task, record.clone());
         RunNow::Record(record)
     }
 
@@ -270,7 +346,11 @@ impl Scheduler {
     }
 
     /// One wait-trigger loop per enabled task.
-    async fn spawn_enabled(self: &Arc<Self>, loops: &mut JoinSet<()>) {
+    async fn spawn_enabled(
+        self: &Arc<Self>,
+        loops: &mut JoinSet<()>,
+        zone: &watch::Receiver<TimeZone>,
+    ) {
         for task in self
             .config
             .read()
@@ -280,11 +360,16 @@ impl Scheduler {
             .filter(|task| task.enable)
             .cloned()
         {
-            self.spawn_loop(task, loops);
+            self.spawn_loop(task, loops, zone.clone());
         }
     }
 
-    fn spawn_loop(self: &Arc<Self>, task: Task, loops: &mut JoinSet<()>) {
+    fn spawn_loop(
+        self: &Arc<Self>,
+        task: Task,
+        loops: &mut JoinSet<()>,
+        zone: watch::Receiver<TimeZone>,
+    ) {
         let token = CancellationToken::new();
         self.loops
             .lock()
@@ -292,13 +377,8 @@ impl Scheduler {
             .insert(task.key.clone(), token.clone());
         let scheduler = Arc::clone(self);
         loops.spawn(async move {
-            task_loop(&scheduler, task, token).await;
+            task_loop(&scheduler, task, token, zone).await;
         });
-    }
-
-    async fn restart_loops(self: &Arc<Self>, loops: &mut JoinSet<()>) {
-        self.stop_loops();
-        self.spawn_enabled(loops).await;
     }
 
     fn stop_loops(&self) {
@@ -308,29 +388,59 @@ impl Scheduler {
     }
 }
 
+async fn load_time_zone(name: &str) -> TimeZone {
+    if name.is_empty() {
+        return tokio::task::spawn_blocking(TimeZone::system)
+            .await
+            .unwrap_or(TimeZone::UTC);
+    }
+    match jiff_tzdb::get(name).and_then(|(name, data)| TimeZone::tzif(name, data).ok()) {
+        Some(zone) => zone,
+        None => {
+            tracing::warn!(target: "fg_core::cron", "invalid cron time zone; using UTC");
+            TimeZone::UTC
+        }
+    }
+}
+
 /// The per-task loop: wait for the next trigger, then fire unless the
 /// previous run is still going (in which case the trigger is skipped and
 /// recorded).
-async fn task_loop(scheduler: &Arc<Scheduler>, task: Task, token: CancellationToken) {
+async fn task_loop(
+    scheduler: &Arc<Scheduler>,
+    task: Task,
+    token: CancellationToken,
+    mut zone_updates: watch::Receiver<TimeZone>,
+) {
     let parsed = match schedule::parse(&task.spec) {
         Ok(parsed) => parsed,
-        Err(error) => {
-            tracing::warn!(task = %task.name, spec = %task.spec, %error, "invalid cron spec; task loop not started");
+        Err(_) => {
+            tracing::warn!(target: "fg_core::cron", "invalid cron spec; task loop not started");
             return;
         }
     };
+    let calendar = parsed.is_calendar();
+    let mut zone = zone_updates.borrow_and_update().clone();
     loop {
         if token.is_cancelled() {
             return;
         }
         let now = scheduler.inner.now();
-        let Some(next) = parsed.next(now) else {
-            tracing::warn!(task = %task.name, "schedule has no next trigger; task loop stopped");
+        let Some(next) = parsed.next_in_zone(now, &zone) else {
+            tracing::warn!(target: "fg_core::cron", "schedule has no next trigger; task loop stopped");
             return;
         };
         let wait = Duration::try_from(next - now).unwrap_or(Duration::ZERO);
         tokio::select! {
+            biased;
             _ = token.cancelled() => return,
+            changed = zone_updates.changed(), if calendar => {
+                if changed.is_err() {
+                    return;
+                }
+                zone = zone_updates.borrow_and_update().clone();
+                continue;
+            }
             _ = tokio::time::sleep(wait) => {}
         }
         if token.is_cancelled() {
@@ -360,7 +470,7 @@ impl Scheduler {
     async fn fire(self: &Arc<Self>, task: Task) {
         let Some(_guard) = self.try_start(&task.key) else {
             self.inner
-                .push_record(&task.key, skipped_record(&self.inner, false));
+                .push_record(&task, skipped_record(&self.inner, false));
             return;
         };
         let inner = Arc::clone(&self.inner);
@@ -368,8 +478,7 @@ impl Scheduler {
         let started = inner.now();
         tokio::spawn(async move {
             let record = exec::run_record(&task, false, inner.http.clone(), &token, started).await;
-            tracing::debug!(task = %task.name, success = record.success, "cron run finished");
-            inner.push_record(&task.key, record);
+            inner.push_record(&task, record);
             drop(_guard);
         });
     }

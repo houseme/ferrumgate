@@ -19,6 +19,7 @@ pub(crate) fn prepare(store: Arc<ConfigStore>, settings: &SettingsState) -> Resu
     Module::configured(
         store,
         Deps {
+            settings: Some(settings.clone()),
             http: Some(Arc::new(move |request| {
                 let restricted = settings.borrow().restrict_outbound;
                 Box::pin(async move {

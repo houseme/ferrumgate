@@ -14,6 +14,7 @@ use tokio::sync::{Notify, watch};
 
 use common::{fixture, sh_quote};
 use fg_config::{ConfigStore, Loaded};
+use fg_core::settings::Settings;
 use fg_cron::exec::http::HttpResponse;
 use fg_cron::model::{FileConfig, HttpTask, Task, TaskKind, limits};
 use fg_cron::runtime::{RunNow, Scheduler};
@@ -195,6 +196,78 @@ async fn reload_restores_task_loops_on_config_change() {
     );
     drain_tx.send(true).expect("drain");
     runner.await.expect("scheduler loop").expect("run");
+}
+
+#[tokio::test]
+async fn time_zone_update_rearms_waiting_calendar_task() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    store.save(
+        fg_cron::CONFIG_NAME,
+        &FileConfig {
+            tasks: vec![Task {
+                key: "calendar".into(),
+                name: "calendar".into(),
+                spec: "1 45 5 * * *".into(),
+                enable: true,
+                kind: TaskKind::Http,
+                http: Some(HttpTask {
+                    url: "http://127.0.0.1/".into(),
+                    method: "GET".into(),
+                    ..HttpTask::default()
+                }),
+                ..Task::default()
+            }],
+        },
+    )?;
+    let mut settings = Settings::default();
+    settings.time_zone = "UTC".into();
+    let (settings_tx, settings_rx) = watch::channel(Arc::new(settings.clone()));
+    let computed = Arc::new(Notify::new());
+    let now = time::macros::datetime!(2026-01-01 00:00 UTC);
+    let module = fg_cron::Module::configured(
+        store,
+        fg_cron::Deps {
+            settings: Some(settings_rx),
+            clock: Some(Arc::new({
+                let computed = computed.clone();
+                move || {
+                    computed.notify_one();
+                    now
+                }
+            })),
+            http: Some(Arc::new(|_| {
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: String::new(),
+                    })
+                })
+            })),
+        },
+    )?
+    .expect("configured module");
+    let scheduler = module.scheduler();
+    let (drain_tx, drain_rx) = watch::channel(false);
+    let runner = tokio::spawn(fg_core::module::Module::run(module, drain_rx));
+    tokio::time::timeout(Duration::from_secs(3), computed.notified()).await?;
+    assert!(scheduler.history("calendar").is_empty());
+
+    settings.time_zone = "Asia/Kathmandu".into();
+    settings_tx.send(Arc::new(settings))?;
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            scheduler
+                .history("calendar")
+                .first()
+                .is_some_and(|record| record.started == now && record.success && !record.manual)
+        })
+        .await,
+        "05:45:01 in Kathmandu occurs one second after the injected UTC clock"
+    );
+    drain_tx.send(true)?;
+    runner.await??;
+    Ok(())
 }
 
 #[tokio::test]

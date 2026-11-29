@@ -15,12 +15,13 @@
 //! standard cron semantics: when both are restricted they OR, otherwise
 //! the restricted one wins.
 //!
-//! All times are UTC ([`OffsetDateTime`]); the global timezone setting
-//! (WP-07) is applied by the caller once it is wired in.
+//! The runtime matches calendar fields in the configured time zone and
+//! records execution times in UTC.
 
 use std::fmt;
 
-use time::{Date, Month, OffsetDateTime, Time, ext::NumericalDuration};
+use jiff::{Timestamp, tz::TimeZone};
+use time::{Date, Month, OffsetDateTime, Time, UtcOffset, ext::NumericalDuration};
 
 /// A failed expression parse, carrying a user-facing reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +129,9 @@ enum Repr {
 /// Safety net for the next-run search; a valid schedule always terminates
 /// long before this (worst case is a Feb-29 day list, ~1500 day steps).
 const NEXT_ITERATION_CAP: u32 = 20_000;
+// Even a leap-day expression normally finds a match within eight years.
+// Bound the search for expressions that always land inside an offset gap.
+const NEXT_TRANSITION_CAP: usize = 32;
 
 /// Parses a cron expression into a [`Schedule`].
 pub fn parse(spec: &str) -> Result<Schedule, ScheduleError> {
@@ -332,6 +336,45 @@ impl Schedule {
             Repr::Every(interval) => after.checked_add(*interval),
             Repr::Fields { .. } => self.next_fields(after),
         }
+    }
+
+    pub(crate) fn is_calendar(&self) -> bool {
+        matches!(self.repr, Repr::Fields { .. })
+    }
+
+    pub(crate) fn next_in_zone(
+        &self,
+        after: OffsetDateTime,
+        zone: &TimeZone,
+    ) -> Option<OffsetDateTime> {
+        if !self.is_calendar() || zone == &TimeZone::UTC {
+            return self.next(after);
+        }
+
+        let instant = Timestamp::from_nanosecond(after.unix_timestamp_nanos()).ok()?;
+        let mut transitions = zone.following(instant);
+        let mut offset = zone.to_offset(instant);
+        let mut lower_bound = after;
+        // Within a constant-offset segment the existing calendar search
+        // applies directly. A gap has no matching instant, and a repeated
+        // local time can be found in both of its chronological segments.
+        for _ in 0..=NEXT_TRANSITION_CAP {
+            let local = lower_bound
+                .checked_to_offset(UtcOffset::from_whole_seconds(offset.seconds()).ok()?)?;
+            let candidate = self.next_fields(local)?;
+            let Some(transition) = transitions.next() else {
+                return Some(candidate);
+            };
+            let boundary =
+                OffsetDateTime::from_unix_timestamp_nanos(transition.timestamp().as_nanosecond())
+                    .ok()?;
+            if candidate < boundary {
+                return Some(candidate);
+            }
+            offset = transition.offset();
+            lower_bound = boundary.checked_sub(1i64.nanoseconds())?;
+        }
+        None
     }
 
     /// A human-readable summary for the UI; irregular shapes fall back to
@@ -648,6 +691,32 @@ mod tests {
             Date::from_calendar_date(y, Month::try_from(m).expect("month"), d).expect("date");
         let time = Time::from_hms(hh, mm, ss).expect("time");
         OffsetDateTime::new_utc(date, time)
+    }
+
+    #[test]
+    fn calendar_skips_missing_hour_and_keeps_both_repeated_hours() -> anyhow::Result<()> {
+        let (name, data) = jiff_tzdb::get("America/New_York").expect("bundled zone");
+        let zone = TimeZone::tzif(name, data)?;
+        let spring = parse("30 2 * * *")?;
+        assert_eq!(
+            spring.next_in_zone(at(2026, 3, 8, 6, 0, 0), &zone),
+            Some(at(2026, 3, 9, 6, 30, 0))
+        );
+        let autumn = parse("30 1 * * *")?;
+        let first = autumn
+            .next_in_zone(at(2026, 11, 1, 4, 0, 0), &zone)
+            .expect("first occurrence at 01:30 EDT");
+        assert_eq!(first, at(2026, 11, 1, 5, 30, 0));
+        assert_eq!(
+            autumn.next_in_zone(first, &zone),
+            Some(at(2026, 11, 1, 6, 30, 0))
+        );
+        let boundary = parse("0 3 * * *")?;
+        assert_eq!(
+            boundary.next_in_zone(at(2026, 3, 8, 6, 59, 59), &zone),
+            Some(at(2026, 3, 8, 7, 0, 0))
+        );
+        Ok(())
     }
 
     #[test]
