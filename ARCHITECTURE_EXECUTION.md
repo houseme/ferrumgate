@@ -6,27 +6,31 @@
 
 | 模块 ID | 当前实现 | 剩余验收 |
 |---|---|---|
-| `webservice` | `fgate` 运行 Web 代理和本地站点，支持 HTTP/1.1、HTTP/2、gRPC、WebSocket、后端池、健康检查、内置错误页、固定文本 gzip 和可选站点统计。管理 API 可保存监听器配置 | 多监听、HTTP/3、站点配置管理、压缩、缓存、限流和扩展观测（WP-20、21、27、28） |
-| `ssl` | `fgate` 加载证书并按 SNI/IP 选择，支持热换证、HTTP-01、Cloudflare DNS-01 和本地部署。管理 API 提供脱敏的证书列表及续签设置 | 全 DNS 提供商、证书写入与运行态协调、SSH 与 Docker 部署（WP-31～33） |
-| `portforward` | `fgate` 运行 TCP/UDP 转发，支持多目标、来源规则、配额、出站 PROXY、回环指标和管理 API 查询及分组 | 转发规则写入、Lucky 导入及防火墙实机联调（WP-34、37） |
-| `ddns` | `fgate` 从显式 `ddns.json` 装配调度、事件与受保护的管理查询（WP-40） | 管理写入、统一出站组件与真实 DNS 提供商联调 |
+| `webservice` | `fgate` 运行 HTTP/1.1、HTTP/2、gRPC 与 WebSocket，支持后端池、健康检查、错误页、固定文本与静态 gzip、站点指标、响应日志和请求速率限制。管理 API 支持监听器、站点集合、分组和面板启停 | 多监听、HTTP/3、代理压缩、缓存和扩展观测（WP-20、21、27～30） |
+| `ssl` | `fgate` 加载证书并按 SNI/IP 选择，支持热换证。旧 TOML 入口支持 HTTP-01、Cloudflare DNS-01 和本地部署。管理 API 支持脱敏列表、上传、轮换、分组及续签策略读写 | 目录模式签发、全 DNS 提供商、证书删除和其他来源写入、SSH 与 Docker 部署（WP-31～33） |
+| `portforward` | `fgate` 运行 TCP/UDP 转发，支持多目标、来源规则、配额、出站 PROXY 和回环指标。管理 API 可保存规则和设置，影响运行的变更重启后应用 | 监听与目标自动应用、Lucky 导入及防火墙实机联调（WP-34、37） |
+| `ddns` | `fgate` 从显式 `ddns.json` 装配调度、事件与受保护的管理查询，基础设置可暂存（WP-40） | 任务写入、统一出站组件与真实 DNS 提供商联调 |
 | `protoroute` | `fgate` 从显式配置启动 TCP 协议分流，并提供保护的管理查询（WP-35） | 敲门、SPA、防火墙协作、配置写入和更广的部署验收 |
 | `stun` | `fgate` 支持显式 UDP STUN 绑定探测和受保护的规则状态（WP-42） | 自动映射、内置转发、真实 NAT 环境 |
-| `frp`、`tailscale`、`netbird`、`easytier`、`cloudflared` | 各有可选 crate 和 Cargo feature | 根进程装配和真实隧道联调（WP-44～46） |
-| `waf`、`guard`、`knock` | 已有规则引擎、防护和单包授权组件及测试 | 站点和根进程装配、CRS 回归、真实防火墙（WP-50～55） |
-| `webdav` | `fgate` 从显式配置运行回环 WebDAV，复用共享用户和受限根目录（WP-63） | 共享证书、配置写入、自助改密与外部部署验收 |
-| `filebrowser` | `fgate` 可监督配置指定的 File Browser 程序并提供管理查询（WP-66） | 安装链路、配置写入和真实 Quantum 联调 |
+| `frp` | `fgate` 按显式 `frp.json` 提供脱敏的客户端、服务端、代理和状态只读清单（WP-44） | 进程托管、运行配置、真实 frp 联调 |
+| `tailscale`、`netbird`、`easytier` | 各自的显式模块配置启用受保护的实例及状态只读清单（WP-45） | 托管程序、加入组网及真实网络联调 |
+| `cloudflared` | 显式 `cloudflared.json` 启用脱敏隧道清单及状态查询（WP-46） | 程序托管、Ingress 管理和真实服务联调 |
+| `waf` | 显式配置启用实例、CRS 清单和状态的受保护只读查询（WP-55） | 请求管线、CRS 回归和外部引擎联调 |
+| `guard` | 运行仅基于管理登录失败事件的受限规则，提供内存封禁状态和只读查询（WP-50、52） | 数据面拦截、更多事件来源、持久化和系统防火墙 |
+| `knock` | 显式配置启用规则及状态只读清单（WP-54） | SPA 接收、授权联动和真实防火墙验收 |
+| `wol` | `fgate` 提供显式设备的脱敏清单及受保护的单播唤醒（WP-72） | 设备状态探测、客户端和真实设备联调 |
+| `webdav` | `fgate` 从显式配置运行回环 WebDAV，复用共享用户和受限根目录，可暂存监听设置（WP-63） | 共享证书、账户写入、自助改密与外部部署验收 |
+| `filebrowser` | `fgate` 可监督配置指定的 File Browser 程序并提供管理查询及实例启停暂存（WP-66） | 安装链路、完整配置编辑和真实 Quantum 联调 |
 | `ftp` | `fgate` 可运行回环被动 FTP，使用文件用户和受限根目录（WP-64） | FTPS 证书接线、配置写入和独立共享用户生命周期 |
-| `storage` | `fgate` 提供本地挂载清单、受限目录查询和流式下载（WP-67） | 文件写入、WebDAV/SMB 后端和实机联调 |
-| `backup` | `fgate` 在显式存储和备份配置下支持本地手动或定时备份、状态和元数据（WP-70） | 下载、恢复、远程目标和实机验收 |
+| `storage` | `fgate` 提供本地挂载清单、受限目录查询、流式下载与 Unix 目录创建（WP-67） | 其他文件操作、WebDAV/SMB 后端和实机联调 |
+| `backup` | `fgate` 支持本地手动或定时备份、计划与保留设置暂存、状态、元数据及 Unix 管理员归档下载（WP-70） | 即时配置导出、恢复、远程目标和实机验收 |
 | `docker` | `fgate` 支持显式 Unix socket 的 Engine 与容器只读查询（WP-60） | 容器管理、Compose、SSH 与真实 Docker 联调 |
 | `webterminal` | `fgate` 提供显式配置的脱敏连接与凭据清单（WP-61） | 会话、SSH、SFTP 和本机终端 |
 | `smb` | `fgate` 托管显式配置的回环 Samba，并提供脱敏设置与状态（WP-65） | 真实 Samba、网络发现和在线配置写入 |
-| `notify` | `fgate` 按 `notify.json` 启动事件投递，提供脱敏的管理 API、历史和待重试队列（WP-68） | 配置写入、渠道格式对齐和真实服务商联调 |
-| `perf` | `fgate` 按 `perf.json` 启动采样，在支持的平台采集进程 CPU/RSS，提供历史、规则、告警和指标读接口（WP-69） | 站点和托管进程数据、规则写入、跨平台采样 |
+| `notify` | `fgate` 按 `notify.json` 启动事件投递，提供脱敏管理 API、规则与设置编辑、渠道启停、历史和待重试队列（WP-68） | 其他渠道写入、渠道格式对齐和真实服务商联调 |
+| `perf` | `fgate` 采集已支持平台的进程 CPU/RSS 与启用统计的站点吞吐、5xx 比例和响应头延迟，提供指标、历史与告警规则在线编辑（WP-69） | 活动请求、站点后端及托管进程数据、跨平台采样 |
 | `nettools` | `fgate` 支持对指定 UDP 解析器发起有界 DNS 查询，查询可轮询或取消（WP-71） | 其他诊断工具和运行指标 |
-| `wol` | 已有网络唤醒 crate 和 Cargo feature | 根进程装配、SSH 能力与真实设备联调（WP-72） |
-| `cron` | `fgate` 从显式 `cron.json` 装配计划任务调度和受保护的管理接口（WP-62） | 自定义 DNS、统一时区与日志来源 |
+| `cron` | `fgate` 从显式 `cron.json` 装配计划任务调度和受保护的管理接口，支持全局时区及执行结果日志（WP-62） | 自定义 DNS |
 
 平台已接入配置历史、回滚、管理 API、会话与 API 令牌、审计、本地诊断 ZIP 和 `ctl`/MCP。管理 SPA 和各业务页面仍待交付。部署契约见 [DESIGN.md](docs/DESIGN.md)。以下为原始架构规划，当前执行顺序以上方进度表为准。
 
