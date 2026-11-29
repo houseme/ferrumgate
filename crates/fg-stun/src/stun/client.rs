@@ -62,7 +62,9 @@ pub struct QueryOutcome {
 pub async fn resolve_servers(entries: &[String]) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for entry in entries {
-        if let Ok(mut addrs) = tokio::net::lookup_host(entry.as_str()).await
+        if let Ok(address) = entry.parse::<SocketAddr>() {
+            out.push(address);
+        } else if let Ok(mut addrs) = tokio::net::lookup_host(entry.as_str()).await
             && let Some(addr) = addrs.next()
         {
             out.push(addr);
@@ -88,10 +90,11 @@ pub async fn binding_udp_once(
     let retransmit_at = start + timeout.mul_f64(0.5);
     let mut buf = vec![0u8; message::MAX_MESSAGE_SIZE];
     for attempt in 1..=limits::TRANSMIT_ATTEMPTS.max(1) {
-        socket
-            .send_to(&request, server)
-            .await
-            .map_err(ClientError::Io)?;
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(ClientError::Cancelled),
+            sent = socket.send_to(&request, server) => { sent.map_err(ClientError::Io)?; }
+        }
         let phase_end = if attempt < limits::TRANSMIT_ATTEMPTS.max(1) {
             retransmit_at.min(deadline)
         } else {
@@ -109,7 +112,8 @@ pub async fn binding_udp_once(
                 result = tokio::time::timeout(wait, socket.recv_from(&mut buf)) => match result {
                     Err(_elapsed) => None,
                     Ok(Err(error)) => return Err(ClientError::Io(error)),
-                    Ok(Ok((size, _from))) => Some(size),
+                    Ok(Ok((size, from))) if from == server => Some(size),
+                    Ok(Ok(_)) => None,
                 },
             };
             if let Some(size) = received {
@@ -329,9 +333,12 @@ pub async fn check_consistency(
         .collect();
     let deadline = tokio::time::Instant::now() + timeout;
     for (server, tx) in &transactions {
-        let _ = socket
-            .send_to(&message::binding_request(*tx), *server)
-            .await;
+        let request = message::binding_request(*tx);
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => break,
+            _ = socket.send_to(&request, *server) => {}
+        }
     }
     let mut answers: Vec<Option<SocketAddr>> = vec![None; transactions.len()];
     let mut pending: HashSet<usize> = (0..transactions.len()).collect();
@@ -348,10 +355,10 @@ pub async fn check_consistency(
             result = tokio::time::timeout(wait, socket.recv_from(&mut buf)) => match result {
                 Err(_elapsed) => break,
                 Ok(Err(_error)) => break,
-                Ok(Ok((size, _from))) => Some(size),
+                Ok(Ok(received)) => received,
             },
         };
-        let Some(size) = received else { break };
+        let (size, from) = received;
         let data = &buf[..size];
         if !message::is_message(data) {
             continue;
@@ -359,7 +366,10 @@ pub async fn check_consistency(
         let Some(tx) = message::message_tx_id(data) else {
             continue;
         };
-        let Some(index) = transactions.iter().position(|(_server, id)| *id == tx) else {
+        let Some(index) = transactions
+            .iter()
+            .position(|(server, id)| *server == from && *id == tx)
+        else {
             continue;
         };
         if !pending.contains(&index) {

@@ -100,8 +100,16 @@ pub struct StatusView {
 }
 
 fn rule_view(rule: Rule, runtime: &Runtime) -> RuleView {
-    let entry = runtime
-        .snapshot()
+    let key = rule.key.clone();
+    snapshot_rule_view(rule, &runtime.snapshot(), || runtime.firewall_status(&key))
+}
+
+pub(crate) fn snapshot_rule_view(
+    rule: Rule,
+    snapshot: &crate::RuntimeSnapshot,
+    firewall: impl FnOnce() -> String,
+) -> RuleView {
+    let entry = snapshot
         .entries
         .iter()
         .find(|entry| entry.key == rule.key)
@@ -122,11 +130,34 @@ fn rule_view(rule: Rule, runtime: &Runtime) -> RuleView {
             public_addr: None,
             since: None,
             nat_consistent: None,
-            firewall: runtime.firewall_status(&rule.key),
+            firewall: firewall(),
             last_error: None,
         },
     };
     RuleView { rule, status }
+}
+
+/// Read-only managed settings, with notification parameters omitted.
+pub async fn managed_settings(state: Arc<RoutesState>) -> Json<Settings> {
+    let mut settings = state.config.read().await.settings.clone();
+    settings.webhook = Default::default();
+    Json(settings)
+}
+
+/// Managed rules with channel status and without notification credentials.
+pub async fn managed_rules(state: Arc<RoutesState>) -> Json<Vec<RuleView>> {
+    let rules = state.config.read().await.rules.clone();
+    let snapshot = state.runtime.snapshot();
+    let views = rules
+        .into_iter()
+        .map(|mut rule| {
+            rule.webhook = Default::default();
+            rule.upnp_control_url.clear();
+            rule.script.clear();
+            snapshot_rule_view(rule, &snapshot, String::new)
+        })
+        .collect();
+    Json(views)
 }
 
 /// UTC RFC 3339 rendering for status timestamps.

@@ -312,16 +312,55 @@ impl Runtime {
     /// config changes until `drain` fires. Draining cancels the in-flight
     /// operations and waits out the shutdown deadline before the firewall
     /// registrations are revoked.
-    pub async fn run(self: Arc<Self>, mut drain: watch::Receiver<bool>) -> anyhow::Result<()> {
+    pub async fn run(self: Arc<Self>, drain: watch::Receiver<bool>) -> anyhow::Result<()> {
+        self.run_with_policy(drain, None).await
+    }
+
+    pub(crate) async fn run_with_policy(
+        self: Arc<Self>,
+        mut drain: watch::Receiver<bool>,
+        mut outbound: Option<watch::Receiver<Arc<fg_core::settings::Settings>>>,
+    ) -> anyhow::Result<()> {
+        let managed = outbound.is_some();
+        let _cancel_on_drop = self.exec_root.clone().drop_guard();
+        if *drain.borrow_and_update() {
+            return Ok(());
+        }
+        let mut allowed = outbound.as_mut().is_none_or(|policy| {
+            policy.has_changed().is_ok() && !policy.borrow_and_update().restrict_outbound
+        });
         let mut reload_rx = self.reload_rx.clone();
         let mut task_count_rx = self.task_count_rx.clone();
         let mut generation = *reload_rx.borrow_and_update();
-        self.spawn_enabled().await;
+        if allowed {
+            self.spawn_enabled().await;
+        }
         loop {
             let tasks_pending = *task_count_rx.borrow_and_update() > 0;
             tokio::select! {
                 biased;
                 _ = drain.changed() => break,
+                changed = async {
+                    match outbound.as_mut() {
+                        Some(policy) => policy.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let next_allowed = outbound
+                        .as_mut()
+                        .is_none_or(|policy| !policy.borrow_and_update().restrict_outbound);
+                    if next_allowed != allowed {
+                        allowed = next_allowed;
+                        if allowed {
+                            self.spawn_enabled().await;
+                        } else {
+                            self.stop_managed_tasks().await;
+                        }
+                    }
+                }
                 changed = reload_rx.changed() => {
                     if changed.is_err() {
                         break;
@@ -329,7 +368,9 @@ impl Runtime {
                     let current = *reload_rx.borrow_and_update();
                     if current != generation {
                         generation = current;
-                        self.restart_all_loops().await;
+                        if allowed {
+                            self.restart_all_loops().await;
+                        }
                     }
                 }
                 changed = task_count_rx.changed() => {
@@ -350,8 +391,24 @@ impl Runtime {
                 }
             }
         }
-        self.drain().await;
+        if managed {
+            self.stop_managed_tasks().await;
+        } else {
+            self.drain().await;
+        }
         Ok(())
+    }
+
+    // Managed UDP rules have no detached keep-alive, mapping, webhook or
+    // script work. Abort and join their owned tasks before resuming policy.
+    async fn stop_managed_tasks(&self) {
+        self.stop_loops();
+        let mut tasks = self.tasks.lock().await;
+        tasks.shutdown().await;
+        self.task_count_tx.send_replace(0);
+        self.inflight_ops.store(0, Ordering::SeqCst);
+        self.handles.lock().expect("handles lock").clear();
+        self.publish();
     }
 
     async fn drain(&self) {

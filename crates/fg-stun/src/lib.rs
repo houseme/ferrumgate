@@ -70,6 +70,7 @@ pub struct Deps {
 pub struct Module {
     runtime: Arc<Runtime>,
     state: Arc<RoutesState>,
+    outbound: Option<watch::Receiver<Arc<fg_core::settings::Settings>>>,
 }
 
 impl Module {
@@ -80,6 +81,36 @@ impl Module {
             Loaded::Found(config) => normalize(config),
             Loaded::Missing => FileConfig::default(),
         };
+        Ok(Self::from_config(store, deps, config, None))
+    }
+
+    /// Prepares explicitly configured UDP mapping checks controlled by the live outbound policy.
+    pub fn configured(
+        store: Arc<ConfigStore>,
+        events: EventBus,
+        outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
+    ) -> Result<Option<Self>> {
+        let Loaded::Found(config) = store.load::<FileConfig>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+        let config = validate::normalize_managed(config)?;
+        Ok(Some(Self::from_config(
+            store,
+            Deps {
+                events: Some(events),
+                fw_open: None,
+            },
+            config,
+            Some(outbound),
+        )))
+    }
+
+    fn from_config(
+        store: Arc<ConfigStore>,
+        deps: Deps,
+        config: FileConfig,
+        outbound: Option<watch::Receiver<Arc<fg_core::settings::Settings>>>,
+    ) -> Self {
         for problem in validate(&config) {
             tracing::warn!(
                 module = "stun",
@@ -104,14 +135,26 @@ impl Module {
             persist,
             runtime: Arc::clone(&runtime),
         });
-        Ok(Self { runtime, state })
+        Self {
+            runtime,
+            state,
+            outbound,
+        }
     }
 
     /// Adds the management routes (`/api/stun/…`) to the assembler's
     /// router. Authentication is applied by the surrounding management
     /// router (permission domain `stun`).
     pub fn mount(&self, router: axum::Router) -> axum::Router {
+        if self.outbound.is_some() {
+            return router;
+        }
         routes::mount(router, Arc::clone(&self.state))
+    }
+
+    /// Returns the state used by the protected read-only management routes.
+    pub fn routes_state(&self) -> Arc<RoutesState> {
+        Arc::clone(&self.state)
     }
 
     /// The runtime handle (snapshot / metrics / restart from other
@@ -125,6 +168,6 @@ impl fg_core::module::Module for Module {
     const ID: &'static str = "stun";
 
     async fn run(self, drain: watch::Receiver<bool>) -> Result<()> {
-        self.runtime.run(drain).await
+        self.runtime.run_with_policy(drain, self.outbound).await
     }
 }

@@ -44,6 +44,82 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
     config
 }
 
+// The production entry point uses only explicit numeric UDP peers. Validate
+// before normalizing so omitted or invalid peers cannot select the defaults.
+pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig> {
+    use std::net::{IpAddr, SocketAddr};
+
+    use anyhow::ensure;
+
+    let explicit_peers = |servers: &[String]| {
+        servers.len() <= limits::SERVERS_MAX
+            && servers.iter().all(|server| {
+                let Ok(address) = server.trim().parse::<SocketAddr>() else {
+                    return false;
+                };
+                let ip = address.ip().to_canonical();
+                address.port() != 0
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
+            })
+    };
+    ensure!(
+        explicit_peers(&config.settings.stun_servers),
+        "STUN settings.stunServers requires explicit unicast IP:port peers",
+    );
+    let global_servers = !config.settings.stun_servers.is_empty();
+    for (index, rule) in config.rules.iter().enumerate() {
+        ensure!(
+            explicit_peers(&rule.stun_servers),
+            "STUN rules[{index}].stunServers requires explicit unicast IP:port peers",
+        );
+        if !config.settings.enable || !rule.enable {
+            continue;
+        }
+        let peers = if rule.use_global_servers {
+            &config.settings.stun_servers
+        } else {
+            &rule.stun_servers
+        };
+        ensure!(
+            !peers.is_empty(),
+            "STUN rules[{index}] requires explicit peers"
+        );
+        ensure!(
+            rule.protocol == crate::Proto::Udp && rule.bind.mode == BindMode::Ip,
+            "STUN rules[{index}] requires UDP with an explicit IP bind",
+        );
+        ensure!(
+            rule.disable_forward && rule.disable_check,
+            "STUN rules[{index}] requires disableForward and disableCheck",
+        );
+        let webhook = if rule.use_global_webhook {
+            &config.settings.webhook
+        } else {
+            &rule.webhook
+        };
+        ensure!(
+            !rule.upnp
+                && !rule.natpmp
+                && !rule.auto_firewall
+                && !rule.script_enable
+                && webhook.url.trim().is_empty(),
+            "STUN rules[{index}] uses unsupported mapping, firewall or notification settings",
+        );
+    }
+    let mut config = normalize(config);
+    if let Some(problem) = validate(&config).first() {
+        // Validation details can contain raw notification and address settings.
+        anyhow::bail!("invalid managed STUN configuration at {}", problem.field);
+    }
+    if !global_servers {
+        config.settings.stun_servers.clear();
+    }
+    config.settings.keep_alive_servers.clear();
+    Ok(config)
+}
+
 fn normalize_settings(settings: &mut Settings) {
     if settings.stun_servers.is_empty() {
         settings.stun_servers = limits::DEFAULT_STUN_SERVERS
@@ -758,6 +834,49 @@ mod tests {
             effective_keep_alive(&normalized.rules[0], &settings),
             vec!["keep.example:80".to_owned()]
         );
+    }
+
+    #[test]
+    fn managed_loader_rejects_implicit_or_unsupported_operations() {
+        let mut rule = base_rule();
+        rule.enable = true;
+        rule.disable_forward = true;
+        rule.disable_check = true;
+        rule.bind = Bind {
+            mode: BindMode::Ip,
+            ip: "127.0.0.1".into(),
+            ..Bind::default()
+        };
+        let config = FileConfig {
+            settings: Settings {
+                enable: true,
+                ..Settings::default()
+            },
+            rules: vec![rule],
+        };
+        let managed = normalize_managed(config.clone()).expect("explicit peer");
+        assert!(managed.settings.stun_servers.is_empty());
+        assert!(managed.settings.keep_alive_servers.is_empty());
+
+        let mut default_peer = config.clone();
+        default_peer.rules[0].use_global_servers = true;
+        assert!(normalize_managed(default_peer).is_err());
+
+        let mut hostname_peer = config.clone();
+        hostname_peer.rules[0].stun_servers = vec!["fixture.test:3478".into()];
+        assert!(normalize_managed(hostname_peer).is_err());
+
+        let mut forward = config.clone();
+        forward.rules[0].disable_forward = false;
+        assert!(normalize_managed(forward).is_err());
+
+        let mut reachability = config.clone();
+        reachability.rules[0].disable_check = false;
+        assert!(normalize_managed(reachability).is_err());
+
+        let mut mapping = config;
+        mapping.rules[0].upnp = true;
+        assert!(normalize_managed(mapping).is_err());
     }
 
     #[test]
