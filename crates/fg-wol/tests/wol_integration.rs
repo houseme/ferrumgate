@@ -4,40 +4,50 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use fg_config::ConfigStore;
 use fg_core::module::Module as CoreModule;
 use fg_wol::agent::scripts::{agent_scripts, get_script};
 use fg_wol::bemfa::{
-    BemfaAction, BemfaClientConfig, BemfaCommandHandler, build_default_tls_config, connect_tls,
-    mqtt, run_session,
+    BemfaAction, BemfaClientConfig, BemfaCommandHandler, build_default_tls_config,
+    handshake_tls_stream, mqtt, run_session,
 };
-use fg_wol::magic::{BoxFuture, PacketSender, WakeError, magic_packet, parse_mac, wake};
+use fg_wol::magic::{
+    BoxFuture, PacketSender, WakeError, magic_packet, parse_mac, wake_with_sender,
+};
 use fg_wol::model::{
     Action, BemfaSettings, Device, FileConfig, HttpAction, MASKED_SECRET, Settings, ShutdownMode,
     limits,
 };
-use fg_wol::online::{check_device_status, probe_tcp};
+use fg_wol::online::{
+    DEFAULT_PROBE_PORTS, TcpProbeFn, check_device_status_with_prober, probe_tcp_with,
+};
 use fg_wol::routes::RequestContext;
 use fg_wol::shutdown::ShutdownError;
-use fg_wol::shutdown::http::execute_http_action;
+use fg_wol::shutdown::http::{
+    HttpTransportFn, PreparedHttpRequest, RawHttpResponse, execute_http_action_with,
+};
 use fg_wol::shutdown::ssh::{ListSshTargetsFn, SshExecFn, SshExecResult, SshTarget};
 use fg_wol::{Deps, Module, WolState};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
-use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
+type WakePacket = (SocketAddr, [u8; 102]);
+
 struct RecordingSender {
-    packets: Arc<Mutex<Vec<(SocketAddr, [u8; 102])>>>,
+    packets: Arc<Mutex<Vec<WakePacket>>>,
 }
 
 impl PacketSender for RecordingSender {
@@ -51,122 +61,407 @@ impl PacketSender for RecordingSender {
     }
 }
 
-async fn spawn_router(router: Router) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
-    });
-    (addr, handle)
+/// In-memory HTTP/1.1 client driving an `axum::Router` over `tokio::io::duplex(256 * 1024)`.
+#[derive(Clone)]
+struct TestClient {
+    router: Router,
 }
 
-async fn post_json<T: Serialize>(
-    client: &reqwest::Client,
-    url: String,
-    body: &T,
-) -> reqwest::Response {
-    client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(body).unwrap())
-        .send()
-        .await
-        .unwrap()
+struct TestResponse {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
 }
 
-async fn put_json<T: Serialize>(
-    client: &reqwest::Client,
-    url: String,
-    body: &T,
-) -> reqwest::Response {
-    client
-        .put(url)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(body).unwrap())
-        .send()
-        .await
-        .unwrap()
+impl TestResponse {
+    fn status(&self) -> StatusCode {
+        self.status
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        &self.headers
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn json<T: DeserializeOwned>(&self) -> T {
+        serde_json::from_slice(&self.body).unwrap()
+    }
 }
 
-async fn parse_json<T: DeserializeOwned>(resp: reqwest::Response) -> T {
-    let bytes = resp.bytes().await.unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+struct TestRequestBuilder {
+    router: Router,
+    method: Method,
+    uri: String,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    body: Bytes,
+}
+
+impl TestClient {
+    fn new(router: Router) -> Self {
+        Self { router }
+    }
+
+    fn request(&self, method: Method, uri: impl Into<String>) -> TestRequestBuilder {
+        TestRequestBuilder {
+            router: self.router.clone(),
+            method,
+            uri: uri.into(),
+            headers: Vec::new(),
+            body: Bytes::new(),
+        }
+    }
+
+    fn get(&self, uri: impl Into<String>) -> TestRequestBuilder {
+        self.request(Method::GET, uri)
+    }
+
+    fn post(&self, uri: impl Into<String>) -> TestRequestBuilder {
+        self.request(Method::POST, uri)
+    }
+
+    fn put(&self, uri: impl Into<String>) -> TestRequestBuilder {
+        self.request(Method::PUT, uri)
+    }
+
+    fn delete(&self, uri: impl Into<String>) -> TestRequestBuilder {
+        self.request(Method::DELETE, uri)
+    }
+}
+
+impl TestRequestBuilder {
+    fn header(mut self, name: &str, value: impl AsRef<str>) -> Self {
+        let hname = HeaderName::from_bytes(name.as_bytes()).unwrap();
+        let hval = HeaderValue::from_str(value.as_ref()).unwrap();
+        self.headers.push((hname, hval));
+        self
+    }
+
+    fn json<T: Serialize>(mut self, value: &T) -> Self {
+        self.headers.push((
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        ));
+        self.body = Bytes::from(serde_json::to_vec(value).unwrap());
+        self
+    }
+
+    async fn send(self) -> TestResponse {
+        let parsed: Uri = self.uri.parse().unwrap();
+        let path_and_query = parsed
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/")
+            .to_string();
+
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let svc = TowerToHyperService::new(self.router);
+        let server_task = tokio::spawn(async move {
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(server_io), svc)
+                .await;
+        });
+
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut builder = Request::builder()
+            .method(self.method)
+            .uri(path_and_query)
+            .header("host", "localhost");
+        for (k, v) in self.headers {
+            builder = builder.header(k, v);
+        }
+        let req = builder.body(Full::new(self.body)).unwrap();
+
+        let resp = sender.send_request(req).await.unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+
+        conn_task.abort();
+        server_task.abort();
+
+        TestResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+}
+
+/// Build an `HttpTransportFn` driving an `axum::Router` over `tokio::io::duplex(64 * 1024)` + `hyper`.
+fn router_http_transport(router: Router) -> HttpTransportFn {
+    Arc::new(move |prepared: PreparedHttpRequest| {
+        let router = router.clone();
+        Box::pin(async move {
+            let parsed: Uri = prepared
+                .url
+                .parse()
+                .map_err(|e| ShutdownError::HttpInvalid(format!("invalid URI: {e}")))?;
+            let path_and_query = parsed
+                .path_and_query()
+                .map(|pq| pq.as_str())
+                .unwrap_or("/")
+                .to_string();
+
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let svc = TowerToHyperService::new(router);
+            let server_task = tokio::spawn(async move {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(server_io), svc)
+                    .await;
+            });
+
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+                .await
+                .map_err(|e| ShutdownError::HttpFailed {
+                    status: None,
+                    message: format!("handshake failed: {e}"),
+                })?;
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+
+            let method = Method::from_bytes(prepared.method.as_str().as_bytes())
+                .map_err(|e| ShutdownError::HttpInvalid(format!("invalid method: {e}")))?;
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path_and_query)
+                .header("host", "localhost");
+            for (name, val) in &prepared.headers {
+                if let (Ok(hname), Ok(hval)) = (
+                    HeaderName::from_bytes(name.as_str().as_bytes()),
+                    HeaderValue::from_bytes(val.as_bytes()),
+                ) {
+                    builder = builder.header(hname, hval);
+                }
+            }
+            let req = builder
+                .body(Full::new(Bytes::from(prepared.body)))
+                .map_err(|e| ShutdownError::HttpInvalid(format!("build request: {e}")))?;
+
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| ShutdownError::HttpFailed {
+                    status: None,
+                    message: format!("HTTP request failed: {e}"),
+                })?;
+            let status = resp.status().as_u16();
+            let body = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| ShutdownError::HttpFailed {
+                    status: Some(status),
+                    message: format!("read response body: {e}"),
+                })?
+                .to_bytes()
+                .to_vec();
+
+            conn_task.abort();
+            server_task.abort();
+
+            Ok(RawHttpResponse { status, body })
+        })
+    })
 }
 
 #[tokio::test]
 async fn magic_packet_broadcast_and_repeat() {
-    let recv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let target = recv_sock.local_addr().unwrap();
+    let target: SocketAddr = "192.168.1.255:9".parse().unwrap();
 
     let mac1 = parse_mac("00:11:22:33:44:55").unwrap();
     let mac2 = parse_mac("AA-BB-CC-DD-EE-FF").unwrap();
     let expected1 = magic_packet(mac1.bytes());
     let expected2 = magic_packet(mac2.bytes());
 
-    let res = wake(&[mac1, mac2], &[target], 3).await.unwrap();
+    // Directly verify magic packet 102-byte wire format: 6 * 0xFF + 16 * MAC.
+    for (mac, pkt) in [(mac1, &expected1), (mac2, &expected2)] {
+        assert_eq!(pkt.len(), 102);
+        assert_eq!(&pkt[..6], &[0xFF; 6]);
+        for i in 0..16 {
+            let offset = 6 + i * 6;
+            assert_eq!(&pkt[offset..offset + 6], &mac.bytes());
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let sender = RecordingSender {
+        packets: Arc::clone(&recorded),
+    };
+
+    let res = wake_with_sender(&sender, &[mac1, mac2], &[target], 3)
+        .await
+        .unwrap();
     assert_eq!(res.packets_sent, 6);
     assert_eq!(res.repeat, 3);
-
-    let mut received = Vec::new();
-    let mut peers = HashSet::new();
-    let mut buf = [0u8; 256];
-    for _ in 0..6 {
-        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), recv_sock.recv_from(&mut buf))
-            .await
-            .expect("timed out waiting for magic packet")
-            .unwrap();
-        assert_eq!(n, 102);
-        peers.insert(peer);
-        received.push(buf[..102].to_vec());
-    }
-    assert_eq!(peers.len(), 1);
-
+    assert_eq!(res.targets, vec![target.to_string()]);
     assert_eq!(
-        received
-            .iter()
-            .filter(|p| p.as_slice() == expected1)
-            .count(),
-        3
+        res.macs,
+        vec![
+            "00:11:22:33:44:55".to_string(),
+            "AA:BB:CC:DD:EE:FF".to_string()
+        ]
     );
-    assert_eq!(
-        received
-            .iter()
-            .filter(|p| p.as_slice() == expected2)
-            .count(),
-        3
+
+    let sent = recorded.lock().unwrap().clone();
+    assert_eq!(sent.len(), 6);
+    assert!(
+        sent.iter()
+            .all(|(dst, pkt)| *dst == target && pkt.len() == 102)
     );
+    assert_eq!(sent.iter().filter(|(_, pkt)| *pkt == expected1).count(), 3);
+    assert_eq!(sent.iter().filter(|(_, pkt)| *pkt == expected2).count(), 3);
 }
 
 #[tokio::test]
 async fn online_probe_tcp() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let addr_str = addr.to_string();
+    let hub = fg_wol::agent::hub::AgentHub::new();
 
-    let accept_task = tokio::spawn(async move {
-        let _ = listener.accept().await;
+    let probed_addrs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let open_endpoints = Arc::new(HashSet::from([
+        "10.0.0.10:8443".to_string(),
+        "10.0.0.20:445".to_string(),
+        "10.0.0.30:3389".to_string(),
+    ]));
+
+    let probed_ref = Arc::clone(&probed_addrs);
+    let open_ref = Arc::clone(&open_endpoints);
+    let prober: TcpProbeFn = Arc::new(move |addr, _timeout| {
+        probed_ref.lock().unwrap().push(addr.clone());
+        let is_open = open_ref.contains(&addr);
+        Box::pin(async move {
+            if addr == "10.0.0.99:22" {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                return true;
+            }
+            is_open
+        })
     });
 
-    assert!(probe_tcp(&addr_str, Duration::from_secs(1)).await);
-    accept_task.await.unwrap();
+    // 1. Custom port override (`host:port`) probes only that exact port.
+    assert!(probe_tcp_with("10.0.0.10:8443", Duration::from_millis(50), &prober).await);
+    assert!(!probe_tcp_with("10.0.0.10:22", Duration::from_millis(50), &prober).await);
+    probed_addrs.lock().unwrap().clear();
 
-    // After listener drops, probing the closed port returns false.
-    let hub = fg_wol::agent::hub::AgentHub::new();
-    let dev = Device {
-        key: "dev1".into(),
-        name: "box".into(),
+    let custom_dev = Device {
+        key: "dev-custom".into(),
+        name: "custom-box".into(),
         macs: vec!["AA:BB:CC:DD:EE:FF".into()],
-        check_addr: addr_str,
+        check_addr: "10.0.0.10:8443".into(),
         ..Default::default()
     };
-    let status = check_device_status(&dev, &hub, Duration::from_millis(300)).await;
-    assert!(!status.online);
-    assert_eq!(status.method, "tcp");
+    let st_custom =
+        check_device_status_with_prober(&custom_dev, &hub, Duration::from_millis(50), &prober)
+            .await;
+    assert!(st_custom.online);
+    assert_eq!(st_custom.method, "tcp");
+    assert_eq!(*probed_addrs.lock().unwrap(), vec!["10.0.0.10:8443"]);
+
+    // 2. Multi-port reachability on bare host falls through default ports until 445 succeeds.
+    probed_addrs.lock().unwrap().clear();
+    let multi_dev = Device {
+        key: "dev-multi".into(),
+        name: "nas".into(),
+        macs: vec!["AA:BB:CC:DD:EE:FF".into()],
+        check_addr: "10.0.0.20".into(),
+        ..Default::default()
+    };
+    let st_multi =
+        check_device_status_with_prober(&multi_dev, &hub, Duration::from_millis(50), &prober).await;
+    assert!(st_multi.online);
+    assert_eq!(st_multi.method, "tcp");
+    assert_eq!(
+        *probed_addrs.lock().unwrap(),
+        vec![
+            "10.0.0.20:22",
+            "10.0.0.20:80",
+            "10.0.0.20:443",
+            "10.0.0.20:445"
+        ]
+    );
+
+    // Unreachable bare host probes all default ports and returns offline.
+    probed_addrs.lock().unwrap().clear();
+    let down_dev = Device {
+        key: "dev-down".into(),
+        name: "down-box".into(),
+        macs: vec!["AA:BB:CC:DD:EE:FF".into()],
+        check_addr: "10.0.0.21".into(),
+        ..Default::default()
+    };
+    let st_down =
+        check_device_status_with_prober(&down_dev, &hub, Duration::from_millis(50), &prober).await;
+    assert!(!st_down.online);
+    assert_eq!(st_down.method, "tcp");
+    assert_eq!(
+        probed_addrs.lock().unwrap().len(),
+        DEFAULT_PROBE_PORTS.len()
+    );
+
+    // Comma-separated multi-port list succeeds when a later port responds.
+    probed_addrs.lock().unwrap().clear();
+    let list_dev = Device {
+        key: "dev-list".into(),
+        name: "win-box".into(),
+        macs: vec!["AA:BB:CC:DD:EE:FF".into()],
+        check_addr: "10.0.0.30:22, 10.0.0.30:3389".into(),
+        ..Default::default()
+    };
+    let st_list =
+        check_device_status_with_prober(&list_dev, &hub, Duration::from_millis(50), &prober).await;
+    assert!(st_list.online);
+    assert_eq!(
+        *probed_addrs.lock().unwrap(),
+        vec!["10.0.0.30:22", "10.0.0.30:3389"]
+    );
+
+    // 3. Empty host (`""` / whitespace / hostless `:80`) yields unknown (`online: false`, `method: "none"`).
+    probed_addrs.lock().unwrap().clear();
+    for empty_addr in ["", "   ", ":80"] {
+        let empty_dev = Device {
+            key: "dev-empty".into(),
+            name: "no-probe".into(),
+            macs: vec!["AA:BB:CC:DD:EE:FF".into()],
+            check_addr: empty_addr.into(),
+            ..Default::default()
+        };
+        let st_empty =
+            check_device_status_with_prober(&empty_dev, &hub, Duration::from_millis(50), &prober)
+                .await;
+        assert!(!st_empty.online);
+        assert_eq!(st_empty.method, "none");
+    }
+    assert!(probed_addrs.lock().unwrap().is_empty());
+
+    // 4. Timeout handling is enforced deterministically in milliseconds.
+    let slow_dev = Device {
+        key: "dev-slow".into(),
+        name: "slow-box".into(),
+        macs: vec!["AA:BB:CC:DD:EE:FF".into()],
+        check_addr: "10.0.0.99:22".into(),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let st_slow =
+        check_device_status_with_prober(&slow_dev, &hub, Duration::from_millis(20), &prober).await;
+    assert!(!st_slow.online);
+    assert_eq!(st_slow.method, "tcp");
+    assert!(started.elapsed() < Duration::from_millis(180));
 }
 
 #[tokio::test]
 async fn shutdown_http_method_auto_and_2xx() {
-    let recorded = Arc::new(Mutex::new(Vec::<(String, Option<String>, String)>::new()));
+    type RecordedHttp = (String, Option<String>, Option<String>, String);
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedHttp>::new()));
     let rec_get = Arc::clone(&recorded);
     let rec_post = Arc::clone(&recorded);
 
@@ -180,7 +475,13 @@ async fn shutdown_http_method_auto_and_2xx() {
                         .get("content-type")
                         .and_then(|v| v.to_str().ok())
                         .map(ToString::to_string);
-                    rec.lock().unwrap().push(("GET".into(), ct, String::new()));
+                    let auth = headers
+                        .get("x-power-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
+                    rec.lock()
+                        .unwrap()
+                        .push(("GET".into(), ct, auth, String::new()));
                     (StatusCode::OK, "ok-get")
                 }
             }),
@@ -194,8 +495,14 @@ async fn shutdown_http_method_auto_and_2xx() {
                         .get("content-type")
                         .and_then(|v| v.to_str().ok())
                         .map(ToString::to_string);
+                    let auth = headers
+                        .get("x-power-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string);
                     let body_str = String::from_utf8_lossy(&body).into_owned();
-                    rec.lock().unwrap().push(("POST".into(), ct, body_str));
+                    rec.lock()
+                        .unwrap()
+                        .push(("POST".into(), ct, auth, body_str));
                     (StatusCode::NO_CONTENT, "")
                 }
             }),
@@ -207,21 +514,33 @@ async fn shutdown_http_method_auto_and_2xx() {
         .route(
             "/huge",
             get(|| async { (StatusCode::OK, "Z".repeat(limits::HTTP_OUTPUT_LIMIT * 3)) }),
+        )
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                (StatusCode::OK, "late")
+            }),
         );
 
-    let (addr, server) = spawn_router(app).await;
+    let transport = router_http_transport(app);
 
     // 1. Empty method + empty body => GET
     let get_action = HttpAction {
         method: String::new(),
-        url: format!("http://{addr}/auto-get"),
-        headers: vec![],
+        url: "http://power.local/auto-get".into(),
+        headers: vec!["X-Power-Key: secret-hdr".into()],
         body: String::new(),
         insecure_skip_verify: false,
     };
-    let out = execute_http_action(&get_action, Action::Shutdown, Duration::from_secs(5))
-        .await
-        .unwrap();
+    let out = execute_http_action_with(
+        &get_action,
+        Action::Shutdown,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .await
+    .unwrap();
     assert!(out.started);
     assert_eq!(out.status_code, Some(200));
     assert_eq!(out.output, "ok-get");
@@ -229,24 +548,33 @@ async fn shutdown_http_method_auto_and_2xx() {
     // 2. Empty method + JSON body => POST + auto Content-Type: application/json
     let post_action = HttpAction {
         method: String::new(),
-        url: format!("http://{addr}/auto-post"),
-        headers: vec![],
+        url: "http://power.local/auto-post".into(),
+        headers: vec!["X-Power-Key: secret-post".into()],
         body: r#"{"action":"shutdown"}"#.into(),
         insecure_skip_verify: false,
     };
-    let out = execute_http_action(&post_action, Action::Shutdown, Duration::from_secs(5))
-        .await
-        .unwrap();
+    let out = execute_http_action_with(
+        &post_action,
+        Action::Shutdown,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .await
+    .unwrap();
     assert!(out.started);
     assert_eq!(out.status_code, Some(204));
 
     let log = recorded.lock().unwrap().clone();
-    assert_eq!(log[0], ("GET".into(), None, String::new()));
+    assert_eq!(
+        log[0],
+        ("GET".into(), None, Some("secret-hdr".into()), String::new())
+    );
     assert_eq!(
         log[1],
         (
             "POST".into(),
             Some("application/json".into()),
+            Some("secret-post".into()),
             r#"{"action":"shutdown"}"#.into()
         )
     );
@@ -254,14 +582,19 @@ async fn shutdown_http_method_auto_and_2xx() {
     // 3. Non-2xx fails
     let fail_action = HttpAction {
         method: "GET".into(),
-        url: format!("http://{addr}/fail"),
+        url: "http://power.local/fail".into(),
         headers: vec![],
         body: String::new(),
         insecure_skip_verify: false,
     };
-    let err = execute_http_action(&fail_action, Action::Shutdown, Duration::from_secs(5))
-        .await
-        .unwrap_err();
+    let err = execute_http_action_with(
+        &fail_action,
+        Action::Shutdown,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(
         err,
         ShutdownError::HttpFailed {
@@ -273,17 +606,38 @@ async fn shutdown_http_method_auto_and_2xx() {
     // 4. Response output capped at 16 KiB
     let huge_action = HttpAction {
         method: "GET".into(),
-        url: format!("http://{addr}/huge"),
+        url: "http://power.local/huge".into(),
         headers: vec![],
         body: String::new(),
         insecure_skip_verify: false,
     };
-    let out = execute_http_action(&huge_action, Action::Shutdown, Duration::from_secs(5))
-        .await
-        .unwrap();
+    let out = execute_http_action_with(
+        &huge_action,
+        Action::Shutdown,
+        Duration::from_secs(2),
+        &transport,
+    )
+    .await
+    .unwrap();
     assert_eq!(out.output.len(), limits::HTTP_OUTPUT_LIMIT);
 
-    server.abort();
+    // 5. Slow endpoint exceeding timeout fails with ShutdownError::Timeout
+    let slow_action = HttpAction {
+        method: "GET".into(),
+        url: "http://power.local/slow".into(),
+        headers: vec![],
+        body: String::new(),
+        insecure_skip_verify: false,
+    };
+    let err = execute_http_action_with(
+        &slow_action,
+        Action::Shutdown,
+        Duration::from_millis(25),
+        &transport,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, ShutdownError::Timeout);
 }
 
 #[tokio::test]
@@ -304,28 +658,28 @@ async fn bemfa_connects_tls_with_uid_as_client_id() {
         .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    // 1. Default webpki-roots TLS config MUST reject the untrusted self-signed cert.
+    // 1. Default webpki-roots TLS config MUST reject the untrusted self-signed cert over duplex.
+    let (reject_client_io, reject_server_io) = tokio::io::duplex(64 * 1024);
     let acceptor_reject = acceptor.clone();
     let reject_server = tokio::spawn(async move {
-        if let Ok((tcp, _)) = listener.accept().await {
-            let _ = acceptor_reject.accept(tcp).await;
-        }
-        listener
+        let _ = acceptor_reject.accept(reject_server_io).await;
     });
 
     let default_tls = build_default_tls_config().unwrap();
-    let untrusted = connect_tls("localhost", port, default_tls, Duration::from_secs(3)).await;
+    let untrusted = handshake_tls_stream(
+        "localhost",
+        reject_client_io,
+        default_tls,
+        Duration::from_secs(2),
+    )
+    .await;
     assert!(
         untrusted.is_err(),
         "default TLS config must reject untrusted self-signed broker certificate"
     );
+    let _ = reject_server.await;
 
-    let listener = reject_server.await.unwrap();
-
-    // 2. Client trusting our test CA connects over TLS and sends CONNECT with uid as client_id.
+    // 2. Client trusting our test CA connects over TLS (duplex) and runs full MQTT session.
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der).unwrap();
     let trusted_tls = Arc::new(
@@ -336,9 +690,9 @@ async fn bemfa_connects_tls_with_uid_as_client_id() {
             .with_no_client_auth(),
     );
 
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
     let broker_task = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let mut tls = acceptor.accept(tcp).await.unwrap();
+        let mut tls = acceptor.accept(server_io).await.unwrap();
 
         let connect = mqtt::read_packet(&mut tls).await.unwrap();
         assert_eq!(
@@ -364,18 +718,80 @@ async fn bemfa_connects_tls_with_uid_as_client_id() {
             sub,
             mqtt::Packet::Subscribe {
                 packet_id: 1,
-                topics: vec![("desk001".into(), 0)],
+                topics: vec![("desk001".into(), 1)],
             }
         );
         mqtt::write_packet(
             &mut tls,
             &mqtt::Packet::SubAck {
                 packet_id: 1,
-                return_codes: vec![0],
+                return_codes: vec![1],
             },
         )
         .await
         .unwrap();
+
+        // Wait past replay_grace, then send QoS 1 "on" and expect PUBACK + state "on".
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        mqtt::write_packet(
+            &mut tls,
+            &mqtt::Packet::Publish {
+                dup: false,
+                qos: 1,
+                retain: false,
+                topic: "desk001".into(),
+                packet_id: Some(7),
+                payload: b"on".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mqtt::read_packet(&mut tls).await.unwrap(),
+            mqtt::Packet::PubAck { packet_id: 7 }
+        );
+        assert_eq!(
+            mqtt::read_packet(&mut tls).await.unwrap(),
+            mqtt::Packet::Publish {
+                dup: false,
+                qos: 0,
+                retain: false,
+                topic: "desk001".into(),
+                packet_id: None,
+                payload: b"on".to_vec(),
+            }
+        );
+
+        // Wait past debounce, then send QoS 1 "off" and expect PUBACK + state "off".
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        mqtt::write_packet(
+            &mut tls,
+            &mqtt::Packet::Publish {
+                dup: false,
+                qos: 1,
+                retain: false,
+                topic: "desk001".into(),
+                packet_id: Some(8),
+                payload: b"off".to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mqtt::read_packet(&mut tls).await.unwrap(),
+            mqtt::Packet::PubAck { packet_id: 8 }
+        );
+        assert_eq!(
+            mqtt::read_packet(&mut tls).await.unwrap(),
+            mqtt::Packet::Publish {
+                dup: false,
+                qos: 0,
+                retain: false,
+                topic: "desk001".into(),
+                packet_id: None,
+                payload: b"off".to_vec(),
+            }
+        );
 
         // Wait for keepalive PINGREQ and reply PINGRESP.
         let ping = tokio::time::timeout(Duration::from_secs(3), mqtt::read_packet(&mut tls))
@@ -395,23 +811,27 @@ async fn bemfa_connects_tls_with_uid_as_client_id() {
         assert_eq!(disc, mqtt::Packet::Disconnect);
     });
 
-    struct NoopHandler;
-    impl BemfaCommandHandler for NoopHandler {
+    struct RecordingBemfaHandler {
+        events: Arc<Mutex<Vec<(String, BemfaAction)>>>,
+    }
+    impl BemfaCommandHandler for RecordingBemfaHandler {
         fn handle(
             &self,
-            _device_key: String,
-            _action: BemfaAction,
+            device_key: String,
+            action: BemfaAction,
         ) -> BoxFuture<'static, anyhow::Result<()>> {
+            self.events.lock().unwrap().push((device_key, action));
             Box::pin(async { Ok(()) })
         }
     }
 
-    let stream = connect_tls("localhost", port, trusted_tls, Duration::from_secs(3))
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let stream = handshake_tls_stream("localhost", client_io, trusted_tls, Duration::from_secs(2))
         .await
         .unwrap();
     let cfg = BemfaClientConfig {
         keepalive: Duration::from_secs(1),
-        connect_timeout: Duration::from_secs(3),
+        connect_timeout: Duration::from_secs(2),
         replay_grace: Duration::from_millis(10),
         debounce: Duration::from_millis(10),
         ..Default::default()
@@ -420,13 +840,14 @@ async fn bemfa_connects_tls_with_uid_as_client_id() {
     topics.insert("desk001".into(), "dev1".into());
     let cancel = CancellationToken::new();
     let c_clone = cancel.clone();
+    let events_ref = Arc::clone(&events);
 
     let session = tokio::spawn(async move {
         run_session(
             stream,
             "bemfa-uid-secret-999",
             topics,
-            Arc::new(NoopHandler),
+            Arc::new(RecordingBemfaHandler { events: events_ref }),
             &cfg,
             None,
             c_clone,
@@ -434,12 +855,19 @@ async fn bemfa_connects_tls_with_uid_as_client_id() {
         .await
     });
 
-    // Wait long enough for one PINGREQ/PINGRESP cycle (~500ms).
-    tokio::time::sleep(Duration::from_millis(750)).await;
+    // Wait long enough for on + off + one PINGREQ/PINGRESP cycle (~600ms total).
+    tokio::time::sleep(Duration::from_millis(650)).await;
     cancel.cancel();
 
     session.await.unwrap().unwrap();
     broker_task.await.unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            ("dev1".into(), BemfaAction::Wake),
+            ("dev1".into(), BemfaAction::Shutdown),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -564,7 +992,7 @@ async fn bemfa_on_wakes_off_shuts_down() {
         &mut broker_io,
         &mqtt::Packet::SubAck {
             packet_id: 1,
-            return_codes: vec![0],
+            return_codes: vec![1],
         },
     )
     .await
@@ -671,26 +1099,23 @@ async fn routes_full_crud_agent_flow_and_settings() {
     };
 
     let module = Module::new(store, deps).unwrap();
-    let (addr, server) = spawn_router(module.router()).await;
-    let base = format!("http://{addr}");
-    let client = reqwest::Client::new();
+    let client = TestClient::new(module.router());
 
     // 1. Create an agent-mode device
-    let resp = post_json(
-        &client,
-        format!("{base}/api/wol/devices"),
-        &serde_json::json!({
+    let resp = client
+        .post("/api/wol/devices")
+        .json(&serde_json::json!({
             "name": "workstation",
             "macs": ["aa-bb-cc-dd-ee-ff"],
             "broadcastIps": ["127.0.0.1"],
             "shutdownMode": "agent",
             "bemfaTopic": "ws001"
-        }),
-    )
-    .await;
+        }))
+        .send()
+        .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
-    let created: Device = parse_json(resp).await;
+    let created: Device = resp.json();
     assert_eq!(created.key.len(), 12);
     assert_eq!(created.macs, vec!["AA:BB:CC:DD:EE:FF"]);
     assert_eq!(created.port, 9);
@@ -698,100 +1123,85 @@ async fn routes_full_crud_agent_flow_and_settings() {
     assert_eq!(created.agent_token, MASKED_SECRET);
 
     // 2. Fetch unmasked agent token via /secrets
-    let sec: serde_json::Value = parse_json(
-        client
-            .get(format!("{base}/api/wol/devices/{}/secrets", created.key))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let sec: serde_json::Value = client
+        .get(format!("/api/wol/devices/{}/secrets", created.key))
+        .send()
+        .await
+        .json();
     let token = sec["agentToken"].as_str().unwrap().to_string();
     assert_eq!(token.len(), 64);
 
     // 3. Updating device with masked agentToken preserves existing token
     let mut updated_req = created.clone();
     updated_req.remark = "updated remark".into();
-    let upd_resp = put_json(
-        &client,
-        format!("{base}/api/wol/devices/{}", created.key),
-        &updated_req,
-    )
-    .await;
+    let upd_resp = client
+        .put(format!("/api/wol/devices/{}", created.key))
+        .json(&updated_req)
+        .send()
+        .await;
     assert_eq!(upd_resp.status(), StatusCode::OK);
-    let sec_after: serde_json::Value = parse_json(
-        client
-            .get(format!("{base}/api/wol/devices/{}/secrets", created.key))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let sec_after: serde_json::Value = client
+        .get(format!("/api/wol/devices/{}/secrets", created.key))
+        .send()
+        .await
+        .json();
     assert_eq!(sec_after["agentToken"].as_str().unwrap(), token);
 
     // 4. Wake device
     let wake_resp = client
-        .post(format!("{base}/api/wol/devices/{}/wake", created.key))
+        .post(format!("/api/wol/devices/{}/wake", created.key))
         .send()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(wake_resp.status(), StatusCode::OK);
     assert_eq!(sent_packets.lock().unwrap().len(), 3);
 
-    // 5. Public agent poll + shutdown + ack flow over HTTP
+    // 5. Public agent poll + shutdown + ack flow over in-memory HTTP/1.1
     let poll_client = client.clone();
-    let poll_url = format!("{base}/api/wol/public/agent/poll");
     let poll_token = token.clone();
     let poller = tokio::spawn(async move {
         poll_client
-            .post(poll_url)
+            .post("/api/wol/public/agent/poll")
             .header("Authorization", format!("Bearer {poll_token}"))
             .header("X-Agent-Client", "host-1")
             .send()
             .await
-            .unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
 
     // Duplicate concurrent client with same token gets 409 Conflict
     let dup = client
-        .post(format!("{base}/api/wol/public/agent/poll"))
+        .post("/api/wol/public/agent/poll")
         .header("Authorization", format!("Bearer {token}"))
         .header("X-Agent-Client", "host-2")
         .send()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(dup.status(), StatusCode::CONFLICT);
 
     // Check online status shows agent online
-    let st: serde_json::Value = parse_json(
-        client
-            .get(format!("{base}/api/wol/devices/{}/status", created.key))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let st: serde_json::Value = client
+        .get(format!("/api/wol/devices/{}/status", created.key))
+        .send()
+        .await
+        .json();
     assert_eq!(st["online"], true);
     assert_eq!(st["agentOnline"], true);
     assert_eq!(st["method"], "agent");
 
     // Dispatch reboot via management API
     let shut_client = client.clone();
-    let shut_url = format!("{base}/api/wol/devices/{}/shutdown", created.key);
+    let shut_url = format!("/api/wol/devices/{}/shutdown", created.key);
     let shut_task = tokio::spawn(async move {
-        post_json(
-            &shut_client,
-            shut_url,
-            &serde_json::json!({ "action": "reboot" }),
-        )
-        .await
+        shut_client
+            .post(shut_url)
+            .json(&serde_json::json!({ "action": "reboot" }))
+            .send()
+            .await
     });
 
     let poll_resp = poller.await.unwrap();
     assert_eq!(poll_resp.status(), StatusCode::OK);
-    let wire = poll_resp.text().await.unwrap();
+    let wire = poll_resp.text();
     let parts: Vec<&str> = wire.split_whitespace().collect();
     assert_eq!(parts.len(), 3);
     assert_eq!(parts[0], "cmd");
@@ -800,11 +1210,10 @@ async fn routes_full_crud_agent_flow_and_settings() {
 
     // Agent acks command BEFORE executing
     let ack_resp = client
-        .post(format!("{base}/api/wol/public/agent/ack?id={cmd_id}"))
+        .post(format!("/api/wol/public/agent/ack?id={cmd_id}"))
         .header("Authorization", format!("Bearer {token}"))
         .send()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(ack_resp.status(), StatusCode::OK);
 
     let shut_resp = shut_task.await.unwrap();
@@ -812,39 +1221,33 @@ async fn routes_full_crud_agent_flow_and_settings() {
 
     // Re-acking same cmd_id returns 410 Gone
     let stale_ack = client
-        .post(format!("{base}/api/wol/public/agent/ack?id={cmd_id}"))
+        .post(format!("/api/wol/public/agent/ack?id={cmd_id}"))
         .header("Authorization", format!("Bearer {token}"))
         .send()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(stale_ack.status(), StatusCode::GONE);
 
     // 6. Regenerate agent token disconnects active poller immediately
     let poll_client2 = client.clone();
-    let poll_url2 = format!("{base}/api/wol/public/agent/poll");
     let poll_token2 = token.clone();
     let active_poller = tokio::spawn(async move {
         poll_client2
-            .post(poll_url2)
+            .post("/api/wol/public/agent/poll")
             .header("Authorization", format!("Bearer {poll_token2}"))
             .header("X-Agent-Client", "host-1")
             .send()
             .await
-            .unwrap()
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
 
-    let regen: serde_json::Value = parse_json(
-        client
-            .post(format!(
-                "{base}/api/wol/devices/{}/agent-token/regenerate",
-                created.key
-            ))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let regen: serde_json::Value = client
+        .post(format!(
+            "/api/wol/devices/{}/agent-token/regenerate",
+            created.key
+        ))
+        .send()
+        .await
+        .json();
     let new_token = regen["agentToken"].as_str().unwrap().to_string();
     assert_ne!(new_token, token);
 
@@ -852,88 +1255,65 @@ async fn routes_full_crud_agent_flow_and_settings() {
     assert_eq!(kicked.status(), StatusCode::UNAUTHORIZED);
 
     // 7. Copy, group, order, enable, batch-delete
-    let copied: Device = parse_json(
-        client
-            .post(format!("{base}/api/wol/devices/{}/copy", created.key))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let copied: Device = client
+        .post(format!("/api/wol/devices/{}/copy", created.key))
+        .send()
+        .await
+        .json();
     assert_ne!(copied.key, created.key);
     assert!(copied.bemfa_topic.is_empty());
 
     assert_eq!(
-        put_json(
-            &client,
-            format!("{base}/api/wol/devices-group"),
-            &serde_json::json!({ "keys": [created.key, copied.key], "group": "lab" }),
-        )
-        .await
-        .status(),
+        client
+            .put("/api/wol/devices-group")
+            .json(&serde_json::json!({ "keys": [created.key, copied.key], "group": "lab" }))
+            .send()
+            .await
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
-        put_json(
-            &client,
-            format!("{base}/api/wol/devices-order"),
-            &serde_json::json!({ "keys": [copied.key, created.key] }),
-        )
-        .await
-        .status(),
-        StatusCode::OK
-    );
-    let listed: Vec<Device> = parse_json(
         client
-            .get(format!("{base}/api/wol/devices"))
+            .put("/api/wol/devices-order")
+            .json(&serde_json::json!({ "keys": [copied.key, created.key] }))
             .send()
             .await
-            .unwrap(),
-    )
-    .await;
+            .status(),
+        StatusCode::OK
+    );
+    let listed: Vec<Device> = client.get("/api/wol/devices").send().await.json();
     assert_eq!(listed[0].key, copied.key);
     assert_eq!(listed[0].group, "lab");
 
     assert_eq!(
-        put_json(
-            &client,
-            format!("{base}/api/wol/devices/{}/enable", created.key),
-            &serde_json::json!({ "enable": false }),
-        )
-        .await
-        .status(),
+        client
+            .put(format!("/api/wol/devices/{}/enable", created.key))
+            .json(&serde_json::json!({ "enable": false }))
+            .send()
+            .await
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
-        put_json(
-            &client,
-            format!("{base}/api/wol/devices-enable"),
-            &serde_json::json!({ "keys": [created.key], "enable": true }),
-        )
-        .await
-        .status(),
+        client
+            .put("/api/wol/devices-enable")
+            .json(&serde_json::json!({ "keys": [created.key], "enable": true }))
+            .send()
+            .await
+            .status(),
         StatusCode::OK
     );
 
     // 8. Agent scripts & SHA-256 verification
-    let checksums: BTreeMap<String, String> = parse_json(
-        client
-            .get(format!("{base}/api/wol/agent-scripts"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let checksums: BTreeMap<String, String> =
+        client.get("/api/wol/agent-scripts").send().await.json();
     assert_eq!(checksums.len(), agent_scripts().len());
     for (name, expected_hash) in &checksums {
         let body = client
-            .get(format!("{base}/api/wol/public/agent/{name}"))
+            .get(format!("/api/wol/public/agent/{name}"))
             .send()
             .await
-            .unwrap()
-            .text()
-            .await
-            .unwrap();
+            .text();
         let digest = Sha256::digest(body.as_bytes());
         let hex = fg_wol::model::encode_hex(&digest);
         assert_eq!(&hex, expected_hash);
@@ -941,74 +1321,54 @@ async fn routes_full_crud_agent_flow_and_settings() {
     }
 
     // 9. SSH targets & Settings/Bemfa secret masking + merge
-    let targets: Vec<SshTarget> = parse_json(
-        client
-            .get(format!("{base}/api/wol/ssh-targets"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let targets: Vec<SshTarget> = client.get("/api/wol/ssh-targets").send().await.json();
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].key, "ssh-1");
 
-    let put_settings = put_json(
-        &client,
-        format!("{base}/api/wol/settings"),
-        &serde_json::json!({
+    let put_settings = client
+        .put("/api/wol/settings")
+        .json(&serde_json::json!({
             "enable": true,
             "bemfa": { "enable": true, "uid": "top-secret-bemfa-uid" }
-        }),
-    )
-    .await;
+        }))
+        .send()
+        .await;
     assert_eq!(put_settings.status(), StatusCode::OK);
-    let masked_settings: Settings = parse_json(put_settings).await;
+    let masked_settings: Settings = put_settings.json();
     assert_eq!(masked_settings.bemfa.uid, MASKED_SECRET);
 
     // Sending masked placeholder back preserves real UID
-    let put_again = put_json(
-        &client,
-        format!("{base}/api/wol/bemfa"),
-        &serde_json::json!({
+    let put_again = client
+        .put("/api/wol/bemfa")
+        .json(&serde_json::json!({
             "enable": true,
             "uid": MASKED_SECRET
-        }),
-    )
-    .await;
+        }))
+        .send()
+        .await;
     assert_eq!(put_again.status(), StatusCode::OK);
 
-    let bemfa_sec: serde_json::Value = parse_json(
-        client
-            .get(format!("{base}/api/wol/bemfa/secrets"))
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let bemfa_sec: serde_json::Value = client.get("/api/wol/bemfa/secrets").send().await.json();
     assert_eq!(bemfa_sec["uid"], "top-secret-bemfa-uid");
 
     // 10. Batch delete
     assert_eq!(
-        post_json(
-            &client,
-            format!("{base}/api/wol/devices-delete"),
-            &serde_json::json!({ "keys": [copied.key] }),
-        )
-        .await
-        .status(),
+        client
+            .post("/api/wol/devices-delete")
+            .json(&serde_json::json!({ "keys": [copied.key] }))
+            .send()
+            .await
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
         client
-            .delete(format!("{base}/api/wol/devices/{}", created.key))
+            .delete(format!("/api/wol/devices/{}", created.key))
             .send()
             .await
-            .unwrap()
             .status(),
         StatusCode::OK
     );
-
-    server.abort();
 }
 
 #[tokio::test]
@@ -1059,47 +1419,39 @@ async fn ssh_scopes_required() {
         scopes: Some(HashSet::from(["wol:read".into(), "wol:write".into()])),
         ..Default::default()
     };
-    let (addr_denied, srv_denied) =
-        spawn_router(module.router().layer(Extension(wol_only_ctx))).await;
+    let denied_client = TestClient::new(module.router().layer(Extension(wol_only_ctx)));
 
-    let client = reqwest::Client::new();
     // GET /api/wol/ssh-targets requires webterminal:read
     assert_eq!(
-        client
-            .get(format!("http://{addr_denied}/api/wol/ssh-targets"))
+        denied_client
+            .get("/api/wol/ssh-targets")
             .send()
             .await
-            .unwrap()
             .status(),
         StatusCode::FORBIDDEN
     );
     // POST /api/wol/devices requires webterminal:write
     assert_eq!(
-        post_json(
-            &client,
-            format!("http://{addr_denied}/api/wol/devices"),
-            &serde_json::json!({
+        denied_client
+            .post("/api/wol/devices")
+            .json(&serde_json::json!({
                 "name": "box",
                 "macs": ["AA:BB:CC:DD:EE:FF"]
-            }),
-        )
-        .await
-        .status(),
+            }))
+            .send()
+            .await
+            .status(),
         StatusCode::FORBIDDEN
     );
     // POST /api/wol/devices/{key}/shutdown on SSH device requires webterminal:write
     assert_eq!(
-        client
-            .post(format!(
-                "http://{addr_denied}/api/wol/devices/sshdev123456/shutdown"
-            ))
+        denied_client
+            .post("/api/wol/devices/sshdev123456/shutdown")
             .send()
             .await
-            .unwrap()
             .status(),
         StatusCode::FORBIDDEN
     );
-    srv_denied.abort();
 
     // Router with both wol:* and webterminal:* succeeds
     let full_ctx = RequestContext {
@@ -1111,28 +1463,19 @@ async fn ssh_scopes_required() {
         ])),
         ..Default::default()
     };
-    let (addr_ok, srv_ok) = spawn_router(module.router().layer(Extension(full_ctx))).await;
+    let ok_client = TestClient::new(module.router().layer(Extension(full_ctx)));
     assert_eq!(
-        client
-            .get(format!("http://{addr_ok}/api/wol/ssh-targets"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        ok_client.get("/api/wol/ssh-targets").send().await.status(),
         StatusCode::OK
     );
     assert_eq!(
-        client
-            .post(format!(
-                "http://{addr_ok}/api/wol/devices/sshdev123456/shutdown"
-            ))
+        ok_client
+            .post("/api/wol/devices/sshdev123456/shutdown")
             .send()
             .await
-            .unwrap()
             .status(),
         StatusCode::OK
     );
-    srv_ok.abort();
 }
 
 #[tokio::test]
@@ -1165,40 +1508,30 @@ async fn agent_public_routes_bypass_entry_not_ban_or_lan_only() {
         })
         .unwrap();
 
-    let client = reqwest::Client::new();
-
     // 1. entry_verified = false: management route blocked (403), public agent poll with valid token succeeds (200 noop), bad token gets 401.
     let no_entry = RequestContext {
         entry_verified: false,
         ..Default::default()
     };
-    let (addr1, s1) = spawn_router(module.router().layer(Extension(no_entry))).await;
+    let c1 = TestClient::new(module.router().layer(Extension(no_entry)));
     assert_eq!(
-        client
-            .get(format!("http://{addr1}/api/wol/devices"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        c1.get("/api/wol/devices").send().await.status(),
         StatusCode::FORBIDDEN
     );
-    let ok_poll = client
-        .post(format!("http://{addr1}/api/wol/public/agent/poll"))
+    let ok_poll = c1
+        .post("/api/wol/public/agent/poll")
         .header("Authorization", format!("Bearer {token}"))
         .send()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(ok_poll.status(), StatusCode::OK);
-    assert_eq!(ok_poll.text().await.unwrap(), "noop");
+    assert_eq!(ok_poll.text(), "noop");
 
-    let bad_poll = client
-        .post(format!("http://{addr1}/api/wol/public/agent/poll"))
+    let bad_poll = c1
+        .post("/api/wol/public/agent/poll")
         .header("Authorization", "Bearer wrong-token")
         .send()
-        .await
-        .unwrap();
+        .await;
     assert_eq!(bad_poll.status(), StatusCode::UNAUTHORIZED);
-    s1.abort();
 
     // 2. is_banned = true: even valid token on public agent route is rejected (403).
     let banned = RequestContext {
@@ -1206,18 +1539,15 @@ async fn agent_public_routes_bypass_entry_not_ban_or_lan_only() {
         entry_verified: false,
         ..Default::default()
     };
-    let (addr2, s2) = spawn_router(module.router().layer(Extension(banned))).await;
+    let c2 = TestClient::new(module.router().layer(Extension(banned)));
     assert_eq!(
-        client
-            .post(format!("http://{addr2}/api/wol/public/agent/poll"))
+        c2.post("/api/wol/public/agent/poll")
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .await
-            .unwrap()
             .status(),
         StatusCode::FORBIDDEN
     );
-    s2.abort();
 
     // 3. lan_only = true, is_lan = false: even valid token on public agent route is rejected (403).
     let wan_blocked = RequestContext {
@@ -1226,18 +1556,15 @@ async fn agent_public_routes_bypass_entry_not_ban_or_lan_only() {
         entry_verified: false,
         ..Default::default()
     };
-    let (addr3, s3) = spawn_router(module.router().layer(Extension(wan_blocked))).await;
+    let c3 = TestClient::new(module.router().layer(Extension(wan_blocked)));
     assert_eq!(
-        client
-            .post(format!("http://{addr3}/api/wol/public/agent/poll"))
+        c3.post("/api/wol/public/agent/poll")
             .header("Authorization", format!("Bearer {token}"))
             .send()
             .await
-            .unwrap()
             .status(),
         StatusCode::FORBIDDEN
     );
-    s3.abort();
 }
 
 #[tokio::test]

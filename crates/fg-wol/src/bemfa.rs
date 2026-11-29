@@ -464,6 +464,26 @@ pub fn build_default_tls_config() -> Result<Arc<rustls::ClientConfig>> {
     Ok(Arc::new(cfg))
 }
 
+/// Perform a TLS client handshake over any async stream and verify the server certificate.
+pub async fn handshake_tls_stream<S>(
+    host: &str,
+    stream: S,
+    tls_config: Arc<rustls::ClientConfig>,
+    connect_timeout: Duration,
+) -> Result<tokio_rustls::client::TlsStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| anyhow!("invalid TLS server name '{host}': {e}"))?;
+    let connector = TlsConnector::from(tls_config);
+    let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, stream))
+        .await
+        .context("TLS handshake timeout")?
+        .context("TLS handshake failed")?;
+    Ok(tls)
+}
+
 /// Connect over TCP + TLS to `(host, port)` and verify the server certificate.
 pub async fn connect_tls(
     host: &str,
@@ -471,18 +491,11 @@ pub async fn connect_tls(
     tls_config: Arc<rustls::ClientConfig>,
     connect_timeout: Duration,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|e| anyhow!("invalid TLS server name '{host}': {e}"))?;
     let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect((host, port)))
         .await
         .context("TCP connect timeout")?
         .context("TCP connect failed")?;
-    let connector = TlsConnector::from(tls_config);
-    let tls = tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
-        .await
-        .context("TLS handshake timeout")?
-        .context("TLS handshake failed")?;
-    Ok(tls)
+    handshake_tls_stream(host, tcp, tls_config, connect_timeout).await
 }
 
 /// Run a single MQTT 3.1.1 session over any async stream (TLS or in-memory `duplex`).
@@ -536,7 +549,7 @@ where
     let subscribed_topics: Vec<String> = topic_to_device.keys().cloned().collect();
     if !subscribed_topics.is_empty() {
         let sub_list: Vec<(String, u8)> =
-            subscribed_topics.iter().map(|t| (t.clone(), 0)).collect();
+            subscribed_topics.iter().map(|t| (t.clone(), 1)).collect();
         mqtt::write_packet(
             &mut stream,
             &mqtt::Packet::Subscribe {
@@ -570,12 +583,12 @@ where
     }
 
     let subscribed_at = Instant::now();
-    if let Some(ref st) = status {
-        if let Ok(mut guard) = st.write() {
-            guard.connected = true;
-            guard.last_error = None;
-            guard.subscribed_topics = subscribed_topics.clone();
-        }
+    if let Some(ref st) = status
+        && let Ok(mut guard) = st.write()
+    {
+        guard.connected = true;
+        guard.last_error = None;
+        guard.subscribed_topics = subscribed_topics.clone();
     }
 
     // Keep-alive: ping at 0.5× keepalive; disconnect if silent for 1.5× keepalive.
@@ -632,13 +645,12 @@ where
                         payload,
                         ..
                     } => {
-                        if qos == 1 {
-                            if let Some(pid) = packet_id {
+                        if qos == 1
+                            && let Some(pid) = packet_id {
                                 mqtt::write_packet(&mut stream, &mqtt::Packet::PubAck { packet_id: pid })
                                     .await
                                     .context("write MQTT PUBACK")?;
                             }
-                        }
 
                         // Ignore broker-replayed / retained messages during post-subscribe grace.
                         if subscribed_at.elapsed() < config.replay_grace {
@@ -658,8 +670,8 @@ where
                         };
 
                         let now = Instant::now();
-                        if let Some(&prev) = last_triggered.get(&device_key) {
-                            if now.duration_since(prev) < config.debounce {
+                        if let Some(&prev) = last_triggered.get(&device_key)
+                            && now.duration_since(prev) < config.debounce {
                                 tracing::debug!(
                                     device = %device_key,
                                     topic = %topic,
@@ -667,7 +679,6 @@ where
                                 );
                                 continue;
                             }
-                        }
                         last_triggered.insert(device_key.clone(), now);
 
                         match handler.handle(device_key.clone(), action).await {

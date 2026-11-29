@@ -95,7 +95,7 @@ pub fn parse_mac(raw: &str) -> Result<Mac, WakeError> {
     }
 
     let mut out = [0u8; 6];
-    for (idx, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (idx, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let pair =
             std::str::from_utf8(chunk).map_err(|_| WakeError::InvalidMac(raw.to_string()))?;
         out[idx] =
@@ -212,21 +212,40 @@ pub trait PacketSender: Send + Sync {
 }
 
 /// Real UDP broadcast sender using `socket2` with `SO_BROADCAST`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UdpBroadcastSender {
     ipv4: OnceCell<UdpSocket>,
     ipv6: OnceCell<UdpSocket>,
+    broadcast: bool,
+}
+
+impl Default for UdpBroadcastSender {
+    fn default() -> Self {
+        Self::new(true)
+    }
 }
 
 impl UdpBroadcastSender {
-    fn create_udp_socket(is_v6: bool) -> Result<UdpSocket, WakeError> {
+    fn new(broadcast: bool) -> Self {
+        Self {
+            ipv4: OnceCell::new(),
+            ipv6: OnceCell::new(),
+            broadcast,
+        }
+    }
+
+    pub(crate) fn unicast() -> Self {
+        Self::new(false)
+    }
+
+    fn create_udp_socket(&self, is_v6: bool) -> Result<UdpSocket, WakeError> {
         let domain = if is_v6 { Domain::IPV6 } else { Domain::IPV4 };
         let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
             .map_err(|e| WakeError::SendFailed(format!("create socket: {e}")))?;
         socket
             .set_nonblocking(true)
             .map_err(|e| WakeError::SendFailed(format!("set nonblocking: {e}")))?;
-        if !is_v6 {
+        if !is_v6 && self.broadcast {
             socket
                 .set_broadcast(true)
                 .map_err(|e| WakeError::SendFailed(format!("set SO_BROADCAST: {e}")))?;
@@ -255,7 +274,7 @@ impl PacketSender for UdpBroadcastSender {
             let ipv6 = target.is_ipv6();
             let socket = if ipv6 { &self.ipv6 } else { &self.ipv4 };
             let socket = socket
-                .get_or_try_init(|| async { Self::create_udp_socket(ipv6) })
+                .get_or_try_init(|| async { self.create_udp_socket(ipv6) })
                 .await?;
             let written = socket
                 .send_to(packet, target)

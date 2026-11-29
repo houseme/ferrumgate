@@ -1,13 +1,40 @@
 //! HTTP-based remote shutdown executor with auto method/JSON detection and 16 KiB caps.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 
+use crate::magic::BoxFuture;
 use crate::model::{Action, Device, HttpAction, ShutdownMode, limits};
 use crate::shutdown::{ShutdownError, ShutdownOutcome};
 use crate::validate::validate_http_action;
+
+/// Prepared outgoing HTTP request passed to an injectable `HttpTransportFn`.
+#[derive(Debug, Clone)]
+pub struct PreparedHttpRequest {
+    pub method: Method,
+    pub url: String,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+    pub insecure_skip_verify: bool,
+    pub timeout: Duration,
+}
+
+/// Raw HTTP response returned by an injectable `HttpTransportFn`.
+#[derive(Debug, Clone)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// Injectable HTTP transport function for deterministic in-memory tests.
+pub type HttpTransportFn = Arc<
+    dyn Fn(PreparedHttpRequest) -> BoxFuture<'static, Result<RawHttpResponse, ShutdownError>>
+        + Send
+        + Sync,
+>;
 
 /// Determine the effective HTTP method: POST when body is non-empty and method is auto/empty,
 /// otherwise GET.
@@ -56,22 +83,10 @@ pub fn build_headers(action: &HttpAction) -> Result<HeaderMap, ShutdownError> {
     Ok(headers)
 }
 
-pub async fn execute(
-    device: &Device,
-    action: Action,
-    timeout: Duration,
-) -> Result<ShutdownOutcome, ShutdownError> {
-    let http_action = device.shutdown_http.as_ref().ok_or_else(|| {
-        ShutdownError::NotConfigured("HTTP shutdown action is not configured".into())
-    })?;
-    execute_http_action(http_action, action, timeout).await
-}
-
-pub async fn execute_http_action(
+fn prepare_request(
     http_action: &HttpAction,
-    action: Action,
     timeout: Duration,
-) -> Result<ShutdownOutcome, ShutdownError> {
+) -> Result<PreparedHttpRequest, ShutdownError> {
     validate_http_action(http_action).map_err(|e| ShutdownError::HttpInvalid(e.to_string()))?;
 
     if http_action.body.len() > limits::HTTP_BODY_LIMIT {
@@ -84,18 +99,90 @@ pub async fn execute_http_action(
     let method = resolve_method(http_action)?;
     let headers = build_headers(http_action)?;
 
+    Ok(PreparedHttpRequest {
+        method,
+        url: http_action.url.clone(),
+        headers,
+        body: http_action.body.as_bytes().to_vec(),
+        insecure_skip_verify: http_action.insecure_skip_verify,
+        timeout,
+    })
+}
+
+fn finish_response(
+    status_code: u16,
+    raw_body: &[u8],
+    action: Action,
+) -> Result<ShutdownOutcome, ShutdownError> {
+    let capped = &raw_body[..raw_body.len().min(limits::HTTP_OUTPUT_LIMIT)];
+    let output = String::from_utf8_lossy(capped).into_owned();
+    if (200..300).contains(&status_code) {
+        Ok(ShutdownOutcome {
+            mode: ShutdownMode::Http,
+            action,
+            started: true,
+            status_code: Some(status_code),
+            output,
+        })
+    } else {
+        Err(ShutdownError::HttpFailed {
+            status: Some(status_code),
+            message: if output.is_empty() {
+                format!("HTTP {status_code}")
+            } else {
+                format!("HTTP {status_code}: {output}")
+            },
+        })
+    }
+}
+
+pub async fn execute(
+    device: &Device,
+    action: Action,
+    timeout: Duration,
+) -> Result<ShutdownOutcome, ShutdownError> {
+    let http_action = device.shutdown_http.as_ref().ok_or_else(|| {
+        ShutdownError::NotConfigured("HTTP shutdown action is not configured".into())
+    })?;
+    execute_http_action(http_action, action, timeout).await
+}
+
+/// Execute an HTTP shutdown action using an injectable `HttpTransportFn` with bounded timeout
+/// and 16 KiB response body truncation.
+pub async fn execute_http_action_with(
+    http_action: &HttpAction,
+    action: Action,
+    timeout: Duration,
+    transport: &HttpTransportFn,
+) -> Result<ShutdownOutcome, ShutdownError> {
+    let prepared = prepare_request(http_action, timeout)?;
+    let raw = tokio::time::timeout(timeout, transport(prepared))
+        .await
+        .map_err(|_| ShutdownError::Timeout)??;
+    finish_response(raw.status, &raw.body, action)
+}
+
+pub async fn execute_http_action(
+    http_action: &HttpAction,
+    action: Action,
+    timeout: Duration,
+) -> Result<ShutdownOutcome, ShutdownError> {
+    let prepared = prepare_request(http_action, timeout)?;
+
     let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(http_action.insecure_skip_verify)
-        .timeout(timeout)
+        .danger_accept_invalid_certs(prepared.insecure_skip_verify)
+        .timeout(prepared.timeout)
         .build()
         .map_err(|e| ShutdownError::HttpFailed {
             status: None,
             message: format!("failed to build HTTP client: {e}"),
         })?;
 
-    let mut req = client.request(method, &http_action.url).headers(headers);
-    if !http_action.body.is_empty() {
-        req = req.body(http_action.body.clone());
+    let mut req = client
+        .request(prepared.method, &prepared.url)
+        .headers(prepared.headers);
+    if !prepared.body.is_empty() {
+        req = req.body(prepared.body);
     }
 
     let mut resp = req.send().await.map_err(|e| ShutdownError::HttpFailed {
@@ -120,25 +207,7 @@ pub async fn execute_http_action(
         }
     }
 
-    let output = String::from_utf8_lossy(&buf).into_owned();
-    if status.is_success() {
-        Ok(ShutdownOutcome {
-            mode: ShutdownMode::Http,
-            action,
-            started: true,
-            status_code: Some(status.as_u16()),
-            output,
-        })
-    } else {
-        Err(ShutdownError::HttpFailed {
-            status: Some(status.as_u16()),
-            message: if output.is_empty() {
-                format!("HTTP {}", status.as_u16())
-            } else {
-                format!("HTTP {}: {}", status.as_u16(), output)
-            },
-        })
-    }
+    finish_response(status.as_u16(), &buf, action)
 }
 
 #[cfg(test)]

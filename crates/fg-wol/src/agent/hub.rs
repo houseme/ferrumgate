@@ -225,19 +225,19 @@ impl AgentHub {
             }
 
             // Enforce single-device token exclusivity.
-            if let Some(existing) = state.active_client_id.as_deref() {
-                if existing != client_id {
-                    let conflict = state.active_poller.is_some()
-                        || Self::within_grace(state.last_seen, now, self.config.online_grace);
-                    if conflict {
-                        tracing::warn!(
-                            device = %device,
-                            existing_client = %existing,
-                            incoming_client = %client_id,
-                            "rejected concurrent WoL agent connection using the same token"
-                        );
-                        return Err(PollError::DuplicateClient);
-                    }
+            if let Some(existing) = state.active_client_id.as_deref()
+                && existing != client_id
+            {
+                let conflict = state.active_poller.is_some()
+                    || Self::within_grace(state.last_seen, now, self.config.online_grace);
+                if conflict {
+                    tracing::warn!(
+                        device = %device,
+                        existing_client = %existing,
+                        incoming_client = %client_id,
+                        "rejected concurrent WoL agent connection using the same token"
+                    );
+                    return Err(PollError::DuplicateClient);
                 }
             }
 
@@ -252,10 +252,10 @@ impl AgentHub {
             // Check if a command was dispatched during the brief gap between polls.
             if let Some(pending) = state.pending_cmd.as_mut() {
                 if now > pending.expires_at {
-                    if let Some(expired) = state.pending_cmd.take() {
-                        if let Some(ack_tx) = expired.ack_tx {
-                            let _ = ack_tx.send(Err(SendError::AckTimeout));
-                        }
+                    if let Some(expired) = state.pending_cmd.take()
+                        && let Some(ack_tx) = expired.ack_tx
+                    {
+                        let _ = ack_tx.send(Err(SendError::AckTimeout));
                     }
                 } else if !pending.delivered {
                     pending.delivered = true;
@@ -282,7 +282,7 @@ impl AgentHub {
             armed: true,
         };
 
-        let result = match tokio::time::timeout(wait, rx).await {
+        match tokio::time::timeout(wait, rx).await {
             Ok(Ok(res)) => {
                 drop_guard.armed = false;
                 let mut guard = self.inner.lock().expect("agent hub mutex poisoned");
@@ -306,21 +306,18 @@ impl AgentHub {
             Ok(Err(_)) | Err(_) => {
                 drop_guard.armed = false;
                 let mut guard = self.inner.lock().expect("agent hub mutex poisoned");
-                if let Some(state) = guard.devices.get_mut(device) {
-                    if state
+                if let Some(state) = guard.devices.get_mut(device)
+                    && state
                         .active_poller
                         .as_ref()
                         .is_some_and(|p| p.poll_id == poll_id)
-                    {
-                        state.active_poller = None;
-                        state.last_seen = Some(self.clock.now());
-                    }
+                {
+                    state.active_poller = None;
+                    state.last_seen = Some(self.clock.now());
                 }
                 Ok(PollResult::Noop)
             }
-        };
-
-        result
+        }
     }
 
     /// Acknowledge a pending command. Returns `true` only if `cmd_id` matches the active
@@ -349,10 +346,10 @@ impl AgentHub {
         }
 
         if now > pending.expires_at {
-            if let Some(expired) = state.pending_cmd.take() {
-                if let Some(ack_tx) = expired.ack_tx {
-                    let _ = ack_tx.send(Err(SendError::AckTimeout));
-                }
+            if let Some(expired) = state.pending_cmd.take()
+                && let Some(ack_tx) = expired.ack_tx
+            {
+                let _ = ack_tx.send(Err(SendError::AckTimeout));
             }
             return false;
         }
@@ -382,10 +379,10 @@ impl AgentHub {
             // Purge expired pending command if any.
             if let Some(pending) = state.pending_cmd.as_ref() {
                 if now > pending.expires_at {
-                    if let Some(expired) = state.pending_cmd.take() {
-                        if let Some(ack_tx) = expired.ack_tx {
-                            let _ = ack_tx.send(Err(SendError::AckTimeout));
-                        }
+                    if let Some(expired) = state.pending_cmd.take()
+                        && let Some(ack_tx) = expired.ack_tx
+                    {
+                        let _ = ack_tx.send(Err(SendError::AckTimeout));
                     }
                 } else {
                     return Err(SendError::Busy);
@@ -440,10 +437,10 @@ impl AgentHub {
 
         if result.is_err() {
             let mut guard = self.inner.lock().expect("agent hub mutex poisoned");
-            if let Some(state) = guard.devices.get_mut(device) {
-                if state.pending_cmd.as_ref().is_some_and(|p| p.id == cmd_id) {
-                    state.pending_cmd = None;
-                }
+            if let Some(state) = guard.devices.get_mut(device)
+                && state.pending_cmd.as_ref().is_some_and(|p| p.id == cmd_id)
+            {
+                state.pending_cmd = None;
             }
         }
 
@@ -470,10 +467,10 @@ impl AgentHub {
         if let Some(poller) = state.active_poller.take() {
             let _ = poller.tx.send(Err(PollError::Revoked));
         }
-        if let Some(pending) = state.pending_cmd.take() {
-            if let Some(ack_tx) = pending.ack_tx {
-                let _ = ack_tx.send(Err(SendError::Revoked));
-            }
+        if let Some(pending) = state.pending_cmd.take()
+            && let Some(ack_tx) = pending.ack_tx
+        {
+            let _ = ack_tx.send(Err(SendError::Revoked));
         }
     }
 
@@ -538,16 +535,14 @@ impl Drop for PollDropGuard {
         if !self.armed {
             return;
         }
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(state) = guard.devices.get_mut(&self.device) {
-                if state
-                    .active_poller
-                    .as_ref()
-                    .is_some_and(|p| p.poll_id == self.poll_id)
-                {
-                    state.active_poller = None;
-                }
-            }
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(state) = guard.devices.get_mut(&self.device)
+            && state
+                .active_poller
+                .as_ref()
+                .is_some_and(|p| p.poll_id == self.poll_id)
+        {
+            state.active_poller = None;
         }
     }
 }

@@ -144,15 +144,15 @@ pub fn evaluate_access(
         ));
     }
 
-    if let Some(required) = required_scopes(method, path, target_shutdown_mode) {
-        if let Some(ref granted) = ctx.scopes {
-            for scope in required {
-                if !granted.contains(*scope) {
-                    return Err(ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        format!("missing required scope: {scope}"),
-                    ));
-                }
+    if let Some(required) = required_scopes(method, path, target_shutdown_mode)
+        && let Some(ref granted) = ctx.scopes
+    {
+        for scope in required {
+            if !granted.contains(*scope) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    format!("missing required scope: {scope}"),
+                ));
             }
         }
     }
@@ -369,10 +369,11 @@ struct BatchCountResp {
 fn query_param<'a>(uri: &'a Uri, key: &str) -> Option<&'a str> {
     let query = uri.query()?;
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key && !v.is_empty() {
-                return Some(v);
-            }
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+            && !v.is_empty()
+        {
+            return Some(v);
         }
     }
     None
@@ -752,10 +753,10 @@ async fn reorder_devices(
     let mut ordered = Vec::with_capacity(by_key.len());
     let mut seen = HashSet::new();
     for k in &req.keys {
-        if seen.insert(k.clone()) {
-            if let Some(dev) = by_key.remove(k) {
-                ordered.push(dev);
-            }
+        if seen.insert(k.clone())
+            && let Some(dev) = by_key.remove(k)
+        {
+            ordered.push(dev);
         }
     }
     // Append any devices not mentioned in `keys` in deterministic key order.

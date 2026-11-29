@@ -9,11 +9,14 @@
 pub mod agent;
 pub mod bemfa;
 pub mod magic;
+mod managed;
 pub mod model;
 pub mod online;
 pub mod routes;
 pub mod shutdown;
 pub mod validate;
+
+pub use managed::{ManagedDevice, ManagedWakeError, ManagedWol};
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
@@ -23,6 +26,7 @@ use anyhow::{Context, Result, anyhow};
 use arc_swap::ArcSwap;
 use axum::Router;
 use fg_config::{ConfigStore, Loaded};
+use fg_net as _;
 use tokio::sync::{Mutex, watch};
 
 use crate::agent::hub::AgentHub;
@@ -35,7 +39,7 @@ use crate::model::{
     Action, BemfaStatus, CONFIG_NAME, DeviceStatus, FileConfig, ShutdownMode, constant_time_eq,
     generate_agent_token, generate_key, limits,
 };
-use crate::online::check_device_status;
+use crate::online::{TcpProbeFn, check_device_status_with_prober, default_tcp_prober};
 use crate::routes::ApiError;
 use crate::shutdown::ssh::{ListSshTargetsFn, SshExecFn};
 use crate::shutdown::{ShutdownManager, ShutdownOutcome};
@@ -49,6 +53,8 @@ pub struct Deps {
     pub list_ssh_targets: Option<ListSshTargetsFn>,
     /// UDP magic packet sender (defaults to real `SO_BROADCAST` UDP sockets).
     pub packet_sender: Arc<dyn PacketSender>,
+    /// TCP reachability prober (defaults to real `tokio::net::TcpStream::connect`).
+    pub tcp_prober: TcpProbeFn,
     /// Bemfa MQTT client settings.
     pub bemfa_config: BemfaClientConfig,
     /// Optional custom TLS config for Bemfa MQTT (defaults to `webpki-roots`).
@@ -67,6 +73,7 @@ impl Default for Deps {
             ssh_exec: None,
             list_ssh_targets: None,
             packet_sender: default_sender(),
+            tcp_prober: default_tcp_prober(),
             bemfa_config: BemfaClientConfig::default(),
             bemfa_tls_config: None,
             online_probe_timeout: limits::ONLINE_PROBE_TIMEOUT,
@@ -206,7 +213,13 @@ impl WolState {
             .cloned()
             .ok_or_else(|| ApiError::not_found(format!("device '{key}' not found")))?;
 
-        Ok(check_device_status(&dev, &self.hub, self.deps.online_probe_timeout).await)
+        Ok(check_device_status_with_prober(
+            &dev,
+            &self.hub,
+            self.deps.online_probe_timeout,
+            &self.deps.tcp_prober,
+        )
+        .await)
     }
 
     /// Check online status for all configured devices.
@@ -214,7 +227,13 @@ impl WolState {
         let cfg = self.snapshot();
         let mut out = BTreeMap::new();
         for dev in &cfg.devices {
-            let st = check_device_status(dev, &self.hub, self.deps.online_probe_timeout).await;
+            let st = check_device_status_with_prober(
+                dev,
+                &self.hub,
+                self.deps.online_probe_timeout,
+                &self.deps.tcp_prober,
+            )
+            .await;
             out.insert(dev.key.clone(), st);
         }
         out

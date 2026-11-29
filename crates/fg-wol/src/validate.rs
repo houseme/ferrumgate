@@ -340,18 +340,17 @@ pub fn validate_file_config(cfg: &FileConfig) -> Result<(), ValidationError> {
                 format!("duplicate device key: {}", device.key),
             ));
         }
-        if !device.bemfa_topic.is_empty() {
-            if let Some(prev_name) =
+        if !device.bemfa_topic.is_empty()
+            && let Some(prev_name) =
                 topics.insert(device.bemfa_topic.as_str(), device.name.as_str())
-            {
-                return Err(ValidationError::new(
-                    format!("devices[{idx}].bemfaTopic"),
-                    format!(
-                        "bemfaTopic '{}' is already used by device '{}'",
-                        device.bemfa_topic, prev_name
-                    ),
-                ));
-            }
+        {
+            return Err(ValidationError::new(
+                format!("devices[{idx}].bemfaTopic"),
+                format!(
+                    "bemfaTopic '{}' is already used by device '{}'",
+                    device.bemfa_topic, prev_name
+                ),
+            ));
         }
     }
     Ok(())
