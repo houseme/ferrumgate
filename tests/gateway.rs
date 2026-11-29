@@ -20,6 +20,9 @@ mod logging;
 mod metrics;
 #[path = "gateway/modules.rs"]
 mod modules;
+#[cfg(unix)]
+#[path = "gateway/nginx_import.rs"]
+mod nginx_import;
 #[path = "gateway/site.rs"]
 mod site;
 #[path = "gateway/tcp.rs"]
@@ -30,3 +33,9 @@ mod tls;
 mod udp;
 #[path = "gateway/websocket.rs"]
 mod websocket;
+#[cfg(unix)]
+#[path = "gateway/wp27_error_pages.rs"]
+mod wp27_error_pages;
+#[cfg(unix)]
+#[path = "gateway/wp29_panel.rs"]
+mod wp29_panel;

@@ -21,6 +21,105 @@ use super::common::{
     DEADLINE, Origin, config, connect, full, get, http_client, request, route, send, serve_http,
 };
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_run_starts_management_on_first_boot_and_drains() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let default = directory.path().join("data");
+    let from_env = directory.path().join("from-env");
+    let explicit = directory.path().join("explicit");
+    let apply = directory.path().join("apply");
+    std::fs::create_dir(&apply)?;
+    std::fs::write(
+        apply.join("ferrumgate.json"),
+        r#"{"disableLogPersist":true}"#,
+    )?;
+
+    for (subcommand, environment, explicit_dir, expected) in [
+        (false, None, false, &default),
+        (true, Some(&from_env), false, &from_env),
+        (true, Some(&from_env), true, &explicit),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+        command.current_dir(directory.path());
+        command.env_remove("FERRUMGATE_CONFIG_DIR");
+        command.env_remove("FERRUMGATE_APPLY_DIR");
+        command.env_remove("FERRUMGATE_LOG_LEVEL");
+        command.env("FERRUMGATE_INITIAL_PASSWORD", "directory-startup-fixture");
+        if subcommand {
+            command.arg("run");
+        }
+        if let Some(environment) = environment {
+            command.env("FERRUMGATE_CONFIG_DIR", environment);
+        }
+        if explicit_dir {
+            command.env("FERRUMGATE_APPLY_DIR", directory.path().join("missing"));
+            command.args(["-c", "explicit"]);
+            command.arg("--apply").arg(&apply);
+        }
+        let mut child = command
+            .args(["--admin-listen", "127.0.0.1:0"])
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut lines = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+        let gateway = timeout(DEADLINE, async {
+            while let Some(line) = lines.next_line().await? {
+                if line.contains("gateway ready") {
+                    return Ok::<_, anyhow::Error>(line);
+                }
+            }
+            anyhow::bail!("gateway exited before readiness")
+        })
+        .await??;
+        assert!(gateway.contains("http=false"));
+        let address = wait_listener(&mut lines, "management ready").await?;
+        assert!(expected.join("account.json").is_file());
+        assert_eq!(expected.join("ferrumgate.json").is_file(), explicit_dir);
+        let mut client = http_client(connect(address).await?).await?;
+        let mut login = request(
+            Method::POST,
+            "/api/login",
+            "localhost",
+            full(json!({"username":"admin","password":"directory-startup-fixture"}).to_string()),
+        );
+        login
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse()?);
+        let response = send(&mut client, login).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
+        drop(client);
+
+        let pid = child.id().context("gateway PID")?.to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .await?
+                .success()
+        );
+        assert!(timeout(DEADLINE, child.wait()).await??.success());
+        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    }
+
+    let result = timeout(
+        DEADLINE,
+        Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["check", "--dir"])
+            .arg(&default)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn management_delivers_the_initial_password_when_legacy_migration_fails() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -454,7 +553,16 @@ async fn management_applies_settings_live_and_restarts_with_saved_listener_and_m
     req.headers_mut().insert(header::COOKIE, cookie.parse()?);
     let session = send(&mut client, req).await?;
     let session: Value = serde_json::from_slice(&session.into_body().collect().await?.to_bytes())?;
-    assert_eq!(session["disabledModules"], json!(["webservice"]));
+    let disabled = &[
+        "webservice",
+        #[cfg(feature = "mod-cron")]
+        "cron",
+        #[cfg(feature = "mod-notify")]
+        "notify",
+        #[cfg(feature = "mod-perf")]
+        "perf",
+    ];
+    assert_eq!(session["disabledModules"], json!(disabled));
     let fresh = send(&mut client, login(password)).await?;
     assert_eq!(fresh.status(), StatusCode::OK);
     let max_age = fresh.headers()[header::SET_COOKIE]
@@ -857,6 +965,180 @@ async fn stop_management(child: &mut Child) -> Result<()> {
     );
     assert!(timeout(DEADLINE, child.wait()).await??.success());
     Ok(())
+}
+
+#[cfg(any(
+    all(unix, feature = "mod-notify"),
+    all(feature = "mod-perf", any(target_os = "linux", target_os = "macos"))
+))]
+async fn start_optional_module_fixture(
+    directory: &std::path::Path,
+) -> Result<(Child, Lines<BufReader<ChildStderr>>, SocketAddr)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(directory)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_DEMO")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+    let address = wait_listener(&mut lines, "management ready").await?;
+    Ok((child, lines, address))
+}
+
+#[cfg(all(feature = "mod-perf", any(target_os = "linux", target_os = "macos")))]
+#[tokio::test]
+async fn performance_module_is_opt_in_and_reports_actual_process_memory() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    fg_auth::AccountManager::open(store.clone(), Some("Fixture-perf$123"))?;
+    let tokens = fg_auth::token::TokenManager::open(
+        store.clone(),
+        ["perf".into()],
+        std::time::Instant::now(),
+    )?;
+    let (_, token) = tokens.create(
+        fg_auth::token::TokenInput {
+            name: "performance-reader".into(),
+            scopes: vec!["perf:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+    let overview = || -> Result<_> {
+        let mut req = request(Method::GET, "/api/perf/overview", "localhost", full(""));
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        Ok(req)
+    };
+
+    for enabled in [false, true] {
+        if enabled {
+            store.save("perf", &json!({}))?;
+        }
+        let (mut child, _lines, address) = start_optional_module_fixture(directory.path()).await?;
+        let mut client = http_client(connect(address).await?).await?;
+        if enabled {
+            timeout(std::time::Duration::from_secs(8), async {
+                loop {
+                    let response = send(&mut client, overview()?).await?;
+                    assert_eq!(response.status(), StatusCode::OK);
+                    let payload: Value =
+                        serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+                    assert_eq!(payload["step"], 5);
+                    let points = payload["series"]["procRss"]["points"]
+                        .as_array()
+                        .context("process RSS series")?;
+                    if points
+                        .iter()
+                        .any(|point| point["value"].as_f64().is_some_and(|value| value > 0.0))
+                    {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            })
+            .await??;
+        } else {
+            assert_eq!(
+                send(&mut client, overview()?).await?.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        drop(client);
+        stop_management(&mut child).await?;
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, feature = "mod-notify"))]
+#[tokio::test]
+async fn notification_module_protects_channels_and_delivers_to_a_loopback_receiver() -> Result<()> {
+    let (sent, mut received) = tokio::sync::mpsc::channel(1);
+    let origin = Origin::spawn(move |stream| {
+        let sent = sent.clone();
+        async move {
+            serve_http(stream, move |request| {
+                let sent = sent.clone();
+                async move {
+                    assert_eq!(request.method(), Method::POST);
+                    assert_eq!(request.uri().path(), "/fixture-delivery");
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    sent.send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                        .await
+                        .unwrap();
+                    super::common::response("ok")
+                }
+            })
+            .await
+        }
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    fg_auth::AccountManager::open(store.clone(), Some("Fixture-notify$123"))?;
+    let tokens = fg_auth::token::TokenManager::open(
+        store.clone(),
+        ["notify".into()],
+        std::time::Instant::now(),
+    )?;
+    let create_token = |name: &str, scope: &str| {
+        tokens.create(
+            fg_auth::token::TokenInput {
+                name: name.into(),
+                scopes: vec![scope.into()],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+    };
+    let (_, reader) = create_token("notification-reader", "notify:read")?;
+    let (_, writer) = create_token("notification-writer", "notify:write")?;
+    drop(tokens);
+    store.save(
+        "notify",
+        &json!({"channels":[{
+            "key":"012345abcdef", "name":"loopback", "enable":true, "kind":"webhook",
+            "proxy":"direct", "config":{"url":format!("http://{}/fixture-delivery", origin.addr)}
+        }]}),
+    )?;
+    let (mut child, _lines, address) = start_optional_module_fixture(directory.path()).await?;
+    let mut client = http_client(connect(address).await?).await?;
+    let channels = "/api/notify/channels";
+    let mut list = request(Method::GET, channels, "localhost", full(""));
+    list.headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {writer}").parse()?);
+    let listed = send(&mut client, list).await?;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let channels: Value = serde_json::from_slice(&listed.into_body().collect().await?.to_bytes())?;
+    assert_eq!(channels[0]["config"]["url"], "********");
+
+    let path = "/api/notify/channels/012345abcdef/test";
+    for (token, expected) in [(&reader, StatusCode::FORBIDDEN), (&writer, StatusCode::OK)] {
+        let mut trigger = request(Method::POST, path, "localhost", full(""));
+        trigger
+            .headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        let response = send(&mut client, trigger).await?;
+        assert_eq!(response.status(), expected);
+        response.into_body().collect().await?;
+    }
+    assert_eq!(
+        timeout(DEADLINE, received.recv()).await?.unwrap()["kind"],
+        "notify.test"
+    );
+    assert!(received.try_recv().is_err());
+    drop(client);
+    stop_management(&mut child).await
 }
 
 #[tokio::test]

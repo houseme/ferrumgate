@@ -384,8 +384,22 @@ impl Gateway {
         let serve_path = if serves_directory {
             dir.path().to_path_buf()
         } else {
-            legacy.clone()
+            legacy
         };
+        Self::spawn_config(dir, &serve_path, args).await
+    }
+
+    #[cfg(unix)]
+    pub async fn spawn_directory(dir: TempDir) -> Result<Self> {
+        let path = dir.path().to_path_buf();
+        Self::spawn_config(dir, &path, &[]).await
+    }
+
+    async fn spawn_config(
+        dir: TempDir,
+        serve_path: &Path,
+        args: &[&std::ffi::OsStr],
+    ) -> Result<Self> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
             .args(["serve", "--log-level", "info", "--config"])
             .arg(serve_path)

@@ -1222,6 +1222,7 @@ dependencies = [
  "fg-notify",
  "fg-perf",
  "fg-protoroute",
+ "fg-service",
  "fg-smb",
  "fg-storage",
  "fg-stun",

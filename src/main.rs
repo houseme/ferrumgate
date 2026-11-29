@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod bootstrap;
+#[cfg(feature = "mod-cron")]
+mod cron;
 mod ctl;
 mod listen;
 mod logging;
@@ -10,9 +12,11 @@ use ferrumgate::migrate_toml;
 mod offline;
 mod publicip;
 mod restart;
+mod service;
 
 use std::{
     io::{self, Write},
+    net::SocketAddr,
     path::PathBuf,
 };
 
@@ -20,10 +24,36 @@ use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "fgate", version, about = "FerrumGate reverse proxy")]
+#[command(
+    name = "fgate",
+    version,
+    about = "FerrumGate reverse proxy",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    #[command(flatten)]
+    run: RunOptions,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
+}
+
+#[derive(Args)]
+struct RunOptions {
+    /// Configuration directory (FERRUMGATE_CONFIG_DIR or ./data by default).
+    #[arg(short = 'c', long)]
+    config_dir: Option<PathBuf>,
+    /// Override the loopback management listener.
+    #[arg(long, alias = "listen")]
+    admin_listen: Option<SocketAddr>,
+    /// External management origin for Passkey and OAuth callbacks.
+    #[arg(long)]
+    admin_origin: Option<fg_auth::passkey::Url>,
+    /// Apply declarative configuration (defaults to FERRUMGATE_APPLY_DIR).
+    #[arg(long)]
+    apply: Option<PathBuf>,
+    /// Override the runtime log level.
+    #[arg(long)]
+    log_level: Option<tracing::Level>,
 }
 
 #[derive(Subcommand)]
@@ -32,8 +62,18 @@ enum Command {
     ApiDocs { directory: PathBuf },
     /// Validate and compile the configuration without opening listeners.
     Check {
+        #[arg(long, required_unless_present = "dir", conflicts_with = "dir")]
+        config: Option<PathBuf>,
+        /// Validate a configuration directory.
         #[arg(long)]
-        config: PathBuf,
+        dir: Option<PathBuf>,
+    },
+    /// Run the gateway and management API from a configuration directory.
+    Run(RunOptions),
+    /// Manage the system service.
+    Service {
+        #[command(flatten)]
+        args: service::ServiceArgs,
     },
     /// Convert a legacy TOML configuration into the new configuration
     /// directory (webservice.json + ssl.json + portforward.json).
@@ -202,11 +242,22 @@ struct McpArgs {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    match Cli::parse().command {
+    let Cli { run, command } = Cli::parse();
+    match command.unwrap_or(Command::Run(run)) {
         Command::ApiDocs { directory } => {
             fg_admin::ApiRouter::default().finish().export(&directory)
         }
-        Command::Check { config } => {
+        Command::Check { config, dir } => {
+            if let Some(dir) = &dir {
+                ensure!(
+                    dir.is_dir(),
+                    "{} is not a configuration directory",
+                    dir.display()
+                );
+            }
+            let config = config
+                .or(dir)
+                .ok_or_else(|| anyhow::anyhow!("missing configuration path"))?;
             fg_gateway::check_config(&config).await?;
             println!("configuration is valid");
             Ok(())
@@ -383,19 +434,47 @@ async fn main() -> Result<()> {
             log_level,
             log_dir,
             admin,
-        } => {
-            let admin = *admin;
-            let logs = logging::RuntimeLogs::start(log_level, log_dir, admin.enabled())?;
-            let outcome = bootstrap::serve(config, admin, &logs).await;
-            logs.shutdown().await;
-            match outcome? {
-                bootstrap::Outcome::Exit => Ok(()),
-                bootstrap::Outcome::Restart => restart::exec_self(
-                    std::env::current_exe()?,
-                    std::env::args_os().skip(1).collect(),
-                ),
-            }
+        } => serve(config, log_level, log_dir, *admin).await,
+        Command::Run(options) => {
+            let directory = options
+                .config_dir
+                .or_else(|| std::env::var_os("FERRUMGATE_CONFIG_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("./data"));
+            ensure!(
+                !directory.as_os_str().is_empty(),
+                "configuration directory is empty"
+            );
+            let directory = std::path::absolute(directory)?;
+            let apply_dir = options
+                .apply
+                .or_else(|| std::env::var_os("FERRUMGATE_APPLY_DIR").map(PathBuf::from));
+            let admin = bootstrap::AdminOptions::for_directory(
+                directory.clone(),
+                options.admin_listen,
+                options.admin_origin,
+                apply_dir,
+            );
+            serve(directory, options.log_level, None, admin).await
         }
+        Command::Service { args } => service::run(args),
+    }
+}
+
+async fn serve(
+    config: PathBuf,
+    log_level: Option<tracing::Level>,
+    log_dir: Option<PathBuf>,
+    admin: bootstrap::AdminOptions,
+) -> Result<()> {
+    let logs = logging::RuntimeLogs::start(log_level, log_dir, admin.enabled())?;
+    let outcome = bootstrap::serve(config, admin, &logs).await;
+    logs.shutdown().await;
+    match outcome? {
+        bootstrap::Outcome::Exit => Ok(()),
+        bootstrap::Outcome::Restart => restart::exec_self(
+            std::env::current_exe()?,
+            std::env::args_os().skip(1).collect(),
+        ),
     }
 }
 

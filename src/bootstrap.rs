@@ -36,6 +36,13 @@ use tokio::{
 
 use crate::logging::RuntimeLogs;
 
+mod cert_admin;
+mod nginx_import;
+#[cfg(feature = "mod-notify")]
+mod notify;
+mod portforward_admin;
+mod web_admin;
+
 /// How `bootstrap::serve` finished: a normal drain or a restart request.
 pub enum Outcome {
     Exit,
@@ -60,7 +67,89 @@ impl RestartTrigger {
 /// Names that never get history snapshots: credential and runtime state.
 const HISTORY_SKIP: [&str; 3] = ["account", "tokens", "login-ips"];
 
-#[derive(Args)]
+const MANAGEMENT_REGISTRY: fg_core::registry::Registry = fg_core::registry::Registry::new(&[
+    "portforward",
+    "ssl",
+    "webservice",
+    #[cfg(feature = "mod-cron")]
+    "cron",
+    #[cfg(feature = "mod-notify")]
+    "notify",
+    #[cfg(feature = "mod-perf")]
+    "perf",
+]);
+
+struct ManagementModules {
+    #[cfg(feature = "mod-cron")]
+    cron: Option<fg_cron::Module>,
+    #[cfg(feature = "mod-notify")]
+    notify: Option<fg_notify::Module>,
+    #[cfg(feature = "mod-perf")]
+    perf: Option<fg_perf::Module>,
+}
+
+impl ManagementModules {
+    fn enabled(&self, gateway: &fg_core::registry::Enabled) -> fg_core::registry::Enabled {
+        let disabled: Vec<_> = [
+            ("portforward", gateway.contains("portforward")),
+            ("ssl", gateway.contains("ssl")),
+            ("webservice", gateway.contains("webservice")),
+            #[cfg(feature = "mod-cron")]
+            ("cron", self.cron.is_some()),
+            #[cfg(feature = "mod-notify")]
+            ("notify", self.notify.is_some()),
+            #[cfg(feature = "mod-perf")]
+            ("perf", self.perf.is_some()),
+        ]
+        .into_iter()
+        .filter(|(_, enabled)| !enabled)
+        .map(|(id, _)| id.to_owned())
+        .collect();
+        MANAGEMENT_REGISTRY.resolve_enabled(&disabled, false)
+    }
+
+    fn mount(&self, router: ApiRouter) -> ApiRouter {
+        #[cfg(feature = "mod-cron")]
+        let router = match &self.cron {
+            Some(module) => module.mount_admin(router),
+            None => router,
+        };
+        #[cfg(feature = "mod-notify")]
+        let router = match &self.notify {
+            Some(module) => module.mount_admin(router),
+            None => router,
+        };
+        #[cfg(feature = "mod-perf")]
+        let router = match &self.perf {
+            Some(module) => module.mount_admin(router),
+            None => router,
+        };
+        router
+    }
+
+    async fn run(self, drain: watch::Receiver<bool>) -> Result<()> {
+        let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
+        #[cfg(feature = "mod-cron")]
+        if let Some(module) = self.cron {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-notify")]
+        if let Some(module) = self.notify {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-perf")]
+        if let Some(module) = self.perf {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        drop(drain);
+        while let Some(result) = tasks.join_next().await {
+            result.context("join management module")??;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Args, Default)]
 pub struct AdminOptions {
     /// Enable the management service on a loopback address.
     #[arg(long, requires = "admin_dir")]
@@ -90,6 +179,21 @@ pub struct AdminOptions {
 }
 
 impl AdminOptions {
+    pub(crate) fn for_directory(
+        directory: PathBuf,
+        admin_listen: Option<SocketAddr>,
+        admin_origin: Option<Url>,
+        apply_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            admin_dir: Some(directory),
+            admin_listen,
+            admin_origin,
+            apply_dir,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         self.admin_dir.is_some()
     }
@@ -117,7 +221,8 @@ pub async fn serve(
     let origin = options.admin_origin.clone();
     let setup_events = events.clone();
     let apply_dir = options.apply_dir.take();
-    let (accounts, tokens, settings, store) = tokio::task::spawn_blocking(move || {
+    let data_config = config.clone();
+    let (accounts, tokens, settings, store, shared_config_dir, modules) = tokio::task::spawn_blocking(move || {
         let store = ConfigStore::open(&directory)?;
         // Snapshot every configuration change except credential and
         // runtime state, so offline rollback requests have versions to use.
@@ -178,19 +283,36 @@ pub async fn serve(
         if let Some(password) = generated {
             eprintln!("Initial administrator password: {password}");
         }
-        let manager = manager.with_login_events(setup_events);
+        let manager = manager.with_login_events(setup_events.clone());
         manager.apply_pending_reset()?;
         let tokens = TokenManager::open(store.clone(), [], Instant::now())?;
         if tokens.migrate_legacy_settings("ferrumgate", time::OffsetDateTime::now_utc())? {
             tracing::info!(target: "fg_core::auth", "legacy API token migrated");
         }
         let settings =
-            SettingsState::open_with_origin(store.clone(), fg_gateway::REGISTRY, origin)?;
+            SettingsState::open_with_origin(store.clone(), MANAGEMENT_REGISTRY, origin)?;
+        let shared_config_dir = data_config.canonicalize().is_ok_and(|path| path == store.dir());
+        let modules = ManagementModules {
+            #[cfg(feature = "mod-cron")]
+            cron: crate::cron::prepare(store.clone(), &settings).context("prepare Cron")?,
+            #[cfg(feature = "mod-notify")]
+            notify: notify::prepare(store.clone(), setup_events.clone(), &settings)
+                .context("prepare notifications")?,
+            #[cfg(feature = "mod-perf")]
+            perf: if settings.snapshot().disabled_modules.iter().any(|id| id == "perf") {
+                None
+            } else {
+                fg_perf::Module::configured(store.clone(), setup_events)
+                    .context("prepare performance monitoring")?
+            },
+        };
         Ok::<_, anyhow::Error>((
             Arc::new(manager),
             Arc::new(tokens),
             Arc::new(settings),
             store,
+            shared_config_dir,
+            modules,
         ))
     })
     .await??;
@@ -235,6 +357,8 @@ pub async fn serve(
                 tokens: tokens.clone(),
                 settings,
                 store,
+                shared_config_dir,
+                modules,
                 events,
                 restart,
                 process_start,
@@ -277,6 +401,8 @@ struct ManagementService {
     tokens: Arc<TokenManager>,
     settings: Arc<SettingsState>,
     store: Arc<ConfigStore>,
+    shared_config_dir: bool,
+    modules: ManagementModules,
     events: EventBus,
     restart: RestartTrigger,
     process_start: std::time::SystemTime,
@@ -291,6 +417,8 @@ impl ManagementService {
             tokens,
             settings,
             store,
+            shared_config_dir,
+            modules,
             events,
             restart,
             process_start,
@@ -322,9 +450,10 @@ impl ManagementService {
                 });
             }));
         }
-        let modules = Arc::new((ready.registry, ready.enabled.clone()));
+        let enabled = modules.enabled(&ready.enabled);
+        let module_status = Arc::new((MANAGEMENT_REGISTRY, enabled.clone()));
         let router = ApiRouter::default()
-            .with_modules(ready.registry, ready.enabled)
+            .with_modules(MANAGEMENT_REGISTRY, enabled)
             .with_token_authentication(tokens.clone())
             .with_audit(audit.clone());
         let origin = options.admin_origin.as_ref();
@@ -378,6 +507,15 @@ impl ManagementService {
                     }
                 },
             );
+        let router = if shared_config_dir {
+            let router = nginx_import::mount(router, store.clone());
+            let router = web_admin::mount(router, store.clone());
+            let router = portforward_admin::mount(router, store.clone());
+            cert_admin::mount(router, store.clone())
+        } else {
+            router
+        };
+        let router = modules.mount(router);
         let settings_snapshot = started.clone();
         let hold = Arc::new(fg_core::apply_hold::ApplyHold::new());
         let hops = Arc::new(fg_core::access_path::HopRegistry::default());
@@ -418,7 +556,7 @@ impl ManagementService {
         };
         let admin = fg_admin::SystemRoutes {
             config_dir: directory.clone(),
-            modules,
+            modules: module_status,
             started_at: process_start,
             settings: settings_snapshot,
             public_ip: crate::publicip::lookup()?,
@@ -583,6 +721,7 @@ impl ManagementService {
         };
         tracing::info!(listen = %listener.local_addr()?, "management ready");
         let drain = ready.drain;
+        let run_modules = modules.run(drain.clone());
         // The gateway socket needs no accept-time filtering: it is a
         // root-group-only Unix socket behind an already-authenticated
         // gateway. It drains with the same signal as the TCP loop.
@@ -613,13 +752,16 @@ impl ManagementService {
             },
             drain,
         );
-        tokio::pin!(server);
-        let served = tokio::select! {
-            result = &mut server => result.context("serve management"),
-            () = maintenance => server.await.context("drain management"),
-            () = runtime => server.await.context("serve management after settings watcher closed"),
-            () = third_login.run() => server.await.context("serve management after OAuth settings watcher closed"),
+        let serve = async {
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => result.context("serve management"),
+                () = maintenance => server.await.context("drain management"),
+                () = runtime => server.await.context("serve management after settings watcher closed"),
+                () = third_login.run() => server.await.context("serve management after OAuth settings watcher closed"),
+            }
         };
+        let served = tokio::try_join!(serve, run_modules).map(|((), ())| ());
         if let Some(task) = gateway_task {
             task.abort();
         }

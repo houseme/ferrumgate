@@ -98,7 +98,7 @@ async fn spawn_access(
     shape: impl FnOnce(&mut AccessDecision, &mut Vec<PathRule>),
     backend: SocketAddr,
 ) -> Result<SocketAddr> {
-    let mut site = Site {
+    let site = Site {
         key: "acc".to_owned(),
         enable: true,
         domains: vec![domain.to_owned()],
