@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod args;
+mod inventory;
 pub mod model;
 pub mod routes;
 pub mod runtime;
@@ -36,6 +37,7 @@ use anyhow::Result;
 use fg_config::{ConfigStore, Loaded};
 use tokio::sync::{RwLock, watch};
 
+pub use inventory::EasyTierInventory;
 pub use model::{ExitNodeRole, ExtraEnv, FileConfig, Instance, ProgramSettings, VipMode};
 pub use routes::{PersistFn, RoutesState, mount};
 pub use runtime::{Deps, InstanceSnapshot, Runtime};

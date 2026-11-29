@@ -49,11 +49,21 @@ impl Enabled {
 #[derive(Clone, Copy)]
 pub struct Registry {
     built: &'static [&'static str],
+    inventory_only: &'static [&'static str],
 }
 
 impl Registry {
     pub const fn new(built: &'static [&'static str]) -> Self {
-        Self { built }
+        Self {
+            built,
+            inventory_only: &[],
+        }
+    }
+
+    /// Records modules with management inventory only, which cannot satisfy a runtime dependency.
+    pub const fn with_inventory_only(mut self, modules: &'static [&'static str]) -> Self {
+        self.inventory_only = modules;
+        self
     }
 
     pub fn absent(&self) -> impl Iterator<Item = &'static ModuleInfo> {
@@ -80,7 +90,9 @@ impl Registry {
             .find(|module| module.id == id && self.built.contains(&module.id))
             .into_iter()
             .flat_map(|module| module.requires.iter().copied())
-            .filter(|dependency| self.built.contains(dependency))
+            .filter(|dependency| {
+                self.built.contains(dependency) && !self.inventory_only.contains(dependency)
+            })
     }
 
     pub fn resolve_enabled(&self, disabled: &[String], https_listen: bool) -> Enabled {
@@ -92,7 +104,7 @@ impl Registry {
                 if ids.contains(&id) {
                     continue;
                 }
-                let by = required_by(id, &ids, https_listen);
+                let by = self.required_by(id, &ids, https_listen);
                 if !by.is_empty() {
                     ids.push(id);
                     restored.push(Required { id, by });
@@ -112,7 +124,7 @@ impl Registry {
                 "unknown module in disabled list"
             );
             if self.built.contains(&id.as_str()) {
-                let by = required_by(id, &enabled, https_listen);
+                let by = self.required_by(id, &enabled, https_listen);
                 if !by.is_empty() {
                     bail!("cannot disable module {id}: required by {}", by.join(", "));
                 }
@@ -136,18 +148,20 @@ impl Registry {
             .filter(|id| !disabled.iter().any(|off| off == id))
             .collect()
     }
-}
-
-fn required_by(id: &str, enabled: &[&str], https_listen: bool) -> Vec<&'static str> {
-    let mut by: Vec<_> = CATALOG
-        .iter()
-        .filter(|module| enabled.contains(&module.id) && module.requires.contains(&id))
-        .map(|module| module.id)
-        .collect();
-    if id == "ssl" && https_listen {
-        by.push("admin HTTPS");
+    fn required_by(&self, id: &str, enabled: &[&str], https_listen: bool) -> Vec<&'static str> {
+        if self.inventory_only.contains(&id) {
+            return Vec::new();
+        }
+        let mut by: Vec<_> = CATALOG
+            .iter()
+            .filter(|module| enabled.contains(&module.id) && module.requires.contains(&id))
+            .map(|module| module.id)
+            .collect();
+        if id == "ssl" && https_listen {
+            by.push("admin HTTPS");
+        }
+        by
     }
-    by
 }
 
 #[cfg(test)]
@@ -155,6 +169,20 @@ mod tests {
     use super::*;
 
     const REGISTRY: Registry = Registry::new(&["portforward", "ssl", "webservice"]);
+
+    #[test]
+    fn inventory_does_not_restore_an_unavailable_dependency() {
+        let registry = Registry::new(&["webservice", "ssl", "waf"]);
+        let disabled = ["waf".to_owned()];
+        assert!(registry.validate_disabled(&disabled, false).is_err());
+
+        let registry = registry.with_inventory_only(&["waf"]);
+        assert!(registry.validate_disabled(&disabled, false).is_ok());
+        let enabled = registry.resolve_enabled(&disabled, false);
+        assert!(enabled.contains("webservice"));
+        assert_eq!(registry.status(&enabled, "waf"), Some(Status::Disabled));
+        assert_eq!(registry.requires("webservice").collect::<Vec<_>>(), ["ssl"]);
+    }
 
     #[test]
     fn catalog_lists_core_and_unbuilt_modules_in_order() {

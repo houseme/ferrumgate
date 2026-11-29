@@ -41,11 +41,23 @@ use modules::{MANAGEMENT_REGISTRY, ManagementModules};
 #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
 mod backup;
 mod cert_admin;
+#[cfg(feature = "mod-cloudflared")]
+mod cloudflared;
 #[cfg(feature = "mod-ddns")]
 mod ddns;
+#[cfg(feature = "mod-easytier")]
+mod easytier;
+#[cfg(feature = "mod-frp")]
+mod frp;
 #[cfg(feature = "mod-ftp")]
 mod ftp;
+#[cfg(feature = "mod-guard")]
+mod guard;
+#[cfg(feature = "mod-knock")]
+mod knock;
 mod modules;
+#[cfg(feature = "mod-netbird")]
+mod netbird;
 #[cfg(feature = "mod-nettools")]
 mod nettools;
 mod nginx_import;
@@ -58,11 +70,17 @@ mod protoroute;
 mod smb;
 #[cfg(feature = "mod-stun")]
 mod stun;
+#[cfg(feature = "mod-tailscale")]
+mod tailscale;
+#[cfg(feature = "mod-waf")]
+mod waf;
 mod web_admin;
 #[cfg(feature = "mod-webdav")]
 mod webdav;
 #[cfg(feature = "mod-webterminal")]
 mod webterminal;
+#[cfg(feature = "mod-wol")]
+mod wol;
 
 /// How `bootstrap::serve` finished: a normal drain or a restart request.
 pub enum Outcome {

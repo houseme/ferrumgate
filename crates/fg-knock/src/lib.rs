@@ -38,6 +38,7 @@
 pub mod client;
 pub mod engine;
 pub mod grants;
+mod inventory;
 pub mod limit;
 pub mod listen;
 pub mod model;
@@ -61,6 +62,7 @@ pub use engine::{
     Stats, Via, WindowRequest, check_message, effective_timeout, revokes_on_edit, system_clock,
 };
 pub use grants::{Grant, GrantSource, GrantView, Grants};
+pub use inventory::KnockInventory;
 pub use limit::RateLimiter;
 pub use model::{Access, CONFIG_NAME, FileConfig, HmacType, Identity, Proto, Rule, Settings};
 pub use replay::{ReplayCache, ReplayKey};

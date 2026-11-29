@@ -11,10 +11,22 @@ mod perf;
 
 #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
 use super::backup;
+#[cfg(feature = "mod-cloudflared")]
+use super::cloudflared;
 #[cfg(feature = "mod-ddns")]
 use super::ddns;
+#[cfg(feature = "mod-easytier")]
+use super::easytier;
+#[cfg(feature = "mod-frp")]
+use super::frp;
 #[cfg(feature = "mod-ftp")]
 use super::ftp;
+#[cfg(feature = "mod-guard")]
+use super::guard;
+#[cfg(feature = "mod-knock")]
+use super::knock;
+#[cfg(feature = "mod-netbird")]
+use super::netbird;
 #[cfg(feature = "mod-nettools")]
 use super::nettools;
 #[cfg(feature = "mod-notify")]
@@ -25,10 +37,16 @@ use super::protoroute;
 use super::smb;
 #[cfg(feature = "mod-stun")]
 use super::stun;
+#[cfg(feature = "mod-tailscale")]
+use super::tailscale;
+#[cfg(feature = "mod-waf")]
+use super::waf;
 #[cfg(feature = "mod-webdav")]
 use super::webdav;
 #[cfg(feature = "mod-webterminal")]
 use super::webterminal;
+#[cfg(feature = "mod-wol")]
+use super::wol;
 
 pub(super) const MANAGEMENT_REGISTRY: fg_core::registry::Registry =
     fg_core::registry::Registry::new(&[
@@ -65,7 +83,26 @@ pub(super) const MANAGEMENT_REGISTRY: fg_core::registry::Registry =
         "smb",
         #[cfg(feature = "mod-nettools")]
         "nettools",
-    ]);
+        #[cfg(feature = "mod-guard")]
+        "guard",
+        #[cfg(feature = "mod-waf")]
+        "waf",
+        #[cfg(feature = "mod-knock")]
+        "knock",
+        #[cfg(feature = "mod-wol")]
+        "wol",
+        #[cfg(feature = "mod-frp")]
+        "frp",
+        #[cfg(feature = "mod-tailscale")]
+        "tailscale",
+        #[cfg(feature = "mod-netbird")]
+        "netbird",
+        #[cfg(feature = "mod-easytier")]
+        "easytier",
+        #[cfg(feature = "mod-cloudflared")]
+        "cloudflared",
+    ])
+    .with_inventory_only(&["waf"]);
 
 pub(super) struct ManagementModules {
     #[cfg(feature = "mod-cron")]
@@ -98,6 +135,24 @@ pub(super) struct ManagementModules {
     smb: Option<fg_smb::Module>,
     #[cfg(feature = "mod-nettools")]
     nettools: Option<fg_nettools::DnsDiagnostics>,
+    #[cfg(feature = "mod-guard")]
+    guard: Option<fg_guard::ManagedGuard>,
+    #[cfg(feature = "mod-waf")]
+    waf: Option<fg_waf::WafInventory>,
+    #[cfg(feature = "mod-knock")]
+    knock: Option<fg_knock::KnockInventory>,
+    #[cfg(feature = "mod-wol")]
+    wol: Option<fg_wol::ManagedWol>,
+    #[cfg(feature = "mod-frp")]
+    frp: Option<fg_frp::FrpInventory>,
+    #[cfg(feature = "mod-tailscale")]
+    tailscale: Option<fg_tailscale::TailscaleInventory>,
+    #[cfg(feature = "mod-netbird")]
+    netbird: Option<fg_netbird::NetBirdInventory>,
+    #[cfg(feature = "mod-easytier")]
+    easytier: Option<fg_easytier::EasyTierInventory>,
+    #[cfg(feature = "mod-cloudflared")]
+    cloudflared: Option<fg_cloudflared::CloudflaredInventory>,
 }
 
 impl ManagementModules {
@@ -180,6 +235,26 @@ impl ManagementModules {
             #[cfg(feature = "mod-nettools")]
             nettools: nettools::prepare(store.clone(), settings, demo)
                 .context("prepare DNS diagnostics")?,
+            #[cfg(feature = "mod-guard")]
+            guard: guard::prepare(store, settings, events.clone(), demo)
+                .context("prepare guard")?,
+            #[cfg(feature = "mod-waf")]
+            waf: waf::prepare(store, settings, demo).context("prepare waf")?,
+            #[cfg(feature = "mod-knock")]
+            knock: knock::prepare(store, settings, demo).context("prepare knock")?,
+            #[cfg(feature = "mod-wol")]
+            wol: wol::prepare(store, settings, demo).context("prepare wol")?,
+            #[cfg(feature = "mod-frp")]
+            frp: frp::prepare(store, settings, demo).context("prepare frp")?,
+            #[cfg(feature = "mod-tailscale")]
+            tailscale: tailscale::prepare(store, settings, demo).context("prepare tailscale")?,
+            #[cfg(feature = "mod-netbird")]
+            netbird: netbird::prepare(store, settings, demo).context("prepare netbird")?,
+            #[cfg(feature = "mod-easytier")]
+            easytier: easytier::prepare(store, settings, demo).context("prepare easytier")?,
+            #[cfg(feature = "mod-cloudflared")]
+            cloudflared: cloudflared::prepare(store, settings, demo)
+                .context("prepare Cloudflare Tunnel inventory")?,
         })
     }
 
@@ -231,6 +306,24 @@ impl ManagementModules {
             ("smb", self.smb.is_some()),
             #[cfg(feature = "mod-nettools")]
             ("nettools", self.nettools.is_some()),
+            #[cfg(feature = "mod-guard")]
+            ("guard", self.guard.is_some()),
+            #[cfg(feature = "mod-waf")]
+            ("waf", self.waf.is_some()),
+            #[cfg(feature = "mod-knock")]
+            ("knock", self.knock.is_some()),
+            #[cfg(feature = "mod-wol")]
+            ("wol", self.wol.is_some()),
+            #[cfg(feature = "mod-frp")]
+            ("frp", self.frp.is_some()),
+            #[cfg(feature = "mod-tailscale")]
+            ("tailscale", self.tailscale.is_some()),
+            #[cfg(feature = "mod-netbird")]
+            ("netbird", self.netbird.is_some()),
+            #[cfg(feature = "mod-easytier")]
+            ("easytier", self.easytier.is_some()),
+            #[cfg(feature = "mod-cloudflared")]
+            ("cloudflared", self.cloudflared.is_some()),
         ]
         .into_iter()
         .filter(|(_, enabled)| !enabled)
@@ -315,6 +408,51 @@ impl ManagementModules {
             Some(module) => nettools::mount(router, module),
             None => router,
         };
+        #[cfg(feature = "mod-guard")]
+        let router = match &self.guard {
+            Some(module) => guard::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-waf")]
+        let router = match &self.waf {
+            Some(module) => waf::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-knock")]
+        let router = match &self.knock {
+            Some(module) => knock::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-wol")]
+        let router = match &self.wol {
+            Some(module) => wol::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-frp")]
+        let router = match &self.frp {
+            Some(module) => frp::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-tailscale")]
+        let router = match &self.tailscale {
+            Some(module) => tailscale::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-netbird")]
+        let router = match &self.netbird {
+            Some(module) => netbird::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-easytier")]
+        let router = match &self.easytier {
+            Some(module) => easytier::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-cloudflared")]
+        let router = match &self.cloudflared {
+            Some(module) => cloudflared::mount(router, module),
+            None => router,
+        };
         router
     }
 
@@ -370,6 +508,10 @@ impl ManagementModules {
         }
         #[cfg(feature = "mod-nettools")]
         if let Some(module) = self.nettools {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-guard")]
+        if let Some(module) = self.guard {
             tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
         }
         drop(drain);

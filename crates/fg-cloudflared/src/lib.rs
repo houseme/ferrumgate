@@ -24,6 +24,7 @@
 
 pub mod cf_api;
 pub mod ingress;
+mod inventory;
 pub mod model;
 pub mod routes;
 pub mod token;
@@ -41,6 +42,7 @@ pub use ingress::{
     IngressUpdate, IngressView, Rule, Service, build_ingress, default_catch_all, normalize_rules,
     split_ingress, validate_service,
 };
+pub use inventory::CloudflaredInventory;
 pub use model::{FileConfig, InstallConfig, Settings, Tunnel, TunnelKind};
 pub use routes::{LatestInfo, PersistFn, RoutesState};
 pub use token::{TokenError, TokenInfo, parse_token};

@@ -14,7 +14,10 @@ pub mod bans;
 pub mod firewall;
 pub mod handshake;
 pub mod jail;
+mod managed;
 pub mod model;
+
+pub use managed::ManagedGuard;
 pub mod ports;
 pub mod presets;
 pub mod routes;

@@ -645,7 +645,25 @@ async fn management_applies_settings_live_and_restarts_with_saved_listener_and_m
         "ddns",
         #[cfg(feature = "mod-stun")]
         "stun",
+        #[cfg(feature = "mod-tailscale")]
+        "tailscale",
+        #[cfg(feature = "mod-netbird")]
+        "netbird",
+        #[cfg(feature = "mod-easytier")]
+        "easytier",
+        #[cfg(feature = "mod-frp")]
+        "frp",
+        #[cfg(feature = "mod-cloudflared")]
+        "cloudflared",
+        #[cfg(feature = "mod-waf")]
+        "waf",
         "webservice",
+        #[cfg(feature = "mod-guard")]
+        "guard",
+        #[cfg(feature = "mod-knock")]
+        "knock",
+        #[cfg(feature = "mod-wol")]
+        "wol",
         #[cfg(feature = "mod-webterminal")]
         "webterminal",
         #[cfg(feature = "mod-cron")]

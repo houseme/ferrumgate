@@ -272,11 +272,11 @@ mod tests {
 
         timeout(Duration::from_secs(2), async {
             loop {
-                if let Some(view) = service.get(&job.id) {
-                    if view.status != JobStatus::Running {
-                        assert_eq!(view.status, JobStatus::Cancelled);
-                        break;
-                    }
+                if let Some(view) = service.get(&job.id)
+                    && view.status != JobStatus::Running
+                {
+                    assert_eq!(view.status, JobStatus::Cancelled);
+                    break;
                 }
                 tokio::task::yield_now().await;
             }

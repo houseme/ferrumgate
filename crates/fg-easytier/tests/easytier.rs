@@ -394,7 +394,9 @@ async fn easytier_status_parsed_from_cli_json_and_no_secret_leak() {
     );
     assert!(!rendered.contains("NetworkSecret"));
     // The daemon really received the portal argument on the loopback.
-    let portal = std::fs::read_to_string(harness.state_dir(&key).join("portal")).expect("portal");
+    let portal_path = harness.state_dir(&key).join("portal");
+    wait_until(|| std::fs::metadata(&portal_path).is_ok_and(|entry| entry.len() != 0)).await;
+    let portal = std::fs::read_to_string(portal_path).expect("portal");
     assert!(portal.starts_with("127.0.0.1:"), "{portal}");
 }
 

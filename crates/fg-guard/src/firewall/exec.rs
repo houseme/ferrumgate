@@ -529,7 +529,6 @@ mod linux {
 #[cfg(test)]
 mod tests {
     use super::super::{FwStatus, FwUnavailable, status_text};
-    #[cfg(not(target_os = "linux"))]
     use std::collections::BTreeMap;
 
     use super::detect;

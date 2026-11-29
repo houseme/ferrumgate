@@ -613,10 +613,13 @@ async fn tailscale_blocked_instance_reports_reason_and_stays_stopped() {
     let harness = harness().await;
     let created = harness.create(instance_json("main", json!({}))).await;
     let key = created["key"].as_str().expect("key").to_owned();
-    // Remove the binaries: the next apply reports the missing program.
+    let authenticated = harness.state_dir(&key).join(".authed");
+    wait_until(|| authenticated.is_file()).await;
+
+    // Simulate a missing daemon after startup. Retain the fixture CLI
+    // so an in-flight reconciliation cannot fall back to the host CLI.
     let bin = harness.store.dir().join("bin");
     std::fs::remove_file(bin.join("tailscaled")).expect("remove daemon");
-    std::fs::remove_file(bin.join("tailscale")).expect("remove cli");
     let mut update = instance_json("main", json!({}));
     update["key"] = key.as_str().into();
     update["advertiseRoutes"] = json!(["10.9.0.0/24"]);

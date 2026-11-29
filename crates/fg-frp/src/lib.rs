@@ -31,6 +31,7 @@
 
 pub mod access_addr;
 pub mod import;
+pub mod inventory;
 pub mod login_check;
 pub mod model;
 pub mod routes;
@@ -48,6 +49,7 @@ pub use access_addr::{ProxyUrl, UrlKind, proxy_urls};
 pub use import::{
     ImportMode, ImportPreview, ImportTarget, apply as apply_import, parse as parse_import,
 };
+pub use inventory::FrpInventory;
 pub use login_check::{Decision, GateHook, LoginGate, SetLookup};
 pub use model::{
     Client, ClientAccess, FileConfig, InstallConfig, Protocol, Proxy, ProxyType, QuicTuning,

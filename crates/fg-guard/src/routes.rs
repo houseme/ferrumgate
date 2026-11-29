@@ -270,6 +270,14 @@ async fn bans_list(
     state: Arc<RoutesState>,
     query: Result<Query<BansQuery>, QueryRejection>,
 ) -> Response {
+    bans_view(&state.service, query)
+}
+
+/// Filtered and paginated ban view shared by the managed and legacy routers.
+pub fn bans_view(
+    service: &GuardService,
+    query: Result<Query<BansQuery>, QueryRejection>,
+) -> Response {
     let Ok(Query(params)) = query else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid query".to_owned()).into();
     };
@@ -280,8 +288,8 @@ async fn bans_list(
         offset: params.offset.unwrap_or(0),
         limit: params.limit.unwrap_or(0),
     };
-    let bans = state.service.list(&filter);
-    let total = state.service.count(&filter);
+    let bans = service.list(&filter);
+    let total = service.count(&filter);
     Json(json!({ "bans": bans, "total": total })).into_response()
 }
 
@@ -1003,7 +1011,7 @@ fn random_jail_key(jails: &[Jail]) -> Result<String, Failure> {
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
-struct BansQuery {
+pub struct BansQuery {
     source: Option<String>,
     search: Option<String>,
     include_expired: Option<bool>,

@@ -15,6 +15,7 @@
 pub mod buffer;
 pub mod bypass;
 pub mod crs;
+mod inventory;
 pub mod model;
 pub mod provider;
 pub mod routes;
@@ -37,6 +38,7 @@ pub use bypass::{
     AdminSession, BypassContext, BypassReason, SiteTrustPolicy, VisitorAuth, check_bypass,
 };
 pub use crs::{CRS_FILES, CRS_VERSION, CrsFile, CrsFileMeta};
+pub use inventory::WafInventory;
 pub use model::{
     BodyLimitAction, FileConfig, Instance, Mode, RuleSet, RuleSetKind, SafeLine, limits,
 };
