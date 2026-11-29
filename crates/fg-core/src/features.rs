@@ -70,6 +70,7 @@ pub fn built(id: &str) -> bool {
         || (matches!(id, "waf") && cfg!(feature = "mod-waf"))
         || (matches!(id, "guard") && cfg!(feature = "mod-guard"))
         || (matches!(id, "knock") && cfg!(feature = "mod-knock"))
+        || (matches!(id, "wol") && cfg!(feature = "mod-wol"))
         || (matches!(id, "webterminal") && cfg!(feature = "mod-webterminal"))
         || (matches!(id, "cron") && cfg!(feature = "mod-cron"))
         || (matches!(id, "docker") && cfg!(feature = "mod-docker"))

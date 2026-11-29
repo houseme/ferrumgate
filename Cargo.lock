@@ -1229,6 +1229,7 @@ dependencies = [
  "fg-waf",
  "fg-webdav",
  "fg-webterminal",
+ "fg-wol",
  "futures-util",
  "getrandom 0.4.3",
  "h2",
@@ -2149,6 +2150,38 @@ dependencies = [
  "tokio-util",
  "tracing",
  "zip",
+]
+
+[[package]]
+name = "fg-wol"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "fg-config",
+ "fg-core",
+ "fg-net",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "if-addrs",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "socket2",
+ "subtle",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
