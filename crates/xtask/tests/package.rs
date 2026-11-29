@@ -604,9 +604,65 @@ fn docker_custom_build_args_trim_packages() {
     assert!(args.contains(&"linux/amd64,linux/arm64,linux/arm/v7".to_string()));
     assert!(args.contains(&"WITH_DOCKER_CLI=0".to_string()));
     assert!(args.contains(&"WITH_NFTABLES=0".to_string()));
+    assert!(args.contains(&"FERRUMGATE_FEATURES=lang-zh-cn".to_string()));
     assert!(args.contains(&"--sbom=true".to_string()));
     assert!(args.contains(&"--provenance=mode=max".to_string()));
     assert!(args.contains(&"--push".to_string()));
+}
+
+#[cfg(unix)]
+#[test]
+fn docker_builder_uses_defaults_or_the_explicit_feature_list() {
+    let dockerfile = std::fs::read_to_string(repo_root().join("deploy/Dockerfile"))
+        .expect("deploy/Dockerfile exists");
+    let default_features = dockerfile
+        .lines()
+        .find_map(|line| line.strip_prefix("ARG FERRUMGATE_FEATURES="))
+        .expect("features build argument");
+    let run = dockerfile
+        .split_once("\nRUN set -eu;")
+        .and_then(|(_, rest)| rest.split_once("\n\n"))
+        .map(|(run, _)| run)
+        .expect("Rust builder RUN instruction");
+    let shell = format!(
+        "rustup() {{ :; }}\ninstall() {{ :; }}\ncargo() {{ printf '%s\\n' \"$@\"; }}\nset -eu;{run}"
+    );
+    let base_args = [
+        "build",
+        "--release",
+        "--locked",
+        "--bin",
+        "fgate",
+        "--target",
+        "x86_64-unknown-linux-musl",
+    ];
+    let custom_features = "mod-guard,lang-zh-cn";
+    for (features, extra) in [
+        (default_features, &[][..]),
+        (
+            custom_features,
+            &["--no-default-features", "--features", custom_features][..],
+        ),
+    ] {
+        let output = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&shell)
+            .env("TARGETARCH", "amd64")
+            .env("TARGETVARIANT", "")
+            .env("FERRUMGATE_FEATURES", features)
+            .output()
+            .expect("run builder command with stand-ins");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).expect("Cargo arguments are UTF-8");
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            [base_args.as_slice(), extra].concat()
+        );
+    }
 }
 
 #[test]

@@ -22,13 +22,15 @@ RUN mkdir -p /out/ui \
 # ------------------------------------------------------------------------------
 # Stage 2: Rust static musl binary cross-compilation
 # ------------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM rust:1.88-alpine AS rust-builder
+FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine3.23 AS rust-builder
 WORKDIR /src
 
 ARG TARGETOS=linux
 ARG TARGETARCH
 ARG TARGETVARIANT
-ARG FERRUMGATE_FEATURES=lang-all
+# An explicit list from the packaging resolver selects a custom build.
+# The ordinary image uses the Cargo default feature set.
+ARG FERRUMGATE_FEATURES=
 ARG FERRUMGATE_LANG=all
 ARG FERRUMGATE_LOCALES=zh-CN,zh-TW,en,de,es,fr,ja,ko,pt-BR,ru
 ARG VERSION=v0.1.0
@@ -52,8 +54,11 @@ RUN set -eu; \
       *)       echo "unsupported Docker target: ${TARGETOS}/${TARGETARCH}${TARGETVARIANT}" >&2; exit 1 ;; \
     esac; \
     rustup target add "${RUST_TARGET}"; \
-    cargo build --release --locked --bin fgate --target "${RUST_TARGET}" \
-      --no-default-features --features "${FERRUMGATE_FEATURES}"; \
+    set -- --release --locked --bin fgate --target "${RUST_TARGET}"; \
+    if [ -n "${FERRUMGATE_FEATURES}" ]; then \
+      set -- "$@" --no-default-features --features "${FERRUMGATE_FEATURES}"; \
+    fi; \
+    cargo build "$@"; \
     install -Dm0755 "target/${RUST_TARGET}/release/fgate" /out/fgate
 
 # ------------------------------------------------------------------------------
