@@ -1,26 +1,30 @@
 use std::{
     net::SocketAddr,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use rcgen::{CertificateParams, KeyPair};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     process::Command,
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 
 const CERTS: &str = "/api/ssl/certs";
+const CERT_GROUP: &str = "/api/ssl/certs-group";
 const SETTINGS: &str = "/api/ssl/settings";
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -30,6 +34,27 @@ async fn call(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Bytes)> {
+    call_with_body(address, method, path, token, Bytes::new()).await
+}
+
+async fn call_with_body(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Bytes,
+) -> Result<(StatusCode, Bytes)> {
+    let (status, _, body) = call_with_headers(address, method, path, token, body).await?;
+    Ok((status, body))
+}
+
+async fn call_with_headers(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Bytes,
+) -> Result<(StatusCode, header::HeaderMap, Bytes)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -40,22 +65,25 @@ async fn call(
             .uri(path)
             .header(header::HOST, address.to_string())
             .header(header::CONNECTION, "close");
+        if !body.is_empty() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
-        let response = sender
-            .send_request(request.body(Empty::<Bytes>::new())?)
-            .await?;
+        let response = sender.send_request(request.body(Full::new(body))?).await?;
+        let (parts, body) = response.into_parts();
         Ok((
-            response.status(),
-            response.into_body().collect().await?.to_bytes(),
+            parts.status,
+            parts.headers,
+            body.collect().await?.to_bytes(),
         ))
     })
     .await?
 }
 
 #[tokio::test]
-async fn certificate_admin_reads_config_with_scopes_and_masks_all_credentials() -> Result<()> {
+async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save(
@@ -69,7 +97,7 @@ async fn certificate_admin_reads_config_with_scopes_and_masks_all_credentials() 
     let key = KeyPair::generate()?;
     let cert = CertificateParams::new(vec!["certificate.test".into(), "192.0.2.8".into()])?
         .self_signed(&key)?;
-    store.save("ssl", &json!({
+    let initial = json!({
         "settings": {"enable": false, "renewBeforeDays": 11, "shortLivedRenewHours": 120},
         "certs": [
             {"key": "upload", "remark": "upload", "source": "upload", "enable": true,
@@ -80,8 +108,36 @@ async fn certificate_admin_reads_config_with_scopes_and_masks_all_credentials() 
                 "eabHmac": "fixture-eab-private", "credentials": {"Secret": "fixture-provider-private"}
             }}
         ],
-        "accounts": {},
-    }))?;
+        "accounts": {
+            "acme.test+operator@certificate.test": {
+                "email": "operator@certificate.test",
+                "directoryUrl": "https://acme.test/",
+                "keyPem": "fixture-account-private",
+                "registration": "https://acme.test/account/private"
+            }
+        }
+    });
+    store.save("ssl", &initial)?;
+    let initial_bytes = store
+        .load_raw("ssl")?
+        .context("initial certificate config")?;
+    let web_listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let tls_address = web_listener.local_addr()?;
+    store.save(
+        "webservice",
+        &json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "key": "fixture",
+                "name": "fixture",
+                "enable": true,
+                "tls": true,
+                "listenIp": "127.0.0.1",
+                "port": tls_address.port()
+            }]
+        }),
+    )?;
+    drop(web_listener);
     let tokens = TokenManager::open(
         store.clone(),
         ["ssl".into(), "status".into()],
@@ -113,6 +169,8 @@ async fn certificate_admin_reads_config_with_scopes_and_masks_all_credentials() 
         .env_remove("FERRUMGATE_APPLY_DIR")
         .env_remove("FERRUMGATE_LOG_LEVEL")
         .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+        .env_remove("FERRUMGATE_DEMO")
+        .env("TOKIO_WORKER_THREADS", "2")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -140,10 +198,6 @@ async fn certificate_admin_reads_config_with_scopes_and_masks_all_credentials() 
         call(admin, Method::GET, CERTS, Some(&unrelated)).await?.0,
         StatusCode::FORBIDDEN
     );
-    assert_eq!(
-        call(admin, Method::POST, CERTS, Some(&writer)).await?.0,
-        StatusCode::METHOD_NOT_ALLOWED
-    );
     for (token, mask) in [(&read, fg_admin::SECRET_MASK), (&writer, "[masked]")] {
         let (status, body) = call(admin, Method::GET, CERTS, Some(token)).await?;
         assert_eq!(status, StatusCode::OK);
@@ -168,12 +222,415 @@ async fn certificate_admin_reads_config_with_scopes_and_masks_all_credentials() 
     assert_eq!(settings["renewBeforeDays"], 11);
     assert_eq!(settings["shortLivedRenewHours"], 80);
 
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.der().clone())?;
+    let staged_key = KeyPair::generate()?;
+    let staged_cert =
+        CertificateParams::new(vec!["uploaded.test".into()])?.self_signed(&staged_key)?;
+    roots.add(staged_cert.der().clone())?;
+    #[cfg(unix)]
+    let (rotated_cert, rotated_key) = {
+        let key = KeyPair::generate()?;
+        let cert = CertificateParams::new(vec!["uploaded.test".into()])?.self_signed(&key)?;
+        roots.add(cert.der().clone())?;
+        (cert, key)
+    };
+    let mut tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.resumption = rustls::client::Resumption::disabled();
+    let connector = TlsConnector::from(Arc::new(tls));
+    let check_certificate = async || -> Result<()> {
+        let stream = timeout(DEADLINE, async {
+            let tcp = TcpStream::connect(tls_address).await?;
+            connector
+                .connect(ServerName::try_from("certificate.test")?, tcp)
+                .await
+                .context("connect to the directory TLS listener")
+        })
+        .await??;
+        assert_eq!(
+            stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first()),
+            Some(cert.der())
+        );
+        Ok(())
+    };
+    check_certificate().await?;
+
+    let body = Bytes::from_static(
+        br#"{"enable":false,"renewBeforeDays":0,"shortLivedRenewHours":120,"defaultEmail":"operator@certificate.test"}"#,
+    );
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(read.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, _) = call_with_body(admin, Method::PUT, SETTINGS, token, body.clone()).await?;
+        assert_eq!(status, expected);
+    }
+    let (status, response) = call_with_body(
+        admin,
+        Method::PUT,
+        SETTINGS,
+        Some(&writer),
+        Bytes::from_static(br#"{"certs":[{"keyPem":"fixture-rejected"}]}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!std::str::from_utf8(&response)?.contains("fixture-rejected"));
+    assert_eq!(
+        store.load_raw("ssl")?.as_deref(),
+        Some(initial_bytes.as_slice())
+    );
+    check_certificate().await?;
+
+    for _ in 0..2 {
+        let (status, response) =
+            call_with_body(admin, Method::PUT, SETTINGS, Some(&writer), body.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response)?,
+            json!({"ok": true})
+        );
+        let versions = store.versions("ssl")?;
+        assert_eq!(versions.len(), 1);
+        assert_eq!(store.read_version("ssl", &versions[0].id)?, initial_bytes);
+    }
+    let saved: Value = serde_json::from_slice(&store.load_raw("ssl")?.context("saved SSL")?)?;
+    assert_eq!(
+        saved["settings"],
+        json!({
+            "enable": false, "renewBeforeDays": 30, "shortLivedRenewHours": 80,
+            "defaultEmail": "operator@certificate.test"
+        })
+    );
+    assert_eq!(saved["certs"][0]["certPem"], initial["certs"][0]["certPem"]);
+    assert_eq!(saved["certs"][0]["keyPem"], initial["certs"][0]["keyPem"]);
+    assert_eq!(saved["certs"][1]["acme"], initial["certs"][1]["acme"]);
+    assert_eq!(saved["accounts"], initial["accounts"]);
+    let (status, response) = call(admin, Method::GET, SETTINGS, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response)?,
+        saved["settings"]
+    );
+    check_certificate().await?;
+
     let (status, body) = call(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     let docs: Value = serde_json::from_slice(&body)?;
     for path in [CERTS, SETTINGS] {
         assert_eq!(docs["paths"][path]["get"]["x-required-scope"], "ssl:read");
-        assert!(docs["paths"][path]["post"].is_null());
+    }
+    assert_eq!(
+        docs["paths"][CERTS]["post"]["x-required-scope"],
+        "ssl:write"
+    );
+    assert_eq!(
+        docs["paths"]["/api/ssl/certs/{key}"]["put"]["x-required-scope"],
+        "ssl:write"
+    );
+    assert_eq!(
+        docs["paths"][CERT_GROUP]["put"]["x-required-scope"],
+        "ssl:write"
+    );
+    assert_eq!(
+        docs["paths"][SETTINGS]["put"]["x-required-scope"],
+        "ssl:write"
+    );
+
+    let body = json!({
+        "source": "upload",
+        "remark": "uploaded.test",
+        "group": "local",
+        "certPem": staged_cert.pem(),
+        "keyPem": staged_key.serialize_pem(),
+    });
+    let before_upload = store.load_raw("ssl")?;
+    for (token, expected_status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(read.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            call_with_body(admin, Method::POST, CERTS, token, body.to_string().into())
+                .await?
+                .0,
+            expected_status
+        );
+    }
+    let mut mismatched = body.clone();
+    mismatched["keyPem"] = key.serialize_pem().into();
+    let mut file_source = body.clone();
+    file_source["source"] = "file".into();
+    let mut bad_issuer = body.clone();
+    bad_issuer["issuerPem"] = "fixture-unparseable-issuer".into();
+    for invalid in [mismatched, file_source, bad_issuer] {
+        let (status, response) = call_with_body(
+            admin,
+            Method::POST,
+            CERTS,
+            Some(&writer),
+            invalid.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
+        assert!(!std::str::from_utf8(&response)?.contains("fixture-unparseable-issuer"));
+    }
+    assert_eq!(store.load_raw("ssl")?, before_upload);
+    assert_eq!(store.versions("ssl")?.len(), 1);
+    check_certificate().await?;
+
+    let (status, response) = call_with_body(
+        admin,
+        Method::POST,
+        CERTS,
+        Some(&writer),
+        body.to_string().into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let uploaded: Value = serde_json::from_slice(&response)?;
+    let entry_key = uploaded["key"].as_str().context("uploaded entry key")?;
+    assert_eq!(entry_key.len(), 12);
+    let (status, response) = call_with_body(
+        admin,
+        Method::POST,
+        CERTS,
+        Some(&writer),
+        body.to_string().into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&response)?, uploaded);
+    assert_eq!(store.versions("ssl")?.len(), 2);
+
+    let before_group = store.load_raw("ssl")?;
+    assert_eq!(
+        call_with_body(
+            admin,
+            Method::PUT,
+            CERT_GROUP,
+            Some(&read),
+            json!({"keys": [entry_key], "group": "production"})
+                .to_string()
+                .into(),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_with_body(
+            admin,
+            Method::PUT,
+            CERT_GROUP,
+            Some(&writer),
+            json!({"keys": [entry_key, "missing"], "group": "production"})
+                .to_string()
+                .into(),
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(store.load_raw("ssl")?, before_group);
+    for _ in 0..2 {
+        assert_eq!(
+            call_with_body(
+                admin,
+                Method::PUT,
+                CERT_GROUP,
+                Some(&writer),
+                json!({"keys": [entry_key, "pending"], "group": "production"})
+                    .to_string()
+                    .into(),
+            )
+            .await?
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(store.versions("ssl")?.len(), 3);
+    let grouped: Value = serde_json::from_slice(&store.load_raw("ssl")?.context("grouped SSL")?)?;
+    assert_eq!(grouped["certs"][1]["acme"], initial["certs"][1]["acme"]);
+    assert_eq!(grouped["certs"][2]["group"], "production");
+    let (_, response) = call(admin, Method::GET, CERTS, Some(&read)).await?;
+    let view: Value = serde_json::from_slice(&response)?;
+    assert_eq!(view["certs"][2]["domains"], json!(["uploaded.test"]));
+    assert_eq!(view["certs"][2]["keyPem"], fg_admin::SECRET_MASK);
+
+    let connect_uploaded = async || -> Result<_> {
+        timeout(DEADLINE, async {
+            let tcp = TcpStream::connect(tls_address).await?;
+            Ok(connector
+                .connect(ServerName::try_from("uploaded.test")?, tcp)
+                .await)
+        })
+        .await?
+    };
+    assert!(connect_uploaded().await?.is_err());
+    check_certificate().await?;
+
+    #[cfg(unix)]
+    {
+        let kid = child.id().context("fgate process id")?.to_string();
+        let mut reload = async || -> Result<()> {
+            assert!(
+                Command::new("kill")
+                    .args(["-HUP", &kid])
+                    .status()
+                    .await?
+                    .success()
+            );
+            timeout(DEADLINE, async {
+                while let Some(line) = lines.next_line().await? {
+                    if line.contains("configuration reloaded") {
+                        return Ok(());
+                    }
+                }
+                anyhow::bail!("configuration did not reload")
+            })
+            .await?
+        };
+        reload().await?;
+        let stream = connect_uploaded()
+            .await?
+            .context("connect to the uploaded certificate")?;
+        assert_eq!(
+            stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first()),
+            Some(staged_cert.der())
+        );
+        check_certificate().await?;
+
+        let rotation_path = format!("{CERTS}/{entry_key}");
+        let rotated = json!({
+            "certPem": rotated_cert.pem(),
+            "keyPem": rotated_key.serialize_pem()
+        });
+        let before = store.load_raw("ssl")?.context("SSL before rotation")?;
+        let mut metadata = rotated.clone();
+        metadata["enable"] = false.into();
+        let mut mismatch = rotated.clone();
+        mismatch["keyPem"] = staged_key.serialize_pem().into();
+        for (path, token, submitted, expected) in [
+            (
+                rotation_path.as_str(),
+                None,
+                &rotated,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                rotation_path.as_str(),
+                Some(read.as_str()),
+                &rotated,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/ssl/certs/pending",
+                Some(writer.as_str()),
+                &rotated,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/ssl/certs/not-found",
+                Some(writer.as_str()),
+                &rotated,
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                rotation_path.as_str(),
+                Some(writer.as_str()),
+                &metadata,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                rotation_path.as_str(),
+                Some(writer.as_str()),
+                &mismatch,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let (status, response) = call_with_body(
+                admin,
+                Method::PUT,
+                path,
+                token,
+                submitted.to_string().into(),
+            )
+            .await?;
+            assert_eq!(status, expected);
+            assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
+        }
+        assert!(store.load_raw("ssl")?.as_deref() == Some(before.as_slice()));
+        assert_eq!(store.versions("ssl")?.len(), 3);
+
+        let (status, headers, response) = call_with_headers(
+            admin,
+            Method::PUT,
+            &rotation_path,
+            Some(&writer),
+            rotated.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["x-ferrumgate-activation"], "reload-or-restart");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response)?,
+            json!({"ok": true})
+        );
+        let versions = store.versions("ssl")?;
+        assert_eq!(versions.len(), 4);
+        assert!(store.read_version("ssl", &versions[0].id)? == before);
+        let mut expected: Value = serde_json::from_slice(&before)?;
+        expected["certs"][2]["certPem"] = rotated["certPem"].clone();
+        expected["certs"][2]["keyPem"] = rotated["keyPem"].clone();
+        let actual: Value =
+            serde_json::from_slice(&store.load_raw("ssl")?.context("rotated SSL")?)?;
+        assert!(
+            actual == expected,
+            "rotation only changed the submitted PEM"
+        );
+
+        let mut retry = rotated;
+        retry["keyPem"] = "[masked]".into();
+        let (status, headers, _) = call_with_headers(
+            admin,
+            Method::PUT,
+            &rotation_path,
+            Some(&writer),
+            retry.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert_eq!(store.versions("ssl")?.len(), 4);
+
+        let peer = |stream: &tokio_rustls::client::TlsStream<TcpStream>| {
+            stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .map(|chain| chain[0].clone())
+        };
+        let live = connect_uploaded()
+            .await?
+            .context("connect before rotation reload")?;
+        assert_eq!(peer(&live).as_ref(), Some(staged_cert.der()));
+        reload().await?;
+        let live = connect_uploaded()
+            .await?
+            .context("connect after rotation reload")?;
+        assert_eq!(peer(&live).as_ref(), Some(rotated_cert.der()));
+        check_certificate().await?;
     }
 
     store.write_raw("ssl", br#"{"broken": "fixture-malformed-private"}"#)?;

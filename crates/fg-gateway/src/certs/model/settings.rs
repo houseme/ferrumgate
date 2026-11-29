@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// Renewal settings; `enable = false` stops automatic issuance but keeps
 /// serving existing certificates.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Settings {
     pub enable: bool,

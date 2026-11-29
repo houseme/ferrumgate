@@ -101,6 +101,25 @@ pub fn validate_cert(cert: &Cert) -> Result<(), CertError> {
     }
 }
 
+/// Validates PEM submitted by the management API using the runtime loader.
+pub fn validate_managed_upload(cert: &Cert, now: std::time::SystemTime) -> bool {
+    cert.source == CertSource::Upload
+        && is_valid_remark(&cert.remark)
+        && (cert.issuer_pem.trim().is_empty()
+            || super::info::CertInfo::parse(&cert.issuer_pem).is_ok())
+        && super::source::stored::load(cert)
+            .ok()
+            .flatten()
+            .is_some_and(|loaded| {
+                loaded.info.not_before.is_some_and(|start| start <= now)
+                    && loaded.not_after.is_some_and(|end| end > now)
+                    && loaded.chain.iter().all(|der| {
+                        x509_parser::parse_x509_certificate(der.as_ref())
+                            .is_ok_and(|(remaining, _)| remaining.is_empty())
+                    })
+            })
+}
+
 /// The remark becomes file-name material, so it may only contain
 /// `A-Za-z0-9*_.@-` (`*` is later replaced by `_`) and must not be empty.
 fn is_valid_remark(remark: &str) -> bool {
