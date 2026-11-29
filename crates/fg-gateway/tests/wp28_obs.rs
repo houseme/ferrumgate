@@ -36,8 +36,7 @@ use fg_gateway::web::obs::{
 };
 use http_body_util::{BodyExt as _, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes};
-use hyper_util::rt::TokioIo;
-use tokio::net::{TcpListener, TcpStream};
+use hyper_util::{rt::TokioIo, service::TowerToHyperService};
 use tokio_util::sync::CancellationToken;
 
 fn make_site_meta(key: &str, name: &str, domain: Option<&str>, access_log: bool) -> SiteMeta {
@@ -170,14 +169,19 @@ fn find_label_close(line: &str, open_idx: usize) -> Option<usize> {
 }
 
 async fn http_call(
-    addr: SocketAddr,
+    app: &axum::Router,
     method: Method,
     path_and_query: &str,
     body: Option<&str>,
 ) -> (StatusCode, HashMap<String, String>, String) {
-    let stream = TcpStream::connect(addr).await.expect("connect");
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let svc = TowerToHyperService::new(app.clone());
+    tokio::spawn(async move {
+        let _ = hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(server_io), svc)
+            .await;
+    });
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
         .await
         .expect("h1 handshake");
     tokio::spawn(async move {
@@ -187,7 +191,7 @@ async fn http_call(
     let mut builder = Request::builder()
         .method(method)
         .uri(path_and_query)
-        .header("host", format!("127.0.0.1:{}", addr.port()));
+        .header("host", "127.0.0.1");
     let payload = if let Some(json) = body {
         builder = builder.header("content-type", "application/json");
         Bytes::from(json.to_owned())
@@ -1106,17 +1110,12 @@ async fn routes_end_to_end_http_api() {
     let snap = hub.build_topology_snapshot(10, now_sec);
     assert!(hub.replay.record_at(now_sec, &snap));
 
-    // Mount all WP-28 routes onto a real local Axum server.
+    // Mount all WP-28 routes onto an in-memory HTTP/1.1 Axum router.
     let app = routes::mount(axum::Router::new(), Arc::clone(&hub));
-    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let srv_addr = tcp.local_addr().unwrap();
-    let srv = tokio::spawn(async move {
-        let _ = axum::serve(tcp, app).await;
-    });
 
     // 1. GET /api/webservice/stats
     let (st, hdrs, body) = http_call(
-        srv_addr,
+        &app,
         Method::GET,
         "/api/webservice/stats?listener=l1&site=s1&range=1h",
         None,
@@ -1133,7 +1132,7 @@ async fn routes_end_to_end_http_api() {
 
     // 2. GET /api/webservice/connections
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::GET,
         "/api/webservice/connections?site=s1",
         None,
@@ -1147,7 +1146,7 @@ async fn routes_end_to_end_http_api() {
     // 3. POST /api/webservice/connections/close
     let close_body = format!(r#"{{"id":{live_id},"ban":false}}"#);
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::POST,
         "/api/webservice/connections/close",
         Some(&close_body),
@@ -1159,7 +1158,7 @@ async fn routes_end_to_end_http_api() {
 
     // 4. GET /api/webservice/topology
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::GET,
         "/api/webservice/topology?window=10",
         None,
@@ -1172,7 +1171,7 @@ async fn routes_end_to_end_http_api() {
 
     // 5. GET /api/webservice/topology/replay
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::GET,
         "/api/webservice/topology/replay?points=200",
         None,
@@ -1184,7 +1183,7 @@ async fn routes_end_to_end_http_api() {
 
     // 6. GET /api/webservice/topology/replay/frame
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::GET,
         &format!("/api/webservice/topology/replay/frame?ts={now_sec}"),
         None,
@@ -1196,7 +1195,7 @@ async fn routes_end_to_end_http_api() {
 
     // 7. PUT /api/webservice/topology/replay/settings
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::PUT,
         "/api/webservice/topology/replay/settings",
         Some(r#"{"enabled":true,"maxMb":16}"#),
@@ -1208,7 +1207,7 @@ async fn routes_end_to_end_http_api() {
 
     // 8. GET /api/webservice/visitors
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::GET,
         "/api/webservice/visitors?filter=authed",
         None,
@@ -1220,7 +1219,7 @@ async fn routes_end_to_end_http_api() {
 
     // 9. GET /api/webservice/visitors/detail
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::GET,
         "/api/webservice/visitors/detail?ip=203.0.113.200",
         None,
@@ -1231,16 +1230,10 @@ async fn routes_end_to_end_http_api() {
     assert_eq!(v["ip"], "203.0.113.200");
 
     // 10. GET & PUT /api/webservice/visitors/settings
-    let (st, _, _) = http_call(
-        srv_addr,
-        Method::GET,
-        "/api/webservice/visitors/settings",
-        None,
-    )
-    .await;
+    let (st, _, _) = http_call(&app, Method::GET, "/api/webservice/visitors/settings", None).await;
     assert_eq!(st, StatusCode::OK);
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::PUT,
         "/api/webservice/visitors/settings",
         Some(r#"{"enabled":true,"retainDays":60,"maxVisitors":5000}"#),
@@ -1252,7 +1245,7 @@ async fn routes_end_to_end_http_api() {
 
     // 11. POST /api/webservice/visitors/delete
     let (st, _, body) = http_call(
-        srv_addr,
+        &app,
         Method::POST,
         "/api/webservice/visitors/delete",
         Some(r#"{"ips":["203.0.113.200"]}"#),
@@ -1263,13 +1256,11 @@ async fn routes_end_to_end_http_api() {
     assert_eq!(v["removed"], 1);
 
     // 12. GET /api/webservice/metrics
-    let (st, hdrs, body) = http_call(srv_addr, Method::GET, "/api/webservice/metrics", None).await;
+    let (st, hdrs, body) = http_call(&app, Method::GET, "/api/webservice/metrics", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         hdrs.get("content-type").map(String::as_str),
         Some(PROMETHEUS_CONTENT_TYPE)
     );
     assert_valid_prometheus_004(&body);
-
-    srv.abort();
 }
