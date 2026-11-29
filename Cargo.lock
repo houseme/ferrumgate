@@ -1221,6 +1221,7 @@ dependencies = [
  "fg-notify",
  "fg-perf",
  "fg-protoroute",
+ "fg-smb",
  "fg-stun",
  "fg-tailscale",
  "fg-waf",
@@ -1900,6 +1901,32 @@ dependencies = [
  "ipnet",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "fg-smb"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "cap-std",
+ "fg-config",
+ "fg-core",
+ "fg-files",
+ "fg-net",
+ "fg-proc",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-util",
