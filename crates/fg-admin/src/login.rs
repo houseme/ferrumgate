@@ -22,7 +22,9 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 
 use crate::{
-    ApiError, ApiJson, ApiRouter, RouteModels, assets::normalized_prefix, audit::AuditLog,
+    ApiError, ApiJson, ApiRouter, RouteModels,
+    assets::normalized_prefix,
+    audit::{AuditLog, RequestSource},
     models::OkResponse,
 };
 
@@ -168,24 +170,26 @@ impl Sessions {
 
     pub(super) fn record_login(
         &self,
-        ip: std::net::IpAddr,
+        source: (std::net::IpAddr, Option<SocketAddr>),
         actor: &str,
         ok: bool,
         path: &str,
         detail: &str,
     ) {
         if let Some(audit) = &self.audit {
-            audit.record_login(ip, actor, ok, path, detail);
+            audit.record_login_from(source, actor, ok, path, detail);
         }
     }
 
     async fn login(
         self: Arc<Self>,
         peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        source: RequestSource,
         request: LoginRequest,
     ) -> Result<Response, ApiError> {
         let Extension(ConnectInfo(peer)) = peer.ok_or_else(ApiError::internal)?;
         let ip = peer.ip();
+        let source = source.0.unwrap_or((ip, None));
         let attempted = request.username.clone();
         let accounts = self.accounts.clone();
         let outcome = self
@@ -202,12 +206,12 @@ impl Sessions {
             .await?;
         match outcome {
             Ok((session, username)) => {
-                self.record_login(ip, &username, true, "/api/login", "");
+                self.record_login(source, &username, true, "/api/login", "");
                 self.cookies.response(session, username)
             }
             Err(error) => {
                 let detail = login_detail_key(&error);
-                self.record_login(ip, &attempted, false, "/api/login", detail);
+                self.record_login(source, &attempted, false, "/api/login", detail);
                 Ok(login_error(error))
             }
         }
@@ -215,14 +219,14 @@ impl Sessions {
 
     async fn logout(
         self: Arc<Self>,
-        peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        source: RequestSource,
         headers: HeaderMap,
     ) -> Result<Response, ApiError> {
         if let Some(token) = session_token(&headers)
             && let Some(identity) = self.accounts.identify(token)
         {
-            if let Some(Extension(ConnectInfo(peer))) = peer {
-                self.record_login(peer.ip(), &identity.username, true, "/api/logout", "");
+            if let Some(source) = source.0 {
+                self.record_login(source, &identity.username, true, "/api/logout", "");
             }
             let accounts = self.accounts.clone();
             let token = token.to_owned();
@@ -337,13 +341,13 @@ pub(super) fn mount(
                 Method::POST,
                 "/api/login",
                 "Sign in with an administrator password",
-                move |peer, ApiJson(request)| login.login(peer, request),
+                move |peer, source, ApiJson(request)| login.login(peer, source, request),
             )
             .public_route(
                 Method::POST,
                 "/api/logout",
                 "Sign out of the current session",
-                move |peer, headers| logout.logout(peer, headers),
+                move |source, headers| logout.logout(source, headers),
             )
             .modeled_route(
                 Method::GET,

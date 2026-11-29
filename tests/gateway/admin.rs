@@ -287,6 +287,9 @@ async fn management_bootstrap_login_change_logout_and_online_reset() -> Result<(
     change
         .headers_mut()
         .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    change
+        .headers_mut()
+        .insert("x-forwarded-for", "192.0.2.8".parse()?);
     assert_eq!(send(&mut client, change).await?.status(), StatusCode::OK);
     let login = || {
         let mut request = request(
@@ -298,6 +301,9 @@ async fn management_bootstrap_login_change_logout_and_online_reset() -> Result<(
         request
             .headers_mut()
             .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", "192.0.2.8".parse().unwrap());
         request
     };
     let response = send(&mut client, login()).await?;
@@ -389,6 +395,9 @@ async fn management_bootstrap_login_change_logout_and_online_reset() -> Result<(
 
     let mut logout = request(Method::POST, "/api/logout", "localhost", full(""));
     logout.headers_mut().insert(header::COOKIE, cookie.parse()?);
+    logout
+        .headers_mut()
+        .insert("x-forwarded-for", "192.0.2.8".parse()?);
     assert_eq!(send(&mut client, logout).await?.status(), StatusCode::OK);
     let mut check = request(Method::GET, "/api/session", "localhost", full(""));
     check.headers_mut().insert(header::COOKIE, cookie.parse()?);
@@ -445,6 +454,44 @@ async fn management_bootstrap_login_change_logout_and_online_reset() -> Result<(
         assert!(!line.contains(token));
         assert!(!line.contains(legacy));
     }
+    let entries = std::fs::read_to_string(accounts.join("audit.log"))?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let forwarded = entries
+        .iter()
+        .find(|entry| entry["method"] == "PUT" && entry["path"] == "/api/account")
+        .context("audit entry for forwarded account update")?;
+    assert_eq!(forwarded["ip"], "192.0.2.8");
+    assert_eq!(
+        forwarded["via"]
+            .as_str()
+            .context("proxy address")?
+            .parse::<SocketAddr>()?
+            .ip()
+            .to_string(),
+        "127.0.0.1"
+    );
+    for path in ["/api/login", "/api/logout"] {
+        let entry = entries
+            .iter()
+            .find(|entry| entry["path"] == path && entry["actor"] == "operator")
+            .context("audit entry for a forwarded session operation")?;
+        assert_eq!(entry["ip"], "192.0.2.8");
+        assert_eq!(entry["via"], forwarded["via"]);
+    }
+    let direct_login = entries
+        .iter()
+        .find(|entry| entry["path"] == "/api/login" && entry["actor"] == "admin")
+        .context("audit entry for direct initial login")?;
+    assert_eq!(direct_login["ip"], "127.0.0.1");
+    assert!(direct_login["via"].is_null());
+    let direct = entries
+        .iter()
+        .find(|entry| entry["method"] == "POST" && entry["path"] == "/api/tokens")
+        .context("audit entry for direct token creation")?;
+    assert_eq!(direct["ip"], "127.0.0.1");
+    assert!(direct.get("via").is_none());
     let tokens = fg_auth::token::TokenManager::open(store, [], std::time::Instant::now())?;
     let persisted = tokens.list(time::OffsetDateTime::now_utc());
     let collector = persisted

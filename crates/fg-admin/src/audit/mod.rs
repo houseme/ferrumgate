@@ -10,6 +10,7 @@ pub mod middleware;
 pub mod rules;
 
 use std::{
+    convert::Infallible,
     fs::{self, File, OpenOptions},
     io::{self, Write},
     net::{IpAddr, SocketAddr},
@@ -26,14 +27,25 @@ use std::{
 use anyhow::{Context, Result};
 use axum::{
     Json,
-    extract::{Query as RawQuery, rejection::QueryRejection},
-    http::{Method, StatusCode},
+    extract::{FromRequestParts, Query as RawQuery, rejection::QueryRejection},
+    http::{Method, StatusCode, request::Parts},
     response::IntoResponse,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
+
+/// Verified audit attribution, independent of authentication's transport peer.
+pub(crate) struct RequestSource(pub(crate) Option<(IpAddr, Option<SocketAddr>)>);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestSource {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(middleware::source_of(&parts.extensions)))
+    }
+}
 
 use crate::{ApiError, ApiRouter, RouteModels};
 
@@ -162,11 +174,22 @@ impl AuditLog {
 
     /// Records a login outcome. `detail` carries the failure reason key.
     pub fn record_login(&self, ip: IpAddr, actor: &str, ok: bool, path: &str, detail: &str) {
+        self.record_login_from((ip, None), actor, ok, path, detail);
+    }
+
+    pub(crate) fn record_login_from(
+        &self,
+        (ip, via): (IpAddr, Option<SocketAddr>),
+        actor: &str,
+        ok: bool,
+        path: &str,
+        detail: &str,
+    ) {
         self.record(Entry {
             time: timestamp(),
             actor: actor.to_owned(),
             ip,
-            via: None,
+            via,
             category: Category::Login,
             module: String::new(),
             method: "POST".to_owned(),

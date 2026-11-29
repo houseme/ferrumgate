@@ -24,7 +24,7 @@ use url::Url;
 use crate::{
     ApiError, ApiRouter,
     assets::normalized_prefix,
-    audit::AuditLog,
+    audit::{AuditLog, RequestSource},
     login::{SessionCookies, cookie, login_detail_key, login_error},
 };
 
@@ -157,10 +157,12 @@ impl ApiRouter {
             Method::GET,
             "/api/login/oauth/callback",
             "Complete third-party login",
-            move |headers, peer, Query(query): Query<Callback>| async move {
+            move |headers, peer, source, Query(query): Query<Callback>| async move {
                 let routes = current().ok_or(DISABLED)?;
                 let is_current = || current().is_some_and(|active| Arc::ptr_eq(&active, &routes));
-                let result = routes.finish(headers, peer, query, &is_current).await;
+                let result = routes
+                    .finish(headers, peer, source, query, &is_current)
+                    .await;
                 if !is_current() {
                     return Err(DISABLED);
                 }
@@ -220,10 +222,12 @@ impl Routes {
         &self,
         headers: HeaderMap,
         peer: Peer,
+        source: RequestSource,
         query: Callback,
         is_current: impl FnOnce() -> bool,
     ) -> Result<Response, ApiError> {
         let address = self.address(&headers, peer)?;
+        let source = source.0.unwrap_or((address, None));
         let browser = cookie(&headers, NONCE).ok_or(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "third-party login is invalid",
@@ -243,13 +247,13 @@ impl Routes {
             Err(error) => {
                 if let Some(audit) = &self.audit {
                     let detail = login_detail_key(&error);
-                    audit.record_login(address, "", false, "/api/login/oauth/callback", detail);
+                    audit.record_login_from(source, "", false, "/api/login/oauth/callback", detail);
                 }
                 return Ok(login_error(error));
             }
         };
         if let Some(audit) = &self.audit {
-            audit.record_login(address, "", true, "/api/login/oauth/callback", "");
+            audit.record_login_from(source, "", true, "/api/login/oauth/callback", "");
         }
         let (session, _) = self.cookies.issue(session)?;
         let mut response = Redirect::to(self.service.base().path()).into_response();

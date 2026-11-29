@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 
 use crate::{
     ApiError, ApiJson, ApiRouter, RouteModels,
+    audit::RequestSource,
     login::{Sessions, admin_token, credential_error, login_detail_key, login_error},
     models::OkResponse,
 };
@@ -99,7 +100,7 @@ pub(super) fn mount(router: ApiRouter, sessions: Arc<Sessions>, passkeys: Passke
             Method::POST,
             "/api/login/passkey/finish",
             "Sign in with a Passkey",
-            move |peer, ApiJson(request)| routes.finish_login(peer, request),
+            move |peer, source, ApiJson(request)| routes.finish_login(peer, source, request),
         )
 }
 
@@ -186,10 +187,12 @@ impl Routes {
     async fn finish_login(
         self: Arc<Self>,
         peer: Peer,
+        source: RequestSource,
         request: Assertion,
     ) -> Result<Response, ApiError> {
         let Extension(ConnectInfo(peer)) = peer.ok_or_else(ApiError::internal)?;
         let ip = peer.ip();
+        let source = source.0.unwrap_or((ip, None));
         let passkeys = self.passkeys.clone();
         match self
             .sessions
@@ -197,14 +200,19 @@ impl Routes {
             .await?
         {
             Ok((session, username)) => {
-                self.sessions
-                    .record_login(ip, &username, true, "/api/login/passkey/finish", "");
+                self.sessions.record_login(
+                    source,
+                    &username,
+                    true,
+                    "/api/login/passkey/finish",
+                    "",
+                );
                 self.sessions.cookies.response(session, username)
             }
             Err(error) => {
                 let detail = login_detail_key(&error);
                 self.sessions
-                    .record_login(ip, "", false, "/api/login/passkey/finish", detail);
+                    .record_login(source, "", false, "/api/login/passkey/finish", detail);
                 Ok(login_error(error))
             }
         }
