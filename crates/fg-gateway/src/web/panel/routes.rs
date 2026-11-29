@@ -14,6 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Mutex;
@@ -22,7 +23,7 @@ use super::import::{
     ImportError, ImportReport, build_auto_sites, import_auto_sites, import_html_bookmarks,
     import_sunpanel_bytes,
 };
-use super::model::{BUILTIN_ICONS, Panel, PanelIcon, limits};
+use super::model::{BUILTIN_ICONS, Panel, PanelIcon, PanelLink, limits};
 use super::render::{
     FaviconCandidate, PANEL_CSP, PanelLang, RenderCtx, extract_favicon_candidates_from_html,
     generate_favicon_from_icon, is_lan_ip, no_stun, render_disabled_html, render_html,
@@ -56,6 +57,7 @@ pub struct PanelStore {
     on_restart: Arc<dyn Fn() + Send + Sync>,
     site_refs: SiteRefsFn,
     listeners_provider: ListenersProviderFn,
+    generation_links: Option<Vec<PanelLink>>,
 }
 
 impl PanelStore {
@@ -69,6 +71,7 @@ impl PanelStore {
             on_restart: Arc::new(|| {}),
             site_refs: Arc::new(|_| Vec::new()),
             listeners_provider: Arc::new(Vec::new),
+            generation_links: None,
         }
     }
 
@@ -96,6 +99,13 @@ impl PanelStore {
     /// Configures a listeners provider used by `auto_sites` rendering and import.
     pub fn with_listeners_provider(mut self, provider: ListenersProviderFn) -> Self {
         self.listeners_provider = provider;
+        self
+    }
+
+    pub(crate) fn with_generation_links(mut self, listeners: &[Listener]) -> Self {
+        if self.panels.load().iter().any(|panel| panel.auto_sites) {
+            self.generation_links = Some(build_auto_sites(listeners));
+        }
         self
     }
 
@@ -162,6 +172,14 @@ pub struct PanelServeRequest<'a> {
 ///   server-side auth/group filtering, language negotiation, and [`PANEL_CSP`].
 /// - `HEAD` requests return headers with an empty body.
 pub fn serve_panel(store: &PanelStore, panel_key: &str, req: &PanelServeRequest<'_>) -> Response {
+    serve_panel_body(store, panel_key, req).map(Body::new)
+}
+
+pub(crate) fn serve_panel_body(
+    store: &PanelStore,
+    panel_key: &str,
+    req: &PanelServeRequest<'_>,
+) -> Response<Full<Bytes>> {
     let query_lang = query_param(req.uri, "lang");
     let accept_lang = req
         .headers
@@ -170,21 +188,26 @@ pub fn serve_panel(store: &PanelStore, panel_key: &str, req: &PanelServeRequest<
     let lang = PanelLang::from_query_or_header(query_lang.as_deref(), accept_lang);
     let is_head = req.method == Method::HEAD;
 
-    let Some(panel) = store.get(panel_key) else {
+    let panels = store.panels.load();
+    let Some(panel) = panels.iter().find(|panel| panel.key == panel_key) else {
         let html = render_not_found_html(panel_key, lang);
-        return html_response(StatusCode::NOT_FOUND, html, is_head);
+        return panel_response(StatusCode::NOT_FOUND, html, is_head);
     };
 
     if !panel.enable {
-        let html = render_disabled_html(&panel, lang);
-        return html_response(StatusCode::SERVICE_UNAVAILABLE, html, is_head);
+        let html = render_disabled_html(panel, lang);
+        return panel_response(StatusCode::SERVICE_UNAVAILABLE, html, is_head);
     }
 
     let visitor_lan = is_lan_ip(req.client_ip, &panel.lan_cidrs);
-    let auto_links = if panel.auto_sites {
-        store.auto_site_links()
+    let dynamic_links;
+    let auto_links = if !panel.auto_sites {
+        &[]
+    } else if let Some(links) = &store.generation_links {
+        links.as_slice()
     } else {
-        Vec::new()
+        dynamic_links = store.auto_site_links();
+        dynamic_links.as_slice()
     };
 
     let stun_cb: &dyn Fn(&str, StunPart) -> Option<String> = match req.stun_lookup {
@@ -193,7 +216,7 @@ pub fn serve_panel(store: &PanelStore, panel_key: &str, req: &PanelServeRequest<
     };
 
     let ctx = RenderCtx {
-        panel: &panel,
+        panel,
         visitor_lan,
         authed: req.authed,
         identity: req.identity,
@@ -205,12 +228,12 @@ pub fn serve_panel(store: &PanelStore, panel_key: &str, req: &PanelServeRequest<
         client_ip: Some(req.client_ip),
         remote_ip: req.remote_ip.or(Some(req.client_ip)),
         wildcard_capture: req.wildcard_capture,
-        auto_links: &auto_links,
+        auto_links,
         stun_lookup: stun_cb,
     };
 
     let html = render_html(&ctx);
-    html_response(StatusCode::OK, html, is_head)
+    panel_response(StatusCode::OK, html, is_head)
 }
 
 /// Mounts all WP-29 panel management routes under `/api/webservice/panels*`.
@@ -387,12 +410,12 @@ fn json_response(status: StatusCode, value: impl Serialize) -> Response {
 }
 
 fn html_response(status: StatusCode, html: String, is_head: bool) -> Response {
+    panel_response(status, html, is_head).map(Body::new)
+}
+
+fn panel_response(status: StatusCode, html: String, is_head: bool) -> Response<Full<Bytes>> {
     let len = html.len();
-    let mut resp = Response::new(if is_head {
-        Body::empty()
-    } else {
-        Body::from(html)
-    });
+    let mut resp = Response::new(Full::new(if is_head { Bytes::new() } else { html.into() }));
     *resp.status_mut() = status;
     let headers = resp.headers_mut();
     headers.insert(

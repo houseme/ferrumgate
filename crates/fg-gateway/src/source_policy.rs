@@ -9,8 +9,8 @@ pub(crate) use fg_net::source_rule::compile_networks;
 #[derive(Default, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct RawSourcePolicy {
-    allow: Option<Vec<String>>,
-    deny: Vec<String>,
+    pub(crate) allow: Option<Vec<String>>,
+    pub(crate) deny: Vec<String>,
 }
 
 #[derive(Clone, Default)]

@@ -8,12 +8,15 @@ pub mod sanitize;
 
 use std::time::SystemTime;
 
-use axum::{
-    body::Body,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    response::Response,
+use http_body_util::Full;
+use hyper::{
+    HeaderMap, Method, Response, StatusCode,
+    body::Bytes,
+    header::{self, HeaderValue},
 };
 use serde::{Deserialize, Serialize};
+
+pub use fg_page::accepts_html;
 
 pub use builtin::{
     ErrorCtx, Lang, StyleId, StyleInfo, builtin_template, escape_html, format_utc_rfc3339, render,
@@ -124,37 +127,6 @@ pub struct ErrorPageOptions {
     pub intercept: Vec<StatusSpec>,
 }
 
-/// Returns `true` if the client explicitly accepts `text/html` (browser
-/// navigation). Clients such as `curl` sending `*/*` or JSON API callers
-/// sending `application/json` return `false`.
-pub fn accepts_html(headers: &HeaderMap) -> bool {
-    for val in headers.get_all(header::ACCEPT) {
-        let Ok(raw) = val.to_str() else {
-            continue;
-        };
-        for item in raw.split(',') {
-            let mut parts = item.split(';');
-            let media = parts.next().unwrap_or("").trim();
-            if !media.eq_ignore_ascii_case("text/html") {
-                continue;
-            }
-            let mut rejected = false;
-            for param in parts {
-                if let Some((k, v)) = param.trim().split_once('=')
-                    && k.trim().eq_ignore_ascii_case("q")
-                    && v.trim().parse::<f32>().ok() == Some(0.0)
-                {
-                    rejected = true;
-                }
-            }
-            if !rejected {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// Request context required when rendering or intercepting an error page.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestMeta<'a> {
@@ -178,16 +150,17 @@ pub fn render_error_response(
     store: Option<&ErrorPageStore>,
     req: &RequestMeta<'_>,
     status: StatusCode,
-) -> Response {
+) -> Response<Full<Bytes>> {
     let is_head = req.method == Method::HEAD;
 
     if !accepts_html(req.headers) {
         let reason = status.canonical_reason().unwrap_or("Error");
         let text = format!("{} {reason}\n", status.as_u16());
+        let length = text.len();
         let mut resp = Response::new(if is_head {
-            Body::empty()
+            Full::default()
         } else {
-            Body::from(text.clone())
+            Full::new(Bytes::from(text))
         });
         *resp.status_mut() = status;
         resp.headers_mut().insert(
@@ -195,7 +168,9 @@ pub fn render_error_response(
             HeaderValue::from_static("text/plain; charset=utf-8"),
         );
         resp.headers_mut()
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(text.len()));
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return resp;
     }
 
@@ -208,24 +183,13 @@ pub fn render_error_response(
         .map(|tpl| render(&tpl, &ctx))
         .unwrap_or_else(|| render_builtin(opts.style, &ctx));
 
-    let len = html.len();
-    let mut resp = Response::new(if is_head {
-        Body::empty()
-    } else {
-        Body::from(html)
-    });
-    *resp.status_mut() = status;
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(ERROR_PAGE_CSP),
-    );
-    resp
+    fg_page::html_bytes(
+        status,
+        html.into(),
+        is_head,
+        Some(HeaderValue::from_static(ERROR_PAGE_CSP)),
+    )
+    .map(Full::new)
 }
 
 /// Decides whether a backend error status should be replaced with the site's
@@ -235,11 +199,11 @@ pub fn should_intercept(
     req_headers: &HeaderMap,
     backend_status: StatusCode,
 ) -> bool {
-    if opts.intercept.is_empty() || !accepts_html(req_headers) {
+    if !backend_status.is_client_error() && !backend_status.is_server_error() {
         return false;
     }
     let code = backend_status.as_u16();
-    opts.intercept.iter().any(|spec| spec.matches(code))
+    opts.intercept.iter().any(|spec| spec.matches(code)) && accepts_html(req_headers)
 }
 
 /// Headers that describe the original backend response body and must be
@@ -251,13 +215,24 @@ fn is_body_describing_header(name: &header::HeaderName) -> bool {
             | "content-length"
             | "content-encoding"
             | "content-md5"
+            | "content-digest"
+            | "repr-digest"
+            | "digest"
             | "content-range"
+            | "accept-ranges"
             | "content-disposition"
+            | "content-language"
+            | "content-location"
             | "etag"
             | "last-modified"
             | "transfer-encoding"
             | "content-security-policy"
             | "content-security-policy-report-only"
+            | "cache-control"
+            | "age"
+            | "expires"
+            | "refresh"
+            | "x-content-type-options"
     )
 }
 
@@ -278,7 +253,7 @@ pub fn intercept_backend_error(
     req: &RequestMeta<'_>,
     backend_status: StatusCode,
     backend_headers: &HeaderMap,
-) -> Option<Response> {
+) -> Option<Response<Full<Bytes>>> {
     if !should_intercept(opts, req.headers, backend_status) {
         return None;
     }
@@ -371,5 +346,46 @@ mod tests {
         let mut refused = HeaderMap::new();
         refused.insert(header::ACCEPT, HeaderValue::from_static("text/html;q=0"));
         assert!(!accepts_html(&refused));
+    }
+
+    #[test]
+    fn intercepted_page_preserves_head_metadata_and_overrides_upstream_cache_policy() {
+        let mut request_headers = HeaderMap::new();
+        request_headers.insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+        let request = RequestMeta {
+            method: &Method::HEAD,
+            headers: &request_headers,
+            host: "example.test",
+            path: "/",
+            now: SystemTime::UNIX_EPOCH,
+        };
+        let opts = ErrorPageOptions {
+            intercept: vec![StatusSpec::Code(503)],
+            ..ErrorPageOptions::default()
+        };
+        let mut upstream = HeaderMap::new();
+        upstream.insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+        upstream.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=60"),
+        );
+        upstream.insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        let response = intercept_backend_error(
+            &opts,
+            None,
+            &request,
+            StatusCode::SERVICE_UNAVAILABLE,
+            &upstream,
+        )
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let headers = response.headers();
+        assert_eq!(headers[header::RETRY_AFTER], "10");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers.get_all(header::CACHE_CONTROL).iter().count(), 1);
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(headers[header::CONTENT_SECURITY_POLICY], ERROR_PAGE_CSP);
+        assert_ne!(headers[header::CONTENT_LENGTH], "0");
+        assert!(hyper::body::Body::is_end_stream(response.body()));
     }
 }

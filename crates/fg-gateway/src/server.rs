@@ -38,8 +38,12 @@ pub(crate) struct Generation {
 
 impl Generation {
     fn new(config: Config) -> Self {
+        let mut proxy = Proxy::new(config.routes, &config.settings, config.tls.client);
+        if let Some(authenticator) = config.authenticator {
+            proxy = proxy.with_authenticator(authenticator);
+        }
         Self {
-            proxy: Proxy::new(config.routes, &config.settings, config.tls.client),
+            proxy,
             tls: config.tls.server,
             certs: config.certs,
             forward_sources: config

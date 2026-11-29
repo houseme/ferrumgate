@@ -64,6 +64,7 @@ fn config(listeners: Vec<model::Listener>) -> model::FileConfig {
             ..model::Settings::default()
         },
         listeners,
+        panels: Vec::new(),
     }
 }
 

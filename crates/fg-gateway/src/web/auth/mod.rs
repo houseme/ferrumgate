@@ -114,11 +114,13 @@ impl Authenticator {
     pub fn check_basic(
         &self,
         site_users: &[String],
+        shared_users: bool,
         source: IpAddr,
         user: &str,
         pass: &str,
     ) -> BasicOutcome {
-        basic::verify(site_users, &self.shared, &self.reserve, source, user, pass)
+        let shared = if shared_users { &self.shared[..] } else { &[] };
+        basic::verify(site_users, shared, &self.reserve, source, user, pass)
     }
 
     /// Verifies a TOTP code against a shared user's secret.
@@ -141,6 +143,36 @@ impl Authenticator {
     /// Verifies a session cookie value against the host.
     pub fn verify_session(&self, value: &str, host: &str, now: SystemTime) -> Option<SiteSession> {
         session::verify(&self.secret, value, host, now)
+    }
+
+    pub(crate) fn populate_visitor(
+        &self,
+        session: SiteSession,
+        site_users: &[String],
+        shared_users: bool,
+        visitor: &mut crate::web::identity::Visitor,
+    ) -> bool {
+        if session.c.is_empty() {
+            if !site_users
+                .iter()
+                .any(|entry| users::split_entry(entry).is_some_and(|(name, _)| name == session.u))
+            {
+                return false;
+            }
+        } else {
+            let Some(user) = self.shared.iter().find(|user| {
+                shared_users
+                    && user.name == session.u
+                    && cred_fingerprint(&self.secret, user) == session.c
+            }) else {
+                return false;
+            };
+            visitor.groups.clone_from(&user.groups);
+            visitor.email.clone_from(&user.email);
+            visitor.display_name.clone_from(&user.display_name);
+        }
+        visitor.user = session.u;
+        true
     }
 
     /// The reserved auth paths' entry point (WP-24 §3.3「认证保留路径」):
@@ -179,7 +211,6 @@ impl Authenticator {
     /// issues the nonce cookie + signed state, stores the PKCE verifier
     /// and redirects to the provider's authorization endpoint.
     fn oauth_start(&self, cx: AuthCx<'_>) -> AuthPathReply {
-        let query = login_page::next_from_query(cx.query);
         // The query carries provider=<key>&origin=<url>&next=<path>.
         let param = |name: &str| {
             cx.query
@@ -224,9 +255,8 @@ impl Authenticator {
             .expect("pkce table")
             .insert(signed.clone(), verifier);
         let redirect_uri = format!("https://{}{AUTH_PATH}/oauth/callback", cx.host);
-        let url = crate::web::auth::oauth::flow::authorize_url(
-            provider, &signed, &redirect_uri, &pkce,
-        );
+        let url =
+            crate::web::auth::oauth::flow::authorize_url(provider, &signed, &redirect_uri, &pkce);
         let nonce_cookie = (
             "gately_oauth_nonce".to_owned(),
             format!("{nonce}; Path={AUTH_PATH}; HttpOnly; Max-Age=600"),
@@ -285,13 +315,7 @@ impl Authenticator {
         // The async token/identity exchange happens in the wiring layer
         // (it needs the HTTP client); here we acknowledge the verified
         // callback with the page that explains the hand-off.
-        login_page::page_reply(
-            &LoginPage::default(),
-            None,
-            false,
-            cx.host,
-            &state.next,
-        )
+        login_page::page_reply(&LoginPage::default(), None, false, cx.host, &state.next)
     }
 
     /// Whether the shared-user pool makes the verification-code box part
@@ -333,8 +357,8 @@ impl Authenticator {
         if self.reserve.locked(cx.source, std::time::Instant::now()) {
             return login_page::throttled_reply(page, self.page_needs_code(site), cx.host, next);
         }
-        let Some(slot) = self.reserve.try_acquire(cx.source) else {
-            return login_page::busy_reply(page, cx.host);
+        let Some(slot) = self.reserve.try_acquire_running(cx.source) else {
+            return login_page::throttled_reply(page, self.page_needs_code(site), cx.host, next);
         };
         let hit = self.verify_login(site, &form.username, &form.password);
         drop(slot);
@@ -555,9 +579,9 @@ fn unix_seconds_now() -> u64 {
 #[derive(Debug)]
 pub enum BasicOutcome {
     #[allow(clippy::manual_non_exhaustive)]
-    /// Credentials verified; the slot must be held for the verification
-    /// duration (the caller drops it when the request finishes).
-    Allowed(Slot),
+    /// Credentials verified; the slot releases when dropped. Group names
+    /// come from a verified shared user.
+    Allowed(Slot, Vec<String>),
     /// Wrong credentials (a failure is recorded by the caller).
     Denied,
     /// The source is locked out (10 failures in the window).

@@ -83,24 +83,10 @@ impl Reserve {
     /// attempt — even correct credentials — while [`Reserve::locked`]
     /// is true, before reaching this.
     pub fn try_acquire(&self, source: IpAddr) -> Option<Slot> {
-        let source = source_key(source);
-        let running = {
-            let mut inflight = self.gates.inflight.lock().expect("reserve inflight lock");
-            let held = inflight.entry(source).or_default();
-            if *held >= MAX_INFLIGHT {
-                false
-            } else {
-                *held += 1;
-                true
-            }
-        };
-        if running {
-            return Some(Slot {
-                gates: Arc::clone(&self.gates),
-                source,
-                kind: SlotKind::Running,
-            });
+        if let Some(slot) = self.try_acquire_running(source) {
+            return Some(slot);
         }
+        let source = source_key(source);
         let mut waiting = self.gates.waiting.lock().expect("reserve waiting lock");
         let queued = waiting.entry(source).or_default();
         if *queued >= MAX_WAITING {
@@ -111,6 +97,23 @@ impl Reserve {
             gates: Arc::clone(&self.gates),
             source,
             kind: SlotKind::Queued,
+        })
+    }
+
+    /// Reserves immediate verification capacity. The serving path refuses
+    /// excess work until asynchronous queue hand-off is implemented.
+    pub(crate) fn try_acquire_running(&self, source: IpAddr) -> Option<Slot> {
+        let source = source_key(source);
+        let mut inflight = self.gates.inflight.lock().expect("reserve inflight lock");
+        let held = inflight.entry(source).or_default();
+        if *held >= MAX_INFLIGHT {
+            return None;
+        }
+        *held += 1;
+        Some(Slot {
+            gates: Arc::clone(&self.gates),
+            source,
+            kind: SlotKind::Running,
         })
     }
 

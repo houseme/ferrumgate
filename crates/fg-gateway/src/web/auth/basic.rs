@@ -23,7 +23,7 @@ use super::users::{split_entry, verify_site_user};
 /// Gate order: a [`Reserve::locked`] source is refused outright even
 /// with correct credentials (`Locked`); then a gate slot is acquired —
 /// `Overloaded` (without counting a failure) when the source already
-/// holds MAX_INFLIGHT running plus MAX_WAITING queued verifications.
+/// holds MAX_INFLIGHT running verifications.
 ///
 /// [`BasicOutcome::Denied`] means every configured user missed: **the
 /// caller is responsible for `reserve.record_failure(source, now)`**
@@ -40,7 +40,7 @@ pub fn verify(
     if reserve.locked(source, Instant::now()) {
         return BasicOutcome::Locked;
     }
-    let Some(slot) = reserve.try_acquire(source) else {
+    let Some(slot) = reserve.try_acquire_running(source) else {
         // Overload rejection: no verification ran, so nothing counts.
         return BasicOutcome::Overloaded;
     };
@@ -48,14 +48,14 @@ pub fn verify(
         .iter()
         .any(|entry| verify_site_user(entry, user, pass))
     {
-        return BasicOutcome::Allowed(slot);
+        return BasicOutcome::Allowed(slot, Vec::new());
     }
     // `check_password` returns `None` for TOTP users (correct password
     // included); the explicit `has_totp` guard documents the invariant.
     if let Some(hit) = check_password(shared, user, pass)
         && !hit.has_totp()
     {
-        return BasicOutcome::Allowed(slot);
+        return BasicOutcome::Allowed(slot, hit.groups);
     }
     // No entry matched: the slot is released and the caller records
     // the failure (`Running` slots drop themselves; see `Slot`).
@@ -83,7 +83,7 @@ pub fn parse_header(value: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::web::auth::reserve::{MAX_FAILURES, MAX_INFLIGHT, MAX_WAITING};
+    use crate::web::auth::reserve::{MAX_FAILURES, MAX_INFLIGHT};
     use std::net::Ipv4Addr;
 
     /// A documentation-range source address for the tests.
@@ -108,7 +108,7 @@ mod tests {
     }
 
     fn allowed(outcome: BasicOutcome) -> bool {
-        matches!(outcome, BasicOutcome::Allowed(_))
+        matches!(outcome, BasicOutcome::Allowed(..))
     }
 
     #[test]
@@ -248,15 +248,14 @@ mod tests {
 
     #[test]
     fn exhausted_gates_overload_without_counting() {
-        // 8 运行 + 64 排队全满时直接拒绝（Overloaded）——即便凭据
-        // 正确；此路径不运行任何校验，也不计失败。
+        // 8 个运行位置全满时直接拒绝，不计认证失败。
         let reserve = Reserve::new();
         let mut slots = Vec::new();
-        for _ in 0..MAX_INFLIGHT + MAX_WAITING {
+        for _ in 0..MAX_INFLIGHT {
             slots.push(
                 reserve
-                    .try_acquire(source())
-                    .expect("the gates hold 72 slots"),
+                    .try_acquire_running(source())
+                    .expect("the gates hold eight running slots"),
             );
         }
         let users = ["alice:pw".to_string()];

@@ -8,7 +8,7 @@
 //! validation, behavior and error paths stay identical to the legacy
 //! configuration path.
 
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use serde_json::{Map, Value, json};
 
@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use crate::{
     backend::{BackendPool, RawBackend},
-    config::{ProxyRoute, Route, RouteAction, Routes},
+    config::{PanelRoute, ProxyRoute, Route, RouteAction, Routes},
     domains::normalize as legacy_normalize,
     health::{HealthCheck, RawHealthCheck},
     site::{RawResponse, SiteResponse},
+    source_policy::{RawSourcePolicy, SourcePolicy},
     static_files::RawStatic,
     web::{
         identity,
@@ -35,11 +36,8 @@ use crate::{
 
 /// A site compiled for the legacy serving pipeline: either a reverse
 /// proxy route or one of the direct response sites (redirect, static,
-/// text).
-pub enum CompiledSiteHandler {
-    Proxy(ProxyRoute),
-    Response(SiteResponse),
-}
+/// text or navigation panel).
+pub(crate) type CompiledSiteHandler = RouteAction;
 
 /// Compiles one webservice model site into the handler shape the legacy
 /// pipeline consumes:
@@ -55,6 +53,7 @@ pub enum CompiledSiteHandler {
 ///   `text_content_type` (empty = legacy default `text/plain;
 ///   charset=utf-8`).
 /// - `static`: `SiteResponse::Static` rooted at `root`.
+/// - `panel`: render the named panel after site access and authentication.
 ///
 /// The compile of static sites touches the filesystem (canonicalizing
 /// and opening the root), so — like `SiteResponse::compile` itself —
@@ -85,8 +84,29 @@ pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Ve
                 raw_static(&site.root).map_err(|error| vec![format!("site {label}: {error}")])?;
             compile_response(RawResponse::Static(raw), &label).await
         }
+        "panel" => {
+            let key = site.panel.trim();
+            if !super::panel::is_valid_key(key) {
+                return Err(vec![format!("site {label}: panel requires a valid key")]);
+            }
+            let source = SourcePolicy::compile(RawSourcePolicy {
+                allow: (!site.access_allow.is_empty()).then(|| site.access_allow.clone()),
+                deny: site.access_deny.clone(),
+            })
+            .map_err(|error| vec![format!("site {label}: {error:#}")])?;
+            let mut errors = Vec::new();
+            let options = compile_wp23_options(site, &label, &mut errors);
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+            Ok(CompiledSiteHandler::Panel(Box::new(PanelRoute {
+                key: key.to_owned(),
+                options,
+                source,
+            })))
+        }
         other => Err(vec![format!(
-            "site {label}: unknown site_type {other:?} (expected proxy, redirect, static or text)"
+            "site {label}: unknown site_type {other:?} (expected proxy, redirect, static, text or panel)"
         )]),
     }
 }
@@ -187,7 +207,7 @@ fn compile_wp23_options(
         // batch passes the real listener key through).
         basic_auth: site.basic_auth,
         web_auth: site.web_auth,
-        site_users: site.users.clone(),
+        site_users: site.users.clone().into(),
         shared_users: site.shared_users,
         login_style: site.login_style.clone(),
         cookie_name: crate::web::auth::session::cookie_name("main", &site.key),
@@ -268,12 +288,35 @@ pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> 
     let mut by_host: HashMap<String, Vec<Route>> = HashMap::new();
     let mut wildcards: Vec<String> = Vec::new();
     let catch_all = "*".to_owned();
+    let mut default_error_page = None;
+    let mut found_default = false;
 
     for site in &listener.sites {
-        if !site.enable {
+        let default = !found_default
+            && (site.domains.is_empty() || site.domains.iter().any(|domain| domain.trim() == "*"));
+        if !site.enable && !default {
             continue;
         }
         let label = site_label(site);
+        let error_page = match site
+            .error_page
+            .as_ref()
+            .map(|page| page.compile())
+            .transpose()
+        {
+            Ok(page) => page.map(Arc::new),
+            Err(error) => {
+                errors.push(format!("site {label}: errorPage: {error}"));
+                continue;
+            }
+        };
+        if default {
+            found_default = true;
+            default_error_page = error_page.clone();
+        }
+        if !site.enable {
+            continue;
+        }
         let mut domains: Vec<&String> = site.domains.iter().collect();
         if site.domains.is_empty() {
             domains.push(&catch_all);
@@ -297,8 +340,7 @@ pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> 
                 wildcards.push(host.clone());
             }
             let action = match compile_site_handler(site).await {
-                Ok(CompiledSiteHandler::Proxy(route)) => RouteAction::Proxy(route),
-                Ok(CompiledSiteHandler::Response(response)) => RouteAction::Response(response),
+                Ok(action) => action,
                 Err(site_errors) => {
                     errors.extend(
                         site_errors
@@ -311,6 +353,7 @@ pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> 
             by_host.entry(host).or_default().push(Route {
                 prefix: "/".to_owned(),
                 action,
+                error_page: error_page.clone(),
             });
         }
     }
@@ -321,7 +364,12 @@ pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> 
         routes.sort_unstable_by_key(|route| std::cmp::Reverse(route.prefix.len()));
     }
     wildcards.sort_by_key(|pattern| std::cmp::Reverse(pattern.len()));
-    Ok(Routes { by_host, wildcards })
+    Ok(Routes {
+        by_host,
+        wildcards,
+        panels: None,
+        default_error_page,
+    })
 }
 
 /// Builds the proxy handler: one primary backend per target (the

@@ -36,6 +36,7 @@ pub struct Problem {
 ///   12-lowercase-hex value;
 /// - an empty `listenIp` becomes `0.0.0.0`.
 pub fn normalize(mut config: FileConfig) -> FileConfig {
+    config.panels = super::panel::normalize_panels(config.panels);
     let random = aws_lc_rs::rand::SystemRandom::new();
     let mut listener_keys = HashSet::new();
     for listener in &mut config.listeners {
@@ -64,6 +65,7 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
             site.remark = site.remark.trim().to_string();
             site.redirect_to = site.redirect_to.trim().to_string();
             site.root = site.root.trim().to_string();
+            site.panel = site.panel.trim().to_string();
             site.text_body = site.text_body.trim().to_string();
             site.domains = dedupe_domains(&site.domains);
         }
@@ -121,7 +123,7 @@ fn dedupe_domains(domains: &[String]) -> Vec<String> {
 /// ([`validate_proxy_fields`]). The same domain in multiple sites of one
 /// listener is not an error (first wins — plan §3.3 匹配).
 pub fn validate(config: &FileConfig) -> Vec<Problem> {
-    let mut problems = Vec::new();
+    let mut problems = super::panel::validate_panels(&config.panels);
     let mut seen_keys: HashSet<&str> = HashSet::new();
     let mut seen_ports: HashMap<u16, String> = HashMap::new();
 
@@ -187,6 +189,15 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
         }
     }
 
+    if let Some(page) = &site.error_page
+        && let Err(reason) = page.compile()
+    {
+        problems.push(Problem {
+            field: field("errorPage"),
+            reason,
+        });
+    }
+
     match site.site_type.trim() {
         "proxy" if site.targets.is_empty() => problems.push(Problem {
             field: field("targets"),
@@ -204,10 +215,18 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
             field: field("textBody"),
             reason: "text 站点需要填写 textBody".to_string(),
         }),
-        "proxy" | "redirect" | "static" | "text" => {}
+        "panel" if !super::panel::validate::is_valid_key(site.panel.trim()) => {
+            problems.push(Problem {
+                field: field("panel"),
+                reason: "panel 站点需要合法的导航面板键".to_string(),
+            })
+        }
+        "proxy" | "redirect" | "static" | "text" | "panel" => {}
         other => problems.push(Problem {
             field: field("siteType"),
-            reason: format!("siteType 只能为 proxy、redirect、static 或 text，当前为 {other:?}"),
+            reason: format!(
+                "siteType 只能为 proxy、redirect、static、text 或 panel，当前为 {other:?}"
+            ),
         }),
     }
 
@@ -458,6 +477,7 @@ mod tests {
         FileConfig {
             settings: Settings::default(),
             listeners,
+            panels: Vec::new(),
         }
     }
 

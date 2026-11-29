@@ -25,6 +25,7 @@ pub use render::{
     extract_favicon_candidates_from_html, generate_favicon_from_icon, is_lan_ip, is_link_visible,
     no_stun, render_disabled_html, render_html, render_not_found_html,
 };
+pub(crate) use routes::serve_panel_body;
 pub use routes::{
     ListenersProviderFn, PanelPersistFn, PanelServeRequest, PanelStore, SiteRefsFn, StunLookupFn,
     mount_panel_routes, query_param, serve_panel,

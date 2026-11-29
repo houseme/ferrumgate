@@ -49,6 +49,7 @@ pub(crate) struct Config {
     /// WP-31 ssl.json certificate state (empty provider when the file is
     /// absent); the renewal scheduler keeps the live generation current.
     pub certs: Arc<crate::certs::SslState>,
+    pub authenticator: Option<Arc<crate::web::auth::Authenticator>>,
 }
 
 pub(crate) struct Routes {
@@ -57,16 +58,26 @@ pub(crate) struct Routes {
     // constructor.
     pub(crate) by_host: HashMap<String, Vec<Route>>,
     pub(crate) wildcards: Vec<String>,
+    pub(crate) panels: Option<Arc<crate::web::panel::PanelStore>>,
+    pub(crate) default_error_page: Option<Arc<crate::web::error_pages::ErrorPageOptions>>,
 }
 
 pub(crate) struct Route {
     pub prefix: String,
     pub action: RouteAction,
+    pub error_page: Option<Arc<crate::web::error_pages::ErrorPageOptions>>,
 }
 
 pub(crate) enum RouteAction {
     Proxy(ProxyRoute),
     Response(SiteResponse),
+    Panel(Box<PanelRoute>),
+}
+
+pub(crate) struct PanelRoute {
+    pub key: String,
+    pub options: SiteProxyOptions,
+    pub source: crate::source_policy::SourcePolicy,
 }
 
 pub(crate) struct ProxyRoute {
@@ -106,7 +117,7 @@ pub(crate) struct SiteProxyOptions {
     pub web_auth: bool,
     /// WP-24: the site's `name:password` user entries, verbatim (the
     /// auth dispatch verifies against them).
-    pub site_users: Vec<String>,
+    pub site_users: Arc<[String]>,
     /// WP-24: shared users may authenticate here (TOTP users via the
     /// web flow only).
     pub shared_users: bool,
@@ -148,7 +159,7 @@ impl Default for SiteProxyOptions {
             retry: false,
             basic_auth: false,
             web_auth: false,
-            site_users: Vec::new(),
+            site_users: Arc::default(),
             shared_users: false,
             login_style: String::new(),
             cookie_name: String::new(),
@@ -167,19 +178,31 @@ impl Routes {
             .flat_map(|(host, routes)| routes.iter().map(|route| (host.as_str(), route)))
     }
 
+    #[cfg(test)]
     pub fn find(&self, host: &str, path: &str) -> Option<&Route> {
-        let routes = self.by_host.get(host).or_else(|| {
-            let matching = self
+        self.find_with_capture(host, path).map(|(route, _)| route)
+    }
+
+    pub fn find_with_capture<'a>(
+        &self,
+        host: &'a str,
+        path: &str,
+    ) -> Option<(&Route, Option<&'a str>)> {
+        let (routes, capture) = if let Some(routes) = self.by_host.get(host) {
+            (routes, None)
+        } else {
+            let (matching, capture) = self
                 .wildcards
                 .iter()
-                .find(|pattern| domains::matches(pattern, host))?;
-            self.by_host.get(matching)
-        })?;
-        routes.iter().find(|route| {
-            route.prefix == "/"
+                .find_map(|pattern| Some((pattern, domains::wildcard_capture(pattern, host)?)))?;
+            (self.by_host.get(matching)?, Some(capture))
+        };
+        routes.iter().find_map(|route| {
+            (route.prefix == "/"
                 || path
                     .strip_prefix(&route.prefix)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+            .then_some((route, capture))
         })
     }
 }
@@ -473,7 +496,11 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             !list.iter().any(|entry| entry.prefix == prefix),
             "duplicate host and path_prefix at routes[{index}]"
         );
-        list.push(Route { prefix, action });
+        list.push(Route {
+            prefix,
+            action,
+            error_page: None,
+        });
     }
     for list in by_host.values_mut() {
         list.sort_unstable_by_key(|route| std::cmp::Reverse(route.prefix.len()));
@@ -501,8 +528,14 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
         tcp_forward,
         udp_forward,
         settings,
-        routes: Routes { by_host, wildcards },
+        routes: Routes {
+            by_host,
+            wildcards,
+            panels: None,
+            default_error_page: None,
+        },
         certs,
+        authenticator: None,
     })
 }
 

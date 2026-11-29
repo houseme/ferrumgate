@@ -16,26 +16,16 @@ pub(crate) fn normalize(raw: &str) -> Option<String> {
     Some(pattern)
 }
 
-pub(crate) fn matches(pattern: &str, host: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    let Some((prefix, suffix)) = pattern.split_once('*') else {
-        return pattern == host;
-    };
-    let Some(middle) = host
-        .strip_prefix(prefix)
-        .and_then(|rest| rest.strip_suffix(suffix))
-    else {
-        return false;
-    };
+pub(crate) fn wildcard_capture<'a>(pattern: &str, host: &'a str) -> Option<&'a str> {
+    let (prefix, suffix) = pattern.split_once('*')?;
+    let middle = host.strip_prefix(prefix)?.strip_suffix(suffix)?;
     if (prefix.is_empty() && suffix.starts_with('.'))
         || (suffix.is_empty() && prefix.ends_with('.'))
     {
-        return !middle.is_empty();
+        return (!middle.is_empty()).then_some(middle);
     }
     if prefix.ends_with('.') && suffix.starts_with('.') && middle.is_empty() {
-        return false;
+        return None;
     }
-    !middle.contains('.')
+    (pattern == "*" || !middle.contains('.')).then_some(middle)
 }

@@ -11,9 +11,10 @@ use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
     body::{Body, Bytes, Frame, Incoming, SizeHint},
     header::{
-        ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, HeaderMap,
-        HeaderName, HeaderValue, LOCATION, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, SET_COOKIE, TE,
-        TRAILER, TRANSFER_ENCODING, UPGRADE, VIA, WWW_AUTHENTICATE,
+        ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
+        HOST, HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHENTICATE,
+        PROXY_AUTHORIZATION, SET_COOKIE, TE, TRAILER, TRANSFER_ENCODING, UPGRADE, VIA,
+        WWW_AUTHENTICATE,
     },
     http::uri::{Authority, PathAndQuery, Scheme},
 };
@@ -22,7 +23,7 @@ use hyper_util::{
     client::legacy::{Client, Error as SendError, connect::HttpConnector},
     rt::{TokioExecutor, TokioTimer},
 };
-use tokio::time::timeout;
+use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
 
 use crate::{
     config::{self, RouteAction, Routes, Settings, milliseconds},
@@ -30,7 +31,9 @@ use crate::{
     tls::ConnectionIdentity,
     web::{
         auth::{self, AuthPathReply, AuthSite, Authenticator, BasicOutcome},
-        identity,
+        error_pages::{self, ErrorPageOptions, RequestMeta},
+        identity::{self, Visitor},
+        panel::{PanelServeRequest, serve_panel_body},
         proxy::{
             cors, headers,
             rewrite::{self, Outcome},
@@ -64,6 +67,10 @@ type Reply = Response<Either<DataBody, LocalBody>>;
 /// Buffer size above which a request body is no longer replayed and the
 /// attempt plan collapses to a single backend (WP-23 3b).
 const MAX_REPLAY_BYTES: usize = 256 * 1024;
+
+// Shared across listener and configuration generations so reload does not
+// add more concurrent password work.
+static PASSWORD_WORKERS: Semaphore = Semaphore::const_new(16);
 
 pub(crate) struct Proxy {
     routes: Routes,
@@ -129,9 +136,6 @@ impl Proxy {
 
     /// Attaches the generation's authenticator (built from the
     /// webservice settings' `authSecret` + `authUsers`).
-    // Only the pipeline tests call it so far; the webservice
-    // configuration wiring (dir_config) attaches it in production.
-    #[allow(dead_code)]
     pub(crate) fn with_authenticator(mut self, authenticator: Arc<Authenticator>) -> Self {
         self.authenticator = authenticator;
         self
@@ -256,16 +260,30 @@ impl Proxy {
         if !config::valid_authority(&authority) {
             return reply(StatusCode::BAD_REQUEST);
         }
-        let (route, mut attempts) = {
-            let host = config::canonical_host(authority.host()).expect("validated authority");
+        let host = config::canonical_host(authority.host()).expect("validated authority");
+        let (route, mut attempts, error_page) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
             }
-            let Some(route) = self.routes.find(&host, target.path()) else {
-                return reply(StatusCode::NOT_FOUND);
+            let Some((route, wildcard_capture)) =
+                self.routes.find_with_capture(&host, target.path())
+            else {
+                return site_error(
+                    self.routes.default_error_page.as_deref(),
+                    &request,
+                    &host,
+                    StatusCode::NOT_FOUND,
+                );
             };
-            let route = match &route.action {
-                RouteAction::Proxy(route) => route,
+            let error_page = route.error_page.as_deref();
+            let options: &config::SiteProxyOptions = match &route.action {
+                RouteAction::Proxy(route) => &route.options,
+                RouteAction::Panel(panel) => {
+                    if !panel.source.permits(peer.ip()) {
+                        return reply(StatusCode::FORBIDDEN);
+                    }
+                    &panel.options
+                }
                 RouteAction::Response(site) => {
                     if request.headers().contains_key(UPGRADE) {
                         return reply(StatusCode::NOT_IMPLEMENTED);
@@ -281,14 +299,15 @@ impl Proxy {
                         .await
                     {
                         Ok(response) => response.map(Either::Right),
-                        Err(status) => reply(status),
+                        Err(status) => site_error(error_page, &request, &host, status),
                     };
                 }
             };
             // WP-23 per-site options. Every step below is a no-op on the
             // TOML path (`SiteProxyOptions::default`), so legacy routes
             // behave byte-for-byte as before.
-            let options = &route.options;
+            let mut visitor = matches!(route.action, RouteAction::Panel(_)).then(Visitor::default);
+            let mut authed = false;
             // WP-26: the access decision chain runs before authentication
             // (§3.3 order): bans, deny lists, IP lists (path rules
             // override), knock, country. Rejections answer per the deny
@@ -351,6 +370,29 @@ impl Proxy {
                 .await;
                 match outcome {
                     auth::forward_auth::SubRequestOutcome::Allowed { identity, .. } => {
+                        authed = true;
+                        if let Some(visitor) = &mut visitor {
+                            for (name, value) in &identity {
+                                match name.as_str() {
+                                    "remote-user"
+                                    | "x-auth-request-user"
+                                    | "x-forwarded-user"
+                                    | "x-webauth-user" => visitor.user.clone_from(value),
+                                    "remote-groups"
+                                    | "x-auth-request-groups"
+                                    | "x-forwarded-groups" => {
+                                        visitor.groups.extend(
+                                            value
+                                                .split(',')
+                                                .map(str::trim)
+                                                .filter(|g| !g.is_empty())
+                                                .map(str::to_owned),
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         // The auth service approved: strip any
                         // visitor-supplied copies of the identity headers
                         // first, then write the approved values (they are
@@ -363,6 +405,9 @@ impl Proxy {
                             }
                         }
                     }
+                    auth::forward_auth::SubRequestOutcome::Unreachable => {
+                        return site_error(error_page, &request, &host, StatusCode::BAD_GATEWAY);
+                    }
                     outcome => return forward_auth_reply(outcome),
                 }
             }
@@ -373,26 +418,56 @@ impl Proxy {
             // its own response; unconfigured sites never enter here.
             if options.web_auth || options.basic_auth {
                 if target.path().starts_with(auth::AUTH_PATH) {
-                    // The reserved auth paths never proxy: the body is
-                    // buffered here (the login form) and the reply comes
-                    // straight from the authenticator — 404 for unknown
-                    // auth subpaths.
+                    let login_post = request.method() == Method::POST
+                        && matches!(target.path().strip_prefix(auth::AUTH_PATH), Some("" | "/"));
                     let (parts, incoming) = request.into_parts();
-                    let bytes = auth_form_body(incoming).await;
-                    let cx = auth_cx(&parts, &host, peer.ip(), &bytes);
+                    if login_post {
+                        let bytes = auth_form_body(incoming).await;
+                        let authenticator = Arc::clone(&self.authenticator);
+                        let users = Arc::clone(&options.site_users);
+                        let shared_users = options.shared_users;
+                        let login_style = options.login_style.clone();
+                        let cookie_name = options.cookie_name.clone();
+                        let host = host.into_owned();
+                        return match password_job(move || {
+                            let site = AuthSite {
+                                users: &users,
+                                shared_users,
+                                login_style: &login_style,
+                                cookie_name: &cookie_name,
+                            };
+                            authenticator
+                                .handle_auth_path(&site, auth_cx(&parts, &host, peer.ip(), &bytes))
+                        })
+                        .await
+                        {
+                            Ok(response) => auth_reply(response),
+                            Err(status) => reply(status),
+                        };
+                    }
                     let site = AuthSite {
                         users: &options.site_users,
                         shared_users: options.shared_users,
                         login_style: &options.login_style,
                         cookie_name: &options.cookie_name,
                     };
+                    let cx = auth_cx(&parts, &host, peer.ip(), &[]);
                     return auth_reply(self.authenticator.handle_auth_path(&site, cx));
                 }
-                if let Some(response) =
-                    self.authenticate(options, &request, &host, peer.ip(), &target)
+                if let Some(response) = self
+                    .authenticate(
+                        options,
+                        request.headers(),
+                        &host,
+                        peer.ip(),
+                        &target,
+                        visitor.as_mut(),
+                    )
+                    .await
                 {
                     return response;
                 }
+                authed = true;
             }
             // Forged identity headers go first, before anything reads them.
             identity::strip(request.headers_mut(), &options.identity);
@@ -439,6 +514,36 @@ impl Proxy {
                     return response;
                 }
             }
+            if let RouteAction::Panel(panel) = &route.action {
+                if request.headers().contains_key(UPGRADE) {
+                    return reply(StatusCode::NOT_IMPLEMENTED);
+                }
+                let Some(store) = &self.routes.panels else {
+                    return site_error(error_page, &request, &host, StatusCode::NOT_FOUND);
+                };
+                let req = PanelServeRequest {
+                    method: request.method(),
+                    uri: &Uri::from(target),
+                    headers: request.headers(),
+                    host: &host,
+                    port: authority.port_u16().unwrap_or(if tls_identity.is_some() {
+                        443
+                    } else {
+                        80
+                    }),
+                    client_ip: peer.ip(),
+                    remote_ip: Some(peer.ip()),
+                    authed,
+                    identity: &visitor.unwrap_or_default(),
+                    wildcard_capture,
+                    stun_lookup: None,
+                };
+                return serve_panel_body(store, &panel.key, &req)
+                    .map(|body| Either::Right(Either::Left(body)));
+            }
+            let RouteAction::Proxy(route) = &route.action else {
+                unreachable!("direct responses return before backend selection")
+            };
             // WP-23 3b: retryable sites plan up to three backends, led by
             // the pool policy's pick; `attempts` never comes back empty,
             // so the plan replaces the legacy selection outright (calling
@@ -447,12 +552,17 @@ impl Proxy {
             // backend and behaves as before.
             if options.retry {
                 let attempts = route.backends.attempts(route.health.is_some(), peer.ip());
-                (route, attempts)
+                (route, attempts, error_page)
             } else {
                 let Some(backend) = route.backends.select(route.health.is_some()) else {
-                    return reply(StatusCode::SERVICE_UNAVAILABLE);
+                    return site_error(
+                        error_page,
+                        &request,
+                        &host,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                    );
                 };
-                (route, vec![backend])
+                (route, vec![backend], error_page)
             }
         };
         let grpc = is_grpc(request.headers());
@@ -463,6 +573,18 @@ impl Proxy {
         if grpc && !route.upstream_h2c && attempts[0].scheme != Scheme::HTTPS {
             return reply(StatusCode::BAD_GATEWAY);
         }
+        let error_page = error_page.filter(|_| !grpc && !request.headers().contains_key(UPGRADE));
+        // Use the actual visitor's choices for error pages, even if site policy
+        // rewrites or strips these headers before forwarding to the backend.
+        let error_headers = error_page.map(|_| {
+            let mut headers = HeaderMap::new();
+            for name in [ACCEPT, ACCEPT_LANGUAGE] {
+                for value in request.headers().get_all(&name) {
+                    headers.append(name.clone(), value.clone());
+                }
+            }
+            headers
+        });
         let (handshake, chunked) = if request.headers().contains_key(UPGRADE) {
             if downstream_h2 {
                 return reply(StatusCode::BAD_REQUEST);
@@ -649,6 +771,21 @@ impl Proxy {
         }
         let outcome =
             outcome.expect("the attempt plan is never empty, so the loop always concludes");
+        let page_request = || {
+            error_headers.as_ref().map(|headers| RequestMeta {
+                method: &template.method,
+                headers,
+                host: &host,
+                path: template.uri.path(),
+                now: SystemTime::now(),
+            })
+        };
+        let gateway_error = |status| match (error_page, page_request()) {
+            (Some(page), Some(meta)) => page_reply(error_pages::render_error_response(
+                page, None, &meta, status,
+            )),
+            _ => reply(status),
+        };
 
         match outcome {
             AttemptOutcome::Served(mut response)
@@ -675,32 +812,51 @@ impl Proxy {
             }
             AttemptOutcome::Served(mut response) if !response.status().is_informational() => {
                 if strip_hop_headers(response.headers_mut()).is_err() {
-                    return reply(StatusCode::BAD_GATEWAY);
+                    return gateway_error(StatusCode::BAD_GATEWAY);
                 }
-                headers::apply(response.headers_mut(), &route.options.response_headers);
+                let status = response.status();
+                let intercepted = error_page
+                    .filter(|_| status.is_client_error() || status.is_server_error())
+                    .and_then(|page| {
+                        error_pages::intercept_backend_error(
+                            page,
+                            None,
+                            &page_request()?,
+                            status,
+                            response.headers(),
+                        )
+                    });
+                let mut reply = if let Some(page) = intercepted {
+                    // Response edits target the upstream representation. The
+                    // gateway-generated page owns its body and security headers.
+                    page_reply(page)
+                } else {
+                    headers::apply(response.headers_mut(), &route.options.response_headers);
+                    let trailers = downstream_h2 && response.version() == Version::HTTP_2;
+                    response.map(|body| Either::Left(DataBody::new(body, trailers)))
+                };
                 if let Some(origin) = cors_origin.as_deref()
                     && let Some(cors) = route.options.cors.as_ref()
                 {
-                    let fields = response.headers_mut();
+                    let fields = reply.headers_mut();
                     for (name, value) in cors.response_headers(origin) {
                         fields.insert(name, value);
                     }
                 }
-                let trailers = downstream_h2 && response.version() == Version::HTTP_2;
-                *response.version_mut() = downstream_version;
-                response.map(|body| Either::Left(DataBody::new(body, trailers)))
+                *reply.version_mut() = downstream_version;
+                reply
             }
-            AttemptOutcome::Served(_) => reply(StatusCode::BAD_GATEWAY),
+            AttemptOutcome::Served(_) => gateway_error(StatusCode::BAD_GATEWAY),
             AttemptOutcome::Failed(error) => {
                 tracing::debug!(
                     connect_error = error.is_connect(),
                     "upstream request failed"
                 );
-                reply(StatusCode::BAD_GATEWAY)
+                gateway_error(StatusCode::BAD_GATEWAY)
             }
             AttemptOutcome::TimedOut => {
                 tracing::debug!("upstream response header deadline expired");
-                reply(StatusCode::GATEWAY_TIMEOUT)
+                gateway_error(StatusCode::GATEWAY_TIMEOUT)
             }
         }
     }
@@ -712,52 +868,72 @@ impl Proxy {
     /// `next`; other clients are refused. With basic and web configured
     /// together the session wins and basic stays the fallback. Basic
     /// failures land in the failure reserve (Denied → 401 with the
-    /// challenge, Locked → 429, Overloaded → 503).
-    fn authenticate(
+    /// challenge, Locked or Overloaded → 429).
+    async fn authenticate(
         &self,
         options: &config::SiteProxyOptions,
-        request: &Request<Incoming>,
+        headers: &HeaderMap,
         host: &str,
         source: IpAddr,
         target: &PathAndQuery,
+        mut visitor: Option<&mut Visitor>,
     ) -> Option<Reply> {
         let authenticator = &self.authenticator;
         let mut authenticated = false;
         if options.web_auth
-            && let Some(value) = cookie_value(request.headers(), &options.cookie_name)
-            && authenticator
-                .verify_session(value, host, SystemTime::now())
-                .is_some()
+            && let Some(value) = cookie_value(headers, &options.cookie_name)
+            && let Some(session) = authenticator.verify_session(value, host, SystemTime::now())
         {
             authenticated = true;
+            if let Some(visitor) = visitor.as_deref_mut() {
+                authenticated = authenticator.populate_visitor(
+                    session,
+                    &options.site_users,
+                    options.shared_users,
+                    visitor,
+                );
+            }
         }
         if !authenticated
             && options.basic_auth
-            && let Some((user, pass)) = request
-                .headers()
+            && let Some((user, pass)) = headers
                 .get(AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
                 .and_then(auth::basic::parse_header)
         {
-            // TODO(WP-24 wiring): the bcrypt verification currently
-            // runs inline on the request path; move it to the
-            // blocking pool when the production settings wiring
-            // lands (the plan puts verification on a thread pool).
-            match authenticator.check_basic(&options.site_users, source, &user, &pass) {
-                BasicOutcome::Allowed(slot) => {
-                    // The verification is done; the slot releases.
-                    drop(slot);
-                    authenticated = true;
-                }
-                BasicOutcome::Denied => {
+            let authenticator = Arc::clone(authenticator);
+            let site_users = Arc::clone(&options.site_users);
+            let shared_users = options.shared_users;
+            let result = password_job(move || {
+                let outcome =
+                    authenticator.check_basic(&site_users, shared_users, source, &user, &pass);
+                if matches!(outcome, BasicOutcome::Denied) {
                     authenticator
                         .reserve()
                         .record_failure(source, Instant::now());
+                }
+                (user, outcome)
+            })
+            .await;
+            let (user, outcome) = match result {
+                Ok(result) => result,
+                Err(status) => return Some(reply(status)),
+            };
+            match outcome {
+                BasicOutcome::Allowed(slot, groups) => {
+                    // The verification is done; the slot releases.
+                    drop(slot);
+                    authenticated = true;
+                    if let Some(visitor) = visitor {
+                        visitor.user = user;
+                        visitor.groups = groups;
+                    }
+                }
+                BasicOutcome::Denied => {
                     return Some(basic_challenge(StatusCode::UNAUTHORIZED));
                 }
-                BasicOutcome::Locked => return Some(reply(StatusCode::TOO_MANY_REQUESTS)),
-                BasicOutcome::Overloaded => {
-                    return Some(reply(StatusCode::SERVICE_UNAVAILABLE));
+                BasicOutcome::Locked | BasicOutcome::Overloaded => {
+                    return Some(reply(StatusCode::TOO_MANY_REQUESTS));
                 }
             }
         }
@@ -766,7 +942,7 @@ impl Proxy {
         }
         // Browsers get the login page; the original target rides along
         // (encoded, so `&`/`=` inside it cannot break the query).
-        if options.web_auth && accepts_html(request.headers()) {
+        if options.web_auth && accepts_html(headers) {
             let next = auth::login_page::encode_next(target.as_str());
             return Some(auth_reply(auth::login_page::redirect_reply(
                 &format!("{}?next={next}", auth::AUTH_PATH),
@@ -780,6 +956,25 @@ impl Proxy {
         } else {
             reply(StatusCode::UNAUTHORIZED)
         })
+    }
+}
+
+/// Running bcrypt cannot be interrupted. The job holds its permit until it
+/// finishes, and dropping the request aborts any job still awaiting a worker.
+async fn password_job<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, StatusCode> {
+    let permit = PASSWORD_WORKERS
+        .try_acquire()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let mut job = JoinSet::new();
+    job.spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    });
+    match job.join_next().await {
+        Some(Ok(result)) => Ok(result),
+        _ => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
 }
 
@@ -1009,6 +1204,35 @@ fn reply(status: StatusCode) -> Reply {
     response
 }
 
+fn site_error(
+    page: Option<&ErrorPageOptions>,
+    request: &Request<Incoming>,
+    host: &str,
+    status: StatusCode,
+) -> Reply {
+    if let Some(page) = page
+        && (status == StatusCode::NOT_FOUND || status.is_server_error())
+        && !request.headers().contains_key(UPGRADE)
+        && !is_grpc(request.headers())
+    {
+        let meta = RequestMeta {
+            method: request.method(),
+            headers: request.headers(),
+            host,
+            path: request.uri().path(),
+            now: SystemTime::now(),
+        };
+        return page_reply(error_pages::render_error_response(
+            page, None, &meta, status,
+        ));
+    }
+    reply(status)
+}
+
+fn page_reply(response: Response<Full<Bytes>>) -> Reply {
+    response.map(|body| Either::Right(Either::Left(body)))
+}
+
 fn is_forwarding_header(name: &HeaderName) -> bool {
     matches!(name.as_str(), "forwarded" | "x-real-ip") || name.as_str().starts_with("x-forwarded-")
 }
@@ -1202,6 +1426,44 @@ impl Body for ReplayBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_password_job_never_uses_a_blocking_worker() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let ran = Arc::new(AtomicBool::new(false));
+        runtime.block_on(async {
+            let (release, released) = mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let holder = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                released.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            let observed = Arc::clone(&ran);
+            let mut waiting = Box::pin(password_job(move || {
+                observed.store(true, Ordering::Relaxed)
+            }));
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            drop(waiting);
+            release.send(()).unwrap();
+            holder.await.unwrap();
+        });
+        drop(runtime);
+        assert!(!ran.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn removes_all_connection_values_and_only_hop_headers() {

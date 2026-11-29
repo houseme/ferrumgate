@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 pub struct FileConfig {
     pub settings: Settings,
     pub listeners: Vec<Listener>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub panels: Vec<super::panel::Panel>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -102,8 +104,12 @@ pub struct Site {
     pub group: String,
     /// Domain rules; at most one `*` per entry.
     pub domains: Vec<String>,
-    /// proxy | redirect | static | text.
+    /// proxy | redirect | static | text | panel.
+    #[serde(alias = "type")]
     pub site_type: String,
+    /// The navigation panel key (site_type = panel).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub panel: String,
     /// Reverse-proxy fields (site_type = proxy).
     pub targets: Vec<String>,
     /// Load policy: "" | round_robin | random | ip_hash | least_conn.
@@ -136,6 +142,9 @@ pub struct Site {
     /// `Key: Value` lines; an empty value deletes.
     pub request_headers: Vec<String>,
     pub response_headers: Vec<String>,
+    /// Opt in to the site's built-in error page and upstream interception.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_page: Option<ErrorPageSite>,
     /// Empty allow list = CORS disabled.
     pub cors: CorsSite,
     /// At most 16 entries.
@@ -193,6 +202,26 @@ pub struct ForwardAuthSite {
     pub copy_headers: Vec<String>,
 }
 
+/// Built-in error page selection and optional upstream status matches.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ErrorPageSite {
+    /// Built-in style ID. Empty uses the minimal page.
+    pub style: String,
+    /// Comma-separated codes, ranges and classes such as `404,5xx`.
+    pub intercept: String,
+}
+
+impl ErrorPageSite {
+    pub(crate) fn compile(&self) -> Result<super::error_pages::ErrorPageOptions, String> {
+        Ok(super::error_pages::ErrorPageOptions {
+            style: self.style.parse()?,
+            custom: None,
+            intercept: super::error_pages::StatusSpec::parse_list(&self.intercept)?,
+        })
+    }
+}
+
 impl Default for Site {
     /// The upstream semantics the serde defaults express: sites start
     /// enabled with forwarding headers on. A manual impl keeps the Rust
@@ -207,6 +236,7 @@ impl Default for Site {
             group: String::new(),
             domains: Vec::new(),
             site_type: String::new(),
+            panel: String::new(),
             targets: Vec::new(),
             lb_policy: String::new(),
             upstream_h2c: false,
@@ -224,6 +254,7 @@ impl Default for Site {
             rewrites: Vec::new(),
             request_headers: Vec::new(),
             response_headers: Vec::new(),
+            error_page: None,
             cors: Default::default(),
             identity_headers: Vec::new(),
             user_routes: Vec::new(),
@@ -565,6 +596,7 @@ mod tests {
                 },
                 Listener::default(),
             ],
+            panels: Vec::new(),
         };
 
         let json = serde_json::to_string(&original).expect("serialize");

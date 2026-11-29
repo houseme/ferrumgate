@@ -5,22 +5,44 @@
 //! listeners are rejected until multi-listener serving lands.
 #![allow(dead_code)]
 
-use std::path::Path;
 use std::sync::Arc;
+use std::{io::ErrorKind, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
+use tokio::{fs, io::AsyncReadExt};
 
 use crate::acme::Managed;
 use crate::config::{Config, Settings as LegacySettings};
 use crate::web::model::{FileConfig as WebFileConfig, Listener};
+use crate::web::{
+    auth::{Authenticator, shared::AuthUser},
+    panel::{PanelStore, validate_panels},
+};
 
 /// The management settings file (fg-core owns its schema).
 type ManagementSettings = fg_core::settings::Settings;
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
-    let bytes = std::fs::read(path).with_context(|| format!("读取 {} 失败", path.display()))?;
-    serde_json::from_slice(&bytes).with_context(|| format!("解析 {} 失败", path.display()))
+async fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Result<Option<T>> {
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let path = dir.join(name);
+    match fs::metadata(&path).await {
+        Ok(metadata) => ensure!(metadata.is_file(), "{name} 必须是普通文件"),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("检查 {name} 失败")),
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .await
+        .with_context(|| format!("打开 {name} 失败"))?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .with_context(|| format!("读取 {name} 失败"))?;
+    ensure!(bytes.len() as u64 <= LIMIT, "{name} 超过 64 MiB");
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("解析 {name} 失败"))
 }
 
 /// Assembles the runtime config from a configuration directory.
@@ -29,15 +51,11 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 pub(crate) async fn load(dir: &Path, _managed: Arc<Managed>) -> Result<Config> {
     ensure!(dir.is_dir(), "配置目录 {} 不存在或不是目录", dir.display());
     let management: ManagementSettings =
-        read_json(&dir.join("ferrumgate.json")).context("读取 ferrumgate.json 失败")?;
-    let webservice: WebFileConfig = match std::fs::read(dir.join("webservice.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("解析 webservice.json 失败")?,
-        // No webservice document: the gateway runs management-only.
-        Err(_) if !dir.join("webservice.json").exists() => WebFileConfig::default(),
-        Err(error) => return Err(error).context("读取 webservice.json 失败"),
-    };
+        read_json(dir, "ferrumgate.json").await?.unwrap_or_default();
+    let webservice: WebFileConfig = read_json(dir, "webservice.json").await?.unwrap_or_default();
 
-    let listener = first_enabled_listener(&webservice)?;
+    let default_listener = Listener::default();
+    let listener = first_enabled_listener(&webservice)?.unwrap_or(&default_listener);
     let legacy_settings = derive_settings(&management, listener, webservice.settings.enable);
 
     // The web model owns its certificates in ssl.json (WP-31); the TOML
@@ -59,9 +77,58 @@ pub(crate) async fn load(dir: &Path, _managed: Arc<Managed>) -> Result<Config> {
     .await
     .context("编译 TLS 失败")?;
 
-    let routes = crate::web::bridge::compile_routes(listener)
+    let mut routes = crate::web::bridge::compile_routes(listener)
         .await
         .map_err(|errors| anyhow::anyhow!("webservice.json 校验失败：{}", errors.join("；")))?;
+    let authenticator = if listener
+        .sites
+        .iter()
+        .any(|site| site.enable && (site.web_auth || site.basic_auth))
+    {
+        let settings = &webservice.settings;
+        let mut generated = [0; 32];
+        let secret = if settings.auth_secret.is_empty() {
+            getrandom::fill(&mut generated)
+                .map_err(|error| anyhow::anyhow!("生成站点会话签名密钥失败：{error}"))?;
+            generated.as_slice()
+        } else {
+            settings.auth_secret.as_bytes()
+        };
+        let users = settings
+            .auth_users
+            .iter()
+            .map(|user| AuthUser {
+                id: user.id.clone(),
+                name: user.name.clone(),
+                password: user.password.clone(),
+                totp_secret: user.totp_secret.clone(),
+                remark: user.remark.clone(),
+                email: user.email.clone(),
+                display_name: user.display_name.clone(),
+                groups: user.groups.clone(),
+            })
+            .collect();
+        Some(Arc::new(Authenticator::new(secret, users)))
+    } else {
+        None
+    };
+    let panels = PanelStore::new(webservice.panels);
+    let problems = validate_panels(&panels.snapshot());
+    if !problems.is_empty() {
+        let reasons = problems
+            .iter()
+            .map(|problem| format!("{}: {}", problem.field, problem.reason))
+            .collect::<Vec<_>>();
+        anyhow::bail!("webservice.json 校验失败：{}", reasons.join("；"));
+    }
+    if routes
+        .iter()
+        .any(|(_, route)| matches!(route.action, crate::config::RouteAction::Panel(_)))
+    {
+        routes.panels = Some(Arc::new(
+            panels.with_generation_links(&webservice.listeners),
+        ));
+    }
 
     let portforward = crate::config::load_portforward_json(dir).await?;
     let (tcp_forward, udp_forward) = portforward.unwrap_or_default();
@@ -75,22 +142,25 @@ pub(crate) async fn load(dir: &Path, _managed: Arc<Managed>) -> Result<Config> {
         tcp_forward,
         udp_forward,
         certs: Arc::new(ssl_state),
+        authenticator,
     })
 }
 
-fn first_enabled_listener(webservice: &WebFileConfig) -> Result<&Listener> {
-    let enabled: Vec<&Listener> = webservice
+fn first_enabled_listener(webservice: &WebFileConfig) -> Result<Option<&Listener>> {
+    let mut enabled = webservice
         .listeners
         .iter()
-        .filter(|listener| listener.enable)
-        .collect();
-    ensure!(!enabled.is_empty(), "webservice.json 没有启用的监听器");
+        .filter(|listener| listener.enable);
+    let first = enabled.next();
     ensure!(
-        enabled.len() == 1,
-        "当前版本只支持一个启用的监听器（读到 {} 个）；其余监听器请先停用",
-        enabled.len()
+        first.is_some() || !webservice.settings.enable,
+        "webservice.json 没有启用的监听器"
     );
-    Ok(enabled[0])
+    ensure!(
+        enabled.next().is_none(),
+        "当前版本只支持一个启用的监听器；其余监听器请先停用"
+    );
+    Ok(first)
 }
 
 /// Derives the legacy server settings the serving pipeline still
@@ -123,6 +193,10 @@ fn derive_settings(
         // The legacy connection-lifetime guard has no new-model knob; keep
         // the legacy default (0 would expire every connection instantly).
         connection_lifetime_ms: 300_000,
-        shutdown_timeout_ms: management.shutdown_timeout_ms.max(0) as u64,
+        shutdown_timeout_ms: if management.shutdown_timeout_ms > 0 {
+            management.shutdown_timeout_ms as u64
+        } else {
+            10_000
+        },
     }
 }
