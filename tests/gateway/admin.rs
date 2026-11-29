@@ -553,10 +553,16 @@ async fn management_applies_settings_live_and_restarts_with_saved_listener_and_m
     req.headers_mut().insert(header::COOKIE, cookie.parse()?);
     let session = send(&mut client, req).await?;
     let session: Value = serde_json::from_slice(&session.into_body().collect().await?.to_bytes())?;
-    let disabled = &[
+    let disabled = [
+        #[cfg(feature = "mod-ddns")]
+        "ddns",
         "webservice",
         #[cfg(feature = "mod-cron")]
         "cron",
+        #[cfg(feature = "mod-webdav")]
+        "webdav",
+        #[cfg(feature = "mod-filebrowser")]
+        "filebrowser",
         #[cfg(feature = "mod-notify")]
         "notify",
         #[cfg(feature = "mod-perf")]

@@ -37,11 +37,15 @@ use tokio::{
 use crate::logging::RuntimeLogs;
 
 mod cert_admin;
+#[cfg(feature = "mod-ddns")]
+mod ddns;
 mod nginx_import;
 #[cfg(feature = "mod-notify")]
 mod notify;
 mod portforward_admin;
 mod web_admin;
+#[cfg(feature = "mod-webdav")]
+mod webdav;
 
 /// How `bootstrap::serve` finished: a normal drain or a restart request.
 pub enum Outcome {
@@ -77,6 +81,12 @@ const MANAGEMENT_REGISTRY: fg_core::registry::Registry = fg_core::registry::Regi
     "notify",
     #[cfg(feature = "mod-perf")]
     "perf",
+    #[cfg(feature = "mod-ddns")]
+    "ddns",
+    #[cfg(feature = "mod-webdav")]
+    "webdav",
+    #[cfg(feature = "mod-filebrowser")]
+    "filebrowser",
 ]);
 
 struct ManagementModules {
@@ -86,6 +96,12 @@ struct ManagementModules {
     notify: Option<fg_notify::Module>,
     #[cfg(feature = "mod-perf")]
     perf: Option<fg_perf::Module>,
+    #[cfg(feature = "mod-ddns")]
+    ddns: Option<fg_ddns::Module>,
+    #[cfg(feature = "mod-webdav")]
+    webdav: Option<fg_webdav::Module>,
+    #[cfg(feature = "mod-filebrowser")]
+    filebrowser: Option<fg_filebrowser::Module>,
 }
 
 impl ManagementModules {
@@ -100,6 +116,12 @@ impl ManagementModules {
             ("notify", self.notify.is_some()),
             #[cfg(feature = "mod-perf")]
             ("perf", self.perf.is_some()),
+            #[cfg(feature = "mod-ddns")]
+            ("ddns", self.ddns.is_some()),
+            #[cfg(feature = "mod-webdav")]
+            ("webdav", self.webdav.is_some()),
+            #[cfg(feature = "mod-filebrowser")]
+            ("filebrowser", self.filebrowser.is_some()),
         ]
         .into_iter()
         .filter(|(_, enabled)| !enabled)
@@ -124,6 +146,21 @@ impl ManagementModules {
             Some(module) => module.mount_admin(router),
             None => router,
         };
+        #[cfg(feature = "mod-ddns")]
+        let router = match &self.ddns {
+            Some(module) => module.mount_admin(router),
+            None => router,
+        };
+        #[cfg(feature = "mod-webdav")]
+        let router = match &self.webdav {
+            Some(module) => webdav::mount(router, module),
+            None => router,
+        };
+        #[cfg(feature = "mod-filebrowser")]
+        let router = match &self.filebrowser {
+            Some(module) => module.mount_admin(router),
+            None => router,
+        };
         router
     }
 
@@ -139,6 +176,18 @@ impl ManagementModules {
         }
         #[cfg(feature = "mod-perf")]
         if let Some(module) = self.perf {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-ddns")]
+        if let Some(module) = self.ddns {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-webdav")]
+        if let Some(module) = self.webdav {
+            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-filebrowser")]
+        if let Some(module) = self.filebrowser {
             tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
         }
         drop(drain);
@@ -219,10 +268,11 @@ pub async fn serve(
         std::future::ready(())
     })?;
     let origin = options.admin_origin.clone();
+    let demo = fg_admin::demo::from_environment_with(options.demo, |name| std::env::var(name).ok());
     let setup_events = events.clone();
     let apply_dir = options.apply_dir.take();
     let data_config = config.clone();
-    let (accounts, tokens, settings, store, shared_config_dir, modules) = tokio::task::spawn_blocking(move || {
+    let (accounts, tokens, settings, store, shared_config_dir, modules, update_cache) = tokio::task::spawn_blocking(move || {
         let store = ConfigStore::open(&directory)?;
         // Snapshot every configuration change except credential and
         // runtime state, so offline rollback requests have versions to use.
@@ -302,10 +352,24 @@ pub async fn serve(
             perf: if settings.snapshot().disabled_modules.iter().any(|id| id == "perf") {
                 None
             } else {
-                fg_perf::Module::configured(store.clone(), setup_events)
+                fg_perf::Module::configured(store.clone(), setup_events.clone())
                     .context("prepare performance monitoring")?
             },
+            #[cfg(feature = "mod-ddns")]
+            ddns: ddns::prepare(store.clone(), setup_events.clone(), &settings)
+                .context("prepare dynamic DNS")?,
+            #[cfg(feature = "mod-webdav")]
+            webdav: webdav::prepare(store.clone(), &settings, setup_events.clone(), demo)
+                .context("prepare WebDAV")?,
+            #[cfg(feature = "mod-filebrowser")]
+            filebrowser: if demo || settings.snapshot().disabled_modules.iter().any(|id| id == "filebrowser") {
+                None
+            } else {
+                fg_filebrowser::Module::configured(store.clone())
+                    .context("prepare File Browser")?
+            },
         };
+        let update_cache = fg_admin::update::load_cache(store.dir());
         Ok::<_, anyhow::Error>((
             Arc::new(manager),
             Arc::new(tokens),
@@ -313,6 +377,7 @@ pub async fn serve(
             store,
             shared_config_dir,
             modules,
+            update_cache,
         ))
     })
     .await??;
@@ -336,7 +401,7 @@ pub async fn serve(
     let listener = TcpListener::bind(address)
         .await
         .context("bind management listener")?;
-    if fg_admin::demo::from_environment_with(options.demo, |name| std::env::var(name).ok()) {
+    if demo {
         fg_admin::demo::enable();
         tracing::info!(target: "fgate::bootstrap", "demo mode enabled: read-only visitor tour");
     }
@@ -359,6 +424,7 @@ pub async fn serve(
                 store,
                 shared_config_dir,
                 modules,
+                update_cache,
                 events,
                 restart,
                 process_start,
@@ -403,6 +469,7 @@ struct ManagementService {
     store: Arc<ConfigStore>,
     shared_config_dir: bool,
     modules: ManagementModules,
+    update_cache: fg_admin::update::UpdateCache,
     events: EventBus,
     restart: RestartTrigger,
     process_start: std::time::SystemTime,
@@ -419,6 +486,7 @@ impl ManagementService {
             store,
             shared_config_dir,
             modules,
+            update_cache,
             events,
             restart,
             process_start,
@@ -516,6 +584,17 @@ impl ManagementService {
             router
         };
         let router = modules.mount(router);
+        let router =
+            fg_admin::update::mount_cached_state(router, update_cache, env!("CARGO_PKG_VERSION"));
+        let router = match ready.web_observations {
+            Some(observations) => router.route(
+                Method::GET,
+                "/api/webservice/stats",
+                "Read site traffic statistics",
+                move |uri: axum::http::Uri| async move { observations.stats(uri) },
+            ),
+            None => router,
+        };
         let settings_snapshot = started.clone();
         let hold = Arc::new(fg_core::apply_hold::ApplyHold::new());
         let hops = Arc::new(fg_core::access_path::HopRegistry::default());
