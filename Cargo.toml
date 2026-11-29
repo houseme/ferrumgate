@@ -111,9 +111,11 @@ mime_guess = "2"
 openidconnect = { version = "4.1", default-features = false }
 pem = "4"
 percent-encoding = "2"
+pkcs8 = "0.10"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "query", "form"] }
 regex = "1"
+rsa = "0.10"
 # WP-61 web terminal: async SSH client/server (keys module merged since 0.50).
 # AWS-LC backend to match the workspace's rustls choice.
 russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa", "flate2"] }
