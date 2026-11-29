@@ -215,7 +215,7 @@ fn resident_bytes() -> u64 {
 fn open_fds() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        count_entries("/proc/self/fd")
+        count_entries(Path::new("/proc/self/fd"))
     }
     #[cfg(not(target_os = "linux"))]
     {
