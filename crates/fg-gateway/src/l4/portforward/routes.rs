@@ -144,9 +144,9 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
         )
 }
 
-/// A failed mutation: either a plain status/message pair shaped like the
+/// A failed port-forwarding API operation: a status/message pair shaped like the
 /// fg-admin `ApiError` body, or the collected validation problems.
-enum Failure {
+pub enum Failure {
     Api(StatusCode, &'static str),
     Problems(Vec<super::Problem>),
 }
@@ -548,31 +548,8 @@ async fn rules_group(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(Group { keys, group }) = serde_json::from_slice::<Group>(&body) else {
         return decode_error();
     };
-    let Ok(keys) = batch_keys(keys) else {
-        return Failure::Api(
-            StatusCode::BAD_REQUEST,
-            "expected between 1 and 500 valid keys",
-        )
-        .into();
-    };
-    let name = group.trim().to_owned();
-    if name.chars().count() > 64 {
-        return Failure::Api(
-            StatusCode::BAD_REQUEST,
-            "group name must have at most 64 characters",
-        )
-        .into();
-    }
     match mutate(&state, move |config| {
-        let indices = find_indices(&config.rules, &keys).ok_or_else(missing_item)?;
-        let mut changed = false;
-        for index in indices {
-            let field = &mut config.rules[index].group;
-            if *field != name {
-                field.clone_from(&name);
-                changed = true;
-            }
-        }
+        let changed = group_rules(config, keys, group)?;
         Ok((Json(json!({ "ok": true })), changed))
     })
     .await
@@ -580,6 +557,32 @@ async fn rules_group(state: Arc<RoutesState>, body: Bytes) -> Response {
         Ok(ok) => ok.into_response(),
         Err(response) => response,
     }
+}
+
+/// Applies a metadata-only group change after validating every key.
+pub fn group_rules(
+    config: &mut FileConfig,
+    keys: Vec<String>,
+    group: String,
+) -> Result<bool, Failure> {
+    let keys = batch_keys(keys)?;
+    let name = group.trim().to_owned();
+    if name.chars().count() > 64 {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "group name must have at most 64 characters",
+        ));
+    }
+    let indices = find_indices(&config.rules, &keys).ok_or_else(missing_item)?;
+    let mut changed = false;
+    for index in indices {
+        let field = &mut config.rules[index].group;
+        if *field != name {
+            field.clone_from(&name);
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 async fn settings_view(state: Arc<RoutesState>) -> Response {
@@ -628,11 +631,12 @@ struct BatchEnable {
     enable: bool,
 }
 
+/// Group labels for a batch of saved forwarding rules.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Group {
-    keys: Vec<String>,
-    group: String,
+pub struct Group {
+    pub keys: Vec<String>,
+    pub group: String,
 }
 
 #[cfg(test)]
