@@ -102,13 +102,13 @@ fn local_interfaces() -> Vec<selfcheck::InterfaceAddress> {
                 let mut parts = line.split_whitespace();
                 let address = parts.next();
                 let name = parts.nth(4);
-                if let (Some(address), Some(name)) = (address, name) {
-                    if let Some(address) = parse_packed_v6(address) {
-                        found.push(selfcheck::InterfaceAddress {
-                            address,
-                            name: name.to_owned(),
-                        });
-                    }
+                if let (Some(address), Some(name)) = (address, name)
+                    && let Some(address) = parse_packed_v6(address)
+                {
+                    found.push(selfcheck::InterfaceAddress {
+                        address,
+                        name: name.to_owned(),
+                    });
                 }
             }
         }

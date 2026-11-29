@@ -174,7 +174,7 @@ fn net_linux() -> Vec<NetRate> {
     rates
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn starttime_field(stat: &str) -> Option<u64> {
     // Field 22 (1-based) after the parenthesized command, which may itself
     // contain spaces.
@@ -255,12 +255,12 @@ mod tests {
         assert!(proc.uptime <= Duration::from_secs(60 * 60 * 24 * 365));
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn parse_stat_handles_commands_with_spaces() {
-        let stat = "12345 (my (cool) process) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 4242 18";
+        let stat =
+            "12345 (my (cool) process) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 4242 19";
         assert_eq!(starttime_field(stat), Some(4242));
-        let simple = "1 (init) S 0 1 1 0 1 64 0 0 0 0 0 0 0 0 1 0 99 7 0";
+        let simple = "1 (init) S 0 1 1 0 1 64 0 0 0 0 0 0 0 0 1 0 99 8 7 0";
         assert_eq!(starttime_field(simple), Some(7));
     }
 }
