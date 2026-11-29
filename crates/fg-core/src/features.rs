@@ -74,6 +74,7 @@ pub fn built(id: &str) -> bool {
         || (matches!(id, "cron") && cfg!(feature = "mod-cron"))
         || (matches!(id, "docker") && cfg!(feature = "mod-docker"))
         || (matches!(id, "webdav") && cfg!(feature = "mod-webdav"))
+        || (matches!(id, "ftp") && cfg!(feature = "mod-ftp"))
         || (matches!(id, "filebrowser") && cfg!(feature = "mod-filebrowser"))
         || (matches!(id, "notify") && cfg!(feature = "mod-notify"))
         || (matches!(id, "perf") && cfg!(feature = "mod-perf"))

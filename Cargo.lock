@@ -1209,6 +1209,7 @@ dependencies = [
  "fg-easytier",
  "fg-filebrowser",
  "fg-frp",
+ "fg-ftp",
  "fg-gateway",
  "fg-guard",
  "fg-i18n",
@@ -1583,6 +1584,36 @@ dependencies = [
  "time",
  "tokio",
  "toml",
+ "tracing",
+]
+
+[[package]]
+name = "fg-ftp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "axum",
+ "bcrypt",
+ "cap-std",
+ "fg-config",
+ "fg-core",
+ "fg-files",
+ "fg-net",
+ "getrandom 0.4.3",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ipnet",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tracing",
 ]
 
