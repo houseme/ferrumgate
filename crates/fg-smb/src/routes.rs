@@ -100,6 +100,21 @@ async fn get_settings(state: Arc<RoutesState>) -> Response {
     Json(val).into_response()
 }
 
+/// Returns masked settings without filesystem operations.
+pub async fn managed_settings(state: Arc<RoutesState>) -> Response {
+    let settings = state.settings.read().await;
+    Json(validate::mask_settings(&settings)).into_response()
+}
+
+/// Returns the supervisor state with a safe failure summary.
+pub fn managed_status(runtime: &SmbRuntime) -> Response {
+    let mut status = runtime.status();
+    if status.last_error.is_some() {
+        status.last_error = Some("managed SMB failed".into());
+    }
+    Json(status).into_response()
+}
+
 async fn put_settings(state: Arc<RoutesState>, body: Bytes) -> Response {
     let mut submitted: Settings = match serde_json::from_slice(&body) {
         Ok(s) => s,

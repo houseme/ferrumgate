@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -103,6 +103,7 @@ struct ActiveState {
     mdns: Option<MdnsResponder>,
     mdns_enabled: bool,
     cancel: CancellationToken,
+    _published_roots: Vec<Arc<Path>>,
 }
 
 struct MetaSnapshot {
@@ -117,12 +118,13 @@ struct MetaSnapshot {
 pub struct SmbRuntime {
     snapshot: Arc<ArcSwap<Settings>>,
     shared_users: Arc<FileUsersStore>,
-    proc: Arc<Proc>,
+    proc: Option<Arc<Proc>>,
     logs: LogHandle,
     data_dir: PathBuf,
     protected_dirs: Vec<PathBuf>,
     open_ports: Option<Arc<OpenPorts>>,
     password_sync: Option<PasswordSyncFn>,
+    password_helper: Option<PathBuf>,
     disconnect_user: Option<DisconnectUserFn>,
     pre_auth: Arc<PreAuthTracker>,
     op_lock: AsyncMutex<()>,
@@ -143,6 +145,31 @@ impl SmbRuntime {
         password_sync: Option<PasswordSyncFn>,
         disconnect_user: Option<DisconnectUserFn>,
     ) -> Arc<Self> {
+        Self::with_password_helper(
+            initial,
+            shared_users,
+            Some(proc),
+            data_dir,
+            protected_dirs,
+            open_ports,
+            password_sync,
+            disconnect_user,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_password_helper(
+        initial: Settings,
+        shared_users: Arc<FileUsersStore>,
+        proc: Option<Arc<Proc>>,
+        data_dir: PathBuf,
+        protected_dirs: Vec<PathBuf>,
+        open_ports: Option<Arc<OpenPorts>>,
+        password_sync: Option<PasswordSyncFn>,
+        disconnect_user: Option<DisconnectUserFn>,
+        password_helper: Option<PathBuf>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshot: Arc::new(ArcSwap::from_pointee(initial)),
             shared_users,
@@ -152,6 +179,7 @@ impl SmbRuntime {
             protected_dirs,
             open_ports,
             password_sync,
+            password_helper,
             disconnect_user,
             pre_auth: Arc::new(PreAuthTracker::new()),
             op_lock: AsyncMutex::new(()),
@@ -327,7 +355,8 @@ impl SmbRuntime {
         if let Some(conf_path) = conf_path {
             let mut updated_names = Vec::with_capacity(changed.len());
             for acc in &changed {
-                self.sync_user_password(&acc.name, &acc.password, &conf_path)?;
+                self.sync_user_password(&acc.name, &acc.password, &conf_path)
+                    .await?;
                 self.disconnect_single_user(&acc.name, &conf_path);
                 updated_names.push(acc.name.clone());
             }
@@ -387,10 +416,8 @@ impl SmbRuntime {
             };
 
         let listen = if running {
-            let host = settings
-                .listen_ip
-                .map_or_else(|| "0.0.0.0".to_string(), |ip| ip.to_string());
-            Some(format!("{host}:{}", settings.port))
+            let host = settings.listen_ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into());
+            Some(SocketAddr::new(host, settings.port).to_string())
         } else {
             None
         };
@@ -514,7 +541,8 @@ impl SmbRuntime {
 
                 let mut changed_names = Vec::new();
                 for acc in &changed_accounts {
-                    self.sync_user_password(&acc.name, &acc.password, &conf_path)?;
+                    self.sync_user_password(&acc.name, &acc.password, &conf_path)
+                        .await?;
                     self.disconnect_single_user(&acc.name, &conf_path);
                     changed_names.push(acc.name.clone());
                 }
@@ -560,12 +588,29 @@ impl SmbRuntime {
             }
         };
 
-        let bundle = render_bundle(&next, &shares, &self.data_dir, limits::DEFAULT_WORKGROUP)
-            .context("render smb.conf")?;
-        let conf_path = write_bundle(&self.data_dir, &bundle)?;
+        let (conf_path, published_roots) = if self.password_helper.is_some() {
+            let (settings, accounts, mut shares, data_dir) = (
+                next.clone(),
+                accounts.clone(),
+                shares.clone(),
+                self.data_dir.clone(),
+            );
+            tokio::task::spawn_blocking(move || {
+                crate::managed::prepare_bundle(&settings, &accounts, &mut shares, &data_dir)
+            })
+            .await
+            .context("prepare managed Samba configuration")??
+        } else {
+            let bundle = render_bundle(&next, &shares, &self.data_dir, limits::DEFAULT_WORKGROUP)
+                .context("render smb.conf")?;
+            (write_bundle(&self.data_dir, &bundle)?, Vec::new())
+        };
 
         for acc in &accounts {
-            if let Err(err) = self.sync_user_password(&acc.name, &acc.password, &conf_path) {
+            if let Err(err) = self
+                .sync_user_password(&acc.name, &acc.password, &conf_path)
+                .await
+            {
                 let mut meta = self.meta.lock().expect("smb meta lock poisoned");
                 meta.skipped_shared_users = skipped;
                 meta.last_error = Some(err.to_string());
@@ -579,12 +624,14 @@ impl SmbRuntime {
         spec.args.push("--no-process-group".into());
         spec.args.push("-s".into());
         spec.args.push(conf_path.clone().into());
-        if std::env::var("FERRUMGATE_SMB_DEBUG").ok().as_deref() == Some("1") {
+        if self.password_helper.is_none()
+            && std::env::var("FERRUMGATE_SMB_DEBUG").ok().as_deref() == Some("1")
+        {
             spec.args.push("--debuglevel=3".into());
         }
         spec.cwd = Some(self.data_dir.clone());
 
-        let supervisor = self.proc.supervisor(spec, self.logs.clone());
+        let supervisor = Supervisor::new(spec, self.logs.clone());
         if let Err(err) = supervisor.start().await {
             let msg = format!("failed to start smbd: {err}");
             let mut meta = self.meta.lock().expect("smb meta lock poisoned");
@@ -623,6 +670,7 @@ impl SmbRuntime {
             mdns,
             mdns_enabled: next.mdns,
             cancel,
+            _published_roots: published_roots,
         });
 
         {
@@ -666,7 +714,8 @@ impl SmbRuntime {
         }
 
         self.proc
-            .resolve(None, "smbd")
+            .as_ref()
+            .and_then(|proc| proc.resolve(None, "smbd"))
             .map(|(_, path)| path)
             .ok_or_else(|| {
                 anyhow!(
@@ -675,14 +724,30 @@ impl SmbRuntime {
             })
     }
 
-    fn sync_user_password(&self, username: &str, password: &str, conf_path: &Path) -> Result<()> {
+    async fn sync_user_password(
+        &self,
+        username: &str,
+        password: &str,
+        conf_path: &Path,
+    ) -> Result<()> {
+        if let Some(helper) = &self.password_helper {
+            return crate::managed::sync_password(helper, username, password, conf_path).await;
+        }
         if let Some(hook) = &self.password_sync {
             return hook(username, password, conf_path);
         }
         default_smbpasswd_sync(username, password, conf_path)
     }
 
+    pub(crate) fn mark_start_failed(&self) {
+        self.meta.lock().expect("smb meta lock poisoned").last_error =
+            Some("managed SMB startup failed".to_owned());
+    }
+
     fn disconnect_single_user(&self, username: &str, conf_path: &Path) {
+        if self.password_helper.is_some() {
+            return;
+        }
         if let Some(hook) = &self.disconnect_user {
             if let Err(err) = hook(username, conf_path) {
                 tracing::warn!(%err, user = %username, "SMB user disconnect hook failed");

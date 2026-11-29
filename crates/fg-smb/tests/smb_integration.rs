@@ -441,6 +441,7 @@ async fn supervised_mock_smbd_lifecycle_selective_pw_update_and_drain() {
         mdns: false,
         shared_users: true,
         smbd_path: Some(mock_bin.to_string_lossy().into_owned()),
+        smbpasswd_path: None,
         users: vec![LocalUser {
             name: "alice".to_string(),
             password: "alice-pw-1".to_string(),

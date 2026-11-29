@@ -17,6 +17,7 @@ pub mod limits {
 
     /// Default SMB TCP port (Windows SMB clients can only connect to port 445).
     pub const DEFAULT_PORT: u16 = 445;
+    pub(crate) const DEFAULT_BCRYPT_COST: u32 = 12;
     /// Password mask returned by management read APIs.
     pub const SECRET_MASK: &str = "********";
     /// Characters forbidden in SMB usernames and share names (WP-65 §3.2).
@@ -85,6 +86,14 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub smbd_path: Option<String>,
+    /// Optional absolute password helper path for the managed entry point.
+    /// Defaults to a trusted `smbpasswd` beside the resolved `smbd`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub smbpasswd_path: Option<String>,
 }
 
 impl Default for Settings {
@@ -98,6 +107,7 @@ impl Default for Settings {
             users: Vec::new(),
             shared_users: false,
             smbd_path: None,
+            smbpasswd_path: None,
         }
     }
 }

@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod managed;
 pub mod mdns;
 pub mod model;
 pub mod routes;
@@ -18,11 +19,18 @@ pub mod shares;
 pub mod smbconf;
 pub mod validate;
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::Ipv4Addr,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use fg_config::{ConfigStore, Loaded};
-use fg_files::{FileUsersStore, ServiceKind, ServiceUsage};
+use fg_core::events::EventBus;
+use fg_files::{FailureReporter, FileUsersStore, ServiceKind, ServiceUsage, Throttle};
 use fg_net::openports::OpenPorts;
 use fg_proc::Proc;
 use tokio::sync::{RwLock, watch};
@@ -88,6 +96,7 @@ impl Deps {
 pub struct Module {
     runtime: Arc<SmbRuntime>,
     state: Arc<RoutesState>,
+    managed: bool,
 }
 
 impl Module {
@@ -99,25 +108,137 @@ impl Module {
             Loaded::Missing => Settings::default(),
         };
         validate::normalize_settings(&mut settings);
-
-        let data_dir = store.data_dir(limits::DATA_DIR_NAME)?;
-        let protected_dirs = vec![store.dir().to_path_buf()];
-
         let runtime = SmbRuntime::new(
             settings.clone(),
-            Arc::clone(&deps.shared_users),
-            Arc::clone(&deps.proc),
-            data_dir,
-            protected_dirs,
+            deps.shared_users.clone(),
+            deps.proc,
+            store.data_dir(limits::DATA_DIR_NAME)?,
+            vec![store.dir().to_path_buf()],
             deps.open_ports,
             deps.password_sync,
             deps.disconnect_user,
         );
+        Ok(Self::from_settings(
+            store,
+            settings,
+            deps.shared_users,
+            runtime,
+            deps.host_hint,
+            false,
+        ))
+    }
 
+    /// Prepares an explicitly configured loopback Samba daemon. The administrator
+    /// provides trusted binaries and SMB-compatible local or shared credentials.
+    pub fn configured(store: Arc<ConfigStore>, events: EventBus) -> Result<Option<Self>> {
+        let Loaded::Found(mut settings) = store.load::<Settings>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+
+        validate::normalize_settings(&mut settings);
+        #[cfg(not(unix))]
+        ensure!(!settings.enable, "managed SMB currently requires Unix");
+        let listen_ip = settings.listen_ip.get_or_insert(Ipv4Addr::LOCALHOST.into());
+        ensure!(
+            listen_ip.is_loopback(),
+            "managed SMB listener must bind to loopback"
+        );
+        ensure!(
+            !settings.mdns,
+            "managed SMB does not support mDNS advertisement"
+        );
+
+        let shared_users = FileUsersStore::load_with_options(
+            store.clone(),
+            Arc::new(Throttle::new()),
+            Arc::new(FailureReporter::new(Some(events))),
+            limits::DEFAULT_BCRYPT_COST,
+            Arc::new(SystemTime::now),
+        )
+        .or_else(|error| {
+            ensure!(
+                !(settings.enable && settings.shared_users),
+                "invalid shared users configuration for SMB"
+            );
+            Ok::<_, anyhow::Error>(error.store)
+        })?;
+
+        let problems = validate::validate_settings(&settings, &shared_users.snapshot().users, true);
+        ensure!(
+            problems.is_empty(),
+            "invalid SMB configuration fields: {}",
+            problems
+                .iter()
+                .map(|problem| problem.field.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+
+        let helper = if settings.enable {
+            let smbd = settings
+                .smbd_path
+                .as_deref()
+                .context("managed SMB requires smbdPath")?;
+            let executable = managed::trusted_executable(Path::new(smbd), store.dir())?;
+            let helper_path = settings.smbpasswd_path.as_deref().map_or_else(
+                || executable.with_file_name("smbpasswd"),
+                std::path::PathBuf::from,
+            );
+            let helper = managed::trusted_executable(&helper_path, store.dir())
+                .context("configure a trusted smbpasswdPath or install it beside smbd")?;
+            settings.smbd_path = Some(
+                executable
+                    .to_str()
+                    .context("Samba program path must be UTF-8")?
+                    .to_owned(),
+            );
+            Some(helper)
+        } else {
+            None
+        };
+
+        let runtime = SmbRuntime::with_password_helper(
+            settings.clone(),
+            shared_users.clone(),
+            None,
+            store.data_dir(limits::DATA_DIR_NAME)?,
+            vec![store.dir().to_path_buf()],
+            None,
+            None,
+            None,
+            helper,
+        );
+        Ok(Some(Self::from_settings(
+            store,
+            settings,
+            shared_users,
+            runtime,
+            None,
+            true,
+        )))
+    }
+
+    fn from_settings(
+        store: Arc<ConfigStore>,
+        settings: Settings,
+        shared_users: Arc<FileUsersStore>,
+        runtime: Arc<SmbRuntime>,
+        host_hint: Option<String>,
+        managed: bool,
+    ) -> Self {
         let settings_lock = Arc::new(RwLock::new(settings));
-        let usage_runtime = Arc::clone(&runtime);
-        deps.shared_users.register_service(Arc::new(move || {
-            let snap = usage_runtime.snapshot();
+        let usage_runtime = Arc::downgrade(&runtime);
+        shared_users.register_service(Arc::new(move || {
+            let Some(runtime) = usage_runtime.upgrade() else {
+                return ServiceUsage {
+                    kind: ServiceKind::Smb,
+                    enabled: false,
+                    shared_users: false,
+                    local_user_count: 0,
+                    local_usernames: HashSet::new(),
+                };
+            };
+            let snap = runtime.snapshot();
             let local_usernames: HashSet<String> =
                 snap.users.iter().map(|u| u.name.to_lowercase()).collect();
             ServiceUsage {
@@ -139,13 +260,17 @@ impl Module {
 
         let state = Arc::new(RoutesState {
             settings: settings_lock,
-            shared_users: deps.shared_users,
+            shared_users,
             runtime: Arc::clone(&runtime),
             persist,
-            host_hint: deps.host_hint,
+            host_hint,
         });
 
-        Ok(Self { runtime, state })
+        Self {
+            runtime,
+            state,
+            managed,
+        }
     }
 
     /// Mounts `/api/smb/*` routes onto the management router.
@@ -169,6 +294,30 @@ impl fg_core::module::Module for Module {
 
     async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
         let initial = self.state.settings.read().await.clone();
+        if self.managed {
+            if initial.enable {
+                let completed = tokio::select! {
+                    biased;
+                    _ = drain.wait_for(|stopping| *stopping) => false,
+                    result = tokio::time::timeout(Duration::from_secs(15), self.runtime.apply(initial)) => {
+                        if !matches!(result, Ok(Ok(_))) {
+                            self.runtime.mark_start_failed();
+                            tracing::warn!("managed SMB startup failed");
+                        }
+                        true
+                    }
+                };
+                if completed {
+                    let _ = drain.wait_for(|stopping| *stopping).await;
+                }
+            } else {
+                let _ = drain.wait_for(|stopping| *stopping).await;
+            }
+            // The stop future owns the supervisor after removing active state.
+            // Dropping it on timeout triggers the supervisor's kill-on-drop guard.
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.runtime.stop()).await;
+            return Ok(());
+        }
         if initial.enable
             && let Err(err) = self.runtime.apply(initial).await
         {
