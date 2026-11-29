@@ -535,73 +535,80 @@ pub async fn serve_session<S>(
                     }
                     continue;
                 };
-                match ctx
-                    .auth
-                    .authenticate(&username, arg_raw, meta.peer_addr.ip(), &settings)
-                    .await
-                {
-                    Ok(user) => {
-                        let open_res = {
-                            let u = user.clone();
-                            tokio::task::spawn_blocking(move || u.open_multi_root()).await
-                        };
-                        match open_res {
-                            Ok(Ok(root)) => {
-                                ctx.sessions
-                                    .bind_user(session_id, user.name(), cancel.clone());
-                                authed = Some(AuthedState {
-                                    user,
-                                    root,
-                                    cwd: "/".to_string(),
-                                    rename_from: None,
-                                });
-                                if write_reply(&mut reader, 230, "User logged in, proceed.")
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(Err(DirError::Protected)) => {
-                                tracing::warn!(
-                                    user = %user.name(),
-                                    "FTP user directory is inside a protected configuration directory"
-                                );
-                                if write_reply(
-                                    &mut reader,
-                                    530,
-                                    "Home directory is protected and cannot be accessed.",
-                                )
+                let login = async {
+                    let user = ctx
+                        .auth
+                        .authenticate(&username, arg_raw, meta.peer_addr.ip(), &settings)
+                        .await?;
+                    let root = ctx.auth.open_root(&user).await;
+                    Ok((user, root))
+                };
+                let login = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    result = tokio::time::timeout_at(auth_deadline, login) => result,
+                };
+                let Ok(login) = login else {
+                    let _ = write_reply_brief(&mut reader, 421, "Authentication timeout.").await;
+                    break;
+                };
+                match login {
+                    Ok((user, open_res)) => match open_res {
+                        Ok(Ok(root)) => {
+                            ctx.sessions
+                                .bind_user(session_id, user.name(), cancel.clone());
+                            authed = Some(AuthedState {
+                                user,
+                                root,
+                                cwd: "/".to_string(),
+                                rename_from: None,
+                            });
+                            if write_reply(&mut reader, 230, "User logged in, proceed.")
                                 .await
                                 .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                tracing::warn!(
-                                    user = %user.name(),
-                                    error = %err,
-                                    "failed to open FTP user directory"
-                                );
-                                if write_reply(&mut reader, 530, "Home directory unavailable.")
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(_) => {
-                                if write_reply(&mut reader, 421, "Internal authentication error.")
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                            {
                                 break;
                             }
                         }
-                    }
+                        Ok(Err(DirError::Protected)) => {
+                            tracing::warn!(
+                                user = %user.name(),
+                                "FTP user directory is inside a protected configuration directory"
+                            );
+                            if write_reply(
+                                &mut reader,
+                                530,
+                                "Home directory is protected and cannot be accessed.",
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                user = %user.name(),
+                                error = %err,
+                                "failed to open FTP user directory"
+                            );
+                            if write_reply(&mut reader, 530, "Home directory unavailable.")
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            if write_reply(&mut reader, 421, "Internal authentication error.")
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            break;
+                        }
+                    },
                     Err(FtpAuthError::Throttled) => {
                         if write_reply(
                             &mut reader,
@@ -758,7 +765,7 @@ pub async fn serve_session<S>(
                 let range = settings.passive_range();
                 match ctx
                     .transport
-                    .open_passive(bind_ip, range, ctx.open_ports.clone())
+                    .open_passive(bind_ip, meta.peer_addr.ip(), range, ctx.open_ports.clone())
                     .await
                 {
                     Ok(listener) => {
@@ -792,7 +799,7 @@ pub async fn serve_session<S>(
                     let range = settings.passive_range();
                     match ctx
                         .transport
-                        .open_passive(bind_ip, range, ctx.open_ports.clone())
+                        .open_passive(bind_ip, meta.peer_addr.ip(), range, ctx.open_ports.clone())
                         .await
                     {
                         Ok(listener) => {

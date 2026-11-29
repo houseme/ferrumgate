@@ -90,53 +90,73 @@ impl FtpAuth {
             return Err(FtpAuthError::Throttled);
         }
 
-        let _permit = self
+        let permit = self
             .auth_sem
             .clone()
             .acquire_owned()
             .await
             .expect("auth semaphore closed");
+        if !throttle.allows_now(client_ip) {
+            return Err(FtpAuthError::Throttled);
+        }
 
-        let users = settings.users.clone();
+        let lower = username.to_lowercase();
+        let local = settings
+            .users
+            .iter()
+            .find(|user| user.name.to_lowercase() == lower)
+            .cloned();
         let allow_shared = settings.shared_users;
         let shared = Arc::clone(&self.shared_users);
         let uname = username.to_string();
         let pw = password.to_string();
 
         let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let shared_ref = allow_shared.then_some(shared.as_ref());
-            authenticate_local_or_shared(
+            let outcome = authenticate_local_or_shared(
                 &uname,
                 &pw,
-                |name| {
-                    let lower = name.to_lowercase();
-                    users
-                        .iter()
-                        .find(|u| u.name.to_lowercase() == lower)
-                        .cloned()
-                },
+                |_| local,
                 |local, candidate| verify_password(candidate, &local.password),
                 shared_ref,
-            )
+            );
+            if matches!(&outcome, Err(AuthError::InvalidCredentials)) {
+                shared.throttle().record_failure_now(client_ip);
+                shared.reporter().report_now("ftp", client_ip, Some(&uname));
+            }
+            outcome
         })
         .await;
 
         match result {
             Ok(Ok(ResolvedAuth::Local(u))) => Ok(AuthenticatedUser::Local(u)),
             Ok(Ok(ResolvedAuth::Shared(u))) => Ok(AuthenticatedUser::Shared(u)),
-            Ok(Err(AuthError::InvalidCredentials)) => {
-                self.shared_users.throttle().record_failure_now(client_ip);
-                self.shared_users
-                    .reporter()
-                    .report_now("ftp", client_ip, Some(username));
-                Err(FtpAuthError::InvalidCredentials)
-            }
+            Ok(Err(AuthError::InvalidCredentials)) => Err(FtpAuthError::InvalidCredentials),
             Ok(Err(AuthError::StoreBroken(msg))) => {
                 tracing::warn!(error = %msg, "FTP shared user store is broken");
                 Err(FtpAuthError::StoreBroken(msg))
             }
             Err(_) => Err(FtpAuthError::InvalidCredentials),
         }
+    }
+
+    pub(crate) async fn open_root(
+        &self,
+        user: &AuthenticatedUser,
+    ) -> Result<Result<MultiRoot, DirError>, tokio::task::JoinError> {
+        let permit = self
+            .auth_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("auth semaphore closed");
+        let user = user.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            user.open_multi_root()
+        })
+        .await
     }
 }
 

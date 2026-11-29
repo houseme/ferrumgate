@@ -68,6 +68,28 @@ struct ActiveListener {
     _hold: Option<Release>,
 }
 
+impl Drop for ActiveListener {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl ActiveConnection {
+    fn count(active: Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self(active)
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Manages the live FTP/FTPS TCP listener, active session registry, and
 /// hot-reloadable configuration.
 pub struct FtpRuntime {
@@ -382,10 +404,15 @@ impl FtpRuntime {
     }
 
     async fn stop_locked(&self, guard: &mut Option<ActiveListener>) {
-        if let Some(active) = guard.take() {
+        if let Some(mut active) = guard.take() {
             active.cancel.cancel();
-            let _ = tokio::time::timeout(limits::SHUTDOWN_DEADLINE, active.task).await;
-            drop(active._hold);
+            if tokio::time::timeout(limits::SHUTDOWN_DEADLINE, &mut active.task)
+                .await
+                .is_err()
+            {
+                active.task.abort();
+                let _ = (&mut active.task).await;
+            }
             tracing::info!(listen = %active.addr, "FTP listener stopped");
         }
         self.running.store(false, Ordering::Release);
@@ -464,7 +491,9 @@ async fn accept_loop(
 
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
@@ -476,16 +505,15 @@ async fn accept_loop(
                         let _ = stream.set_nodelay(true);
                         let local_addr = stream.local_addr().unwrap_or(fallback_local);
                         let session_ctx = Arc::clone(&ctx);
-                        let active = Arc::clone(&active_conns);
+                        let active = ActiveConnection::count(active_conns.clone());
                         let conn_cancel = cancel.child_token();
                         conn_tasks.spawn(async move {
-                            active.fetch_add(1, Ordering::Relaxed);
+                            let _active = active;
                             let meta = ConnectionMeta {
                                 peer_addr: peer,
                                 local_addr,
                             };
                             serve_session(stream, meta, session_ctx, conn_cancel).await;
-                            active.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(err) => {
@@ -494,15 +522,11 @@ async fn accept_loop(
                     }
                 }
             }
-            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
         }
     }
 
-    let _ = tokio::time::timeout(limits::SHUTDOWN_DEADLINE, async {
-        while conn_tasks.join_next().await.is_some() {}
-    })
-    .await;
-    conn_tasks.abort_all();
+    drop(listener);
+    while conn_tasks.join_next().await.is_some() {}
 }
 
 #[cfg(test)]

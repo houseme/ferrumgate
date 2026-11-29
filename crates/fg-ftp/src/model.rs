@@ -21,12 +21,12 @@ pub mod limits {
     pub const MAX_COMMAND_LINE_BYTES: usize = 4096;
     /// Maximum concurrent control connections accepted by the listener.
     pub const MAX_CONNECTIONS: usize = 512;
-    /// Maximum concurrent blocking bcrypt verifications.
+    /// Maximum concurrent blocking password checks and login root opens.
     pub const MAX_AUTH_CONCURRENCY: usize = 16;
     /// Streaming chunk size for RETR / STOR / APPE file transfers.
     pub const TRANSFER_CHUNK_BYTES: usize = 64 * 1024;
     /// Graceful listener drain deadline on stop/reload.
-    pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+    pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
     /// Short timeout for sending a final 421/221 goodbye reply during drain.
     pub const GOODBYE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
     /// Default bcrypt hashing cost for newly submitted local user passwords.

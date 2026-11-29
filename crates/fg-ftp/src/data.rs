@@ -107,10 +107,11 @@ pub trait PassiveListener: Send {
 /// Abstraction over TCP data connections so production uses real TCP sockets
 /// while sandboxed tests can inject an in-memory duplex transport.
 pub trait DataTransport: Send + Sync {
-    /// Opens a passive data listener on `bind_ip` (within `range` if provided).
+    /// Opens a passive listener on `bind_ip` for the given control peer.
     fn open_passive(
         &self,
         bind_ip: IpAddr,
+        control_peer: IpAddr,
         range: Option<(u16, u16)>,
         open_ports: Option<Arc<OpenPorts>>,
     ) -> BoxFut<'static, io::Result<Box<dyn PassiveListener>>>;
@@ -176,6 +177,7 @@ impl PassivePortPool {
 struct TcpPassiveListener {
     listener: TcpListener,
     local_addr: SocketAddr,
+    control_peer: IpAddr,
     _hold: Option<Release>,
 }
 
@@ -186,13 +188,13 @@ impl PassiveListener for TcpPassiveListener {
 
     fn accept(self: Box<Self>) -> BoxFut<'static, io::Result<(BoxedDataIo, SocketAddr)>> {
         Box::pin(async move {
-            let TcpPassiveListener {
-                listener, _hold, ..
-            } = *self;
-            let (stream, peer) = listener.accept().await?;
-            let _ = stream.set_nodelay(true);
-            drop(_hold);
-            Ok((Box::new(stream) as BoxedDataIo, peer))
+            loop {
+                let (stream, peer) = self.listener.accept().await?;
+                if peer.ip().to_canonical() == self.control_peer {
+                    let _ = stream.set_nodelay(true);
+                    return Ok((Box::new(stream) as BoxedDataIo, peer));
+                }
+            }
         })
     }
 }
@@ -220,6 +222,7 @@ impl DataTransport for TcpDataTransport {
     fn open_passive(
         &self,
         bind_ip: IpAddr,
+        control_peer: IpAddr,
         range: Option<(u16, u16)>,
         open_ports: Option<Arc<OpenPorts>>,
     ) -> BoxFut<'static, io::Result<Box<dyn PassiveListener>>> {
@@ -238,6 +241,7 @@ impl DataTransport for TcpDataTransport {
             Ok(Box::new(TcpPassiveListener {
                 listener,
                 local_addr,
+                control_peer: control_peer.to_canonical(),
                 _hold: hold,
             }) as Box<dyn PassiveListener>)
         })

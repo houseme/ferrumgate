@@ -65,7 +65,8 @@ pub fn mount(router: Router, state: Arc<RoutesState>) -> Router {
         )
 }
 
-async fn get_settings(state: Arc<RoutesState>) -> Response {
+/// Returns FTP settings with credentials masked and the current listener status.
+pub async fn get_settings(state: Arc<RoutesState>) -> Response {
     let settings = state.settings.read().await.clone();
     let masked = validate::mask_settings(&settings);
     let status = state.runtime.status();
@@ -174,7 +175,8 @@ async fn get_settings_secrets(state: Arc<RoutesState>) -> Response {
     Json(json!({ "users": users })).into_response()
 }
 
-async fn get_status(state: Arc<RoutesState>) -> Response {
+/// Returns the current listener status.
+pub async fn get_status(state: Arc<RoutesState>) -> Response {
     Json(state.runtime.status()).into_response()
 }
 

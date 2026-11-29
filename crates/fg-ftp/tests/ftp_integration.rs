@@ -115,6 +115,7 @@ impl DataTransport for DuplexDataTransport {
     fn open_passive(
         &self,
         bind_ip: IpAddr,
+        _control_peer: IpAddr,
         range: Option<(u16, u16)>,
         _open_ports: Option<Arc<OpenPorts>>,
     ) -> BoxFut<'static, io::Result<Box<dyn PassiveListener>>> {

@@ -10,11 +10,17 @@ pub mod runtime;
 pub mod session;
 pub mod validate;
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+    time::SystemTime,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use fg_config::{ConfigStore, Loaded};
-use fg_files::{FileUsersStore, ServiceKind, ServiceUsage};
+use fg_core::events::EventBus;
+use fg_files::{FailureReporter, FileUsersStore, ServiceKind, ServiceUsage, Throttle};
 use fg_net::openports::OpenPorts;
 use rustls::server::ResolvesServerCert;
 use tokio::sync::{RwLock, watch};
@@ -68,13 +74,82 @@ pub struct Module {
 }
 
 impl Module {
+    /// Prepares the explicitly configured directory-mode FTP service.
+    pub fn configured(store: Arc<ConfigStore>, events: EventBus) -> Result<Option<Self>> {
+        let Loaded::Found(mut settings) = store.load::<Settings>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+        if settings.enable {
+            ensure!(
+                !settings.tls_mode.requires_tls(),
+                "FTPS requires the live gateway certificate provider"
+            );
+            let listen = *settings
+                .listen_ip
+                .get_or_insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            ensure!(
+                listen.is_loopback(),
+                "FTP control listener must bind to loopback"
+            );
+            ensure!(
+                settings.public_host.is_none_or(|address| address == listen),
+                "FTP publicHost must match its loopback listener"
+            );
+            // Directory-mode cleartext accepts passive file transfers only.
+            settings.disable_active_mode = true;
+        }
+        let users = FileUsersStore::load_with_options(
+            store.clone(),
+            Arc::new(Throttle::new()),
+            Arc::new(FailureReporter::new(Some(events))),
+            limits::DEFAULT_BCRYPT_COST,
+            Arc::new(SystemTime::now),
+        )
+        .or_else(|error| {
+            ensure!(
+                !(settings.enable && settings.shared_users),
+                "invalid shared users configuration for FTP"
+            );
+            Ok::<_, anyhow::Error>(error.store)
+        })?;
+        let problems =
+            validate::validate_settings(&settings, users.usable_user_count(), false, true);
+        ensure!(
+            problems.is_empty(),
+            "invalid FTP configuration fields: {}",
+            problems
+                .into_iter()
+                .map(|problem| problem.field)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        ensure!(
+            !settings
+                .users
+                .iter()
+                .any(|user| user.password == limits::SECRET_MASK)
+                && (!settings.shared_users
+                    || !users
+                        .snapshot()
+                        .users
+                        .iter()
+                        .any(|user| user.password == limits::SECRET_MASK)),
+            "FTP configuration contains a masked password instead of a stored credential"
+        );
+        Ok(Some(Self::from_config(store, Deps::new(users), settings)))
+    }
+
     /// Loads `ftp.json`, registers FTP usage with `deps.shared_users`, and
     /// prepares the runtime and management route state.
     pub fn new(store: Arc<ConfigStore>, deps: Deps) -> Result<Self> {
-        let mut settings = match store.load::<Settings>(CONFIG_NAME)? {
+        let settings = match store.load::<Settings>(CONFIG_NAME)? {
             Loaded::Found(s) => s,
             Loaded::Missing => Settings::default(),
         };
+        Ok(Self::from_config(store, deps, settings))
+    }
+
+    fn from_config(store: Arc<ConfigStore>, deps: Deps, mut settings: Settings) -> Self {
         validate::normalize_settings(&mut settings);
 
         let runtime = FtpRuntime::new(
@@ -86,8 +161,17 @@ impl Module {
         );
 
         let settings_lock = Arc::new(RwLock::new(settings));
-        let usage_runtime = Arc::clone(&runtime);
+        let usage_runtime = Arc::downgrade(&runtime);
         deps.shared_users.register_service(Arc::new(move || {
+            let Some(usage_runtime) = usage_runtime.upgrade() else {
+                return ServiceUsage {
+                    kind: ServiceKind::Ftp,
+                    enabled: false,
+                    shared_users: false,
+                    local_user_count: 0,
+                    local_usernames: HashSet::new(),
+                };
+            };
             let snap = usage_runtime.snapshot();
             let local_usernames: HashSet<String> =
                 snap.users.iter().map(|u| u.name.to_lowercase()).collect();
@@ -116,7 +200,7 @@ impl Module {
             bcrypt_cost: deps.bcrypt_cost,
         });
 
-        Ok(Self { runtime, state })
+        Self { runtime, state }
     }
 
     /// Mounts `/api/ftp/*` routes onto the management router.
@@ -139,18 +223,41 @@ impl fg_core::module::Module for Module {
     const ID: &'static str = "ftp";
 
     async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
+        if *drain.borrow() {
+            return Ok(());
+        }
         let initial = self.state.settings.read().await.clone();
         if initial.enable
             && let Err(err) = self.runtime.apply(initial).await
         {
             tracing::warn!(%err, "FTP failed to start on module launch");
         }
-        tokio::select! {
-            () = std::future::pending::<()>() => {}
-            _ = drain.changed() => {
-                self.runtime.stop().await;
-            }
-        }
+        let _ = drain.wait_for(|stopping| *stopping).await;
+        self.runtime.stop().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn configured_requires_opt_in_and_rejects_nonlocal_or_unavailable_tls() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let events = EventBus::default();
+        assert!(Module::configured(store.clone(), events.clone())?.is_none());
+
+        store.save(CONFIG_NAME, &json!({"enable": true, "tlsMode": 2}))?;
+        let result = Module::configured(store.clone(), events.clone());
+        assert!(matches!(result, Err(error) if error.to_string().contains("certificate provider")));
+
+        store.save(CONFIG_NAME, &json!({"enable": true, "listenIp": "0.0.0.0"}))?;
+        let result = Module::configured(store, events);
+        assert!(matches!(result, Err(error) if error.to_string().contains("loopback")));
         Ok(())
     }
 }
