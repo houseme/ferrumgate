@@ -1,9 +1,10 @@
 //! DDNS management routes (WP-40 §4): the task collection, record-level
 //! operations, sync, settings and the helper endpoints, served with plain
 //! axum while mirroring the fg-admin `Collection<T>` contract (JSON
-//! shapes, status codes, key handling) — the module cannot depend on
-//! fg-admin, so the shapes are reimplemented here against
+//! shapes, status codes, key handling) against
 //! [`crate::model::FileConfig`] like the fg-cron module does.
+//! The production management router uses [`mount_admin`] to expose the
+//! read operations through fg-admin's permission checks.
 //!
 //! Endpoints (permission domain `ddns`, 21 of the upstream 25 operations;
 //! the 4 generic log endpoints `GET|DELETE /api/ddns/logs`,
@@ -60,10 +61,11 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, rejection::PathRejection},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use fg_admin::ApiRouter;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -114,6 +116,67 @@ fn task_view(task: Task, scheduler: &Scheduler) -> TaskView {
     }
 }
 
+/// Registers the DDNS inventory and catalog without exposing write routes,
+/// raw provider errors, command strings, URL credentials or record values.
+pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
+    let tasks = state.clone();
+    router
+        .route(
+            Method::GET,
+            "/api/ddns/tasks",
+            "List configured DDNS tasks",
+            move || async move {
+                let config = tasks.config.read().await;
+                let tasks = config
+                    .tasks
+                    .iter()
+                    .map(|task| {
+                        let status = tasks.scheduler.status(&task.key).map(|status| json!({
+                    "ipv4": status.ipv4,
+                    "ipv6": status.ipv6,
+                    "lastCheck": status.last_check,
+                    "lastSuccess": status.last_success,
+                    "nextCheck": status.next_check,
+                    "lastError": status.last_error.map(|error| json!({"time": error.time})),
+                    "invalidConfig": !status.load_err.is_empty(),
+                }));
+                        json!({
+                            "key": task.key,
+                            "name": task.name,
+                            "enable": task.enable,
+                            "group": task.group,
+                            "provider": task.provider,
+                            "interval": task.interval,
+                            "forceInterval": task.force_interval,
+                            "httpTimeout": task.http_timeout,
+                            "recordCount": task.records.len(),
+                            "status": status,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Json(tasks)
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/settings",
+            "Get DDNS settings",
+            move || settings_view(state),
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/providers",
+            "List DNS providers",
+            providers_list,
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/defaults",
+            "Get default DDNS options",
+            defaults,
+        )
+}
+
 /// Adds the DDNS collection, record-level, sync, settings and helper
 /// routes to `router`. See the module docs for the endpoint contract and
 /// the authentication assumption.
@@ -126,8 +189,8 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
     let (record_remove, remote_delete_state) = (state.clone(), state.clone());
     let (layout, sync) = (state.clone(), state.clone());
     let (secrets, settings_get) = (state.clone(), state.clone());
-    let (settings_put, providers) = (state.clone(), state.clone());
-    let (interfaces, iptest_state, defaults_state) = (state.clone(), state.clone(), state.clone());
+    let settings_put = state.clone();
+    let (interfaces, iptest_state) = (state.clone(), state);
     router
         .route(
             "/api/ddns/tasks",
@@ -224,10 +287,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             get(move || async move { settings_view(settings_get).await })
                 .put(move |body: Bytes| async move { settings_save(settings_put, body).await }),
         )
-        .route(
-            "/api/ddns/providers",
-            get(move || async move { providers_list(providers).await }),
-        )
+        .route("/api/ddns/providers", get(providers_list))
         .route(
             "/api/ddns/netinterfaces",
             get(move || async move { netinterfaces(interfaces).await }),
@@ -236,10 +296,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             "/api/ddns/iptest",
             post(move |body: Bytes| async move { iptest(iptest_state, body).await }),
         )
-        .route(
-            "/api/ddns/defaults",
-            get(move || async move { defaults(defaults_state).await }),
-        )
+        .route("/api/ddns/defaults", get(defaults))
 }
 
 /// A failed mutation: either a plain status/message pair shaped like the
@@ -1020,7 +1077,7 @@ async fn settings_save(state: Arc<RoutesState>, body: Bytes) -> Response {
     }
 }
 
-async fn providers_list(_state: Arc<RoutesState>) -> Response {
+async fn providers_list() -> Response {
     let registry = fg_dns::registry();
     let mut providers = Vec::new();
     for name in fg_dns::ALL_NAMES {
@@ -1120,7 +1177,7 @@ async fn iptest(_state: Arc<RoutesState>, body: Bytes) -> Response {
     }
 }
 
-async fn defaults(_state: Arc<RoutesState>) -> Response {
+async fn defaults() -> Response {
     Json(json!({
         "interval": limits::INTERVAL_DEFAULT,
         "intervalMin": limits::INTERVAL_MIN,

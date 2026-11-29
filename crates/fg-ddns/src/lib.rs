@@ -6,7 +6,8 @@
 //! 模块布局与分层遵循 `docs/plan/00-conventions.md` §2，行为细节见
 //! `docs/plan/WP-40-ddns.md`。
 //!
-//! 装配方式（根包统一接线，本包不进 REGISTRY/bootstrap）：
+//! 根包使用 [`Module::configured`] 按配置启用模块，并通过
+//! [`Module::mount_admin`] 注册受保护的只读路由。
 //!
 //! ```ignore
 //! let module = fg_ddns::Module::new(store, fg_ddns::Deps::default())?;
@@ -49,8 +50,9 @@ pub use model::{
 pub use remote::{build_record, effective_ttl, remark_for};
 pub use routes::{PersistFn, RoutesState, TaskView, mount};
 pub use runtime::{
-    DeleteRemoteFn, Deps, NowFn, ProviderNew, RecordOutcome, RecordState, RoundOutcome, Scheduler,
-    StunLookup, SyncNow, TaskState, TaskStatus, next_check_delay, perform_round,
+    DeleteRemoteFn, Deps, NowFn, OutboundBlocked, ProviderNew, RecordOutcome, RecordState,
+    RoundOutcome, Scheduler, StunLookup, SyncNow, TaskState, TaskStatus, next_check_delay,
+    perform_round,
 };
 pub use selfcheck::{DdnsCheck, ResolveFn};
 pub use validate::{Problem, merge_credentials, normalize, validate};
@@ -76,17 +78,29 @@ impl Module {
     /// management API.
     pub fn new(store: Arc<ConfigStore>, deps: Deps) -> Result<Self> {
         let config = match store.load::<FileConfig>(CONFIG_NAME)? {
-            Loaded::Found(config) => normalize(config),
+            Loaded::Found(config) => config,
             Loaded::Missing => FileConfig::default(),
         };
+        Ok(Self::from_config(store, deps, config))
+    }
+
+    /// Prepares an explicitly configured DDNS module. Missing configuration
+    /// leaves the module off. Malformed configuration fails startup.
+    pub fn configured(store: Arc<ConfigStore>, deps: Deps) -> Result<Option<Self>> {
+        match store.load::<FileConfig>(CONFIG_NAME)? {
+            Loaded::Found(config) => Ok(Some(Self::from_config(store, deps, config))),
+            Loaded::Missing => Ok(None),
+        }
+    }
+
+    fn from_config(store: Arc<ConfigStore>, deps: Deps, config: FileConfig) -> Self {
+        let config = normalize(config);
         let problems = validate(&config);
         let mut load_errors: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        if !problems.is_empty() {
+            tracing::warn!(count = problems.len(), "ddns.json has validation problems");
+        }
         for problem in &problems {
-            tracing::warn!(
-                field = %problem.field,
-                reason = %problem.reason,
-                "ddns.json has a problem; fix it in the management UI"
-            );
             // Field paths look like `tasks.<key>…` / `tasks.<name>…`.
             let task_key = problem
                 .field
@@ -122,7 +136,12 @@ impl Module {
             on_change,
             delete_remote: deps.delete_remote.clone(),
         });
-        Ok(Self { scheduler, state })
+        Self { scheduler, state }
+    }
+
+    /// Registers only the safe read operations with the management API.
+    pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
+        routes::mount_admin(router, Arc::clone(&self.state))
     }
 
     /// Adds the management routes (`/api/ddns/…`) to the assembler's
@@ -169,6 +188,30 @@ impl fg_core::module::Module for Module {
 mod tests {
     use super::*;
     use fg_core::module::Module as _;
+
+    #[test]
+    fn configured_distinguishes_an_absent_file_from_invalid_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ConfigStore::open(dir.path()).expect("store");
+        assert!(
+            Module::configured(store.clone(), Deps::default())
+                .unwrap()
+                .is_none()
+        );
+        store
+            .save(
+                CONFIG_NAME,
+                &serde_json::json!({"settings": {"enable": "wrong"}}),
+            )
+            .unwrap();
+        assert!(Module::configured(store.clone(), Deps::default()).is_err());
+        store.save(CONFIG_NAME, &FileConfig::default()).unwrap();
+        assert!(
+            Module::configured(store, Deps::default())
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[tokio::test]
     async fn module_loads_missing_config_and_runs_drain() {

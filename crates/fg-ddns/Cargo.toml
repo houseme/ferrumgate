@@ -9,9 +9,18 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 axum = { workspace = true, features = ["json"] }
+fg-admin.workspace = true
 fg-config.workspace = true
 fg-core.workspace = true
-fg-dns.workspace = true
+fg-dns = { workspace = true, features = [
+    "dns-alidns", "dns-aliesa", "dns-baiducloud", "dns-bunny", "dns-callback",
+    "dns-cloudflare", "dns-cloudns", "dns-desec", "dns-dnsla", "dns-dnspod",
+    "dns-dnspodcom", "dns-duckdns", "dns-dynadot", "dns-dyndns2", "dns-dynv6",
+    "dns-edgeone", "dns-eranet", "dns-gandi", "dns-gcore", "dns-godaddy",
+    "dns-hipmdnsmgr", "dns-huaweicloud", "dns-namecheap", "dns-namecom", "dns-namesilo",
+    "dns-nowcn", "dns-ns1", "dns-ovh", "dns-porkbun", "dns-rainyun", "dns-route53",
+    "dns-spaceship", "dns-tencentcloud", "dns-tnethk", "dns-trafficroute", "dns-vercel",
+] }
 fg-logging.workspace = true
 fg-net.workspace = true
 getrandom.workspace = true
@@ -28,14 +37,6 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-# 构建测试时启用部分提供商 feature（`cargo test -p fg-ddns` 需要
-# registry 里有真实的 `Meta` 供校验与路由测试使用）。
-fg-dns = { path = "../fg-dns", features = [
-    "dns-callback",
-    "dns-cloudflare",
-    "dns-dnspod",
-    "dns-duckdns",
-] }
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

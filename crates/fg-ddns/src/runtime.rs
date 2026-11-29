@@ -47,6 +47,9 @@ use crate::{
 /// time.
 pub type NowFn = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
+/// Completes when the host stops allowing DDNS work with outbound effects.
+pub type OutboundBlocked = Arc<dyn Fn() -> fg_dns::BoxFut<'static, ()> + Send + Sync>;
+
 /// STUN rule variable lookup injected by the assembler: `(rule name or
 /// key, part) -> value`; `None` while a rule is disabled or has not
 /// pierced yet.
@@ -90,6 +93,8 @@ pub struct Deps {
     /// Event bus for `ddns.changed` / `ddns.failed` and the
     /// `stun.changed` subscription.
     pub events: Option<EventBus>,
+    /// A live host policy. When it resolves, an in-flight round is dropped.
+    pub outbound_blocked: Option<OutboundBlocked>,
     /// Injectable clock (tests); defaults to UTC system time.
     pub clock: Option<NowFn>,
     /// Test seam: overrides [`limits::STARTUP_DELAY`].
@@ -104,6 +109,7 @@ impl Default for Deps {
             delete_remote: None,
             stun: None,
             events: None,
+            outbound_blocked: None,
             clock: None,
             startup_delay: None,
         }
@@ -402,7 +408,17 @@ pub async fn perform_round(task: &Task, state: &mut TaskState, env: &RoundEnv<'_
                             ("task", task.name.clone()),
                             ("taskKey", task.key.clone()),
                             ("record", dns_record.fqdn()),
-                            ("value", value.clone()),
+                            (
+                                "value",
+                                if matches!(
+                                    record.typ,
+                                    crate::RecordType::A | crate::RecordType::AAAA
+                                ) {
+                                    value.clone()
+                                } else {
+                                    crate::validate::SECRET_MASK.to_owned()
+                                },
+                            ),
                         ],
                     );
                 }
@@ -428,7 +444,7 @@ pub async fn perform_round(task: &Task, state: &mut TaskState, env: &RoundEnv<'_
                         ("task", task.name.clone()),
                         ("taskKey", task.key.clone()),
                         ("record", dns_record.fqdn()),
-                        ("error", message),
+                        ("error", format!("{:?}", error.kind)),
                     ],
                 );
             }
@@ -538,14 +554,14 @@ async fn finish_round(
                     .find_map(|record| record.error.clone())
             })
             .unwrap_or_else(|| "同步失败".to_owned());
-        state.last_error = Some((now, message.clone()));
+        state.last_error = Some((now, message));
         publish(
             env.events,
             Kind::DdnsFailed,
             [
                 ("task", task.name.clone()),
                 ("taskKey", task.key.clone()),
-                ("error", message),
+                ("error", "DDNS synchronization failed".to_owned()),
             ],
         );
     } else {
@@ -579,8 +595,8 @@ async fn maybe_send_webhook(
         )
         .ok()
     };
-    if let Err(error) = webhook::send(&task.webhook, &resolve).await {
-        tracing::warn!(task = %task.name, %error, "DDNS Webhook 发送失败");
+    if webhook::send(&task.webhook, &resolve).await.is_err() {
+        tracing::warn!(task = %task.name, "DDNS Webhook 发送失败");
     }
 }
 
@@ -606,7 +622,7 @@ pub struct Scheduler {
     states: RwLock<BTreeMap<String, TaskState>>,
     running: Arc<RwLock<HashSet<String>>>,
     load_errors: RwLock<BTreeMap<String, Vec<String>>>,
-    inflight: AtomicUsize,
+    inflight: Arc<AtomicUsize>,
     exec_root: CancellationToken,
     loops: Mutex<HashMap<String, CancellationToken>>,
     reload_tx: watch::Sender<u64>,
@@ -637,7 +653,7 @@ impl Scheduler {
             states: RwLock::new(BTreeMap::new()),
             running: Arc::new(RwLock::new(HashSet::new())),
             load_errors: RwLock::new(load_errors),
-            inflight: AtomicUsize::new(0),
+            inflight: Arc::new(AtomicUsize::new(0)),
             exec_root: CancellationToken::new(),
             loops: Mutex::new(HashMap::new()),
             reload_tx,
@@ -747,6 +763,10 @@ impl Scheduler {
     /// `stun.changed` (when an event bus is wired) to sync referencing
     /// tasks immediately.
     pub async fn run(self: Arc<Self>, mut drain: watch::Receiver<bool>) -> anyhow::Result<()> {
+        let _cancel_on_drop = self.exec_root.clone().drop_guard();
+        if *drain.borrow() {
+            return Ok(());
+        }
         let mut reload_rx = self.reload_rx.clone();
         let mut generation = *reload_rx.borrow_and_update();
         let _stun_subscription = self.subscribe_stun();
@@ -828,12 +848,19 @@ impl Scheduler {
             return;
         }
         let config = self.config.read().await;
-        let tasks: Vec<Task> = config
-            .tasks
-            .iter()
-            .filter(|task| task.enable && task_references_stun(task))
-            .cloned()
-            .collect();
+        let tasks: Vec<Task> = {
+            let load_errors = self.load_errors.read().expect("load errors lock");
+            config
+                .tasks
+                .iter()
+                .filter(|task| {
+                    task.enable
+                        && !load_errors.contains_key(&task.key)
+                        && task_references_stun(task)
+                })
+                .cloned()
+                .collect()
+        };
         drop(config);
         if tasks.is_empty() {
             return;
@@ -844,13 +871,9 @@ impl Scheduler {
                 continue; // a round is already running; the change guard covers it
             };
             let scheduler = Arc::clone(self);
-            self.inflight.fetch_add(1, Ordering::SeqCst);
-            let token = self.exec_root.child_token();
             tokio::spawn(async move {
-                let _token = token;
                 let outcome = scheduler.execute_round(&task).await;
                 tracing::debug!(task = %task.name, changed = outcome.changed, failed = outcome.failed, "stun-triggered round finished");
-                scheduler.inflight.fetch_sub(1, Ordering::SeqCst);
                 drop(_guard);
                 scheduler.kick_tx.send_modify(|generation| *generation += 1);
             });
@@ -883,9 +906,7 @@ impl Scheduler {
         let Some(_guard) = self.try_start(key) else {
             return SyncNow::Busy;
         };
-        self.inflight.fetch_add(1, Ordering::SeqCst);
         let outcome = self.execute_round(&task).await;
-        self.inflight.fetch_sub(1, Ordering::SeqCst);
         drop(_guard);
         self.kick_tx.send_modify(|generation| *generation += 1);
         SyncNow::Done(outcome)
@@ -900,13 +921,15 @@ impl Scheduler {
     /// releases the flag on drop.
     fn try_start(&self, key: &str) -> Option<RunningGuard> {
         let mut running = self.running.write().expect("running lock");
-        if running.contains(key) {
+        if self.exec_root.is_cancelled() || running.contains(key) {
             return None;
         }
         running.insert(key.to_owned());
+        self.inflight.fetch_add(1, Ordering::SeqCst);
         Some(RunningGuard {
             key: key.to_owned(),
             running: Arc::clone(&self.running),
+            inflight: Arc::clone(&self.inflight),
         })
     }
 
@@ -921,7 +944,30 @@ impl Scheduler {
             .or_default()
             .clone();
         let env = RoundEnv::from(&self.deps);
-        let outcome = perform_round(task, &mut state, &env).await;
+        let blocked = async {
+            if let Some(blocked) = &self.deps.outbound_blocked {
+                blocked().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let outcome = tokio::select! {
+            biased;
+            () = self.exec_root.cancelled() => {
+                return RoundOutcome { failure: Some("DDNS is stopping".into()), failed: true, ..RoundOutcome::default() };
+            }
+            () = blocked => {
+                // Do not advance the comparison baseline for a partial round.
+                // Delay rechecks so a paused task cannot spin on its old deadline.
+                let now = (env.now)();
+                let mut states = self.states.write().expect("states lock");
+                let current = states.entry(task.key.clone()).or_default();
+                current.next_check = Some(now + time::Duration::seconds(i64::from(task.interval.max(limits::INTERVAL_MIN))));
+                current.last_error = Some((now, "DDNS outbound is restricted".into()));
+                return RoundOutcome { failure: Some("DDNS outbound is restricted".into()), failed: true, ..RoundOutcome::default() };
+            }
+            outcome = perform_round(task, &mut state, &env) => outcome,
+        };
         self.states
             .write()
             .expect("states lock")
@@ -995,6 +1041,7 @@ impl Scheduler {
 struct RunningGuard {
     key: String,
     running: Arc<RwLock<HashSet<String>>>,
+    inflight: Arc<AtomicUsize>,
 }
 
 impl Drop for RunningGuard {
@@ -1003,6 +1050,7 @@ impl Drop for RunningGuard {
             .write()
             .expect("running lock")
             .remove(&self.key);
+        self.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1068,9 +1116,7 @@ impl Scheduler {
         let Some(_guard) = self.try_start(&task.key) else {
             return;
         };
-        self.inflight.fetch_add(1, Ordering::SeqCst);
         let outcome = self.execute_round(task).await;
-        self.inflight.fetch_sub(1, Ordering::SeqCst);
         drop(_guard);
         tracing::debug!(
             task = %task.name,
@@ -1324,6 +1370,99 @@ mod tests {
                 .is_some_and(|f| f.contains("ipv4"))
         );
         assert!(state.next_check.is_some(), "the next check is scheduled");
+    }
+
+    #[tokio::test]
+    async fn a_live_outbound_restriction_cancels_the_round() {
+        struct WaitingProvider(Arc<tokio::sync::Notify>);
+        static META: fg_dns::Meta = fg_dns::Meta::new("fake", "Fake");
+        impl fg_dns::DnsProvider for WaitingProvider {
+            fn meta(&self) -> &'static fg_dns::Meta {
+                &META
+            }
+
+            fn upsert<'a>(
+                &'a self,
+                _: &'a fg_dns::Record,
+            ) -> fg_dns::BoxFut<'a, Result<UpsertAction, ProviderError>> {
+                Box::pin(async move {
+                    self.0.notify_one();
+                    std::future::pending().await
+                })
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let (policy, blocked) = watch::channel(false);
+        let task = Task {
+            key: "task00000001".into(),
+            enable: true,
+            interval: 30,
+            provider: "fake".into(),
+            records: vec![Record {
+                key: "rec000000001".into(),
+                enable: true,
+                zone: "example.test".into(),
+                typ: RecordType::A,
+                value: "192.0.2.17".into(),
+                ..Record::default()
+            }],
+            ..Task::default()
+        };
+        let scheduler = Arc::new(Scheduler::new(
+            Arc::new(AsyncRwLock::new(FileConfig {
+                settings: crate::Settings {
+                    enable: true,
+                    ..crate::Settings::default()
+                },
+                tasks: vec![task],
+            })),
+            Deps {
+                provider_new: Arc::new({
+                    let started = started.clone();
+                    move |_, _| Ok(Box::new(WaitingProvider(started.clone())))
+                }),
+                outbound_blocked: Some(Arc::new(move || {
+                    let mut blocked = blocked.clone();
+                    Box::pin(async move {
+                        let _ = blocked.wait_for(|restricted| *restricted).await;
+                    })
+                })),
+                ..Deps::default()
+            },
+        ));
+        let work = tokio::spawn({
+            let scheduler = scheduler.clone();
+            async move { scheduler.sync_now("task00000001").await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), started.notified())
+            .await
+            .unwrap();
+        policy.send(true).unwrap();
+        let SyncNow::Done(result) = tokio::time::timeout(Duration::from_secs(1), work)
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected aborted round");
+        };
+        assert_eq!(
+            result.failure.as_deref(),
+            Some("DDNS outbound is restricted")
+        );
+        let status = scheduler.status("task00000001").unwrap();
+        assert!(status.records.is_empty());
+        assert!(status.next_check.is_some());
+        assert_eq!(scheduler.inflight(), 0);
+        let SyncNow::Done(result) = scheduler.sync_now("task00000001").await else {
+            panic!("expected restricted round");
+        };
+        assert!(result.failed);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), started.notified())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

@@ -149,7 +149,7 @@ async fn ctl_exit_codes_and_formatted_output() -> Result<()> {
     assert_eq!(value["username"], "api-token:ops");
 
     let missing = ctl(
-        &["get", "/api/ddns/rules/missing"],
+        &["get", "/api/system/fixture-missing"],
         &instance.url,
         &instance.token,
         &home,
