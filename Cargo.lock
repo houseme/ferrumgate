@@ -1952,6 +1952,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fg-service"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fg-core",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "fg-smb"
 version = "0.1.0"
 dependencies = [

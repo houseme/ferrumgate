@@ -29,6 +29,7 @@ members = [
     "crates/fg-proc",
     "crates/fg-protoroute",
     "crates/fg-release-sig",
+    "crates/fg-service",
     "crates/fg-smb",
     "crates/fg-storage",
     "crates/fg-stun",
@@ -84,6 +85,7 @@ fg-files = { path = "crates/fg-files", version = "0.1.0" }
 fg-proc = { path = "crates/fg-proc", version = "0.1.0" }
 fg-protoroute = { path = "crates/fg-protoroute", version = "0.1.0" }
 fg-release-sig = { path = "crates/fg-release-sig", version = "0.1.0" }
+fg-service = { path = "crates/fg-service", version = "0.1.0" }
 fg-smb = { path = "crates/fg-smb", version = "0.1.0" }
 fg-storage = { path = "crates/fg-storage", version = "0.1.0" }
 fg-stun = { path = "crates/fg-stun", version = "0.1.0" }
