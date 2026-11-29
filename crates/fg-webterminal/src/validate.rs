@@ -23,7 +23,19 @@ pub struct Problem {
 /// where upstream treats it that way; values beyond a ceiling are pulled
 /// back to it.
 pub fn normalize(mut config: FileConfig) -> FileConfig {
-    let settings = &mut config.settings;
+    normalize_settings(&mut config.settings);
+
+    for conn in &mut config.connections {
+        normalize_connection(conn);
+    }
+    for preset in &mut config.credentials {
+        normalize_preset(preset);
+    }
+    config.global_shortcuts = clean_shortcuts(config.global_shortcuts);
+    config
+}
+
+pub(crate) fn normalize_settings(settings: &mut Settings) {
     settings.max_sessions = if settings.max_sessions == 0 {
         limits::MAX_SESSIONS_DEFAULT
     } else {
@@ -45,15 +57,6 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
         .session_keep_alive
         .min(limits::SESSION_KEEP_ALIVE_MAX);
     // `idleTimeout` has no ceiling upstream; 0 stays "no idle limit".
-
-    for conn in &mut config.connections {
-        normalize_connection(conn);
-    }
-    for preset in &mut config.credentials {
-        normalize_preset(preset);
-    }
-    config.global_shortcuts = clean_shortcuts(config.global_shortcuts);
-    config
 }
 
 /// Applies one connection's defaults and trimming in place.

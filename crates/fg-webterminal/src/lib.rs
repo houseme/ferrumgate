@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod inventory;
 pub mod local_shell;
 pub mod model;
 pub mod routes;
@@ -34,6 +35,8 @@ use crate::session::{Caps, SessionTable};
 use crate::sftp::SftpPool;
 use crate::ssh::{PushFile, SshTarget};
 use crate::validate::normalize;
+
+pub use inventory::WebTerminalInventory;
 
 /// Config name in `fg-config` (`webterminal.json`).
 pub const CONFIG_NAME: &str = "webterminal";
