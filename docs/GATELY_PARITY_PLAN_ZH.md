@@ -1426,7 +1426,7 @@ Gately 的定位是「在浏览器里配置一切」，管理界面是产品的�
 | WP-90 | 定制构建与模块清单 | M | WP-01 | 部分实现（步骤 1-4 已交付：features.toml 唯一来源、gen 生成三产物、resolve、一致性检查；运行时行为与体积基准随 P6），见 [验收记录](EXECUTION.md#wp-90-定制构建步骤-1-4) |
 | WP-91 | 持续集成 | M | — | 部分实现（fmt/clippy/test/modules-check 四个 job 与 xtask ci 规划器；矩阵 job、supply-chain、msrv、cross、ui/e2e/pebble 随 WP-92/32/80），见 [验收记录](EXECUTION.md#wp-91-持续集成第一梯队交付) |
 | WP-92 | 多平台构建与打包 | L | WP-90 | 本地实现及回环验收（xtask package 19 目标矩阵与 deploy/release.yml 14 项测试；交叉构建与真机安装待 CI） |
-| WP-93 | 签名、来源证明与校验 | M | WP-92 | 进行中 |
+| WP-93 | 签名、来源证明与校验 | M | WP-92 | 本地实现及回环验收（fg-release-sig 纯 Rust minisign Ed25519+BLAKE2b+scrypt 与 14 项测试；xtask sign 接线待接） |
 | WP-94 | 更新检查与在线升级 | M | WP-03、WP-93 | 进行中 |
 | WP-95 | 系统服务与安装 | M | WP-03 | 进行中 |
 | WP-96 | 构建站点后端（可选） | M | WP-90、WP-91 | 未开始 |
