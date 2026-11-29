@@ -8,14 +8,9 @@ pub mod routes;
 pub mod runtime;
 pub mod validate;
 
-use std::{
-    collections::HashSet,
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{collections::HashSet, sync::Arc, time::SystemTime};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use fg_config::{ConfigStore, Loaded};
 use fg_core::events::EventBus;
 use fg_files::{FailureReporter, FileUsersStore, ServiceKind, ServiceUsage, Throttle};
@@ -77,19 +72,6 @@ impl Module {
         let Loaded::Found(mut settings) = store.load::<Settings>(CONFIG_NAME)? else {
             return Ok(None);
         };
-        if settings.enable {
-            ensure!(
-                !settings.tls,
-                "WebDAV TLS requires the live gateway certificate provider"
-            );
-            let listen = settings
-                .listen_ip
-                .get_or_insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
-            ensure!(
-                listen.is_loopback(),
-                "WebDAV HTTP listener must bind to loopback"
-            );
-        }
         let users = FileUsersStore::load_with_options(
             store.clone(),
             Arc::new(Throttle::new()),
@@ -98,29 +80,8 @@ impl Module {
             Arc::new(SystemTime::now),
         )
         .unwrap_or_else(|error| error.store);
-        let problems = validate::validate_settings(&settings, users.usable_user_count(), true);
-        ensure!(
-            problems.is_empty(),
-            "invalid WebDAV configuration fields: {}",
-            problems
-                .into_iter()
-                .map(|problem| problem.field)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        ensure!(
-            !settings
-                .users
-                .iter()
-                .any(|user| user.password == limits::SECRET_MASK)
-                && (!settings.shared_users
-                    || !users
-                        .snapshot()
-                        .users
-                        .iter()
-                        .any(|user| user.password == limits::SECRET_MASK)),
-            "WebDAV configuration contains a masked password instead of a stored credential"
-        );
+        validate::validate_managed_settings(&settings, &users)?;
+        settings.listen_ip = settings.managed_listen_ip();
         Ok(Some(Self::from_config(store, Deps::new(users), settings)))
     }
 
@@ -181,6 +142,7 @@ impl Module {
         });
 
         let state = Arc::new(RoutesState {
+            store,
             settings: settings_lock,
             shared_users: deps.shared_users,
             runtime: Arc::clone(&runtime),
@@ -234,6 +196,8 @@ impl fg_core::module::Module for Module {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
 
     #[tokio::test]

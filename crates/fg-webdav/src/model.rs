@@ -1,6 +1,9 @@
 //! Configuration models, defaults, and resource limits for WebDAV (`webdav.json`, WP-63).
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use fg_files::Mount;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -86,6 +89,14 @@ impl Default for Settings {
             shared_users: false,
             trusted_proxies: Vec::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Directory-mode WebDAV defaults to IPv4 loopback when enabled.
+    pub fn managed_listen_ip(&self) -> Option<IpAddr> {
+        self.listen_ip
+            .or_else(|| self.enable.then_some(Ipv4Addr::LOCALHOST.into()))
     }
 }
 

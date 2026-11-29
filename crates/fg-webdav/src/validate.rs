@@ -6,7 +6,8 @@ use std::{
     path::Path,
 };
 
-use fg_files::{IpNet, hash_password, is_bcrypt_hash, is_exposable, mask_password};
+use anyhow::{Result, ensure};
+use fg_files::{FileUsersStore, IpNet, hash_password, is_bcrypt_hash, is_exposable, mask_password};
 use serde::Serialize;
 
 use crate::model::{LocalUser, Settings, limits};
@@ -17,6 +18,46 @@ use crate::model::{LocalUser, Settings, limits};
 pub struct Problem {
     pub field: String,
     pub reason: String,
+}
+
+/// Checks the directory-mode runtime contract without binding a listener.
+pub fn validate_managed_settings(settings: &Settings, users: &FileUsersStore) -> Result<()> {
+    if settings.enable {
+        ensure!(
+            !settings.tls,
+            "WebDAV TLS requires the live gateway certificate provider"
+        );
+        ensure!(
+            settings
+                .managed_listen_ip()
+                .is_some_and(|address| address.is_loopback()),
+            "WebDAV HTTP listener must bind to loopback"
+        );
+    }
+    let problems = validate_settings(settings, users.usable_user_count(), true);
+    ensure!(
+        problems.is_empty(),
+        "invalid WebDAV configuration fields: {}",
+        problems
+            .into_iter()
+            .map(|problem| problem.field)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    ensure!(
+        !settings
+            .users
+            .iter()
+            .any(|user| user.password == limits::SECRET_MASK)
+            && (!settings.shared_users
+                || !users
+                    .snapshot()
+                    .users
+                    .iter()
+                    .any(|user| user.password == limits::SECRET_MASK)),
+        "WebDAV configuration contains a masked password instead of a stored credential"
+    );
+    Ok(())
 }
 
 /// Returns a copy of `settings` with all non-empty local user passwords masked
