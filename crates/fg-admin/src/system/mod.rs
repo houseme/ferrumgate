@@ -66,8 +66,11 @@ impl SystemRoutes {
         let onboarding_store = self.onboarding_store;
         let router = probe::mount(router, self.probe_head);
         let router = selfcheck::mount(router, local_interfaces, local_clock_skew);
-        let router = storage::mount(router);
-        let router = onboarding::mount(router, onboarding_store.clone());
+        let external_logs = PathBuf::from(&source.settings.log_dir);
+        let external_logs = (!source.settings.disable_log_persist && external_logs.is_absolute())
+            .then_some(external_logs);
+        let router = storage::mount(router, source.config_dir.clone(), external_logs);
+        let router = onboarding::mount(router, onboarding_store.clone(), self.accounts.clone());
         let router = metrics::mount(router, self.started_at);
         let router = diagnostics::mount(router, source.clone());
         let router = crate::changeset::mount(

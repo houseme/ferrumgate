@@ -51,6 +51,15 @@ struct RunOptions {
     /// Apply declarative configuration (defaults to FERRUMGATE_APPLY_DIR).
     #[arg(long)]
     apply: Option<PathBuf>,
+    /// Also serve management over this Unix socket for the fnOS gateway.
+    #[arg(long)]
+    gateway_socket: Option<PathBuf>,
+    /// External path prefix used by the unified gateway.
+    #[arg(long, requires = "gateway_socket", value_parser = fg_admin::gateway::normalize_prefix)]
+    gateway_prefix: Option<String>,
+    /// Enable read-only management demo mode.
+    #[arg(long)]
+    demo: bool,
     /// Override the runtime log level.
     #[arg(long)]
     log_level: Option<tracing::Level>,
@@ -453,6 +462,9 @@ async fn main() -> Result<()> {
                 options.admin_listen,
                 options.admin_origin,
                 apply_dir,
+                options.gateway_socket,
+                options.gateway_prefix.unwrap_or_default(),
+                options.demo,
             );
             serve(directory, options.log_level, None, admin).await
         }
@@ -495,4 +507,25 @@ fn submit_reset(directory: PathBuf, request: fg_auth::ResetRequest) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_rejects_a_relative_gateway_prefix_or_no_socket() {
+        assert!(
+            Cli::try_parse_from([
+                "fgate",
+                "run",
+                "--gateway-socket",
+                "gateway.sock",
+                "--gateway-prefix",
+                "relative",
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["fgate", "--gateway-prefix", "/app"]).is_err());
+    }
 }

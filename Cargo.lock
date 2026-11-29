@@ -1390,6 +1390,7 @@ dependencies = [
  "fg-core",
  "fg-testkit",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

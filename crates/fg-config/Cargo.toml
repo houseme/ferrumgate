@@ -16,6 +16,8 @@ time = { workspace = true, features = ["formatting", "macros", "parsing", "serde
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+# Descriptor-relative no-follow opens and mode updates for startup hardening.
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 fg-testkit.workspace = true

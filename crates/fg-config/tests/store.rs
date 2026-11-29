@@ -135,3 +135,55 @@ fn store_creates_private_files_and_tightens_without_following_links() -> Result<
     assert!(store.load_raw("device").is_err());
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn startup_hardening_limits_mode_changes_to_private_store_entries() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempConfigDir::new()?;
+    let store = ConfigStore::open(&dir.path())?;
+    let root = store.dir();
+    let fixture = |path: &std::path::Path, permissions| -> std::io::Result<()> {
+        fs::write(path, b"fixture")?;
+        fs::set_permissions(path, fs::Permissions::from_mode(permissions))
+    };
+
+    let history = root.join("history");
+    let bin = root.join("bin");
+    for path in [&history, &bin] {
+        fs::create_dir(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    let outside = dir.parent().join("outside.json");
+    fixture(&outside, 0o644)?;
+    symlink(&outside, root.join("linked.json"))?;
+    fs::hard_link(&outside, root.join("shared.json"))?;
+
+    let expected = [
+        (root.join("account.json"), 0o644, 0o600),
+        (root.join("webservice.json"), 0o444, 0o400),
+        (root.join("pending-confirm.state"), 0o666, 0o600),
+        (root.join("rollback-request.state"), 0o644, 0o600),
+        (root.join("README.json"), 0o644, 0o644),
+        (root.join("notes.txt"), 0o644, 0o644),
+        (root.join("operator-tool.json"), 0o755, 0o755),
+        (bin.join("program"), 0o755, 0o755),
+        (history.join("manual-entry"), 0o644, 0o644),
+    ];
+    for (path, before, _) in &expected {
+        fixture(path, *before)?;
+    }
+
+    assert_eq!(store.tighten_startup()?, 5);
+    assert_eq!(store.tighten_startup()?, 0);
+    for (path, _, after) in &expected {
+        assert_eq!(fs::metadata(path)?.permissions().mode() & 0o7777, *after);
+        assert_eq!(fs::read(path)?, b"fixture");
+    }
+    assert_eq!(fs::metadata(&history)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&bin)?.permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::metadata(&outside)?.permissions().mode() & 0o777, 0o644);
+    assert!(fs::symlink_metadata(root.join("linked.json"))?.is_symlink());
+    Ok(())
+}

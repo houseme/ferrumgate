@@ -123,12 +123,18 @@ impl AdminOptions {
         admin_listen: Option<SocketAddr>,
         admin_origin: Option<Url>,
         apply_dir: Option<PathBuf>,
+        gateway_socket: Option<PathBuf>,
+        gateway_prefix: String,
+        demo: bool,
     ) -> Self {
         Self {
             admin_dir: Some(directory),
             admin_listen,
             admin_origin,
             apply_dir,
+            gateway_socket,
+            gateway_prefix,
+            demo,
             ..Self::default()
         }
     }
@@ -164,6 +170,10 @@ pub async fn serve(
     let data_config = config.clone();
     let (accounts, tokens, settings, store, shared_config_dir, modules, update_cache) = tokio::task::spawn_blocking(move || {
         let store = ConfigStore::open(&directory)?;
+        let tightened = store.tighten_startup().context("secure configuration permissions")?;
+        if tightened != 0 {
+            tracing::info!(target: "fgate::bootstrap", tightened, "private configuration permissions tightened");
+        }
         // Snapshot every configuration change except credential and
         // runtime state, so offline rollback requests have versions to use.
         store.enable_history(30, &HISTORY_SKIP);
@@ -202,6 +212,7 @@ pub async fn serve(
                 "declarative configuration applied"
             );
         }
+        fg_admin::mark_fresh_install(&store).context("initialize first-run onboarding")?;
         // A restart-required registration begins its confirmation window
         // now that the process is starting with the new settings.
         if let Some(pending) =

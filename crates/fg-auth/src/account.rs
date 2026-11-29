@@ -223,6 +223,21 @@ impl AccountManager {
         !self.snapshot.load().account.password_login_off
     }
 
+    pub fn onboarding_pending(&self) -> bool {
+        self.snapshot.load().account.onboarding_pending
+    }
+
+    pub fn dismiss_onboarding(&self) -> Result<()> {
+        let _writer = self.writer.lock().expect("account writer poisoned");
+        let current = self.snapshot.load();
+        if !current.account.onboarding_pending {
+            return Ok(());
+        }
+        let mut next = current.account.clone();
+        next.onboarding_pending = false;
+        self.save(next)
+    }
+
     /// Domain-separated 32-byte key for the safe-entry marker cookie. The
     /// key rotates together with the session secret, so clearing sessions
     /// (TOTP changes, credential resets) also invalidates planted markers.

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// The status file; it has no `.json` suffix so backups, history and the
 /// declarative directory never pick it up.
-const STATE_FILE: &str = "pending-confirm.state";
+pub(super) const STATE_FILE: &str = "pending-confirm.state";
 /// Confirmation window when the caller passes zero.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Minimum remaining window after a restart.

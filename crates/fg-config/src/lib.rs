@@ -16,6 +16,8 @@ pub mod apply;
 pub mod confirm;
 mod diff;
 mod history;
+#[cfg(unix)]
+mod permissions;
 pub mod rollback;
 
 pub use diff::{DiffLine, Op, diff};
@@ -212,6 +214,18 @@ impl ConfigStore {
     pub fn tighten(&self) -> usize {
         let _lock = self.lock.lock().expect("config store lock poisoned");
         fsperm::tighten(&self.dir)
+    }
+
+    /// At startup, remove excessive Unix modes from private store entries.
+    /// Module subdirectories and executable files keep their original modes.
+    pub fn tighten_startup(&self) -> Result<usize> {
+        #[cfg(unix)]
+        {
+            let _lock = self.lock.lock().expect("config store lock poisoned");
+            permissions::tighten_startup(&self.dir).context("secure stored configuration")
+        }
+        #[cfg(not(unix))]
+        Ok(0)
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {

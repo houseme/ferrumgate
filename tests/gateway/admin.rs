@@ -24,16 +24,26 @@ use super::common::{
 #[cfg(unix)]
 #[tokio::test]
 async fn directory_run_starts_management_on_first_boot_and_drains() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
     let directory = tempfile::tempdir()?;
     let default = directory.path().join("data");
     let from_env = directory.path().join("from-env");
     let explicit = directory.path().join("explicit");
     let apply = directory.path().join("apply");
+    let socket = directory.path().join("gateway.sock");
     std::fs::create_dir(&apply)?;
     std::fs::write(
         apply.join("ferrumgate.json"),
         r#"{"disableLogPersist":true}"#,
     )?;
+    let config_file = explicit.join("permissions-fixture.json");
+    let executable = explicit.join("bin").join("fixture");
+    std::fs::create_dir_all(explicit.join("bin"))?;
+    for (file, mode) in [(&config_file, 0o644), (&executable, 0o755)] {
+        std::fs::write(file, b"{}")?;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode))?;
+    }
 
     for (subcommand, environment, explicit_dir, expected) in [
         (false, None, false, &default),
@@ -56,6 +66,8 @@ async fn directory_run_starts_management_on_first_boot_and_drains() -> Result<()
             command.env("FERRUMGATE_APPLY_DIR", directory.path().join("missing"));
             command.args(["-c", "explicit"]);
             command.arg("--apply").arg(&apply);
+            command.arg("--gateway-socket").arg(&socket);
+            command.args(["--gateway-prefix", "/ferrumgate/"]);
         }
         let mut child = command
             .args(["--admin-listen", "127.0.0.1:0"])
@@ -76,6 +88,29 @@ async fn directory_run_starts_management_on_first_boot_and_drains() -> Result<()
         let address = wait_listener(&mut lines, "management ready").await?;
         assert!(expected.join("account.json").is_file());
         assert_eq!(expected.join("ferrumgate.json").is_file(), explicit_dir);
+        let onboarding = expected.join("onboarding.json");
+        if explicit_dir {
+            assert!(!onboarding.exists(), "declarative deployment skips scenes");
+            for (file, mode) in [(&config_file, 0o600), (&executable, 0o755)] {
+                assert_eq!(std::fs::metadata(file)?.permissions().mode() & 0o777, mode);
+            }
+            let stream = timeout(DEADLINE, tokio::net::UnixStream::connect(&socket)).await??;
+            let mut gateway = http_client(stream).await?;
+            let response = send(
+                &mut gateway,
+                request(
+                    Method::GET,
+                    "/ferrumgate/api/openapi.json",
+                    "localhost",
+                    full(""),
+                ),
+            )
+            .await?;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        } else {
+            let state: Value = serde_json::from_slice(&std::fs::read(onboarding)?)?;
+            assert_eq!(state["scenePending"], true);
+        }
         let mut client = http_client(connect(address).await?).await?;
         let mut login = request(
             Method::POST,
@@ -101,6 +136,9 @@ async fn directory_run_starts_management_on_first_boot_and_drains() -> Result<()
         );
         assert!(timeout(DEADLINE, child.wait()).await??.success());
         assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        if explicit_dir {
+            assert!(tokio::net::UnixStream::connect(&socket).await.is_err());
+        }
     }
 
     let result = timeout(

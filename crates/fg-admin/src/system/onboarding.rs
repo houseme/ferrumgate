@@ -3,14 +3,19 @@
 //! and written through the config store so the declarative apply and the
 //! confirm/rollback flows see it.
 
-use std::{path::Path, sync::Arc};
+use std::{ffi::OsStr, sync::Arc};
 
-use axum::{Json, http::Method};
-use fg_config::ConfigStore;
+use axum::{
+    Json,
+    http::{Method, StatusCode},
+};
+use fg_auth::AccountManager;
+use fg_config::{ConfigStore, Loaded};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
-use crate::{ApiError, ApiJson, ApiRouter, RouteModels};
+use crate::{ApiError, ApiJson, ApiRouter, RouteModels, http::run_blocking};
 
 const STORE: &str = "onboarding";
 const MAX_DONE: usize = 32;
@@ -48,11 +53,19 @@ pub struct DoneRequest {
 /// settings API, never this endpoint.
 const SCENES: [&str; 7] = ["web", "forward", "ddns", "mesh", "files", "vps", "all"];
 
-pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
-    let get = store.clone();
-    let scenes = store.clone();
-    let done = store.clone();
-    let dismiss = store;
+pub(super) fn mount(
+    router: ApiRouter,
+    store: Arc<ConfigStore>,
+    accounts: Arc<AccountManager>,
+) -> ApiRouter {
+    let dismiss = Arc::new(Onboarding {
+        store,
+        accounts,
+        workers: Arc::new(Semaphore::new(4)),
+    });
+    let get = dismiss.clone();
+    let scenes = dismiss.clone();
+    let done = dismiss.clone();
     router
         .modeled_route(
             Method::GET,
@@ -60,8 +73,8 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             "Get onboarding progress",
             RouteModels::default().response::<OnboardingView>(),
             move || {
-                let store = get.clone();
-                async move { Json(view(&store)) }
+                let get = get.clone();
+                async move { get.run(Onboarding::load).await }
             },
         )
         .modeled_route(
@@ -72,13 +85,9 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 .request::<ScenesRequest>()
                 .response::<OnboardingView>(),
             move |ApiJson(request): ApiJson<ScenesRequest>| async move {
-                let store = scenes.clone();
-                let blocked = store.clone();
-                tokio::task::spawn_blocking(move || record_scenes(&blocked, request.scenes))
+                scenes
+                    .run(move |onboarding| record_scenes(&onboarding.store, request.scenes))
                     .await
-                    .map_err(|_| ApiError::internal())??;
-                let view: OnboardingView = view(&store);
-                Ok::<_, ApiError>(Json(view))
             },
         )
         .modeled_route(
@@ -89,13 +98,8 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 .request::<DoneRequest>()
                 .response::<OnboardingView>(),
             move |ApiJson(request): ApiJson<DoneRequest>| async move {
-                let store = done.clone();
-                let blocked = store.clone();
-                tokio::task::spawn_blocking(move || record_done(&blocked, &request.item))
+                done.run(move |onboarding| record_done(&onboarding.store, &request.item))
                     .await
-                    .map_err(|_| ApiError::internal())??;
-                let view: OnboardingView = view(&store);
-                Ok::<_, ApiError>(Json(view))
             },
         )
         .modeled_route(
@@ -104,71 +108,101 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             "Finish or skip onboarding",
             RouteModels::default().response::<OnboardingView>(),
             move || {
-                let store = dismiss.clone();
-                async move {
-                    let blocked = store.clone();
-                    tokio::task::spawn_blocking(move || {
-                        update(&blocked, |state| state.scene_pending = false)
-                    })
-                    .await
-                    .map_err(|_| ApiError::internal())??;
-                    let view: OnboardingView = view(&store);
-                    Ok::<_, ApiError>(Json(view))
-                }
+                let dismiss = dismiss.clone();
+                async move { dismiss.run(Onboarding::dismiss).await }
             },
         )
 }
 
 /// Marks a fresh install so the interface can offer scene selection. Call
 /// before any configuration file is written; directories that already hold
-/// configuration stay untouched. Wired by the bootstrap start sequence; the
-/// unit test below pins the semantics.
-#[allow(dead_code)]
-pub fn mark_fresh_install(dir: &Path) {
-    let fresh = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok())
-                .all(|entry| entry.path().extension() != Some(std::ffi::OsStr::new("json")))
+/// configuration (including from declarative apply) stay untouched.
+pub fn mark_fresh_install(store: &ConfigStore) -> anyhow::Result<()> {
+    if let Ok(mut entries) = std::fs::read_dir(store.dir())
+        && entries.all(|entry| {
+            entry.is_ok_and(|entry| entry.path().extension() != Some(OsStr::new("json")))
         })
-        .unwrap_or(false);
-    if !fresh {
-        return;
+    {
+        store.save_if_unchanged(
+            STORE,
+            None,
+            &OnboardingState {
+                scene_pending: true,
+                ..OnboardingState::default()
+            },
+        )?;
     }
-    if let Ok(store) = ConfigStore::open(dir) {
-        let _ = update(&store, |state| state.scene_pending = true);
+    Ok(())
+}
+
+struct Onboarding {
+    store: Arc<ConfigStore>,
+    accounts: Arc<AccountManager>,
+    workers: Arc<Semaphore>,
+}
+
+impl Onboarding {
+    async fn run(
+        self: Arc<Self>,
+        operation: impl FnOnce(&Self) -> Result<OnboardingState, ApiError> + Send + 'static,
+    ) -> Result<Json<OnboardingView>, ApiError> {
+        let workers = self.workers.clone();
+        run_blocking(
+            &workers,
+            ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "onboarding is busy"),
+            move || {
+                let state = operation(&self)?;
+                let pending = self.accounts.onboarding_pending();
+                Ok(Json(OnboardingView {
+                    pending,
+                    scene_pending: pending && state.scene_pending,
+                    scenes: state.scenes,
+                    done: state.done,
+                }))
+            },
+        )
+        .await?
+    }
+
+    fn load(&self) -> Result<OnboardingState, ApiError> {
+        match self.store.load(STORE).map_err(|_| ApiError::internal())? {
+            Loaded::Found(state) => Ok(state),
+            Loaded::Missing => Ok(OnboardingState::default()),
+        }
+    }
+
+    fn dismiss(&self) -> Result<OnboardingState, ApiError> {
+        let state = update(&self.store, |state| {
+            state.scene_pending = false;
+            Ok(())
+        })?;
+        self.accounts
+            .dismiss_onboarding()
+            .map_err(|_| ApiError::internal())?;
+        Ok(state)
     }
 }
 
-fn view(store: &ConfigStore) -> OnboardingView {
-    let state = found(store.load::<OnboardingState>(STORE)).unwrap_or_default();
-    // `pending` mirrors scenePending: the checklist stage is over once the
-    // scenes are recorded, and `done` survives dismiss as history.
-    OnboardingView {
-        pending: state.scene_pending,
-        scene_pending: state.scene_pending,
-        scenes: state.scenes,
-        done: state.done,
-    }
-}
-
-fn update(store: &ConfigStore, apply: impl FnOnce(&mut OnboardingState)) -> Result<(), ApiError> {
-    let mut state = found(store.load::<OnboardingState>(STORE)).unwrap_or_default();
-    apply(&mut state);
+fn update(
+    store: &ConfigStore,
+    apply: impl FnOnce(&mut OnboardingState) -> Result<(), ApiError>,
+) -> Result<OnboardingState, ApiError> {
+    let bytes = store.load_raw(STORE).map_err(|_| ApiError::internal())?;
+    let mut state = bytes
+        .as_deref()
+        .map(serde_json::from_slice)
+        .transpose()
+        .map_err(|_| ApiError::internal())?
+        .unwrap_or_default();
+    apply(&mut state)?;
     store
-        .save(STORE, &state)
-        .map_err(|_: anyhow::Error| ApiError::internal())
-        .map(|_: fg_config::Saved| ())
+        .save_if_unchanged(STORE, bytes.as_deref(), &state)
+        .map_err(|_| ApiError::internal())?
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "onboarding changed concurrently"))?;
+    Ok(state)
 }
 
-fn found<T>(result: Result<fg_config::Loaded<T>, anyhow::Error>) -> Option<T> {
-    match result {
-        Ok(fg_config::Loaded::Found(value)) => Some(value),
-        _ => None,
-    }
-}
-
-fn record_scenes(store: &ConfigStore, scenes: Vec<String>) -> Result<(), ApiError> {
+fn record_scenes(store: &ConfigStore, scenes: Vec<String>) -> Result<OnboardingState, ApiError> {
     let mut picked = Vec::new();
     for scene in scenes {
         let scene = scene.trim().to_ascii_lowercase();
@@ -188,10 +222,11 @@ fn record_scenes(store: &ConfigStore, scenes: Vec<String>) -> Result<(), ApiErro
     update(store, |state| {
         state.scenes = picked;
         state.scene_pending = false;
+        Ok(())
     })
 }
 
-fn record_done(store: &ConfigStore, item: &str) -> Result<(), ApiError> {
+fn record_done(store: &ConfigStore, item: &str) -> Result<OnboardingState, ApiError> {
     let valid = item.len() <= 32
         && item.starts_with(|c: char| c.is_ascii_lowercase())
         && item
@@ -203,26 +238,16 @@ fn record_done(store: &ConfigStore, item: &str) -> Result<(), ApiError> {
             "清单项编号无效",
         ));
     }
-    let mut rejected = None;
     update(store, |state| {
-        if state.done.len() >= MAX_DONE && !state.done.iter().any(|existing| existing == item) {
-            rejected = Some(());
-            return;
-        }
         if !state.done.iter().any(|existing| existing == item) {
+            if state.done.len() >= MAX_DONE {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "清单项过多"));
+            }
             state.done.push(item.to_owned());
         }
-    })?;
-    if rejected.is_some() {
-        return Err(ApiError::new(
-            axum::http::StatusCode::BAD_REQUEST,
-            "清单项过多",
-        ));
-    }
-    Ok(())
+        Ok(())
+    })
 }
-
-// The Loaded helper above keeps the store's Result/enum shape internal.
 
 #[cfg(test)]
 mod tests {
@@ -231,20 +256,20 @@ mod tests {
     #[test]
     fn fresh_install_gets_scene_pending_and_used_ones_do_not() {
         let fresh = tempfile::tempdir().unwrap();
-        mark_fresh_install(fresh.path());
         let store = ConfigStore::open(fresh.path()).unwrap();
-        assert!(
-            view(&store).scene_pending,
-            "a fresh directory asks for scenes"
-        );
+        mark_fresh_install(&store).unwrap();
+        assert!(matches!(
+            store.load::<OnboardingState>(STORE).unwrap(),
+            Loaded::Found(state) if state.scene_pending
+        ));
 
         let used = tempfile::tempdir().unwrap();
         std::fs::write(used.path().join("ddns.json"), "{}").unwrap();
-        mark_fresh_install(used.path());
         let store = ConfigStore::open(used.path()).unwrap();
-        assert!(
-            !view(&store).scene_pending,
-            "an existing deployment is untouched"
-        );
+        mark_fresh_install(&store).unwrap();
+        assert!(matches!(
+            store.load::<OnboardingState>(STORE).unwrap(),
+            Loaded::Missing
+        ));
     }
 }

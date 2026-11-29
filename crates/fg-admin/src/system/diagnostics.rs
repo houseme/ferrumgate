@@ -11,19 +11,26 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use fg_core::{
+    features::LOCALES,
+    sysstat::{Procfs, Sysstat},
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::Semaphore;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::SummarySource;
-use crate::{ApiError, ApiRouter, RouteModels};
+use crate::{ApiError, ApiRouter, RouteModels, http::run_blocking};
 
+const MAX_INFLIGHT: usize = 2;
 const MAX_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 32 * 1024;
 const README: &str = "FerrumGate diagnostics\n\n\
-    summary.json describes the build and process. modules.json lists module states.\n\
+    summary.json describes the build, current process counters, and module totals.\n\
+    modules.json lists individual module states.\n\
     The bundle is generated locally from selected runtime facts.\n";
 
 #[derive(Deserialize, JsonSchema)]
@@ -56,6 +63,7 @@ impl DiagnosticsFile {
 
 /// Both formats share the route's administrator session and audit policy.
 pub(super) fn mount(router: ApiRouter, source: Arc<SummarySource>) -> ApiRouter {
+    let workers = Arc::new(Semaphore::new(MAX_INFLIGHT));
     let mut models = RouteModels::default()
         .query::<DiagnosticsQuery>()
         .response::<DiagnosticsPreview>();
@@ -67,21 +75,32 @@ pub(super) fn mount(router: ApiRouter, source: Arc<SummarySource>) -> ApiRouter 
         "/api/system/diagnostics",
         "Preview the diagnostic files or download a ZIP with preview=0",
         models,
-        move |Query(query): Query<DiagnosticsQuery>| async move { respond(&source, query) },
+        move |Query(query): Query<DiagnosticsQuery>| async move {
+            let preview = query.is_preview()?;
+            run_blocking(
+                &workers,
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "diagnostics busy"),
+                move || respond(&source, preview),
+            )
+            .await?
+        },
     )
 }
 
-fn respond(source: &SummarySource, query: DiagnosticsQuery) -> Result<Response, ApiError> {
-    let preview = match query.preview {
-        None | Some(1) => true,
-        Some(0) => false,
-        _ => {
-            return Err(ApiError::new(
+impl DiagnosticsQuery {
+    fn is_preview(&self) -> Result<bool, ApiError> {
+        match self.preview {
+            None | Some(1) => Ok(true),
+            Some(0) => Ok(false),
+            _ => Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "preview must be 0 or 1",
-            ));
+            )),
         }
-    };
+    }
+}
+
+fn respond(source: &SummarySource, preview: bool) -> Result<Response, ApiError> {
     let bundle = collect(source)?;
     if preview {
         return Ok(Json(bundle).into_response());
@@ -103,15 +122,36 @@ fn respond(source: &SummarySource, query: DiagnosticsQuery) -> Result<Response, 
 
 fn collect(source: &SummarySource) -> Result<DiagnosticsPreview, ApiError> {
     let modules = source.module_states();
-    let summary = json!({
+    let count = |status| {
+        modules
+            .iter()
+            .filter(|module| module.status == status)
+            .count()
+    };
+    // Read aggregate counters only. No process paths, descriptor names,
+    // configuration, or log contents are serialized.
+    let process = Procfs.proc();
+    let mut summary = json!({
         "generatedAt": OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default(),
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "uptimeSeconds": source.uptime_seconds(),
-        "procRssBytes": source.proc_rss_bytes,
+        "procRssBytes": process.rss_bytes,
+        "locales": LOCALES,
+        "moduleCounts": {
+            "enabled": count("enabled"),
+            "disabled": count("disabled"),
+            "absent": count("absent"),
+        },
         "modules": &modules,
     });
+    if process.threads != 0 {
+        summary["procThreads"] = json!(process.threads);
+    }
+    if let Some(open_fds) = process.open_fds {
+        summary["procOpenFds"] = json!(open_fds);
+    }
     let files = vec![
         DiagnosticsFile::new("README.txt", README.to_owned()),
         DiagnosticsFile::new(

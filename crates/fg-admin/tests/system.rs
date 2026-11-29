@@ -70,15 +70,15 @@ fn router_with(
     .finish()
 }
 
-async fn get(admin: Admin, path: &str) -> Result<(StatusCode, serde_json::Value)> {
+async fn get(admin: &Admin, path: &str) -> Result<(StatusCode, serde_json::Value)> {
     let (status, _, bytes) = get_raw(admin, path).await?;
     Ok((status, serde_json::from_slice(&bytes)?))
 }
 
-async fn get_raw(admin: Admin, path: &str) -> Result<(StatusCode, HeaderMap, hyper::body::Bytes)> {
+async fn get_raw(admin: &Admin, path: &str) -> Result<(StatusCode, HeaderMap, hyper::body::Bytes)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let service = axum::Router::new().merge(admin.router);
+    let service = axum::Router::new().merge(admin.router.clone());
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
@@ -101,6 +101,36 @@ async fn get_raw(admin: Admin, path: &str) -> Result<(StatusCode, HeaderMap, hyp
     let bytes = http_body_util::BodyExt::collect(body).await?.to_bytes();
     server.abort();
     Ok((parts.status, parts.headers, bytes))
+}
+
+#[tokio::test]
+async fn storage_usage_reads_the_configured_root_and_external_logs() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let logs = tempfile::tempdir()?;
+    std::fs::create_dir(config.path().join("history"))?;
+    std::fs::write(config.path().join("history/marker.json"), b"history")?;
+    std::fs::write(config.path().join("marker.json"), b"config")?;
+    std::fs::write(logs.path().join("run.log"), b"logs")?;
+    let settings: Settings = serde_json::from_value(serde_json::json!({
+        "logDir": logs.path()
+    }))?;
+    let admin = router_with(config.path().into(), settings, |_| {
+        Some(Principal::Session { read_only: false })
+    });
+    let (status, usage) = get(&admin, "/api/system/storage").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(usage["totalBytes"], 13);
+    assert_eq!(usage["logDir"]["bytes"], 4);
+    assert!(!usage.to_string().contains("marker.json"));
+    let mut deep = config.path().to_owned();
+    for _ in 0..65 {
+        deep.push("nested");
+        std::fs::create_dir(&deep)?;
+    }
+    let (status, response) = get(&admin, "/api/system/storage").await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response["error"], "storage usage exceeds scan limits");
+    Ok(())
 }
 
 #[tokio::test]
@@ -135,11 +165,11 @@ async fn diagnostics_preview_and_zip_include_only_selected_facts() -> Result<()>
         operation["responses"]["200"]["content"]["application/zip"]["schema"]["format"],
         "binary"
     );
-    let (status, preview) = get(configured, ROUTE).await?;
+    let (status, preview) = get(&configured, ROUTE).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(preview["files"].as_array().unwrap().len(), 3);
 
-    let (status, headers, bytes) = get_raw(admin(), &format!("{ROUTE}?preview=0&logs=1")).await?;
+    let (status, headers, bytes) = get_raw(&admin(), &format!("{ROUTE}?preview=0&logs=1")).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
     assert_eq!(
@@ -171,17 +201,37 @@ async fn diagnostics_preview_and_zip_include_only_selected_facts() -> Result<()>
             }
         }
         if expected == "summary.json" {
-            let summary: serde_json::Value = serde_json::from_str(&exported)?;
-            assert_eq!(summary["version"], env!("CARGO_PKG_VERSION"));
-            assert_eq!(summary["os"], std::env::consts::OS);
-            assert!(summary["uptimeSeconds"].is_u64());
+            for text in [&*exported, previewed] {
+                let summary: serde_json::Value = serde_json::from_str(text)?;
+                assert_eq!(summary["version"], env!("CARGO_PKG_VERSION"));
+                assert_eq!(summary["os"], std::env::consts::OS);
+                assert!(summary["uptimeSeconds"].is_u64());
+                assert!(summary["procRssBytes"].is_u64());
+                assert_eq!(
+                    summary["locales"],
+                    serde_json::json!(fg_core::features::LOCALES)
+                );
+                assert_eq!(
+                    summary["moduleCounts"],
+                    serde_json::json!({
+                        "enabled": 2,
+                        "disabled": 1,
+                        "absent": fg_core::registry::CATALOG.len() - 3,
+                    })
+                );
+                #[cfg(target_os = "linux")]
+                {
+                    assert!(summary["procThreads"].as_u64().is_some_and(|n| n != 0));
+                    assert!(summary["procOpenFds"].as_u64().is_some_and(|n| n != 0));
+                }
+            }
         } else {
             assert_eq!(exported, previewed);
         }
     }
 
     assert_eq!(
-        get_raw(admin(), &format!("{ROUTE}?preview=2")).await?.0,
+        get_raw(&admin(), &format!("{ROUTE}?preview=2")).await?.0,
         StatusCode::BAD_REQUEST
     );
     let url = format!("{ROUTE}?preview=0");
@@ -190,13 +240,13 @@ async fn diagnostics_preview_and_zip_include_only_selected_facts() -> Result<()>
             scopes: vec!["*".into()],
         })
     });
-    assert_eq!(get_raw(token, &url).await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(get_raw(&token, &url).await?.0, StatusCode::FORBIDDEN);
     let readonly = router_with(dir.path().into(), Settings::default(), |_| {
         Some(Principal::Session { read_only: true })
     });
-    assert_eq!(get_raw(readonly, &url).await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(get_raw(&readonly, &url).await?.0, StatusCode::FORBIDDEN);
     let anonymous = router_with(dir.path().into(), Settings::default(), |_| None);
-    assert_eq!(get_raw(anonymous, &url).await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(get_raw(&anonymous, &url).await?.0, StatusCode::UNAUTHORIZED);
     Ok(())
 }
 
@@ -207,7 +257,7 @@ async fn status_lists_module_states_and_runtime_fields() -> Result<()> {
         admin.document()["paths"]["/api/status"]["get"]["x-required-scope"],
         "status:read"
     );
-    let (status, body) = get(admin, "/api/status").await?;
+    let (status, body) = get(&admin, "/api/status").await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["os"], std::env::consts::OS);
@@ -237,7 +287,7 @@ async fn status_lists_module_states_and_runtime_fields() -> Result<()> {
 #[tokio::test]
 async fn info_reports_build_contents() -> Result<()> {
     let admin = router();
-    let (status, body) = get(admin, "/api/system/info").await?;
+    let (status, body) = get(&admin, "/api/system/info").await?;
     assert_eq!(status, StatusCode::OK);
     let included = body["includedModules"].as_array().unwrap();
     assert!(included.iter().any(|id| id == "webservice"));
@@ -353,7 +403,9 @@ async fn onboarding_scenes_done_and_dismiss_follow_the_validation_rules() -> Res
     let store = fg_config::ConfigStore::open(dir.path())?;
     let registry = Registry::new(&["webservice"]);
     let enabled = registry.resolve_enabled(&[], false);
+    fg_admin::mark_fresh_install(&store)?;
     let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let accounts = Arc::new(accounts);
     let admin = SystemRoutes {
         config_dir: dir.path().to_owned(),
         modules: Arc::new((registry, enabled)),
@@ -366,12 +418,16 @@ async fn onboarding_scenes_done_and_dismiss_follow_the_validation_rules() -> Res
         admin_listen: "127.0.0.1:16680".parse().unwrap(),
         hops: std::sync::Arc::new(fg_core::access_path::HopRegistry::default()),
         signing_key: std::sync::Arc::new(vec![0u8; 32]),
-        accounts: Arc::new(accounts),
+        accounts: accounts.clone(),
     }
     .register(ApiRouter::new(|_| {
         Some(Principal::Session { read_only: false })
     }))
     .finish();
+    let (status, body) = get(&admin, "/api/system/onboarding").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["pending"], true);
+    assert_eq!(body["scenePending"], true);
     let (status, body) = post_json(
         &admin,
         "/api/system/onboarding/scenes",
@@ -380,6 +436,7 @@ async fn onboarding_scenes_done_and_dismiss_follow_the_validation_rules() -> Res
     .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["scenes"], serde_json::json!(["web", "vps"]));
+    assert_eq!(body["pending"], true);
     assert_eq!(body["scenePending"], false);
     let (status, _) = post_json(
         &admin,
@@ -406,6 +463,13 @@ async fn onboarding_scenes_done_and_dismiss_follow_the_validation_rules() -> Res
     let (status, body) = post_json(&admin, "/api/system/onboarding/dismiss", "").await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["pending"], false);
+    assert_eq!(body["scenePending"], false);
+    assert_eq!(body["done"], serde_json::json!(["network-check"]));
+    assert!(!accounts.onboarding_pending());
+    let fg_config::Loaded::Found(saved) = store.load::<serde_json::Value>("account")? else {
+        anyhow::bail!("account was not saved");
+    };
+    assert!(saved.get("onboardingPending").is_none());
     Ok(())
 }
 

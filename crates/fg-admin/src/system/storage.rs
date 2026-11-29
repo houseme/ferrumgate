@@ -5,13 +5,18 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use axum::{Json, http::Method};
+use axum::{
+    Json,
+    http::{Method, StatusCode},
+};
 use schemars::JsonSchema;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
-use crate::{ApiRouter, RouteModels};
+use crate::{ApiError, ApiRouter, RouteModels, http::run_blocking};
 
 #[derive(Clone, Debug, Serialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -45,19 +50,48 @@ const CATEGORIES: [(&str, &str); 12] = [
     ("backup", "backup"),
     ("certs", "certs"),
 ];
+const MAX_SCAN_ENTRIES: usize = 100_000;
+const MAX_SCAN_DEPTH: usize = 64;
 
-pub(super) fn mount(router: ApiRouter) -> ApiRouter {
+pub(super) fn mount(router: ApiRouter, config_dir: PathBuf, log_dir: Option<PathBuf>) -> ApiRouter {
+    let worker = Arc::new(Semaphore::new(1));
     router.modeled_route(
         Method::GET,
         "/api/system/storage",
         "Get storage usage by category",
         RouteModels::default().response::<StorageUsage>(),
-        move || async move { Json(usage(&PathBuf::from("."), None)) },
+        move || async move {
+            run_blocking(
+                &worker,
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "storage usage scan is busy",
+                ),
+                move || {
+                    scan_usage(
+                        &config_dir,
+                        log_dir.as_deref(),
+                        MAX_SCAN_ENTRIES,
+                        MAX_SCAN_DEPTH,
+                    )
+                    .map(Json)
+                    .ok_or(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "storage usage exceeds scan limits",
+                    ))
+                },
+            )
+            .await?
+        },
     )
 }
 
-/// Walks `dir` without following symlinks; `dir_size` is the test entry.
-pub fn usage(dir: &Path, log_dir: Option<&Path>) -> StorageUsage {
+fn scan_usage(
+    dir: &Path,
+    log_dir: Option<&Path>,
+    mut remaining: usize,
+    depth: usize,
+) -> Option<StorageUsage> {
     let mut categories: Vec<Usage> = Vec::new();
     let mut remainder = 0u64;
     for (name, key) in CATEGORIES {
@@ -70,7 +104,7 @@ pub fn usage(dir: &Path, log_dir: Option<&Path>) -> StorageUsage {
         if !metadata.is_dir() {
             continue;
         }
-        let bytes = dir_size(&path);
+        let bytes = scan_directory(&path, &mut remaining, depth.checked_sub(1)?)?;
         if bytes > 0 {
             categories.push(Usage { key, bytes });
         }
@@ -78,7 +112,11 @@ pub fn usage(dir: &Path, log_dir: Option<&Path>) -> StorageUsage {
     // Everything else at the top level (configuration files and unknown
     // directories).
     if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.filter_map(|entry| entry.ok()) {
+        for entry in entries {
+            remaining = remaining.checked_sub(1)?;
+            let Ok(entry) = entry else {
+                continue;
+            };
             let path = entry.path();
             let known = CATEGORIES
                 .iter()
@@ -90,13 +128,12 @@ pub fn usage(dir: &Path, log_dir: Option<&Path>) -> StorageUsage {
                 continue;
             };
             // Symlinks contribute their own metadata length only.
-            if file_type.is_symlink() {
-                remainder += entry_len(&path);
-            } else if file_type.is_dir() {
-                remainder += dir_size(&path);
+            let bytes = if file_type.is_dir() {
+                scan_directory(&path, &mut remaining, depth.checked_sub(1)?)?
             } else {
-                remainder += entry_len(&path);
-            }
+                entry_len(&path)
+            };
+            remainder = remainder.saturating_add(bytes);
         }
     }
     if remainder > 0 {
@@ -105,25 +142,38 @@ pub fn usage(dir: &Path, log_dir: Option<&Path>) -> StorageUsage {
             bytes: remainder,
         });
     }
-    let total = categories.iter().map(|usage| usage.bytes).sum();
+    let total = categories
+        .iter()
+        .fold(0u64, |total, usage| total.saturating_add(usage.bytes));
     let log_dir = log_dir.filter(|path| !dir.starts_with(path) && !path.starts_with(dir));
-    StorageUsage {
+    let log_dir = match log_dir {
+        Some(path) => Some(Usage {
+            key: "logs",
+            bytes: scan_directory(path, &mut remaining, depth)?,
+        }),
+        None => None,
+    };
+    Some(StorageUsage {
         total_bytes: total,
         categories,
-        log_dir: log_dir.map(|path| Usage {
-            key: "logs",
-            bytes: dir_size(path),
-        }),
-    }
+        log_dir,
+    })
 }
 
 /// Recursively sizes a directory without following symlinks.
-pub fn dir_size(dir: &Path) -> u64 {
+fn scan_directory(dir: &Path, remaining: &mut usize, depth: usize) -> Option<u64> {
+    if !fs::symlink_metadata(dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return Some(0);
+    }
     let mut total = 0u64;
     let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+        return Some(0);
     };
-    for entry in entries.filter_map(|entry| entry.ok()) {
+    for entry in entries {
+        *remaining = remaining.checked_sub(1)?;
+        let Ok(entry) = entry else {
+            continue;
+        };
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
@@ -131,17 +181,18 @@ pub fn dir_size(dir: &Path) -> u64 {
         if file_type.is_symlink() {
             continue;
         }
-        if file_type.is_dir() {
-            total += dir_size(&path);
+        let bytes = if file_type.is_dir() {
+            scan_directory(&path, remaining, depth.checked_sub(1)?)?
         } else {
-            total += entry_len(&path);
-        }
+            entry_len(&path)
+        };
+        total = total.saturating_add(bytes);
     }
-    total
+    Some(total)
 }
 
 fn entry_len(path: &Path) -> u64 {
-    path.metadata().map(|meta| meta.len()).unwrap_or(0)
+    fs::symlink_metadata(path).map_or(0, |meta| meta.len())
 }
 
 #[cfg(test)]
@@ -159,7 +210,7 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("web.log"), "w".repeat(70)).unwrap();
 
-        let report = usage(dir.path(), Some(outside.path()));
+        let report = scan_usage(dir.path(), Some(outside.path()), 100, 8).unwrap();
         assert_eq!(report.total_bytes, 100 + 50 + 20);
         let find = |key: &str| {
             report
@@ -177,7 +228,7 @@ mod tests {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(outside.path(), dir.path().join("visitors")).unwrap();
-            let report = usage(dir.path(), None);
+            let report = scan_usage(dir.path(), None, 100, 8).unwrap();
             assert!(
                 !report
                     .categories
@@ -186,5 +237,21 @@ mod tests {
                 "symlink directories stay out of the total"
             );
         }
+    }
+
+    #[test]
+    fn scan_limits_include_external_logs_and_nested_directories() -> std::io::Result<()> {
+        let config = tempfile::tempdir()?;
+        let logs = tempfile::tempdir()?;
+        let nested = config.path().join("history/nested");
+        fs::create_dir_all(&nested)?;
+        fs::write(nested.join("record"), b"history")?;
+        fs::write(logs.path().join("run.log"), b"log")?;
+        assert!(scan_usage(config.path(), Some(logs.path()), 3, 64).is_none());
+        assert!(scan_usage(config.path(), Some(logs.path()), 10, 1).is_none());
+        let report = scan_usage(config.path(), Some(logs.path()), 4, 2).unwrap();
+        assert_eq!(report.total_bytes, 7);
+        assert_eq!(report.log_dir.unwrap().bytes, 3);
+        Ok(())
     }
 }

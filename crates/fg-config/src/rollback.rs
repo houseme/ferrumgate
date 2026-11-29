@@ -14,7 +14,7 @@ use crate::{
     ConfigStore, VersionId, open_config, read_limited, stage, sync_directory, validate_name,
 };
 
-const REQUEST: &str = "rollback-request.state";
+pub(super) const REQUEST: &str = "rollback-request.state";
 const MAX_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
