@@ -92,6 +92,9 @@ pub struct Settings {
     /// Targets that tools refuse to probe: IPs, CIDRs or hostnames
     /// (upstream `denyList`).
     pub deny_list: Vec<String>,
+    /// Dedicated UDP resolver for the managed DNS entry point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_server: Option<String>,
     /// Download URL used when a speed-test request does not carry one.
     pub default_speed_url: String,
 }
@@ -104,6 +107,7 @@ impl Default for Settings {
             max_task_lines: limits::MAX_TASK_LINES,
             task_timeout_seconds: limits::TASK_TIMEOUT.as_secs(),
             deny_list: Vec::new(),
+            dns_server: None,
             default_speed_url: limits::DEFAULT_SPEED_URL.to_owned(),
         }
     }

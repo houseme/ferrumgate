@@ -180,7 +180,7 @@ pub fn reverse_name(ip: IpAddr) -> String {
 
 /// Query name for a request: PTR takes an IP and queries the reverse name;
 /// other kinds require a hostname.
-fn query_name(name_text: &str, kind: RecordKind) -> Result<Name, String> {
+pub(crate) fn query_name(name_text: &str, kind: RecordKind) -> Result<Name, String> {
     let name_text = name_text.trim();
     if kind == RecordKind::Ptr {
         let ip: IpAddr = name_text
@@ -220,7 +220,7 @@ pub fn rdata_text(rdata: &RData) -> Option<String> {
 }
 
 /// Renders one answer record as an output line.
-fn record_line(record: &Record) -> Option<String> {
+pub(crate) fn record_line(record: &Record) -> Option<String> {
     let value = rdata_text(&record.data)?;
     Some(format!(
         "{} {} {} {}",
@@ -241,12 +241,16 @@ fn first_name(answers: &[Record]) -> Option<String> {
 
 /// Builds the RFC 8484 wire query (id 0, recursion desired).
 pub fn build_query_wire(name: &Name, kind: RecordKind) -> Result<Vec<u8>, String> {
-    let mut message = Message::new(0, MessageType::Query, OpCode::Query);
-    message.metadata.recursion_desired = true;
-    message.add_query(Query::query(name.clone(), kind.record_type()));
-    message
+    query_message(0, Query::query(name.clone(), kind.record_type()))
         .to_vec()
         .map_err(|error| format!("编码 DNS 查询失败：{error}"))
+}
+
+pub(crate) fn query_message(id: u16, question: Query) -> Message {
+    let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+    message.metadata.recursion_desired = true;
+    message.add_query(question);
+    message
 }
 
 /// Decodes a DoH (wire format) response into its answer records.

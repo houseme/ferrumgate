@@ -246,11 +246,9 @@ impl JobRegistry {
     ) -> Result<String, JobError> {
         let caps = self.caps();
         let id = new_id();
-        {
-            let running = self.running.lock().expect("registry running lock");
-            if running.len() >= caps.max_running {
-                return Err(JobError::TooMany);
-            }
+        let mut running = self.running.lock().expect("registry running lock");
+        if running.len() >= caps.max_running || running.contains_key(&id) {
+            return Err(JobError::TooMany);
         }
         let token = CancellationToken::new();
         let handle = JobHandle {
@@ -259,7 +257,7 @@ impl JobRegistry {
             cap: caps.max_task_lines,
         };
         let started = (self.now)();
-        self.running.lock().expect("registry running lock").insert(
+        running.insert(
             id.clone(),
             Running {
                 token: token.clone(),
@@ -269,6 +267,7 @@ impl JobRegistry {
                 started,
             },
         );
+        drop(running);
         let registry = Arc::clone(self);
         let id_for_task = id.clone();
         let kind = kind.to_owned();
@@ -324,7 +323,6 @@ impl JobRegistry {
             started,
             ended: Some((self.now)()),
         };
-        drop(running);
         let mut history = self.history.lock().expect("registry history lock");
         history.push_front(view);
         while history.len() > caps.max_tasks {
