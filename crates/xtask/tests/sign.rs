@@ -1,0 +1,192 @@
+use std::fs;
+use std::process::Command;
+
+use fg_release_sig::{KeyId, SecretKey};
+use xtask::package::tools::sha256_bytes;
+
+#[test]
+fn generates_checksums_in_order_and_preserves_existing_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let checksums = directory.path().join("checksums.txt");
+    let first = directory.path().join("first.tar.gz");
+    let second = directory.path().join("second.fpk");
+    fs::write(&first, b"first artifact").unwrap();
+    fs::write(&second, b"second artifact").unwrap();
+
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "checksums", "--output"])
+            .arg(&checksums)
+            .args([&second, &first])
+            .output()
+            .unwrap()
+    };
+    let initial = run();
+    assert!(initial.status.success(), "{initial:?}");
+    let manifest = fs::read_to_string(&checksums).unwrap();
+    assert_eq!(
+        manifest,
+        format!(
+            "{}  first.tar.gz\n{}  second.fpk\n",
+            sha256_bytes(b"first artifact"),
+            sha256_bytes(b"second artifact")
+        )
+    );
+    fs::write(&first, b"changed artifact").unwrap();
+    assert!(!run().status.success());
+    assert_eq!(fs::read_to_string(&checksums).unwrap(), manifest);
+}
+
+#[cfg(unix)]
+#[test]
+fn signs_with_private_files_and_rejects_existing_or_invalid_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let checksums = directory.path().join("checksums.txt");
+    let signature = directory.path().join("checksums.txt.minisig");
+    let password_file = directory.path().join("password-file");
+    let key_file = directory.path().join("fgate.key");
+    let password = "fixture-only-signing-password";
+    let key = SecretKey::from_seed(KeyId([2; 8]), [4; 32]);
+    let encrypted = key
+        .encode_encrypted(
+            password,
+            fg_release_sig::KDF_OPSLIMIT_MIN,
+            fg_release_sig::KDF_MEMLIMIT_MIN,
+        )
+        .unwrap();
+    fs::write(&key_file, encrypted).unwrap();
+    fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&password_file, format!("{password}\r\n")).unwrap();
+    fs::set_permissions(&password_file, fs::Permissions::from_mode(0o640)).unwrap();
+    let manifest = format!("{}  signed.tar.gz\n", sha256_bytes(b"signed artifact"));
+    fs::write(&checksums, &manifest).unwrap();
+
+    let sign = || {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "sign", "--checksums"])
+            .arg(&checksums)
+            .arg("--key")
+            .arg(&key_file)
+            .arg("--password-file")
+            .arg(&password_file)
+            .args(["--trusted-comment", "test release"])
+            .output()
+            .unwrap()
+    };
+    let denied = sign();
+    assert!(!denied.status.success());
+    let denied_error = String::from_utf8_lossy(&denied.stderr);
+    assert!(denied_error.contains("no group or other permissions"));
+    assert!(!denied_error.contains(password));
+    assert!(!signature.exists());
+
+    fs::set_permissions(&password_file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&checksums, b"invalid checksums").unwrap();
+    assert!(!sign().status.success());
+    assert!(!signature.exists());
+    fs::write(&checksums, &manifest).unwrap();
+
+    let signed = sign();
+    assert!(signed.status.success(), "{signed:?}");
+    let signature_bytes = fs::read(&signature).unwrap();
+    let public_key = key.public_key().to_pub_file("test release key");
+    let key_id =
+        fg_release_sig::verify(&[&public_key], manifest.as_bytes(), &signature_bytes).unwrap();
+    assert_eq!(key_id, key.key_id().to_string());
+    assert!(!sign().status.success());
+    assert_eq!(fs::read(&signature).unwrap(), signature_bytes);
+
+    let key_before = fs::read(&key_file).unwrap();
+    let refused_keygen = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["sign", "keygen", "--dir"])
+        .arg(directory.path())
+        .arg("--password-file")
+        .arg(password_file)
+        .output()
+        .unwrap();
+    assert!(!refused_keygen.status.success());
+    assert!(String::from_utf8_lossy(&refused_keygen.stderr).contains("already exists"));
+    assert_eq!(fs::read(&key_file).unwrap(), key_before);
+    assert!(!directory.path().join("fgate.pub").exists());
+}
+
+#[test]
+fn verifies_explicit_artifact_against_signed_checksums() {
+    let directory = tempfile::tempdir().unwrap();
+    let checksums = directory.path().join("checksums.txt");
+    let signature = directory.path().join("checksums.txt.minisig");
+    let public_key = directory.path().join("fixture.pub");
+    let artifact = directory.path().join("fgate_fixture.tar.gz");
+    let contents = b"release artifact fixture";
+    let digest = sha256_bytes(contents);
+    let manifest = format!("{digest}  fgate_fixture.tar.gz\n");
+    let key = SecretKey::from_seed(KeyId([1; 8]), [3; 32]);
+    fs::write(&public_key, key.public_key().to_pub_file("test key")).unwrap();
+    fs::write(&checksums, &manifest).unwrap();
+    fs::write(
+        &signature,
+        key.sign(manifest.as_bytes(), "test signature", "test release")
+            .unwrap(),
+    )
+    .unwrap();
+    fs::write(&artifact, contents).unwrap();
+
+    let run = |artifact: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "verify", "--public-key"])
+            .arg(&public_key)
+            .arg("--artifact")
+            .arg(artifact)
+            .arg("--signature")
+            .arg(&signature)
+            .arg("--checksums")
+            .arg(&checksums)
+            .output()
+            .unwrap()
+    };
+
+    let verified = run(&artifact);
+    assert!(verified.status.success(), "{verified:?}");
+    let report = String::from_utf8(verified.stdout).unwrap();
+    assert!(report.contains(&key.key_id().to_string()));
+    assert!(report.contains(&digest));
+
+    let missing = run(&directory.path().join("different.tar.gz"));
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing from the signed checksums"));
+
+    fs::remove_file(&artifact).unwrap();
+    fs::create_dir(&artifact).unwrap();
+    let nonregular_artifact = run(&artifact);
+    assert!(!nonregular_artifact.status.success());
+    assert!(String::from_utf8_lossy(&nonregular_artifact.stderr).contains("not a regular file"));
+    fs::remove_dir(&artifact).unwrap();
+
+    fs::write(&artifact, b"altered artifact").unwrap();
+    let altered = run(&artifact);
+    assert!(!altered.status.success());
+    assert!(String::from_utf8_lossy(&altered.stderr).contains("SHA-256 mismatch"));
+
+    let altered_digest = sha256_bytes(b"altered artifact");
+    fs::write(
+        &checksums,
+        format!("{altered_digest}  fgate_fixture.tar.gz\n"),
+    )
+    .unwrap();
+    let unverified = run(&artifact);
+    assert!(!unverified.status.success());
+    assert!(
+        String::from_utf8_lossy(&unverified.stderr).contains("verify release checksum signature")
+    );
+
+    fs::remove_file(&signature).unwrap();
+    fs::create_dir(&signature).unwrap();
+    let nonregular_signature = run(&artifact);
+    assert!(!nonregular_signature.status.success());
+    assert!(
+        String::from_utf8_lossy(&nonregular_signature.stderr)
+            .contains("input must be a regular file")
+    );
+}

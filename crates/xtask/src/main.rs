@@ -1,6 +1,7 @@
 //! Repository maintenance tasks: `xtask i18n-extract`, `xtask i18n-check`,
 //! the WP-90 module manifest commands under `xtask modules`, the WP-91 CI
-//! jobs under `xtask ci`, and the WP-92 packaging commands under `xtask package`.
+//! jobs under `xtask ci`, the WP-92 packaging commands under `xtask package`,
+//! and WP-93 release artifact verification under `xtask sign verify`.
 
 use std::path::PathBuf;
 
@@ -10,6 +11,7 @@ pub mod ci;
 pub mod i18n;
 pub mod modules;
 pub mod package;
+mod sign;
 
 fn main() -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -58,6 +60,10 @@ fn main() -> Result<()> {
         "package" => {
             let rest: Vec<String> = arguments.collect();
             package::run(&root, &rest)
+        }
+        "sign" => {
+            let rest: Vec<String> = arguments.collect();
+            sign::run(&rest)
         }
         other => bail!("unknown task {other}"),
     }
