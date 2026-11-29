@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,7 @@ use crate::web::domains::normalize_pattern;
 use crate::web::model::{ForwardAuthSite, Listener, RewriteSite, Site};
 use crate::web::proxy::headers::parse_edit;
 use crate::web::proxy::rewrite::Rewrite;
+use crate::web::upstream::{display_url, parse_target};
 
 /// Maximum accepted nginx / NPM import payload size (4 MiB, WP-30 §3.4).
 pub const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
@@ -26,6 +28,8 @@ pub const MAX_NESTING_DEPTH: usize = 32;
 pub const MAX_TOKENS: usize = 300_000;
 /// Maximum number of directives accepted from a single input.
 pub const MAX_DIRECTIVES: usize = 60_000;
+const MAX_PROXY_URL_BYTES: usize = 8 * 1024;
+const MAX_CONVERSION_BYTES: usize = 16 * 1024 * 1024;
 
 /// Error returned when parsing nginx configuration text fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +98,7 @@ enum TokenKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Token {
     kind: TokenKind,
-    file: String,
+    file: Arc<str>,
     line: usize,
 }
 
@@ -116,7 +120,7 @@ fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
     let len = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
-    let mut current_file = "nginx.conf".to_owned();
+    let mut current_file = Arc::<str>::from("nginx.conf");
     let mut files = Vec::new();
     let mut seen_files = HashSet::new();
     let mut tokens = Vec::new();
@@ -140,7 +144,7 @@ fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
             }
             let comment = &input[start..i];
             if let Some(marker_path) = parse_nginx_t_file_marker(comment) {
-                current_file = marker_path.clone();
+                current_file = Arc::from(marker_path.as_str());
                 if seen_files.insert(marker_path.clone()) {
                     files.push(marker_path);
                 }
@@ -156,7 +160,7 @@ fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
 
         if tokens.len() >= MAX_TOKENS {
             return Err(ParseError {
-                file: current_file,
+                file: current_file.to_string(),
                 line,
                 message: format!("configuration exceeds maximum token limit ({MAX_TOKENS})"),
             });
@@ -240,7 +244,7 @@ fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
                 }
                 if !closed {
                     return Err(ParseError {
-                        file: current_file,
+                        file: current_file.to_string(),
                         line: start_line,
                         message: "unterminated quoted string".to_owned(),
                     });
@@ -319,7 +323,7 @@ pub struct Directive {
     pub name: String,
     pub args: Vec<String>,
     pub block: Option<Vec<Directive>>,
-    pub file: String,
+    pub file: Arc<str>,
     pub line: usize,
 }
 
@@ -353,7 +357,7 @@ pub struct LocationBlock {
     pub modifier: Option<LocationModifier>,
     pub path: String,
     pub directives: Vec<Directive>,
-    pub file: String,
+    pub file: Arc<str>,
     pub line: usize,
 }
 
@@ -374,7 +378,7 @@ pub struct UpstreamBlock {
     /// `""` | `"ip_hash"` | `"least_conn"` | `"random"`.
     pub lb_policy: String,
     pub warnings: Vec<String>,
-    pub file: String,
+    pub file: Arc<str>,
     pub line: usize,
 }
 
@@ -385,7 +389,7 @@ pub struct ServerBlock {
     pub server_names: Vec<String>,
     pub directives: Vec<Directive>,
     pub locations: Vec<LocationBlock>,
-    pub source_file: String,
+    pub source_file: Arc<str>,
     pub line: usize,
     pub warnings: Vec<String>,
 }
@@ -397,7 +401,7 @@ pub struct NginxConfig {
     pub upstreams: Vec<UpstreamBlock>,
     pub stream_blocks: Vec<Directive>,
     pub top: Vec<Directive>,
-    pub includes: Vec<(String, String, usize)>,
+    pub includes: Vec<(String, Arc<str>, usize)>,
     pub files: Vec<String>,
 }
 
@@ -416,7 +420,7 @@ impl Parser {
         if depth > MAX_NESTING_DEPTH {
             let tok = self.tokens.get(self.pos).or_else(|| self.tokens.last());
             let (file, line) = tok
-                .map(|t| (t.file.clone(), t.line))
+                .map(|t| (t.file.to_string(), t.line))
                 .unwrap_or_else(|| ("nginx.conf".to_owned(), 1));
             return Err(ParseError {
                 file,
@@ -435,7 +439,7 @@ impl Parser {
                     }
                     let tok = &self.tokens[self.pos];
                     return Err(ParseError {
-                        file: tok.file.clone(),
+                        file: tok.file.to_string(),
                         line: tok.line,
                         message: "unexpected '}'".to_owned(),
                     });
@@ -447,7 +451,7 @@ impl Parser {
                 TokenKind::LBrace => {
                     let tok = &self.tokens[self.pos];
                     return Err(ParseError {
-                        file: tok.file.clone(),
+                        file: tok.file.to_string(),
                         line: tok.line,
                         message: "unexpected '{' without directive name".to_owned(),
                     });
@@ -484,7 +488,7 @@ impl Parser {
                             TokenKind::RBrace => {
                                 let tok = &self.tokens[self.pos];
                                 return Err(ParseError {
-                                    file: tok.file.clone(),
+                                    file: tok.file.to_string(),
                                     line: tok.line,
                                     message: format!(
                                         "missing ';' before '}}' in directive '{name}'"
@@ -496,7 +500,7 @@ impl Parser {
 
                     if !terminated {
                         return Err(ParseError {
-                            file: first.file,
+                            file: first.file.to_string(),
                             line: first.line,
                             message: format!("unexpected end of file in directive '{name}'"),
                         });
@@ -505,7 +509,7 @@ impl Parser {
                     self.directive_count += 1;
                     if self.directive_count > MAX_DIRECTIVES {
                         return Err(ParseError {
-                            file: first.file,
+                            file: first.file.to_string(),
                             line: first.line,
                             message: format!(
                                 "configuration exceeds maximum directive count ({MAX_DIRECTIVES})"
@@ -528,7 +532,7 @@ impl Parser {
             let (file, line) = self
                 .tokens
                 .last()
-                .map(|t| (t.file.clone(), t.line))
+                .map(|t| (t.file.to_string(), t.line))
                 .unwrap_or_else(|| ("nginx.conf".to_owned(), 1));
             return Err(ParseError {
                 file,
@@ -717,7 +721,10 @@ fn parse_upstream_block(dir: &Directive) -> Option<UpstreamBlock> {
     })
 }
 
-fn parse_server_block(dir: Directive, includes: &mut Vec<(String, String, usize)>) -> ServerBlock {
+fn parse_server_block(
+    dir: Directive,
+    includes: &mut Vec<(String, Arc<str>, usize)>,
+) -> ServerBlock {
     let mut server = ServerBlock {
         listens: Vec::new(),
         server_names: Vec::new(),
@@ -786,7 +793,7 @@ fn parse_server_block(dir: Directive, includes: &mut Vec<(String, String, usize)
 
 fn parse_location_block(
     dir: Directive,
-    includes: &mut Vec<(String, String, usize)>,
+    includes: &mut Vec<(String, Arc<str>, usize)>,
 ) -> Option<LocationBlock> {
     let (modifier, path) = match dir.args.as_slice() {
         [path] => (None, path.clone()),
@@ -1185,6 +1192,7 @@ pub fn convert_nginx(
     known_certs: &[String],
     opts: &ConvertOptions,
 ) -> Result<ImportPlan, ImportError> {
+    check_conversion_budget(cfg)?;
     let mut global_warnings = Vec::new();
 
     if !cfg.stream_blocks.is_empty() {
@@ -1278,7 +1286,7 @@ pub fn convert_nginx(
                 listener_plans[l_idx].http2 = true;
             }
 
-            let converted = convert_server(
+            let (site, draft) = convert_server(
                 server,
                 gkey.tls,
                 any_default_listen,
@@ -1287,16 +1295,12 @@ pub fn convert_nginx(
                 opts,
             );
 
-            match converted {
-                ConvertedServer::Draft { plan, draft } => {
-                    total_sites += 1;
-                    listener_plans[l_idx].sites.push(plan);
-                    drafts.push((l_idx, draft));
-                }
-                ConvertedServer::Skipped(plan) => {
-                    total_skipped += 1;
-                    listener_plans[l_idx].sites.push(plan);
-                }
+            listener_plans[l_idx].sites.push(site);
+            if let Some(draft) = draft {
+                total_sites += 1;
+                drafts.push((l_idx, draft));
+            } else {
+                total_skipped += 1;
             }
         }
     }
@@ -1311,6 +1315,75 @@ pub fn convert_nginx(
         },
         drafts,
     })
+}
+
+// A short upstream name can expand into an entire pool for every proxy
+// location, and one server can become a site on multiple listeners. Bound
+// the estimated expansion before materializing any of those drafts.
+fn check_conversion_budget(config: &NginxConfig) -> Result<(), ImportError> {
+    fn directive_cost(directive: &Directive, upstream_cost: usize) -> usize {
+        32 + directive.name.len()
+            + directive.args.iter().map(String::len).sum::<usize>()
+            + directive
+                .block
+                .iter()
+                .flatten()
+                .map(|child| directive_cost(child, upstream_cost))
+                .sum::<usize>()
+            + if directive.name == "proxy_pass" {
+                upstream_cost
+            } else {
+                0
+            }
+    }
+
+    let upstream_cost = config
+        .upstreams
+        .iter()
+        .map(|upstream| {
+            upstream
+                .servers
+                .iter()
+                .map(|server| 32 + server.address.len())
+                .sum()
+        })
+        .max()
+        .unwrap_or(0);
+    let mut bytes = config
+        .includes
+        .iter()
+        .map(|(pattern, file, _)| 32 + pattern.len() + file.len())
+        .sum::<usize>();
+    for server in &config.servers {
+        let directives = server.directives.iter().chain(
+            server
+                .locations
+                .iter()
+                .flat_map(|location| &location.directives),
+        );
+        let cost = 256
+            + server.source_file.len()
+            + server.server_names.iter().map(String::len).sum::<usize>()
+            + server
+                .locations
+                .iter()
+                .map(|location| 32 + location.path.len())
+                .sum::<usize>()
+            + directives
+                .map(|directive| directive_cost(directive, upstream_cost))
+                .sum::<usize>();
+        bytes = bytes.saturating_add(cost.saturating_mul(server.listens.len().max(1)));
+        if bytes > MAX_CONVERSION_BYTES {
+            break;
+        }
+    }
+    if bytes > MAX_CONVERSION_BYTES {
+        return Err(ImportError::InvalidInput(
+            "expanded nginx import exceeds its limit; import fewer related servers at a time"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn effective_listens(server: &ServerBlock) -> Vec<Listen> {
@@ -1361,11 +1434,6 @@ fn is_npm_silent_include(pattern: &str) -> bool {
     )
 }
 
-enum ConvertedServer {
-    Draft { plan: SitePlan, draft: SiteDraft },
-    Skipped(SitePlan),
-}
-
 fn convert_server(
     server: &ServerBlock,
     is_tls: bool,
@@ -1373,7 +1441,7 @@ fn convert_server(
     upstreams: &HashMap<&str, &UpstreamBlock>,
     known_certs: &[String],
     opts: &ConvertOptions,
-) -> ConvertedServer {
+) -> (SitePlan, Option<SiteDraft>) {
     let mut warnings = server.warnings.clone();
     let mut ignored: Vec<String> = Vec::new();
     let mut cert_files: Vec<String> = Vec::new();
@@ -1457,20 +1525,23 @@ fn convert_server(
             is_default = true;
             domains.push("*".to_owned());
         } else {
-            return ConvertedServer::Skipped(SitePlan {
-                name: "(unnamed)".to_owned(),
-                domains: Vec::new(),
-                kind: SiteKind::Proxy,
-                summary: String::new(),
-                source: server.source_file.clone(),
-                default: false,
-                skipped: Some("no valid non-regex server_name found".to_owned()),
-                warnings,
-                ignored,
-                cert_missing: Vec::new(),
-                cert_files,
-                locations: Vec::new(),
-            });
+            return (
+                SitePlan {
+                    name: "(unnamed)".to_owned(),
+                    domains: Vec::new(),
+                    kind: SiteKind::Proxy,
+                    summary: String::new(),
+                    source: server.source_file.to_string(),
+                    default: false,
+                    skipped: Some("no valid non-regex server_name found".to_owned()),
+                    warnings,
+                    ignored,
+                    cert_missing: Vec::new(),
+                    cert_files,
+                    locations: Vec::new(),
+                },
+                None,
+            );
         }
     }
 
@@ -1519,7 +1590,10 @@ fn convert_server(
                 if let Some(pp) = loc.directives.iter().find(|d| d.name == "proxy_pass")
                     && let Some(raw_target) = pp.args.first()
                 {
-                    let expanded = substitute_vars(raw_target, &vars);
+                    let Some(expanded) = substitute_vars(raw_target, &vars) else {
+                        warnings.push("expanded auth_request target is too large".to_owned());
+                        continue;
+                    };
                     resolved_url = expanded;
                 }
             }
@@ -1552,9 +1626,8 @@ fn convert_server(
         }
 
         if resolved_url.is_empty() {
-            warnings.push(format!(
-                "auth_request '{auth_path}' has no matching internal location with proxy_pass"
-            ));
+            warnings
+                .push("auth_request has no matching internal location with proxy_pass".to_owned());
         } else {
             forward_auth = Some(ForwardAuthSite {
                 url: resolved_url,
@@ -1622,7 +1695,10 @@ fn convert_server(
             }
             "proxy_pass" => {
                 if let Some(raw_target) = dir.args.first() {
-                    let expanded = substitute_vars(raw_target, &vars);
+                    let Some(expanded) = substitute_vars(raw_target, &vars) else {
+                        warnings.push("expanded proxy_pass target is too large".to_owned());
+                        continue;
+                    };
                     let resolved = resolve_proxy_target(&expanded, upstreams, &mut warnings);
                     if !resolved.targets.is_empty() {
                         site.targets = resolved.targets;
@@ -1634,9 +1710,10 @@ fn convert_server(
                     if let Some(ref extra_path) = resolved.uri_path
                         && extra_path != "/"
                     {
-                        warnings.push(format!(
-                            "root proxy_pass has non-root path '{extra_path}'; verify path rewrite rules"
-                        ));
+                        warnings.push(
+                            "root proxy_pass has a non-root path; verify path rewrite rules"
+                                .to_owned(),
+                        );
                     }
                 }
             }
@@ -1680,9 +1757,7 @@ fn convert_server(
                     if parse_edit(&line).is_ok() {
                         site.response_headers.push(line);
                     } else {
-                        warnings.push(format!(
-                            "skipped invalid add_header '{header_name}: {header_val}'"
-                        ));
+                        warnings.push(format!("skipped invalid add_header '{header_name}'"));
                     }
                 }
             }
@@ -1861,20 +1936,23 @@ fn convert_server(
     }
 
     let Some(kind) = detected_kind else {
-        return ConvertedServer::Skipped(SitePlan {
-            name: site_name,
-            domains,
-            kind: SiteKind::Proxy,
-            summary: String::new(),
-            source: server.source_file.clone(),
-            default: is_default,
-            skipped: Some("no proxy_pass, root/alias, or return directive found".to_owned()),
-            warnings,
-            ignored,
-            cert_missing: Vec::new(),
-            cert_files,
-            locations: extras.locations,
-        });
+        return (
+            SitePlan {
+                name: site_name,
+                domains,
+                kind: SiteKind::Proxy,
+                summary: String::new(),
+                source: server.source_file.to_string(),
+                default: is_default,
+                skipped: Some("no proxy_pass, root/alias, or return directive found".to_owned()),
+                warnings,
+                ignored,
+                cert_missing: Vec::new(),
+                cert_files,
+                locations: report_locations(&extras.locations),
+            },
+            None,
+        );
     };
 
     site.site_type = kind.as_str().to_owned();
@@ -1895,24 +1973,24 @@ fn convert_server(
         domains,
         kind,
         summary,
-        source: server.source_file.clone(),
+        source: server.source_file.to_string(),
         default: is_default,
         skipped: None,
         warnings,
         ignored,
         cert_missing,
         cert_files,
-        locations: extras.locations.clone(),
+        locations: report_locations(&extras.locations),
     };
 
-    ConvertedServer::Draft {
+    (
         plan,
-        draft: SiteDraft {
+        Some(SiteDraft {
             site,
             extras,
             is_default,
-        },
-    }
+        }),
+    )
 }
 
 fn collect_auth_request_hints(
@@ -1972,9 +2050,8 @@ fn resolve_proxy_target(
     } else if let Some(r) = trimmed.strip_prefix("https://") {
         ("https", r)
     } else {
-        warnings.push(format!(
-            "unsupported proxy_pass target scheme '{trimmed}'; expected http:// or https://"
-        ));
+        warnings
+            .push("unsupported proxy_pass target scheme; expected http:// or https://".to_owned());
         return ResolvedProxyTarget {
             targets: Vec::new(),
             lb_policy: String::new(),
@@ -1988,9 +2065,9 @@ fn resolve_proxy_target(
     };
 
     if authority.is_empty() || authority.contains('$') {
-        warnings.push(format!(
-            "dynamic or unresolved proxy_pass target '{trimmed}' cannot be imported automatically"
-        ));
+        warnings.push(
+            "dynamic or unresolved proxy_pass target cannot be imported automatically".to_owned(),
+        );
         return ResolvedProxyTarget {
             targets: Vec::new(),
             lb_policy: String::new(),
@@ -2063,7 +2140,11 @@ fn convert_location(
         match dir.name.as_str() {
             "proxy_pass" => {
                 if let Some(raw_target) = dir.args.first() {
-                    let expanded = substitute_vars(raw_target, &vars);
+                    let Some(expanded) = substitute_vars(raw_target, &vars) else {
+                        warnings
+                            .push("expanded location proxy_pass target is too large".to_owned());
+                        continue;
+                    };
                     let resolved = resolve_proxy_target(&expanded, upstreams, warnings);
                     if !resolved.targets.is_empty() {
                         has_proxy_pass = true;
@@ -2082,8 +2163,8 @@ fn convert_location(
                             } else {
                                 imp.strip_prefix = true;
                                 warnings.push(format!(
-                                    "location '{}' proxy_pass has custom upstream path '{}'; enabled stripPrefix — verify rewrite",
-                                    loc.path, uri_path
+                                    "location '{}' proxy_pass has a custom upstream path; enabled stripPrefix — verify rewrite",
+                                    loc.path
                                 ));
                             }
                         }
@@ -2208,9 +2289,7 @@ fn apply_proxy_set_header(
     if parse_edit(&line).is_ok() {
         site.request_headers.push(line);
     } else {
-        warnings.push(format!(
-            "skipped invalid proxy_set_header '{header_name}: {header_val}'"
-        ));
+        warnings.push(format!("skipped invalid proxy_set_header '{header_name}'"));
     }
 }
 
@@ -2236,7 +2315,7 @@ fn apply_rewrite_directive(args: &[String], site: &mut Site, warnings: &mut Vec<
     };
     let check_code = redirect.then_some(if code == 0 { 302 } else { code });
     if let Err(err) = Rewrite::compile(pattern, &to, check_code) {
-        warnings.push(format!("rewrite '{pattern} {replacement}' skipped: {err}"));
+        warnings.push(format!("rewrite skipped: {err}"));
         return;
     }
     site.rewrites.push(RewriteSite {
@@ -2338,21 +2417,27 @@ fn is_silent_directive(name: &str) -> bool {
 
 /// Substitutes `$var` and `${var}` placeholders from `vars` without looping
 /// or expanding runtime nginx variables absent from `vars`.
-pub(crate) fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> String {
+fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> Option<String> {
+    if input.len() > MAX_PROXY_URL_BYTES {
+        return None;
+    }
     if vars.is_empty() || !input.contains('$') {
-        return input.to_owned();
+        return Some(input.to_owned());
     }
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut out = String::with_capacity(len);
 
-    while i < len {
+    while i < len && out.len() <= MAX_PROXY_URL_BYTES {
         if bytes[i] == b'$' {
             if i + 1 < len && bytes[i + 1] == b'{' {
                 if let Some(close) = input[i + 2..].find('}') {
                     let key = &input[i + 2..i + 2 + close];
                     if let Some(val) = vars.get(key) {
+                        if val.len() > MAX_PROXY_URL_BYTES - out.len() {
+                            return None;
+                        }
                         out.push_str(val);
                     } else {
                         out.push_str(&input[i..i + 2 + close + 1]);
@@ -2369,6 +2454,9 @@ pub(crate) fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> St
                 if end > start {
                     let key = &input[start..end];
                     if let Some(val) = vars.get(key) {
+                        if val.len() > MAX_PROXY_URL_BYTES - out.len() {
+                            return None;
+                        }
                         out.push_str(val);
                     } else {
                         out.push_str(&input[i..end]);
@@ -2383,7 +2471,7 @@ pub(crate) fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> St
         i += ch.len_utf8();
     }
 
-    out
+    (out.len() <= MAX_PROXY_URL_BYTES).then_some(out)
 }
 
 /// Converts common nginx redirect variables (`$host`, `$server_name`,
@@ -2403,7 +2491,10 @@ fn convert_redirect_vars(target: &str) -> String {
 fn build_site_summary(kind: SiteKind, site: &Site, extras: &ImportedSiteExtras) -> String {
     match kind {
         SiteKind::Proxy => {
-            let target = site.targets.first().map(String::as_str).unwrap_or("(none)");
+            let target = site
+                .targets
+                .first()
+                .map_or_else(|| "(none)".to_owned(), |target| report_target(target));
             if extras.locations.is_empty() {
                 format!("proxy -> {target}")
             } else {
@@ -2419,7 +2510,7 @@ fn build_site_summary(kind: SiteKind, site: &Site, extras: &ImportedSiteExtras) 
             } else {
                 site.redirect_code
             };
-            format!("redirect {code} -> {}", site.redirect_to)
+            format!("redirect {code}")
         }
         SiteKind::Static => {
             if extras.autoindex {
@@ -2438,6 +2529,40 @@ fn build_site_summary(kind: SiteKind, site: &Site, extras: &ImportedSiteExtras) 
         }
         SiteKind::Close => "close (444)".to_owned(),
     }
+}
+
+fn report_locations(locations: &[ImportedLocation]) -> Vec<ImportedLocation> {
+    locations
+        .iter()
+        .cloned()
+        .map(|mut location| {
+            for target in &mut location.targets {
+                *target = report_target(target);
+            }
+            for edit in location
+                .request_headers
+                .iter_mut()
+                .chain(&mut location.response_headers)
+            {
+                edit.truncate(edit.find(':').unwrap_or(edit.len()));
+            }
+            location
+        })
+        .collect()
+}
+
+fn report_target(target: &str) -> String {
+    let Ok(target) = parse_target(target) else {
+        return "(invalid target)".to_owned();
+    };
+    let mut visible = display_url(&target);
+    if target.weight != 1 {
+        visible.push_str(&format!(" weight={}", target.weight));
+    }
+    if target.backup {
+        visible.push_str(" backup");
+    }
+    visible
 }
 
 fn push_unique(list: &mut Vec<String>, item: String) {
@@ -2687,5 +2812,43 @@ mod tests {
         let huge = " ".repeat(MAX_IMPORT_BYTES + 1);
         let err = parse_nginx(&huge).expect_err("must reject >4MiB");
         assert!(matches!(err, ImportError::TooLarge { .. }));
+    }
+
+    #[test]
+    fn proxy_variable_substitution_stays_bounded() {
+        let authority = "a".repeat(MAX_PROXY_URL_BYTES / 2);
+        let vars = HashMap::from([("backend".to_owned(), authority)]);
+        assert!(substitute_vars("http://$backend$backend", &vars).is_none());
+        assert!(substitute_vars("http://${backend}", &vars).is_some());
+    }
+
+    #[test]
+    fn conversion_rejects_oversized_expansion() {
+        let config = format!(
+            "upstream pool {{ {} }} {}",
+            "server backend.test:8080;".repeat(1000),
+            "server { proxy_pass http://pool; }".repeat(500)
+        );
+        let parsed = parse_nginx(&config).unwrap();
+        let result = convert_nginx(&parsed, &[], &[], &ConvertOptions::default());
+        assert!(matches!(result, Err(ImportError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn report_locations_omit_credentials_and_header_values() {
+        let location = ImportedLocation {
+            prefix: "/api".to_owned(),
+            targets: vec![
+                "http://fixture:placeholder@backend.test:8080 weight=2 backup".to_owned(),
+            ],
+            request_headers: vec!["Authorization: Bearer placeholder".to_owned()],
+            ..ImportedLocation::default()
+        };
+        let report = report_locations(&[location]);
+        assert_eq!(
+            report[0].targets,
+            ["http://backend.test:8080 weight=2 backup"]
+        );
+        assert_eq!(report[0].request_headers, ["Authorization"]);
     }
 }

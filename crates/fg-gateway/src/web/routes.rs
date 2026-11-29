@@ -36,14 +36,9 @@
 //! create/copy; a client-supplied valid unique key is kept on create and
 //! always regenerated on copy.
 //!
-//! Authentication is NOT performed here: [`mount`] routes are meant to be
-//! mounted under the management router built in `src/bootstrap.rs`, whose
-//! per-route `authorize` layer authenticates sessions/tokens and derives
-//! the required scope from the path prefix — fg-admin's `scope::required`
-//! maps `/api/webservice/…` to domain `webservice` automatically (first
-//! path segment: GET → `webservice:read`, every mutation →
-//! `webservice:write`). Mounted outside that router, callers must apply
-//! their own authentication layers.
+//! The root process registers its management handlers explicitly in the
+//! authenticated API router. Both the in-memory adapter and the production
+//! routes reuse the listener mutations below.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -151,7 +146,7 @@ pub fn mount(router: axum::Router, state: Arc<ListenerRoutesState>) -> axum::Rou
 
 /// A failed mutation: either a plain status/message pair shaped like the
 /// fg-admin `ApiError` body, or the collected validation problems.
-enum Failure {
+pub enum Failure {
     Api(StatusCode, &'static str),
     Problems(Vec<Problem>),
 }
@@ -183,7 +178,34 @@ impl IntoResponse for Failure {
     }
 }
 
-type Change<T> = Result<(T, bool), Failure>;
+/// Candidate update result and whether the operation changed it.
+pub type Change<T> = Result<(T, bool), Failure>;
+
+/// Validates the desired file and compiles routes before production commits.
+pub async fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
+    let problems = validate(config);
+    if !problems.is_empty() {
+        return Err(Failure::Problems(problems));
+    }
+    if config.settings.enable && !config.listeners.iter().any(|listener| listener.enable) {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "enabled Web service requires an enabled listener",
+        ));
+    }
+    for (index, listener) in config.listeners.iter().enumerate() {
+        if !listener.listen_ip.is_empty() && listener.listen_ip.parse::<std::net::IpAddr>().is_err()
+        {
+            return Err(Failure::Problems(vec![Problem {
+                field: format!("listeners[{index}].listenIp"),
+                reason: "invalid listener IP address".to_owned(),
+            }]));
+        }
+    }
+    super::import::check_nginx_candidate(config)
+        .await
+        .map_err(|_| Failure::Api(StatusCode::BAD_REQUEST, "invalid enabled Web configuration"))
+}
 
 /// Serializes writers, applies the change to a candidate, persists the
 /// normalized candidate before publishing it, and notifies afterwards.
@@ -229,12 +251,26 @@ fn internal() -> Response {
 /// Applies upstream defaults and collects every validation problem.
 fn settle(config: &mut FileConfig) -> Result<(), Failure> {
     *config = normalize(std::mem::take(config));
+    check_model(config)
+}
+
+fn check_model(config: &FileConfig) -> Result<(), Failure> {
     let problems = validate(config);
     if problems.is_empty() {
         Ok(())
     } else {
         Err(Failure::Problems(problems))
     }
+}
+
+fn normalize_listener(listener: Listener) -> Listener {
+    normalize(FileConfig {
+        listeners: vec![listener],
+        ..FileConfig::default()
+    })
+    .listeners
+    .pop()
+    .expect("one normalized listener")
 }
 
 fn item_key(path: Result<Path<String>, PathRejection>) -> Result<String, Failure> {
@@ -332,20 +368,7 @@ async fn listeners_create(state: Arc<ListenerRoutesState>, body: Bytes) -> Respo
     let Ok(listener) = serde_json::from_slice::<Listener>(&body) else {
         return decode_error();
     };
-    match mutate(&state, move |config| {
-        let mut listener = listener;
-        // A client-supplied valid unique key is kept; anything else gets a
-        // generated one (fg-admin collection behavior on create).
-        if !valid_key(&listener.key) || config.listeners.iter().any(|row| row.key == listener.key) {
-            listener.key = random_key(&config.listeners)?;
-        }
-        config.listeners.push(listener);
-        settle(config)?;
-        let created = config.listeners.last().cloned().expect("just pushed");
-        Ok((Json(created), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| create(config, listener)).await {
         Ok(created) => created.into_response(),
         Err(response) => response,
     }
@@ -356,24 +379,13 @@ async fn listeners_copy(
     path: Result<Path<String>, PathRejection>,
     body: Bytes,
 ) -> Response {
-    let Ok(mut listener) = serde_json::from_slice::<Listener>(&body) else {
+    let Ok(listener) = serde_json::from_slice::<Listener>(&body) else {
         return decode_error();
     };
     let Ok(source) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key").into();
     };
-    match mutate(&state, move |config| {
-        let index = locate(&config.listeners, &source)?;
-        // Copies always receive a generated key (fg-admin collection
-        // behavior): the template only determines the insertion position.
-        listener.key = random_key(&config.listeners)?;
-        config.listeners.insert(index + 1, listener);
-        settle(config)?;
-        let created = config.listeners[index + 1].clone();
-        Ok((Json(created), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| copy(config, &source, listener)).await {
         Ok(created) => created.into_response(),
         Err(response) => response,
     }
@@ -384,22 +396,13 @@ async fn listeners_update(
     path: Result<Path<String>, PathRejection>,
     body: Bytes,
 ) -> Response {
-    let Ok(mut listener) = serde_json::from_slice::<Listener>(&body) else {
+    let Ok(listener) = serde_json::from_slice::<Listener>(&body) else {
         return decode_error();
     };
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key").into();
     };
-    match mutate(&state, move |config| {
-        let index = locate(&config.listeners, &key)?;
-        listener.key = key.clone();
-        config.listeners[index] = listener;
-        settle(config)?;
-        let replaced = config.listeners[index].clone();
-        Ok((Json(replaced), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| update(config, &key, listener)).await {
         Ok(replaced) => replaced.into_response(),
         Err(response) => response,
     }
@@ -412,13 +415,7 @@ async fn listeners_delete(
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key").into();
     };
-    match mutate(&state, move |config| {
-        let index = locate(&config.listeners, &key)?;
-        config.listeners.remove(index);
-        Ok((Json(json!({ "removed": 1 })), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| delete(config, &key)).await {
         Ok(removed) => removed.into_response(),
         Err(response) => response,
     }
@@ -428,26 +425,7 @@ async fn listeners_batch_delete(state: Arc<ListenerRoutesState>, body: Bytes) ->
     let Ok(Keys { keys }) = serde_json::from_slice::<Keys>(&body) else {
         return decode_error();
     };
-    let Ok(keys) = batch_keys(keys) else {
-        return Failure::Api(
-            StatusCode::BAD_REQUEST,
-            "expected between 1 and 500 valid keys",
-        )
-        .into();
-    };
-    match mutate(&state, move |config| {
-        // Every requested key must exist, mirroring the fg-admin batch
-        // delete: no partial removals.
-        find_indices(&config.listeners, &keys).ok_or_else(missing_item)?;
-        let removed: HashSet<_> = keys.iter().map(String::as_str).collect();
-        config
-            .listeners
-            .retain(|listener| !removed.contains(listener.key.as_str()));
-        let count = keys.len();
-        Ok((Json(json!({ "removed": count })), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| batch_delete(config, keys)).await {
         Ok(removed) => removed.into_response(),
         Err(response) => response,
     }
@@ -458,26 +436,13 @@ async fn listeners_enable(
     path: Result<Path<String>, PathRejection>,
     body: Bytes,
 ) -> Response {
-    let Ok(Enable { enable }) = serde_json::from_slice::<Enable>(&body) else {
+    let Ok(Enable { enable: enabled }) = serde_json::from_slice::<Enable>(&body) else {
         return decode_error();
     };
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key").into();
     };
-    match mutate(&state, move |config| {
-        let index = locate(&config.listeners, &key)?;
-        let listener = &mut config.listeners[index];
-        // The toggle cascades: every embedded site follows the listener.
-        let mut changed = listener.enable != enable;
-        listener.enable = enable;
-        for site in &mut listener.sites {
-            changed |= site.enable != enable;
-            site.enable = enable;
-        }
-        Ok((Json(json!({ "ok": true })), changed))
-    })
-    .await
-    {
+    match mutate(&state, move |config| enable(config, &key, enabled)).await {
         Ok(ok) => ok.into_response(),
         Err(response) => response,
     }
@@ -487,34 +452,7 @@ async fn listeners_batch_enable(state: Arc<ListenerRoutesState>, body: Bytes) ->
     let Ok(BatchEnable { keys, enable }) = serde_json::from_slice::<BatchEnable>(&body) else {
         return decode_error();
     };
-    let Ok(keys) = batch_keys(keys) else {
-        return Failure::Api(
-            StatusCode::BAD_REQUEST,
-            "expected between 1 and 500 valid keys",
-        )
-        .into();
-    };
-    match mutate(&state, move |config| {
-        let indices = find_indices(&config.listeners, &keys).ok_or_else(missing_item)?;
-        let mut changed = 0;
-        for index in indices {
-            // Same cascade as the single toggle; a listener counts as
-            // changed when it or any embedded site flipped.
-            let listener = &mut config.listeners[index];
-            let mut touched = listener.enable != enable;
-            listener.enable = enable;
-            for site in &mut listener.sites {
-                touched |= site.enable != enable;
-                site.enable = enable;
-            }
-            if touched {
-                changed += 1;
-            }
-        }
-        Ok((Json(json!({ "changed": changed })), changed > 0))
-    })
-    .await
-    {
+    match mutate(&state, move |config| batch_enable(config, keys, enable)).await {
         Ok(changed) => changed.into_response(),
         Err(response) => response,
     }
@@ -524,38 +462,7 @@ async fn listeners_order(state: Arc<ListenerRoutesState>, body: Bytes) -> Respon
     let Ok(Keys { keys }) = serde_json::from_slice::<Keys>(&body) else {
         return decode_error();
     };
-    match mutate(&state, move |config| {
-        if keys.len() != config.listeners.len() {
-            return Err(Failure::Api(
-                StatusCode::BAD_REQUEST,
-                "order must include every item once",
-            ));
-        }
-        let Some(indices) = find_indices(&config.listeners, &keys) else {
-            return Err(Failure::Api(
-                StatusCode::BAD_REQUEST,
-                "order contains an unknown or duplicate key",
-            ));
-        };
-        let unchanged = indices.iter().enumerate().all(|(index, &old)| index == old);
-        if unchanged {
-            return Ok((Json(json!({ "ok": true })), false));
-        }
-        let mut destination = vec![0; indices.len()];
-        for (new, old) in indices.into_iter().enumerate() {
-            destination[old] = new;
-        }
-        for index in 0..destination.len() {
-            while destination[index] != index {
-                let new = destination[index];
-                config.listeners.swap(index, new);
-                destination.swap(index, new);
-            }
-        }
-        Ok((Json(json!({ "ok": true })), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| order(config, keys)).await {
         Ok(ok) => ok.into_response(),
         Err(response) => response,
     }
@@ -584,27 +491,199 @@ async fn settings_save(state: Arc<ListenerRoutesState>, body: Bytes) -> Response
     }
 }
 
+/// Applies the listener create operation to a candidate snapshot.
+pub fn create(config: &mut FileConfig, listener: Listener) -> Change<Json<Listener>> {
+    let mut listener = listener;
+    // A client-supplied valid unique key is kept; anything else gets a
+    // generated one (fg-admin collection behavior on create).
+    if !valid_key(&listener.key) || config.listeners.iter().any(|row| row.key == listener.key) {
+        listener.key = random_key(&config.listeners)?;
+    }
+    config.listeners.push(normalize_listener(listener));
+    check_model(config)?;
+    let created = config.listeners.last().cloned().expect("just pushed");
+    Ok((Json(created), true))
+}
+
+/// Applies the listener copy operation to a candidate snapshot.
+pub fn copy(
+    config: &mut FileConfig,
+    source: &str,
+    mut listener: Listener,
+) -> Change<Json<Listener>> {
+    if !valid_key(source) {
+        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    let index = locate(&config.listeners, source)?;
+    // Copies always receive a generated key (fg-admin collection
+    // behavior): the template only determines the insertion position.
+    listener.key = random_key(&config.listeners)?;
+    config
+        .listeners
+        .insert(index + 1, normalize_listener(listener));
+    check_model(config)?;
+    let created = config.listeners[index + 1].clone();
+    Ok((Json(created), true))
+}
+
+/// Applies the listener update operation to a candidate snapshot.
+pub fn update(
+    config: &mut FileConfig,
+    key: &str,
+    mut listener: Listener,
+) -> Change<Json<Listener>> {
+    if !valid_key(key) {
+        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    let index = locate(&config.listeners, key)?;
+    listener.key = key.to_owned();
+    config.listeners[index] = normalize_listener(listener);
+    check_model(config)?;
+    let replaced = config.listeners[index].clone();
+    Ok((Json(replaced), true))
+}
+
+/// Replaces listener settings while keeping its original site configuration.
+pub fn update_metadata(
+    config: &mut FileConfig,
+    key: &str,
+    mut listener: Listener,
+) -> Change<Json<Listener>> {
+    if !valid_key(key) {
+        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    let index = locate(&config.listeners, key)?;
+    listener.key = key.to_owned();
+    let mut listener = normalize_listener(listener);
+    let previous = &mut config.listeners[index];
+    let sites = std::mem::take(&mut previous.sites);
+    let changed = *previous != listener;
+    let view = listener.clone();
+    listener.sites = sites;
+    *previous = listener;
+    Ok((Json(view), changed))
+}
+
+/// Applies the listener delete operation to a candidate snapshot.
+pub fn delete(config: &mut FileConfig, key: &str) -> Change<Json<serde_json::Value>> {
+    if !valid_key(key) {
+        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    let index = locate(&config.listeners, key)?;
+    config.listeners.remove(index);
+    Ok((Json(json!({ "removed": 1 })), true))
+}
+
+/// Applies the listener batch delete operation to a candidate snapshot.
+pub fn batch_delete(config: &mut FileConfig, keys: Vec<String>) -> Change<Json<serde_json::Value>> {
+    let keys = batch_keys(keys)?;
+    // Every requested key must exist, mirroring the fg-admin batch
+    // delete: no partial removals.
+    find_indices(&config.listeners, &keys).ok_or_else(missing_item)?;
+    let removed: HashSet<_> = keys.iter().map(String::as_str).collect();
+    config
+        .listeners
+        .retain(|listener| !removed.contains(listener.key.as_str()));
+    let count = keys.len();
+    Ok((Json(json!({ "removed": count })), true))
+}
+
+/// Applies the listener enable operation to a candidate snapshot.
+pub fn enable(config: &mut FileConfig, key: &str, enable: bool) -> Change<Json<serde_json::Value>> {
+    if !valid_key(key) {
+        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    let index = locate(&config.listeners, key)?;
+    let listener = &mut config.listeners[index];
+    // The toggle cascades: every embedded site follows the listener.
+    let mut changed = listener.enable != enable;
+    listener.enable = enable;
+    for site in &mut listener.sites {
+        changed |= site.enable != enable;
+        site.enable = enable;
+    }
+    Ok((Json(json!({ "ok": true })), changed))
+}
+
+/// Applies the listener batch enable operation to a candidate snapshot.
+pub fn batch_enable(
+    config: &mut FileConfig,
+    keys: Vec<String>,
+    enable: bool,
+) -> Change<Json<serde_json::Value>> {
+    let keys = batch_keys(keys)?;
+    let indices = find_indices(&config.listeners, &keys).ok_or_else(missing_item)?;
+    let mut changed = 0;
+    for index in indices {
+        // Same cascade as the single toggle; a listener counts as
+        // changed when it or any embedded site flipped.
+        let listener = &mut config.listeners[index];
+        let mut touched = listener.enable != enable;
+        listener.enable = enable;
+        for site in &mut listener.sites {
+            touched |= site.enable != enable;
+            site.enable = enable;
+        }
+        if touched {
+            changed += 1;
+        }
+    }
+    Ok((Json(json!({ "changed": changed })), changed > 0))
+}
+
+/// Applies the listener order operation to a candidate snapshot.
+pub fn order(config: &mut FileConfig, keys: Vec<String>) -> Change<Json<serde_json::Value>> {
+    if keys.len() != config.listeners.len() {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "order must include every item once",
+        ));
+    }
+    let Some(indices) = find_indices(&config.listeners, &keys) else {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "order contains an unknown or duplicate key",
+        ));
+    };
+    let unchanged = indices.iter().enumerate().all(|(index, &old)| index == old);
+    if unchanged {
+        return Ok((Json(json!({ "ok": true })), false));
+    }
+    let mut destination = vec![0; indices.len()];
+    for (new, old) in indices.into_iter().enumerate() {
+        destination[old] = new;
+    }
+    for index in 0..destination.len() {
+        while destination[index] != index {
+            let new = destination[index];
+            config.listeners.swap(index, new);
+            destination.swap(index, new);
+        }
+    }
+    Ok((Json(json!({ "ok": true })), true))
+}
+
 fn decode_error() -> Response {
     Failure::Api(StatusCode::BAD_REQUEST, "invalid JSON body").into_response()
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Keys {
-    keys: Vec<String>,
+pub struct Keys {
+    pub keys: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Enable {
-    enable: bool,
+pub struct Enable {
+    pub enable: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BatchEnable {
-    keys: Vec<String>,
-    enable: bool,
+pub struct BatchEnable {
+    pub keys: Vec<String>,
+    pub enable: bool,
 }
 
 #[cfg(test)]
@@ -1253,6 +1332,7 @@ mod tests {
                     ..Listener::default()
                 },
             ],
+            panels: Vec::new(),
         };
         let (status, listeners) = app.send("GET", "/api/webservice/listeners", None).await;
         assert_eq!(status, StatusCode::OK);

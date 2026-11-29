@@ -13,6 +13,7 @@ pub mod compress;
 pub mod domains;
 pub mod error_pages;
 pub mod identity;
+pub mod import;
 pub mod model;
 pub mod obs;
 pub mod oidc;

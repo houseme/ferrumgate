@@ -142,6 +142,20 @@ impl SslState {
         Arc::clone(&self.provider)
     }
 
+    /// Returns DNS and IP SANs on currently valid, loaded leaf certificates.
+    pub fn valid_domain_names(&self, now: SystemTime) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for cert in self.loaded.lock().expect("loaded 锁").iter() {
+            if cert.info.not_before.is_some_and(|start| start <= now)
+                && cert.not_after.is_some_and(|end| now < end)
+            {
+                names.extend(cert.info.dns_names.iter().cloned());
+                names.extend(cert.info.ip_addresses.iter().map(ToString::to_string));
+            }
+        }
+        names.into_iter().collect()
+    }
+
     /// Snapshot of the current settings.
     pub fn settings(&self) -> Settings {
         self.settings.read().expect("settings 锁").clone()
