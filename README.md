@@ -13,7 +13,7 @@ cargo build --release --locked -p ferrumgate
 
 要运行代理样例，可先用 `fgate migrate --config ferrumgate.example.toml --dir ./demo-data` 转换配置，再用 `fgate run -c ./demo-data` 启动。样例将 `app.test:8080` 转发至 `127.0.0.1:9000`。[执行手册](docs/EXECUTION.md)
 
-目录模式支持导航站点、Nginx 导入和监听器管理。计划任务、通知、性能监控、DDNS、WebDAV 和 File Browser 由各自的配置启用。Linux 和 macOS 可用 `fgate service --help` 查看服务管理命令。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
+目录模式支持导航站点、Nginx 导入、监听器与站点集合管理、端口转发规则管理、可选的固定文本 gzip 和站点响应流量统计。协议分流、文件服务、备份及其他可选模块按各自配置启用。计划任务按全局时区调度。Linux 和 macOS 可用 `fgate service --help` 查看服务管理命令。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
 
 ## WebSocket
 

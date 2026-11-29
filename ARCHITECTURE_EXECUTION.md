@@ -6,15 +6,19 @@
 
 | 模块 ID | 当前实现 | 剩余验收 |
 |---|---|---|
-| `webservice` | `fgate` 运行 Web 代理和本地站点，支持 HTTP/1.1、HTTP/2、gRPC、WebSocket、后端池、健康检查、内置错误页和可选站点统计。管理 API 可保存监听器配置 | 多监听、HTTP/3、站点配置管理、压缩、缓存、限流和扩展观测（WP-20、21、27、28） |
+| `webservice` | `fgate` 运行 Web 代理和本地站点，支持 HTTP/1.1、HTTP/2、gRPC、WebSocket、后端池、健康检查、内置错误页、固定文本 gzip 和可选站点统计。管理 API 可保存监听器配置 | 多监听、HTTP/3、站点配置管理、压缩、缓存、限流和扩展观测（WP-20、21、27、28） |
 | `ssl` | `fgate` 加载证书并按 SNI/IP 选择，支持热换证、HTTP-01、Cloudflare DNS-01 和本地部署。管理 API 提供脱敏的证书列表及续签设置 | 全 DNS 提供商、证书写入与运行态协调、SSH 与 Docker 部署（WP-31～33） |
 | `portforward` | `fgate` 运行 TCP/UDP 转发，支持多目标、来源规则、配额、出站 PROXY、回环指标和管理 API 查询及分组 | 转发规则写入、Lucky 导入及防火墙实机联调（WP-34、37） |
 | `ddns` | `fgate` 从显式 `ddns.json` 装配调度、事件与受保护的管理查询（WP-40） | 管理写入、统一出站组件与真实 DNS 提供商联调 |
-| `protoroute`、`stun`、`frp`、`tailscale`、`netbird`、`easytier`、`cloudflared` | 各有可选 crate 和 Cargo feature | 根进程装配和真实协议、NAT 与隧道联调（WP-35、42～46） |
+| `protoroute` | `fgate` 从显式配置启动 TCP 协议分流，并提供保护的管理查询（WP-35） | 敲门、SPA、防火墙协作、配置写入和更广的部署验收 |
+| `stun`、`frp`、`tailscale`、`netbird`、`easytier`、`cloudflared` | 各有可选 crate 和 Cargo feature | 根进程装配和真实 NAT 与隧道联调（WP-42～46） |
 | `waf`、`guard`、`knock` | 已有规则引擎、防护和单包授权组件及测试 | 站点和根进程装配、CRS 回归、真实防火墙（WP-50～55） |
 | `webdav` | `fgate` 从显式配置运行回环 WebDAV，复用共享用户和受限根目录（WP-63） | 共享证书、配置写入、自助改密与外部部署验收 |
 | `filebrowser` | `fgate` 可监督配置指定的 File Browser 程序并提供管理查询（WP-66） | 安装链路、配置写入和真实 Quantum 联调 |
-| `docker`、`webterminal`、`ftp`、`smb`、`storage`、`backup` | 各有可选 crate 和 Cargo feature | 根进程装配、权限和生产后端联调（WP-60、61、64、65、67、70） |
+| `ftp` | `fgate` 可运行回环被动 FTP，使用文件用户和受限根目录（WP-64） | FTPS 证书接线、配置写入和独立共享用户生命周期 |
+| `storage` | `fgate` 提供本地挂载清单、受限目录查询和流式下载（WP-67） | 文件写入、WebDAV/SMB 后端和实机联调 |
+| `backup` | `fgate` 在显式存储和备份配置下支持本地手动或定时备份、状态和元数据（WP-70） | 下载、恢复、远程目标和实机验收 |
+| `docker`、`webterminal`、`smb` | 各有可选 crate 和 Cargo feature | 根进程装配、权限和生产后端联调（WP-60、61、65） |
 | `notify` | `fgate` 按 `notify.json` 启动事件投递，提供脱敏的管理 API、历史和待重试队列（WP-68） | 配置写入、渠道格式对齐和真实服务商联调 |
 | `perf` | `fgate` 按 `perf.json` 启动采样，在支持的平台采集进程 CPU/RSS，提供历史、规则、告警和指标读接口（WP-69） | 站点和托管进程数据、规则写入、跨平台采样 |
 | `nettools`、`wol` | 各有可选 crate 和 Cargo feature | 根进程装配、系统组件与设备联调（WP-71、72） |
