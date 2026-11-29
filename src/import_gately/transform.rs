@@ -1142,25 +1142,25 @@ fn rename_keys(
     changed_fields: &mut Vec<FieldChange>,
 ) {
     for &(from_key, to_key) in renames {
-        if let Some(val) = obj.remove(from_key) {
-            if !obj.contains_key(to_key) {
-                let from_path = if prefix.is_empty() {
-                    from_key.to_owned()
-                } else {
-                    format!("{prefix}.{from_key}")
-                };
-                let to_path = if prefix.is_empty() {
-                    to_key.to_owned()
-                } else {
-                    format!("{prefix}.{to_key}")
-                };
-                changed_fields.push(FieldChange {
-                    path: format!("{from_path} -> {to_path}"),
-                    from: summarize_value(&from_path, &val),
-                    to: summarize_value(&to_path, &val),
-                });
-                obj.insert(to_key.to_owned(), val);
-            }
+        if let Some(val) = obj.remove(from_key)
+            && !obj.contains_key(to_key)
+        {
+            let from_path = if prefix.is_empty() {
+                from_key.to_owned()
+            } else {
+                format!("{prefix}.{from_key}")
+            };
+            let to_path = if prefix.is_empty() {
+                to_key.to_owned()
+            } else {
+                format!("{prefix}.{to_key}")
+            };
+            changed_fields.push(FieldChange {
+                path: format!("{from_path} -> {to_path}"),
+                from: summarize_value(&from_path, &val),
+                to: summarize_value(&to_path, &val),
+            });
+            obj.insert(to_key.to_owned(), val);
         }
     }
 }

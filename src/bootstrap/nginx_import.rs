@@ -12,81 +12,101 @@ use fg_gateway::web::{
     FileConfig,
     import::{
         check_nginx_candidate,
-        nginx::{ImportError, NginxImportRequest, parse_nginx},
-        plan_nginx,
+        nginx::{
+            ImportError, MAX_HTTP_IMPORT_BYTES, NginxImportReport, NginxImportRequest, parse_nginx,
+            parse_nginx_bundle,
+        },
+        npm::parse_npm,
+        plan_nginx, plan_npm,
     },
 };
+use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const WEB_CONFIG: &str = "webservice";
 
-pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
-    let workers = Arc::new(Semaphore::new(1));
-    router.route(
-        Method::POST,
-        "/api/webservice/import/nginx",
-        "Preview or save an Nginx configuration import",
-        move |request: Request| {
-            let store = store.clone();
-            let workers = workers.clone();
-            async move { import(store, workers, request).await }
-        },
-    )
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NpmImportRequest {
+    config: String,
+    #[serde(default)]
+    apply: bool,
+    #[serde(default)]
+    enable: bool,
+    listener: Option<String>,
 }
 
-async fn import(
+pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
+    let workers = Arc::new(Semaphore::new(1));
+    let nginx_store = store.clone();
+    let nginx_workers = workers.clone();
+    router
+        .route(
+            Method::POST,
+            "/api/webservice/import/nginx",
+            "Preview or save an Nginx configuration import",
+            move |request: Request| async move {
+                import_nginx(nginx_store, nginx_workers, request).await
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/webservice/import/npm",
+            "Preview or save a Nginx Proxy Manager JSON import",
+            move |request: Request| async move { import_npm(store, workers, request).await },
+        )
+}
+
+async fn import_nginx(
     store: Arc<ConfigStore>,
     workers: Arc<Semaphore>,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let permit = workers.try_acquire_owned().map_err(|_| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "a Web import is already running",
-        )
-    })?;
+    let permit = acquire_worker(workers)?;
     let ApiJson(NginxImportRequest {
         config,
+        bundle,
         apply,
         enable,
     }) = ApiJson::<NginxImportRequest>::from_request(request, &()).await?;
     let read_store = store.clone();
     let (parsed, current, permit) = tokio::task::spawn_blocking(move || {
-        let parsed = parse_nginx(&config);
-        let current = read_store.load_raw(WEB_CONFIG).and_then(|expected| {
-            let current = expected
-                .as_deref()
-                .map(serde_json::from_slice::<FileConfig>)
-                .transpose()?
-                .unwrap_or_default();
-            Ok((current, if apply { expected } else { None }))
-        });
+        let parsed = match bundle {
+            Some(bundle) if config.is_empty() => {
+                parse_nginx_bundle(&bundle.entry, &bundle.files, MAX_HTTP_IMPORT_BYTES).and_then(
+                    |parsed| {
+                        if enable && !parsed.includes.is_empty() {
+                            return Err(ImportError::InvalidInput(
+                                "bundle has unresolved includes; review before enabling".to_owned(),
+                            ));
+                        }
+                        Ok(parsed)
+                    },
+                )
+            }
+            Some(_) => Err(ImportError::InvalidInput(
+                "provide either config text or a bundle".to_owned(),
+            )),
+            None => parse_nginx(&config),
+        };
+        let current = read_config(&read_store, apply);
         (parsed, current, permit)
     })
     .await
     .map_err(|_| operation_failed())?;
     let parsed = match parsed {
         Ok(parsed) => parsed,
-        Err(error) => {
-            let status = match error {
-                ImportError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-                _ => StatusCode::BAD_REQUEST,
-            };
-            return Ok((status, Json(json!({"error": error.to_string()}))).into_response());
-        }
+        Err(error) => return Ok(import_error(error)),
     };
-    let (current, expected) = current.map_err(|_| operation_failed())?;
+    let (current, expected) = current?;
     let certs = if parsed
         .servers
         .iter()
         .flat_map(|server| &server.listens)
         .any(|listen| listen.ssl)
     {
-        fg_gateway::certs::load(store.dir())
-            .await
-            .map_err(|_| operation_failed())?
-            .valid_domain_names(SystemTime::now())
+        cert_domains(&store).await?
     } else {
         Vec::new()
     };
@@ -94,8 +114,82 @@ async fn import(
         tokio::task::spawn_blocking(move || (plan_nginx(&parsed, current, &certs, enable), permit))
             .await
             .map_err(|_| operation_failed())?;
-    let (mut report, candidate) = planned
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid Web import configuration"))?;
+    finish_import(
+        store,
+        expected,
+        planned.map_err(invalid_candidate)?,
+        apply,
+        enable,
+        permit,
+    )
+    .await
+}
+
+async fn import_npm(
+    store: Arc<ConfigStore>,
+    workers: Arc<Semaphore>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let permit = acquire_worker(workers)?;
+    let ApiJson(NpmImportRequest {
+        config,
+        apply,
+        enable,
+        listener,
+    }) = ApiJson::<NpmImportRequest>::from_request(request, &()).await?;
+    let read_store = store.clone();
+    let (export, current, permit) = tokio::task::spawn_blocking(move || {
+        let export = parse_npm(&config);
+        let current = read_config(&read_store, apply);
+        (export, current, permit)
+    })
+    .await
+    .map_err(|_| operation_failed())?;
+    let export = match export {
+        Ok(export) => export,
+        Err(error) => return Ok(import_error(error)),
+    };
+    let (current, expected) = current?;
+    let has_certs = export
+        .proxy_hosts
+        .iter()
+        .any(|host| host.certificate_id.is_some())
+        || export
+            .redirection_hosts
+            .iter()
+            .any(|host| host.certificate_id.is_some());
+    let certs = if has_certs {
+        cert_domains(&store).await?
+    } else {
+        Vec::new()
+    };
+    let (planned, permit) = tokio::task::spawn_blocking(move || {
+        (
+            plan_npm(&export, current, &certs, enable, listener.as_deref()),
+            permit,
+        )
+    })
+    .await
+    .map_err(|_| operation_failed())?;
+    finish_import(
+        store,
+        expected,
+        planned.map_err(invalid_candidate)?,
+        apply,
+        enable,
+        permit,
+    )
+    .await
+}
+
+async fn finish_import(
+    store: Arc<ConfigStore>,
+    expected: Option<Vec<u8>>,
+    (mut report, candidate): (NginxImportReport, Option<FileConfig>),
+    apply: bool,
+    enable: bool,
+    permit: OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
     if let Some(candidate) = candidate.filter(|_| apply) {
         if enable {
             check_nginx_candidate(&candidate).await.map_err(|_| {
@@ -124,6 +218,48 @@ async fn import(
         }
     }
     Ok(Json(report).into_response())
+}
+
+fn acquire_worker(workers: Arc<Semaphore>) -> Result<OwnedSemaphorePermit, ApiError> {
+    workers.try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a Web import is already running",
+        )
+    })
+}
+
+fn read_config(
+    store: &ConfigStore,
+    apply: bool,
+) -> Result<(FileConfig, Option<Vec<u8>>), ApiError> {
+    let expected = store.load_raw(WEB_CONFIG).map_err(|_| operation_failed())?;
+    let current = expected
+        .as_deref()
+        .map(serde_json::from_slice::<FileConfig>)
+        .transpose()
+        .map_err(|_| operation_failed())?
+        .unwrap_or_default();
+    Ok((current, if apply { expected } else { None }))
+}
+
+async fn cert_domains(store: &ConfigStore) -> Result<Vec<String>, ApiError> {
+    Ok(fg_gateway::certs::load(store.dir())
+        .await
+        .map_err(|_| operation_failed())?
+        .valid_domain_names(SystemTime::now()))
+}
+
+fn import_error(error: ImportError) -> Response {
+    let status = match error {
+        ImportError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({"error": error.to_string()}))).into_response()
+}
+
+fn invalid_candidate(_: anyhow::Error) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid Web import configuration")
 }
 
 fn operation_failed() -> ApiError {

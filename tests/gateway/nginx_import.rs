@@ -15,6 +15,7 @@ use super::common::{
 };
 
 const IMPORT: &str = "/api/webservice/import/nginx";
+const NPM_IMPORT: &str = "/api/webservice/import/npm";
 
 async fn import(
     client: &mut SendRequest<TestBody>,
@@ -23,12 +24,29 @@ async fn import(
     apply: bool,
     enable: bool,
 ) -> Result<(StatusCode, Value)> {
-    let mut post = request(
-        Method::POST,
-        IMPORT,
-        "localhost",
-        full(json!({"config": config, "apply": apply, "enable": enable}).to_string()),
-    );
+    send_import(
+        client,
+        token,
+        json!({"config": config, "apply": apply, "enable": enable}),
+    )
+    .await
+}
+
+async fn send_import(
+    client: &mut SendRequest<TestBody>,
+    token: Option<&str>,
+    payload: Value,
+) -> Result<(StatusCode, Value)> {
+    post_import(client, token, IMPORT, payload).await
+}
+
+async fn post_import(
+    client: &mut SendRequest<TestBody>,
+    token: Option<&str>,
+    path: &str,
+    payload: Value,
+) -> Result<(StatusCode, Value)> {
+    let mut post = request(Method::POST, path, "localhost", full(payload.to_string()));
     post.headers_mut()
         .insert(header::CONTENT_TYPE, "application/json".parse()?);
     if let Some(token) = token {
@@ -118,20 +136,114 @@ async fn nginx_import_previews_saves_and_serves_after_reload() -> Result<()> {
     assert_eq!(saved["listeners"][1]["enable"], false);
     assert_eq!(saved["listeners"][1]["sites"][0]["enable"], false);
 
-    let merge = format!(
-        "server {{ listen 127.0.0.1:{active}; server_name migrated.test; location / {{ proxy_pass http://{}; }} }}",
-        backend.addr
+    let before_bundle = store.load_raw("webservice")?;
+    let mut bundle_request = json!({
+        "bundle": {
+            "entry": "nginx.conf",
+            "files": {
+                "nginx.conf": "http { include conf.d/*.conf; }",
+                "conf.d/site.conf": format!(
+                    "server {{ listen 127.0.0.1:{active}; server_name migrated.test; include proxy.inc; }}"
+                ),
+                "conf.d/proxy.inc": format!("location / {{ proxy_pass http://{}; }}", backend.addr)
+            }
+        },
+        "enable": true
+    });
+    let (status, preview) = send_import(&mut client, Some(token), bundle_request.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["sites"], 1);
+    assert_eq!(
+        preview["listeners"][0]["sites"][0]["source"],
+        "conf.d/site.conf"
     );
-    let (status, saved) = import(&mut client, Some(token), &merge, true, true).await?;
+    assert_eq!(store.load_raw("webservice")?, before_bundle);
+
+    let mut cyclic = bundle_request.clone();
+    cyclic["bundle"]["files"]["conf.d/proxy.inc"] = json!("include proxy.inc;");
+    cyclic["apply"] = json!(true);
+    let (status, report) = send_import(&mut client, Some(token), cyclic).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{report}");
+    assert_eq!(store.load_raw("webservice")?, before_bundle);
+
+    bundle_request["apply"] = json!(true);
+    let (status, saved) = send_import(&mut client, Some(token), bundle_request.clone()).await?;
     assert_eq!(status, StatusCode::OK, "{saved}");
     assert_eq!(saved["applied"], true);
     assert_eq!(saved["listeners"][0]["existingKey"], "edge");
     let configured = store.load_raw("webservice")?;
-    let (status, duplicate) = import(&mut client, Some(token), &merge, true, true).await?;
+    let (status, duplicate) = send_import(&mut client, Some(token), bundle_request).await?;
     assert_eq!(status, StatusCode::OK, "{duplicate}");
     assert_eq!(duplicate["applied"], false);
     assert_eq!(duplicate["skipped"], 1);
     assert_eq!(store.load_raw("webservice")?, configured);
+
+    let mut npm_request = json!({
+        "listener": "edge",
+        "enable": true,
+        "config": json!({
+            "proxy_hosts": [
+                {
+                    "id": 1,
+                    "domain_names": ["npm.test"],
+                    "forward_host": backend.addr.ip().to_string(),
+                    "forward_port": backend.addr.port()
+                },
+                {
+                    "id": 2,
+                    "domain_names": ["private.test"],
+                    "forward_host": backend.addr.ip().to_string(),
+                    "forward_port": backend.addr.port(),
+                    "access_list_id": 5,
+                    "advanced_config": "proxy_set_header Authorization NPM_FIXTURE_SECRET;"
+                },
+                {
+                    "id": 3,
+                    "domain_names": ["invalid.test"],
+                    "forward_host": "fixture:NPM_FIXTURE_SECRET@127.0.0.1"
+                }
+            ],
+            "access_lists": [{"id": 5, "clients": [{"directive": "deny", "address": "all"}]}]
+        }).to_string()
+    });
+    let (status, _) = post_import(&mut client, None, NPM_IMPORT, npm_request.clone()).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, preview) =
+        post_import(&mut client, Some(token), NPM_IMPORT, npm_request.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["sites"], 1);
+    assert_eq!(preview["skipped"], 2);
+    assert_eq!(preview["listeners"][0]["existingKey"], "edge");
+    assert!(!preview.to_string().contains("NPM_FIXTURE_SECRET"));
+    assert_eq!(store.load_raw("webservice")?, configured);
+
+    let mut invalid_listener = npm_request.clone();
+    invalid_listener["listener"] = json!("missing");
+    invalid_listener["apply"] = json!(true);
+    let (status, rejected) =
+        post_import(&mut client, Some(token), NPM_IMPORT, invalid_listener).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(store.load_raw("webservice")?, configured);
+
+    npm_request["apply"] = json!(true);
+    let (status, saved) =
+        post_import(&mut client, Some(token), NPM_IMPORT, npm_request.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["applied"], true);
+    let previous = store.versions("webservice")?;
+    assert_eq!(
+        store.read_version("webservice", &previous[0].id)?,
+        configured.context("configuration before NPM import")?
+    );
+    let written = store.load_raw("webservice")?;
+    let (status, duplicate) =
+        post_import(&mut client, Some(token), NPM_IMPORT, npm_request).await?;
+    assert_eq!(status, StatusCode::OK, "{duplicate}");
+    assert_eq!(duplicate["applied"], false);
+    assert_eq!(duplicate["skipped"], 3);
+    assert_eq!(store.load_raw("webservice")?, written);
 
     let pid = child.id().context("gateway PID")?.to_string();
     assert!(
@@ -157,6 +269,14 @@ async fn nginx_import_previews_saves_and_serves_after_reload() -> Result<()> {
     assert_eq!(
         get(&mut gateway, "migrated.test", "/").await?.1,
         "Nginx import reached the backend"
+    );
+    assert_eq!(
+        get(&mut gateway, "npm.test", "/").await?.1,
+        "Nginx import reached the backend"
+    );
+    assert_eq!(
+        get(&mut gateway, "private.test", "/").await?.0,
+        StatusCode::NOT_FOUND.as_u16()
     );
     assert!(
         Command::new("kill")

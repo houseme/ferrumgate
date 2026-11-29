@@ -6,9 +6,10 @@
 //! opened; they are collected into structured warnings and report fields so
 //! the administrator can review them before applying.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,12 @@ use crate::web::upstream::{display_url, parse_target};
 
 /// Maximum accepted nginx / NPM import payload size (4 MiB, WP-30 §3.4).
 pub const MAX_IMPORT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum HTTP / directory bundle import payload size (1 MiB).
+pub const MAX_HTTP_IMPORT_BYTES: usize = 1024 * 1024;
+/// Maximum number of `include` files expanded in a confined bundle/directory import.
+pub const MAX_INCLUDE_FILES: usize = 64;
+/// Maximum `include` recursion depth allowed in a confined bundle/directory import.
+pub const MAX_INCLUDE_DEPTH: usize = 8;
 /// Maximum brace nesting depth allowed by the parser.
 pub const MAX_NESTING_DEPTH: usize = 32;
 /// Maximum token count accepted from a single input (guards against
@@ -116,11 +123,18 @@ fn parse_nginx_t_file_marker(comment: &str) -> Option<String> {
 }
 
 fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
+    lex_with_default_file(input, "nginx.conf")
+}
+
+fn lex_with_default_file(
+    input: &str,
+    default_file: &str,
+) -> Result<(Vec<Token>, Vec<String>), ParseError> {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut line = 1usize;
-    let mut current_file = Arc::<str>::from("nginx.conf");
+    let mut current_file = Arc::<str>::from(default_file);
     let mut files = Vec::new();
     let mut seen_files = HashSet::new();
     let mut tokens = Vec::new();
@@ -198,7 +212,9 @@ fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
                 let mut val = String::new();
                 let mut closed = false;
                 while i < len {
-                    let ch = input[i..].chars().next().expect("valid utf8 boundary");
+                    let Some(ch) = input[i..].chars().next() else {
+                        break;
+                    };
                     let ch_len = ch.len_utf8();
                     if ch as u32 == u32::from(quote) {
                         i += ch_len;
@@ -207,7 +223,9 @@ fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
                     }
                     if ch == '\\' && i + 1 < len {
                         i += 1;
-                        let next = input[i..].chars().next().expect("valid utf8 boundary");
+                        let Some(next) = input[i..].chars().next() else {
+                            break;
+                        };
                         i += next.len_utf8();
                         if next == '\n' {
                             line += 1;
@@ -260,11 +278,15 @@ fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
                 let mut word = String::new();
                 let mut in_var_brace = false;
                 while i < len {
-                    let ch = input[i..].chars().next().expect("valid utf8 boundary");
+                    let Some(ch) = input[i..].chars().next() else {
+                        break;
+                    };
                     let ch_len = ch.len_utf8();
                     if ch == '\\' && i + 1 < len {
                         i += 1;
-                        let next = input[i..].chars().next().expect("valid utf8 boundary");
+                        let Some(next) = input[i..].chars().next() else {
+                            break;
+                        };
                         i += next.len_utf8();
                         if next == '\n' {
                             line += 1;
@@ -308,7 +330,7 @@ fn lex(input: &str) -> Result<(Vec<Token>, Vec<String>), ParseError> {
     }
 
     if files.is_empty() {
-        files.push("nginx.conf".to_owned());
+        files.push(default_file.to_owned());
     }
     Ok((tokens, files))
 }
@@ -577,7 +599,10 @@ pub fn parse_nginx(text: &str) -> Result<NginxConfig, ImportError> {
         directive_count: 0,
     };
     let root = parser.parse_block(0, false)?;
+    Ok(build_nginx_config(root, files))
+}
 
+fn build_nginx_config(root: Vec<Directive>, files: Vec<String>) -> NginxConfig {
     let mut cfg = NginxConfig {
         files,
         ..NginxConfig::default()
@@ -614,7 +639,481 @@ pub fn parse_nginx(text: &str) -> Result<NginxConfig, ImportError> {
         }
     }
 
-    Ok(cfg)
+    cfg
+}
+
+/// Validates that no `include` directive in `cfg` contains `..` path traversal
+/// segments (`../` or `/..`).
+pub fn validate_no_include_traversal(cfg: &NginxConfig) -> Result<(), ImportError> {
+    for (pattern, file, line) in &cfg.includes {
+        if pattern.contains('\0') || pattern.split(['/', '\\']).any(|segment| segment == "..") {
+            return Err(ImportError::InvalidInput(format!(
+                "{file}:{line}: include path '{pattern}' contains forbidden '..' path traversal"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves an `include` target relative to `current_rel`'s directory within a
+/// confined root, rejecting absolute paths, NUL bytes, Windows drive prefixes,
+/// and any `..` segment that escapes the confined root.
+pub fn resolve_confined_include_path(
+    current_rel: &str,
+    include_target: &str,
+) -> Result<String, ImportError> {
+    let target = include_target.trim();
+    if target.is_empty() || target.contains('\0') {
+        return Err(ImportError::InvalidInput(
+            "empty or invalid include path".to_owned(),
+        ));
+    }
+    if target.starts_with('/') || target.starts_with('\\') || target.contains(':') {
+        return Err(ImportError::InvalidInput(format!(
+            "include path '{target}' escapes confined root (absolute paths are forbidden)"
+        )));
+    }
+
+    let mut stack: Vec<&str> = current_rel
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    // Pop the filename of `current_rel` to obtain its parent directory.
+    let _ = stack.pop();
+
+    for seg in target.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(ImportError::InvalidInput(format!(
+                    "include path '{target}' escapes confined root directory"
+                )));
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+
+    if stack.is_empty() {
+        return Err(ImportError::InvalidInput(format!(
+            "include path '{target}' resolves to empty path"
+        )));
+    }
+
+    Ok(stack.join("/"))
+}
+
+fn normalize_virtual_key(raw: &str) -> Result<String, ImportError> {
+    let trimmed = raw.trim().trim_start_matches("./");
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains(':')
+    {
+        return Err(ImportError::InvalidInput(format!(
+            "bundle file path '{raw}' must be a relative path inside the confined root"
+        )));
+    }
+    let mut stack = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(ImportError::InvalidInput(format!(
+                "bundle file path '{raw}' cannot contain '..'"
+            )));
+        }
+        stack.push(seg);
+    }
+    if stack.is_empty() {
+        return Err(ImportError::InvalidInput(format!(
+            "bundle file path '{raw}' is empty"
+        )));
+    }
+    Ok(stack.join("/"))
+}
+
+fn glob_segment_matches(pattern: &str, candidate: &str) -> bool {
+    if !pattern.contains('*') {
+        return pattern == candidate;
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 2 {
+        let (prefix, suffix) = (parts[0], parts[1]);
+        return candidate.len() >= prefix.len() + suffix.len()
+            && candidate.starts_with(prefix)
+            && candidate.ends_with(suffix);
+    }
+    // General linear wildcard match across `*` segments.
+    let mut rest = candidate;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let Some(after) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = after;
+        } else if idx + 1 == parts.len() {
+            return rest.ends_with(part);
+        } else {
+            let Some(pos) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[pos + part.len()..];
+        }
+    }
+    true
+}
+
+trait ConfinedIncludeLoader {
+    fn resolve_matches(&mut self, resolved_pattern: &str) -> Result<Vec<String>, ImportError>;
+    fn read_file(&mut self, rel_path: &str) -> Result<String, ImportError>;
+}
+
+struct VirtualIncludeLoader {
+    files: BTreeMap<String, String>,
+}
+
+impl ConfinedIncludeLoader for VirtualIncludeLoader {
+    fn resolve_matches(&mut self, resolved_pattern: &str) -> Result<Vec<String>, ImportError> {
+        if !resolved_pattern.contains('*') {
+            return if self.files.contains_key(resolved_pattern) {
+                Ok(vec![resolved_pattern.to_owned()])
+            } else {
+                Err(ImportError::InvalidInput(format!(
+                    "included file '{resolved_pattern}' not found in bundle"
+                )))
+            };
+        }
+        let (dir_prefix, file_pat) = match resolved_pattern.rsplit_once('/') {
+            Some((d, f)) => (Some(d), f),
+            None => (None, resolved_pattern),
+        };
+        if dir_prefix.is_some_and(|d| d.contains('*')) {
+            return Err(ImportError::InvalidInput(format!(
+                "wildcard in directory component is not supported: '{resolved_pattern}'"
+            )));
+        }
+        let mut matched = Vec::new();
+        for key in self.files.keys() {
+            let (cand_dir, cand_file) = match key.rsplit_once('/') {
+                Some((d, f)) => (Some(d), f),
+                None => (None, key.as_str()),
+            };
+            if cand_dir == dir_prefix && glob_segment_matches(file_pat, cand_file) {
+                matched.push(key.clone());
+            }
+        }
+        Ok(matched)
+    }
+
+    fn read_file(&mut self, rel_path: &str) -> Result<String, ImportError> {
+        self.files.get(rel_path).cloned().ok_or_else(|| {
+            ImportError::InvalidInput(format!("included file '{rel_path}' not found in bundle"))
+        })
+    }
+}
+
+struct DirIncludeLoader<'a> {
+    root: &'a Path,
+}
+
+impl ConfinedIncludeLoader for DirIncludeLoader<'_> {
+    fn resolve_matches(&mut self, resolved_pattern: &str) -> Result<Vec<String>, ImportError> {
+        if !resolved_pattern.contains('*') {
+            self.verify_no_symlinks(resolved_pattern)?;
+            let full = self.root.join(resolved_pattern);
+            if !full.is_file() {
+                return Err(ImportError::InvalidInput(format!(
+                    "included file '{resolved_pattern}' not found under confined root"
+                )));
+            }
+            return Ok(vec![resolved_pattern.to_owned()]);
+        }
+
+        let (dir_prefix, file_pat) = match resolved_pattern.rsplit_once('/') {
+            Some((d, f)) => (Some(d), f),
+            None => (None, resolved_pattern),
+        };
+        if dir_prefix.is_some_and(|d| d.contains('*')) {
+            return Err(ImportError::InvalidInput(format!(
+                "wildcard in directory component is not supported: '{resolved_pattern}'"
+            )));
+        }
+        let target_dir = match dir_prefix {
+            Some(dir_rel) => {
+                self.verify_no_symlinks(dir_rel)?;
+                self.root.join(dir_rel)
+            }
+            None => self.root.to_path_buf(),
+        };
+        if !target_dir.exists() {
+            return Ok(Vec::new());
+        }
+        let entries = std::fs::read_dir(&target_dir).map_err(|err| {
+            ImportError::InvalidInput(format!("failed to read include directory: {err}"))
+        })?;
+        let mut matched = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|err| {
+                ImportError::InvalidInput(format!("failed to read directory entry: {err}"))
+            })?;
+            let ft = entry.file_type().map_err(|err| {
+                ImportError::InvalidInput(format!("failed to inspect entry type: {err}"))
+            })?;
+            if ft.is_symlink() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if glob_segment_matches(file_pat, &name) {
+                    return Err(ImportError::InvalidInput(format!(
+                        "symlink '{name}' inside confined include directory is forbidden"
+                    )));
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if glob_segment_matches(file_pat, &name) {
+                let rel = match dir_prefix {
+                    Some(d) => format!("{d}/{name}"),
+                    None => name,
+                };
+                matched.push(rel);
+            }
+        }
+        matched.sort();
+        Ok(matched)
+    }
+
+    fn read_file(&mut self, rel_path: &str) -> Result<String, ImportError> {
+        self.verify_no_symlinks(rel_path)?;
+        let full = self.root.join(rel_path);
+        let meta = std::fs::symlink_metadata(&full)
+            .map_err(|err| ImportError::InvalidInput(format!("cannot stat '{rel_path}': {err}")))?;
+        if meta.file_type().is_symlink() {
+            return Err(ImportError::InvalidInput(format!(
+                "symlink '{rel_path}' is forbidden in confined nginx import"
+            )));
+        }
+        let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if len > MAX_HTTP_IMPORT_BYTES {
+            return Err(ImportError::TooLarge {
+                size: len,
+                limit: MAX_HTTP_IMPORT_BYTES,
+            });
+        }
+        std::fs::read_to_string(&full)
+            .map_err(|err| ImportError::InvalidInput(format!("cannot read '{rel_path}': {err}")))
+    }
+}
+
+impl DirIncludeLoader<'_> {
+    fn verify_no_symlinks(&self, rel_path: &str) -> Result<(), ImportError> {
+        let mut cursor = self.root.to_path_buf();
+        for seg in rel_path.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            cursor.push(seg);
+            if let Ok(meta) = std::fs::symlink_metadata(&cursor)
+                && meta.file_type().is_symlink()
+            {
+                return Err(ImportError::InvalidInput(format!(
+                    "symlink component in '{rel_path}' escapes confined root"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+struct IncludeExpandState {
+    max_bytes: usize,
+    total_bytes: usize,
+    included_files: usize,
+    total_directives: usize,
+    stack: Vec<String>,
+    files_seen: Vec<String>,
+    seen_set: HashSet<String>,
+}
+
+impl IncludeExpandState {
+    fn parse_and_expand(
+        &mut self,
+        loader: &mut dyn ConfinedIncludeLoader,
+        rel_path: &str,
+        depth: usize,
+    ) -> Result<Vec<Directive>, ImportError> {
+        if depth > MAX_INCLUDE_DEPTH {
+            return Err(ImportError::InvalidInput(format!(
+                "include depth exceeds maximum ({MAX_INCLUDE_DEPTH}) at '{rel_path}'"
+            )));
+        }
+        if self.stack.iter().any(|item| item == rel_path) {
+            let mut chain = self.stack.clone();
+            chain.push(rel_path.to_owned());
+            return Err(ImportError::InvalidInput(format!(
+                "cyclic nginx include detected: {}",
+                chain.join(" -> ")
+            )));
+        }
+
+        let content = loader.read_file(rel_path)?;
+        self.total_bytes = self.total_bytes.saturating_add(content.len());
+        if self.total_bytes > self.max_bytes {
+            return Err(ImportError::TooLarge {
+                size: self.total_bytes,
+                limit: self.max_bytes,
+            });
+        }
+
+        if self.seen_set.insert(rel_path.to_owned()) {
+            self.files_seen.push(rel_path.to_owned());
+        }
+
+        let (tokens, _) = lex_with_default_file(&content, rel_path)?;
+        let mut parser = Parser {
+            tokens,
+            pos: 0,
+            directive_count: self.total_directives,
+        };
+        let raw_directives = parser.parse_block(0, false)?;
+        self.total_directives = parser.directive_count;
+
+        self.stack.push(rel_path.to_owned());
+        let expanded = self.expand_directive_list(loader, rel_path, depth, raw_directives);
+        let _ = self.stack.pop();
+        expanded
+    }
+
+    fn expand_directive_list(
+        &mut self,
+        loader: &mut dyn ConfinedIncludeLoader,
+        current_file: &str,
+        depth: usize,
+        directives: Vec<Directive>,
+    ) -> Result<Vec<Directive>, ImportError> {
+        let mut out = Vec::with_capacity(directives.len());
+        for mut dir in directives {
+            if dir.name == "include" && dir.block.is_none() {
+                let Some(pattern) = dir.args.first() else {
+                    return Err(ImportError::InvalidInput(format!(
+                        "{}:{}: empty include directive",
+                        dir.file, dir.line
+                    )));
+                };
+                if is_npm_silent_include(pattern) {
+                    out.push(dir);
+                    continue;
+                }
+                let resolved_pat = resolve_confined_include_path(current_file, pattern)?;
+                if depth + 1 > MAX_INCLUDE_DEPTH {
+                    return Err(ImportError::InvalidInput(format!(
+                        "include depth exceeds maximum ({MAX_INCLUDE_DEPTH}) at '{resolved_pat}'"
+                    )));
+                }
+                let matches = loader.resolve_matches(&resolved_pat)?;
+                for child_rel in matches {
+                    self.included_files += 1;
+                    if self.included_files > MAX_INCLUDE_FILES {
+                        return Err(ImportError::InvalidInput(format!(
+                            "included file count exceeds maximum ({MAX_INCLUDE_FILES})"
+                        )));
+                    }
+                    let spliced = self.parse_and_expand(loader, &child_rel, depth + 1)?;
+                    out.extend(spliced);
+                }
+            } else {
+                if let Some(children) = dir.block.take() {
+                    dir.block =
+                        Some(self.expand_directive_list(loader, current_file, depth, children)?);
+                }
+                out.push(dir);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Parses an in-memory multi-file nginx bundle, expanding `include` directives
+/// strictly confined within `files` with cycle detection, `MAX_INCLUDE_DEPTH` (8),
+/// `MAX_INCLUDE_FILES` (64), and `max_bytes` total size cap.
+pub fn parse_nginx_bundle(
+    entry_rel: &str,
+    files: &BTreeMap<String, String>,
+    max_bytes: usize,
+) -> Result<NginxConfig, ImportError> {
+    if files.len() > MAX_INCLUDE_FILES + 1 {
+        return Err(ImportError::InvalidInput(format!(
+            "bundle file count exceeds maximum ({})",
+            MAX_INCLUDE_FILES + 1
+        )));
+    }
+    let supplied_bytes = files
+        .iter()
+        .fold(entry_rel.len(), |size, (path, contents)| {
+            size.saturating_add(path.len())
+                .saturating_add(contents.len())
+        });
+    if supplied_bytes > max_bytes {
+        return Err(ImportError::TooLarge {
+            size: supplied_bytes,
+            limit: max_bytes,
+        });
+    }
+    let entry = normalize_virtual_key(entry_rel)?;
+    let mut normalized_files = BTreeMap::new();
+    for (path, contents) in files {
+        let key = normalize_virtual_key(path)?;
+        if normalized_files.insert(key, contents.clone()).is_some() {
+            return Err(ImportError::InvalidInput(
+                "bundle contains duplicate normalized file paths".to_owned(),
+            ));
+        }
+    }
+    let mut loader = VirtualIncludeLoader {
+        files: normalized_files,
+    };
+    let mut state = IncludeExpandState {
+        max_bytes,
+        total_bytes: 0,
+        included_files: 0,
+        total_directives: 0,
+        stack: Vec::new(),
+        files_seen: Vec::new(),
+        seen_set: HashSet::new(),
+    };
+    let root = state.parse_and_expand(&mut loader, &entry, 0)?;
+    Ok(build_nginx_config(root, state.files_seen))
+}
+
+/// Parses an nginx configuration rooted in `root_dir`, expanding `include`
+/// directives strictly confined to `root_dir` (rejecting `..` escapes, absolute
+/// paths, symlinks, cycles, depth > `MAX_INCLUDE_DEPTH`, files > `MAX_INCLUDE_FILES`,
+/// and total bytes > `MAX_HTTP_IMPORT_BYTES`).
+pub fn parse_nginx_dir(root_dir: &Path, entry_rel: &str) -> Result<NginxConfig, ImportError> {
+    let entry = normalize_virtual_key(entry_rel)?;
+    let mut loader = DirIncludeLoader { root: root_dir };
+    let mut state = IncludeExpandState {
+        max_bytes: MAX_HTTP_IMPORT_BYTES,
+        total_bytes: 0,
+        included_files: 0,
+        total_directives: 0,
+        stack: Vec::new(),
+        files_seen: Vec::new(),
+        seen_set: HashSet::new(),
+    };
+    let root = state.parse_and_expand(&mut loader, &entry, 0)?;
+    Ok(build_nginx_config(root, state.files_seen))
 }
 
 fn collect_http_children(children: Vec<Directive>, cfg: &mut NginxConfig) {
@@ -1071,8 +1570,18 @@ pub struct ImportedSiteExtras {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct NginxImportRequest {
     pub config: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<NginxImportBundle>,
     pub apply: bool,
     pub enable: bool,
+}
+
+/// An uploaded configuration tree. Keys and entry are virtual file paths.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NginxImportBundle {
+    pub entry: String,
+    pub files: BTreeMap<String, String>,
 }
 
 /// Options controlling conversion (pure function input).
@@ -2466,7 +2975,9 @@ fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> Option<String
                 }
             }
         }
-        let ch = input[i..].chars().next().expect("valid utf8 boundary");
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -2475,17 +2986,29 @@ fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> Option<String
 }
 
 /// Converts common nginx redirect variables (`$host`, `$server_name`,
-/// `$request_uri`, `$scheme`) to FerrumGate redirect placeholder syntax.
+/// `$request_uri`, `$uri`, `$is_args$args`, `$scheme`) to FerrumGate's
+/// `web::site::redirect` template placeholder syntax (`{host}`, `{PATH}`,
+/// `{Args}`).
 fn convert_redirect_vars(target: &str) -> String {
-    target
-        .replace("${host}", "{host}")
+    let mut out = target.trim().to_owned();
+    if let Some(rest) = out
+        .strip_prefix("${scheme}://")
+        .or_else(|| out.strip_prefix("$scheme://"))
+    {
+        out = format!("https://{rest}");
+    }
+    out.replace("${host}", "{host}")
         .replace("$host", "{host}")
         .replace("$http_host", "{host}")
         .replace("$server_name", "{host}")
-        .replace("${request_uri}", "{uri}")
-        .replace("$request_uri", "{uri}")
-        .replace("${scheme}", "{scheme}")
-        .replace("$scheme", "{scheme}")
+        .replace("${request_uri}", "{PATH}{Args}")
+        .replace("$request_uri", "{PATH}{Args}")
+        .replace("${is_args}${args}", "{Args}")
+        .replace("$is_args$args", "{Args}")
+        .replace("${uri}", "{PATH}")
+        .replace("$uri", "{PATH}")
+        .replace("${args}", "{args}")
+        .replace("$args", "{args}")
 }
 
 fn build_site_summary(kind: SiteKind, site: &Site, extras: &ImportedSiteExtras) -> String {
@@ -2531,7 +3054,7 @@ fn build_site_summary(kind: SiteKind, site: &Site, extras: &ImportedSiteExtras) 
     }
 }
 
-fn report_locations(locations: &[ImportedLocation]) -> Vec<ImportedLocation> {
+pub(crate) fn report_locations(locations: &[ImportedLocation]) -> Vec<ImportedLocation> {
     locations
         .iter()
         .cloned()
@@ -2717,6 +3240,33 @@ pub(crate) fn merge_advanced_directives(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nginx_bundle_rejects_duplicate_normalized_names_and_oversized_input() {
+        let files = BTreeMap::from([
+            ("nginx.conf".to_owned(), "server { return 200; }".to_owned()),
+            (
+                "./nginx.conf".to_owned(),
+                "server { return 302; }".to_owned(),
+            ),
+        ]);
+        assert!(matches!(
+            parse_nginx_bundle("nginx.conf", &files, MAX_HTTP_IMPORT_BYTES),
+            Err(ImportError::InvalidInput(reason)) if reason.contains("duplicate normalized")
+        ));
+        assert!(matches!(
+            parse_nginx_bundle("nginx.conf", &files, 32),
+            Err(ImportError::TooLarge { limit: 32, .. })
+        ));
+
+        let too_many_files = (0..MAX_INCLUDE_FILES + 2)
+            .map(|i| (format!("{i}.conf"), String::new()))
+            .collect();
+        assert!(matches!(
+            parse_nginx_bundle("0.conf", &too_many_files, MAX_HTTP_IMPORT_BYTES),
+            Err(ImportError::InvalidInput(reason)) if reason.contains("file count")
+        ));
+    }
 
     #[test]
     fn lexer_handles_comments_quotes_and_vars() {
