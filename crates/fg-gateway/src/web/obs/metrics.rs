@@ -204,109 +204,7 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
         }
     }
 
-    // 4. ferrumgate_site_errors_total
-    emit_header(
-        &mut out,
-        "ferrumgate_site_errors_total",
-        "Total 5xx and closed (444) error responses per site.",
-        "counter",
-    );
-    for s in &snapshot.sites {
-        let _ = writeln!(
-            out,
-            "ferrumgate_site_errors_total{{listener=\"{}\",site=\"{}\"}} {}",
-            escape_label(&s.listener),
-            escape_label(&s.site),
-            s.errors_total
-        );
-    }
-
-    // 5. ferrumgate_site_request_duration_seconds (histogram)
-    emit_header(
-        &mut out,
-        "ferrumgate_site_request_duration_seconds",
-        "First-byte request duration in seconds per site.",
-        "histogram",
-    );
-    for s in &snapshot.sites {
-        let listener = escape_label(&s.listener);
-        let site = escape_label(&s.site);
-        for (le, cum) in &s.duration_hist.buckets {
-            let _ = writeln!(
-                out,
-                "ferrumgate_site_request_duration_seconds_bucket{{le=\"{}\",listener=\"{listener}\",site=\"{site}\"}} {cum}",
-                format_float(*le)
-            );
-        }
-        let _ = writeln!(
-            out,
-            "ferrumgate_site_request_duration_seconds_bucket{{le=\"+Inf\",listener=\"{listener}\",site=\"{site}\"}} {}",
-            s.duration_hist.count
-        );
-        let _ = writeln!(
-            out,
-            "ferrumgate_site_request_duration_seconds_sum{{listener=\"{listener}\",site=\"{site}\"}} {}",
-            format_float(s.duration_hist.sum_seconds)
-        );
-        let _ = writeln!(
-            out,
-            "ferrumgate_site_request_duration_seconds_count{{listener=\"{listener}\",site=\"{site}\"}} {}",
-            s.duration_hist.count
-        );
-    }
-
-    // 6. ferrumgate_site_requests_total
-    emit_header(
-        &mut out,
-        "ferrumgate_site_requests_total",
-        "Total HTTP requests served per site.",
-        "counter",
-    );
-    for s in &snapshot.sites {
-        let _ = writeln!(
-            out,
-            "ferrumgate_site_requests_total{{listener=\"{}\",site=\"{}\"}} {}",
-            escape_label(&s.listener),
-            escape_label(&s.site),
-            s.requests_total
-        );
-    }
-
-    // 7. ferrumgate_site_response_bytes_total
-    emit_header(
-        &mut out,
-        "ferrumgate_site_response_bytes_total",
-        "Total response bytes written to visitors per site.",
-        "counter",
-    );
-    for s in &snapshot.sites {
-        let _ = writeln!(
-            out,
-            "ferrumgate_site_response_bytes_total{{listener=\"{}\",site=\"{}\"}} {}",
-            escape_label(&s.listener),
-            escape_label(&s.site),
-            s.response_bytes_total
-        );
-    }
-
-    // 8. ferrumgate_site_responses_total
-    emit_header(
-        &mut out,
-        "ferrumgate_site_responses_total",
-        "Total HTTP responses per site by status class.",
-        "counter",
-    );
-    for s in &snapshot.sites {
-        let listener = escape_label(&s.listener);
-        let site = escape_label(&s.site);
-        for (idx, class) in STATUS_CLASS_LABELS.iter().enumerate() {
-            let _ = writeln!(
-                out,
-                "ferrumgate_site_responses_total{{class=\"{class}\",listener=\"{listener}\",site=\"{site}\"}} {}",
-                s.responses_by_class[idx]
-            );
-        }
-    }
+    render_site_traffic(&mut out, &snapshot.sites);
 
     // 9. ferrumgate_upstream_requests_total
     emit_header(
@@ -376,6 +274,119 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
     }
 
     out
+}
+
+/// Only observability families that are populated by the directory proxy.
+pub(crate) fn render_passive_prometheus(sites: &[SiteMetricRow]) -> String {
+    let mut out = String::with_capacity(4096);
+    render_site_traffic(&mut out, sites);
+    out
+}
+
+fn render_site_traffic(out: &mut String, sites: &[SiteMetricRow]) {
+    // 4. ferrumgate_site_errors_total
+    emit_header(
+        out,
+        "ferrumgate_site_errors_total",
+        "Total 5xx and closed (444) error responses per site.",
+        "counter",
+    );
+    for s in sites {
+        let _ = writeln!(
+            out,
+            "ferrumgate_site_errors_total{{listener=\"{}\",site=\"{}\"}} {}",
+            escape_label(&s.listener),
+            escape_label(&s.site),
+            s.errors_total
+        );
+    }
+
+    // 5. ferrumgate_site_request_duration_seconds (histogram)
+    emit_header(
+        out,
+        "ferrumgate_site_request_duration_seconds",
+        "First-byte request duration in seconds per site.",
+        "histogram",
+    );
+    for s in sites {
+        let listener = escape_label(&s.listener);
+        let site = escape_label(&s.site);
+        for (le, cum) in &s.duration_hist.buckets {
+            let _ = writeln!(
+                out,
+                "ferrumgate_site_request_duration_seconds_bucket{{le=\"{}\",listener=\"{listener}\",site=\"{site}\"}} {cum}",
+                format_float(*le)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "ferrumgate_site_request_duration_seconds_bucket{{le=\"+Inf\",listener=\"{listener}\",site=\"{site}\"}} {}",
+            s.duration_hist.count
+        );
+        let _ = writeln!(
+            out,
+            "ferrumgate_site_request_duration_seconds_sum{{listener=\"{listener}\",site=\"{site}\"}} {}",
+            format_float(s.duration_hist.sum_seconds)
+        );
+        let _ = writeln!(
+            out,
+            "ferrumgate_site_request_duration_seconds_count{{listener=\"{listener}\",site=\"{site}\"}} {}",
+            s.duration_hist.count
+        );
+    }
+
+    // 6. ferrumgate_site_requests_total
+    emit_header(
+        out,
+        "ferrumgate_site_requests_total",
+        "Total HTTP requests served per site.",
+        "counter",
+    );
+    for s in sites {
+        let _ = writeln!(
+            out,
+            "ferrumgate_site_requests_total{{listener=\"{}\",site=\"{}\"}} {}",
+            escape_label(&s.listener),
+            escape_label(&s.site),
+            s.requests_total
+        );
+    }
+
+    // 7. ferrumgate_site_response_bytes_total
+    emit_header(
+        out,
+        "ferrumgate_site_response_bytes_total",
+        "Total response bytes written to visitors per site.",
+        "counter",
+    );
+    for s in sites {
+        let _ = writeln!(
+            out,
+            "ferrumgate_site_response_bytes_total{{listener=\"{}\",site=\"{}\"}} {}",
+            escape_label(&s.listener),
+            escape_label(&s.site),
+            s.response_bytes_total
+        );
+    }
+
+    // 8. ferrumgate_site_responses_total
+    emit_header(
+        out,
+        "ferrumgate_site_responses_total",
+        "Total HTTP responses per site by status class.",
+        "counter",
+    );
+    for s in sites {
+        let listener = escape_label(&s.listener);
+        let site = escape_label(&s.site);
+        for (idx, class) in STATUS_CLASS_LABELS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "ferrumgate_site_responses_total{{class=\"{class}\",listener=\"{listener}\",site=\"{site}\"}} {}",
+                s.responses_by_class[idx]
+            );
+        }
+    }
 }
 
 fn emit_header(out: &mut String, name: &str, help: &str, kind: &str) {

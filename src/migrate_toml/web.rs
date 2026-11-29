@@ -228,6 +228,10 @@ fn convert_route(
                 .and_then(|s| s.as_u64())
                 .map(|s| s as u16)
                 .unwrap_or(302);
+            site.keep_path = value
+                .get("keep_path")
+                .and_then(|keep| keep.as_bool())
+                .unwrap_or_default();
         } else if kind == "text" {
             site.site_type = "text".to_owned();
             site.text_body = value
@@ -391,7 +395,7 @@ mod tests {
             "schema_version = 1\n",
             "[server]\nlisten = \"127.0.0.1:8080\"\n",
             "[[routes]]\nhost = \"old.test\"\n",
-            "response = { type = \"redirect\", target = \"https://new.test/\", status = 301 }\n",
+            "response = { type = \"redirect\", target = \"https://new.test/\", status = 301, keep_path = true }\n",
         );
         let mut report = MigrateReport::default();
         let file = convert(&config(text), &mut report).expect("converts");
@@ -399,6 +403,7 @@ mod tests {
         assert_eq!(site.site_type, "redirect");
         assert_eq!(site.redirect_to, "https://new.test/");
         assert_eq!(site.redirect_code, 301);
+        assert!(site.keep_path);
     }
 
     #[test]

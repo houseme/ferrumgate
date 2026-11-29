@@ -22,9 +22,9 @@
 //! | GET | `/api/webservice/settings` | — | normalized `Settings` |
 //! | PUT | `/api/webservice/settings` | `Settings` | normalized `Settings` |
 //!
-//! Sites are embedded in their listener: they are read and edited
-//! exclusively through the listener endpoints (there are no separate site
-//! routes), and the enable toggles cascade to every embedded site.
+//! Sites are embedded in their listener and enable toggles cascade to them.
+//! This adapter reads and edits sites through the listener endpoints. The
+//! authenticated process API exposes them through a nested site resource.
 //!
 //! Every mutation runs normalize → validate → apply → persist → publish →
 //! on_change; validation problems are returned as `400` with the collected
@@ -57,7 +57,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
 
-use super::model::{FileConfig, Listener, Settings};
+use super::model::{FileConfig, Listener, Settings, Site};
 use super::validate::{Problem, normalize, validate};
 
 /// Writes the whole [`FileConfig`] to `webservice.json`.
@@ -562,6 +562,64 @@ pub fn update_metadata(
     listener.sites = sites;
     *previous = listener;
     Ok((Json(view), changed))
+}
+
+/// Returns the configured sites, in order, for a saved listener.
+pub fn sites<'a>(config: &'a FileConfig, key: &str) -> Result<&'a [Site], Failure> {
+    site_listener(config, key).map(|index| config.listeners[index].sites.as_slice())
+}
+
+/// Replaces a listener's sites without touching its settings or inline credentials.
+pub fn replace_sites(config: &mut FileConfig, key: &str, sites: Vec<Site>) -> Change<()> {
+    let index = site_listener(config, key)?;
+    if sites.iter().any(|site| !site.users.is_empty()) {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "inline site users are managed in the configuration file",
+        ));
+    }
+    if sites.iter().any(|site| {
+        matches!(site.site_type.trim(), "text" | "static" | "redirect")
+            && (site.basic_auth
+                || site.web_auth
+                || site.shared_users
+                || site.forward_auth.is_some()
+                || !site.access_allow.is_empty()
+                || !site.access_deny.is_empty())
+    }) {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "these sites do not support authentication or source rules",
+        ));
+    }
+    let mut normalized = normalize_listener(Listener {
+        key: key.to_owned(),
+        sites,
+        ..Listener::default()
+    })
+    .sites;
+    let current = &mut config.listeners[index].sites;
+    let credentials: HashMap<_, _> = current
+        .iter()
+        .rev()
+        .filter(|site| !site.key.is_empty())
+        .map(|site| (site.key.trim(), site.users.as_slice()))
+        .collect();
+    for site in &mut normalized {
+        if let Some(users) = credentials.get(site.key.as_str()) {
+            site.users = users.to_vec();
+        }
+    }
+    let changed = *current != normalized;
+    *current = normalized;
+    Ok(((), changed))
+}
+
+fn site_listener(config: &FileConfig, key: &str) -> Result<usize, Failure> {
+    if !valid_key(key) {
+        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    locate(&config.listeners, key)
 }
 
 /// Applies the listener delete operation to a candidate snapshot.

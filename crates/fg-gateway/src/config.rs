@@ -61,13 +61,25 @@ pub(crate) struct Routes {
     pub(crate) panels: Option<Arc<crate::web::panel::PanelStore>>,
     pub(crate) default_error_page: Option<Arc<crate::web::error_pages::ErrorPageOptions>>,
     pub(crate) observations: Option<Arc<crate::web::obs::ObsHub>>,
+    pub(crate) rate_limits: Option<SiteLimiters>,
+    pub(crate) access_logs: bool,
 }
+
+pub(crate) type SiteLimiters = HashMap<
+    (String, String),
+    (
+        crate::web::rate_limit::RateLimit,
+        crate::web::rate_limit::Limiter,
+    ),
+>;
 
 pub(crate) struct Route {
     pub prefix: String,
     pub action: RouteAction,
     pub error_page: Option<Arc<crate::web::error_pages::ErrorPageOptions>>,
     pub observation: Option<Arc<crate::web::obs::SiteObs>>,
+    pub limiter: Option<crate::web::rate_limit::Limiter>,
+    pub access_log: Option<Arc<crate::web::obs::access_log::ResponseLog>>,
 }
 
 pub(crate) enum RouteAction {
@@ -84,12 +96,20 @@ pub(crate) struct PanelRoute {
 
 pub(crate) struct ProxyRoute {
     pub backends: BackendPool,
+    pub locations: Box<[ProxyLocation]>,
     pub websocket: bool,
     pub upstream_h2c: bool,
     pub health: Option<HealthCheck>,
     /// WP-23 per-site options. The TOML path uses the legacy behavior:
     /// always send the target host, always forward, nothing else.
     pub options: Box<SiteProxyOptions>,
+}
+
+pub(crate) struct ProxyLocation {
+    pub prefix: String,
+    pub strip_prefix: bool,
+    pub backends: Option<BackendPool>,
+    pub request_headers: Vec<HeaderEdit>,
 }
 
 /// The WP-23 per-site reverse-proxy options, compiled once per site.
@@ -485,6 +505,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             );
             RouteAction::Proxy(ProxyRoute {
                 backends,
+                locations: Box::default(),
                 websocket: route.websocket,
                 upstream_h2c: route.upstream_h2c,
                 health,
@@ -503,6 +524,8 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             action,
             error_page: None,
             observation: None,
+            limiter: None,
+            access_log: None,
         });
     }
     for list in by_host.values_mut() {
@@ -537,6 +560,8 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             panels: None,
             default_error_page: None,
             observations: None,
+            rate_limits: None,
+            access_logs: false,
         },
         certs,
         authenticator: None,

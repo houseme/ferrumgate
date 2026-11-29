@@ -2,13 +2,17 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, SystemTime},
 };
 
 use anyhow::{Result, ensure};
 
-use super::{ObsHub, SiteMeta, SiteObs, minute_ring::unix_minute, recorder::DenyKind};
+use super::{
+    ObsHub, SiteMeta, SiteObs,
+    minute_ring::unix_minute,
+    recorder::{DenyKind, status_class_index},
+};
 use crate::web::model::Listener;
 
 /// The preallocated rings belong only to explicitly enabled sites.
@@ -59,9 +63,20 @@ pub(crate) fn prepare(listener: &Listener, previous: Option<&ObsHub>) -> Result<
     Ok(Arc::new(hub))
 }
 
-pub(crate) fn record(site: &SiteObs, status: u16, elapsed: Duration) {
+pub(crate) fn record(site: &SiteObs, status: u16, elapsed: Duration) -> i64 {
+    let minute = unix_minute(SystemTime::now());
+    site.topo.cum_requests.fetch_add(1, Ordering::Relaxed);
+    if let Some(class) = status_class_index(status) {
+        site.cum_by_class[class].fetch_add(1, Ordering::Relaxed);
+    }
+    if status == 444 || status >= 500 {
+        site.topo.cum_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    if status >= 200 {
+        site.latency.observe_cumulative(elapsed);
+    }
     site.minute_ring.record(
-        unix_minute(SystemTime::now()),
+        minute,
         status,
         DenyKind::None,
         0,
@@ -70,6 +85,7 @@ pub(crate) fn record(site: &SiteObs, status: u16, elapsed: Duration) {
         None,
         None,
     );
+    minute
 }
 
 #[cfg(test)]

@@ -107,7 +107,14 @@ pub(crate) async fn monitor(proxy: &Proxy, routes: &Routes, events: &EventBus) {
         if let RouteAction::Proxy(route) = &route.action
             && let Some(check) = &route.health
         {
-            for backend in route.backends.iter() {
+            let all_backends = route.backends.iter().chain(
+                route
+                    .locations
+                    .iter()
+                    .filter_map(|location| location.backends.as_ref())
+                    .flat_map(|pool| pool.iter()),
+            );
+            for backend in all_backends {
                 jobs.push(run_check(
                     proxy, host, route, backend, check, &slots, events,
                 ));

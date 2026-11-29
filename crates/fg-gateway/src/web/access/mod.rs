@@ -56,6 +56,7 @@ pub enum CountryMode {
 /// the deny lists, the IP lists (site level or the selected path rule),
 /// knock admission, country filtering. `Ok(())` continues the pipeline;
 /// `Err(reason)` answers per the deny mode.
+#[allow(clippy::too_many_arguments)]
 pub fn decide(
     source: IpAddr,
     banned: bool,

@@ -63,7 +63,64 @@ impl From<Either<DataBody, Empty<Bytes>>> for RequestBody {
     }
 }
 
-type Reply = Response<Either<DataBody, LocalBody>>;
+type ProxyBody = Either<DataBody, LocalBody>;
+type Reply = Response<ProxyBody>;
+
+pub(crate) struct ResponseBody {
+    inner: ProxyBody,
+    observation: Option<ResponseBytes>,
+}
+
+struct ResponseBytes {
+    site: Arc<SiteObs>,
+    minute: i64,
+    bytes: u64,
+}
+
+impl Drop for ResponseBytes {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.site
+                .cum_response_bytes
+                .fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.site
+            .minute_ring
+            .add_response_bytes(self.minute, self.bytes);
+    }
+}
+
+impl Body for ResponseBody {
+    type Data = Bytes;
+    type Error = <ProxyBody as Body>::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        if let Some(observation) = &mut self.observation
+            && let Some(Ok(frame)) = &frame
+            && let Some(data) = frame.data_ref()
+        {
+            observation.bytes = observation.bytes.saturating_add(data.len() as u64);
+        }
+        if self.observation.is_some()
+            && (frame.as_ref().is_none_or(Result::is_err) || self.inner.is_end_stream())
+        {
+            drop(self.observation.take());
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 /// Buffer size above which a request body is no longer replayed and the
 /// attempt plan collapses to a single backend (WP-23 3b).
@@ -195,6 +252,10 @@ impl Proxy {
             .is_ok_and(|response| response.status().as_u16() < 400)
     }
 
+    pub(crate) fn routes(&self) -> &Routes {
+        &self.routes
+    }
+
     pub(crate) fn observations(&self) -> Option<&Arc<ObsHub>> {
         self.routes.observations.as_ref()
     }
@@ -205,20 +266,41 @@ impl Proxy {
         peer: SocketAddr,
         tls_identity: Option<&ConnectionIdentity>,
         tunnel: Option<&OnceLock<Tunnel>>,
-    ) -> Reply {
-        if self.routes.observations.is_none() {
+    ) -> Response<ResponseBody> {
+        if self.routes.observations.is_none() && !self.routes.access_logs {
             return self
                 .forward_request(request, peer, tls_identity, tunnel, None)
-                .await;
+                .await
+                .map(|inner| ResponseBody {
+                    inner,
+                    observation: None,
+                });
         }
+        let is_head = request.method() == Method::HEAD;
         let mut observed = None;
         let response = self
             .forward_request(request, peer, tls_identity, tunnel, Some(&mut observed))
             .await;
-        if let Some((site, started)) = observed {
-            passive::record(site, response.status().as_u16(), started.elapsed());
-        }
-        response
+        let status = response.status();
+        response.map(|inner| {
+            let observation = observed.and_then(|(route, started)| {
+                let elapsed = started.elapsed();
+                if let Some(log) = &route.access_log {
+                    log.record(status, elapsed);
+                }
+                let site = route.observation.as_ref()?;
+                let minute = passive::record(site, status.as_u16(), elapsed);
+                (!is_head
+                    && !inner.is_end_stream()
+                    && !matches!(status.as_u16(), 100..=199 | 204 | 304))
+                .then(|| ResponseBytes {
+                    site: Arc::clone(site),
+                    minute,
+                    bytes: 0,
+                })
+            });
+            ResponseBody { inner, observation }
+        })
     }
 
     async fn forward_request<'a>(
@@ -227,7 +309,7 @@ impl Proxy {
         peer: SocketAddr,
         tls_identity: Option<&ConnectionIdentity>,
         tunnel: Option<&OnceLock<Tunnel>>,
-        observed: Option<&mut Option<(&'a SiteObs, Instant)>>,
+        observed: Option<&mut Option<(&'a config::Route, Instant)>>,
     ) -> Reply {
         let downstream_version = request.version();
         let downstream_h2 = downstream_version == Version::HTTP_2;
@@ -289,7 +371,7 @@ impl Proxy {
             return reply(StatusCode::BAD_REQUEST);
         }
         let host = config::canonical_host(authority.host()).expect("validated authority");
-        let (route, mut attempts, error_page) = {
+        let (route, pool, location_headers, mut attempts, error_page) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
             }
@@ -303,8 +385,22 @@ impl Proxy {
                     StatusCode::NOT_FOUND,
                 );
             };
-            if let (Some(slot), Some(site)) = (observed, route.observation.as_deref()) {
-                *slot = Some((site, Instant::now()));
+            if let Some(slot) = observed
+                && (route.observation.is_some() || route.access_log.is_some())
+            {
+                *slot = Some((route, Instant::now()));
+            }
+            if let Some(limiter) = &route.limiter
+                && limiter
+                    .acquire(peer.ip().to_canonical(), SystemTime::now())
+                    .is_err()
+            {
+                let mut response = reply(StatusCode::TOO_MANY_REQUESTS);
+                response.headers_mut().insert(
+                    hyper::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                );
+                return response;
             }
             let error_page = route.error_page.as_deref();
             let options: &config::SiteProxyOptions = match &route.action {
@@ -319,10 +415,16 @@ impl Proxy {
                     if request.headers().contains_key(UPGRADE) {
                         return reply(StatusCode::NOT_IMPLEMENTED);
                     }
+                    let default_port = if tls_identity.is_some() { 443 } else { 80 };
                     return match site
                         .serve(
                             request.method(),
-                            &host,
+                            crate::site::SiteRequestHost {
+                                name: &host,
+                                port: authority.port_u16().unwrap_or(default_port),
+                                peer: peer.ip(),
+                                wildcard_capture,
+                            },
                             &target,
                             route.prefix.as_str(),
                             request.headers(),
@@ -575,17 +677,51 @@ impl Proxy {
             let RouteAction::Proxy(route) = &route.action else {
                 unreachable!("direct responses return before backend selection")
             };
+            let mut pool = &route.backends;
+            let mut retry = options.retry;
+            let mut location_headers = &[][..];
+            if !route.locations.is_empty() {
+                use crate::web::site::location::{clean_for_routing, prefix_match_len};
+
+                let Some(cleaned) = clean_for_routing(target.path()) else {
+                    return reply(StatusCode::BAD_REQUEST);
+                };
+                if let Some((location, prefix_len)) = route.locations.iter().find_map(|location| {
+                    Some((location, prefix_match_len(&cleaned, &location.prefix)?))
+                }) {
+                    if let Some(backends) = &location.backends {
+                        pool = backends;
+                        retry = pool.len() > 1;
+                    }
+                    location_headers = &location.request_headers;
+                    let path = if location.strip_prefix {
+                        &cleaned[prefix_len..]
+                    } else {
+                        &cleaned
+                    };
+                    let path = if path.is_empty() { "/" } else { path };
+                    if path != target.path() {
+                        let normalized = match target.query() {
+                            Some(query) => format!("{path}?{query}").parse(),
+                            None => path.parse(),
+                        };
+                        let Ok(normalized) = normalized else {
+                            return reply(StatusCode::BAD_REQUEST);
+                        };
+                        target = normalized;
+                    }
+                }
+            }
             // WP-23 3b: retryable sites plan up to three backends, led by
             // the pool policy's pick; `attempts` never comes back empty,
             // so the plan replaces the legacy selection outright (calling
             // `select` too would burn a round-robin ticket per request).
             // The legacy path (`retry = false`) keeps exactly the selected
             // backend and behaves as before.
-            if options.retry {
-                let attempts = route.backends.attempts(route.health.is_some(), peer.ip());
-                (route, attempts, error_page)
+            let attempts = if retry {
+                pool.attempts(route.health.is_some(), peer.ip())
             } else {
-                let Some(backend) = route.backends.select(route.health.is_some()) else {
+                let Some(backend) = pool.select(route.health.is_some()) else {
                     return site_error(
                         error_page,
                         &request,
@@ -593,8 +729,9 @@ impl Proxy {
                         StatusCode::SERVICE_UNAVAILABLE,
                     );
                 };
-                (route, vec![backend], error_page)
-            }
+                vec![backend]
+            };
+            (route, pool, location_headers, attempts, error_page)
         };
         let grpc = is_grpc(request.headers());
         if grpc && !downstream_h2 {
@@ -684,6 +821,7 @@ impl Proxy {
         // Site-requested header edits run after the forwarded set is in
         // place, so they have the final say about what the backend sees.
         headers::apply(headers, &route.options.request_headers);
+        headers::apply(headers, location_headers);
         let upstream_h2_required = handshake.is_none() && (route.upstream_h2c || grpc);
         let upstream_trailers = downstream_h2 && upstream_h2_required;
         if upstream_trailers {
@@ -746,7 +884,17 @@ impl Proxy {
         let active = route.health.is_some();
         let mut outcome = None;
         for (index, &backend) in attempts.iter().enumerate() {
-            route.backends.enter(backend);
+            let upstream_path = if backend.base_path.is_empty() {
+                target.clone()
+            } else {
+                let Ok(path) =
+                    format!("{}{}", backend.base_path, target.as_str()).parse::<PathAndQuery>()
+                else {
+                    return reply(StatusCode::BAD_REQUEST);
+                };
+                path
+            };
+            pool.enter(backend);
             let mut parts = template.clone();
             // `use_target_host` keeps the legacy backend address as
             // `Host`, so it follows the attempt; otherwise the visitor's
@@ -757,7 +905,7 @@ impl Proxy {
             parts.uri = Uri::builder()
                 .scheme(backend.scheme.clone())
                 .authority(backend.authority.clone())
-                .path_and_query(target.clone())
+                .path_and_query(upstream_path)
                 .build()
                 .expect("validated authority and origin-form target");
             let request = Request::from_parts(parts, body_plan.take_body(upstream_trailers));
@@ -769,17 +917,17 @@ impl Proxy {
                 self.client.request(request)
             };
             let result = timeout(deadline, pending).await;
-            route.backends.leave(backend);
+            pool.leave(backend);
             match result {
                 Ok(Ok(response)) => {
-                    route.backends.connected(backend, active);
+                    pool.connected(backend, active);
                     outcome = Some(AttemptOutcome::Served(response));
                     break;
                 }
                 // Only a dial failure switches backends: nothing was sent,
                 // so re-issuing is safe even for POST (WP-23 step 5).
                 Ok(Err(error)) if error.is_connect() && index + 1 < attempts.len() => {
-                    route.backends.connection_failed(backend);
+                    pool.connection_failed(backend);
                     tracing::debug!(
                         backend = %backend.authority,
                         error = %error,
@@ -789,7 +937,7 @@ impl Proxy {
                 }
                 Ok(Err(error)) => {
                     if error.is_connect() {
-                        route.backends.connection_failed(backend);
+                        pool.connection_failed(backend);
                     }
                     outcome = Some(AttemptOutcome::Failed(error));
                     break;

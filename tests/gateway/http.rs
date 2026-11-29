@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures_util::stream;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{
@@ -290,16 +290,22 @@ async fn keeps_last_config_and_drains_inflight_requests() -> Result<()> {
         }
     })
     .await?;
-    // Legacy runtime: the replace+SIGHUP reload parity lives on the TOML path.
-    let mut gateway =
-        Gateway::spawn_toml(&config(&route("app.test", old.addr, "/"), "", "")).await?;
+    let routes = route("app.test", old.addr, "/") + "websocket = true\n";
+    let settings = config(&routes, "", "");
+    let mut gateway = Gateway::spawn(&settings).await?;
+    let store = fg_config::ConfigStore::open(gateway.dir.path())?;
+    let web = store
+        .load_raw("webservice")?
+        .context("migrated webservice.json")?;
     let mut client = http_client(connect(gateway.addr).await?).await?;
     assert_eq!(get(&mut client, "app.test", "/").await?.1, "old");
-    gateway.replace("malformed data")?;
+    store.write_raw("webservice", b"malformed data")?;
     gateway.signal("-HUP").await?;
     gateway.wait_log("configuration reload rejected").await?;
     assert_eq!(get(&mut client, "app.test", "/").await?.1, "old");
-    gateway.replace(&config(&route("app.test", new.addr, "/"), "", ""))?;
+    let mut web_config: fg_gateway::web::FileConfig = serde_json::from_slice(&web)?;
+    web_config.listeners[0].sites[0].targets = vec![format!("http://{}", new.addr)];
+    store.save("webservice", &web_config)?;
     gateway.signal("-HUP").await?;
     gateway.wait_log("configuration reloaded").await?;
     assert_eq!(get(&mut client, "app.test", "/").await?.1, "new");

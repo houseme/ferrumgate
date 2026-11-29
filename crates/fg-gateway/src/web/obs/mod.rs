@@ -9,6 +9,7 @@ pub mod latency;
 pub mod metrics;
 pub mod minute_ring;
 pub(crate) mod passive;
+pub mod performance;
 pub mod recorder;
 pub mod replay;
 pub mod routes;
@@ -781,6 +782,14 @@ impl ObsHub {
 
     /// Collects current site & listener counters into a [`MetricsSnapshot`].
     pub fn metrics_snapshot(&self) -> MetricsSnapshot {
+        self.collect_metrics(false)
+    }
+
+    pub(crate) fn render_passive_metrics(&self) -> String {
+        metrics::render_passive_prometheus(&self.collect_metrics(true).sites)
+    }
+
+    fn collect_metrics(&self, use_site_keys: bool) -> MetricsSnapshot {
         let order: Vec<String> = self
             .listener_order
             .read()
@@ -842,7 +851,11 @@ impl ObsHub {
 
                 sites_out.push(SiteMetricRow {
                     listener: l_label.clone(),
-                    site: meta.display_name(),
+                    site: if use_site_keys {
+                        skey
+                    } else {
+                        meta.display_name()
+                    },
                     requests_total: site.topo.cum_requests.load(Ordering::Relaxed),
                     errors_total: site.topo.cum_errors.load(Ordering::Relaxed),
                     active_requests: site.topo.active.load(Ordering::Relaxed),

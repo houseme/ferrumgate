@@ -4,6 +4,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) const MAX_RESPONSE_HEADER_TIMEOUT_MS: u64 = 300_000;
+
 /// webservice.json top level.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -115,6 +117,8 @@ pub struct Site {
     pub panel: String,
     /// Reverse-proxy fields (site_type = proxy).
     pub targets: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<LocationSite>,
     /// Load policy: "" | round_robin | random | ip_hash | least_conn.
     pub lb_policy: String,
     pub upstream_h2c: bool,
@@ -148,9 +152,15 @@ pub struct Site {
     /// Opt in to the site's built-in error page and upstream interception.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_page: Option<ErrorPageSite>,
-    /// Opt in to gzip for a public fixed-text site.
+    /// Opt in to gzip for a public fixed-text or static site.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression: Option<super::compress::CompressConfig>,
+    /// Opt in to per-peer request rate limiting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<super::rate_limit::RateLimitConfig>,
+    /// Record selected response metadata for this site in the Web log.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub access_log: bool,
     /// Empty allow list = CORS disabled.
     pub cors: CorsSite,
     /// At most 16 entries.
@@ -160,6 +170,8 @@ pub struct Site {
     /// Redirect fields (site_type = redirect).
     pub redirect_to: String,
     pub redirect_code: u16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keep_path: bool,
     /// Static-file fields (site_type = static).
     pub root: String,
     /// Fixed-text fields (site_type = text).
@@ -193,6 +205,16 @@ pub struct Site {
     /// WP-52/55; the credential classes live in auth::trust).
     pub trust_auth_users: bool,
     pub remark: String,
+}
+
+/// A segment-boundary prefix with optional backend and request-header overrides.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocationSite {
+    pub prefix: String,
+    pub strip_prefix: bool,
+    pub targets: Vec<String>,
+    pub request_headers: Vec<String>,
 }
 
 /// Forward-auth configuration (WP-25): the bodyless GET goes to `url`;
@@ -244,6 +266,7 @@ impl Default for Site {
             site_type: String::new(),
             panel: String::new(),
             targets: Vec::new(),
+            locations: Vec::new(),
             lb_policy: String::new(),
             upstream_h2c: false,
             use_target_host: false,
@@ -262,11 +285,14 @@ impl Default for Site {
             response_headers: Vec::new(),
             error_page: None,
             compression: None,
+            rate_limit: None,
+            access_log: false,
             cors: Default::default(),
             identity_headers: Vec::new(),
             user_routes: Vec::new(),
             redirect_to: String::new(),
             redirect_code: 0,
+            keep_path: false,
             root: String::new(),
             text_body: String::new(),
             text_content_type: String::new(),
@@ -299,13 +325,13 @@ impl Site {
 
     pub(crate) fn validate_compression(&self) -> Result<(), &'static str> {
         if self.compression.is_some_and(|config| config.enabled)
-            && (self.site_type != "text"
+            && (!matches!(self.site_type.as_str(), "text" | "static")
                 || self.basic_auth
                 || self.web_auth
                 || self.shared_users
                 || self.forward_auth.is_some())
         {
-            return Err("compression requires a fixed-text site without authentication");
+            return Err("compression requires a fixed-text or static site without authentication");
         }
         Ok(())
     }

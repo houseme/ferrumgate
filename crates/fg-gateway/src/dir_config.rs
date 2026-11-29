@@ -14,10 +14,12 @@ use tokio::{fs, io::AsyncReadExt};
 
 use crate::acme::Managed;
 use crate::config::{Config, Settings as LegacySettings};
-use crate::web::model::{FileConfig as WebFileConfig, Listener};
+use crate::web::model::{
+    FileConfig as WebFileConfig, Listener, MAX_RESPONSE_HEADER_TIMEOUT_MS, Settings as WebSettings,
+};
 use crate::web::{
     auth::{Authenticator, shared::AuthUser},
-    obs::{ObsHub, passive},
+    obs::passive,
     panel::{PanelStore, validate_panels},
 };
 
@@ -52,16 +54,21 @@ async fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Resu
 pub(crate) async fn load(
     dir: &Path,
     _managed: Arc<Managed>,
-    previous_observations: Option<&ObsHub>,
+    previous_routes: Option<&crate::config::Routes>,
 ) -> Result<Config> {
     ensure!(dir.is_dir(), "配置目录 {} 不存在或不是目录", dir.display());
     let management: ManagementSettings =
         read_json(dir, "ferrumgate.json").await?.unwrap_or_default();
     let webservice: WebFileConfig = read_json(dir, "webservice.json").await?.unwrap_or_default();
+    ensure!(
+        (1..=MAX_RESPONSE_HEADER_TIMEOUT_MS)
+            .contains(&webservice.settings.response_header_timeout_ms),
+        "webservice.json settings.responseHeaderTimeoutMs must be in 1..={MAX_RESPONSE_HEADER_TIMEOUT_MS}"
+    );
 
     let default_listener = Listener::default();
     let listener = first_enabled_listener(&webservice)?.unwrap_or(&default_listener);
-    let legacy_settings = derive_settings(&management, listener, webservice.settings.enable);
+    let legacy_settings = derive_settings(&management, listener, &webservice.settings);
 
     // The web model owns its certificates in ssl.json (WP-31); the TOML
     // certificate list is gone.
@@ -83,11 +90,20 @@ pub(crate) async fn load(
     .context("编译 TLS 失败")?;
 
     let observations = (webservice.settings.enable && webservice.settings.stats_enabled)
-        .then(|| passive::prepare(listener, previous_observations))
+        .then(|| {
+            passive::prepare(
+                listener,
+                previous_routes.and_then(|routes| routes.observations.as_deref()),
+            )
+        })
         .transpose()?;
-    let mut routes = crate::web::bridge::compile_routes_with_observations(listener, observations)
-        .await
-        .map_err(|errors| anyhow::anyhow!("webservice.json 校验失败：{}", errors.join("；")))?;
+    let mut routes = crate::web::bridge::compile_routes_with_state(
+        listener,
+        observations,
+        previous_routes.and_then(|routes| routes.rate_limits.as_ref()),
+    )
+    .await
+    .map_err(|errors| anyhow::anyhow!("webservice.json 校验失败：{}", errors.join("；")))?;
     let authenticator = if listener
         .sites
         .iter()
@@ -172,15 +188,15 @@ fn first_enabled_listener(webservice: &WebFileConfig) -> Result<Option<&Listener
 }
 
 /// Derives the legacy server settings the serving pipeline still
-/// consumes; the new model fixes the protection values (5s handshake,
-/// 30s header timeout) and takes limits from the management settings.
-/// `webservice_enabled` is the model's own switch (migrated from
-/// `server.http_enabled`): false keeps the business listener down while
+/// consumes; the new model fixes the ingress protection values (5s
+/// handshake, 30s header timeout) and uses the configured upstream
+/// response header timeout. The module switch is migrated from
+/// `server.http_enabled`: false keeps the business listener down while
 /// forwarding rules and modules still run.
 fn derive_settings(
     management: &ManagementSettings,
     listener: &Listener,
-    webservice_enabled: bool,
+    webservice: &WebSettings,
 ) -> LegacySettings {
     LegacySettings {
         listen: std::net::SocketAddr::new(
@@ -191,13 +207,13 @@ fn derive_settings(
             listener.port,
         ),
         metrics_listen: None,
-        http_enabled: webservice_enabled,
+        http_enabled: webservice.enable,
         tls: listener.tls,
         tls_handshake_timeout_ms: 5_000,
         max_connections: 1024,
         header_timeout_ms: 30_000,
         connect_timeout_ms: 10_000,
-        response_header_timeout_ms: 30_000,
+        response_header_timeout_ms: webservice.response_header_timeout_ms,
         // The legacy connection-lifetime guard has no new-model knob; keep
         // the legacy default (0 would expire every connection instantly).
         connection_lifetime_ms: 300_000,

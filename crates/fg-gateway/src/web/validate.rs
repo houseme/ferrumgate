@@ -15,6 +15,7 @@ use super::identity;
 use super::model::{FileConfig, Site};
 use super::proxy::headers::parse_edits;
 use super::proxy::rewrite::Rewrite;
+use super::site::location;
 use super::upstream::{Policy, parse_target};
 use super::userroute::RouteUserKey;
 
@@ -124,6 +125,17 @@ fn dedupe_domains(domains: &[String]) -> Vec<String> {
 /// listener is not an error (first wins — plan §3.3 匹配).
 pub fn validate(config: &FileConfig) -> Vec<Problem> {
     let mut problems = super::panel::validate_panels(&config.panels);
+    if !(1..=super::model::MAX_RESPONSE_HEADER_TIMEOUT_MS)
+        .contains(&config.settings.response_header_timeout_ms)
+    {
+        problems.push(Problem {
+            field: "settings.responseHeaderTimeoutMs".to_string(),
+            reason: format!(
+                "responseHeaderTimeoutMs must be in 1..={}",
+                super::model::MAX_RESPONSE_HEADER_TIMEOUT_MS
+            ),
+        });
+    }
     let mut seen_keys: HashSet<&str> = HashSet::new();
     let mut seen_ports: HashMap<u16, String> = HashMap::new();
 
@@ -207,6 +219,14 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
             reason,
         });
     }
+    if let Some(config) = &site.rate_limit
+        && let Err(reason) = config.request_limit()
+    {
+        problems.push(Problem {
+            field: field("rateLimit"),
+            reason: reason.to_owned(),
+        });
+    }
     if let Err(reason) = site.validate_compression() {
         problems.push(Problem {
             field: field("compression"),
@@ -223,6 +243,15 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
             field: field("redirectTo"),
             reason: "redirect 站点需要填写 redirectTo".to_string(),
         }),
+        "redirect"
+            if site.redirect_to.contains('{')
+                && super::site::redirect::compile_http_template(&site.redirect_to).is_none() =>
+        {
+            problems.push(Problem {
+                field: field("redirectTo"),
+                reason: "invalid HTTP(S) redirect template".to_owned(),
+            });
+        }
         "static" if site.root.trim().is_empty() => problems.push(Problem {
             field: field("root"),
             reason: "static 站点需要填写 root".to_string(),
@@ -267,6 +296,11 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
 
     if site.site_type.trim() == "proxy" {
         validate_proxy_fields(site, path, problems);
+    } else if !site.locations.is_empty() {
+        problems.push(Problem {
+            field: field("locations"),
+            reason: "locations are only supported on proxy sites".into(),
+        });
     }
 }
 
@@ -322,6 +356,25 @@ fn valid_cors_origin(origin: &str) -> bool {
 /// verifying) the visitor's hostname as SNI — documented decision.
 fn validate_proxy_fields(site: &Site, path: &str, problems: &mut Vec<Problem>) {
     let field = |name: &str| format!("{path}.{name}");
+
+    match location::validate_prefixes(&site.locations) {
+        Ok(()) => {
+            for (index, location) in site.locations.iter().enumerate() {
+                if let Err(reason) =
+                    super::site::location::request_header_edits(&location.request_headers)
+                {
+                    problems.push(Problem {
+                        field: field(&format!("locations[{index}].requestHeaders")),
+                        reason,
+                    });
+                }
+            }
+        }
+        Err((name, reason)) => problems.push(Problem {
+            field: field(&name),
+            reason: reason.into(),
+        }),
+    }
 
     for (index, line) in site.targets.iter().enumerate() {
         if let Err(reason) = check_target_line(line) {

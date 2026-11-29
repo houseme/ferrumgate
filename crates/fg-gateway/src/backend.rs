@@ -31,6 +31,15 @@ pub struct RawBackend {
     weight: u16,
     #[serde(default)]
     backup: bool,
+    #[serde(skip)]
+    base_path: String,
+}
+
+impl RawBackend {
+    pub(crate) fn with_base_path(mut self, path: &str) -> Self {
+        self.base_path = path.trim_end_matches('/').to_owned();
+        self
+    }
 }
 
 fn default_weight() -> u16 {
@@ -41,6 +50,7 @@ pub(crate) struct Backend {
     pub scheme: Scheme,
     pub authority: Authority,
     pub host: HeaderValue,
+    pub base_path: String,
     weight: u16,
     // Values below FAILURE_THRESHOLD count failures. Other values are deadlines.
     health: AtomicU64,
@@ -72,6 +82,7 @@ impl BackendPool {
                 upstream,
                 weight: default_weight(),
                 backup: false,
+                base_path: String::new(),
             });
         }
         ensure!(
@@ -118,7 +129,7 @@ impl BackendPool {
                     .port_u16()
                     .unwrap_or(if scheme == Scheme::HTTP { 80 } else { 443 });
             ensure!(
-                origins.insert((scheme.clone(), normalized_host, port)),
+                origins.insert((scheme.clone(), normalized_host, port, raw.base_path.clone())),
                 "duplicate backends[{index}].upstream"
             );
             let host = HeaderValue::from_str(authority.as_str())?;
@@ -126,6 +137,7 @@ impl BackendPool {
                 scheme,
                 authority,
                 host,
+                base_path: raw.base_path,
                 weight: raw.weight,
                 health: AtomicU64::new(0),
                 active_down: AtomicBool::new(false),
@@ -370,6 +382,7 @@ mod tests {
             upstream: format!("http://127.0.0.1:{port}"),
             weight,
             backup,
+            base_path: String::new(),
         }
     }
 

@@ -359,6 +359,22 @@ impl MinuteRing {
         bucket
     }
 
+    pub(crate) fn add_response_bytes(&self, minute: i64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let bucket = &self.minutes[Self::slot_index(minute)];
+        // A response can outlive its original bucket. Coordinate with rotation
+        // so a slow response cannot credit a newer minute in the same slot.
+        let _guard = bucket
+            .rotate_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if bucket.minute() == minute {
+            bucket.bytes_out.fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
     /// Records one completed request into the bucket for `minute`.
     #[allow(clippy::too_many_arguments)]
     pub fn record(
@@ -584,6 +600,10 @@ mod tests {
         assert_eq!(wrapped[0].requests, 1);
         assert_eq!(wrapped[0].errors5xx, 1);
         assert_eq!(wrapped[0].bytes_out, 20);
+
+        ring.add_response_bytes(m0, 7);
+        ring.add_response_bytes(m_wrap, 11);
+        assert_eq!(ring.series(m_wrap, m_wrap)[0].bytes_out, 31);
 
         // Old minute now reads as empty because the slot holds m_wrap.
         assert_eq!(ring.series(m0, m0)[0].requests, 0);

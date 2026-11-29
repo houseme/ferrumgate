@@ -40,5 +40,8 @@ mod wp27_compression;
 #[path = "gateway/wp27_error_pages.rs"]
 mod wp27_error_pages;
 #[cfg(unix)]
+#[path = "gateway/wp27_rate_limit.rs"]
+mod wp27_rate_limit;
+#[cfg(unix)]
 #[path = "gateway/wp29_panel.rs"]
 mod wp29_panel;

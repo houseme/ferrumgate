@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 /// Responses smaller than this byte threshold are left uncompressed.
 pub const MIN_COMPRESS_SIZE: usize = 256;
 const MAX_FIXED_TEXT_BYTES: usize = 64 * 1024;
+pub(crate) const GZIP_VARY: HeaderValue =
+    HeaderValue::from_static("Accept-Encoding, Authorization, Proxy-Authorization, Cookie, Range");
 
 /// Site-level compression toggle (applicable to proxy, static, and text sites;
 /// redirect sites are excluded).
@@ -216,7 +218,7 @@ pub(crate) fn prepare_fixed_text(
     (gzip.len() < body.len()).then(|| Bytes::from(gzip))
 }
 
-pub(crate) fn accepts_fixed_text_gzip(method: &Method, headers: &HeaderMap) -> bool {
+pub(crate) fn accepts_gzip(method: &Method, headers: &HeaderMap) -> bool {
     (method == Method::GET || method == Method::HEAD)
         && ![
             header::AUTHORIZATION,

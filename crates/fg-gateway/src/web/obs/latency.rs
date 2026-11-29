@@ -296,6 +296,16 @@ impl LatencyHist {
         self.slices[slot].record(sec, idx, us);
     }
 
+    /// Records headers for the passive counters without touching rolling slices.
+    pub(crate) fn observe_cumulative(&self, dur: Duration) {
+        let us = dur.as_micros().min(u64::MAX as u128) as u64;
+        self.buckets[bucket_index(us)].record(us);
+    }
+
+    pub(super) fn cumulative_counts(&self) -> [(u64, u64); LATENCY_BUCKETS] {
+        std::array::from_fn(|idx| self.buckets[idx].snapshot())
+    }
+
     /// Estimates quantile `q` (in `0.0..=1.0`, e.g. `0.50` or `0.95`) over the
     /// trailing `window` ending at `now`.
     ///

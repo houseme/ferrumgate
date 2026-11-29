@@ -58,7 +58,7 @@ impl Generation {
 
 /// Run the configured data plane until a process shutdown signal arrives.
 pub async fn serve(path: PathBuf) -> Result<()> {
-    serve_gateway(path, &[], None).await
+    serve_gateway(path, &[], None, None).await
 }
 
 pub struct ManagementReady {
@@ -81,6 +81,27 @@ impl WebObservations {
             None => axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND),
         }
     }
+
+    /// Renders Prometheus counters populated by the directory proxy.
+    pub fn metrics(&self) -> axum::response::Response {
+        let current = self.0.load();
+        match current.proxy.observations() {
+            Some(hub) => crate::web::obs::routes::handle_passive_metrics(hub),
+            None => axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND),
+        }
+    }
+}
+
+impl WebObservations {
+    /// Samples anonymous site counters from the currently serving generation.
+    pub fn perf_sites(
+        &self,
+        sampler: &mut crate::web::obs::performance::SitePerfSampler,
+    ) -> Vec<crate::web::obs::performance::SiteWindowSnapshot> {
+        let current = self.0.load();
+        let hub = current.proxy.observations().map(Arc::as_ref);
+        sampler.sample(hub, std::time::Instant::now())
+    }
 }
 
 pub async fn serve_with_ready(
@@ -95,13 +116,24 @@ pub async fn serve_with_management(
     disabled: &[String],
     ready: oneshot::Sender<ManagementReady>,
 ) -> Result<()> {
-    serve_gateway(path, disabled, Some(ready)).await
+    serve_gateway(path, disabled, Some(ready), None).await
+}
+
+/// Runs the data plane using the management process's event bus.
+pub async fn serve_with_management_events(
+    path: PathBuf,
+    disabled: &[String],
+    ready: oneshot::Sender<ManagementReady>,
+    events: EventBus,
+) -> Result<()> {
+    serve_gateway(path, disabled, Some(ready), Some(events)).await
 }
 
 async fn serve_gateway(
     path: PathBuf,
     disabled: &[String],
     ready: Option<oneshot::Sender<ManagementReady>>,
+    events: Option<EventBus>,
 ) -> Result<()> {
     let managed = Arc::new(Managed::default());
     // WP-39: the path is either the legacy TOML file or the new
@@ -239,7 +271,7 @@ async fn serve_gateway(
             settings: settings.clone(),
             state: state.clone(),
             generations,
-            events: EventBus::default(),
+            events: events.unwrap_or_default(),
         };
         start(web, drain_rx.clone(), &mut modules);
     }
@@ -260,19 +292,15 @@ async fn serve_gateway(
         #[cfg(unix)]
         while hangup.recv().await.is_some() {
             let candidate = async {
-                let previous_observations = state.load().proxy.observations().cloned();
+                let previous = state.load_full();
+                let previous_routes = previous.proxy.routes();
                 let next = if path.is_dir() {
-                    crate::dir_config::load(
-                        &path,
-                        managed.clone(),
-                        previous_observations.as_deref(),
-                    )
-                    .await?
+                    crate::dir_config::load(&path, managed.clone(), Some(previous_routes)).await?
                 } else {
                     config::load(&path, managed.clone()).await?
                 };
                 anyhow::ensure!(
-                    next.routes.observations.is_some() == previous_observations.is_some(),
+                    next.routes.observations.is_some() == previous_routes.observations.is_some(),
                     "enabling or disabling Web statistics requires restart"
                 );
                 anyhow::ensure!(

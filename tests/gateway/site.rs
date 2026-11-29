@@ -7,6 +7,154 @@ use hyper::{
 
 use super::common::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_locations_route_after_site_authentication_and_rewrite() -> Result<()> {
+    use hyper::header::AUTHORIZATION;
+    use serde_json::{Value, json};
+
+    async fn echo(label: &'static str) -> Result<Origin> {
+        Origin::spawn(move |stream| {
+            serve_http(stream, move |request| async move {
+                let header = |name: &str| {
+                    request
+                        .headers()
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                };
+                hyper::Response::new(full(
+                    json!({
+                        "backend": label, "path": request.uri().to_string(),
+                        "host": header("host"), "layer": header("x-test-layer"),
+                    })
+                    .to_string(),
+                ))
+            })
+        })
+        .await
+    }
+
+    let main = echo("main").await?;
+    let api = echo("api").await?;
+    let directory = tempfile::tempdir()?;
+    let config = json!({
+        "settings": {"enable": true},
+        "listeners": [{
+            "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": 0,
+            "sites": [{
+                "domains": ["paths.test"], "siteType": "proxy",
+                "targets": [format!("http://{}", main.addr)],
+                "basicAuth": true, "users": ["fixture:location-pass"],
+                "requestHeaders": ["X-Test-Layer: site"],
+                "rewrites": [{"pattern": "^/alias/(.*)$", "to": "/api/$1"}],
+                "locations": [
+                    {"prefix": "/api/", "stripPrefix": true,
+                     "targets": [format!("http://{}/base/", api.addr)],
+                     "requestHeaders": ["X-Test-Layer: location"]},
+                    {"prefix": "/api/admin", "requestHeaders": ["X-Test-Layer: nested"]}
+                ]
+            }]
+        }]
+    });
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    assert_eq!(get(&mut client, "paths.test", "/api").await?.0, 401);
+    let credentials = "Basic Zml4dHVyZTpsb2NhdGlvbi1wYXNz";
+    for (path, expected) in [
+        (
+            "/api/docs//./guide/?a=x%2By",
+            ("api", "/base/docs/guide/?a=x%2By", "location"),
+        ),
+        ("/api", ("api", "/base/", "location")),
+        ("/api/admin/status", ("main", "/api/admin/status", "nested")),
+        ("/apix", ("main", "/apix", "site")),
+        ("/alias/readme", ("api", "/base/readme", "location")),
+    ] {
+        let mut request = request(Method::GET, path, "paths.test", full(""));
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, credentials.parse()?);
+        let response = send(&mut client, request).await?;
+        assert_eq!(response.status(), 200);
+        let data: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(data["backend"], expected.0);
+        assert_eq!(data["path"], expected.1);
+        assert_eq!(data["layer"], expected.2);
+        assert_eq!(data["host"], "paths.test");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_redirect_templates_expand_and_keep_literal_redirects() -> Result<()> {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir()?;
+    let config = json!({
+        "settings": {"enable": true},
+        "listeners": [{
+            "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": 0,
+            "sites": [
+                {"domains": ["*.old.test"], "siteType": "redirect", "keepPath": true,
+                 "redirectCode": 308,
+                 "redirectTo": "https://{1}.new.test:{port}/saved/{pathPart2}?transport={args}"},
+                {"domains": ["plain.test"], "siteType": "redirect",
+                 "redirectTo": "https://target.test/literal"},
+                {"domains": ["missing.test"], "siteType": "redirect",
+                 "redirectTo": "https://{domainPart3}.target.test"},
+                {"domains": ["base.test"], "siteType": "redirect", "keepPath": true,
+                 "redirectTo": "https://{hostAndPort}/base?client={ClientIP}"}
+            ]
+        }]
+    });
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    for (host, path, status, location) in [
+        (
+            "MIXED-CASE.OLD.TEST.:8123",
+            "/drop/kept?raw=x%20y",
+            308,
+            Some("https://mixed-case.new.test:8123/saved/kept?transport=raw=x%20y"),
+        ),
+        (
+            "plain.test",
+            "/not-preserved?q=1",
+            302,
+            Some("https://target.test/literal"),
+        ),
+        (
+            "base.test:8123",
+            "/a%2Fb?ignored=1",
+            302,
+            Some("https://base.test:8123/base/a%2Fb?client=127.0.0.1"),
+        ),
+        ("missing.test", "/", 400, None),
+    ] {
+        let response = send(&mut client, request(Method::GET, path, host, full(""))).await?;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(
+            response
+                .headers()
+                .get(LOCATION)
+                .map(|value| value.to_str())
+                .transpose()?,
+            location
+        );
+        response.into_body().collect().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn redirects_preserve_raw_path_and_use_the_validated_host() -> Result<()> {
     let routes = r#"

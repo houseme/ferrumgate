@@ -48,6 +48,22 @@ pub struct RateLimitConfig {
     pub max_conns: usize,
 }
 
+impl RateLimitConfig {
+    pub(crate) fn request_limit(&self) -> Result<Option<RateLimit>, &'static str> {
+        if !self.enable {
+            return Ok(None);
+        }
+        if self.max_conns != 0 {
+            return Err("maxConns is not supported by the request rate limiter");
+        }
+        let limit = RateLimit::from(self);
+        limit
+            .validate()
+            .map_err(|_| "rate must be a finite positive number")?;
+        Ok(Some(limit))
+    }
+}
+
 impl From<&RateLimitConfig> for RateLimit {
     fn from(cfg: &RateLimitConfig) -> Self {
         Self {
@@ -115,6 +131,7 @@ impl RateLimit {
 pub enum RateLimited {
     RateExceeded,
     MaxConnsExceeded,
+    BucketCapacityExceeded,
 }
 
 impl fmt::Display for RateLimited {
@@ -122,6 +139,7 @@ impl fmt::Display for RateLimited {
         match self {
             Self::RateExceeded => f.write_str("rate limit exceeded"),
             Self::MaxConnsExceeded => f.write_str("maximum concurrent connections exceeded"),
+            Self::BucketCapacityExceeded => f.write_str("rate limiter source table is full"),
         }
     }
 }
@@ -151,6 +169,7 @@ struct IpBucket {
 
 struct LimiterState {
     buckets: HashMap<IpAddr, IpBucket>,
+    next_sweep: Option<SystemTime>,
 }
 
 struct LimiterInner {
@@ -196,6 +215,7 @@ impl Limiter {
                 idle_ttl,
                 state: Mutex::new(LimiterState {
                     buckets: HashMap::new(),
+                    next_sweep: None,
                 }),
             }),
         }
@@ -213,12 +233,15 @@ impl Limiter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        if !state.buckets.contains_key(&ip) && state.buckets.len() >= self.inner.max_buckets {
-            evict_idle_locked(&mut state.buckets, now, self.inner.idle_ttl);
-            while state.buckets.len() >= self.inner.max_buckets {
-                if !evict_oldest_locked(&mut state.buckets) {
-                    break;
-                }
+        if state.buckets.len() >= self.inner.max_buckets && !state.buckets.contains_key(&ip) {
+            // Reclaim only idle, refilled buckets. A burst of new sources must
+            // neither reset existing budgets nor force a full scan per request.
+            if state.next_sweep.is_none_or(|next| now >= next) {
+                self.evict_idle_locked(&mut state.buckets, now);
+                state.next_sweep = now.checked_add(Duration::from_secs(1));
+            }
+            if state.buckets.len() >= self.inner.max_buckets {
+                return Err(RateLimited::BucketCapacityExceeded);
             }
         }
 
@@ -273,7 +296,28 @@ impl Limiter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        evict_idle_locked(&mut state.buckets, now, self.inner.idle_ttl)
+        self.evict_idle_locked(&mut state.buckets, now)
+    }
+
+    fn evict_idle_locked(&self, buckets: &mut HashMap<IpAddr, IpBucket>, now: SystemTime) -> usize {
+        let before = buckets.len();
+        buckets.retain(|_, bucket| {
+            if bucket.active_conns > 0
+                || now
+                    .duration_since(bucket.last_seen)
+                    .unwrap_or(Duration::ZERO)
+                    < self.inner.idle_ttl
+            {
+                return true;
+            }
+            self.inner.rate.is_some_and(|rate| {
+                let elapsed = now
+                    .duration_since(bucket.last_refill)
+                    .unwrap_or(Duration::ZERO);
+                bucket.tokens + elapsed.as_secs_f64() * rate < self.inner.burst as f64
+            })
+        });
+        before - buckets.len()
     }
 
     /// Number of client IP buckets currently tracked.
@@ -295,40 +339,6 @@ impl Limiter {
             .buckets
             .get(&ip)
             .map_or(0, |b| b.active_conns)
-    }
-}
-
-fn evict_idle_locked(
-    buckets: &mut HashMap<IpAddr, IpBucket>,
-    now: SystemTime,
-    idle_ttl: Duration,
-) -> usize {
-    let before = buckets.len();
-    buckets.retain(|_, b| {
-        b.active_conns > 0 || now.duration_since(b.last_seen).unwrap_or(Duration::ZERO) < idle_ttl
-    });
-    before - buckets.len()
-}
-
-fn evict_oldest_locked(buckets: &mut HashMap<IpAddr, IpBucket>) -> bool {
-    // Prefer evicting an inactive bucket; fall back to oldest overall if all are active.
-    let victim = buckets
-        .iter()
-        .filter(|(_, b)| b.active_conns == 0)
-        .min_by_key(|(_, b)| b.last_seen)
-        .map(|(&ip, _)| ip)
-        .or_else(|| {
-            buckets
-                .iter()
-                .min_by_key(|(_, b)| b.last_seen)
-                .map(|(&ip, _)| ip)
-        });
-    match victim {
-        Some(ip) => {
-            buckets.remove(&ip);
-            true
-        }
-        None => false,
     }
 }
 
@@ -454,11 +464,16 @@ mod tests {
             3,
             Duration::from_secs(60),
         );
-        for i in 1..=5u8 {
+        for i in 1..=3u8 {
             let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, i));
             limiter.acquire(ip, at(1000 + u64::from(i))).unwrap();
             assert!(limiter.bucket_count() <= 3);
         }
+        let refused = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4));
+        assert_eq!(
+            limiter.acquire(refused, at(1004)).err(),
+            Some(RateLimited::BucketCapacityExceeded)
+        );
         assert_eq!(limiter.bucket_count(), 3);
         // Idle eviction after idle_ttl removes inactive entries.
         let evicted = limiter.evict_idle(at(1200));

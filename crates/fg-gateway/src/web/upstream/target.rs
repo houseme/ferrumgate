@@ -82,6 +82,14 @@ pub fn host_header(target: &Target) -> HeaderValue {
 
 /// Parses one address line: `URL [weight=N] [backup]`.
 pub fn parse_target(line: &str) -> Result<Target, TargetError> {
+    parse_target_inner(line, false)
+}
+
+pub(crate) fn parse_location_target(line: &str) -> Result<Target, TargetError> {
+    parse_target_inner(line, true)
+}
+
+fn parse_target_inner(line: &str, allow_path: bool) -> Result<Target, TargetError> {
     let line = line.trim();
     let mut parts = line.split_whitespace();
     let url_text = parts.next().ok_or(TargetError::Empty)?;
@@ -117,7 +125,7 @@ pub fn parse_target(line: &str) -> Result<Target, TargetError> {
         .parse::<Uri>()
         .map_err(|error| TargetError::InvalidUri(format!("{url_text}: {error}")))?;
     let valid = matches!(uri.scheme_str(), Some("http" | "https"))
-        && matches!(uri.path(), "/" | "")
+        && (allow_path || matches!(uri.path(), "/" | ""))
         && uri.query().is_none();
     if !valid {
         return Err(TargetError::NotOrigin(url_text.to_string()));

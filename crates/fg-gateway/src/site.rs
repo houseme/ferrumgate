@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+use std::{
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 use anyhow::{Context, Result, ensure};
 use http_body_util::{Either, Full};
@@ -15,8 +19,18 @@ use serde::Deserialize;
 use crate::{
     config::valid_authority,
     static_files::{LocalBody, RawStatic, StaticFiles},
-    web::compress,
+    web::{
+        compress,
+        site::redirect::{self, RedirectContext, TemplatePart},
+    },
 };
+
+pub(crate) struct SiteRequestHost<'a> {
+    pub name: &'a str,
+    pub port: u16,
+    pub peer: IpAddr,
+    pub wildcard_capture: Option<&'a str>,
+}
 
 #[derive(Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -43,6 +57,11 @@ pub(crate) enum SiteResponse {
         keep_path: bool,
         dynamic_host: bool,
     },
+    RedirectTemplate {
+        parts: Vec<TemplatePart>,
+        status: StatusCode,
+        keep_path: bool,
+    },
     Text {
         status: StatusCode,
         content_type: HeaderValue,
@@ -52,6 +71,21 @@ pub(crate) enum SiteResponse {
 }
 
 impl SiteResponse {
+    pub(crate) fn redirect_template(target: &str, status: u16, keep_path: bool) -> Result<Self> {
+        let status = if status == 0 { 302 } else { status };
+        ensure!(
+            matches!(status, 301 | 302 | 307 | 308),
+            "redirect status must be 301, 302, 307 or 308"
+        );
+        let parts =
+            redirect::compile_http_template(target).context("invalid HTTP(S) redirect template")?;
+        Ok(Self::RedirectTemplate {
+            parts,
+            status: StatusCode::from_u16(status)?,
+            keep_path,
+        })
+    }
+
     pub async fn compile(
         config: RawResponse,
         config_dir: &Path,
@@ -139,7 +173,7 @@ impl SiteResponse {
     pub async fn serve(
         &self,
         method: &Method,
-        host: &str,
+        host: SiteRequestHost<'_>,
         request_path: &PathAndQuery,
         prefix: &str,
         headers: &HeaderMap,
@@ -165,8 +199,8 @@ impl SiteResponse {
                 let authority = target.authority().expect("validated redirect authority");
                 let authority = if *dynamic_host {
                     let replacement = match authority.port_u16() {
-                        Some(port) => format!("{host}:{port}"),
-                        None => host.to_owned(),
+                        Some(port) => format!("{}:{port}", host.name),
+                        None => host.name.to_owned(),
                     };
                     replacement
                         .parse::<Authority>()
@@ -195,14 +229,27 @@ impl SiteResponse {
                     .path_and_query(path)
                     .build()
                     .expect("validated redirect destination");
-                let mut reply = Response::new(Full::default());
-                *reply.status_mut() = *status;
-                reply.headers_mut().insert(
-                    LOCATION,
-                    HeaderValue::from_str(&location.to_string())
-                        .map_err(|_| StatusCode::BAD_REQUEST)?,
-                );
-                Ok(reply.map(Either::Left))
+                redirect_reply(*status, location)
+            }
+            Self::RedirectTemplate {
+                parts,
+                status,
+                keep_path,
+            } => {
+                let ctx = RedirectContext {
+                    host: host.name,
+                    port: host.port,
+                    path: request_path.path(),
+                    args: request_path.query().unwrap_or_default(),
+                    client_ip: host.peer,
+                    remote_ip: host.peer,
+                    wildcard_capture: host.wildcard_capture,
+                    now: SystemTime::now(),
+                };
+                let expanded = redirect::expand_with_path(parts, &ctx, None, *keep_path);
+                let location =
+                    redirect::parse_http_location(&expanded).ok_or(StatusCode::BAD_REQUEST)?;
+                redirect_reply(*status, location)
             }
             Self::Text {
                 status,
@@ -212,7 +259,7 @@ impl SiteResponse {
             } => {
                 let encoded = gzip
                     .as_ref()
-                    .filter(|_| compress::accepts_fixed_text_gzip(method, headers));
+                    .filter(|_| compress::accepts_gzip(method, headers));
                 let representation = encoded.unwrap_or(body);
                 let content = if method == Method::HEAD {
                     Bytes::new()
@@ -224,12 +271,7 @@ impl SiteResponse {
                 let output_headers = reply.headers_mut();
                 output_headers.insert(CONTENT_TYPE, content_type.clone());
                 if gzip.is_some() {
-                    output_headers.insert(
-                        VARY,
-                        HeaderValue::from_static(
-                            "Accept-Encoding, Authorization, Proxy-Authorization, Cookie, Range",
-                        ),
-                    );
+                    output_headers.insert(VARY, compress::GZIP_VARY);
                 }
                 if encoded.is_some() {
                     output_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
@@ -241,4 +283,14 @@ impl SiteResponse {
             }
         }
     }
+}
+
+fn redirect_reply(status: StatusCode, location: Uri) -> Result<Response<LocalBody>, StatusCode> {
+    let mut reply = Response::new(Full::default());
+    *reply.status_mut() = status;
+    reply.headers_mut().insert(
+        LOCATION,
+        HeaderValue::from_str(&location.to_string()).map_err(|_| StatusCode::BAD_REQUEST)?,
+    );
+    Ok(reply.map(Either::Left))
 }

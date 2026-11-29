@@ -1,8 +1,10 @@
 use std::{
     ffi::OsString,
-    io,
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
+    pin::Pin,
     sync::Arc,
+    task::{Context as TaskContext, Poll},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -10,14 +12,19 @@ use cap_std::{
     ambient_authority,
     fs::{Dir, OpenOptions},
 };
-use futures_util::{TryStreamExt, stream::MapOk};
+use flate2::{Compression, write::GzEncoder};
+use futures_util::{
+    TryStreamExt,
+    future::Either as StreamEither,
+    stream::{MapOk, Stream},
+};
 use http_body_util::{Either, Full, StreamBody};
 use hyper::{
     Method, Response, StatusCode,
     body::{Bytes, Frame},
     header::{
-        ACCEPT_RANGES, ALLOW, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderValue,
-        IF_RANGE, RANGE, X_CONTENT_TYPE_OPTIONS,
+        ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+        HeaderMap, HeaderValue, IF_RANGE, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
     },
 };
 use percent_encoding::percent_decode_str;
@@ -25,13 +32,43 @@ use serde::Deserialize;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, Take},
-    sync::Semaphore,
+    sync::{Semaphore, SemaphorePermit, mpsc},
+    task::JoinHandle,
 };
 use tokio_util::io::ReaderStream;
 
-static FILE_LOOKUPS: Semaphore = Semaphore::const_new(32);
+use crate::web::compress;
 
-type FileChunks = MapOk<ReaderStream<Take<File>>, fn(Bytes) -> Frame<Bytes>>;
+static FILE_LOOKUPS: Semaphore = Semaphore::const_new(32);
+static GZIP_WORKERS: Semaphore = Semaphore::const_new(16);
+const CHUNK_BYTES: usize = 64 * 1024;
+const GZIP_QUEUE_DEPTH: usize = 2;
+
+#[derive(Debug, Default)]
+pub(crate) struct GzipChunks {
+    rx: Option<mpsc::Receiver<io::Result<Bytes>>>,
+    // Keep the permit in the worker's output until queued bytes are consumed.
+    // On cancellation, dropping rx wakes the worker before detaching it.
+    worker: Option<JoinHandle<SemaphorePermit<'static>>>,
+}
+
+impl Stream for GzipChunks {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        let frame = match &mut self.rx {
+            Some(rx) => rx.poll_recv(cx),
+            None => Poll::Ready(None),
+        };
+        if matches!(frame, Poll::Ready(None)) {
+            self.worker.take();
+        }
+        frame
+    }
+}
+
+type FileChunks =
+    MapOk<StreamEither<ReaderStream<Take<File>>, GzipChunks>, fn(Bytes) -> Frame<Bytes>>;
 pub(crate) type LocalBody = Either<Full<Bytes>, StreamBody<FileChunks>>;
 
 #[derive(Deserialize, serde::Serialize)]
@@ -41,6 +78,8 @@ pub struct RawStatic {
     #[serde(default)]
     clean_urls: bool,
     not_found: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) gzip: bool,
 }
 
 pub(crate) struct StaticFiles {
@@ -48,6 +87,7 @@ pub(crate) struct StaticFiles {
     _published: Arc<Path>,
     clean_urls: bool,
     not_found: Option<PathBuf>,
+    gzip: bool,
 }
 
 impl StaticFiles {
@@ -99,6 +139,7 @@ impl StaticFiles {
             _published: published,
             clean_urls: raw.clean_urls,
             not_found: raw.not_found,
+            gzip: raw.gzip,
         })
     }
 
@@ -137,7 +178,12 @@ impl StaticFiles {
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-        let (mut file, name, size, mut status) = result;
+        let (file, name, size, mut status) = result;
+        let media = mime_guess::from_path(&name).first_or_octet_stream();
+        let gzip_available = self.gzip
+            && status == StatusCode::OK
+            && size >= compress::MIN_COMPRESS_SIZE as u64
+            && compress::compressible(media.as_ref());
         let mut range_header = None;
         let mut offset = 0;
         let mut length = size;
@@ -162,30 +208,52 @@ impl StaticFiles {
             }
         }
 
-        let body = if method == Method::HEAD || length == 0 {
+        let gzip = if gzip_available && compress::accepts_gzip(method, headers) {
+            GZIP_WORKERS.try_acquire().ok()
+        } else {
+            None
+        };
+        let encoded = gzip.is_some();
+        let body = if let Some(permit) = gzip {
+            let chunks = if method == Method::HEAD {
+                GzipChunks::default()
+            } else {
+                gzip_chunks(file, size, permit)
+            };
+            Either::Right(StreamBody::new(
+                StreamEither::Right(chunks).map_ok(Frame::data as fn(Bytes) -> Frame<Bytes>),
+            ))
+        } else if method == Method::HEAD || length == 0 {
             Either::Left(Full::default())
         } else {
+            let mut file = File::from_std(file);
             if offset != 0 {
                 file.seek(io::SeekFrom::Start(offset))
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             }
             Either::Right(StreamBody::new(
-                ReaderStream::with_capacity(file.take(length), 64 * 1024)
+                StreamEither::Left(ReaderStream::with_capacity(file.take(length), CHUNK_BYTES))
                     .map_ok(Frame::data as fn(Bytes) -> Frame<Bytes>),
             ))
         };
         let mut reply = Response::new(body);
         *reply.status_mut() = status;
         let headers = reply.headers_mut();
-        let media = mime_guess::from_path(&name).first_or_octet_stream();
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_str(media.as_ref()).expect("valid MIME guess"),
         );
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-        headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
-        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if gzip_available {
+            headers.insert(VARY, compress::GZIP_VARY);
+        }
+        if encoded {
+            headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        } else {
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        }
         if let Some(range) = range_header {
             headers.insert(
                 CONTENT_RANGE,
@@ -194,6 +262,47 @@ impl StaticFiles {
         }
         Ok(reply)
     }
+}
+
+fn gzip_chunks(file: std::fs::File, size: u64, permit: SemaphorePermit<'static>) -> GzipChunks {
+    let (tx, rx) = mpsc::channel(GZIP_QUEUE_DEPTH);
+    let worker = tokio::task::spawn_blocking(move || {
+        if let Err(error) = encode_file(file, size, &tx) {
+            let _ = tx.blocking_send(Err(error));
+        }
+        permit
+    });
+    GzipChunks {
+        rx: Some(rx),
+        worker: Some(worker),
+    }
+}
+
+fn encode_file(
+    mut file: std::fs::File,
+    mut remaining: u64,
+    tx: &mpsc::Sender<io::Result<Bytes>>,
+) -> io::Result<()> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut buffer = [0; CHUNK_BYTES];
+    while remaining != 0 && !tx.is_closed() {
+        let size = remaining.min(CHUNK_BYTES as u64) as usize;
+        let chunk = &mut buffer[..size];
+        file.read_exact(chunk)?;
+        remaining -= size as u64;
+        encoder.write_all(chunk)?;
+        if !encoder.get_ref().is_empty()
+            && tx
+                .blocking_send(Ok(Bytes::from(std::mem::take(encoder.get_mut()))))
+                .is_err()
+        {
+            return Ok(());
+        }
+    }
+    if !tx.is_closed() {
+        let _ = tx.blocking_send(Ok(Bytes::from(encoder.finish()?)));
+    }
+    Ok(())
 }
 
 fn empty_reply(status: StatusCode) -> Response<LocalBody> {
@@ -230,7 +339,7 @@ fn lookup(
     directory_url: bool,
     clean_urls: bool,
     fallback: Option<&Path>,
-) -> Option<(File, PathBuf, u64, StatusCode)> {
+) -> Option<(std::fs::File, PathBuf, u64, StatusCode)> {
     if !directory_url && let Some(found) = open_file(root, path, StatusCode::OK) {
         return Some(found);
     }
@@ -249,7 +358,7 @@ fn open_file(
     root: &Dir,
     path: &Path,
     status: StatusCode,
-) -> Option<(File, PathBuf, u64, StatusCode)> {
+) -> Option<(std::fs::File, PathBuf, u64, StatusCode)> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -262,12 +371,7 @@ fn open_file(
     if !metadata.is_file() {
         return None;
     }
-    Some((
-        File::from_std(file.into_std()),
-        path.to_owned(),
-        metadata.len(),
-        status,
-    ))
+    Some((file.into_std(), path.to_owned(), metadata.len(), status))
 }
 
 fn requested_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
@@ -309,6 +413,9 @@ fn requested_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    use futures_util::StreamExt;
     use http_body_util::BodyExt;
     use tempfile::tempdir;
 
@@ -321,6 +428,7 @@ mod tests {
                 root: root.to_path_buf(),
                 clean_urls,
                 not_found: not_found.map(PathBuf::from),
+                gzip: false,
             },
             config.path(),
             &[],
@@ -342,6 +450,42 @@ mod tests {
             .await
             .expect("collect body")
             .to_bytes()
+    }
+
+    #[tokio::test]
+    async fn gzip_permit_tracks_queued_data_and_cancellation() {
+        static ONE: Semaphore = Semaphore::const_new(1);
+        let site = tempdir().unwrap();
+        let path = site.path().join("file.html");
+        let raw = "A static fixture that compresses to a small response.".repeat(20);
+        std::fs::write(&path, &raw).unwrap();
+        let open = || std::fs::File::open(&path).unwrap();
+        let deadline = Duration::from_secs(2);
+        let chunks = gzip_chunks(open(), raw.len() as u64, ONE.try_acquire().unwrap());
+        tokio::time::timeout(deadline, async {
+            while !chunks.worker.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(ONE.try_acquire().is_err(), "queued bytes retain the slot");
+        drop(chunks);
+
+        let permit = tokio::time::timeout(deadline, ONE.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut chunks = gzip_chunks(open(), raw.len() as u64, permit);
+        let mut compressed = Vec::new();
+        while let Some(chunk) = chunks.next().await {
+            compressed.extend_from_slice(&chunk.unwrap());
+        }
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, raw.as_bytes());
     }
 
     #[tokio::test]

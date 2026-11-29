@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::{
     backend::{BackendPool, RawBackend},
-    config::{PanelRoute, ProxyRoute, Route, RouteAction, Routes},
+    config::{PanelRoute, ProxyLocation, ProxyRoute, Route, RouteAction, Routes},
     domains::normalize as legacy_normalize,
     health::{HealthCheck, RawHealthCheck},
     site::{RawResponse, SiteResponse},
@@ -31,7 +31,8 @@ use crate::{
             headers::{self, HeaderEdit},
             rewrite::{Rewrite, RewriteError},
         },
-        upstream::{Policy, parse_target},
+        site::location,
+        upstream::{Policy, parse_target, target::parse_location_target},
     },
 };
 
@@ -61,15 +62,29 @@ pub(crate) type CompiledSiteHandler = RouteAction;
 /// this function is async. Unknown `site_type` values are rejected.
 pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Vec<String>> {
     let label = site_label(site);
+    if site.site_type != "proxy" && !site.locations.is_empty() {
+        return Err(vec![format!(
+            "site {label}: locations are only supported on proxy sites"
+        )]);
+    }
     site.validate_compression()
         .map_err(|error| vec![format!("site {label}: compression: {error}")])?;
     match site.site_type.as_str() {
         "proxy" => compile_proxy_site(site, &label),
         "redirect" => {
+            if site.redirect_to.contains('{') {
+                return SiteResponse::redirect_template(
+                    &site.redirect_to,
+                    site.redirect_code,
+                    site.keep_path,
+                )
+                .map(CompiledSiteHandler::Response)
+                .map_err(|error| vec![format!("site {label}: {error:#}")]);
+            }
             let response = RawResponse::Redirect {
                 target: site.redirect_to.clone(),
                 status: (site.redirect_code != 0).then_some(site.redirect_code),
-                keep_path: false,
+                keep_path: site.keep_path,
             };
             compile_response(response, &label).await
         }
@@ -83,8 +98,9 @@ pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Ve
             compile_response(response, &label).await
         }
         "static" => {
-            let raw =
+            let mut raw =
                 raw_static(&site.root).map_err(|error| vec![format!("site {label}: {error}")])?;
+            raw.gzip = site.compression.is_some_and(|config| config.enabled);
             compile_response(RawResponse::Static(raw), &label).await
         }
         "panel" => {
@@ -287,12 +303,13 @@ fn compile_forward_auth(
 /// wildcard host `*`. Every problem is collected and returned as a
 /// non-empty error list.
 pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> {
-    compile_routes_with_observations(listener, None).await
+    compile_routes_with_state(listener, None, None).await
 }
 
-pub(crate) async fn compile_routes_with_observations(
+pub(crate) async fn compile_routes_with_state(
     listener: &Listener,
     observations: Option<Arc<ObsHub>>,
+    previous_limits: Option<&crate::config::SiteLimiters>,
 ) -> Result<Routes, Vec<String>> {
     let mut errors = Vec::new();
     let mut by_host: HashMap<String, Vec<Route>> = HashMap::new();
@@ -300,8 +317,10 @@ pub(crate) async fn compile_routes_with_observations(
     let catch_all = "*".to_owned();
     let mut default_error_page = None;
     let mut found_default = false;
+    let mut rate_limits = None::<crate::config::SiteLimiters>;
+    let mut log_sites = std::collections::HashSet::new();
 
-    for site in &listener.sites {
+    for (index, site) in listener.sites.iter().enumerate() {
         let default = !found_default
             && (site.domains.is_empty() || site.domains.iter().any(|domain| domain.trim() == "*"));
         if !site.enable && !default {
@@ -327,6 +346,54 @@ pub(crate) async fn compile_routes_with_observations(
         if !site.enable {
             continue;
         }
+        let access_log = if site.access_log {
+            let Some(log) = super::obs::access_log::ResponseLog::compile(&listener.key, &site.key)
+                .filter(|_| log_sites.insert(site.key.as_str()))
+            else {
+                errors.push(format!(
+                    "sites[{index}].accessLog requires a unique site key and listener/site keys of 1–64 ASCII letters, digits, dots, underscores or hyphens"
+                ));
+                continue;
+            };
+            Some(Arc::new(log))
+        } else {
+            None
+        };
+        let limit = match site
+            .rate_limit
+            .as_ref()
+            .map(super::rate_limit::RateLimitConfig::request_limit)
+            .transpose()
+        {
+            Ok(limit) => limit.flatten(),
+            Err(error) => {
+                errors.push(format!("site {label}: rateLimit: {error}"));
+                continue;
+            }
+        };
+        let limiter = if let Some(limit) = limit {
+            let identity = (!listener.key.is_empty() && !site.key.is_empty())
+                .then(|| (listener.key.clone(), site.key.clone()));
+            let previous = previous_limits
+                .zip(identity.as_ref())
+                .and_then(|(limits, key)| limits.get(key))
+                .filter(|(previous, _)| *previous == limit)
+                .map(|(_, limiter)| limiter.clone());
+            let limiter =
+                previous.unwrap_or_else(|| super::rate_limit::Limiter::new(limit.clone()));
+            if let Some(identity) = identity
+                && rate_limits
+                    .get_or_insert_with(HashMap::new)
+                    .insert(identity, (limit, limiter.clone()))
+                    .is_some()
+            {
+                errors.push(format!("site {label}: duplicate rate-limited site key"));
+                continue;
+            }
+            Some(limiter)
+        } else {
+            None
+        };
         let observation = observations
             .as_ref()
             .and_then(|hub| hub.site(&listener.key, &site.key));
@@ -381,6 +448,8 @@ pub(crate) async fn compile_routes_with_observations(
                 action,
                 error_page: error_page.clone(),
                 observation: observation.clone(),
+                limiter: limiter.clone(),
+                access_log: access_log.clone(),
             });
         }
     }
@@ -397,6 +466,8 @@ pub(crate) async fn compile_routes_with_observations(
         panels: None,
         default_error_page,
         observations,
+        rate_limits,
+        access_logs: !log_sites.is_empty(),
     })
 }
 
@@ -469,9 +540,12 @@ fn compile_proxy_site(site: &Site, label: &str) -> Result<CompiledSiteHandler, V
     if !errors.is_empty() {
         return Err(errors);
     }
+    let locations =
+        compile_locations(site).map_err(|error| vec![format!("site {label}: {error}")])?;
     Ok(CompiledSiteHandler::Proxy(ProxyRoute {
         // Checked non-empty above, so the pool compiled.
         backends: pool.expect("backend pool compiled"),
+        locations,
         // The new model has no websocket switch: upgrades are always
         // allowed (WP-23; the legacy `websocket = false` reject semantics
         // was dropped by the migration mapping).
@@ -480,6 +554,48 @@ fn compile_proxy_site(site: &Site, label: &str) -> Result<CompiledSiteHandler, V
         health,
         options: Box::new(options),
     }))
+}
+
+fn compile_locations(site: &Site) -> Result<Box<[ProxyLocation]>, String> {
+    location::validate_prefixes(&site.locations)
+        .map_err(|(field, reason)| format!("{field}: {reason}"))?;
+    let mut locations = Vec::with_capacity(site.locations.len());
+    for (index, rule) in site.locations.iter().enumerate() {
+        let backends = if rule.targets.is_empty() {
+            None
+        } else {
+            let raw = rule
+                .targets
+                .iter()
+                .enumerate()
+                .map(|(target_index, target)| {
+                    raw_backend_with_path(target, true).map_err(|_| {
+                        format!("locations[{index}].targets[{target_index}]: invalid backend")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(
+                BackendPool::compile(
+                    None,
+                    raw,
+                    site.upstream_h2c,
+                    Policy::parse(&site.lb_policy).unwrap_or_default(),
+                )
+                .map_err(|error| format!("locations[{index}].targets: {error:#}"))?,
+            )
+        };
+        locations.push(ProxyLocation {
+            prefix: location::prefix_key(&rule.prefix)
+                .expect("validated prefix")
+                .to_owned(),
+            strip_prefix: rule.strip_prefix,
+            backends,
+            request_headers: location::request_header_edits(&rule.request_headers)
+                .map_err(|error| format!("locations[{index}].requestHeaders: {error}"))?,
+        });
+    }
+    locations.sort_unstable_by_key(|rule| std::cmp::Reverse(rule.prefix.len()));
+    Ok(locations.into_boxed_slice())
 }
 
 /// Compiles a redirect / static / text site through the legacy
@@ -500,6 +616,10 @@ async fn compile_response(
 /// legacy schema origin is rebuilt from the parsed target (credentials
 /// dropped, origin path) together with its weight and backup flag.
 fn raw_backend(line: &str) -> Result<RawBackend, String> {
+    raw_backend_with_path(line, false)
+}
+
+fn raw_backend_with_path(line: &str, allow_path: bool) -> Result<RawBackend, String> {
     let trimmed = line.trim();
     let normalized =
         if trimmed.is_empty() || trimmed.contains("://") || trimmed.contains(char::is_whitespace) {
@@ -507,7 +627,12 @@ fn raw_backend(line: &str) -> Result<RawBackend, String> {
         } else {
             format!("http://{trimmed}")
         };
-    let target = parse_target(&normalized).map_err(|error| error.to_string())?;
+    let target = if allow_path {
+        parse_location_target(&normalized)
+    } else {
+        parse_target(&normalized)
+    }
+    .map_err(|error| error.to_string())?;
     let scheme = target.uri.scheme_str().unwrap_or("http");
     let authority = target
         .uri
@@ -520,12 +645,17 @@ fn raw_backend(line: &str) -> Result<RawBackend, String> {
         Some((_userinfo, rest)) => rest,
         None => authority,
     };
-    serde_json::from_value(json!({
+    let backend: RawBackend = serde_json::from_value(json!({
         "upstream": format!("{scheme}://{host_port}/"),
         "weight": target.weight,
         "backup": target.backup,
     }))
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    if allow_path {
+        let path = location::prefix_key(target.uri.path()).ok_or("invalid backend base path")?;
+        return Ok(backend.with_base_path(path));
+    }
+    Ok(backend)
 }
 
 /// A label for error messages: the site key, falling back to its name.
@@ -573,6 +703,15 @@ fn insert_positive(map: &mut Map<String, Value>, key: &str, value: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request_host(name: &str) -> crate::site::SiteRequestHost<'_> {
+        crate::site::SiteRequestHost {
+            name,
+            port: 80,
+            peer: std::net::Ipv4Addr::LOCALHOST.into(),
+            wildcard_capture: None,
+        }
+    }
     use http_body_util::BodyExt;
     use hyper::{
         HeaderMap, Method, StatusCode,
@@ -649,7 +788,7 @@ mod tests {
         let reply = response
             .serve(
                 &Method::GET,
-                "old.test",
+                request_host("old.test"),
                 &"/gone/page?q=1".parse::<PathAndQuery>().unwrap(),
                 "/",
                 &HeaderMap::new(),
@@ -672,7 +811,7 @@ mod tests {
         let reply = response
             .serve(
                 &Method::GET,
-                "old.test",
+                request_host("old.test"),
                 &"/".parse::<PathAndQuery>().unwrap(),
                 "/",
                 &HeaderMap::new(),
@@ -694,7 +833,7 @@ mod tests {
         let reply = response
             .serve(
                 &Method::GET,
-                "status.test",
+                request_host("status.test"),
                 &"/".parse::<PathAndQuery>().unwrap(),
                 "/",
                 &HeaderMap::new(),
@@ -724,7 +863,7 @@ mod tests {
         let reply = response
             .serve(
                 &Method::GET,
-                "docs.test",
+                request_host("docs.test"),
                 &"/".parse::<PathAndQuery>().unwrap(),
                 "/",
                 &HeaderMap::new(),

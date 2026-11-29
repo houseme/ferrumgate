@@ -284,7 +284,12 @@ pub async fn serve(
     let process_start = std::time::SystemTime::now();
     let result: Result<Outcome> = async {
         let (ready, waiting) = oneshot::channel();
-        let gateway = fg_gateway::serve_with_management(config, &started.disabled_modules, ready);
+        let gateway = fg_gateway::serve_with_management_events(
+            config,
+            &started.disabled_modules,
+            ready,
+            events.clone(),
+        );
         let restarted = restart.clone();
         let management = async {
             let Ok(ready) = waiting.await else {
@@ -462,12 +467,26 @@ impl ManagementService {
         let router =
             fg_admin::update::mount_cached_state(router, update_cache, env!("CARGO_PKG_VERSION"));
         let router = match ready.web_observations {
-            Some(observations) => router.route(
-                Method::GET,
-                "/api/webservice/stats",
-                "Read site traffic statistics",
-                move |uri: axum::http::Uri| async move { observations.stats(uri) },
-            ),
+            Some(observations) => {
+                let metrics = observations.clone();
+                router
+                    .route(
+                        Method::GET,
+                        "/api/webservice/stats",
+                        "Read site traffic statistics",
+                        move |uri: axum::http::Uri| async move { observations.stats(uri) },
+                    )
+                    .modeled_route(
+                        Method::GET,
+                        "/api/webservice/metrics",
+                        "Export site traffic metrics",
+                        fg_admin::RouteModels::default().stream(
+                            fg_admin::StreamPolicy::ReadOnlySafe,
+                            &["text/plain; version=0.0.4; charset=utf-8"],
+                        ),
+                        move || async move { metrics.metrics() },
+                    )
+            }
             None => router,
         };
         let settings_snapshot = started.clone();

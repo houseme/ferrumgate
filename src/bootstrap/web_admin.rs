@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     Json,
@@ -9,13 +12,20 @@ use axum::{
 use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
 use fg_config::{ConfigStore, Loaded};
 use fg_gateway::web::{
-    FileConfig, Listener,
+    FileConfig, Listener, Settings, Site,
+    model::AuthUserSite,
     routes::{self, BatchEnable, Enable, Keys},
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
+
+mod panel_admin;
 
 const CONFIG: &str = "webservice";
 const ACTIVATION: &str = "x-ferrumgate-activation";
+const SETTINGS: &str = "/api/webservice/settings";
+const SITES: &str = "/api/webservice/listeners/{key}/sites";
+const MAX_BATCH_SITES: usize = 200;
 
 struct WebAdmin {
     store: Arc<ConfigStore>,
@@ -27,6 +37,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
         store,
         workers: Arc::new(Semaphore::new(4)),
     });
+    let router = panel_admin::mount(router, state.clone());
     router
         .route(
             Method::GET,
@@ -135,25 +146,235 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 }
             },
         )
+        .route(Method::GET, SITES, "List the sites on a Web listener", {
+            let state = state.clone();
+            move |Path(key): Path<String>| async move {
+                let file = read_config(state)
+                    .await
+                    .map_err(IntoResponse::into_response)?;
+                let sites = routes::sites(&file, &key).map_err(candidate_error)?;
+                Ok::<_, Response>(Json(site_summaries(sites)))
+            }
+        })
+        .route(Method::PUT, SITES, "Replace the sites on a Web listener", {
+            let state = state.clone();
+            move |Path(key): Path<String>, ApiJson(sites): ApiJson<Vec<Site>>| {
+                change_config(state, move |file| {
+                    let ((), changed) = routes::replace_sites(file, &key, sites)?;
+                    Ok((Json(site_summaries(routes::sites(file, &key)?)), changed))
+                })
+            }
+        })
         .route(
-            Method::GET,
-            "/api/webservice/settings",
-            "Get Web settings",
-            move || async move {
-                let mut settings = read_config(state).await?.settings;
-                let mask = |secret: &mut String| {
-                    if !secret.is_empty() {
-                        *secret = SECRET_MASK.to_owned();
-                    }
-                };
-                mask(&mut settings.auth_secret);
-                for user in &mut settings.auth_users {
-                    mask(&mut user.password);
-                    mask(&mut user.totp_secret);
+            Method::POST,
+            "/api/webservice/sites/batch",
+            "Set the display group for multiple sites",
+            {
+                let state = state.clone();
+                move |ApiJson(batch): ApiJson<SiteBatch>| {
+                    edit_config(state, false, move |file| group_sites(file, batch))
                 }
-                Ok::<_, ApiError>(Json(settings))
             },
         )
+        .route(Method::GET, SETTINGS, "Get Web settings", {
+            let state = state.clone();
+            move || async move {
+                let settings = read_config(state).await?.settings;
+                Ok::<_, ApiError>(Json(settings_view(settings)))
+            }
+        })
+        .route(Method::PUT, SETTINGS, "Update Web settings", {
+            move |ApiJson(update): ApiJson<SettingsUpdate>| {
+                change_config(state, move |file| update_settings(file, update))
+            }
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum SiteBatch {
+    SetOptions {
+        sites: Vec<SiteReference>,
+        options: SiteGroup,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteReference {
+    listener: String,
+    site: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SiteGroup {
+    group: String,
+}
+
+#[derive(Serialize)]
+struct SiteBatchCounts {
+    changed: usize,
+    unchanged: usize,
+}
+
+fn group_sites(file: &mut FileConfig, batch: SiteBatch) -> routes::Change<Json<SiteBatchCounts>> {
+    let SiteBatch::SetOptions { sites, options } = batch;
+    let invalid = |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
+    if sites.is_empty() || sites.len() > MAX_BATCH_SITES {
+        return Err(invalid(
+            "batch must contain between 1 and 200 site references",
+        ));
+    }
+    let group = options.group.trim();
+    if group.chars().count() > 64 {
+        return Err(invalid("group name must have at most 64 characters"));
+    }
+    let mut requested = HashMap::new();
+    for reference in &sites {
+        if reference.listener.trim().is_empty() || reference.site.trim().is_empty() {
+            return Err(invalid("listener and site keys must not be empty"));
+        }
+        let keys: &mut HashMap<&str, Option<(usize, usize)>> =
+            requested.entry(reference.listener.as_str()).or_default();
+        if keys.insert(reference.site.as_str(), None).is_some() {
+            return Err(invalid("batch contains a duplicate site reference"));
+        }
+    }
+    let ambiguous = || routes::Failure::Api(StatusCode::CONFLICT, "ambiguous site reference");
+    let mut listeners = HashSet::with_capacity(requested.len());
+    for (l, listener) in file.listeners.iter().enumerate() {
+        let Some(keys) = requested.get_mut(listener.key.as_str()) else {
+            continue;
+        };
+        if !listeners.insert(listener.key.as_str()) {
+            return Err(ambiguous());
+        }
+        for (s, site) in listener.sites.iter().enumerate() {
+            if let Some(index) = keys.get_mut(site.key.as_str())
+                && index.replace((l, s)).is_some()
+            {
+                return Err(ambiguous());
+            }
+        }
+    }
+    let indices = requested
+        .into_values()
+        .flat_map(HashMap::into_values)
+        .collect::<Option<Vec<_>>>()
+        .ok_or(routes::Failure::Api(
+            StatusCode::NOT_FOUND,
+            "site reference does not exist",
+        ))?;
+
+    let mut changed = 0;
+    for (listener, site) in indices {
+        let site = &mut file.listeners[listener].sites[site];
+        if site.group != group {
+            site.group.clear();
+            site.group.push_str(group);
+            changed += 1;
+        }
+    }
+    Ok((
+        Json(SiteBatchCounts {
+            changed,
+            unchanged: sites.len() - changed,
+        }),
+        changed != 0,
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsUpdate {
+    enable: Option<bool>,
+    stats_enabled: Option<bool>,
+    response_header_timeout_ms: Option<u64>,
+    auth_secret: Option<String>,
+    auth_users: Option<Vec<AuthUserSite>>,
+    sso_domains: Option<Vec<String>>,
+    auto_ban_seconds: Option<u32>,
+}
+
+fn update_settings(
+    file: &mut FileConfig,
+    update: SettingsUpdate,
+) -> routes::Change<Json<Settings>> {
+    let settings = &mut file.settings;
+    let mut view = settings_view(settings.clone());
+    // The current redacted view can be submitted verbatim. Shared auth
+    // users, session keys and policies are managed with the auth config.
+    if update
+        .auth_secret
+        .is_some_and(|value| value != view.auth_secret)
+        || update
+            .auth_users
+            .is_some_and(|value| value != view.auth_users)
+        || update
+            .sso_domains
+            .is_some_and(|value| value != view.sso_domains)
+        || update
+            .auto_ban_seconds
+            .is_some_and(|value| value != view.auto_ban_seconds)
+    {
+        return Err(routes::Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "authentication settings must be managed separately",
+        ));
+    }
+    view.enable = update.enable.unwrap_or(settings.enable);
+    view.stats_enabled = update.stats_enabled.unwrap_or(settings.stats_enabled);
+    view.response_header_timeout_ms = update
+        .response_header_timeout_ms
+        .unwrap_or(settings.response_header_timeout_ms);
+
+    let changed = view.enable != settings.enable
+        || view.stats_enabled != settings.stats_enabled
+        || view.response_header_timeout_ms != settings.response_header_timeout_ms;
+    settings.enable = view.enable;
+    settings.stats_enabled = view.stats_enabled;
+    settings.response_header_timeout_ms = view.response_header_timeout_ms;
+    Ok((Json(view), changed))
+}
+
+fn settings_view(mut settings: Settings) -> Settings {
+    let mask = |secret: &mut String| {
+        if !secret.is_empty() {
+            *secret = SECRET_MASK.to_owned();
+        }
+    };
+    mask(&mut settings.auth_secret);
+    for user in &mut settings.auth_users {
+        mask(&mut user.password);
+        mask(&mut user.totp_secret);
+    }
+    settings
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SiteSummary {
+    key: String,
+    name: String,
+    enable: bool,
+    group: String,
+    domains: Vec<String>,
+    site_type: String,
+}
+
+fn site_summaries(sites: &[Site]) -> Vec<SiteSummary> {
+    sites
+        .iter()
+        .map(|site| SiteSummary {
+            key: site.key.clone(),
+            name: site.name.clone(),
+            enable: site.enable,
+            group: site.group.clone(),
+            domains: site.domains.clone(),
+            site_type: site.site_type.clone(),
+        })
+        .collect()
 }
 
 async fn read_config(state: Arc<WebAdmin>) -> Result<FileConfig, ApiError> {
@@ -196,33 +417,59 @@ async fn change_config<T>(
 where
     T: IntoResponse + Send + 'static,
 {
+    edit_config(state, true, apply).await
+}
+
+async fn edit_config<T>(
+    state: Arc<WebAdmin>,
+    changes_runtime: bool,
+    apply: impl FnOnce(&mut FileConfig) -> routes::Change<T> + Send + 'static,
+) -> Response
+where
+    T: IntoResponse + Send + 'static,
+{
     let Ok(permit) = state.workers.clone().try_acquire_owned() else {
         return busy().into_response();
     };
     let read_store = state.store.clone();
     let prepared = tokio::task::spawn_blocking(move || {
-        let raw = read_store
-            .load_raw(CONFIG)
-            .map_err(|_| internal().into_response())?;
+        let failed = || {
+            let error = internal();
+            routes::Failure::Api(error.status, error.message)
+        };
+        let raw = read_store.load_raw(CONFIG).map_err(|_| failed())?;
         let mut config = raw
             .as_deref()
             .map(serde_json::from_slice::<FileConfig>)
             .transpose()
-            .map_err(|_| internal().into_response())?
+            .map_err(|_| failed())?
             .unwrap_or_default();
-        let (value, changed) = apply(&mut config).map_err(candidate_error)?;
-        Ok::<_, Response>((raw, config, value, changed, permit))
+        let restart_settings = |config: &FileConfig| {
+            (
+                config.settings.enable,
+                config.settings.stats_enabled,
+                config.settings.response_header_timeout_ms,
+            )
+        };
+        let previous = restart_settings(&config);
+        let (value, changed) = apply(&mut config)?;
+        let activation = if restart_settings(&config) == previous {
+            "reload-or-restart"
+        } else {
+            "restart"
+        };
+        Ok::<_, routes::Failure>((raw, config, value, changed, activation, permit))
     })
     .await;
-    let (raw, config, value, changed, permit) = match prepared {
+    let (raw, config, value, changed, activation, permit) = match prepared {
         Ok(Ok(prepared)) => prepared,
-        Ok(Err(response)) => return response,
+        Ok(Err(error)) => return candidate_error(error),
         Err(_) => return internal().into_response(),
     };
     if !changed {
         return value.into_response();
     }
-    if let Err(error) = routes::check_candidate(&config).await {
+    if changes_runtime && let Err(error) = routes::check_candidate(&config).await {
         return candidate_error(error);
     }
     let saved = tokio::task::spawn_blocking(move || {
@@ -235,10 +482,10 @@ where
     match saved {
         Ok(Ok(Some(saved))) => {
             let mut response = value.into_response();
-            if saved.changed {
+            if changes_runtime && saved.changed {
                 response
                     .headers_mut()
-                    .insert(ACTIVATION, HeaderValue::from_static("reload-or-restart"));
+                    .insert(ACTIVATION, HeaderValue::from_static(activation));
             }
             response
         }
@@ -280,6 +527,28 @@ fn internal() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_sites_rejects_ambiguous_stored_keys_without_changing_groups() -> anyhow::Result<()> {
+        let mut file: FileConfig = serde_json::from_value(serde_json::json!({
+            "listeners": [{"key":"edge", "sites":[
+                {"key":"home", "group":"old"},
+                {"key":"home", "group":"another"}
+            ]}]
+        }))?;
+        let before = file.clone();
+        let batch: SiteBatch = serde_json::from_value(serde_json::json!({
+            "action":"setOptions",
+            "sites":[{"listener":"edge","site":"home"}],
+            "options":{"group":"new"}
+        }))?;
+        assert!(matches!(
+            group_sites(&mut file, batch),
+            Err(routes::Failure::Api(StatusCode::CONFLICT, _))
+        ));
+        assert_eq!(file, before);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn concurrent_web_save_preserves_newer_configuration() -> anyhow::Result<()> {

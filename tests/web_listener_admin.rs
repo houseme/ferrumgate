@@ -18,11 +18,17 @@ use tokio::{
 #[allow(dead_code)]
 #[path = "gateway/common.rs"]
 mod common;
+#[path = "web_listener_admin/site_batch.rs"]
+mod site_batch;
+
+#[path = "web_listener_admin/panel.rs"]
+mod panel;
 
 use common::{DEADLINE, TestBody, connect, free_tcp_ports, full, get, http_client, request, send};
 
 const LISTENERS: &str = "/api/webservice/listeners";
 const SETTINGS: &str = "/api/webservice/settings";
+const SITES: &str = "/api/webservice/listeners/edge/sites";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const STATS: &str = "/api/webservice/stats";
 
@@ -93,6 +99,118 @@ async fn start(
     })
     .await??;
     Ok((child, lines, address))
+}
+
+#[tokio::test]
+async fn site_access_log_is_opt_in_and_records_only_response_metadata() -> Result<()> {
+    const ACCESS_LOG: &str = "/api/webservice/logs?source=web%3A%3Aaccess";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    let mut config = json!({
+        "settings": {"enable": true},
+        "listeners": [{
+            "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": port,
+            "sites": [
+                {"key": "logged", "domains": ["logged.test"], "siteType": "text",
+                 "textBody": "logged", "textStatusCode": 410, "accessLog": true},
+                {"key": "ordinary", "domains": ["ordinary.test"], "siteType": "text",
+                 "textBody": "ordinary"},
+            ],
+        }],
+    });
+    store.save("webservice", &config)?;
+    let (child, mut lines, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let mut web = http_client(connect(([127, 0, 0, 1], port).into()).await?).await?;
+    let mut visit = request(
+        Method::GET,
+        "/fixture-private-path?ticket=fixture-query",
+        "logged.test",
+        full(""),
+    );
+    for (name, value) in [
+        (header::AUTHORIZATION, "Bearer fixture-credential"),
+        (header::COOKIE, "fixture=session"),
+        (header::REFERER, "https://fixture-referrer.test/"),
+        (header::USER_AGENT, "fixture-agent"),
+        ("x-forwarded-for".parse()?, "192.0.2.8"),
+    ] {
+        visit.headers_mut().insert(name, value.parse()?);
+    }
+    let response = send(&mut web, visit).await?;
+    assert_eq!(response.status(), StatusCode::GONE);
+    response.into_body().collect().await?;
+    assert_eq!(get(&mut web, "ordinary.test", "/").await?.0, 200);
+
+    let (status, _, _) = api(&mut admin, Method::GET, ACCESS_LOG, None, Value::Null).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, entries) = api(
+        &mut admin,
+        Method::GET,
+        ACCESS_LOG,
+        Some(&read),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let rows = entries.as_array().context("access log entries")?;
+    assert_eq!(rows.len(), 1, "{entries}");
+    assert_eq!(rows[0]["source"], "web::access");
+    assert_eq!(
+        rows[0]["fields"],
+        json!({"listener": "edge", "site": "logged", "status": "410"})
+    );
+    assert!(
+        rows[0]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("site access response headers in "))
+    );
+    let serialized = entries.to_string();
+    for private in [
+        "logged.test",
+        "fixture-",
+        "fixture=session",
+        "192.0.2.8",
+        "127.0.0.1",
+    ] {
+        assert!(!serialized.contains(private), "{entries}");
+    }
+
+    config["listeners"][0]["sites"][0]["accessLog"] = false.into();
+    store.save("webservice", &config)?;
+    let pid = child.id().context("fgate process ID")?;
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("configuration reloaded") {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        anyhow::bail!("gateway stopped while reloading")
+    })
+    .await??;
+    assert_eq!(get(&mut web, "logged.test", "/").await?.0, 410);
+    let (status, _, after) = api(
+        &mut admin,
+        Method::GET,
+        ACCESS_LOG,
+        Some(&read),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(entries, after);
+    Ok(())
 }
 
 #[tokio::test]
@@ -251,7 +369,245 @@ async fn web_listener_admin_checks_permissions_persists_and_serves_after_reload(
 }
 
 #[tokio::test]
+async fn web_settings_update_preserves_auth_and_applies_on_restart() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    let origin = common::Origin::spawn(|stream| async move {
+        common::serve_http(stream, |request| async move {
+            if request.uri().path() == "/slow" {
+                return std::future::pending().await;
+            }
+            hyper::Response::new(full("ready"))
+        })
+        .await
+    })
+    .await?;
+    let initial = json!({
+        "settings": {
+            "enable": true,
+            "authSecret": "fixture-web-secret",
+            "authUsers": [{
+                "id": "fixture", "name": "fixture", "password": "fixture-password",
+                "totpSecret": "fixture-totp", "groups":["staff"]
+            }],
+            "ssoDomains": ["example.test"],
+            "autoBanSeconds": 900
+        },
+        "listeners": [{
+            "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": port,
+            "sites": [{
+                "key": "base", "domains": ["base.test"], "siteType": "proxy",
+                "targets": [format!("http://{}", origin.addr)]
+            }]
+        }]
+    });
+    store.save("webservice", &initial)?;
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let listen = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut web = http_client(connect(listen).await?).await?;
+    assert_eq!(get(&mut web, "base.test", "/").await?.0, 200);
+
+    let original = store.load_raw("webservice")?.context("original file")?;
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(read.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, _, _) = api(
+            &mut admin,
+            Method::PUT,
+            SETTINGS,
+            token,
+            json!({"statsEnabled": true}),
+        )
+        .await?;
+        assert_eq!(status, expected);
+    }
+    for invalid in [
+        json!({"authSecret": "changed"}),
+        json!({"authUsers": []}),
+        json!({"responseHeaderTimeoutMs": 0}),
+        json!({"responseHeaderTimeoutMs": 300001}),
+    ] {
+        let (status, _, _) = api(&mut admin, Method::PUT, SETTINGS, Some(&write), invalid).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(original.as_slice())
+    );
+    assert!(store.versions("webservice")?.is_empty());
+
+    let (status, _, mut settings) =
+        api(&mut admin, Method::GET, SETTINGS, Some(&write), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    settings["statsEnabled"] = true.into();
+    settings["responseHeaderTimeoutMs"] = 50.into();
+    let send_update = |settings: &Value| -> Result<_> {
+        let mut req = request(
+            Method::PUT,
+            SETTINGS,
+            "localhost",
+            full(settings.to_string()),
+        );
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse()?);
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {write}").parse()?);
+        Ok(req)
+    };
+
+    let response = send(&mut admin, send_update(&settings)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[ACTIVATION], "restart");
+    let returned: Value =
+        serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(returned, settings);
+    let versions = store.versions("webservice")?;
+    assert_eq!(versions.len(), 1);
+    assert_eq!(store.read_version("webservice", &versions[0].id)?, original);
+
+    let response = send(&mut admin, send_update(&settings)?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key(ACTIVATION));
+    response.into_body().collect().await?;
+    assert_eq!(store.versions("webservice")?.len(), 1);
+    let stored: Value =
+        serde_json::from_slice(&store.load_raw("webservice")?.context("saved file")?)?;
+    for key in ["enable", "authSecret", "ssoDomains", "autoBanSeconds"] {
+        assert_eq!(stored["settings"][key], initial["settings"][key]);
+    }
+    for key in ["id", "name", "password", "totpSecret", "groups"] {
+        assert_eq!(
+            stored["settings"]["authUsers"][0][key],
+            initial["settings"]["authUsers"][0][key]
+        );
+    }
+    assert_eq!(stored["listeners"][0]["sites"][0]["key"], "base");
+    assert_eq!(get(&mut web, "base.test", "/").await?.0, 200);
+    drop(web);
+    drop(admin);
+    child.kill().await?;
+
+    let (_child, _lines, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let (_, _, openapi) = api(
+        &mut admin,
+        Method::GET,
+        "/api/openapi.json",
+        Some(&read),
+        Value::Null,
+    )
+    .await?;
+    assert!(openapi["paths"][STATS]["get"].is_object());
+    let mut web = http_client(connect(listen).await?).await?;
+    assert_eq!(get(&mut web, "base.test", "/slow").await?.0, 504);
+    Ok(())
+}
+
+#[tokio::test]
+async fn site_admin_replaces_atomically_and_reloads_the_live_listener() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    let site = json!({
+        "key": "base", "domains": ["base.test"], "siteType": "text", "textBody": "before",
+        "users": ["fixture:legacy-fixture-password"]
+    });
+    let mut replacement = site.clone();
+    replacement.as_object_mut().context("site")?.remove("users");
+    replacement["textBody"] = "updated".into();
+    let original = json!({
+        "settings": {"enable": true},
+        "listeners": [{
+            "key": "edge", "name": "Retain this listener", "enable": true,
+            "listenIp": "127.0.0.1", "port": port, "sites": [site.clone()]
+        }]
+    });
+    store.save("webservice", &original)?;
+    let old = store.load_raw("webservice")?;
+    let (child, mut lines, admin_address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(admin_address).await?).await?;
+    let mut web = http_client(connect(([127, 0, 0, 1], port).into()).await?).await?;
+
+    let (status, _, sites) = api(&mut admin, Method::GET, SITES, Some(&read), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        sites,
+        json!([{
+            "key": "base", "name": "", "enable": true, "group": "", "domains": ["base.test"],
+            "siteType": "text"
+        }])
+    );
+    for (access, body, expected) in [
+        (&read, json!([replacement.clone()]), StatusCode::FORBIDDEN),
+        (&write, json!([site]), StatusCode::BAD_REQUEST),
+        (
+            &write,
+            json!([{"siteType": "proxy", "domains": ["other.test"]}]),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, activation, error) =
+            api(&mut admin, Method::PUT, SITES, Some(access), body).await?;
+        assert_eq!(status, expected);
+        assert!(!activation);
+        assert!(!error.to_string().contains("legacy-fixture-password"));
+        assert_eq!(store.load_raw("webservice")?, old);
+    }
+    let body = json!([replacement]);
+    let (status, activation, response) =
+        api(&mut admin, Method::PUT, SITES, Some(&write), body.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activation);
+    assert_eq!(response, sites);
+    let saved: Value =
+        serde_json::from_slice(&store.load_raw("webservice")?.context("saved sites")?)?;
+    assert_eq!(saved["listeners"][0]["name"], "Retain this listener");
+    assert_eq!(
+        saved["listeners"][0]["sites"][0]["users"],
+        original["listeners"][0]["sites"][0]["users"]
+    );
+    assert_eq!(store.versions("webservice")?.len(), 1);
+    let (status, activation, _) = api(&mut admin, Method::PUT, SITES, Some(&write), body).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activation);
+    assert_eq!(store.versions("webservice")?.len(), 1);
+
+    assert_eq!(get(&mut web, "base.test", "/").await?.1, "before");
+    let pid = child.id().context("fgate pid")?;
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("configuration reloaded") {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        anyhow::bail!("gateway stopped while reloading")
+    })
+    .await??;
+    assert_eq!(get(&mut web, "base.test", "/").await?.1, "updated");
+    Ok(())
+}
+
+#[tokio::test]
 async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()> {
+    const METRICS: &str = "/api/webservice/metrics";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     let tokens = TokenManager::open(
@@ -277,8 +633,16 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
     let port = free_tcp_ports(1)?[0];
     let origin = common::Origin::spawn(|stream| {
         common::serve_http(stream, |request| async move {
+            if request.uri().path() == "/stream" {
+                return hyper::Response::new(common::frames([
+                    hyper::body::Frame::data(Bytes::from(vec![b'x'; 32 * 1024])),
+                    hyper::body::Frame::data(Bytes::from_static(b"tail")),
+                ]));
+            }
             let status = if request.uri().path() == "/missing" {
                 StatusCode::NOT_FOUND
+            } else if request.uri().path() == "/error" {
+                StatusCode::BAD_GATEWAY
             } else {
                 StatusCode::OK
             };
@@ -313,6 +677,7 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
     assert_eq!(status, StatusCode::OK);
     assert!(spec["paths"].is_object());
     assert!(spec["paths"].get(STATS).is_none());
+    assert!(spec["paths"].get(METRICS).is_none());
     drop(admin);
     child.kill().await?;
 
@@ -333,6 +698,18 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
         spec["paths"][STATS]["get"]["x-required-scope"],
         "webservice:read"
     );
+    assert_eq!(
+        spec["paths"][METRICS]["get"]["x-required-scope"],
+        "webservice:read"
+    );
+    let scrape = |token: Option<&str>| -> Result<_> {
+        let mut req = request(Method::GET, METRICS, "localhost", full(""));
+        if let Some(token) = token {
+            req.headers_mut()
+                .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        }
+        Ok(req)
+    };
     let path = format!("{STATS}?listener=edge&site=site&range=6h");
     for (token, expected) in [
         (None, StatusCode::UNAUTHORIZED),
@@ -344,6 +721,9 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
                 .0,
             expected
         );
+        let denied = send(&mut admin, scrape(token)?).await?;
+        assert_eq!(denied.status(), expected);
+        denied.into_body().collect().await?;
     }
     assert_eq!(
         api(&mut admin, Method::GET, STATS, Some(&read), Value::Null)
@@ -361,14 +741,45 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
         404
     );
     assert_eq!(get(&mut web, "unmatched.test", "/").await?.0, 404);
+    assert_eq!(get(&mut web, "one.test", "/error").await?.0, 502);
+    assert_eq!(
+        get(&mut web, "alias.test", "/stream").await?.1.len(),
+        32 * 1024 + 4
+    );
+    let head = send(&mut web, request(Method::HEAD, "/", "one.test", full(""))).await?;
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "7");
+    assert!(head.into_body().collect().await?.to_bytes().is_empty());
     let (status, _, stats) = api(&mut admin, Method::GET, &path, Some(&read), Value::Null).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(stats["range"], "6h");
-    assert_eq!(stats["summary"]["requests"], 2);
+    assert_eq!(stats["summary"]["requests"], 5);
+    let bytes_out = 32 * 1024 + 4 + 3 * 7;
+    assert_eq!(stats["summary"]["bytesOut"], bytes_out);
     assert_eq!(stats["summary"]["errors4xx"], 1);
     assert!(stats["summary"]["overallP95Ms"].is_number());
     assert_eq!(stats["summary"]["topIps"], json!([]));
     assert!(!stats.to_string().contains("secret-probe"));
+    let response = send(&mut admin, scrape(Some(&read))?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let metrics = response.into_body().collect().await?.to_bytes();
+    let text = std::str::from_utf8(&metrics)?;
+    for (name, value) in [
+        ("requests_total", 5),
+        ("errors_total", 1),
+        ("response_bytes_total", bytes_out),
+        ("request_duration_seconds_count", 5),
+    ] {
+        assert!(text.lines().any(|line| line
+            == format!("ferrumgate_site_{name}{{listener=\"edge\",site=\"site\"}} {value}")));
+    }
+    assert!(text.contains("class=\"5xx\",listener=\"edge\",site=\"site\"} 1"));
+    assert!(!text.contains("secret-probe"));
+    assert!(!text.contains("ferrumgate_upstream_"));
 
     let pid = child.id().context("fgate pid")?;
     assert!(
@@ -388,6 +799,12 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
     })
     .await??;
     let (_, _, stats) = api(&mut admin, Method::GET, &path, Some(&read), Value::Null).await?;
-    assert_eq!(stats["summary"]["requests"], 2);
+    assert_eq!(stats["summary"]["requests"], 5);
+    assert_eq!(stats["summary"]["bytesOut"], bytes_out);
+    let after_reload = send(&mut admin, scrape(Some(&read))?).await?;
+    assert_eq!(
+        after_reload.into_body().collect().await?.to_bytes(),
+        metrics
+    );
     Ok(())
 }

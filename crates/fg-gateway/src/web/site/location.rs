@@ -17,6 +17,73 @@
 //!   in production, `None` from [`strip_prefix`] here.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
+
+use hyper::header::HeaderValue;
+
+use crate::web::{
+    model::LocationSite,
+    proxy::headers::{HeaderEdit, parse_edits},
+};
+
+pub(crate) const MAX_LOCATIONS: usize = 32;
+pub(crate) const MAX_LOCATION_BACKENDS: usize = 128;
+
+pub(crate) fn validate_prefixes(locations: &[LocationSite]) -> Result<(), (String, &'static str)> {
+    if locations.len() > MAX_LOCATIONS {
+        return Err(("locations".into(), "a site supports at most 32 locations"));
+    }
+    if locations
+        .iter()
+        .map(|location| location.targets.len())
+        .sum::<usize>()
+        > MAX_LOCATION_BACKENDS
+    {
+        return Err((
+            "locations".into(),
+            "a site supports at most 128 location backends",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(locations.len());
+    for (index, location) in locations.iter().enumerate() {
+        let Some(key) = prefix_key(&location.prefix) else {
+            return Err((
+                format!("locations[{index}].prefix"),
+                "expected a canonical absolute path",
+            ));
+        };
+        if !seen.insert(key) {
+            return Err((
+                format!("locations[{index}].prefix"),
+                "duplicate location prefix",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn request_header_edits(lines: &[String]) -> Result<Vec<HeaderEdit>, String> {
+    let edits = parse_edits(lines).map_err(|error| error.to_string())?;
+    for edit in &edits {
+        if matches!(
+            edit.name.as_str(),
+            "connection"
+                | "content-length"
+                | "keep-alive"
+                | "proxy-connection"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+        ) || HeaderValue::from_str(&edit.value).is_err()
+        {
+            return Err(format!("invalid location header {}", edit.name));
+        }
+    }
+    Ok(edits)
+}
 
 /// A path-prefix routing rule.
 #[derive(Clone, Debug)]
@@ -71,6 +138,30 @@ pub fn clean_path(path: &str) -> Cow<'_, str> {
         return Cow::Borrowed(path);
     }
     Cow::Owned(resolve(path).path)
+}
+
+/// Validates a configured prefix, returning the canonical match key.
+pub(crate) fn prefix_key(prefix: &str) -> Option<&str> {
+    if !prefix.starts_with('/')
+        || prefix.contains("//")
+        || prefix.len() > 1024
+        || prefix.contains(['?', '#', '\\'])
+        || prefix.bytes().any(|byte| !byte.is_ascii_graphic())
+        || prefix.parse::<hyper::http::uri::PathAndQuery>().is_err()
+    {
+        return None;
+    }
+    let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
+    let key = if trimmed.is_empty() { "/" } else { trimmed };
+    is_canonical(key).then_some(key)
+}
+
+pub(crate) fn clean_for_routing(path: &str) -> Option<Cow<'_, str>> {
+    if is_canonical(path) {
+        return Some(Cow::Borrowed(path));
+    }
+    let resolved = resolve(path);
+    (!resolved.escaped).then_some(Cow::Owned(resolved.path))
 }
 
 /// Strips a prefix at a path-segment boundary; preserves a trailing slash.
@@ -181,9 +272,7 @@ fn is_canonical(path: &str) -> bool {
     if body.is_empty() {
         return true; // "/"
     }
-    if body.ends_with('/') {
-        return false; // a trailing slash is canonical only on the root
-    }
+    let body = body.strip_suffix('/').unwrap_or(body);
     body.split('/')
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
@@ -191,7 +280,7 @@ fn is_canonical(path: &str) -> bool {
 /// Number of leading bytes of `cleaned` covered by `prefix`, when the
 /// prefix matches at a segment boundary. A trailing `/` on the prefix is
 /// not significant; the root prefix matches every path and strips nothing.
-fn prefix_match_len(cleaned: &str, prefix: &str) -> Option<usize> {
+pub(crate) fn prefix_match_len(cleaned: &str, prefix: &str) -> Option<usize> {
     let prefix = prefix.trim_end_matches('/');
     if prefix.is_empty() {
         return Some(0);
@@ -212,6 +301,29 @@ fn matches_prefix(cleaned: &str, prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn location_config_rejects_noncanonical_and_duplicate_prefixes() {
+        for invalid in ["api", "/api?tab=1", "/api//", "/api/./docs"] {
+            let input = [LocationSite {
+                prefix: invalid.into(),
+                ..LocationSite::default()
+            }];
+            assert_eq!(
+                validate_prefixes(&input).unwrap_err().0,
+                "locations[0].prefix"
+            );
+        }
+        let duplicate = ["/api", "/api/"].map(|prefix| LocationSite {
+            prefix: prefix.into(),
+            ..LocationSite::default()
+        });
+        assert_eq!(
+            validate_prefixes(&duplicate).unwrap_err().0,
+            "locations[1].prefix"
+        );
+        assert_eq!(prefix_key("/"), Some("/"));
+    }
 
     fn rule(prefix: &str) -> LocationRule {
         LocationRule {

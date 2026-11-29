@@ -15,11 +15,48 @@ use std::{
     fmt::Write as _,
     net::{IpAddr, SocketAddr},
     sync::Arc,
+    time::Duration,
 };
 
+use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::recorder::DenyKind;
+
+/// Fields for the live response event come from compiled configuration.
+pub(crate) struct ResponseLog {
+    listener: String,
+    site: String,
+}
+
+impl ResponseLog {
+    pub(crate) fn compile(listener: &str, site: &str) -> Option<Self> {
+        [listener, site]
+            .iter()
+            .all(|key| {
+                (1..=64).contains(&key.len())
+                    && key.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                    })
+            })
+            .then(|| Self {
+                listener: listener.to_owned(),
+                site: site.to_owned(),
+            })
+    }
+
+    pub(crate) fn record(&self, status: StatusCode, elapsed: Duration) {
+        // This target feeds the existing bounded Web log buffer and disk queue.
+        tracing::info!(
+            target: "fg_gateway::web::access",
+            listener = self.listener.as_str(),
+            site = self.site.as_str(),
+            status = status.as_u16(),
+            "site access response headers in {} us",
+            elapsed.as_micros()
+        );
+    }
+}
 
 /// Maximum characters kept for the Referer header before truncation.
 pub const MAX_REFERER_CHARS: usize = 512;
@@ -230,6 +267,17 @@ pub fn build_entry(
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn live_response_log_requires_safe_bounded_configuration_keys() {
+        assert!(ResponseLog::compile("edge.prod", "site-test_1").is_some());
+        assert!(ResponseLog::compile("edge", &"a".repeat(64)).is_some());
+        for invalid in ["", "edge\nsite", "a:b", "a b", "界"] {
+            assert!(ResponseLog::compile(invalid, "site").is_none());
+            assert!(ResponseLog::compile("edge", invalid).is_none());
+        }
+        assert!(ResponseLog::compile("edge", &"a".repeat(65)).is_none());
+    }
 
     #[test]
     fn sanitize_strips_auth_query_only() {

@@ -45,7 +45,7 @@ pub enum TemplatePart {
 /// A redirect variable recognized by [`parse_target`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Var {
-    /// `{host}` — requested hostname, IPv6 brackets stripped.
+    /// `{host}` — requested hostname, IPv6 brackets preserved.
     Host,
     /// `{port}` — the listener port.
     Port,
@@ -139,6 +139,16 @@ pub fn expand(
     ctx: &RedirectContext,
     wildcard_capture: Option<&str>,
 ) -> String {
+    expand_with_path(template, ctx, wildcard_capture, true)
+}
+
+pub(crate) fn expand_with_path(
+    template: &[TemplatePart],
+    ctx: &RedirectContext,
+    wildcard_capture: Option<&str>,
+    keep_path: bool,
+) -> String {
+    const MAX_LOCATION_BYTES: usize = 16 * 1024;
     let uses_host_var = template.iter().any(|part| {
         matches!(
             part,
@@ -165,15 +175,81 @@ pub fn expand(
                 out.push_str(&resolve(var, ctx, wildcard));
             }
         }
+        if out.len() > MAX_LOCATION_BYTES {
+            return String::new();
+        }
     }
-    if !has_path_var {
-        out.push_str(ctx.path);
+    if keep_path {
+        let mut query = out.find('?');
+        if !has_path_var && !ctx.path.is_empty() {
+            let end = query.unwrap_or(out.len());
+            let path_end = out[..end].trim_end_matches('/').len();
+            out.replace_range(path_end..end, ctx.path);
+            if query.is_some() {
+                query = Some(path_end + ctx.path.len());
+            }
+        }
+        if !has_args_var && query.is_none() && !ctx.args.is_empty() {
+            out.push('?');
+            out.push_str(ctx.args);
+        }
     }
-    if !has_args_var && !ctx.args.is_empty() {
-        out.push('?');
-        out.push_str(ctx.args);
+    if out.len() > MAX_LOCATION_BYTES {
+        out.clear();
     }
     out
+}
+
+/// Compiles an HTTP redirect with an operator-specified scheme and safe
+/// variable positions. A path variable never supplies the URL authority.
+pub(crate) fn compile_http_template(target: &str) -> Option<Vec<TemplatePart>> {
+    let (scheme, path) = target.split_once("://")?;
+    if !matches!(scheme, "http" | "https") || target.len() > 2048 || target.contains('#') {
+        return None;
+    }
+    let (parts, unknown) = parse_parts(path);
+    if !unknown.is_empty() {
+        return None;
+    }
+    let mut in_authority = true;
+    for part in &parts {
+        match part {
+            TemplatePart::Literal(text) => {
+                if text.contains(['{', '}']) {
+                    return None;
+                }
+                in_authority &= !text.contains(['/', '?']);
+            }
+            TemplatePart::Var(Var::Stun { .. }) => return None,
+            TemplatePart::Var(Var::Path(true) | Var::Args(true)) => in_authority = false,
+            TemplatePart::Var(
+                Var::Path(false) | Var::PathPart | Var::PathPartN(_) | Var::Args(false),
+            ) if in_authority => return None,
+            TemplatePart::Var(_) => {}
+        }
+    }
+    let mut sample = format!("{scheme}://");
+    for part in &parts {
+        sample.push_str(match part {
+            TemplatePart::Literal(text) => text,
+            TemplatePart::Var(var) => sample_value(var),
+        });
+    }
+    parse_http_location(&sample)?;
+    let mut full = Vec::with_capacity(parts.len() + 1);
+    full.push(TemplatePart::Literal(format!("{scheme}://")));
+    full.extend(parts);
+    Some(full)
+}
+
+pub(crate) fn parse_http_location(location: &str) -> Option<hyper::Uri> {
+    if location.contains('#') {
+        return None;
+    }
+    location.parse::<hyper::Uri>().ok().filter(|uri| {
+        matches!(uri.scheme_str(), Some("http" | "https"))
+            && uri.authority().is_some_and(crate::config::valid_authority)
+    })
 }
 
 /// Validates a redirect target at save time: every variable is replaced by a
@@ -300,7 +376,7 @@ fn parse_stun(name: &str) -> Option<Var> {
 /// Resolves one variable to its string value.
 fn resolve(var: &Var, ctx: &RedirectContext, wildcard: &str) -> String {
     match var {
-        Var::Host => strip_host_brackets(ctx.host).to_string(),
+        Var::Host => ctx.host.to_string(),
         Var::Port => ctx.port.to_string(),
         Var::HostAndPort => format!("{}:{}", ctx.host, ctx.port),
         Var::Path(with_slash) => {
@@ -342,7 +418,7 @@ fn nth_part(s: &str, sep: char, n: u8) -> Option<String> {
 /// redirect target.
 fn host_is_safe(host: &str) -> bool {
     host.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'[' | b']'))
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
 }
 
 fn strip_host_brackets(host: &str) -> &str {
@@ -478,11 +554,11 @@ mod tests {
             expand(&parts_of("https://{hostAndPort}/{path}"), &ctx, None),
             "https://example.com:8080/foo/bar?a=1&b=2"
         );
-        // IPv6: brackets stripped from {host}, kept in {hostAndPort}.
+        // IPv6 brackets keep hostname expansions valid as URL authorities.
         let v6 = make_ctx("[2001:db8::1]", 8443, "", "");
         assert_eq!(
             expand(&parts_of("https://{host}/{hostAndPort}"), &v6, None),
-            "https://2001:db8::1/[2001:db8::1]:8443"
+            "https://[2001:db8::1]/[2001:db8::1]:8443"
         );
     }
 
@@ -626,7 +702,7 @@ mod tests {
         // (upstream rule: the other half is appended as usual).
         assert_eq!(
             expand(&parts_of("https://{host}?{args}"), &ctx, None),
-            "https://example.com?a=1&b=2/foo"
+            "https://example.com/foo?a=1&b=2"
         );
         // Both present → nothing appended.
         assert_eq!(

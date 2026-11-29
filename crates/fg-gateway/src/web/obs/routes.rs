@@ -384,20 +384,11 @@ fn handle_visitors_detail(hub: Arc<ObsHub>, uri: Uri) -> Response {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 struct DeleteVisitorsRequest {
     ips: Vec<String>,
     clear_all: bool,
-}
-
-impl Default for DeleteVisitorsRequest {
-    fn default() -> Self {
-        Self {
-            ips: Vec::new(),
-            clear_all: false,
-        }
-    }
 }
 
 fn handle_visitors_delete(hub: Arc<ObsHub>, body: Bytes) -> Response {
@@ -436,7 +427,14 @@ fn handle_visitors_settings_put(hub: Arc<ObsHub>, body: Bytes) -> Response {
 }
 
 fn handle_metrics(hub: Arc<ObsHub>) -> Response {
-    let text = hub.render_metrics();
+    metrics_response(hub.render_metrics())
+}
+
+pub(crate) fn handle_passive_metrics(hub: &ObsHub) -> Response {
+    metrics_response(hub.render_passive_metrics())
+}
+
+fn metrics_response(text: String) -> Response {
     let mut resp = (StatusCode::OK, text).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
