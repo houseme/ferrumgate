@@ -8,6 +8,7 @@
 pub mod catalog;
 pub mod format;
 pub mod lang;
+mod tiers;
 
 pub use lang::{ALL, BUILT, SOURCE};
 

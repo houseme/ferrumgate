@@ -45,3 +45,20 @@ pub fn lookup(language: &str, key: &str) -> Option<&'static str> {
     let value = table(language)?.get(key)?;
     (!value.is_empty()).then_some(value.as_str())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_catalogs_match_the_advertised_tier() {
+        let expected = crate::BUILT
+            .iter()
+            .copied()
+            .filter(|&language| language != crate::SOURCE);
+        assert!(EMBEDDED.iter().map(|&(language, _)| language).eq(expected));
+        for &(language, _) in EMBEDDED {
+            assert!(table(language).is_some(), "catalog for {language}");
+        }
+    }
+}

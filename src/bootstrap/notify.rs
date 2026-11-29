@@ -33,10 +33,11 @@ pub(super) fn prepare(
                 (!settings.update_proxy.is_empty()).then(|| settings.update_proxy.clone())
             })),
             server_language: Some(Arc::new(move || {
-                fg_i18n::lang::normalize(&language.borrow().language)
-                    .or_else(|| fg_i18n::lang::from_env(|name| std::env::var(name).ok()))
-                    .unwrap_or(fg_i18n::SOURCE)
-                    .to_owned()
+                let settings = language.borrow();
+                fg_i18n::lang::server_language(&settings.language, &settings.ui_language, |name| {
+                    std::env::var(name).ok()
+                })
+                .to_owned()
             })),
             restrict_outbound: Some(Arc::new(move || {
                 fg_admin::demo::enabled() || settings.borrow().restrict_outbound

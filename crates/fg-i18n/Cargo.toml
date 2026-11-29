@@ -6,6 +6,11 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+lang-all = []
+lang-cjk-en = []
+lang-zh-cn = []
+
 [dependencies]
 flate2.workspace = true
 serde_json.workspace = true

@@ -407,10 +407,10 @@ impl ManagementService {
             Some(audit.clone()),
         )?);
         let delayed = restart.clone();
-        // Server language: settings, then the environment, then the source.
-        let server_language = fg_i18n::lang::normalize(&started.language)
-            .or_else(|| fg_i18n::lang::from_env(|name| std::env::var(name).ok()))
-            .unwrap_or(SOURCE);
+        let server_language =
+            fg_i18n::lang::server_language(&started.language, &started.ui_language, |name| {
+                std::env::var(name).ok()
+            });
         let localizer = Localizer::new(SOURCE, server_language, BUILT, |language, text| {
             let translated = fg_i18n::tr(language, text);
             (translated != text).then_some(translated)

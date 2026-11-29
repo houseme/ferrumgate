@@ -245,7 +245,15 @@ async fn info_reports_build_contents() -> Result<()> {
     let absent = body["absentModules"].as_array().unwrap();
     assert!(absent.iter().any(|id| id == "ddns"));
     assert!(!absent.iter().any(|id| id == "ssl"));
-    assert_eq!(body["languages"], "full");
+    use fg_core::features::{LANG_ALL, LANG_CJK_EN, LOCALES};
+
+    assert_eq!(body["locales"], serde_json::json!(LOCALES));
+    let tier = match LOCALES {
+        locales if locales == LANG_ALL => "full",
+        locales if locales == LANG_CJK_EN => "cjk-en",
+        _ => "zh",
+    };
+    assert_eq!(body["languages"], tier);
     Ok(())
 }
 

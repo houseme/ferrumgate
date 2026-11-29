@@ -3,14 +3,9 @@
 /// Translations are written against simplified Chinese keys.
 pub const SOURCE: &str = "zh-CN";
 
-pub const ALL: &[&str] = &[
-    "zh-CN", "en", "zh-TW", "ja", "ko", "es", "fr", "de", "ru", "pt-BR",
-];
+pub use crate::tiers::{LANG_ALL as ALL, LOCALES as BUILT};
 
-/// The languages compiled into this build; language tiers arrive with WP-90.
-pub const BUILT: &[&str] = ALL;
-
-/// English when it is built (it always is today), otherwise the source.
+/// English when it is built, otherwise the source.
 pub fn fallback(built: &[&'static str]) -> &'static str {
     built
         .iter()
@@ -93,18 +88,35 @@ pub fn from_accept_language(header: &str, built: &[&'static str]) -> Option<&'st
 /// Reads the server language from the environment chain
 /// `FERRUMGATE_LANG` → `LC_ALL` → `LC_MESSAGES` → `LANG`.
 pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    environment_language(get, ALL)
+}
+
+/// Resolves the active server language from settings, environment variables,
+/// the interface preference, then the fallback of the compiled tier.
+pub fn server_language(
+    configured: &str,
+    interface: &str,
+    get: impl Fn(&str) -> Option<String>,
+) -> &'static str {
+    let resolve_built = |value| normalize(value).filter(|tag| BUILT.contains(tag));
+    resolve_built(configured)
+        .or_else(|| environment_language(get, BUILT))
+        .or_else(|| resolve_built(interface))
+        .unwrap_or_else(|| fallback(BUILT))
+}
+
+fn environment_language(
+    get: impl Fn(&str) -> Option<String>,
+    built: &[&str],
+) -> Option<&'static str> {
     for name in ["FERRUMGATE_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
         let Some(value) = get(name) else {
             continue;
         };
         // Strip the encoding suffix of POSIX locale values such as
         // zh_CN.UTF-8, then normalize.
-        let tag = value
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .replace('_', "-");
-        if let Some(tag) = normalize(&tag) {
+        let tag = value.split('.').next().unwrap_or_default();
+        if let Some(tag) = normalize(tag).filter(|tag| built.contains(tag)) {
             return Some(tag);
         }
     }

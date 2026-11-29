@@ -86,7 +86,10 @@ fn parse_resolve_args(args: &[String]) -> Result<ResolveOptions> {
 pub(crate) mod testing {
     use std::path::{Path, PathBuf};
 
-    use super::generate::{render_features_rs, render_modules_json, rewrite_cargo_toml};
+    use super::generate::{
+        I18N_TIERS_PATH, render_features_rs, render_i18n_tiers_rs, render_modules_json,
+        rewrite_cargo_toml,
+    };
     use super::manifest::Manifest;
 
     /// The workspace root, derived from this crate's location.
@@ -154,6 +157,9 @@ path = "src/main.rs"
             render_features_rs(&manifest, &implemented),
         )
         .expect("write fixture features.rs");
+        std::fs::create_dir_all(temp.join("crates/fg-i18n/src")).expect("create fg-i18n src");
+        std::fs::write(temp.join(I18N_TIERS_PATH), render_i18n_tiers_rs(&manifest))
+            .expect("write fixture language tiers");
         std::fs::write(
             temp.join("modules.json"),
             render_modules_json(&manifest).expect("render fixture modules.json"),

@@ -7,9 +7,6 @@
 //! `lang-*` features forward to fg-core (see the generated root
 //! `[features]` section), so the `cfg!` expressions below observe the
 //! final build configuration.
-//!
-//! TODO(WP-90 step 6, WP-10): the interface locale list (`fg-ui`) and the
-//! backend message trimming are not wired to these tiers yet.
 #![allow(dead_code)]
 
 /// All module ids in display (catalog) order, built or not.
@@ -102,12 +99,12 @@ pub const LANG_CJK_EN: &[&str] = &["zh-CN", "zh-TW", "en"];
 #[rustfmt::skip]
 pub const LANG_ZH: &[&str] = &["zh-CN"];
 
-/// Locales embedded in this build, selected by the language tier feature.
-/// Precedence: `lang-zh-cn`, then `lang-cjk-en`, then the default `lang-all`.
-pub const LOCALES: &[&str] = if cfg!(feature = "lang-zh-cn") {
-    LANG_ZH
+/// Locales in this build. The broadest enabled tier wins.
+/// Without a language feature, only the source language is built.
+pub const LOCALES: &[&str] = if cfg!(feature = "lang-all") {
+    LANG_ALL
 } else if cfg!(feature = "lang-cjk-en") {
     LANG_CJK_EN
 } else {
-    LANG_ALL
+    LANG_ZH
 };

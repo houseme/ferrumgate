@@ -1,6 +1,6 @@
 //! `xtask modules check`: consistency between `features.toml`, the generated
-//! artifacts (`root Cargo.toml` features, `crates/fg-core/src/features.rs`,
-//! `modules.json`) and the optional module crates in the workspace (WP-90
+//! artifacts (`root Cargo.toml` features, the `fg-core` and `fg-i18n` build constants,
+//! and `modules.json`) and the optional module crates in the workspace (WP-90
 //! step 4, the port of upstream `TestManifestMatchesCode`). Modules listed in
 //! the manifest without a crate are reported as planned, not as an error.
 
@@ -8,7 +8,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use super::generate::{render_features_rs, render_modules_json, rewrite_cargo_toml};
+use super::generate::{
+    I18N_TIERS_PATH, render_features_rs, render_i18n_tiers_rs, render_modules_json,
+    rewrite_cargo_toml,
+};
 use super::manifest::Manifest;
 
 #[derive(Debug, Default, PartialEq)]
@@ -57,6 +60,16 @@ pub fn check(root: &Path) -> Result<CheckReport> {
         Err(_) => problems.push(
             "crates/fg-core/src/features.rs is missing; run `cargo xtask modules gen`".to_string(),
         ),
+    }
+
+    match std::fs::read_to_string(root.join(I18N_TIERS_PATH)) {
+        Ok(text) if text == render_i18n_tiers_rs(&manifest) => {}
+        Ok(_) => problems.push(format!(
+            "{I18N_TIERS_PATH} is stale; run `cargo xtask modules gen`"
+        )),
+        Err(_) => problems.push(format!(
+            "{I18N_TIERS_PATH} is missing; run `cargo xtask modules gen`"
+        )),
     }
 
     // modules.json.
@@ -149,8 +162,8 @@ mod tests {
         std::fs::write(
             &cargo,
             content.replace(
+                "lang-all = [\"fg-core/lang-all\", \"fg-i18n/lang-all\"]",
                 "lang-all = [\"fg-core/lang-all\"]",
-                "lang-all = [\"fg-core/lang-all\", \"stale\"]",
             ),
         )
         .unwrap();
@@ -164,16 +177,25 @@ mod tests {
             report.problems
         );
 
-        // Missing features.rs.
+        // Missing server build constants.
         let temp = tempfile::tempdir().unwrap();
         let root = fixture_root(temp.path(), &["cron", "guard"]);
         std::fs::remove_file(root.join("crates/fg-core/src/features.rs")).unwrap();
+        std::fs::remove_file(root.join(I18N_TIERS_PATH)).unwrap();
         let report = check(&root).unwrap();
         assert!(
             report
                 .problems
                 .iter()
                 .any(|problem| problem.contains("features.rs is missing")),
+            "{:?}",
+            report.problems
+        );
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|problem| problem.contains("fg-i18n/src/tiers.rs is missing")),
             "{:?}",
             report.problems
         );

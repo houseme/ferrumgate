@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use axum::{Json, http::Method};
+use fg_core::features::{LANG_ALL, LANG_CJK_EN, LOCALES};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -36,8 +37,10 @@ pub struct InfoView {
     pub included_modules: Vec<&'static str>,
     /// Known modules not present in this build.
     pub absent_modules: Vec<&'static str>,
-    /// Language tier, a WP-90 concept reported as full for now.
+    /// Language tier supported by this build.
     pub languages: &'static str,
+    /// Language tags compiled into the server.
+    pub locales: &'static [&'static str],
 }
 
 impl SummarySource {
@@ -59,7 +62,14 @@ impl SummarySource {
             config_dir: self.config_dir.display().to_string(),
             included_modules: included,
             absent_modules: absent,
-            languages: "full",
+            languages: if LOCALES == LANG_ALL {
+                "full"
+            } else if LOCALES == LANG_CJK_EN {
+                "cjk-en"
+            } else {
+                "zh"
+            },
+            locales: LOCALES,
         }
     }
 }
