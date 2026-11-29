@@ -280,17 +280,49 @@ impl ConfinedRoot {
         if resolved.as_os_str().is_empty() {
             return Err(DirError::Forbidden);
         }
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        let file = self
-            .dir
-            .open_with(&resolved, &opts)
-            .map_err(DirError::from)?;
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, openat};
+            let name = resolved.file_name().ok_or(DirError::Forbidden)?;
+            let directory =
+                self.open_resolved_directory(resolved.parent().unwrap_or(Path::new("")))?;
+            if !directory.symlink_metadata(name)?.is_file() {
+                return Err(DirError::Forbidden);
+            }
+            // A concurrent replacement cannot follow a different link or block on a FIFO.
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            let fd = openat(&directory, name, flags, Mode::empty()).map_err(io::Error::from)?;
+            File::from_std(fd.into())
+        };
+        #[cfg(not(unix))]
+        let file = {
+            if !self.dir.metadata(&resolved)?.is_file() {
+                return Err(DirError::Forbidden);
+            }
+            self.dir.open(&resolved)?
+        };
         let meta = file.metadata().map_err(DirError::from)?;
-        if meta.is_dir() {
+        if !meta.is_file() {
             return Err(DirError::Forbidden);
         }
         Ok((file, meta))
+    }
+
+    #[cfg(unix)]
+    fn open_resolved_directory(&self, path: &Path) -> Result<Dir, DirError> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        // The path was already resolved and checked against the protected set.
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY;
+        let mut directory = self.dir.try_clone()?;
+        for component in path.components() {
+            let Component::Normal(name) = component else {
+                return Err(DirError::Forbidden);
+            };
+            let fd = openat(&directory, name, flags, Mode::empty()).map_err(io::Error::from)?;
+            directory = Dir::from_std_file(fd.into());
+        }
+        Ok(directory)
     }
 
     /// Opens or creates a file for writing (truncating any existing file).
@@ -322,7 +354,16 @@ impl ConfinedRoot {
     /// Lists entries of a directory at `rel`, omitting any protected
     /// configuration directory and any symlink pointing outside the root.
     pub fn list_dir(&self, rel: &str) -> Result<Vec<EntryInfo>, DirError> {
+        self.list_dir_bounded(rel, usize::MAX)
+    }
+
+    /// Lists a directory while capping the number of entries examined.
+    /// Refuses larger directories instead of returning an incomplete listing.
+    pub fn list_dir_bounded(&self, rel: &str, limit: usize) -> Result<Vec<EntryInfo>, DirError> {
         let resolved = self.resolve_existing(rel)?;
+        #[cfg(unix)]
+        let iter = self.open_resolved_directory(&resolved)?.entries()?;
+        #[cfg(not(unix))]
         let iter = if resolved.as_os_str().is_empty() {
             self.dir.entries().map_err(DirError::from)?
         } else {
@@ -333,7 +374,12 @@ impl ConfinedRoot {
             self.dir.read_dir(&resolved).map_err(DirError::from)?
         };
         let mut out = Vec::new();
-        for item in iter {
+        for (index, item) in iter.enumerate() {
+            if index == limit {
+                return Err(DirError::Io(format!(
+                    "directory contains more than {limit} entries"
+                )));
+            }
             let Ok(entry) = item else {
                 continue;
             };

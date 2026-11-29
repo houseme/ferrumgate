@@ -1586,6 +1586,7 @@ dependencies = [
  "fg-net",
  "getrandom 0.4.3",
  "ipnet",
+ "rustix",
  "serde",
  "serde_json",
  "subtle",
