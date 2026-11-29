@@ -81,6 +81,28 @@ struct ActiveListener {
     task: JoinHandle<()>,
 }
 
+impl Drop for ActiveListener {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl ActiveConnection {
+    fn count(active: Arc<AtomicUsize>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self(active)
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BindKey {
     listen_ip: Option<IpAddr>,
@@ -276,9 +298,9 @@ impl WebDavRuntime {
     }
 
     async fn stop_locked(&self, guard: &mut Option<ActiveListener>) {
-        if let Some(active) = guard.take() {
+        if let Some(mut active) = guard.take() {
             active.cancel.cancel();
-            let _ = tokio::time::timeout(limits::SHUTDOWN_DEADLINE, active.task).await;
+            let _ = tokio::time::timeout(limits::SHUTDOWN_DEADLINE, &mut active.task).await;
             tracing::info!(listen = %active.addr, "WebDAV listener stopped");
         }
         self.running.store(false, Ordering::Release);
@@ -314,19 +336,29 @@ async fn accept_loop(
     let mut conn_tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => break,
+            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
+                        if conn_tasks.len() >= limits::MAX_CONNECTIONS {
+                            continue;
+                        }
                         let _ = stream.set_nodelay(true);
                         let handler = Arc::clone(&handler);
                         let tls = tls_acceptor.clone();
-                        let active = Arc::clone(&active_conns);
+                        let counted = ActiveConnection::count(Arc::clone(&active_conns));
                         let conn_cancel = cancel.child_token();
                         conn_tasks.spawn(async move {
-                            active.fetch_add(1, Ordering::Relaxed);
+                            let _counted = counted;
                             if let Some(acceptor) = tls {
-                                match tokio::time::timeout(timeouts.header_read, acceptor.accept(stream)).await {
+                                let handshake = tokio::select! {
+                                    biased;
+                                    _ = conn_cancel.cancelled() => return,
+                                    result = tokio::time::timeout(timeouts.header_read, acceptor.accept(stream)) => result,
+                                };
+                                match handshake {
                                     Ok(Ok(tls_stream)) => {
                                         serve_connection(tls_stream, peer, handler, timeouts, conn_cancel).await;
                                     }
@@ -340,7 +372,6 @@ async fn accept_loop(
                             } else {
                                 serve_connection(stream, peer, handler, timeouts, conn_cancel).await;
                             }
-                            active.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(err) => {
@@ -349,9 +380,10 @@ async fn accept_loop(
                     }
                 }
             }
-            Some(_) = conn_tasks.join_next(), if !conn_tasks.is_empty() => {}
         }
     }
+
+    drop(listener);
 
     // Drain active connections until shutdown deadline.
     let _ = tokio::time::timeout(limits::SHUTDOWN_DEADLINE, async {

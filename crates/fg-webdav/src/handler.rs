@@ -16,7 +16,7 @@ use std::{
 use arc_swap::ArcSwap;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use fg_files::{
-    DirError, EntryInfo, FileUsersStore, MultiRoot, ResolvedAuth, ResolvedMount, SharedUser,
+    DirError, EntryInfo, FileUsersStore, MultiRoot, ResolvedAuth, ResolvedMount,
     authenticate_local_or_shared, verify_password,
 };
 use fg_net::client_addr;
@@ -34,7 +34,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc2822};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
-    model::{LocalUser, RuntimeTimeouts, Settings, limits},
+    model::{RuntimeTimeouts, limits},
     runtime::RuntimeSnapshot,
 };
 
@@ -139,41 +139,21 @@ impl WebDavHandler {
         let snap = self.snapshot.load_full();
         let client_ip = resolve_client_ip(peer, req.headers(), &snap.proxy_trust);
 
-        // 1. Authenticate (HTTP Basic; 401 without credentials is NOT counted).
-        let user = match self.authenticate(&req, client_ip, &snap.settings).await {
+        // Authenticate and open the confined root on a bounded blocking worker.
+        let (owner_key, multi_root) = match self.authenticate_and_open(&req, client_ip, snap).await
+        {
             Ok(user) => user,
             Err(resp) => return *resp,
         };
 
-        // 2. Open the user's confined virtual root (single root or multi-mount).
-        let multi_root = match open_user_root(&user) {
-            Ok(root) => root,
-            Err(DirError::Protected) => {
-                tracing::warn!(
-                    user = %user.name(),
-                    "WebDAV user directory is inside a protected configuration directory"
-                );
-                return text_response(StatusCode::FORBIDDEN, "directory is protected");
-            }
-            Err(err) => {
-                tracing::warn!(
-                    user = %user.name(),
-                    error = %err,
-                    "failed to open WebDAV user directory"
-                );
-                return dir_error_response(err);
-            }
-        };
-
-        // 3. Decode virtual request path.
+        // Decode the virtual path only after authentication.
         let raw_path = req.uri().path().to_string();
         let Some(vpath) = decode_dav_path(&raw_path) else {
             return text_response(StatusCode::BAD_REQUEST, "invalid request path");
         };
 
-        // 4. Dispatch WebDAV method.
+        // Dispatch the WebDAV method.
         let method = req.method().as_str().to_uppercase();
-        let owner_key = user.name().to_lowercase();
         match method.as_str() {
             "OPTIONS" => handle_options(),
             "PROPFIND" => handle_propfind(req, &multi_root, &vpath).await,
@@ -216,12 +196,12 @@ impl WebDavHandler {
         }
     }
 
-    async fn authenticate(
+    async fn authenticate_and_open(
         &self,
         req: &Request<Incoming>,
         client_ip: std::net::IpAddr,
-        settings: &Settings,
-    ) -> Result<AuthenticatedUser, Box<Response<DavBody>>> {
+        snapshot: Arc<RuntimeSnapshot>,
+    ) -> Result<(String, MultiRoot), Box<Response<DavBody>>> {
         let Some(auth_val) = req.headers().get(AUTHORIZATION) else {
             // Unauthenticated probe awaiting 401 challenge MUST NOT count as a failure.
             return Err(Box::new(unauthorized_challenge()));
@@ -240,68 +220,55 @@ impl WebDavHandler {
             return Err(Box::new(unauthorized_challenge()));
         };
 
-        let permit = match self.auth_sem.clone().acquire_owned().await {
+        let permit = match self.auth_sem.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => return Err(Box::new(empty_response(StatusCode::SERVICE_UNAVAILABLE))),
         };
 
-        let local_users = settings.users.clone();
-        let allow_shared = settings.shared_users;
         let shared_store = Arc::clone(&self.shared_users);
-        let uname = username.clone();
-        let pw = password;
 
         let auth_result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            authenticate_local_or_shared(
-                &uname,
-                &pw,
+            let auth = authenticate_local_or_shared(
+                &username,
+                &password,
                 |name| {
                     let lower = name.to_lowercase();
-                    local_users
-                        .into_iter()
+                    snapshot.settings.users
+                        .iter()
                         .find(|u| u.name.to_lowercase() == lower)
+                        .cloned()
                 },
                 |local, pass| verify_password(pass, &local.password),
-                allow_shared.then_some(shared_store.as_ref()),
-            )
+                snapshot.settings.shared_users.then_some(shared_store.as_ref()),
+            );
+            let (owner, root) = match auth {
+                Ok(ResolvedAuth::Local(user)) => (user.name.to_lowercase(), user.open_multi_root()),
+                Ok(ResolvedAuth::Shared(user)) => (user.name.to_lowercase(), user.open_multi_root()),
+                Err(_) => {
+                    shared_store.throttle().record_failure_now(client_ip);
+                    shared_store.reporter().report_now("webdav", client_ip, Some(&username));
+                    return Err(Box::new(unauthorized_challenge()));
+                }
+            };
+            match root {
+                Ok(root) => Ok((owner, root)),
+                Err(DirError::Protected) => {
+                    tracing::warn!(user = %owner, "WebDAV user directory is inside a protected configuration directory");
+                    Err(Box::new(text_response(StatusCode::FORBIDDEN, "directory is protected")))
+                }
+                Err(err) => {
+                    tracing::warn!(user = %owner, error = %err, "failed to open WebDAV user directory");
+                    Err(Box::new(dir_error_response(err)))
+                }
+            }
         })
         .await;
 
         match auth_result {
-            Ok(Ok(ResolvedAuth::Local(u))) => Ok(AuthenticatedUser::Local(u)),
-            Ok(Ok(ResolvedAuth::Shared(u))) => Ok(AuthenticatedUser::Shared(u)),
-            Ok(Err(_)) => {
-                let _throttled = throttle.record_failure_now(client_ip);
-                self.shared_users
-                    .reporter()
-                    .report_now("webdav", client_ip, Some(&username));
-                // Return 401 on the failure; subsequent requests get 429 before verification.
-                Err(Box::new(unauthorized_challenge()))
-            }
+            Ok(result) => result,
             Err(_) => Err(Box::new(empty_response(StatusCode::INTERNAL_SERVER_ERROR))),
         }
-    }
-}
-
-enum AuthenticatedUser {
-    Local(LocalUser),
-    Shared(SharedUser),
-}
-
-impl AuthenticatedUser {
-    fn name(&self) -> &str {
-        match self {
-            Self::Local(u) => &u.name,
-            Self::Shared(u) => &u.name,
-        }
-    }
-}
-
-fn open_user_root(user: &AuthenticatedUser) -> Result<MultiRoot, DirError> {
-    match user {
-        AuthenticatedUser::Local(u) => u.open_multi_root(),
-        AuthenticatedUser::Shared(u) => u.open_multi_root(),
     }
 }
 

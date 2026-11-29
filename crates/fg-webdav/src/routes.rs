@@ -95,9 +95,9 @@ pub fn mount_fileusers(router: Router, shared_users: Arc<FileUsersStore>) -> Rou
         )
 }
 
-async fn get_settings(state: Arc<RoutesState>) -> Response {
-    let settings = state.settings.read().await.clone();
-    let masked = validate::mask_settings(&settings);
+/// Returns masked settings and the listener's live status.
+pub async fn get_settings(state: Arc<RoutesState>) -> Response {
+    let masked = validate::mask_settings(&*state.settings.read().await);
     let status = state.runtime.status();
     let mut val = serde_json::to_value(&masked).unwrap_or_else(|_| json!({}));
     if let Some(obj) = val.as_object_mut() {
@@ -182,7 +182,8 @@ async fn get_settings_secrets(state: Arc<RoutesState>) -> Response {
     Json(json!({ "users": users })).into_response()
 }
 
-async fn get_status(state: Arc<RoutesState>) -> Response {
+/// Returns the live listener status independently of its desired settings.
+pub async fn get_status(state: Arc<RoutesState>) -> Response {
     Json(state.runtime.status()).into_response()
 }
 
@@ -197,8 +198,13 @@ async fn restart(state: Arc<RoutesState>) -> Response {
     }
 }
 
-async fn get_fileusers(store: Arc<FileUsersStore>) -> Response {
-    Json(store.view()).into_response()
+/// Returns shared user details with credentials and configuration errors filtered.
+pub async fn get_fileusers(store: Arc<FileUsersStore>) -> Response {
+    let mut view = store.view();
+    if view.load_error.is_some() {
+        view.load_error = Some("invalid shared file users configuration".into());
+    }
+    Json(view).into_response()
 }
 
 async fn get_fileusers_secrets(store: Arc<FileUsersStore>) -> Response {

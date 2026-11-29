@@ -23,6 +23,8 @@ pub mod limits {
     pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
     /// Maximum concurrent blocking bcrypt verifications.
     pub const MAX_AUTH_CONCURRENCY: usize = 16;
+    /// Maximum accepted connections per listener, including TLS handshakes.
+    pub const MAX_CONNECTIONS: usize = 256;
     /// Maximum XML request body size (PROPFIND / PROPPATCH / LOCK).
     pub const MAX_XML_BODY_BYTES: usize = 1024 * 1024;
     /// Maximum number of active in-memory WebDAV locks.
