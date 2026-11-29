@@ -15,6 +15,9 @@ pub mod limits {
     pub const MAX_SINGLE_FILE_BYTES: usize = 32 * 1024 * 1024;
     /// Maximum total uncompressed size across all files in a backup archive (128 MiB).
     pub const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+    /// Includes ZIP framing, manifest and encryption overhead above the source limit.
+    #[cfg(unix)]
+    pub const MAX_LOCAL_DOWNLOAD_BYTES: u64 = (MAX_ARCHIVE_BYTES + 1024 * 1024) as u64;
     /// Maximum number of configuration files inside a backup archive.
     pub const MAX_ARCHIVE_ENTRIES: usize = 256;
     /// Maximum size of an uploaded backup file for restore (64 MiB).
@@ -125,6 +128,23 @@ impl Default for Settings {
             include_history: false,
         }
     }
+}
+
+/// Fields accepted by the local backup settings endpoint. The remaining
+/// fields are accepted only for a round trip of the masked settings view.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalSettingsUpdate {
+    pub(crate) enable: Option<bool>,
+    pub(crate) schedule: Option<String>,
+    pub(crate) keep_count: Option<u32>,
+    pub(crate) keep_days: Option<u32>,
+    pub(crate) encrypt: Option<bool>,
+    pub(crate) password: Option<String>,
+    pub(crate) target: Option<BackupTarget>,
+    pub(crate) mount_key: Option<String>,
+    pub(crate) remote_dir: Option<String>,
+    pub(crate) include_history: Option<bool>,
 }
 
 /// Unmasked secret fields returned by `/api/backup/settings/secrets`.

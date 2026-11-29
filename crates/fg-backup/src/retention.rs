@@ -30,7 +30,15 @@ pub fn parse_backup_timestamp(name: &str) -> Option<OffsetDateTime> {
         .strip_suffix(".zip.enc")
         .or_else(|| rest.strip_suffix(".zip"))?;
     // Expected format: YYYYMMDD-HHMMSS (15 ASCII bytes).
-    if ts_part.len() != 15 || ts_part.as_bytes()[8] != b'-' {
+    if ts_part.len() != 15
+        || !ts_part.bytes().enumerate().all(|(index, byte)| {
+            if index == 8 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        })
+    {
         return None;
     }
     let year: i32 = ts_part[0..4].parse().ok()?;
@@ -109,6 +117,10 @@ mod tests {
         assert_eq!(parse_backup_timestamp(&name), Some(dt));
         assert_eq!(
             parse_backup_timestamp("gately-backup-20261129-150000.zip"),
+            None
+        );
+        assert_eq!(
+            parse_backup_timestamp("ferrumgate-backup-111界11-000000.zip"),
             None
         );
     }

@@ -29,7 +29,8 @@ use crate::{
     crypto::{self, KdfParams},
     model::{
         BackupEntry, BackupRunResult, BackupStatus, BackupTarget, BackupTrigger, CONFIG_NAME,
-        FileConfig, RestoreOptions, RestoreReport, Settings, SettingsSecrets, limits,
+        FileConfig, LocalSettingsUpdate, RestoreOptions, RestoreReport, Settings, SettingsSecrets,
+        limits,
     },
     restore::{self, DiscardPendingFn, RestoreError},
     retention::{self, RetentionCandidate, RetentionPolicy},
@@ -100,6 +101,8 @@ impl From<RestoreError> for ManagerError {
 /// Manages backup configuration (`ArcSwap<Settings>`), execution, retention, listing, and restore.
 pub struct BackupManager {
     store: Arc<ConfigStore>,
+    #[cfg(unix)]
+    pub(crate) downloads: crate::download::LocalDownloads,
     settings: Arc<ArcSwap<Settings>>,
     storage: Option<Arc<StorageManager>>,
     events: Option<EventBus>,
@@ -107,6 +110,7 @@ pub struct BackupManager {
     clock: ClockFn,
     kdf_params: KdfParams,
     config_lock: AsyncMutex<()>,
+    local_config_workers: Arc<Semaphore>,
     run_lock: Arc<AsyncMutex<()>>,
     metadata_slots: Arc<Semaphore>,
     running: Arc<AtomicBool>,
@@ -134,7 +138,7 @@ impl BackupManager {
             Loaded::Missing => Settings::default(),
         };
         validate::normalize_settings(&mut settings);
-        Ok(Self::from_settings(store, deps, settings))
+        Self::from_settings(store, deps, settings)
     }
 
     pub(crate) fn configured(store: Arc<ConfigStore>, events: EventBus) -> Result<Option<Self>> {
@@ -159,18 +163,21 @@ impl BackupManager {
         );
         check_local_backup_dir(&store.dir().join(limits::LOCAL_BACKUP_DIR))
             .map_err(anyhow::Error::msg)?;
-        Ok(Some(Self::from_settings(
+        Self::from_settings(
             store,
             Deps {
                 events: Some(events),
                 ..Deps::default()
             },
             settings,
-        )))
+        )
+        .map(Some)
     }
 
-    fn from_settings(store: Arc<ConfigStore>, deps: Deps, settings: Settings) -> Self {
-        Self {
+    fn from_settings(store: Arc<ConfigStore>, deps: Deps, settings: Settings) -> Result<Self> {
+        Ok(Self {
+            #[cfg(unix)]
+            downloads: crate::download::LocalDownloads::open(store.dir())?,
             store,
             settings: Arc::new(ArcSwap::from_pointee(settings)),
             storage: deps.storage,
@@ -181,13 +188,14 @@ impl BackupManager {
                 .unwrap_or_else(|| Arc::new(OffsetDateTime::now_utc)),
             kdf_params: deps.kdf_params.unwrap_or_default(),
             config_lock: AsyncMutex::new(()),
+            local_config_workers: Arc::new(Semaphore::new(2)),
             run_lock: Arc::new(AsyncMutex::new(())),
             metadata_slots: Arc::new(Semaphore::new(2)),
             running: Arc::new(AtomicBool::new(false)),
             last_run: StdMutex::new(None),
             digest_cache: StdMutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
-        }
+        })
     }
 
     /// Returns a lock-free snapshot of the active [`Settings`].
@@ -198,6 +206,68 @@ impl BackupManager {
     /// Returns the active [`Settings`] with any password masked as `********`.
     pub fn settings_masked(&self) -> Settings {
         validate::mask_settings(&self.settings())
+    }
+
+    /// Reads staged local settings without disclosing credentials or destination details.
+    pub async fn staged_local_settings(&self) -> std::result::Result<Settings, ManagerError> {
+        self.local_config(None).await.map(|(settings, _)| settings)
+    }
+
+    /// Persists scheduling and retention changes for the next process start.
+    pub async fn stage_local_settings(
+        &self,
+        update: LocalSettingsUpdate,
+    ) -> std::result::Result<(Settings, bool), ManagerError> {
+        self.local_config(Some(update)).await
+    }
+
+    async fn local_config(
+        &self,
+        update: Option<LocalSettingsUpdate>,
+    ) -> std::result::Result<(Settings, bool), ManagerError> {
+        let Ok(permit) = self.local_config_workers.clone().try_acquire_owned() else {
+            return Err(ManagerError::Conflict(
+                "backup settings workers are busy".into(),
+            ));
+        };
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let raw = store
+                .load_raw(CONFIG_NAME)
+                .map_err(|err| ManagerError::Io(err.to_string()))?
+                .ok_or_else(|| ManagerError::NotFound("backup configuration is missing".into()))?;
+            let mut file: FileConfig = serde_json::from_slice(&raw)
+                .map_err(|_| ManagerError::Io("invalid backup configuration".into()))?;
+            let mut staged = file.settings.clone();
+            validate::normalize_settings(&mut staged);
+
+            let mut changed = false;
+            if let Some(update) = update {
+                let before = staged.clone();
+                apply_local_settings(&mut staged, update)?;
+                if staged != before {
+                    file.settings.enable = staged.enable;
+                    file.settings.schedule.clone_from(&staged.schedule);
+                    file.settings.keep_count = staged.keep_count;
+                    file.settings.keep_days = staged.keep_days;
+                    changed = store
+                        .save_if_unchanged(CONFIG_NAME, Some(&raw), &file)
+                        .map_err(|err| ManagerError::Io(err.to_string()))?
+                        .ok_or_else(|| {
+                            ManagerError::Conflict("backup configuration has changed".into())
+                        })?
+                        .changed;
+                }
+            }
+
+            let mut view = validate::mask_settings(&staged);
+            view.mount_key.clear();
+            view.remote_dir.clear();
+            Ok((view, changed))
+        })
+        .await
+        .map_err(|err| ManagerError::Io(format!("config task failed: {err}")))?
     }
 
     /// Returns the unmasked encryption secrets for `/api/backup/settings/secrets`.
@@ -825,6 +895,48 @@ impl BackupManager {
             ev
         });
     }
+}
+
+fn apply_local_settings(
+    settings: &mut Settings,
+    update: LocalSettingsUpdate,
+) -> std::result::Result<(), ManagerError> {
+    if settings.target != BackupTarget::Local || settings.include_history {
+        return Err(ManagerError::Conflict(
+            "backup configuration no longer uses the supported local mode".into(),
+        ));
+    }
+    if update
+        .target
+        .is_some_and(|target| target != BackupTarget::Local)
+        || update.include_history == Some(true)
+        || update
+            .encrypt
+            .is_some_and(|encrypt| encrypt != settings.encrypt)
+        || update.password.is_some_and(|password| {
+            !password.is_empty()
+                && (password != limits::SECRET_MASK || settings.password.is_empty())
+        })
+        || update.mount_key.is_some_and(|key| !key.is_empty())
+        || update.remote_dir.is_some_and(|dir| !dir.is_empty())
+    {
+        return Err(ManagerError::BadRequest(
+            "backup encryption and destination must be managed separately".into(),
+        ));
+    }
+
+    settings.enable = update.enable.unwrap_or(settings.enable);
+    if let Some(schedule) = update.schedule {
+        settings.schedule = schedule;
+    }
+    settings.keep_count = update.keep_count.unwrap_or(settings.keep_count);
+    settings.keep_days = update.keep_days.unwrap_or(settings.keep_days);
+    validate::normalize_settings(settings);
+    let problems = validate::validate_settings(settings);
+    if !problems.is_empty() {
+        return Err(ManagerError::Validation(problems));
+    }
+    Ok(())
 }
 
 fn format_rfc3339(dt: OffsetDateTime) -> String {

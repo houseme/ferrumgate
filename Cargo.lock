@@ -1348,6 +1348,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rustix",
  "scrypt",
  "serde",
  "serde_json",

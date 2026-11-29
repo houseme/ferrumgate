@@ -10,6 +10,8 @@
 
 pub mod archive;
 pub mod crypto;
+#[cfg(unix)]
+mod download;
 pub mod model;
 pub mod restore;
 pub mod retention;

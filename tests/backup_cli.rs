@@ -1,22 +1,28 @@
 #![cfg(all(unix, feature = "mod-backup", feature = "mod-storage"))]
 
-use std::{net::SocketAddr, process::Stdio, time::Instant};
+use std::{net::SocketAddr, path::Path, process::Stdio, time::Instant};
 
 use anyhow::{Context, Result};
-use fg_auth::token::{TokenInput, TokenManager};
+use fg_auth::{
+    AccountManager,
+    token::{TokenInput, TokenManager},
+};
 use fg_backup::unpack_and_validate;
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, BufReader, Lines},
     net::TcpStream,
-    process::Command,
+    process::{Child, ChildStderr, Command},
     time::timeout,
 };
+
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+const SETTINGS_PATH: &str = "/api/backup/settings";
 
 #[tokio::test]
 async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() -> Result<()> {
@@ -26,15 +32,31 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
     store.save(
         "backup",
         &json!({
-            "settings": { "password": "fixture-backup-secret" }
+            "settings": {
+                "password": "fixture-backup-secret",
+                "mountKey": "fixture-unused-mount",
+                "remoteDir": "fixture-unused-path"
+            }
         }),
     )?;
     store.save(
         "fixture",
         &json!({ "credential": "fixture-archive-secret" }),
     )?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-backup$123"))?;
+    accounts.change_credentials("Fixture-backup$123", "operator", "Local-backup$Fixture123")?;
+    let admin = accounts
+        .login("operator", "Local-backup$Fixture123")?
+        .context("fixture administrator session")?;
+    accounts.add_readonly_user(&admin.token, "viewer", "Local-observe$Fixture123")?;
+    let viewer = accounts
+        .login("viewer", "Local-observe$Fixture123")?
+        .context("fixture read-only session")?;
+    let admin_cookie = format!("gately_token={}", admin.token);
+    let viewer_cookie = format!("gately_token={}", viewer.token);
+    drop(accounts);
 
-    let tokens = TokenManager::open(store, ["backup".into()], Instant::now())?;
+    let tokens = TokenManager::open(store.clone(), ["backup".into()], Instant::now())?;
     let create = |scope: &str| {
         tokens.create(
             TokenInput {
@@ -51,35 +73,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
     let writer = create("backup:write")?.1;
     drop(tokens);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
-        .args(["run", "--config-dir"])
-        .arg(dir.path())
-        .args(["--admin-listen", "127.0.0.1:0"])
-        .env_remove("FERRUMGATE_APPLY_DIR")
-        .env_remove("FERRUMGATE_DEMO")
-        .env_remove("FERRUMGATE_LOG_LEVEL")
-        .env("FERRUMGATE_INITIAL_PASSWORD", "Fixture-backup$123")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut logs = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
-    let deadline = std::time::Duration::from_secs(10);
-    let address = timeout(deadline, async {
-        while let Some(line) = logs.next_line().await? {
-            if line.contains("management ready") {
-                let address = line
-                    .split_whitespace()
-                    .find_map(|field| field.strip_prefix("listen="))
-                    .context("management listen address")?;
-                return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
-            }
-        }
-        anyhow::bail!("management listener did not start")
-    })
-    .await??;
-
-    let name = timeout(deadline, async {
+    let (mut child, address, _logs) = start_backup(dir.path()).await?;
+    let name = timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -92,7 +87,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             if let Some(token) = token {
                 request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
             }
-            request.body(Empty::<Bytes>::new())
+            request.body(Full::new(Bytes::new()))
         };
         for (method, path, token, expected) in [
             (
@@ -123,6 +118,83 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(settings["password"], "********");
         assert_eq!(settings["enable"], false);
 
+        let put = |token: &str, body: Value| -> Result<_> {
+            let mut req = request(Method::PUT, SETTINGS_PATH, Some(token))?;
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, "application/json".parse()?);
+            *req.body_mut() = Full::new(serde_json::to_vec(&body)?.into());
+            Ok(req)
+        };
+        let original = store.load_raw("backup")?;
+        let response = sender
+            .send_request(put(&reader, json!({"enable": true}))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        response.into_body().collect().await?;
+        for invalid in [
+            json!({"schedule": "fixture-invalid-schedule"}),
+            json!({"keepCount": 366}),
+            json!({"keepDays": 3651}),
+            json!({"password": "fixture-attempted-password"}),
+            json!({"encrypt": true}),
+            json!({"target": "mount", "mountKey": "fixture-forbidden"}),
+        ] {
+            let response = sender.send_request(put(&writer, invalid)?).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let error = response.into_body().collect().await?.to_bytes();
+            assert!(!std::str::from_utf8(&error)?.contains("fixture-"));
+        }
+        assert_eq!(store.load_raw("backup")?, original);
+        assert!(store.versions("backup")?.is_empty());
+
+        let mut staged = settings;
+        staged["enable"] = true.into();
+        staged["schedule"] = "@every 24h".into();
+        staged["keepCount"] = 4.into();
+        staged["keepDays"] = 10.into();
+        for expected_change in [true, false] {
+            let response = sender.send_request(put(&writer, staged.clone())?).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                response
+                    .headers()
+                    .get("x-ferrumgate-activation")
+                    .and_then(|value| value.to_str().ok()),
+                expected_change.then_some("restart")
+            );
+            let stored: Value =
+                serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            assert_eq!(stored, staged);
+        }
+        let response = sender
+            .send_request(request(Method::GET, SETTINGS_PATH, Some(&reader))?)
+            .await?;
+        let staged_view: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(staged_view, staged);
+        let serialized = store.load_raw("backup")?.context("saved backup settings")?;
+        let stored: Value = serde_json::from_slice(&serialized)?;
+        assert_eq!(stored["settings"]["password"], "fixture-backup-secret");
+        assert_eq!(stored["settings"]["mountKey"], "fixture-unused-mount");
+        assert_eq!(stored["settings"]["remoteDir"], "fixture-unused-path");
+        assert_eq!(stored["settings"]["encrypt"], false);
+        assert_eq!(stored["settings"]["keepCount"], 4);
+        assert_eq!(stored["settings"]["keepDays"], 10);
+        let history = store.versions("backup")?;
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            Some(store.read_version("backup", &history[0].id)?),
+            original
+        );
+        let response = sender
+            .send_request(request(Method::GET, "/api/backup/status", Some(&reader))?)
+            .await?;
+        let active: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(active["enabled"], false);
+        assert_eq!(active["schedule"], "0 3 * * *");
+        assert!(active["nextRunAt"].is_null());
+
         let response = sender
             .send_request(request(Method::POST, "/api/backup/run", Some(&writer))?)
             .await?;
@@ -143,6 +215,66 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(list["backups"][0]["name"], name);
         assert_eq!(list["backups"][0]["sha256"], "");
 
+        let archive_path = format!("/api/backup/local/{name}");
+        for (token, cookie, expected) in [
+            (None, None, StatusCode::UNAUTHORIZED),
+            (Some(reader.as_str()), None, StatusCode::FORBIDDEN),
+            (Some(writer.as_str()), None, StatusCode::FORBIDDEN),
+            (None, Some(viewer_cookie.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            let mut req = request(Method::GET, &archive_path, token)?;
+            if let Some(cookie) = cookie {
+                req.headers_mut().insert(header::COOKIE, cookie.parse()?);
+            }
+            let response = sender.send_request(req).await?;
+            assert_eq!(response.status(), expected);
+            let error = response.into_body().collect().await?.to_bytes();
+            assert!(!std::str::from_utf8(&error)?.contains("fixture-"));
+        }
+
+        let archive = dir.path().join("backups").join(&name);
+        let bytes = std::fs::read(archive)?;
+        let mut req = request(Method::GET, &archive_path, None)?;
+        req.headers_mut()
+            .insert(header::COOKIE, admin_cookie.parse()?);
+        let response = sender.send_request(req).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION].to_str()?,
+            format!("attachment; filename=\"{name}\"")
+        );
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH].to_str()?,
+            bytes.len().to_string()
+        );
+        assert_eq!(
+            response.into_body().collect().await?.to_bytes().as_ref(),
+            bytes.as_slice()
+        );
+
+        let missing = "ferrumgate-backup-20000102-000000.zip";
+        let link = "ferrumgate-backup-20000103-000000.zip";
+        std::os::unix::fs::symlink(
+            dir.path().join("fixture.json"),
+            dir.path().join("backups").join(link),
+        )?;
+        for (name, status) in [
+            (missing, StatusCode::NOT_FOUND),
+            (link, StatusCode::NOT_FOUND),
+            ("%2e%2e%2ffixture.json", StatusCode::BAD_REQUEST),
+        ] {
+            let path = format!("/api/backup/local/{name}");
+            let mut req = request(Method::GET, &path, None)?;
+            req.headers_mut()
+                .insert(header::COOKIE, admin_cookie.parse()?);
+            let response = sender.send_request(req).await?;
+            assert_eq!(response.status(), status);
+            let error = response.into_body().collect().await?.to_bytes();
+            assert!(!std::str::from_utf8(&error)?.contains("fixture-"));
+        }
+
         let response = sender
             .send_request(request(Method::GET, "/api/openapi.json", Some(&writer))?)
             .await?;
@@ -152,6 +284,13 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             doc["paths"]["/api/backup/run"]["post"]["x-required-scope"],
             "backup:write"
         );
+        assert_eq!(
+            doc["paths"][SETTINGS_PATH]["put"]["x-required-scope"],
+            "backup:write"
+        );
+        let operation = &doc["paths"]["/api/backup/local/{name}"]["get"];
+        assert_eq!(operation["x-token-allowed"], false);
+        assert_eq!(operation["x-stream"], true);
         for path in [
             "/api/backup/secrets",
             "/api/backup/download/{name}",
@@ -165,7 +304,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
 
     use std::os::unix::fs::PermissionsExt;
     let archive_dir = dir.path().join("backups");
-    let archive = archive_dir.join(name);
+    let archive = archive_dir.join(&name);
     assert_eq!(
         std::fs::metadata(&archive_dir)?.permissions().mode() & 0o777,
         0o700
@@ -185,6 +324,69 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         "fixture-archive-secret"
     );
 
+    stop_backup(&mut child).await?;
+    let audit = std::fs::read_to_string(dir.path().join("audit.log"))?;
+    assert!(audit.contains(&format!("\"path\":\"/api/backup/local/{name}\"")));
+    assert!(audit.contains("\"path\":\"/api/backup/settings\""));
+    assert!(!audit.contains("fixture-archive-secret"));
+    assert!(!audit.contains("fixture-backup-secret"));
+    assert!(!audit.contains("fixture-attempted-password"));
+
+    let (mut restarted, address, _restarted_logs) = start_backup(dir.path()).await?;
+    timeout(DEADLINE, async {
+        let stream = TcpStream::connect(address).await?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        let request = Request::builder()
+            .uri("/api/backup/status")
+            .header(header::HOST, address.to_string())
+            .header(header::AUTHORIZATION, format!("Bearer {reader}"))
+            .body(Full::new(Bytes::new()))?;
+        let response = sender.send_request(request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let active: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(active["enabled"], true);
+        assert_eq!(active["schedule"], "@every 24h");
+        assert!(active["nextRunAt"].is_string());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    stop_backup(&mut restarted).await
+}
+
+async fn start_backup(dir: &Path) -> Result<(Child, SocketAddr, Lines<BufReader<ChildStderr>>)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "--config-dir"])
+        .arg(dir)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env("FERRUMGATE_INITIAL_PASSWORD", "Fixture-backup$123")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut logs = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
+    let address = timeout(DEADLINE, async {
+        while let Some(line) = logs.next_line().await? {
+            if line.contains("management ready") {
+                let address = line
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("listen="))
+                    .context("management listen address")?;
+                return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
+            }
+        }
+        anyhow::bail!("management listener did not start")
+    })
+    .await??;
+    Ok((child, address, logs))
+}
+
+async fn stop_backup(child: &mut Child) -> Result<()> {
     let child_pid = child.id().context("fgate pid")?.to_string();
     assert!(
         Command::new("kill")
@@ -193,6 +395,6 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             .await?
             .success()
     );
-    assert!(timeout(deadline, child.wait()).await??.success());
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
     Ok(())
 }

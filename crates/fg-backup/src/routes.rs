@@ -33,6 +33,30 @@ use crate::{
     runtime::{BackupManager, ManagerError},
 };
 
+/// Opens a named local archive for the host's administrator-session route.
+#[cfg(unix)]
+pub async fn local_download(manager: &BackupManager, name: &str) -> Result<Response, ManagerError> {
+    let (reader, size) = manager.downloads.open_archive(name).await?;
+    let content_type = if name.ends_with(".enc") {
+        "application/octet-stream"
+    } else {
+        "application/zip"
+    };
+    let stream = tokio_util::io::ReaderStream::with_capacity(reader, 64 * 1024);
+    Ok(Response::builder()
+        .header(CACHE_CONTROL, "no-store")
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, size)
+        // open_archive only accepts a canonical ASCII backup filename.
+        .header(
+            CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        )
+        .header("x-content-type-options", "nosniff")
+        .body(Body::from_stream(stream))
+        .expect("valid backup download headers"))
+}
+
 /// Mounts all `/api/backup/*` management routes onto `router`.
 pub fn mount(router: Router, manager: Arc<BackupManager>) -> Router {
     let m_get_settings = Arc::clone(&manager);
