@@ -36,13 +36,22 @@ use tokio::{
 
 use crate::logging::RuntimeLogs;
 
+use modules::{MANAGEMENT_REGISTRY, ManagementModules};
+
+#[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
+mod backup;
 mod cert_admin;
 #[cfg(feature = "mod-ddns")]
 mod ddns;
+#[cfg(feature = "mod-ftp")]
+mod ftp;
+mod modules;
 mod nginx_import;
 #[cfg(feature = "mod-notify")]
 mod notify;
 mod portforward_admin;
+#[cfg(feature = "mod-protoroute")]
+mod protoroute;
 mod web_admin;
 #[cfg(feature = "mod-webdav")]
 mod webdav;
@@ -70,133 +79,6 @@ impl RestartTrigger {
 
 /// Names that never get history snapshots: credential and runtime state.
 const HISTORY_SKIP: [&str; 3] = ["account", "tokens", "login-ips"];
-
-const MANAGEMENT_REGISTRY: fg_core::registry::Registry = fg_core::registry::Registry::new(&[
-    "portforward",
-    "ssl",
-    "webservice",
-    #[cfg(feature = "mod-cron")]
-    "cron",
-    #[cfg(feature = "mod-notify")]
-    "notify",
-    #[cfg(feature = "mod-perf")]
-    "perf",
-    #[cfg(feature = "mod-ddns")]
-    "ddns",
-    #[cfg(feature = "mod-webdav")]
-    "webdav",
-    #[cfg(feature = "mod-filebrowser")]
-    "filebrowser",
-]);
-
-struct ManagementModules {
-    #[cfg(feature = "mod-cron")]
-    cron: Option<fg_cron::Module>,
-    #[cfg(feature = "mod-notify")]
-    notify: Option<fg_notify::Module>,
-    #[cfg(feature = "mod-perf")]
-    perf: Option<fg_perf::Module>,
-    #[cfg(feature = "mod-ddns")]
-    ddns: Option<fg_ddns::Module>,
-    #[cfg(feature = "mod-webdav")]
-    webdav: Option<fg_webdav::Module>,
-    #[cfg(feature = "mod-filebrowser")]
-    filebrowser: Option<fg_filebrowser::Module>,
-}
-
-impl ManagementModules {
-    fn enabled(&self, gateway: &fg_core::registry::Enabled) -> fg_core::registry::Enabled {
-        let disabled: Vec<_> = [
-            ("portforward", gateway.contains("portforward")),
-            ("ssl", gateway.contains("ssl")),
-            ("webservice", gateway.contains("webservice")),
-            #[cfg(feature = "mod-cron")]
-            ("cron", self.cron.is_some()),
-            #[cfg(feature = "mod-notify")]
-            ("notify", self.notify.is_some()),
-            #[cfg(feature = "mod-perf")]
-            ("perf", self.perf.is_some()),
-            #[cfg(feature = "mod-ddns")]
-            ("ddns", self.ddns.is_some()),
-            #[cfg(feature = "mod-webdav")]
-            ("webdav", self.webdav.is_some()),
-            #[cfg(feature = "mod-filebrowser")]
-            ("filebrowser", self.filebrowser.is_some()),
-        ]
-        .into_iter()
-        .filter(|(_, enabled)| !enabled)
-        .map(|(id, _)| id.to_owned())
-        .collect();
-        MANAGEMENT_REGISTRY.resolve_enabled(&disabled, false)
-    }
-
-    fn mount(&self, router: ApiRouter) -> ApiRouter {
-        #[cfg(feature = "mod-cron")]
-        let router = match &self.cron {
-            Some(module) => module.mount_admin(router),
-            None => router,
-        };
-        #[cfg(feature = "mod-notify")]
-        let router = match &self.notify {
-            Some(module) => module.mount_admin(router),
-            None => router,
-        };
-        #[cfg(feature = "mod-perf")]
-        let router = match &self.perf {
-            Some(module) => module.mount_admin(router),
-            None => router,
-        };
-        #[cfg(feature = "mod-ddns")]
-        let router = match &self.ddns {
-            Some(module) => module.mount_admin(router),
-            None => router,
-        };
-        #[cfg(feature = "mod-webdav")]
-        let router = match &self.webdav {
-            Some(module) => webdav::mount(router, module),
-            None => router,
-        };
-        #[cfg(feature = "mod-filebrowser")]
-        let router = match &self.filebrowser {
-            Some(module) => module.mount_admin(router),
-            None => router,
-        };
-        router
-    }
-
-    async fn run(self, drain: watch::Receiver<bool>) -> Result<()> {
-        let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
-        #[cfg(feature = "mod-cron")]
-        if let Some(module) = self.cron {
-            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
-        }
-        #[cfg(feature = "mod-notify")]
-        if let Some(module) = self.notify {
-            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
-        }
-        #[cfg(feature = "mod-perf")]
-        if let Some(module) = self.perf {
-            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
-        }
-        #[cfg(feature = "mod-ddns")]
-        if let Some(module) = self.ddns {
-            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
-        }
-        #[cfg(feature = "mod-webdav")]
-        if let Some(module) = self.webdav {
-            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
-        }
-        #[cfg(feature = "mod-filebrowser")]
-        if let Some(module) = self.filebrowser {
-            tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
-        }
-        drop(drain);
-        while let Some(result) = tasks.join_next().await {
-            result.context("join management module")??;
-        }
-        Ok(())
-    }
-}
 
 #[derive(Args, Default)]
 pub struct AdminOptions {
@@ -342,33 +224,7 @@ pub async fn serve(
         let settings =
             SettingsState::open_with_origin(store.clone(), MANAGEMENT_REGISTRY, origin)?;
         let shared_config_dir = data_config.canonicalize().is_ok_and(|path| path == store.dir());
-        let modules = ManagementModules {
-            #[cfg(feature = "mod-cron")]
-            cron: crate::cron::prepare(store.clone(), &settings).context("prepare Cron")?,
-            #[cfg(feature = "mod-notify")]
-            notify: notify::prepare(store.clone(), setup_events.clone(), &settings)
-                .context("prepare notifications")?,
-            #[cfg(feature = "mod-perf")]
-            perf: if settings.snapshot().disabled_modules.iter().any(|id| id == "perf") {
-                None
-            } else {
-                fg_perf::Module::configured(store.clone(), setup_events.clone())
-                    .context("prepare performance monitoring")?
-            },
-            #[cfg(feature = "mod-ddns")]
-            ddns: ddns::prepare(store.clone(), setup_events.clone(), &settings)
-                .context("prepare dynamic DNS")?,
-            #[cfg(feature = "mod-webdav")]
-            webdav: webdav::prepare(store.clone(), &settings, setup_events.clone(), demo)
-                .context("prepare WebDAV")?,
-            #[cfg(feature = "mod-filebrowser")]
-            filebrowser: if demo || settings.snapshot().disabled_modules.iter().any(|id| id == "filebrowser") {
-                None
-            } else {
-                fg_filebrowser::Module::configured(store.clone())
-                    .context("prepare File Browser")?
-            },
-        };
+        let modules = ManagementModules::prepare(&store, &settings, &setup_events, demo)?;
         let update_cache = fg_admin::update::load_cache(store.dir());
         Ok::<_, anyhow::Error>((
             Arc::new(manager),
