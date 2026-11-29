@@ -1628,3 +1628,27 @@ HTTP 重载与长请求排空、模块停用与重启、监听冲突回退、SIG
 macOS arm64、Rust stable 1.100.0。工作区离线编译后运行 191 个测试二进制，2790 项通过，9 项 Pebble ACME 按默认配置跳过。回环验收覆盖分流、被动 FTP、WebDAV、存储 Range 下载、受保护目录隐藏、备份权限和固定文本 gzip。隔离快照通过 Linux x86_64 全工作区 `--all-targets` 编译检查、最小和全功能构建、文档测试命令、模块清单与格式检查。严格 Clippy 仍有 `fg-wol` 和 `fg-gateway` 的既有告警。
 
 Linux 修复包括防火墙后端的探测与错误分类、系统统计的内存字段读取和 IPv6 地址解析。Linux 实机防火墙和文件服务、真实远程存储及性能对照仍待验收。
+
+### WP-42 UDP STUN 运行入口
+
+显式 `stun.json` 启用管理接口。生产装配接入 UDP 绑定探测，启用规则须显式配置绑定地址、数字单播对端、`disableForward` 和 `disableCheck`。`stun:read` 可读取 `/api/stun/settings` 和 `/api/stun/rules`。限制出站时停止探测，解除限制后恢复。自动映射、防火墙更改和转发依赖对应能力接线。
+
+### WP-60 Docker 只读清单
+
+显式启用的 `docker.json` 指定本地 Unix socket。`docker:read` 可按需读取 `/api/docker/info` 和 `/api/docker/containers`。查询最多并发 4 个，期限 3 秒，信息与列表响应体分别限于 256 KiB 和 4 MiB。管理响应遮蔽容器命令，省略标签和守护进程标识。生产写入、执行和真实 Docker 联调待接。
+
+### WP-61 Web 终端清单
+
+显式 `webterminal.json` 启用 `webterminal:read` 的连接、凭据预设、设置及状态查询。启动读取接受最多 1 MiB 的配置，连接和预设各限 500 条。响应仅保留允许的标识、名称、主机和认证类型等元数据。会话、本地终端、SSH 和 SFTP 均待接入。
+
+### WP-65 回环 Samba 装配
+
+显式 `smb.json` 可启动回环 Samba。管理装配要求操作员指定受信任的绝对 `smbdPath`。启用共享用户时，使用同目录或明确指定的可信 `smbpasswdPath`，通过标准输入交付预置口令。演示模式停用模块。此入口拒绝 mDNS 和非回环监听，用 `smb:read` 查看脱敏设置与运行状态。真实 Samba 和网络发现仍待验收。
+
+### WP-71 DNS 诊断入口
+
+`nettools.json` 的 `settings.dnsServer` 指定数字地址的 UDP 解析器，受权请求通过 `POST /api/nettools/run` 提交一次 `dns` 查询，然后轮询或取消任务。如 `{"tool":"dns","name":"fixture.example.test","record":"A"}`。查询期限 8 秒，响应数据报上限 4096 字节。禁用出站时拒绝新查询并取消在途任务。其他诊断工具的生产接线待后续。
+
+### 2026-11-29 STUN、Docker、Web 终端、Samba 与 DNS 验收
+
+macOS arm64、Rust stable 1.100.0。隔离副本离线编译后运行 196 个测试二进制，2800 项通过。默认跳过 9 项 Pebble ACME。新增用例验证 STUN 出站策略切换、DNS 单次查询与取消、模拟 Docker socket 的只读请求、Web 终端脱敏与 Samba 进程监督。Linux x86_64 全工作区 `--all-targets` 交叉检查通过。真实 NAT、Samba 客户端、Docker 守护进程和性能对照待验收。最小构建、全功能构建、模块清单、文档测试命令和格式检查通过。合回并行编辑后，根包 `cargo check` 通过。隔离副本的严格 Clippy 仍有 `fg-wol` 和 `fg-gateway` 的既有告警。

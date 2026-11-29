@@ -11,17 +11,21 @@
 | `portforward` | `fgate` 运行 TCP/UDP 转发，支持多目标、来源规则、配额、出站 PROXY、回环指标和管理 API 查询及分组 | 转发规则写入、Lucky 导入及防火墙实机联调（WP-34、37） |
 | `ddns` | `fgate` 从显式 `ddns.json` 装配调度、事件与受保护的管理查询（WP-40） | 管理写入、统一出站组件与真实 DNS 提供商联调 |
 | `protoroute` | `fgate` 从显式配置启动 TCP 协议分流，并提供保护的管理查询（WP-35） | 敲门、SPA、防火墙协作、配置写入和更广的部署验收 |
-| `stun`、`frp`、`tailscale`、`netbird`、`easytier`、`cloudflared` | 各有可选 crate 和 Cargo feature | 根进程装配和真实 NAT 与隧道联调（WP-42～46） |
+| `stun` | `fgate` 支持显式 UDP STUN 绑定探测和受保护的规则状态（WP-42） | 自动映射、内置转发、真实 NAT 环境 |
+| `frp`、`tailscale`、`netbird`、`easytier`、`cloudflared` | 各有可选 crate 和 Cargo feature | 根进程装配和真实隧道联调（WP-44～46） |
 | `waf`、`guard`、`knock` | 已有规则引擎、防护和单包授权组件及测试 | 站点和根进程装配、CRS 回归、真实防火墙（WP-50～55） |
 | `webdav` | `fgate` 从显式配置运行回环 WebDAV，复用共享用户和受限根目录（WP-63） | 共享证书、配置写入、自助改密与外部部署验收 |
 | `filebrowser` | `fgate` 可监督配置指定的 File Browser 程序并提供管理查询（WP-66） | 安装链路、配置写入和真实 Quantum 联调 |
 | `ftp` | `fgate` 可运行回环被动 FTP，使用文件用户和受限根目录（WP-64） | FTPS 证书接线、配置写入和独立共享用户生命周期 |
 | `storage` | `fgate` 提供本地挂载清单、受限目录查询和流式下载（WP-67） | 文件写入、WebDAV/SMB 后端和实机联调 |
 | `backup` | `fgate` 在显式存储和备份配置下支持本地手动或定时备份、状态和元数据（WP-70） | 下载、恢复、远程目标和实机验收 |
-| `docker`、`webterminal`、`smb` | 各有可选 crate 和 Cargo feature | 根进程装配、权限和生产后端联调（WP-60、61、65） |
+| `docker` | `fgate` 支持显式 Unix socket 的 Engine 与容器只读查询（WP-60） | 容器管理、Compose、SSH 与真实 Docker 联调 |
+| `webterminal` | `fgate` 提供显式配置的脱敏连接与凭据清单（WP-61） | 会话、SSH、SFTP 和本机终端 |
+| `smb` | `fgate` 托管显式配置的回环 Samba，并提供脱敏设置与状态（WP-65） | 真实 Samba、网络发现和在线配置写入 |
 | `notify` | `fgate` 按 `notify.json` 启动事件投递，提供脱敏的管理 API、历史和待重试队列（WP-68） | 配置写入、渠道格式对齐和真实服务商联调 |
 | `perf` | `fgate` 按 `perf.json` 启动采样，在支持的平台采集进程 CPU/RSS，提供历史、规则、告警和指标读接口（WP-69） | 站点和托管进程数据、规则写入、跨平台采样 |
-| `nettools`、`wol` | 各有可选 crate 和 Cargo feature | 根进程装配、系统组件与设备联调（WP-71、72） |
+| `nettools` | `fgate` 支持对指定 UDP 解析器发起有界 DNS 查询，查询可轮询或取消（WP-71） | 其他诊断工具和运行指标 |
+| `wol` | 已有网络唤醒 crate 和 Cargo feature | 根进程装配、SSH 能力与真实设备联调（WP-72） |
 | `cron` | `fgate` 从显式 `cron.json` 装配计划任务调度和受保护的管理接口（WP-62） | 自定义 DNS、统一时区与日志来源 |
 
 平台已接入配置历史、回滚、管理 API、会话与 API 令牌、审计、本地诊断 ZIP 和 `ctl`/MCP。管理 SPA 和各业务页面仍待交付。部署契约见 [DESIGN.md](docs/DESIGN.md)。以下为原始架构规划，当前执行顺序以上方进度表为准。
