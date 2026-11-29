@@ -1,11 +1,12 @@
 //! Local release checksum, signing, and verification commands.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use fg_release_sig::SecretKey;
+use fg_release_sig::{ChecksumEntry, SecretKey};
 
 use crate::package::tools::{sha256_file, verify_file_sha256};
 
@@ -13,7 +14,8 @@ const USAGE: &str = "cargo run -p xtask -- sign <command>\n\
     keygen --dir <dir> --password-file <file>\n\
     checksums --output <file> <artifact>...\n\
     sign --checksums <file> --key <file> --password-file <file> --trusted-comment <text>\n\
-    verify --checksums <file> --signature <file> --public-key <file> --artifact <file>";
+    verify --checksums <file> --signature <file> --public-key <file> --artifact <file>\n\
+    verify-all --checksums <file> --signature <file> --public-key <file> --artifacts <file>...";
 // Use the same checksum and signature limits as the online upgrade path.
 const MAX_CHECKSUMS: u64 = 1 << 20;
 const MAX_SIGNATURE: u64 = 64 << 10;
@@ -30,6 +32,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             "checksums" => checksums(flags)?,
             "sign" => sign(flags)?,
             "verify" => verify(flags)?,
+            "verify-all" => verify_all(flags)?,
             _ => bail!("unknown sign subcommand; usage: {USAGE}"),
         },
     }
@@ -155,15 +158,7 @@ fn verify(args: &[String]) -> Result<()> {
         ["--checksums", "--signature", "--public-key", "--artifact"],
     )?
     .map(Path::new);
-    let key = read_metadata(public_key, MAX_PUBLIC_KEY)?;
-    let key = std::str::from_utf8(&key).context("public key is not valid UTF-8")?;
-    let checksums = read_metadata(checksums, MAX_CHECKSUMS)?;
-    let signature = read_metadata(signature, MAX_SIGNATURE)?;
-    let key_id = fg_release_sig::verify(&[key], &checksums, &signature)
-        .context("verify release checksum signature")?;
-
-    let checksums = std::str::from_utf8(&checksums).context("checksum file is not valid UTF-8")?;
-    let entries = fg_release_sig::verify_checksums_file(checksums)?;
+    let (key_id, entries) = verify_manifest(checksums, signature, public_key)?;
     let filename = artifact_filename(artifact)?;
     let entry = entries
         .iter()
@@ -180,6 +175,77 @@ fn verify(args: &[String]) -> Result<()> {
         entry.sha256
     );
     Ok(())
+}
+
+fn verify_all(args: &[String]) -> Result<()> {
+    let artifacts_start = args
+        .iter()
+        .position(|argument| argument == "--artifacts")
+        .context("--artifacts is required")?;
+    let artifacts = &args[artifacts_start + 1..];
+    ensure!(
+        !artifacts.is_empty(),
+        "--artifacts requires at least one file"
+    );
+    let [checksums, signature, public_key] = options(
+        &args[..artifacts_start],
+        ["--checksums", "--signature", "--public-key"],
+    )?
+    .map(Path::new);
+
+    let (key_id, entries) = verify_manifest(checksums, signature, public_key)?;
+    let mut signed: HashMap<_, _> = entries
+        .iter()
+        .map(|entry| (entry.filename.as_str(), None))
+        .collect();
+    for artifact in artifacts.iter().map(Path::new) {
+        let filename = artifact_filename(artifact)?;
+        let supplied = signed.get_mut(filename).with_context(|| {
+            format!("artifact `{filename}` is missing from the signed checksums")
+        })?;
+        ensure!(
+            supplied.replace(artifact).is_none(),
+            "artifact `{filename}` was specified more than once"
+        );
+    }
+    let artifact_paths = entries
+        .iter()
+        .map(|entry| {
+            signed[entry.filename.as_str()]
+                .with_context(|| format!("signed artifact `{}` was not supplied", entry.filename))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (entry, artifact) in entries.iter().zip(artifact_paths) {
+        let metadata = fs::symlink_metadata(artifact)
+            .with_context(|| format!("inspect artifact `{}`", entry.filename))?;
+        ensure!(
+            metadata.is_file(),
+            "artifact `{}` is not a regular file",
+            entry.filename
+        );
+        verify_file_sha256(artifact, &entry.sha256)?;
+    }
+    println!(
+        "Verified all {} signed artifacts (minisign key {key_id})",
+        entries.len()
+    );
+    Ok(())
+}
+
+fn verify_manifest(
+    checksums: &Path,
+    signature: &Path,
+    public_key: &Path,
+) -> Result<(String, Vec<ChecksumEntry>)> {
+    let key = read_metadata(public_key, MAX_PUBLIC_KEY)?;
+    let key = std::str::from_utf8(&key).context("public key is not valid UTF-8")?;
+    let checksums = read_metadata(checksums, MAX_CHECKSUMS)?;
+    let signature = read_metadata(signature, MAX_SIGNATURE)?;
+    let key_id = fg_release_sig::verify(&[key], &checksums, &signature)
+        .context("verify release checksum signature")?;
+
+    let checksums = std::str::from_utf8(&checksums).context("checksum file is not valid UTF-8")?;
+    Ok((key_id, fg_release_sig::verify_checksums_file(checksums)?))
 }
 
 fn artifact_filename(path: &Path) -> Result<&str> {

@@ -190,3 +190,98 @@ fn verifies_explicit_artifact_against_signed_checksums() {
             .contains("input must be a regular file")
     );
 }
+
+#[test]
+fn verifies_exact_set_of_signed_artifacts_without_partial_success() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let checksums = directory.path().join("checksums.txt");
+    let signature = directory.path().join("checksums.txt.minisig");
+    let public_key = directory.path().join("fixture.pub");
+    let first = directory.path().join("first.tar.gz");
+    let second = directory.path().join("second.fpk");
+    let extra = directory.path().join("extra.tar.gz");
+    let manifest = format!(
+        "{}  first.tar.gz\n{}  second.fpk\n",
+        sha256_bytes(b"first"),
+        sha256_bytes(b"second")
+    );
+    let key = SecretKey::from_seed(KeyId([5; 8]), [6; 32]);
+    fs::write(&public_key, key.public_key().to_pub_file("fixture key"))?;
+    fs::write(&checksums, &manifest)?;
+    fs::write(
+        &signature,
+        key.sign(manifest.as_bytes(), "fixture signature", "fixture release")?,
+    )?;
+    fs::write(&first, b"first")?;
+    fs::write(&second, b"second")?;
+    let run = |artifacts: &[&std::path::Path]| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "verify-all", "--public-key"])
+            .arg(&public_key)
+            .arg("--signature")
+            .arg(&signature)
+            .arg("--checksums")
+            .arg(&checksums)
+            .arg("--artifacts")
+            .args(artifacts)
+            .output()
+    };
+    let verified = run(&[&second, &first])?;
+    assert!(verified.status.success(), "{verified:?}");
+    assert_eq!(
+        String::from_utf8(verified.stdout)?.trim(),
+        format!(
+            "Verified all 2 signed artifacts (minisign key {})",
+            key.key_id()
+        )
+    );
+
+    for (artifacts, message) in [
+        (
+            vec![first.as_path()],
+            "signed artifact `second.fpk` was not supplied",
+        ),
+        (
+            vec![&first, &second, &extra],
+            "artifact `extra.tar.gz` is missing",
+        ),
+        (
+            vec![&first, &first],
+            "first.tar.gz` was specified more than once",
+        ),
+        (Vec::new(), "--artifacts requires at least one file"),
+    ] {
+        let output = run(&artifacts)?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains(message), "{error}");
+    }
+
+    fs::write(&second, b"changed")?;
+    let mismatched = run(&[&first, &second])?;
+    assert!(!mismatched.status.success());
+    assert!(mismatched.stdout.is_empty());
+    assert!(String::from_utf8(mismatched.stderr)?.contains("SHA-256 mismatch"));
+
+    #[cfg(unix)]
+    {
+        let backing_file = directory.path().join("backing");
+        fs::write(&backing_file, b"second")?;
+        fs::remove_file(&second)?;
+        std::os::unix::fs::symlink(backing_file, &second)?;
+        let symlink = run(&[&first, &second])?;
+        assert!(!symlink.status.success());
+        assert!(symlink.stdout.is_empty());
+        assert!(String::from_utf8(symlink.stderr)?.contains("not a regular file"));
+    }
+
+    fs::write(&checksums, format!("{manifest}\n"))?;
+    let invalid_signature = run(&[&first, &second])?;
+    assert!(!invalid_signature.status.success());
+    assert!(invalid_signature.stdout.is_empty());
+    assert!(
+        String::from_utf8(invalid_signature.stderr)?.contains("verify release checksum signature")
+    );
+    Ok(())
+}
