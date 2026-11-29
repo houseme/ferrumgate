@@ -159,6 +159,7 @@ pub struct UpgradeResult {
 /// - Otherwise pulls the new image (with mirror fallback), renames old container, recreates
 ///   with preserved config, starts new container, and removes old. On create/start failure,
 ///   **automatically rolls back** by restoring & restarting the old container!
+#[allow(clippy::too_many_arguments)]
 pub async fn upgrade_container<F>(
     client: &DockerClient,
     self_guard: &SelfGuard,

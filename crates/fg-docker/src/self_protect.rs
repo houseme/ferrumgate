@@ -130,7 +130,7 @@ impl SelfDetector for StaticSelfDetector {
 /// Parses a 64-character hex Docker container ID from `/proc/self/cgroup` or `/proc/self/mountinfo`.
 pub fn parse_container_id_from_cgroup(content: &str) -> Option<String> {
     for line in content.lines() {
-        for token in line.split(|c: char| matches!(c, '/' | ':' | ' ' | '\t' | ',' | ';')) {
+        for token in line.split(['/', ':', ' ', '\t', ',', ';']) {
             // Handle systemd scopes like `docker-<64hex>.scope` or `cri-containerd-<64hex>.scope`.
             let trimmed = token.strip_suffix(".scope").unwrap_or(token);
             let candidate = trimmed
