@@ -1,7 +1,11 @@
-use std::sync::Arc;
+use std::{
+    io::{Cursor, Read},
+    path::PathBuf,
+    sync::Arc,
+};
 
 use anyhow::Result;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use fg_admin::{
     Admin, ApiRouter, Principal, SystemRoutes,
     publicip::{Family, PublicIpCache},
@@ -9,6 +13,16 @@ use fg_admin::{
 use fg_core::{registry::Registry, settings::Settings};
 
 fn router() -> Admin {
+    router_with("/tmp/ferrumgate-config".into(), Settings::default(), |_| {
+        Some(Principal::Session { read_only: false })
+    })
+}
+
+fn router_with(
+    config_dir: PathBuf,
+    settings: Settings,
+    principal: impl Fn(&HeaderMap) -> Option<Principal> + Send + Sync + 'static,
+) -> Admin {
     // AccountManager holds an exclusive .account.lock for its whole
     // lifetime, and tests using this helper run in parallel: give each
     // call its own account directory.
@@ -24,10 +38,10 @@ fn router() -> Admin {
     let registry = Registry::new(&["webservice", "ssl", "portforward"]);
     let enabled = registry.resolve_enabled(&["portforward".to_owned()], false);
     SystemRoutes {
-        config_dir: "/tmp/ferrumgate-config".into(),
+        config_dir,
         modules: Arc::new((registry, enabled)),
         started_at: std::time::SystemTime::now(),
-        settings: Arc::new(Settings::default()),
+        settings: Arc::new(settings),
         public_ip: Arc::new(|_| {
             Box::pin(async { Err("测试中不查询".to_owned()) })
                 as std::pin::Pin<
@@ -52,13 +66,16 @@ fn router() -> Admin {
         signing_key: std::sync::Arc::new(vec![0u8; 32]),
         accounts: Arc::new(accounts),
     }
-    .register(ApiRouter::new(|_| {
-        Some(Principal::Session { read_only: false })
-    }))
+    .register(ApiRouter::new(principal))
     .finish()
 }
 
 async fn get(admin: Admin, path: &str) -> Result<(StatusCode, serde_json::Value)> {
+    let (status, _, bytes) = get_raw(admin, path).await?;
+    Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+async fn get_raw(admin: Admin, path: &str) -> Result<(StatusCode, HeaderMap, hyper::body::Bytes)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let service = axum::Router::new().merge(admin.router);
@@ -80,13 +97,107 @@ async fn get(admin: Admin, path: &str) -> Result<(StatusCode, serde_json::Value)
         .header("host", address.to_string())
         .body(http_body_util::Full::new(hyper::body::Bytes::new()))?;
     let response = sender.send_request(request).await?;
-    let status = response.status();
-    let bytes = http_body_util::BodyExt::collect(response.into_body())
-        .await?
-        .to_bytes();
-    let body = serde_json::from_slice(&bytes)?;
+    let (parts, body) = response.into_parts();
+    let bytes = http_body_util::BodyExt::collect(body).await?.to_bytes();
     server.abort();
-    Ok((status, body))
+    Ok((parts.status, parts.headers, bytes))
+}
+
+#[tokio::test]
+async fn diagnostics_preview_and_zip_include_only_selected_facts() -> Result<()> {
+    const ROUTE: &str = "/api/system/diagnostics";
+    let dir = tempfile::tempdir()?;
+    for (name, content) in [
+        ("ferrumgate.json", "fixture-config-secret"),
+        ("account.json", "fixture-account-secret"),
+        ("tokens.json", "fixture-token-secret"),
+        ("gateway.log", "fixture-log-secret"),
+    ] {
+        std::fs::write(
+            dir.path().join(name),
+            serde_json::json!({"password": content}).to_string(),
+        )?;
+    }
+    let settings: Settings = serde_json::from_value(serde_json::json!({
+        "listen": "192.0.2.56:16680",
+        "httpsListen": "[2001:db8::1]:443",
+        "timeZone": "fixture-settings-identifier",
+    }))?;
+    let admin = || {
+        router_with(dir.path().into(), settings.clone(), |_| {
+            Some(Principal::Session { read_only: false })
+        })
+    };
+    let configured = admin();
+    let operation = &configured.document()["paths"][ROUTE]["get"];
+    assert_eq!(operation["x-token-allowed"], false);
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/zip"]["schema"]["format"],
+        "binary"
+    );
+    let (status, preview) = get(configured, ROUTE).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(preview["files"].as_array().unwrap().len(), 3);
+
+    let (status, headers, bytes) = get_raw(admin(), &format!("{ROUTE}?preview=0&logs=1")).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_TYPE], "application/zip");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"ferrumgate-diagnostics.zip\""
+    );
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(bytes.len() <= 32 * 1024);
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    assert_eq!(archive.len(), 3);
+    let listed = preview["files"].as_array().unwrap();
+    for (file, expected) in listed
+        .iter()
+        .zip(["README.txt", "summary.json", "modules.json"])
+    {
+        assert_eq!(file["name"], expected);
+        let mut exported = String::new();
+        archive.by_name(expected)?.read_to_string(&mut exported)?;
+        let previewed = file["content"].as_str().unwrap();
+        assert_eq!(file["size"], previewed.len());
+        for text in [&*exported, previewed] {
+            for excluded in [
+                "fixture-",
+                "192.0.2.56",
+                "2001:db8::1",
+                dir.path().to_str().unwrap(),
+            ] {
+                assert!(!text.contains(excluded));
+            }
+        }
+        if expected == "summary.json" {
+            let summary: serde_json::Value = serde_json::from_str(&exported)?;
+            assert_eq!(summary["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(summary["os"], std::env::consts::OS);
+            assert!(summary["uptimeSeconds"].is_u64());
+        } else {
+            assert_eq!(exported, previewed);
+        }
+    }
+
+    assert_eq!(
+        get_raw(admin(), &format!("{ROUTE}?preview=2")).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    let url = format!("{ROUTE}?preview=0");
+    let token = router_with(dir.path().into(), Settings::default(), |_| {
+        Some(Principal::Token {
+            scopes: vec!["*".into()],
+        })
+    });
+    assert_eq!(get_raw(token, &url).await?.0, StatusCode::FORBIDDEN);
+    let readonly = router_with(dir.path().into(), Settings::default(), |_| {
+        Some(Principal::Session { read_only: true })
+    });
+    assert_eq!(get_raw(readonly, &url).await?.0, StatusCode::FORBIDDEN);
+    let anonymous = router_with(dir.path().into(), Settings::default(), |_| None);
+    assert_eq!(get_raw(anonymous, &url).await?.0, StatusCode::UNAUTHORIZED);
+    Ok(())
 }
 
 #[tokio::test]

@@ -24,7 +24,6 @@ getrandom.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 percent-encoding.workspace = true
-regex.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
@@ -34,6 +33,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tokio-stream.workspace = true
 tracing.workspace = true
 url.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 bcrypt.workspace = true
