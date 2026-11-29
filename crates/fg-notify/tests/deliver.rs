@@ -5,7 +5,13 @@
 
 mod common;
 
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
 
 use fg_config::ConfigStore;
 use fg_core::events::{Event, EventBus, Kind};
@@ -140,6 +146,84 @@ async fn running(
     // publish racing the registration.
     tokio::time::sleep(Duration::from_millis(100)).await;
     (drain_tx, handle)
+}
+
+#[tokio::test]
+async fn restricted_module_blocks_live_manual_and_backfill_delivery() {
+    let server = common::FakeHttp::start("200 OK", "ok").await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = ConfigStore::open(dir.path()).expect("store");
+    let events = EventBus::default();
+    let restricted = Arc::new(AtomicBool::new(true));
+    let policy = restricted.clone();
+    let mut channel = webhook_channel("channel", &server.base);
+    channel.proxy = ChannelProxy::Direct;
+    let deps = Deps {
+        restrict_outbound: Some(Arc::new(move || policy.load(Ordering::Acquire))),
+        ..Deps::default()
+    };
+    assert!(
+        Module::configured(store.clone(), events.clone(), deps.clone())
+            .expect("inspect missing config")
+            .is_none()
+    );
+    store
+        .save(
+            "notify",
+            &FileConfig {
+                channels: vec![channel.clone()],
+                rules: vec![auth_rule("rule", &["channel"])],
+                ..FileConfig::default()
+            },
+        )
+        .expect("save config");
+    let pending_path = store.data_dir("notify").unwrap().join("pending.json");
+    let mut pending = PendingQueue::default();
+    assert!(
+        pending
+            .push(
+                "channel",
+                PendingMessage {
+                    enqueued_at: SystemTime::now(),
+                    event: "auth.failed".into(),
+                    title: "retained notification".into(),
+                    body: "queued body".into(),
+                }
+            )
+            .is_none()
+    );
+    pending.save(&pending_path).expect("seed backlog");
+    let module = Module::configured(store, events.clone(), deps)
+        .expect("valid config")
+        .expect("configured module");
+    let dispatcher = module.dispatcher();
+    let (drain_tx, handle) = running(module).await;
+    assert!(
+        dispatcher
+            .test_send(&channel)
+            .await
+            .unwrap_err()
+            .contains("restricted")
+    );
+    dispatcher
+        .handle_event(Arc::new(Event::new(Kind::AuthFailed, "auth")))
+        .await;
+    assert!(server.captured().is_empty());
+    assert_eq!(dispatcher.pending_total(), 1);
+
+    restricted.store(false, Ordering::Release);
+    events.publish(Event::new(Kind::AuthFailed, "auth"));
+    common::wait_until(|| dispatcher.pending_total() == 0).await;
+    assert_eq!(server.captured().len(), 2);
+    drain_tx.send(true).expect("drain");
+    handle.await.expect("join").expect("drained");
+    assert_eq!(dispatcher.pending_total(), 0);
+    assert!(
+        PendingQueue::load(&pending_path)
+            .expect("read saved backlog")
+            .is_empty()
+    );
+    server.stop();
 }
 
 #[tokio::test]
@@ -325,10 +409,13 @@ async fn test_send_failure_is_reported_without_queueing() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = ConfigStore::open(dir.path()).expect("store");
     let events = EventBus::default();
+    let mut channel = webhook_channel("ch0000000001", &format!("http://{addr}"));
+    channel.config.url.push_str("?key=fixture-webhook-secret");
+    channel.proxy = ChannelProxy::Direct;
     let module = module_with(
         &store,
         &events,
-        webhook_channel("ch0000000001", &format!("http://{addr}")),
+        channel,
         auth_rule("rule00000001", &["ch0000000001"]),
     );
     let channel = module.config().read().await.channels[0].clone();
@@ -338,6 +425,7 @@ async fn test_send_failure_is_reported_without_queueing() {
         .await
         .expect_err("endpoint is down");
     assert!(!error.is_empty());
+    assert!(!error.contains("fixture-webhook-secret"));
     assert!(
         module.dispatcher().pending_total() == 0,
         "test sends never queue"

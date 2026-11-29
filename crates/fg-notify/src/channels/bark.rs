@@ -40,7 +40,7 @@ pub(crate) async fn send(
     require_2xx(status)?;
     let code = json_number(&text, "code");
     if code != Some(200) {
-        return Err(format!("Bark 返回业务码 {code:?}：{text}"));
+        return Err(format!("Bark 返回业务码 {code:?}"));
     }
     Ok(())
 }

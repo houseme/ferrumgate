@@ -1848,6 +1848,7 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.23.1",
+ "fg-admin",
  "fg-config",
  "fg-core",
  "fg-i18n",

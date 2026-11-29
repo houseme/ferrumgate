@@ -6,12 +6,13 @@
 //! 接口。模块布局与分层遵循 `docs/plan/00-conventions.md` §2，行为细节见
 //! `docs/plan/WP-68-notify.md`。
 //!
-//! 装配方式（根包统一接线，本包不进 REGISTRY/bootstrap）：
+//! 根进程从显式的 `notify.json` 装配模块：
 //!
 //! ```ignore
-//! let module = fg_notify::Module::new(store, events, fg_notify::Deps::default())?;
-//! let router = module.mount(router);       // 挂到管理路由（/api/notify/…）
-//! registry.spawn(module, drain);           // Module::run 订阅事件并补推
+//! if let Some(module) = fg_notify::Module::configured(store, events, deps)? {
+//!     let router = module.mount_admin(router);
+//!     fg_core::module::Module::run(module, drain).await?;
+//! }
 //! ```
 //!
 //! 事件 → 渠道的映射由规则决定（`rule_matches`）：事件类型通配、级别
@@ -69,6 +70,8 @@ pub struct Deps {
     pub update_proxy: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
     /// The server UI language (used when `settings.language` is empty).
     pub server_language: Option<Arc<dyn Fn() -> String + Send + Sync>>,
+    /// Whether new outbound delivery attempts are currently prohibited.
+    pub restrict_outbound: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// Mutable dispatch state behind one mutex: dedup windows, the pending
@@ -98,8 +101,8 @@ impl Dispatcher {
     /// loaded from `pending_path` (a broken file starts empty with a
     /// warning, the config UI can always clear it).
     fn new(config: Arc<RwLock<FileConfig>>, pending_path: PathBuf, deps: Deps) -> Arc<Self> {
-        let pending = PendingQueue::load(&pending_path).unwrap_or_else(|error| {
-            tracing::warn!(%error, path = %pending_path.display(), "pending queue ignored");
+        let pending = PendingQueue::load(&pending_path).unwrap_or_else(|_| {
+            tracing::warn!(path = %pending_path.display(), "pending queue ignored");
             PendingQueue::default()
         });
         let backlog = pending.total();
@@ -154,6 +157,25 @@ impl Dispatcher {
         )
     }
 
+    fn outbound_restricted(&self) -> bool {
+        self.deps
+            .restrict_outbound
+            .as_ref()
+            .is_some_and(|restricted| restricted())
+    }
+
+    async fn send_channel(
+        &self,
+        channel: &Channel,
+        message: &Message,
+        effective: &proxy::Effective,
+    ) -> Result<(), String> {
+        if self.outbound_restricted() {
+            return Err("notification outbound delivery restricted".to_owned());
+        }
+        channels::send(channel, message, effective, &self.root).await
+    }
+
     /// Subscribes to the event bus; the handler renders and spawns the
     /// channel sends, so the bus queue never waits on SMTP.
     fn subscribe(self: &Arc<Self>, events: &EventBus) -> Result<Subscription> {
@@ -169,19 +191,21 @@ impl Dispatcher {
     /// Matches one event against the rules and starts one delivery task
     /// per matched (rule, channel) pair. Never blocks on channel I/O.
     pub async fn handle_event(self: &Arc<Self>, event: Arc<Event>) {
-        let config = self.config.read().await.clone();
-        let settings = config.settings.clone();
-        let lang = self.language(&settings);
+        if self.root.is_cancelled() || self.outbound_restricted() {
+            return;
+        }
+        let config = self.config.read().await;
+        let settings = &config.settings;
+        let lang = self.language(settings);
         let policy = RetryPolicy::from_settings(settings.effective_retries());
         let pending_on = settings.effective_pending_hours() > 0;
         let now = SystemTime::now();
         let name = event.kind.info().name;
-        let mut jobs = Vec::new();
         for rule in &config.rules {
             if !rule_matches(rule, &event) {
                 continue;
             }
-            let mut message = build_message(&event, &settings, &lang);
+            let mut message = build_message(&event, settings, &lang);
             let template = if rule.template.is_empty() {
                 limits::DEFAULT_TEMPLATE
             } else {
@@ -218,17 +242,27 @@ impl Dispatcher {
                 else {
                     continue;
                 };
-                jobs.push((channel.clone(), message.clone()));
+                let Ok(permit) = Arc::clone(&self.sends).try_acquire_owned() else {
+                    self.record(
+                        &mut self.lock(),
+                        &channel.key,
+                        name,
+                        Outcome::Dropped(0),
+                        0,
+                        Some("notification delivery limit reached".to_owned()),
+                    );
+                    return;
+                };
+                let channel = channel.clone();
+                let message = message.clone();
+                let dispatcher = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    dispatcher
+                        .deliver_live(channel, message, name, policy, pending_on)
+                        .await;
+                });
             }
-        }
-        drop(config);
-        for (channel, message) in jobs {
-            let dispatcher = Arc::clone(self);
-            tokio::spawn(async move {
-                dispatcher
-                    .deliver_live(channel, message, name, policy, pending_on)
-                    .await;
-            });
         }
     }
 
@@ -294,12 +328,6 @@ impl Dispatcher {
         policy: RetryPolicy,
         pending_on: bool,
     ) {
-        let _permit = self
-            .sends
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("semaphore is never closed");
         let effective = {
             let config = self.config.read().await;
             self.effective_proxy(&config.settings, &channel)
@@ -313,7 +341,7 @@ impl Dispatcher {
         let mut attempt = 1u32;
         let last_error: String;
         loop {
-            match channels::send(&channel, &message, &effective, &self.root).await {
+            match self.send_channel(&channel, &message, &effective).await {
                 Ok(()) => {
                     let had_backlog = self.lock().pending.has_backlog(&channel.key);
                     {
@@ -401,6 +429,11 @@ impl Dispatcher {
     /// failure doubles the wait; a success lets the rest run immediately).
     /// The state mutex is never held across a send.
     async fn backfill_pass(self: &Arc<Self>) {
+        // Paused outbound never mutates a persisted backlog (in particular
+        // on demo startup). The first allowed pass applies retention.
+        if self.root.is_cancelled() || self.outbound_restricted() {
+            return;
+        }
         let config = self.config.read().await.clone();
         let retention =
             Duration::from_secs(u64::from(config.settings.effective_pending_hours()) * 3600);
@@ -466,7 +499,14 @@ impl Dispatcher {
         // Phase 2 (unlocked sends): per channel, earliest first, stop on
         // the first failure (the next attempt waits doubled).
         for key in keys {
+            let mut changed = false;
             loop {
+                if self.root.is_cancelled() || self.outbound_restricted() {
+                    break;
+                }
+                let Ok(_permit) = self.sends.try_acquire() else {
+                    break;
+                };
                 let work = {
                     let mut state = self.lock();
                     state.pending.take_due(&key, now)
@@ -488,21 +528,25 @@ impl Dispatcher {
                     break;
                 };
                 let event_name = message.event.clone();
-                let result = channels::send(
-                    &channel,
-                    &backfill_message(&message),
-                    &effective,
-                    &self.root,
-                )
-                .await;
+                let result = self
+                    .send_channel(&channel, &backfill_message(&message), &effective)
+                    .await;
                 let mut state = self.lock();
+                let head = state
+                    .pending
+                    .channels
+                    .get(&key)
+                    .and_then(|backlog| backlog.messages.front());
+                if head != Some(&message) {
+                    break;
+                }
+                changed = true;
                 match result {
                     Ok(()) => {
                         state.pending.pop(&key);
                         self.record(&mut state, &key, &event_name, Outcome::Sent, 1, None);
                     }
                     Err(error) => {
-                        state.pending.requeue_front(&key, message);
                         state.pending.on_failure(&key, SystemTime::now());
                         self.record(
                             &mut state,
@@ -512,16 +556,11 @@ impl Dispatcher {
                             1,
                             Some(error),
                         );
-                        self.persist_pending(&state);
                         break;
                     }
                 }
             }
-            let pending_left = {
-                let state = self.lock();
-                state.pending.backlog(&key) > 0
-            };
-            if pending_left {
+            if changed {
                 let state = self.lock();
                 self.persist_pending(&state);
             }
@@ -627,6 +666,10 @@ impl Dispatcher {
 
     /// One test send (no retry, no pending; the outcome is recorded).
     pub async fn test_send(self: &Arc<Self>, channel: &Channel) -> Result<(), String> {
+        let _permit = self
+            .sends
+            .try_acquire()
+            .map_err(|_| "notification delivery limit reached".to_owned())?;
         let config = self.config.read().await;
         let settings = config.settings.clone();
         let lang = self.language(&settings);
@@ -641,7 +684,7 @@ impl Dispatcher {
             server: settings.server_name.clone(),
             vars: BTreeMap::new(),
         };
-        let result = channels::send(channel, &message, &effective, &self.root).await;
+        let result = self.send_channel(channel, &message, &effective).await;
         let mut state = self.lock();
         match &result {
             Ok(()) => self.record(
@@ -767,6 +810,35 @@ impl Module {
                 "notify.json has a problem; fix it in the management UI"
             );
         }
+        Self::from_config(store, events, deps, config)
+    }
+
+    /// Prepares only an explicitly configured instance. Invalid settings
+    /// are rejected before subscribing to events or starting deliveries.
+    pub fn configured(
+        store: Arc<ConfigStore>,
+        events: EventBus,
+        deps: Deps,
+    ) -> Result<Option<Self>> {
+        let Loaded::Found(config) = store.load::<FileConfig>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+        let config = normalize(config);
+        let problems = validate(&config);
+        anyhow::ensure!(
+            problems.is_empty(),
+            "invalid notify.json ({} validation problems)",
+            problems.len()
+        );
+        Self::from_config(store, events, deps, config).map(Some)
+    }
+
+    fn from_config(
+        store: Arc<ConfigStore>,
+        events: EventBus,
+        deps: Deps,
+        config: FileConfig,
+    ) -> Result<Self> {
         let config = Arc::new(RwLock::new(config));
         let notify_dir = store.data_dir(model::FILE_NAME)?;
         let pending_path = notify_dir.join(model::limits::PENDING_FILE_NAME);
@@ -804,6 +876,11 @@ impl Module {
         routes::mount(router, Arc::clone(&self.state))
     }
 
+    /// Registers protected notification operations on the management API.
+    pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
+        routes::mount_admin(router, Arc::clone(&self.state))
+    }
+
     /// The live desired config snapshot (already normalized once loaded).
     pub fn config(&self) -> Arc<RwLock<FileConfig>> {
         Arc::clone(&self.state.config)
@@ -822,24 +899,32 @@ impl fg_core::module::Module for Module {
     /// Subscribes to the event bus and runs the backfill loop until the
     /// drain signal; the subscription is removed on the way out.
     async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
+        let cancel = self.dispatcher.root.clone();
+        let _cancel_on_exit = cancel.clone().drop_guard();
+        if *drain.borrow() {
+            return Ok(());
+        }
         let subscription = self.dispatcher.subscribe(&self.events)?;
-        let cancel = CancellationToken::new();
-        let backfill_dispatcher = Arc::clone(&self.dispatcher);
-        let backfill_cancel = cancel.clone();
-        let backfill = tokio::spawn(async move {
-            backfill_dispatcher.run_backfill(backfill_cancel).await;
-        });
-        // Flush due backlog once right after start (restart resume).
-        self.dispatcher.kick.notify_waiters();
-        while drain
-            .changed()
-            .await
-            .is_ok_and(|_| !*drain.borrow_and_update())
-        {}
+        let backfill = Arc::clone(&self.dispatcher).run_backfill(cancel.clone());
+        tokio::pin!(backfill);
+        tokio::select! {
+            biased;
+            _ = drain.wait_for(|&draining| draining) => {}
+            () = &mut backfill => return Ok(()),
+        }
         tracing::info!(module = "notify", "draining the notify module");
         cancel.cancel();
         drop(subscription);
-        let _ = backfill.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            backfill.await;
+            let _idle = self
+                .dispatcher
+                .sends
+                .acquire_many(limits::SEND_CONCURRENCY_MAX as u32)
+                .await;
+        })
+        .await
+        .context("notification drain deadline exceeded")?;
         Ok(())
     }
 }

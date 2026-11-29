@@ -329,12 +329,11 @@ impl Session {
     async fn reply(&mut self) -> Result<u16, String> {
         loop {
             let line = self.read_line().await?;
-            if line.len() < 3 || !line[..3].bytes().all(|byte| byte.is_ascii_digit()) {
-                return Err(format!("SMTP 响应无法解析：{line}"));
-            }
-            let code: u16 = line[..3]
-                .parse()
-                .map_err(|_| format!("SMTP 响应无法解析：{line}"))?;
+            let code: u16 = line
+                .get(..3)
+                .filter(|prefix| prefix.bytes().all(|byte| byte.is_ascii_digit()))
+                .and_then(|prefix| prefix.parse().ok())
+                .ok_or_else(|| "SMTP 响应无法解析".to_owned())?;
             if line.as_bytes().get(3) != Some(&b'-') {
                 return Ok(code);
             }

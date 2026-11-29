@@ -61,10 +61,11 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, rejection::PathRejection},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
+use fg_admin::ApiRouter;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -103,7 +104,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
     let (rule_copy, rule_enable) = (state.clone(), state.clone());
     let (rules_order, rules_enable) = (state.clone(), state.clone());
     let (rules_group, rules_delete) = (state.clone(), state.clone());
-    let (event_types, history) = (state.clone(), state.clone());
+    let history = state.clone();
     let (pending, pending_clear) = (state.clone(), state.clone());
     let (settings_get, settings_put) = (state.clone(), state.clone());
     router
@@ -245,10 +246,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
                 collection_batch_delete(rules_delete, body, Which::Rules).await
             }),
         )
-        .route(
-            "/api/notify/event-types",
-            get(move || async move { event_types_view(event_types).await }),
-        )
+        .route("/api/notify/event-types", get(event_types_view))
         .route(
             "/api/notify/history",
             get(move || async move { history_view(history).await }),
@@ -262,6 +260,63 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             "/api/notify/settings",
             get(move || async move { settings_view(settings_get).await })
                 .put(move |body: Bytes| async move { settings_save(settings_put, body).await }),
+        )
+}
+
+/// Exposes notification diagnostics and explicit test deliveries through the
+/// authenticated management API. Configuration is supplied in notify.json.
+pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
+    let (channels, rules) = (state.clone(), state.clone());
+    let (history, pending) = (state.clone(), state.clone());
+    let (clear, settings) = (state.clone(), state.clone());
+    router
+        .route(
+            Method::GET,
+            "/api/notify/channels",
+            "List notification channels",
+            move || managed_channels_view(channels),
+        )
+        .route(
+            Method::GET,
+            "/api/notify/rules",
+            "List notification rules",
+            move || collection_list(rules, Which::Rules),
+        )
+        .route(
+            Method::GET,
+            "/api/notify/event-types",
+            "List notification event types",
+            event_types_view,
+        )
+        .route(
+            Method::GET,
+            "/api/notify/history",
+            "List recent notification deliveries",
+            move || history_view(history),
+        )
+        .route(
+            Method::GET,
+            "/api/notify/pending",
+            "List pending notification deliveries",
+            move || pending_view(pending),
+        )
+        .route(
+            Method::DELETE,
+            "/api/notify/pending",
+            "Clear pending notification deliveries",
+            move || pending_clear_view(clear),
+        )
+        .route(
+            Method::GET,
+            "/api/notify/settings",
+            "Read notification settings",
+            move || managed_settings_view(settings),
+        )
+        .route(
+            Method::POST,
+            "/api/notify/channels/{key}/test",
+            "Send one test notification",
+            move |path: Result<Path<String>, PathRejection>| channel_test_send(state, path),
         )
 }
 
@@ -495,8 +550,49 @@ fn decode_error() -> Response {
 }
 
 async fn collection_list(state: Arc<RoutesState>, which: Which) -> Response {
-    let config = normalize(state.config.read().await.clone());
+    let config = state.config.read().await;
     Json(which.get(&config)).into_response()
+}
+
+/// Copies only the normalized channel snapshot and masks values that may
+/// contain credentials supplied in webhook templates or custom endpoints.
+async fn managed_channels_view(state: Arc<RoutesState>) -> Response {
+    let config = state.config.read().await;
+    let channels: Vec<_> = config
+        .channels
+        .iter()
+        .map(|channel| {
+            let mut view = channel.masked_value();
+            for key in [
+                "url",
+                "server",
+                "body",
+                "token",
+                "deviceKey",
+                "password",
+                "user",
+                "sendKey",
+                "key",
+                "accessToken",
+                "secret",
+            ] {
+                if view["config"][key]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    view["config"][key] = json!(crate::validate::SECRET_MASK);
+                }
+            }
+            if !channel.config.headers.is_empty() {
+                view["config"]["headers"] = json!([crate::validate::SECRET_MASK]);
+            }
+            if matches!(channel.proxy, crate::ChannelProxy::Custom(_)) {
+                view["proxy"]["custom"] = json!(crate::validate::SECRET_MASK);
+            }
+            view
+        })
+        .collect();
+    Json(channels).into_response()
 }
 
 async fn collection_create(state: Arc<RoutesState>, body: Bytes, which: Which) -> Response {
@@ -971,7 +1067,7 @@ async fn channel_test_send(
 }
 
 /// The event-type catalog (fg-core kinds).
-async fn event_types_view(_state: Arc<RoutesState>) -> Response {
+async fn event_types_view() -> Response {
     let kinds: Vec<serde_json::Value> = fg_core::events::KINDS
         .iter()
         .map(|info| {
@@ -1017,8 +1113,15 @@ async fn pending_clear_view(state: Arc<RoutesState>) -> Response {
 }
 
 async fn settings_view(state: Arc<RoutesState>) -> Response {
-    let config = state.config.read().await;
-    Json(normalize(config.clone()).settings).into_response()
+    Json(state.config.read().await.settings.clone()).into_response()
+}
+
+async fn managed_settings_view(state: Arc<RoutesState>) -> Response {
+    let mut settings = state.config.read().await.settings.clone();
+    if let crate::SettingsProxy::Custom(url) = &mut settings.proxy {
+        *url = crate::validate::SECRET_MASK.to_owned();
+    }
+    Json(settings).into_response()
 }
 
 /// Normalize → validate → persist → publish, echoing the settings; a

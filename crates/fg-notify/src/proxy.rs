@@ -135,15 +135,14 @@ pub fn redact(url: &str) -> String {
 pub fn apply_to_client(
     builder: reqwest::ClientBuilder,
     effective: &Effective,
-) -> reqwest::ClientBuilder {
-    match effective {
+) -> Result<reqwest::ClientBuilder, String> {
+    Ok(match effective {
         Effective::NoneEnv => builder,
         Effective::Direct => builder.no_proxy(),
-        Effective::Url(url) => match reqwest::Proxy::all(url) {
-            Ok(proxy) => builder.proxy(proxy),
-            Err(_) => builder,
-        },
-    }
+        Effective::Url(url) => {
+            builder.proxy(reqwest::Proxy::all(url).map_err(|_| "代理地址无效".to_owned())?)
+        }
+    })
 }
 
 /// Builds an HTTP client for one channel send.
@@ -156,11 +155,12 @@ pub fn client(
         reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout.min(Duration::from_secs(10)))
+            .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(insecure_skip_verify),
         effective,
-    )
+    )?
     .build()
-    .map_err(|error| format!("HTTP 客户端构建失败：{error}"))
+    .map_err(|_| "HTTP 客户端构建失败".to_owned())
 }
 
 /// Dial errors carry a redacted proxy URL (no passwords).
@@ -206,8 +206,7 @@ async fn connect_inner(
             .map(|stream| (stream, Vec::new()))
             .map_err(|error| format!("连接 {host}:{port} 失败：{error}")),
         Effective::Url(url) => {
-            let proxy =
-                parse_proxy(url).map_err(|error| format!("经代理 {url} 连接失败：{error}"))?;
+            let proxy = parse_proxy(url).map_err(|error| format!("代理配置无效：{error}"))?;
             match proxy.scheme.as_str() {
                 "http" | "https" => connect_via_http(&proxy, host, port).await,
                 _ => connect_via_socks5(&proxy, host, port).await,
@@ -247,11 +246,10 @@ async fn connect_via_http(
         .unwrap_or_default()
         .split(' ')
         .nth(1)
-        .unwrap_or_default()
-        .to_owned();
-    if !status.starts_with('2') {
+        .and_then(|value| value.parse::<u16>().ok());
+    if !status.is_some_and(|status| (200..300).contains(&status)) {
         return Err(format!(
-            "经代理 {} 建立隧道失败：代理返回 HTTP {status}",
+            "经代理 {} 建立隧道失败：代理返回 HTTP {status:?}",
             proxy.host
         ));
     }
@@ -471,15 +469,23 @@ mod tests {
         // The effective values decide the client behavior: Direct applies
         // `.no_proxy()`, NoneEnv keeps the environment.
         let builder = reqwest::Client::builder();
-        let applied = apply_to_client(builder, &Effective::Direct);
+        let applied = apply_to_client(builder, &Effective::Direct).expect("direct builder");
         let _ = applied.build().expect("direct client builds");
         let builder = reqwest::Client::builder();
-        let applied = apply_to_client(builder, &Effective::NoneEnv);
+        let applied = apply_to_client(builder, &Effective::NoneEnv).expect("env builder");
         let _ = applied.build().expect("env client builds");
         // A URL proxy is attached.
         let builder = reqwest::Client::builder();
-        let applied = apply_to_client(builder, &Effective::Url("socks5h://127.0.0.1:1080".into()));
+        let applied = apply_to_client(builder, &Effective::Url("socks5h://127.0.0.1:1080".into()))
+            .expect("proxied builder");
         let _ = applied.build().expect("proxied client builds");
+        assert!(
+            apply_to_client(
+                reqwest::Client::builder(),
+                &Effective::Url("http://[".into())
+            )
+            .is_err()
+        );
         // parse_proxy covers the four schemes and credentials.
         let proxy = parse_proxy("socks5h://user:secret@proxy.internal:1080").expect("parse");
         assert_eq!(proxy.scheme, "socks5h");

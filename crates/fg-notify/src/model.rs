@@ -55,8 +55,10 @@ pub mod limits {
     pub const DELIVERIES_MAX: usize = 200;
     /// FerrumGate protection: bounded dedup window keys.
     pub const DEDUP_MAX: usize = 1024;
-    /// FerrumGate protection: events in flight per channel send.
+    /// FerrumGate protection: active retries, backfill and test sends.
     pub const SEND_CONCURRENCY_MAX: usize = 8;
+    /// Provider responses are small; cap the buffered body for every send.
+    pub const HTTP_RESPONSE_MAX_BYTES: usize = 64 * 1024;
     /// Upstream default per-request timeout for HTTP channel sends.
     pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
     /// FerrumGate protection: the whole SMTP conversation (greeting

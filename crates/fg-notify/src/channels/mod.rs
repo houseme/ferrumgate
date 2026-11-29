@@ -221,24 +221,31 @@ pub(crate) async fn http_request(
         );
         request = request.body(body);
     }
-    let send = request.send();
+    let send = async {
+        let mut response = request.send().await.map_err(http_transport_error)?;
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(http_transport_error)? {
+            if chunk.len() > limits::HTTP_RESPONSE_MAX_BYTES - body.len() {
+                return Err("HTTP 响应体过大".to_owned());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    };
     tokio::select! {
         biased;
         _ = cancel.cancelled() => Err("投递在模块关闭时被终止".to_owned()),
-        response = send => match response {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                let text = response.text().await.unwrap_or_default();
-                Ok((status, text))
-            }
-            Err(error) => {
-                if error.is_timeout() {
-                    Err("请求超时".to_owned())
-                } else {
-                    Err(format!("请求失败：{error}"))
-                }
-            }
-        },
+        response = send => response,
+    }
+}
+
+fn http_transport_error(error: reqwest::Error) -> String {
+    if error.is_timeout() {
+        "请求超时".to_owned()
+    } else {
+        // Error chains can contain secret-bearing webhook URLs or headers.
+        "HTTP 请求失败".to_owned()
     }
 }
 

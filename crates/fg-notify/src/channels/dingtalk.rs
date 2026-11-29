@@ -66,7 +66,7 @@ pub(crate) async fn send(
     .await?;
     require_2xx(status)?;
     if json_number(&text, "errcode") != Some(0) {
-        return Err(format!("钉钉返回业务失败：{text}"));
+        return Err("钉钉返回业务失败".to_owned());
     }
     Ok(())
 }

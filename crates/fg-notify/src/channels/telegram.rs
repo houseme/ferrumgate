@@ -34,7 +34,7 @@ pub(crate) async fn send(
     .await?;
     require_2xx(status)?;
     if !crate::channels::json_ok(&text) {
-        return Err(format!("Telegram 返回失败：{text}"));
+        return Err("Telegram 返回失败".to_owned());
     }
     Ok(())
 }

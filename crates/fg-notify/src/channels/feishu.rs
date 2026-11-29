@@ -65,7 +65,7 @@ pub(crate) async fn send(
     .await?;
     require_2xx(status)?;
     if business_code(&text) != Some(0) {
-        return Err(format!("飞书返回业务失败：{text}"));
+        return Err("飞书返回业务失败".to_owned());
     }
     Ok(())
 }
