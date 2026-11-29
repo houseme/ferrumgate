@@ -35,7 +35,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{Path, rejection::PathRejection},
     http::{
-        HeaderMap, HeaderValue, StatusCode, Uri,
+        HeaderMap, HeaderValue, Method, StatusCode, Uri,
         header::{
             ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
         },
@@ -43,17 +43,93 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use fg_admin::{ApiRouter, StreamPolicy};
 use hyper::body::{Body as HttpBody, Frame};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::{
+    io::{AsyncRead, ReadBuf},
+    sync::{OwnedSemaphorePermit, Semaphore},
+};
 
 use crate::{
     fs::{ByteRange, FsError, join_segments, normalize_rel_path},
     manager::{ManagerError, StorageManager},
-    model::{Mount, limits},
+    model::{Mount, MountKind, limits},
     validate,
 };
+
+/// The production surface is limited to inventory and confined local reads.
+pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> ApiRouter {
+    let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_READS));
+    let inventory = manager.clone();
+    let listing = manager.clone();
+    let list_budget = budget.clone();
+    router
+        .route(
+            Method::GET,
+            "/api/storage/mounts",
+            "List configured storage mounts",
+            move || async move {
+                let mut mounts = inventory.list_mounts_masked();
+                for mount in &mut mounts {
+                    // Connection credentials and parameters aren't needed to browse.
+                    mount.url.clear();
+                    mount.username.clear();
+                    mount.domain.clear();
+                    mount.share.clear();
+                    if mount.kind != MountKind::Local {
+                        mount.path.clear();
+                    }
+                }
+                Json(json!({ "mounts": mounts }))
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/storage/files/{key}/list",
+            "List a confined local directory",
+            move |path: Result<Path<String>, PathRejection>, uri: Uri| async move {
+                let Ok(permit) = list_budget.try_acquire_owned() else {
+                    return managed_busy();
+                };
+                managed_read(async move {
+                    let _permit = permit;
+                    file_list(listing, path, parse_path_query(&uri)).await
+                })
+                .await
+            },
+        )
+        .stream_route(
+            Method::GET,
+            "/api/storage/files/{key}/download",
+            "Stream a confined local file",
+            StreamPolicy::WritersOnly,
+            move |path: Result<Path<String>, PathRejection>, uri: Uri, headers: HeaderMap| async move {
+                let Ok(permit) = budget.try_acquire_owned() else {
+                    return managed_busy();
+                };
+                managed_read(file_download(manager, path, parse_path_query(&uri), headers, Some(permit))).await
+            },
+        )
+}
+
+async fn managed_read(
+    future: impl std::future::Future<Output = Response> + Send + 'static,
+) -> Response {
+    // The bounded operation owns its permit even if the client disconnects
+    // while a blocking file operation is in progress.
+    match tokio::spawn(future).await {
+        Ok(response) if response.status() != StatusCode::BAD_GATEWAY => response,
+        _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage read failed")
+            .into_response(),
+    }
+}
+
+fn managed_busy() -> Response {
+    fg_admin::ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "storage reads are busy")
+        .into_response()
+}
 
 /// Mounts all storage collection and online file management routes onto `router`.
 pub fn mount(router: Router, manager: Arc<StorageManager>) -> Router {
@@ -176,7 +252,7 @@ pub fn mount(router: Router, manager: Arc<StorageManager>) -> Router {
                 move |path: Result<Path<String>, PathRejection>,
                       uri: Uri,
                       headers: HeaderMap| async move {
-                    file_download(fm_dl_1, path, parse_path_query(&uri), headers).await
+                    file_download(fm_dl_1, path, parse_path_query(&uri), headers, None).await
                 },
             ),
         )
@@ -249,7 +325,7 @@ pub fn mount(router: Router, manager: Arc<StorageManager>) -> Router {
                 move |path: Result<Path<String>, PathRejection>,
                       uri: Uri,
                       headers: HeaderMap| async move {
-                    file_download(fm_dl_2, path, parse_path_query(&uri), headers).await
+                    file_download(fm_dl_2, path, parse_path_query(&uri), headers, None).await
                 },
             ),
         )
@@ -619,6 +695,15 @@ async fn regroup_mounts(manager: Arc<StorageManager>, body: Bytes) -> Response {
 // Online file manager handlers
 // ---------------------------------------------------------------------------
 
+async fn open_for_read(
+    manager: Arc<StorageManager>,
+    key: String,
+) -> Result<Arc<dyn crate::StorageFs>, FsError> {
+    tokio::task::spawn_blocking(move || manager.open_mount(&key))
+        .await
+        .map_err(|_| FsError::Backend("mount opening task failed".into()))?
+}
+
 async fn file_list(
     manager: Arc<StorageManager>,
     path: Result<Path<String>, PathRejection>,
@@ -633,7 +718,7 @@ async fn file_list(
         Ok(segs) => join_segments(&segs),
         Err(err) => return fs_error_response(err),
     };
-    let fs = match manager.open_mount(&key) {
+    let fs = match open_for_read(manager, key).await {
         Ok(fs) => fs,
         Err(err) => return fs_error_response(err),
     };
@@ -653,6 +738,7 @@ async fn file_download(
     path: Result<Path<String>, PathRejection>,
     q: PathQuery,
     headers: HeaderMap,
+    permit: Option<OwnedSemaphorePermit>,
 ) -> Response {
     let key = match extract_key(path) {
         Ok(k) => k,
@@ -667,7 +753,7 @@ async fn file_download(
         return fs_error_response(FsError::IsADirectory("/".to_string()));
     };
     let clean = join_segments(&segments);
-    let fs = match manager.open_mount(&key) {
+    let fs = match open_for_read(manager, key).await {
         Ok(fs) => fs,
         Err(err) => return fs_error_response(err),
     };
@@ -714,7 +800,7 @@ async fn file_download(
         StatusCode::OK
     };
 
-    let body = Body::new(AsyncReadHttpBody::new(stream.reader));
+    let body = Body::new(AsyncReadHttpBody::new(stream.reader, permit));
     let mut resp = Response::new(body);
     *resp.status_mut() = status;
     let h = resp.headers_mut();
@@ -745,9 +831,9 @@ async fn file_download(
         }
     }
     let safe_name = filename.replace(['"', '\\', '\r', '\n'], "_");
-    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
-        h.insert(CONTENT_DISPOSITION, cd);
-    }
+    let attachment = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
+    h.insert(CONTENT_DISPOSITION, attachment);
     resp
 }
 
@@ -967,13 +1053,18 @@ impl AsyncRead for AxumBodyAsyncReader {
 struct AsyncReadHttpBody {
     reader: Box<dyn AsyncRead + Send + Unpin>,
     buf: Vec<u8>,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl AsyncReadHttpBody {
-    fn new(reader: Box<dyn AsyncRead + Send + Unpin>) -> Self {
+    fn new(
+        reader: Box<dyn AsyncRead + Send + Unpin>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
         Self {
             reader,
             buf: vec![0u8; limits::STREAM_CHUNK_BYTES],
+            _permit: permit,
         }
     }
 }

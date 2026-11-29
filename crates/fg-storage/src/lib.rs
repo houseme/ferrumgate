@@ -52,6 +52,20 @@ impl Module {
         })
     }
 
+    /// Prepares the production local storage module from an explicit `storage.json`.
+    pub fn configured(store: Arc<ConfigStore>) -> Result<Option<Self>> {
+        Ok(
+            StorageManager::configured_local(store)?.map(|manager| Self {
+                manager: Arc::new(manager),
+            }),
+        )
+    }
+
+    /// Registers the authenticated inventory, file lists and streamed downloads.
+    pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
+        routes::mount_admin(router, self.manager())
+    }
+
     /// Mounts all `/api/storage/*` management and online file manager routes onto `router`.
     pub fn mount(&self, router: axum::Router) -> axum::Router {
         routes::mount(router, Arc::clone(&self.manager))

@@ -53,22 +53,46 @@ pub struct StorageManager {
     store: Option<Arc<ConfigStore>>,
     write_lock: Mutex<()>,
     smb_factory: ArcSwap<Option<Arc<dyn SmbClientFactory>>>,
+    local_only: bool,
 }
 
 impl StorageManager {
     /// Loads `storage.json` from `store` (or starts empty if missing).
     pub fn load(store: Arc<ConfigStore>) -> Result<Self> {
-        let mut cfg = match store.load::<FileConfig>(CONFIG_NAME)? {
+        let cfg = match store.load::<FileConfig>(CONFIG_NAME)? {
             Loaded::Found(cfg) => cfg,
             Loaded::Missing => FileConfig::default(),
         };
+        Ok(Self::backed(store, cfg, false))
+    }
+
+    pub(crate) fn configured_local(store: Arc<ConfigStore>) -> Result<Option<Self>> {
+        let Loaded::Found(cfg) = store.load::<FileConfig>(CONFIG_NAME)? else {
+            return Ok(None);
+        };
+        let manager = Self::backed(store, cfg, true);
+        let problems = validate::validate_config(&manager.snapshot(), true);
+        anyhow::ensure!(
+            problems.is_empty(),
+            "invalid storage configuration fields: {}",
+            problems
+                .into_iter()
+                .map(|problem| problem.field)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Ok(Some(manager))
+    }
+
+    fn backed(store: Arc<ConfigStore>, mut cfg: FileConfig, local_only: bool) -> Self {
         validate::normalize_config(&mut cfg);
-        Ok(Self {
+        Self {
             config: Arc::new(ArcSwap::from_pointee(cfg)),
             store: Some(store),
             write_lock: Mutex::new(()),
             smb_factory: ArcSwap::from_pointee(None),
-        })
+            local_only,
+        }
     }
 
     /// Creates an in-memory manager without disk persistence (useful for unit tests).
@@ -79,6 +103,7 @@ impl StorageManager {
             store: None,
             write_lock: Mutex::new(()),
             smb_factory: ArcSwap::from_pointee(None),
+            local_only: false,
         }
     }
 
@@ -193,9 +218,24 @@ impl StorageManager {
         mount: &Mount,
         max_list_entries: usize,
     ) -> std::result::Result<Arc<dyn StorageFs>, FsError> {
+        if self.local_only && mount.kind != MountKind::Local {
+            return Err(FsError::Unsupported(
+                "remote storage mounts are unavailable in this runtime".into(),
+            ));
+        }
         match mount.kind {
             MountKind::Local => {
+                let max_list_entries = if self.local_only {
+                    max_list_entries.min(crate::limits::MAX_LIST_ENTRIES)
+                } else {
+                    max_list_entries
+                };
                 let local = LocalFs::open(&mount.path, mount.read_only, max_list_entries)?;
+                let local = if self.local_only {
+                    local.with_bounded_listing()
+                } else {
+                    local
+                };
                 Ok(Arc::new(local))
             }
             MountKind::Webdav => {

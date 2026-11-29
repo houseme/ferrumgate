@@ -12,6 +12,7 @@ arc-swap.workspace = true
 axum = { workspace = true, features = ["json"] }
 base64.workspace = true
 cap-std.workspace = true
+fg-admin.workspace = true
 fg-config.workspace = true
 fg-core.workspace = true
 fg-files.workspace = true

@@ -35,6 +35,7 @@ pub struct LocalFs {
     root: Arc<ConfinedRoot>,
     read_only: bool,
     max_list_entries: usize,
+    bounded_listing: bool,
 }
 
 impl LocalFs {
@@ -47,7 +48,13 @@ impl LocalFs {
             root: Arc::new(root),
             read_only,
             max_list_entries: max_list_entries.max(1),
+            bounded_listing: false,
         })
+    }
+
+    pub(crate) fn with_bounded_listing(mut self) -> Self {
+        self.bounded_listing = true;
+        self
     }
 
     pub fn canonical_root(&self) -> &Path {
@@ -68,10 +75,17 @@ impl StorageFs for LocalFs {
             let limit = self.max_list_entries;
             let clean_for_task = clean.clone();
 
-            let raw_entries = tokio::task::spawn_blocking(move || root.list_dir(&clean_for_task))
-                .await
-                .map_err(|err| FsError::Backend(format!("blocking list task failed: {err}")))?
-                .map_err(|err| map_dir_error(err, &clean))?;
+            let bounded = self.bounded_listing;
+            let raw_entries = tokio::task::spawn_blocking(move || {
+                if bounded {
+                    root.list_dir_bounded(&clean_for_task, limit)
+                } else {
+                    root.list_dir(&clean_for_task)
+                }
+            })
+            .await
+            .map_err(|err| FsError::Backend(format!("blocking list task failed: {err}")))?
+            .map_err(|err| map_dir_error(err, &clean))?;
 
             let mut entries = Vec::with_capacity(raw_entries.len().min(limit));
             for info in raw_entries.into_iter().take(limit) {

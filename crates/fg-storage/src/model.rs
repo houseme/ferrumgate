@@ -25,6 +25,8 @@ pub mod limits {
     pub const MAX_KEY_LEN: usize = 64;
     /// Maximum number of directory entries returned by a single `list` call.
     pub const MAX_LIST_ENTRIES: usize = 10_000;
+    /// Concurrent management reads including active download streams.
+    pub const MAX_MANAGED_READS: usize = 8;
     /// Default upload size limit (10 GiB) enforced during streaming uploads.
     pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
     /// Fixed chunk buffer size (64 KiB) for constant-memory streaming reads and writes.

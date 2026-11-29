@@ -2026,6 +2026,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "cap-std",
+ "fg-admin",
  "fg-config",
  "fg-core",
  "fg-files",
