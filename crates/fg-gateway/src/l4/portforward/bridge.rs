@@ -42,7 +42,16 @@ pub(crate) fn compile_from_json(
     Vec<crate::udp_forward::UdpForward>,
 )> {
     let file: FileConfig = serde_json::from_str(json).context("invalid portforward.json")?;
-    let problems = validate(&file);
+    compile_config(&file)
+}
+
+pub(super) fn compile_config(
+    file: &FileConfig,
+) -> Result<(
+    Vec<crate::tcp_forward::TcpForward>,
+    Vec<crate::udp_forward::UdpForward>,
+)> {
+    let problems = validate(file);
     ensure!(
         problems.is_empty(),
         "invalid portforward.json: {}",
@@ -57,7 +66,7 @@ pub(crate) fn compile_from_json(
     if !file.settings.enable {
         return Ok((Vec::new(), Vec::new()));
     }
-    let compiled = compile(&file)
+    let compiled = compile(file)
         .map_err(|errors| anyhow::anyhow!("invalid portforward.json: {}", errors.join("; ")))?;
     let mut tcp = Vec::new();
     let mut udp = Vec::new();

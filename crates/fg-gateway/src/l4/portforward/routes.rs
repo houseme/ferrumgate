@@ -56,7 +56,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::RwLock;
 
-use super::model::{FileConfig, Rule, Settings};
+use super::model::{FileConfig, Protocol, Rule, Settings};
 use super::validate::{normalize, validate};
 
 /// Shared state behind the portforward management routes.
@@ -178,7 +178,60 @@ impl IntoResponse for Failure {
     }
 }
 
-type Change<T> = Result<(T, bool), Failure>;
+pub type Change<T> = Result<(T, bool), Failure>;
+
+/// Checks the routes against the TCP/UDP compiler used at process startup.
+pub fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
+    let problems = validate(config);
+    if !problems.is_empty() {
+        return Err(Failure::Problems(problems));
+    }
+    if !config.settings.enable {
+        return Ok(());
+    }
+    let max = crate::forward_ports::MAX_LISTENERS;
+    let mut tcp_count = 0;
+    let mut udp_count = 0;
+    for rule in config.rules.iter().filter(|rule| rule.enable) {
+        let count = crate::forward_ports::listen_count(&rule.listen_ports).map_err(|_| {
+            Failure::Api(StatusCode::BAD_REQUEST, "invalid port forwarding listener")
+        })?;
+        if rule.protocols.contains(&Protocol::Tcp) {
+            tcp_count += count;
+        }
+        if rule.protocols.contains(&Protocol::Udp) {
+            udp_count += count;
+        }
+        if tcp_count > max || udp_count > max {
+            return Err(Failure::Api(
+                StatusCode::BAD_REQUEST,
+                "too many enabled port forwarding listeners",
+            ));
+        }
+    }
+    let (tcp, udp) = super::bridge::compile_config(config).map_err(|_| {
+        Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "unsupported port forwarding configuration",
+        )
+    })?;
+    let mut listens = HashSet::with_capacity(tcp.len().max(udp.len()));
+    let duplicate = tcp
+        .into_iter()
+        .any(|rule| rule.listen.port() != 0 && !listens.insert(rule.listen));
+    listens.clear();
+    if duplicate
+        || udp
+            .into_iter()
+            .any(|rule| rule.listen.port() != 0 && !listens.insert(rule.listen))
+    {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "duplicate port forwarding listener",
+        ));
+    }
+    Ok(())
+}
 
 /// Serializes writers, applies the change to a candidate, persists the
 /// normalized candidate before publishing it, and notifies afterwards.
@@ -234,9 +287,15 @@ fn settle(config: &mut FileConfig) -> Result<(), Failure> {
 
 fn item_key(path: Result<Path<String>, PathRejection>) -> Result<String, Failure> {
     match path {
-        Ok(Path(key)) if valid_key(&key) => Ok(key),
+        Ok(Path(key)) => validate_key(key),
         _ => Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid item key")),
     }
+}
+
+fn validate_key(key: String) -> Result<String, Failure> {
+    valid_key(&key)
+        .then_some(key)
+        .ok_or(Failure::Api(StatusCode::BAD_REQUEST, "invalid item key"))
 }
 
 /// Same key contract as the fg-admin collections: short, URL-safe, and not
@@ -327,23 +386,20 @@ async fn rules_create(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(rule) = serde_json::from_slice::<Rule>(&body) else {
         return decode_error();
     };
-    match mutate(&state, move |config| {
-        let mut rule = rule;
-        // A client-supplied valid unique key is kept; anything else gets a
-        // generated one (fg-admin collection behavior on create).
-        if !valid_key(&rule.key) || config.rules.iter().any(|row| row.key == rule.key) {
-            rule.key = random_key(&config.rules)?;
-        }
-        config.rules.push(rule);
-        settle(config)?;
-        let created = config.rules.last().cloned().expect("just pushed");
-        Ok((Json(created), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| create_rule(config, rule)).await {
         Ok(created) => created.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn create_rule(config: &mut FileConfig, mut rule: Rule) -> Change<Json<Rule>> {
+    // Keep valid unique client keys and generate a key otherwise.
+    if !valid_key(&rule.key) || config.rules.iter().any(|row| row.key == rule.key) {
+        rule.key = random_key(&config.rules)?;
+    }
+    config.rules.push(rule.clone());
+    settle(config)?;
+    Ok((Json(rule), true))
 }
 
 async fn rules_copy(
@@ -351,27 +407,25 @@ async fn rules_copy(
     path: Result<Path<String>, PathRejection>,
     body: Bytes,
 ) -> Response {
-    let Ok(mut rule) = serde_json::from_slice::<Rule>(&body) else {
+    let Ok(rule) = serde_json::from_slice::<Rule>(&body) else {
         return decode_error();
     };
     let Ok(source) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key").into();
     };
-    match mutate(&state, move |config| {
-        let index = locate(&config.rules, &source)?;
-        // Copies always receive a generated key (fg-admin collection
-        // behavior): the template only determines the insertion position.
-        rule.key = random_key(&config.rules)?;
-        config.rules.insert(index + 1, rule);
-        settle(config)?;
-        let created = config.rules[index + 1].clone();
-        Ok((Json(created), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| copy_rule(config, source, rule)).await {
         Ok(created) => created.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn copy_rule(config: &mut FileConfig, source: String, mut rule: Rule) -> Change<Json<Rule>> {
+    let source = validate_key(source)?;
+    let index = locate(&config.rules, &source)?;
+    rule.key = random_key(&config.rules)?;
+    config.rules.insert(index + 1, rule.clone());
+    settle(config)?;
+    Ok((Json(rule), true))
 }
 
 async fn rules_update(
@@ -379,25 +433,26 @@ async fn rules_update(
     path: Result<Path<String>, PathRejection>,
     body: Bytes,
 ) -> Response {
-    let Ok(mut rule) = serde_json::from_slice::<Rule>(&body) else {
+    let Ok(rule) = serde_json::from_slice::<Rule>(&body) else {
         return decode_error();
     };
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key").into();
     };
-    match mutate(&state, move |config| {
-        let index = locate(&config.rules, &key)?;
-        rule.key = key.clone();
-        config.rules[index] = rule;
-        settle(config)?;
-        let replaced = config.rules[index].clone();
-        Ok((Json(replaced), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| replace_rule(config, key, rule)).await {
         Ok(replaced) => replaced.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn replace_rule(config: &mut FileConfig, key: String, mut rule: Rule) -> Change<Json<Rule>> {
+    let key = validate_key(key)?;
+    let index = locate(&config.rules, &key)?;
+    rule.key = key;
+    let changed = config.rules[index] != rule;
+    config.rules[index] = rule.clone();
+    settle(config)?;
+    Ok((Json(rule), changed))
 }
 
 async fn rules_delete(
@@ -407,45 +462,37 @@ async fn rules_delete(
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key").into();
     };
-    match mutate(&state, move |config| {
-        let index = locate(&config.rules, &key)?;
-        config.rules.remove(index);
-        Ok((Json(json!({ "removed": 1 })), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| delete_rule(config, key)).await {
         Ok(removed) => removed.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn delete_rule(config: &mut FileConfig, key: String) -> Change<Json<serde_json::Value>> {
+    let key = validate_key(key)?;
+    let index = locate(&config.rules, &key)?;
+    config.rules.remove(index);
+    Ok((Json(json!({ "removed": 1 })), true))
 }
 
 async fn rules_batch_delete(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(Keys { keys }) = serde_json::from_slice::<Keys>(&body) else {
         return decode_error();
     };
-    let Ok(keys) = batch_keys(keys) else {
-        return Failure::Api(
-            StatusCode::BAD_REQUEST,
-            "expected between 1 and 500 valid keys",
-        )
-        .into();
-    };
-    match mutate(&state, move |config| {
-        // Every requested key must exist, mirroring the fg-admin batch
-        // delete: no partial removals.
-        find_indices(&config.rules, &keys).ok_or_else(missing_item)?;
-        let removed: HashSet<_> = keys.iter().map(String::as_str).collect();
-        config
-            .rules
-            .retain(|rule| !removed.contains(rule.key.as_str()));
-        let count = keys.len();
-        Ok((Json(json!({ "removed": count })), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| delete_rules(config, keys)).await {
         Ok(removed) => removed.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn delete_rules(config: &mut FileConfig, keys: Vec<String>) -> Change<Json<serde_json::Value>> {
+    let keys = batch_keys(keys)?;
+    find_indices(&config.rules, &keys).ok_or_else(missing_item)?;
+    let removed: HashSet<_> = keys.iter().map(String::as_str).collect();
+    config
+        .rules
+        .retain(|rule| !removed.contains(rule.key.as_str()));
+    Ok((Json(json!({ "removed": keys.len() })), true))
 }
 
 async fn rules_enable(
@@ -459,89 +506,92 @@ async fn rules_enable(
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key").into();
     };
-    match mutate(&state, move |config| {
-        let index = locate(&config.rules, &key)?;
-        let rule = &mut config.rules[index];
-        let changed = rule.enable != enable;
-        rule.enable = enable;
-        Ok((Json(json!({ "ok": true })), changed))
-    })
-    .await
-    {
+    match mutate(&state, move |config| enable_rule(config, key, enable)).await {
         Ok(ok) => ok.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn enable_rule(
+    config: &mut FileConfig,
+    key: String,
+    enable: bool,
+) -> Change<Json<serde_json::Value>> {
+    let key = validate_key(key)?;
+    let index = locate(&config.rules, &key)?;
+    let rule = &mut config.rules[index];
+    let changed = rule.enable != enable;
+    rule.enable = enable;
+    Ok((Json(json!({ "ok": true })), changed))
 }
 
 async fn rules_batch_enable(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(BatchEnable { keys, enable }) = serde_json::from_slice::<BatchEnable>(&body) else {
         return decode_error();
     };
-    let Ok(keys) = batch_keys(keys) else {
-        return Failure::Api(
-            StatusCode::BAD_REQUEST,
-            "expected between 1 and 500 valid keys",
-        )
-        .into();
-    };
-    match mutate(&state, move |config| {
-        let indices = find_indices(&config.rules, &keys).ok_or_else(missing_item)?;
-        let mut changed = 0;
-        for index in indices {
-            let rule = &mut config.rules[index];
-            if rule.enable != enable {
-                rule.enable = enable;
-                changed += 1;
-            }
-        }
-        Ok((Json(json!({ "changed": changed })), changed > 0))
-    })
-    .await
-    {
+    match mutate(&state, move |config| enable_rules(config, keys, enable)).await {
         Ok(changed) => changed.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn enable_rules(
+    config: &mut FileConfig,
+    keys: Vec<String>,
+    enable: bool,
+) -> Change<Json<serde_json::Value>> {
+    let keys = batch_keys(keys)?;
+    let indices = find_indices(&config.rules, &keys).ok_or_else(missing_item)?;
+    let mut changed = 0;
+    for index in indices {
+        let rule = &mut config.rules[index];
+        if rule.enable != enable {
+            rule.enable = enable;
+            changed += 1;
+        }
+    }
+    Ok((Json(json!({ "changed": changed })), changed > 0))
 }
 
 async fn rules_order(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(Keys { keys }) = serde_json::from_slice::<Keys>(&body) else {
         return decode_error();
     };
-    match mutate(&state, move |config| {
-        if keys.len() != config.rules.len() {
-            return Err(Failure::Api(
-                StatusCode::BAD_REQUEST,
-                "order must include every item once",
-            ));
-        }
-        let Some(indices) = find_indices(&config.rules, &keys) else {
-            return Err(Failure::Api(
-                StatusCode::BAD_REQUEST,
-                "order contains an unknown or duplicate key",
-            ));
-        };
-        let unchanged = indices.iter().enumerate().all(|(index, &old)| index == old);
-        if unchanged {
-            return Ok((Json(json!({ "ok": true })), false));
-        }
-        let mut destination = vec![0; indices.len()];
-        for (new, old) in indices.into_iter().enumerate() {
-            destination[old] = new;
-        }
-        for index in 0..destination.len() {
-            while destination[index] != index {
-                let new = destination[index];
-                config.rules.swap(index, new);
-                destination.swap(index, new);
-            }
-        }
-        Ok((Json(json!({ "ok": true })), true))
-    })
-    .await
-    {
+    match mutate(&state, move |config| order_rules(config, keys)).await {
         Ok(ok) => ok.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn order_rules(config: &mut FileConfig, keys: Vec<String>) -> Change<Json<serde_json::Value>> {
+    if keys.len() != config.rules.len() {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "order must include every item once",
+        ));
+    }
+    let Some(indices) = find_indices(&config.rules, &keys) else {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "order contains an unknown or duplicate key",
+        ));
+    };
+    let unchanged = indices.iter().enumerate().all(|(index, &old)| index == old);
+    if unchanged {
+        return Ok((Json(json!({ "ok": true })), false));
+    }
+    let mut destination = vec![0; indices.len()];
+    for (new, old) in indices.into_iter().enumerate() {
+        destination[old] = new;
+    }
+    for index in 0..destination.len() {
+        while destination[index] != index {
+            let new = destination[index];
+            config.rules.swap(index, new);
+            destination.swap(index, new);
+        }
+    }
+    Ok((Json(json!({ "ok": true })), true))
 }
 
 async fn rules_group(state: Arc<RoutesState>, body: Bytes) -> Response {
@@ -594,18 +644,17 @@ async fn settings_save(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(settings) = serde_json::from_slice::<Settings>(&body) else {
         return decode_error();
     };
-    match mutate(&state, move |config| {
-        let previous = config.settings.clone();
-        config.settings = settings;
-        settle(config)?;
-        let view = config.settings.clone();
-        Ok((Json(view), config.settings != previous))
-    })
-    .await
-    {
+    match mutate(&state, move |config| replace_settings(config, settings)).await {
         Ok(view) => view.into_response(),
         Err(response) => response,
     }
+}
+
+pub fn replace_settings(config: &mut FileConfig, settings: Settings) -> Change<Json<Settings>> {
+    let previous = std::mem::replace(&mut config.settings, settings);
+    settle(config)?;
+    let view = config.settings.clone();
+    Ok((Json(view), config.settings != previous))
 }
 
 fn decode_error() -> Response {
@@ -614,21 +663,21 @@ fn decode_error() -> Response {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Keys {
-    keys: Vec<String>,
+pub struct Keys {
+    pub keys: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Enable {
-    enable: bool,
+pub struct Enable {
+    pub enable: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BatchEnable {
-    keys: Vec<String>,
-    enable: bool,
+pub struct BatchEnable {
+    pub keys: Vec<String>,
+    pub enable: bool,
 }
 
 /// Group labels for a batch of saved forwarding rules.

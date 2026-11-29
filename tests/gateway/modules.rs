@@ -1,4 +1,6 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
+use fg_config::ConfigStore;
+use fg_core::settings::Settings;
 use tokio::{net::TcpListener, process::Command, time::timeout};
 
 use super::{common::*, tcp::forwarding};
@@ -8,39 +10,33 @@ async fn disabled_forwarding_leaves_its_listener_unused_and_web_serves() -> Resu
     let occupied = TcpListener::bind("127.0.0.1:0").await?;
     let upstream = Origin::http("web stays active").await?;
     let routes = format!(
-        "[[routes]]\nhost = 'app.test'\nupstream = 'http://{}'\n",
+        "[[routes]]\nhost = 'app.test'\nupstream = 'http://{}'\nwebsocket = true\n",
         upstream.addr
     ) + &forwarding(&occupied.local_addr()?.to_string(), &[upstream.addr], "");
     let switches = "disabled_modules = ['portforward', 'waf']";
     let manifest = config(&routes, "", switches);
-    // Legacy runtime: module disable switches boot the TOML path.
-    let gateway = Gateway::spawn_toml(&manifest).await?;
+    let gateway = Gateway::spawn(&manifest).await?;
     let mut client = http_client(connect(gateway.addr).await?).await?;
     assert_eq!(
         get(&mut client, "app.test", "/").await?.1,
         "web stays active"
     );
 
-    assert!(Gateway::check(gateway.dir.path(), &manifest).await?);
-    assert!(
-        !Gateway::check(
-            gateway.dir.path(),
-            &config(&routes, "", "disabled_modules = ['ssl']")
-        )
-        .await?
-    );
-    assert!(
-        !Gateway::check(
-            gateway.dir.path(),
-            &config(&routes, "", "disabled_modules = ['unknown']")
-        )
-        .await?
-    );
+    let store = ConfigStore::open(gateway.dir.path())?;
+    let mut settings: Settings =
+        serde_json::from_slice(&store.load_raw("ferrumgate")?.context("migrated settings")?)?;
+    assert!(fg_gateway::check_config(gateway.dir.path()).await.is_ok());
+    for id in ["ssl", "unknown"] {
+        settings.disabled_modules = vec![id.to_owned()];
+        store.save("ferrumgate", &settings)?;
+        assert!(fg_gateway::check_config(gateway.dir.path()).await.is_err());
+    }
 
     #[cfg(unix)]
     {
         let mut gateway = gateway;
-        gateway.replace(&config(&routes, "", "disabled_modules = ['waf']"))?;
+        settings.disabled_modules = vec!["waf".to_owned()];
+        store.save("ferrumgate", &settings)?;
         gateway.signal("-HUP").await?;
         let rejected = gateway.wait_log("configuration reload rejected").await?;
         assert!(rejected.contains("require restart"));
@@ -58,14 +54,17 @@ async fn listener_preparation_failure_exits_without_starting_the_other_modules()
     let dir = tempfile::tempdir()?;
     let config_path = dir.path().join("fgate.toml");
     let target = "127.0.0.1:9000".parse()?;
-    let routes = "[[routes]]\nhost = 'app.test'\nupstream = 'http://127.0.0.1:9000'\n".to_owned()
-        + &forwarding(&occupied.local_addr()?.to_string(), &[target], "");
+    let routes =
+        "[[routes]]\nhost = 'app.test'\nupstream = 'http://127.0.0.1:9000'\nwebsocket = true\n"
+            .to_owned()
+            + &forwarding(&occupied.local_addr()?.to_string(), &[target], "");
     std::fs::write(&config_path, config(&routes, "", ""))?;
+    ferrumgate::migrate_toml::convert_to_dir(&config_path, dir.path())?;
     let result = timeout(
         DEADLINE,
         Command::new(env!("CARGO_BIN_EXE_fgate"))
             .args(["serve", "--config"])
-            .arg(config_path)
+            .arg(dir.path())
             .kill_on_drop(true)
             .output(),
     )
@@ -87,14 +86,17 @@ async fn sigint_enforces_one_deadline_for_in_flight_connections() -> Result<()> 
         std::future::pending::<Result<()>>().await
     })
     .await?;
-    let rule = forwarding("127.0.0.1:0", &[upstream.addr], "");
-    // Legacy runtime: SIGINT drain deadline semantics live on the TOML path.
-    let mut gateway = Gateway::spawn_toml(&config(
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let listen = reserved.local_addr()?;
+    drop(reserved);
+    let rule = forwarding(&listen.to_string(), &[upstream.addr], "");
+    let mut gateway = Gateway::spawn(&config(
         &rule,
         "http_enabled = false\nshutdown_timeout_ms = 150",
         "",
     ))
     .await?;
+    assert!(gateway.dir.path().join("portforward.json").is_file());
     let mut stream = connect(gateway.addr).await?;
     let mut ready = [0; 5];
     timeout(DEADLINE, stream.read_exact(&mut ready)).await??;

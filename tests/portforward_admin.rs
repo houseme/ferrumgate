@@ -31,6 +31,17 @@ async fn call(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value)> {
+    let (status, body, _) = call_with_activation(address, method, path, token, body).await?;
+    Ok((status, body))
+}
+
+async fn call_with_activation(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value, Option<String>)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -52,8 +63,13 @@ async fn call(
         };
         let response = sender.send_request(request.body(Full::new(body))?).await?;
         let status = response.status();
+        let activation = response
+            .headers()
+            .get("x-ferrumgate-activation")
+            .map(|value| value.to_str().map(str::to_owned))
+            .transpose()?;
         let body = response.into_body().collect().await?.to_bytes();
-        Ok((status, serde_json::from_slice(&body)?))
+        Ok((status, serde_json::from_slice(&body)?, activation))
     })
     .await?
 }
@@ -165,6 +181,10 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         "portforward:read"
     );
     assert_eq!(
+        schema["paths"][RULES]["post"]["x-required-scope"],
+        "portforward:write"
+    );
+    assert_eq!(
         schema["paths"][SETTINGS]["get"]["x-required-scope"],
         "portforward:read"
     );
@@ -208,6 +228,137 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     expected[0]["group"] = json!("Ops");
     assert_eq!(after, expected);
     assert_eq!(store.versions("portforward")?.len(), 1);
+    let mut draft = after[0].clone();
+    draft["key"] = json!("draft");
+    let original = store.load_raw("portforward")?;
+    assert_eq!(
+        call(admin, Method::POST, RULES, Some(&read), Some(draft.clone()))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            admin,
+            Method::POST,
+            RULES,
+            Some(&write),
+            Some(draft.clone())
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(store.load_raw("portforward")?, original);
+
+    draft["enable"] = json!(false);
+    assert_eq!(
+        call_with_activation(
+            admin,
+            Method::POST,
+            RULES,
+            Some(&write),
+            Some(draft.clone())
+        )
+        .await?,
+        (StatusCode::OK, draft.clone(), Some("restart".to_owned()))
+    );
+    assert_eq!(
+        call(
+            admin,
+            Method::PUT,
+            "/api/portforward/rules/draft/enable",
+            Some(&write),
+            Some(json!({"enable": true})),
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, copied) = call(
+        admin,
+        Method::POST,
+        "/api/portforward/rules/draft/copy",
+        Some(&write),
+        Some(draft.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let copied_key = copied["key"].as_str().context("copied key")?;
+    assert_eq!(copied_key.len(), 12);
+    let order = json!({"keys": [copied_key, "draft", "edge"]});
+    assert_eq!(
+        call_with_activation(
+            admin,
+            Method::PUT,
+            "/api/portforward/rules-order",
+            Some(&write),
+            Some(order)
+        )
+        .await?,
+        (StatusCode::OK, json!({"ok": true}), None)
+    );
+    let (_, ordered) = call(admin, Method::GET, RULES, Some(&read), None).await?;
+    assert_eq!(ordered[0]["key"], copied_key);
+    assert_eq!(ordered[1]["key"], "draft");
+    assert_eq!(ordered[2]["key"], "edge");
+
+    draft["name"] = json!("New name");
+    assert_eq!(
+        call(
+            admin,
+            Method::PUT,
+            "/api/portforward/rules/draft",
+            Some(&write),
+            Some(draft.clone())
+        )
+        .await?,
+        (StatusCode::OK, draft)
+    );
+    assert_eq!(
+        call(
+            admin,
+            Method::DELETE,
+            "/api/portforward/rules/draft",
+            Some(&write),
+            None
+        )
+        .await?,
+        (StatusCode::OK, json!({"removed": 1}))
+    );
+    assert_eq!(
+        call(
+            admin,
+            Method::POST,
+            "/api/portforward/rules-delete",
+            Some(&write),
+            Some(json!({"keys": [copied_key]}))
+        )
+        .await?,
+        (StatusCode::OK, json!({"removed": 1}))
+    );
+    let (_, settings, activation) = call_with_activation(
+        admin,
+        Method::PUT,
+        SETTINGS,
+        Some(&write),
+        Some(json!({"dial_timeout": 8})),
+    )
+    .await?;
+    assert_eq!(settings["dial_timeout"], 8);
+    assert_eq!(activation.as_deref(), Some("restart"));
+    assert_eq!(
+        call_with_activation(
+            admin,
+            Method::PUT,
+            SETTINGS,
+            Some(&write),
+            Some(settings.clone())
+        )
+        .await?,
+        (StatusCode::OK, settings, None)
+    );
+
     forwarded.write_all(b"after!").await?;
     timeout(DEADLINE, upstream.read_exact(&mut buffer)).await??;
     assert_eq!(&buffer, b"after!");
