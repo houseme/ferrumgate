@@ -4,7 +4,7 @@
 //! shapes, status codes, key handling) against
 //! [`crate::model::FileConfig`] like the fg-cron module does.
 //! The production management router uses [`mount_admin`] to expose the
-//! read operations through fg-admin's permission checks.
+//! redacted reads and staged settings through fg-admin's permission checks.
 //!
 //! Endpoints (permission domain `ddns`, 21 of the upstream 25 operations;
 //! the 4 generic log endpoints `GET|DELETE /api/ddns/logs`,
@@ -61,14 +61,15 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Path, rejection::PathRejection},
-    http::{Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use fg_admin::ApiRouter;
+use fg_admin::{ApiError, ApiJson, ApiRouter};
+use fg_config::ConfigStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     ip_source::{self, Family, SourceFilter},
@@ -116,10 +117,16 @@ fn task_view(task: Task, scheduler: &Scheduler) -> TaskView {
     }
 }
 
-/// Registers the DDNS inventory and catalog without exposing write routes,
-/// raw provider errors, command strings, URL credentials or record values.
-pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
-    let tasks = state.clone();
+/// Registers the inventory, catalog, and restart-staged settings. Task
+/// commands, credentials, record values, and raw provider errors stay private.
+pub(crate) fn mount_admin(
+    router: ApiRouter,
+    tasks: Arc<RoutesState>,
+    store: Arc<ConfigStore>,
+) -> ApiRouter {
+    let worker = Arc::new(Semaphore::new(1));
+    let read_store = store.clone();
+    let read_worker = worker.clone();
     router
         .route(
             Method::GET,
@@ -161,7 +168,15 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
             Method::GET,
             "/api/ddns/settings",
             "Get DDNS settings",
-            move || settings_view(state),
+            move || managed_settings(read_store, read_worker, None),
+        )
+        .route(
+            Method::PUT,
+            "/api/ddns/settings",
+            "Save DDNS settings for the next restart",
+            move |ApiJson(settings): ApiJson<Settings>| {
+                managed_settings(store, worker, Some(settings))
+            },
         )
         .route(
             Method::GET,
@@ -175,6 +190,71 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
             "Get default DDNS options",
             defaults,
         )
+}
+
+async fn managed_settings(
+    store: Arc<ConfigStore>,
+    worker: Arc<Semaphore>,
+    update: Option<Settings>,
+) -> Result<(HeaderMap, Json<Settings>), ApiError> {
+    let permit = worker.try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DDNS settings worker is busy",
+        )
+    })?;
+    let (settings, changed) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let raw = store
+            .load_raw(crate::CONFIG_NAME)
+            .map_err(|_| settings_error())?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "DDNS configuration is missing"))?;
+        let current = serde_json::from_slice::<FileConfig>(&raw)
+            .map_err(|_| settings_error())?
+            .settings;
+        if let Some(update) = update.filter(|update| *update != current) {
+            let changed = stage_settings(&store, &raw, &update)?;
+            Ok::<_, ApiError>((update, changed))
+        } else {
+            Ok((current, false))
+        }
+    })
+    .await
+    .map_err(|_| settings_error())??;
+
+    let mut headers = HeaderMap::new();
+    if changed {
+        headers.insert(
+            "x-ferrumgate-activation",
+            HeaderValue::from_static("restart"),
+        );
+    }
+    Ok((headers, Json(settings)))
+}
+
+fn stage_settings(store: &ConfigStore, raw: &[u8], settings: &Settings) -> Result<bool, ApiError> {
+    // The typed read validates the startup representation. Keep the task
+    // JSON unchanged when serializing so omitted fields stay omitted.
+    let mut document: serde_json::Map<String, Value> =
+        serde_json::from_slice(raw).map_err(|_| settings_error())?;
+    document.insert("settings".to_owned(), json!(settings));
+    store
+        .save_if_unchanged(crate::CONFIG_NAME, Some(raw), &document)
+        .map_err(|_| settings_error())?
+        .map(|saved| saved.changed)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "DDNS configuration changed; read it and retry",
+            )
+        })
+}
+
+fn settings_error() -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "DDNS settings operation failed",
+    )
 }
 
 /// Adds the DDNS collection, record-level, sync, settings and helper
@@ -1257,6 +1337,59 @@ mod tests {
     use http_body_util::BodyExt;
     use hyper::header::CONTENT_TYPE;
     use hyper_util::rt::TokioIo;
+
+    #[tokio::test]
+    async fn managed_settings_leave_live_scheduler_unchanged_until_reload() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.save(crate::CONFIG_NAME, &FileConfig::default())?;
+        let module = crate::Module::new(store.clone(), crate::Deps::default())?;
+        let settings = Settings {
+            enable: true,
+            delete_remote: true,
+        };
+        let (headers, Json(saved)) = managed_settings(
+            store.clone(),
+            Arc::new(Semaphore::new(1)),
+            Some(settings.clone()),
+        )
+        .await
+        .expect("staged settings");
+        assert_eq!(headers["x-ferrumgate-activation"], "restart");
+        assert_eq!(saved, settings);
+        assert_eq!(module.config().read().await.settings, Settings::default());
+        let restarted = crate::Module::configured(store, crate::Deps::default())?
+            .expect("settings still configured");
+        assert_eq!(restarted.config().read().await.settings, settings);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_settings_reject_write_after_configuration_changes() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(5, &[]);
+        store.save(crate::CONFIG_NAME, &FileConfig::default())?;
+        let original = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let edited = json!({"tasks": [{"key": "012345abcdef", "name": "added"}]});
+        store.save(crate::CONFIG_NAME, &edited)?;
+        let current = store.load_raw(crate::CONFIG_NAME)?;
+        let changed = stage_settings(
+            &store,
+            &original,
+            &Settings {
+                enable: true,
+                ..Settings::default()
+            },
+        );
+        assert_eq!(
+            changed.expect_err("lost update").status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(store.load_raw(crate::CONFIG_NAME)?, current);
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
+        Ok(())
+    }
 
     /// A mounted router over an in-memory store, counting persist calls
     /// and recording a fake provider's upserts.

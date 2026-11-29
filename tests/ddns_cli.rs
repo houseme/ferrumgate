@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context, Result};
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
-use hyper::{Method, Request, StatusCode, body::Bytes, header};
+use http_body_util::{BodyExt, Full};
+use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::{
@@ -28,6 +28,17 @@ async fn request(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Bytes)> {
+    let (status, _, body) = request_with_body(address, method, path, token, None).await?;
+    Ok((status, body))
+}
+
+async fn request_with_body(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> Result<(StatusCode, HeaderMap, Bytes)> {
     timeout(DEADLINE, async {
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(TcpStream::connect(address).await?))
@@ -41,21 +52,29 @@ async fn request(
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
         let response = sender
-            .send_request(request.body(Empty::<Bytes>::new())?)
+            .send_request(request.body(Full::new(Bytes::copy_from_slice(
+                body.unwrap_or_default().as_bytes(),
+            )))?)
             .await?;
+        let (parts, body) = response.into_parts();
         Ok((
-            response.status(),
-            response.into_body().collect().await?.to_bytes(),
+            parts.status,
+            parts.headers,
+            body.collect().await?.to_bytes(),
         ))
     })
     .await?
 }
 
 #[tokio::test]
-async fn directory_ddns_exposes_only_authorized_redacted_read_routes() -> Result<()> {
+async fn directory_ddns_redacts_tasks_and_stages_only_authorized_settings() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
+    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
     store.save(
         "account",
         &json!({
@@ -63,18 +82,29 @@ async fn directory_ddns_exposes_only_authorized_redacted_read_routes() -> Result
             "sessionSecret": "fixture-session-secret-for-ddns-tests",
         }),
     )?;
-    store.save("ddns", &json!({"tasks": [{
+    let original = json!({"tasks": [{
         "key":"012345abcdef", "name":"home", "provider":"cloudflare",
         "credentials":{"id":"fixture-ddns-id","secret":"fixture-ddns-secret","extra":{"credential":"fixture-ddns-extra"}},
         "ipv4":{"command":"fixture-ddns-command"},
-        "webhook":{"url":"https://fixture.test/fixture-ddns-hook"},
+        "webhook":{"url":"https://fixture.test/fixture-ddns-hook","proxy":"http://user:fixture-ddns-proxy@127.0.0.1:18080"},
         "records":[{"key":"112345abcdef", "zone":"example.test", "value":"fixture-ddns-record"}],
-    }]}))?;
-    let manager = TokenManager::open(store, ["ddns".into()], Instant::now())?;
+    }]});
+    store.save("ddns", &original)?;
+    let manager = TokenManager::open(store.clone(), ["ddns".into()], Instant::now())?;
     let (_, token) = manager.create(
         TokenInput {
             name: "DDNS reader".into(),
             scopes: vec!["ddns:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
+    let (_, writer) = manager.create(
+        TokenInput {
+            name: "DDNS writer".into(),
+            scopes: vec!["ddns:write".into()],
             disabled: false,
             expires_at: None,
             group: None,
@@ -114,7 +144,9 @@ async fn directory_ddns_exposes_only_authorized_redacted_read_routes() -> Result
                             .split_once(':')
                             .is_some_and(|(index, _)| index.parse::<usize>().is_ok())))
             {
-                let sanitized = diagnostic.replace(&token, "[redacted]");
+                let sanitized = diagnostic
+                    .replace(&token, "[redacted]")
+                    .replace(&writer, "[redacted]");
                 startup_errors.push(sanitized.chars().take(256).collect::<String>());
             }
         }
@@ -159,6 +191,61 @@ async fn directory_ddns_exposes_only_authorized_redacted_read_routes() -> Result
     );
     let (_, settings) = request(address, Method::GET, "/api/ddns/settings", Some(&token)).await?;
     assert_eq!(serde_json::from_slice::<Value>(&settings)?["enable"], false);
+
+    let path = "/api/ddns/settings";
+    let payload = Some(r#"{"enable":true,"deleteRemote":true}"#);
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(token.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, headers, _) =
+            request_with_body(address, Method::PUT, path, token, payload).await?;
+        assert_eq!(status, expected);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+    }
+    let (status, _, error) = request_with_body(
+        address,
+        Method::PUT,
+        path,
+        Some(&writer),
+        Some(r#"{"enable":true,"unexpected":"fixture-ddns-input"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!std::str::from_utf8(&error)?.contains("fixture-ddns-input"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&store.load_raw("ddns")?.context("configuration")?)?,
+        original
+    );
+    assert!(store.versions("ddns")?.is_empty());
+
+    let (status, headers, body) =
+        request_with_body(address, Method::PUT, path, Some(&writer), payload).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"enable":true,"deleteRemote":true})
+    );
+    let (status, saved) = request(address, Method::GET, path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved)?,
+        serde_json::from_slice::<Value>(&body)?
+    );
+    let config: Value =
+        serde_json::from_slice(&store.load_raw("ddns")?.context("saved configuration")?)?;
+    assert_eq!(config["tasks"], original["tasks"]);
+    assert_eq!(store.versions("ddns")?.len(), 1);
+    let global: Value =
+        serde_json::from_slice(&store.load_raw("ferrumgate")?.context("global settings")?)?;
+    assert_eq!(global["restrictOutbound"], true);
+
+    let (status, headers, _) =
+        request_with_body(address, Method::PUT, path, Some(&writer), payload).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.versions("ddns")?.len(), 1);
     child.kill().await?;
     Ok(())
 }
