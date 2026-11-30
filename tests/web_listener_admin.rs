@@ -194,6 +194,119 @@ async fn login_appearance_preview_is_scoped_bounded_and_inert() -> Result<()> {
 }
 
 #[tokio::test]
+async fn site_login_branding_is_persisted_and_rendered_after_reload() -> Result<()> {
+    use fg_gateway::web::auth::AUTH_PATH;
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    let origin = common::Origin::spawn(|stream| {
+        common::serve_http(stream, |_| async { common::response("branding fixture") })
+    })
+    .await?;
+    let mut site = json!({
+        "key": "private", "domains": ["brand.test"], "siteType": "proxy",
+        "targets": [format!("http://{}", origin.addr)], "webAuth": true,
+    });
+    let users = json!(["fixture:legacy-branding-password"]);
+    let mut initial = site.clone();
+    initial["users"] = users.clone();
+    store.save(
+        "webservice",
+        &json!({
+            "settings": {"enable": true},
+            "listeners": [{"key": "edge", "enable": true, "listenIp": "127.0.0.1",
+                           "port": port, "sites": [initial]}],
+        }),
+    )?;
+    let (child, mut lines, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let mut visitor = http_client(connect(([127, 0, 0, 1], port).into()).await?).await?;
+    let (status, before_page) = get(&mut visitor, "brand.test", AUTH_PATH).await?;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&before_page).contains("<title>请登录</title>"));
+
+    let before = store.load_raw("webservice")?;
+    let branding = json!({"title": "Brand <b>&", "description": "Welcome <script>"});
+    for (access, branding, status) in [
+        (&read, branding.clone(), StatusCode::FORBIDDEN),
+        (&write, json!({"css": "p {}"}), StatusCode::BAD_REQUEST),
+        (
+            &write,
+            json!({"title": "字".repeat(61), "description": "说明".repeat(81)}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        site["loginBranding"] = branding;
+        let (actual, activation, _) =
+            api(&mut admin, Method::PUT, SITES, Some(access), json!([site])).await?;
+        assert_eq!(actual, status);
+        assert!(!activation);
+        assert_eq!(store.load_raw("webservice")?, before);
+    }
+
+    site["loginStyle"] = "split".into();
+    site["loginBranding"] = branding.clone();
+    let (status, activation, _) =
+        api(&mut admin, Method::PUT, SITES, Some(&write), json!([site])).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activation);
+    let (status, _, sites) = api(&mut admin, Method::GET, SITES, Some(&read), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sites[0]["loginBranding"], branding);
+    assert!(sites[0].get("users").is_none());
+    let raw = store.load_raw("webservice")?.context("stored webservice")?;
+    let saved: Value = serde_json::from_slice(&raw)?;
+    assert_eq!(saved["listeners"][0]["sites"][0]["loginBranding"], branding);
+    assert_eq!(saved["listeners"][0]["sites"][0]["users"], users);
+    assert_eq!(
+        get(&mut visitor, "brand.test", AUTH_PATH).await?.1,
+        before_page
+    );
+
+    let pid = child.id().context("fgate pid")?;
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("configuration reloaded") {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+        anyhow::bail!("gateway stopped while reloading")
+    })
+    .await??;
+    let response = send(
+        &mut visitor,
+        request(Method::GET, AUTH_PATH, "brand.test", full("")),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        response.headers()[header::CONTENT_SECURITY_POLICY],
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'"
+    );
+    let rendered = response.into_body().collect().await?.to_bytes();
+    let html = std::str::from_utf8(&rendered)?;
+    assert!(html.contains("skin-split"));
+    assert!(html.contains("<title>Brand &lt;b&gt;&amp;</title>"));
+    assert!(html.contains("Welcome &lt;script&gt;"));
+    assert!(!html.contains("<script"));
+    assert!(html.contains("<form method=\"post\" action=\"/__gately_auth\">"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn site_access_log_is_opt_in_and_records_only_response_metadata() -> Result<()> {
     const ACCESS_LOG: &str = "/api/webservice/logs?source=web%3A%3Aaccess";
     let directory = tempfile::tempdir()?;

@@ -630,6 +630,7 @@ impl Proxy {
                         let users = Arc::clone(&options.site_users);
                         let shared_users = options.shared_users;
                         let login_style = options.login_style.clone();
+                        let login_branding = options.login_branding.clone();
                         let cookie_name = options.cookie_name.clone();
                         let host = host.into_owned();
                         return match password_job(move || {
@@ -637,6 +638,7 @@ impl Proxy {
                                 users: &users,
                                 shared_users,
                                 login_style: &login_style,
+                                login_branding: login_branding.as_deref(),
                                 cookie_name: &cookie_name,
                             };
                             authenticator
@@ -652,6 +654,7 @@ impl Proxy {
                         users: &options.site_users,
                         shared_users: options.shared_users,
                         login_style: &options.login_style,
+                        login_branding: options.login_branding.as_deref(),
                         cookie_name: &options.cookie_name,
                     };
                     let cx = auth_cx(&parts, &host, peer.ip(), &[]);

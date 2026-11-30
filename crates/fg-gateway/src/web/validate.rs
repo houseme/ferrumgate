@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use fg_net::source_rule::compile_networks;
 
+use super::auth::login_page::branding_problems;
 use super::domains::normalize_pattern;
 use super::identity;
 use super::model::{FileConfig, Site};
@@ -238,6 +239,16 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
             field: field(name),
             reason: reason.to_owned(),
         });
+    }
+    if let Some(branding) = &site.login_branding {
+        problems.extend(
+            branding_problems(&branding.title, &branding.description).map(|(name, reason)| {
+                Problem {
+                    field: format!("{path}.loginBranding.{name}"),
+                    reason,
+                }
+            }),
+        );
     }
 
     match site.site_type.trim() {

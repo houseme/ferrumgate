@@ -184,10 +184,14 @@ impl Authenticator {
     /// the session cookie name); everything request-shaped rides in
     /// [`AuthCx`].
     pub fn handle_auth_path(&self, site: &AuthSite<'_>, cx: AuthCx<'_>) -> AuthPathReply {
-        let page = LoginPage {
+        let mut page = LoginPage {
             style: site.login_style.to_owned(),
             ..LoginPage::default()
         };
+        if let Some(branding) = site.login_branding {
+            page.title.clone_from(&branding.title);
+            page.description.clone_from(&branding.description);
+        }
         let rest = cx.path.strip_prefix(AUTH_PATH).unwrap_or(cx.path);
         match (cx.method, rest) {
             ("GET", "" | "/") => {
@@ -522,11 +526,12 @@ enum LoginHit {
 
 /// The per-site authentication snapshot the dispatch needs beyond the
 /// request: the `users[]` entries (verbatim), the shared-user switch,
-/// the page style override and the compiled session cookie name.
+/// the page appearance and the compiled session cookie name.
 pub struct AuthSite<'a> {
     pub users: &'a [String],
     pub shared_users: bool,
     pub login_style: &'a str,
+    pub login_branding: Option<&'a login_page::LoginBranding>,
     pub cookie_name: &'a str,
 }
 

@@ -149,6 +149,8 @@ pub(crate) struct SiteProxyOptions {
     pub shared_users: bool,
     /// WP-24: per-site login page style override (`loginStyle`).
     pub login_style: String,
+    /// WP-86: plain text for the login form, shared by matched requests.
+    pub login_branding: Option<Arc<crate::web::auth::login_page::LoginBranding>>,
     /// WP-24: the signed session cookie name for this site
     /// (`gately_site_<hash>`), compiled by the webservice bridge. Empty
     /// on the TOML path (no web auth there).
@@ -190,6 +192,7 @@ impl Default for SiteProxyOptions {
             site_users: Arc::default(),
             shared_users: false,
             login_style: String::new(),
+            login_branding: None,
             cookie_name: String::new(),
             forward_auth: None,
             trust_auth_users: false,

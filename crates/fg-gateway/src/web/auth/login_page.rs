@@ -42,6 +42,41 @@ pub const LOGIN_STYLES: [&str; 9] = [
     "blueprint",
 ];
 
+/// Plain-text branding persisted on an individual Web site.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoginBranding {
+    /// Empty text uses the built-in heading.
+    pub title: String,
+    /// Empty text uses the built-in description.
+    pub description: String,
+}
+
+pub(crate) fn branding_problems<'a>(
+    title: &'a str,
+    description: &'a str,
+) -> impl Iterator<Item = (&'static str, String)> + 'a {
+    [
+        ("title", "登录页标题", MAX_TITLE_CHARS, title),
+        (
+            "description",
+            "登录页说明",
+            MAX_DESCRIPTION_CHARS,
+            description,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(field, label, limit, text)| {
+        let chars = text.chars().count();
+        (chars > limit).then(|| {
+            (
+                field,
+                format!("{label}最长 {limit} 个字符，当前 {chars} 个"),
+            )
+        })
+    })
+}
+
 /// Login page branding (§3.3): style, brand texts, uploads and custom
 /// CSS. JSON field names follow the upstream camelCase model; empty
 /// title/description render with the default copy.
@@ -94,18 +129,7 @@ pub fn validate(page: &LoginPage) -> Vec<String> {
             LOGIN_STYLES.join("、")
         ));
     }
-    let title_chars = page.title.chars().count();
-    if title_chars > MAX_TITLE_CHARS {
-        problems.push(format!(
-            "登录页标题最长 {MAX_TITLE_CHARS} 个字符，当前 {title_chars} 个"
-        ));
-    }
-    let description_chars = page.description.chars().count();
-    if description_chars > MAX_DESCRIPTION_CHARS {
-        problems.push(format!(
-            "登录页说明最长 {MAX_DESCRIPTION_CHARS} 个字符，当前 {description_chars} 个"
-        ));
-    }
+    problems.extend(branding_problems(&page.title, &page.description).map(|(_, reason)| reason));
     if page.css.len() > MAX_CSS_BYTES {
         problems.push(format!(
             "自定义 CSS 最大 32 KiB，当前 {} 字节",

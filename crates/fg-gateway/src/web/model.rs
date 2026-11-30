@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use super::auth::login_page::LoginBranding;
+
 pub(crate) const MAX_RESPONSE_HEADER_TIMEOUT_MS: u64 = 300_000;
 
 /// webservice.json top level.
@@ -204,6 +206,9 @@ pub struct Site {
     pub shared_users: bool,
     /// Login page style override (loginStyle).
     pub login_style: String,
+    /// Optional plain-text heading and description for this site's login form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_branding: Option<LoginBranding>,
     /// WP-25: forward authentication (Authelia-style); mutually
     /// exclusive with basicAuth/webAuth.
     pub forward_auth: Option<ForwardAuthSite>,
@@ -318,6 +323,7 @@ impl Default for Site {
             users: Vec::new(),
             shared_users: false,
             login_style: String::new(),
+            login_branding: None,
             forward_auth: None,
             trust_auth_users: false,
             remark: String::new(),

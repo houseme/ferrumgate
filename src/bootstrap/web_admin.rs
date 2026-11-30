@@ -13,7 +13,7 @@ use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
 use fg_config::{ConfigStore, Loaded};
 use fg_gateway::web::{
     FileConfig, Listener, Settings, Site,
-    auth::login_page::{self, LoginPage},
+    auth::login_page::{self, LoginBranding, LoginPage},
     model::AuthUserSite,
     routes::{self, BatchEnable, Enable, Keys},
 };
@@ -433,6 +433,8 @@ struct SiteSummary {
     group: String,
     domains: Vec<String>,
     site_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    login_branding: Option<LoginBranding>,
 }
 
 fn site_summaries(sites: &[Site]) -> Vec<SiteSummary> {
@@ -445,6 +447,7 @@ fn site_summaries(sites: &[Site]) -> Vec<SiteSummary> {
             group: site.group.clone(),
             domains: site.domains.clone(),
             site_type: site.site_type.clone(),
+            login_branding: site.login_branding.clone(),
         })
         .collect()
 }
