@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    io,
     net::{IpAddr, Ipv4Addr},
     time::{Duration, SystemTime},
 };
@@ -159,27 +160,24 @@ fn clock_check(skew: Option<Duration>) -> CheckResult {
     }
 }
 
-/// Binds port 80 and 443 on a wildcards-free loop to learn availability.
+/// Checks whether ports 80 and 443 can bind to the IPv4 wildcard address.
 pub async fn port_checks() -> Vec<CheckResult> {
     let mut results = Vec::new();
     for (port, id) in SERVED_PORTS {
-        let listener = TcpListener::bind(("0.0.0.0", port)).await;
-        results.push(match listener {
-            Ok(listener) => {
-                drop(listener);
-                CheckResult::ok(id)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                CheckResult::warn(id).param("reason", "permission")
-            }
-            Err(_) => {
-                // Occupied by another process: informational, the host may
-                // already run a web server on purpose.
-                CheckResult::info(id).param("reason", "inuse")
-            }
-        });
+        let bound = TcpListener::bind(("0.0.0.0", port)).await.map(drop);
+        results.push(port_check_result(id, bound));
     }
     results
+}
+
+fn port_check_result(id: &'static str, bound: io::Result<()>) -> CheckResult {
+    match bound.map_err(|error| error.kind()) {
+        Ok(()) => CheckResult::ok(id),
+        // The host may already run a web server on purpose.
+        Err(io::ErrorKind::AddrInUse) => CheckResult::info(id).param("reason", "inuse"),
+        Err(io::ErrorKind::PermissionDenied) => CheckResult::warn(id).param("reason", "permission"),
+        Err(_) => CheckResult::warn(id).param("reason", "error"),
+    }
 }
 
 /// Estimates clock skew from an HTTP `Date` header captured by the caller;
@@ -285,6 +283,24 @@ mod tests {
                 .iter()
                 .any(|result| result.id == "net.direct6")
         );
+    }
+
+    #[test]
+    fn port_check_reports_only_address_in_use_as_occupied() {
+        const ID: &str = "port.80";
+        assert_eq!(port_check_result(ID, Ok(())), CheckResult::ok(ID));
+
+        for (kind, status, reason) in [
+            (io::ErrorKind::AddrInUse, Status::Info, "inuse"),
+            (io::ErrorKind::PermissionDenied, Status::Warn, "permission"),
+            (io::ErrorKind::AddrNotAvailable, Status::Warn, "error"),
+        ] {
+            let result = port_check_result(ID, Err(io::Error::new(kind, "OS detail")));
+            assert_eq!(
+                result,
+                CheckResult::with(ID, status).param("reason", reason)
+            );
+        }
     }
 
     #[test]
