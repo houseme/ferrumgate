@@ -48,15 +48,31 @@ async fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Resu
         .with_context(|| format!("解析 {name} 失败"))
 }
 
-/// Assembles the runtime config from a configuration directory.
-/// `managed` mirrors the TOML loader's signature; the new model has no
-/// ACME section to restore into it yet (WP-32).
+/// Assembles the runtime config from a configuration directory. The legacy
+/// managed state is not used by the directory certificate provider.
 pub(crate) async fn load(
     dir: &Path,
     _managed: Arc<Managed>,
     previous_routes: Option<&crate::config::Routes>,
 ) -> Result<Config> {
+    load_inner(dir, previous_routes, false).await
+}
+
+pub(crate) async fn check(dir: &Path) -> Result<Config> {
+    load_inner(dir, None, true).await
+}
+
+async fn load_inner(
+    dir: &Path,
+    previous_routes: Option<&crate::config::Routes>,
+    checking: bool,
+) -> Result<Config> {
     ensure!(dir.is_dir(), "配置目录 {} 不存在或不是目录", dir.display());
+    // A standalone data-plane process or fgate check does not open a
+    // management ConfigStore. Static roots must still exclude this tree.
+    let canonical = fs::canonicalize(dir).await.context("解析配置目录失败")?;
+    fg_core::fsperm::protect(&canonical);
+    let dir = canonical.as_path();
     let management: ManagementSettings =
         read_json(dir, "ferrumgate.json").await?.unwrap_or_default();
     let webservice: WebFileConfig = read_json(dir, "webservice.json").await?.unwrap_or_default();
@@ -72,9 +88,28 @@ pub(crate) async fn load(
 
     // The web model owns its certificates in ssl.json (WP-31); the TOML
     // certificate list is gone.
-    let ssl_state = crate::certs::load(dir)
+    let ssl_config = crate::certs::read_config(dir)
         .await
         .context("准备证书（ssl.json）失败")?;
+    let tls_port = (webservice.settings.enable && listener.tls).then_some(listener.port);
+    match crate::certs::validate::preflight_acme(&ssl_config, tls_port) {
+        Ok(true) if checking => {
+            eprintln!(
+                "Warning: directory ACME issuance is unavailable; configured issuers will not be started"
+            );
+        }
+        Ok(true) => tracing::warn!(
+            "directory ACME issuance is unavailable; using certificates already on disk"
+        ),
+        Ok(false) => (),
+        Err(error) if checking => return Err(error),
+        Err(error) => tracing::warn!(
+            error = %error,
+            reason = %error.root_cause(),
+            "invalid directory ACME prerequisites; directory issuance is unavailable"
+        ),
+    }
+    let ssl_state = crate::certs::load_config(dir, ssl_config).await;
     let upstream_ca = (!management.upstream_ca_file.is_empty())
         .then(|| std::path::PathBuf::from(&management.upstream_ca_file));
     let tls = crate::tls::load(

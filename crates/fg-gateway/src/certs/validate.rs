@@ -4,8 +4,14 @@
 #![allow(dead_code)]
 
 use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
+
+use anyhow::{Context, ensure};
+use hyper::{Uri, http::uri::Scheme};
+use serde_json::{Map, Value};
 
 use super::model::{Cert, CertSource, FileConfig, Settings};
+use crate::config::{canonical_host, valid_authority};
 
 /// Settings defaults (upstream `defaultSettings`) and the short-lived
 /// renew-hour cap.
@@ -50,6 +56,118 @@ pub fn normalize_settings(settings: &mut Settings) {
     } else if settings.short_lived_renew_hours > MAX_SHORT_LIVED_RENEW_HOURS {
         settings.short_lived_renew_hours = MAX_SHORT_LIVED_RENEW_HOURS;
     }
+}
+
+/// Checks prerequisites for directory-mode issuers without making an order or
+/// reading credentials. A true result means issuance was requested, even though
+/// the directory signer has not yet been connected.
+pub(crate) fn preflight_acme(
+    config: &FileConfig,
+    business_tls_port: Option<u16>,
+) -> anyhow::Result<bool> {
+    if !config.settings.enable {
+        return Ok(false);
+    }
+    let mut requested = false;
+    for (index, cert) in config.certs.iter().enumerate() {
+        if !cert.enable || cert.source != CertSource::Acme {
+            continue;
+        }
+        requested = true;
+        check_acme_entry(&cert.acme, business_tls_port)
+            .with_context(|| format!("ssl.json certs[{index}].acme"))?;
+    }
+    Ok(requested)
+}
+
+fn check_acme_entry(acme: &Map<String, Value>, tls_port: Option<u16>) -> anyhow::Result<()> {
+    fn optional_string<'a>(
+        acme: &'a Map<String, Value>,
+        field: &'static str,
+    ) -> anyhow::Result<&'a str> {
+        acme.get(field).map_or(Ok(""), |value| {
+            value
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("{field} must be a string"))
+        })
+    }
+
+    let ca = optional_string(acme, "ca")?;
+    let directory = optional_string(acme, "directoryUrl")?;
+    ensure!(
+        matches!(
+            ca,
+            "" | "letsencrypt" | "letsencrypt-staging" | "zerossl" | "google" | "custom"
+        ),
+        "ca must be a known issuer or custom"
+    );
+    ensure!(
+        ca != "custom" || !directory.is_empty(),
+        "custom ca requires directoryUrl"
+    );
+    if !directory.is_empty() {
+        ensure!(
+            directory.parse::<Uri>().is_ok_and(|uri| {
+                uri.scheme() == Some(&Scheme::HTTPS)
+                    && uri.authority().is_some_and(valid_authority)
+                    && !directory.contains('#')
+            }),
+            "directoryUrl must be a valid HTTPS URL without credentials or a fragment"
+        );
+    }
+
+    match optional_string(acme, "challenge")? {
+        "" | "dns" => Ok(()),
+        "http" => check_http01(acme, tls_port),
+        _ => anyhow::bail!("challenge must be dns or http"),
+    }
+}
+
+fn check_http01(acme: &Map<String, Value>, tls_port: Option<u16>) -> anyhow::Result<()> {
+    let tls_port = tls_port.context("HTTP-01 requires an enabled HTTPS business listener")?;
+    let challenge_port = acme.get("httpPort").map_or(Ok(80), |port| {
+        port.as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|&port| port != 0)
+            .context("httpPort must be a TCP port in 1..=65535")
+    })?;
+    ensure!(
+        challenge_port != tls_port,
+        "httpPort must be separate from the HTTPS business listener"
+    );
+    let domains = acme
+        .get("domains")
+        .and_then(Value::as_array)
+        .filter(|domains| (1..=20).contains(&domains.len()))
+        .context("HTTP-01 requires 1..=20 identifiers in domains")?;
+    let mut seen = HashSet::new();
+    for domain in domains {
+        let host = domain
+            .as_str()
+            .and_then(canonical_host)
+            .context("HTTP-01 domains must be DNS names or IP addresses, without wildcards")?;
+        if let Ok(ip) = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+        {
+            ensure!(
+                !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
+                    && ip == ip.to_canonical(),
+                "invalid HTTP-01 IP identifier"
+            );
+            ensure!(
+                acme.get("profile").and_then(Value::as_str) == Some("shortlived"),
+                "HTTP-01 IP identifiers require profile = shortlived"
+            );
+        } else {
+            ensure!(host.contains('.'), "HTTP-01 requires a qualified DNS name");
+        }
+        ensure!(seen.insert(host), "duplicate HTTP-01 identifier");
+    }
+    Ok(())
 }
 
 /// Normalizes a whole config: settings, per-entry defaults and key
@@ -122,7 +240,7 @@ pub fn validate_managed_upload(cert: &Cert, now: std::time::SystemTime) -> bool 
 
 /// The remark becomes file-name material, so it may only contain
 /// `A-Za-z0-9*_.@-` (`*` is later replaced by `_`) and must not be empty.
-fn is_valid_remark(remark: &str) -> bool {
+pub fn is_valid_remark(remark: &str) -> bool {
     !remark.is_empty()
         && remark
             .chars()

@@ -1,4 +1,8 @@
-use std::{collections::HashSet, sync::Arc, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::SystemTime,
+};
 
 use axum::{
     Json,
@@ -9,9 +13,10 @@ use axum::{
 use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
 use fg_config::ConfigStore;
 use fg_gateway::certs::{
+    index::order_preserves_tls,
     model::{Cert, CertSource, FileConfig, Settings},
     routes::list_view,
-    validate::{normalize_settings, validate_managed_upload},
+    validate::{is_valid_remark, normalize_settings, validate_managed_upload},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,10 +25,12 @@ use tokio::sync::Semaphore;
 const CONFIG: &str = "ssl";
 const CERTS: &str = "/api/ssl/certs";
 const CERT_ENTRY: &str = "/api/ssl/certs/{key}";
+const CERT_COPY: &str = "/api/ssl/certs/{key}/copy";
 const SETTINGS: &str = "/api/ssl/settings";
 const MAX_CERT_CONFIG_WORKERS: usize = 2;
 const MAX_PEM_BYTES: usize = 1024 * 1024;
-const MAX_GROUP_KEYS: usize = 500;
+const MAX_REMARK_BYTES: usize = 128;
+const MAX_BATCH_KEYS: usize = 500;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -50,16 +57,44 @@ struct RotateUpload {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RenameUpload {
+    remark: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopyUpload {
+    remark: String,
+    group: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum UpdateUpload {
+    Rotate(RotateUpload),
+    Rename(RenameUpload),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CertGroup {
     keys: Vec<String>,
     group: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CertOrder {
+    keys: Vec<String>,
 }
 
 pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(MAX_CERT_CONFIG_WORKERS));
     let (list_store, list_workers) = (store.clone(), workers.clone());
     let (upload_store, upload_workers) = (store.clone(), workers.clone());
-    let (rotate_store, rotate_workers) = (store.clone(), workers.clone());
+    let (entry_store, entry_workers) = (store.clone(), workers.clone());
+    let (copy_store, copy_workers) = (store.clone(), workers.clone());
+    let (order_store, order_workers) = (store.clone(), workers.clone());
     let (group_store, group_workers) = (store.clone(), workers.clone());
     let (settings_store, settings_workers) = (store.clone(), workers.clone());
     router
@@ -95,23 +130,54 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             },
         )
         .route(
+            Method::POST,
+            CERT_COPY,
+            "Copy an uploaded certificate as a disabled entry",
+            move |Path(key): Path<String>, ApiJson(copy): ApiJson<CopyUpload>| async move {
+                let body = with_config(copy_store, copy_workers, move |store, raw, config| {
+                    copy_upload(store, raw, config, &key, copy)
+                })
+                .await?;
+                Ok::<_, ApiError>((StatusCode::CREATED, body))
+            },
+        )
+        .route(
             Method::PUT,
             CERT_ENTRY,
-            "Rotate the PEM of an uploaded certificate",
-            move |Path(key): Path<String>, ApiJson(upload): ApiJson<RotateUpload>| async move {
-                let Json(changed) =
-                    with_config(rotate_store, rotate_workers, move |store, raw, config| {
-                        rotate_upload(store, raw, config, &key, upload)
-                    })
-                    .await?;
+            "Rename an uploaded certificate or rotate its PEM",
+            move |Path(key): Path<String>, ApiJson(update): ApiJson<UpdateUpload>| async move {
+                let Json(activate) = with_config(
+                    entry_store,
+                    entry_workers,
+                    move |store, raw, config| match update {
+                        UpdateUpload::Rotate(upload) => {
+                            rotate_upload(store, raw, config, &key, upload)
+                        }
+                        UpdateUpload::Rename(rename) => {
+                            rename_upload(store, raw, config, &key, rename.remark)?;
+                            Ok(false)
+                        }
+                    },
+                )
+                .await?;
                 let mut response = Json(json!({"ok": true})).into_response();
-                if changed {
+                if activate {
                     response.headers_mut().insert(
                         "x-ferrumgate-activation",
                         HeaderValue::from_static("reload-or-restart"),
                     );
                 }
                 Ok::<_, ApiError>(response)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/ssl/certs-order",
+            "Order certificate entries",
+            move |ApiJson(order): ApiJson<CertOrder>| {
+                with_config(order_store, order_workers, move |store, raw, config| {
+                    save_order(store, raw, config, order)
+                })
             },
         )
         .route(
@@ -185,7 +251,7 @@ fn create_upload(
         issuer_pem: upload.issuer_pem,
         ..Cert::default()
     };
-    if cert.remark.len() > 128 || !valid_group(&cert.group) {
+    if cert.remark.len() > MAX_REMARK_BYTES || !valid_group(&cert.group) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid certificate remark or group",
@@ -218,23 +284,8 @@ fn rotate_upload(
     key: &str,
     upload: RotateUpload,
 ) -> Result<bool, ApiError> {
-    let mut matches = config.certs.iter_mut().filter(|cert| cert.key == key);
-    let cert = matches.next().ok_or(ApiError::new(
-        StatusCode::NOT_FOUND,
-        "certificate entry not found",
-    ))?;
-    if matches.next().is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "certificate configuration contains duplicate entry keys",
-        ));
-    }
-    if cert.source != CertSource::Upload {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "only the uploaded certificate source is supported",
-        ));
-    }
+    let index = upload_entry_index(&config, key)?;
+    let cert = &mut config.certs[index];
     let keep_key = matches!(upload.key_pem.as_str(), "" | "[masked]" | SECRET_MASK);
     if cert.cert_pem == upload.cert_pem
         && (keep_key || cert.key_pem == upload.key_pem)
@@ -250,6 +301,87 @@ fn rotate_upload(
     validate_upload_material(cert)?;
     save_config(store, raw, &config)?;
     Ok(true)
+}
+
+fn rename_upload(
+    store: &ConfigStore,
+    raw: Option<&[u8]>,
+    mut config: FileConfig,
+    key: &str,
+    remark: String,
+) -> Result<(), ApiError> {
+    let index = upload_entry_index(&config, key)?;
+    let cert = &mut config.certs[index];
+    if remark.len() > MAX_REMARK_BYTES || !is_valid_remark(&remark) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid certificate remark",
+        ));
+    }
+    if cert.remark != remark {
+        cert.remark = remark;
+        save_config(store, raw, &config)?;
+    }
+    Ok(())
+}
+
+fn copy_upload(
+    store: &ConfigStore,
+    raw: Option<&[u8]>,
+    mut config: FileConfig,
+    source_key: &str,
+    request: CopyUpload,
+) -> Result<Value, ApiError> {
+    let index = upload_entry_index(&config, source_key)?;
+    let source = &config.certs[index];
+    let group = request.group.unwrap_or_else(|| source.group.clone());
+    if request.remark.len() > MAX_REMARK_BYTES || !valid_group(&group) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid certificate remark or group",
+        ));
+    }
+    let mut draft = Cert {
+        remark: request.remark,
+        group,
+        enable: false,
+        source: CertSource::Upload,
+        cert_pem: source.cert_pem.clone(),
+        key_pem: source.key_pem.clone(),
+        issuer_pem: source.issuer_pem.clone(),
+        ..Cert::default()
+    };
+    validate_upload_material(&draft)?;
+    draft.key = new_cert_key(&config)?;
+    let response = json!({"ok": true, "key": draft.key});
+    config.certs.insert(index + 1, draft);
+    save_config(store, raw, &config)?;
+    Ok(response)
+}
+
+fn upload_entry_index(config: &FileConfig, key: &str) -> Result<usize, ApiError> {
+    let mut matches = config
+        .certs
+        .iter()
+        .enumerate()
+        .filter(|(_, cert)| cert.key == key);
+    let (index, cert) = matches.next().ok_or(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "certificate entry not found",
+    ))?;
+    if matches.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "certificate configuration contains duplicate entry keys",
+        ));
+    }
+    if cert.source != CertSource::Upload {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "only the uploaded certificate source is supported",
+        ));
+    }
+    Ok(index)
 }
 
 fn validate_upload_material(cert: &Cert) -> Result<(), ApiError> {
@@ -292,6 +424,75 @@ fn valid_group(group: &str) -> bool {
     group.chars().count() <= 128 && !group.chars().any(char::is_control)
 }
 
+fn save_order(
+    store: &ConfigStore,
+    raw: Option<&[u8]>,
+    mut config: FileConfig,
+    order: CertOrder,
+) -> Result<Value, ApiError> {
+    if order.keys.is_empty()
+        || order.keys.len() > MAX_BATCH_KEYS
+        || order.keys.iter().any(|key| key.trim().is_empty())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid certificate order",
+        ));
+    }
+    let requested: HashMap<_, _> = order
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(rank, key)| (key.as_str(), rank))
+        .collect();
+    if requested.len() != order.keys.len() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "duplicate certificate entry key",
+        ));
+    }
+    let mut found = HashSet::with_capacity(config.certs.len());
+    let mut prefix = vec![None; requested.len()];
+    let mut suffix = Vec::new();
+    for (index, cert) in config.certs.iter().enumerate() {
+        if cert.key.trim().is_empty() || !found.insert(cert.key.trim()) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "certificate configuration has missing or duplicate entry keys",
+            ));
+        }
+        if let Some(rank) = requested.get(cert.key.as_str()) {
+            prefix[*rank] = Some(index);
+        } else {
+            suffix.push(index);
+        }
+    }
+    let Some(mut proposed) = prefix.into_iter().collect::<Option<Vec<_>>>() else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "certificate entry not found",
+        ));
+    };
+    proposed.extend(suffix);
+    if proposed.iter().copied().eq(0..config.certs.len()) {
+        return Ok(json!({"ok": true}));
+    }
+    if !order_preserves_tls(&config.certs, &proposed) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "cannot preserve TLS selection for this certificate order",
+        ));
+    }
+    config.certs.sort_by_key(|cert| {
+        requested
+            .get(cert.key.as_str())
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    save_config(store, raw, &config)?;
+    Ok(json!({"ok": true}))
+}
+
 fn save_group(
     store: &ConfigStore,
     raw: Option<&[u8]>,
@@ -299,7 +500,7 @@ fn save_group(
     request: CertGroup,
 ) -> Result<Value, ApiError> {
     if request.keys.is_empty()
-        || request.keys.len() > MAX_GROUP_KEYS
+        || request.keys.len() > MAX_BATCH_KEYS
         || request.keys.iter().any(|key| key.trim().is_empty())
         || !valid_group(&request.group)
     {
@@ -410,6 +611,29 @@ async fn with_config<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_rename_rejects_a_stale_config_snapshot() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let mut config = json!({"certs": [{
+            "key": "target", "remark": "original", "source": "upload"
+        }]});
+        store.save(CONFIG, &config)?;
+        let raw = store.load_raw(CONFIG)?.expect("original config bytes");
+        config["certs"][0]["group"] = json!("concurrent");
+        store.save(CONFIG, &config)?;
+        let current = store.load_raw(CONFIG)?;
+        store.enable_history(5, &[]);
+
+        let stale = serde_json::from_slice(&raw)?;
+        let error = rename_upload(&store, Some(&raw), stale, "target", "renamed".into())
+            .expect_err("stale rename must fail");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(CONFIG)?, current);
+        assert!(store.versions(CONFIG)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn stale_settings_write_preserves_concurrent_certificate_change() -> anyhow::Result<()> {

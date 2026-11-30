@@ -11,6 +11,11 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use super::{
+    model::{Cert, CertSource},
+    source::stored,
+};
+
 /// A loaded certificate as the index stores it: the provider's parsed
 /// chain + key + facts (the index reads only the facts).
 pub type LoadedCert = crate::certs::provider::LoadedCert;
@@ -35,6 +40,29 @@ impl CertIndex {
             index.add(&cert);
         }
         index
+    }
+
+    /// Compares the winners of two indices built from the same shared entries.
+    fn same_selection(&self, other: &Self) -> bool {
+        fn same_winners(
+            left: &HashMap<Arc<str>, Arc<LoadedCert>>,
+            right: &HashMap<Arc<str>, Arc<LoadedCert>>,
+        ) -> bool {
+            left.len() == right.len()
+                && left.iter().all(|(name, entry)| {
+                    right
+                        .get(name)
+                        .is_some_and(|winner| Arc::ptr_eq(entry, winner))
+                })
+        }
+
+        same_winners(&self.exact, &other.exact)
+            && same_winners(&self.wildcard, &other.wildcard)
+            && match (&self.ip_default, &other.ip_default) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
     }
 
     /// Selects a certificate for a TLS handshake: normalized SNI exact
@@ -120,6 +148,61 @@ impl CertIndex {
     }
 }
 
+/// Checks whether a permutation of the configured entries preserves TLS
+/// selection. Does not open certificate files or consult platform registries.
+pub fn order_preserves_tls(certs: &[Cert], order: &[usize]) -> bool {
+    let mut seen = vec![false; certs.len()];
+    if order.len() != certs.len()
+        || !order.iter().all(|&index| {
+            seen.get_mut(index)
+                .is_some_and(|seen| !std::mem::replace(seen, true))
+        })
+    {
+        return false;
+    }
+    let enabled_order = || order.iter().copied().filter(|&index| certs[index].enable);
+    if enabled_order().eq((0..certs.len()).filter(|&index| certs[index].enable)) {
+        return true;
+    }
+
+    // File, FnOS and ACME content can change independently of ordering.
+    // Preserve their relative positions among every enabled entry.
+    let mut barriers = Vec::new();
+    let mut uploads = Vec::with_capacity(certs.len());
+    for (index, cert) in certs.iter().enumerate() {
+        if !cert.enable {
+            uploads.push(None);
+        } else if cert.source != CertSource::Upload {
+            barriers.push(index);
+            uploads.push(None);
+        } else {
+            let Ok(Some(loaded)) = stored::load(cert) else {
+                return false;
+            };
+            uploads.push(Some((barriers.len(), loaded)));
+        }
+    }
+    let mut passed = 0;
+    for index in enabled_order() {
+        if let Some((original_barrier, _)) = &uploads[index] {
+            if *original_barrier != passed {
+                return false;
+            }
+        } else if barriers.get(passed) == Some(&index) {
+            passed += 1;
+        } else {
+            return false;
+        }
+    }
+    let current = CertIndex::build(uploads.iter().flatten().map(|(_, entry)| Arc::clone(entry)));
+    let proposed = CertIndex::build(
+        enabled_order()
+            .filter_map(|index| uploads[index].as_ref())
+            .map(|(_, entry)| Arc::clone(entry)),
+    );
+    current.same_selection(&proposed)
+}
+
 /// Inserts `cert` under `key` unless the current entry expires later.
 fn keep_latest(map: &mut HashMap<Arc<str>, Arc<LoadedCert>>, key: &str, cert: &Arc<LoadedCert>) {
     let replace = match map.get(key) {
@@ -195,6 +278,61 @@ mod tests {
             ips.to_vec(),
             not_after,
         ))
+    }
+
+    #[test]
+    fn equal_expiry_reordering_can_change_exact_wildcard_and_ip_default_winners() {
+        for (left, right) in [
+            (
+                cert(&["example.com"], &[], expires_at(30)),
+                cert(&["example.com"], &[], expires_at(30)),
+            ),
+            (
+                cert(&["*.example.com"], &[], expires_at(30)),
+                cert(&["*.example.com"], &[], expires_at(30)),
+            ),
+            (
+                cert(&[], &[ip("192.0.2.10")], expires_at(30)),
+                cert(&[], &[ip("192.0.2.11")], expires_at(30)),
+            ),
+        ] {
+            let before = CertIndex::build([left.clone(), right.clone()].into_iter());
+            let after = CertIndex::build([right, left].into_iter());
+            assert!(!before.same_selection(&after));
+        }
+    }
+
+    #[test]
+    fn managed_order_checks_real_uploads_and_preserves_dynamic_barriers() {
+        let (cert_pem, key_tail) = include_str!("fixture_key.pem")
+            .split_once("-----BEGIN PRIVATE KEY-----")
+            .expect("certificate and fixture key");
+        let upload = |key: &str| Cert {
+            key: key.into(),
+            enable: true,
+            source: CertSource::Upload,
+            cert_pem: cert_pem.into(),
+            key_pem: format!("-----BEGIN PRIVATE KEY-----{key_tail}"),
+            ..Cert::default()
+        };
+        let entries = [
+            upload("first"),
+            upload("second"),
+            Cert {
+                key: "dynamic".into(),
+                source: CertSource::File,
+                enable: true,
+                ..Cert::default()
+            },
+            Cert {
+                key: "parked".into(),
+                ..Cert::default()
+            },
+        ];
+        assert!(order_preserves_tls(&entries, &[3, 0, 1, 2]));
+        assert!(!order_preserves_tls(&entries, &[1, 0, 2, 3]));
+        assert!(!order_preserves_tls(&entries, &[0, 2, 1, 3]));
+        assert!(!order_preserves_tls(&entries, &[0, 0, 2, 3]));
     }
 
     #[test]

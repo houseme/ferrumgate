@@ -25,6 +25,7 @@ use tokio_rustls::TlsConnector;
 
 const CERTS: &str = "/api/ssl/certs";
 const CERT_GROUP: &str = "/api/ssl/certs-group";
+const CERT_ORDER: &str = "/api/ssl/certs-order";
 const SETTINGS: &str = "/api/ssl/settings";
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -335,7 +336,15 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         "ssl:write"
     );
     assert_eq!(
+        docs["paths"]["/api/ssl/certs/{key}/copy"]["post"]["x-required-scope"],
+        "ssl:write"
+    );
+    assert_eq!(
         docs["paths"][CERT_GROUP]["put"]["x-required-scope"],
+        "ssl:write"
+    );
+    assert_eq!(
+        docs["paths"][CERT_ORDER]["put"]["x-required-scope"],
         "ssl:write"
     );
     assert_eq!(
@@ -464,6 +473,92 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
     assert_eq!(view["certs"][2]["domains"], json!(["uploaded.test"]));
     assert_eq!(view["certs"][2]["keyPem"], fg_admin::SECRET_MASK);
 
+    let entry_path = format!("{CERTS}/{entry_key}");
+    let rename = json!({"remark": "uploaded-prod@fixture.test"});
+    let before_rename = store.load_raw("ssl")?.context("SSL before rename")?;
+    for (path, token, payload, expected) in [
+        (
+            entry_path.as_str(),
+            None,
+            rename.clone(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            entry_path.as_str(),
+            Some(read.as_str()),
+            rename.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/ssl/certs/pending",
+            Some(writer.as_str()),
+            rename.clone(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/ssl/certs/not-found",
+            Some(writer.as_str()),
+            rename.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            entry_path.as_str(),
+            Some(writer.as_str()),
+            json!({"remark": "invalid/fixture"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            entry_path.as_str(),
+            Some(writer.as_str()),
+            json!({"remark": "a".repeat(129)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            entry_path.as_str(),
+            Some(writer.as_str()),
+            json!({"remark": "upload", "certPem": "fixture-input-private", "keyPem": "[masked]"}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, response) =
+            call_with_body(admin, Method::PUT, path, token, payload.to_string().into()).await?;
+        assert_eq!(status, expected);
+        assert!(!std::str::from_utf8(&response)?.contains("fixture-input-private"));
+    }
+    assert!(store.load_raw("ssl")?.as_deref() == Some(before_rename.as_slice()));
+    assert_eq!(store.versions("ssl")?.len(), 3);
+
+    for _ in 0..2 {
+        let (status, headers, response) = call_with_headers(
+            admin,
+            Method::PUT,
+            &entry_path,
+            Some(&writer),
+            rename.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response)?,
+            json!({"ok": true})
+        );
+        let versions = store.versions("ssl")?;
+        assert_eq!(versions.len(), 4);
+        assert!(store.read_version("ssl", &versions[0].id)? == before_rename);
+    }
+    let mut renamed = grouped;
+    renamed["certs"][2]["remark"] = rename["remark"].clone();
+    let actual: Value = serde_json::from_slice(&store.load_raw("ssl")?.context("renamed SSL")?)?;
+    assert!(
+        actual == renamed,
+        "rename only changed the submitted remark"
+    );
+    let (_, response) = call(admin, Method::GET, CERTS, Some(&read)).await?;
+    let view: Value = serde_json::from_slice(&response)?;
+    assert_eq!(view["certs"][2]["remark"], rename["remark"]);
+    assert_eq!(view["certs"][2]["keyPem"], fg_admin::SECRET_MASK);
+
     let connect_uploaded = async || -> Result<_> {
         timeout(DEADLINE, async {
             let tcp = TcpStream::connect(tls_address).await?;
@@ -511,7 +606,6 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         );
         check_certificate().await?;
 
-        let rotation_path = format!("{CERTS}/{entry_key}");
         let rotated = json!({
             "certPem": rotated_cert.pem(),
             "keyPem": rotated_key.serialize_pem()
@@ -523,13 +617,13 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         mismatch["keyPem"] = staged_key.serialize_pem().into();
         for (path, token, submitted, expected) in [
             (
-                rotation_path.as_str(),
+                entry_path.as_str(),
                 None,
                 &rotated,
                 StatusCode::UNAUTHORIZED,
             ),
             (
-                rotation_path.as_str(),
+                entry_path.as_str(),
                 Some(read.as_str()),
                 &rotated,
                 StatusCode::FORBIDDEN,
@@ -547,13 +641,13 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
                 StatusCode::NOT_FOUND,
             ),
             (
-                rotation_path.as_str(),
+                entry_path.as_str(),
                 Some(writer.as_str()),
                 &metadata,
                 StatusCode::BAD_REQUEST,
             ),
             (
-                rotation_path.as_str(),
+                entry_path.as_str(),
                 Some(writer.as_str()),
                 &mismatch,
                 StatusCode::BAD_REQUEST,
@@ -571,12 +665,12 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
             assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
         }
         assert!(store.load_raw("ssl")?.as_deref() == Some(before.as_slice()));
-        assert_eq!(store.versions("ssl")?.len(), 3);
+        assert_eq!(store.versions("ssl")?.len(), 4);
 
         let (status, headers, response) = call_with_headers(
             admin,
             Method::PUT,
-            &rotation_path,
+            &entry_path,
             Some(&writer),
             rotated.to_string().into(),
         )
@@ -588,7 +682,7 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
             json!({"ok": true})
         );
         let versions = store.versions("ssl")?;
-        assert_eq!(versions.len(), 4);
+        assert_eq!(versions.len(), 5);
         assert!(store.read_version("ssl", &versions[0].id)? == before);
         let mut expected: Value = serde_json::from_slice(&before)?;
         expected["certs"][2]["certPem"] = rotated["certPem"].clone();
@@ -605,14 +699,14 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         let (status, headers, _) = call_with_headers(
             admin,
             Method::PUT,
-            &rotation_path,
+            &entry_path,
             Some(&writer),
             retry.to_string().into(),
         )
         .await?;
         assert_eq!(status, StatusCode::OK);
         assert!(!headers.contains_key("x-ferrumgate-activation"));
-        assert_eq!(store.versions("ssl")?.len(), 4);
+        assert_eq!(store.versions("ssl")?.len(), 5);
 
         let peer = |stream: &tokio_rustls::client::TlsStream<TcpStream>| {
             stream
@@ -629,6 +723,185 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         let live = connect_uploaded()
             .await?
             .context("connect after rotation reload")?;
+        assert_eq!(peer(&live).as_ref(), Some(rotated_cert.der()));
+        check_certificate().await?;
+
+        let before_order = store.load_raw("ssl")?.context("SSL before ordering")?;
+        let versions_before = store.versions("ssl")?.len();
+        for (scope, order, expected) in [
+            (None, json!({"keys": [entry_key]}), StatusCode::UNAUTHORIZED),
+            (
+                Some(read.as_str()),
+                json!({"keys": [entry_key]}),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(writer.as_str()),
+                json!({"keys": [entry_key, entry_key]}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                Some(writer.as_str()),
+                json!({"keys": [entry_key, "missing"]}),
+                StatusCode::NOT_FOUND,
+            ),
+        ] {
+            let (status, _) = call_with_body(
+                admin,
+                Method::PUT,
+                CERT_ORDER,
+                scope,
+                order.to_string().into(),
+            )
+            .await?;
+            assert_eq!(status, expected);
+        }
+        assert!(store.load_raw("ssl")?.as_deref() == Some(before_order.as_slice()));
+        assert_eq!(store.versions("ssl")?.len(), versions_before);
+
+        let order_body = Bytes::from(json!({"keys": [entry_key]}).to_string());
+        for _ in 0..2 {
+            let (status, headers, response) = call_with_headers(
+                admin,
+                Method::PUT,
+                CERT_ORDER,
+                Some(&writer),
+                order_body.clone(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(!headers.contains_key("x-ferrumgate-activation"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&response)?,
+                json!({"ok": true})
+            );
+            let versions = store.versions("ssl")?;
+            assert_eq!(versions.len(), versions_before + 1);
+            assert!(store.read_version("ssl", &versions[0].id)? == before_order);
+        }
+        let mut expected: Value = serde_json::from_slice(&before_order)?;
+        expected["certs"]
+            .as_array_mut()
+            .context("certificate entries")?
+            .rotate_right(1);
+        let saved: Value = serde_json::from_slice(&store.load_raw("ssl")?.context("ordered SSL")?)?;
+        assert!(saved == expected, "ordering only changed entry positions");
+        let (status, listed) = call(admin, Method::GET, CERTS, Some(&read)).await?;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Value = serde_json::from_slice(&listed)?;
+        assert_eq!(listed["certs"][0]["key"], entry_key);
+        assert_eq!(listed["certs"][0]["keyPem"], fg_admin::SECRET_MASK);
+        reload().await?;
+        let live = connect_uploaded()
+            .await?
+            .context("connect after reloading the certificate order")?;
+        assert_eq!(peer(&live).as_ref(), Some(rotated_cert.der()));
+        check_certificate().await?;
+
+        let mut with_deployment = saved;
+        with_deployment["certs"][0]["deploys"] =
+            json!([{"key": "existing-deploy", "enable": true}]);
+        store.save("ssl", &with_deployment)?;
+        let copy_path = format!("{entry_path}/copy");
+        let before_copy = store.load_raw("ssl")?.context("SSL before copy")?;
+        let versions_before = store.versions("ssl")?.len();
+        let draft = json!({"remark": "draft.certificate.test", "group": "drafts"});
+        for (path, token, body, expected) in [
+            (
+                copy_path.as_str(),
+                None,
+                draft.clone(),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                copy_path.as_str(),
+                Some(read.as_str()),
+                draft.clone(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/ssl/certs/pending/copy",
+                Some(writer.as_str()),
+                draft.clone(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/ssl/certs/upload/copy",
+                Some(writer.as_str()),
+                draft.clone(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/ssl/certs/missing/copy",
+                Some(writer.as_str()),
+                draft.clone(),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                copy_path.as_str(),
+                Some(writer.as_str()),
+                json!({"remark": "bad/path"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                copy_path.as_str(),
+                Some(writer.as_str()),
+                json!({"remark": "draft", "enable": true}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let (status, response) =
+                call_with_body(admin, Method::POST, path, token, body.to_string().into()).await?;
+            assert_eq!(status, expected);
+            assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
+        }
+        assert!(store.load_raw("ssl")?.as_deref() == Some(before_copy.as_slice()));
+        assert_eq!(store.versions("ssl")?.len(), versions_before);
+
+        let (status, headers, response) = call_with_headers(
+            admin,
+            Method::POST,
+            &copy_path,
+            Some(&writer),
+            draft.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        let response: Value = serde_json::from_slice(&response)?;
+        let draft_key = response["key"].as_str().context("draft certificate key")?;
+        assert_eq!(draft_key.len(), 12);
+        assert_ne!(draft_key, entry_key);
+        assert_eq!(response, json!({"ok": true, "key": draft_key}));
+        let versions = store.versions("ssl")?;
+        assert_eq!(versions.len(), versions_before + 1);
+        assert!(store.read_version("ssl", &versions[0].id)? == before_copy);
+        let mut expected: Value = serde_json::from_slice(&before_copy)?;
+        let mut copy = expected["certs"][0].clone();
+        copy["key"] = draft_key.into();
+        copy["remark"] = draft["remark"].clone();
+        copy["group"] = draft["group"].clone();
+        copy["enable"] = false.into();
+        copy["deploys"] = json!([]);
+        expected["certs"]
+            .as_array_mut()
+            .context("certificate entries")?
+            .insert(1, copy);
+        let saved: Value = serde_json::from_slice(&store.load_raw("ssl")?.context("copied SSL")?)?;
+        assert!(
+            saved == expected,
+            "copy only adds the disabled certificate draft"
+        );
+        let (status, listed) = call(admin, Method::GET, CERTS, Some(&read)).await?;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Value = serde_json::from_slice(&listed)?;
+        assert_eq!(listed["certs"][1]["key"], draft_key);
+        assert_eq!(listed["certs"][1]["enable"], false);
+        assert_eq!(listed["certs"][1]["keyPem"], fg_admin::SECRET_MASK);
+        reload().await?;
+        let live = connect_uploaded()
+            .await?
+            .context("connect after reloading the disabled certificate copy")?;
         assert_eq!(peer(&live).as_ref(), Some(rotated_cert.der()));
         check_certificate().await?;
     }

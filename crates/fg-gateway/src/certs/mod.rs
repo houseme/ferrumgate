@@ -69,7 +69,7 @@ type Failures = BTreeMap<String, (String, Instant)>;
 /// be read or parsed — or fails normalization — is an error: upstream
 /// semantics have the whole module initialization (process start) fail
 /// on a broken `ssl.json`.
-async fn read_config(config_dir: &Path) -> anyhow::Result<FileConfig> {
+pub(crate) async fn read_config(config_dir: &Path) -> anyhow::Result<FileConfig> {
     let path = config_dir.join(SSL_CONFIG_FILE);
     let bytes = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
@@ -93,7 +93,13 @@ async fn read_config(config_dir: &Path) -> anyhow::Result<FileConfig> {
 /// failing entry is recorded and left out of the certificate set; it
 /// never blocks the other entries.
 async fn collect(config_dir: &Path) -> anyhow::Result<(Settings, Vec<Arc<LoadedCert>>, Failures)> {
-    let config = read_config(config_dir).await?;
+    Ok(collect_config(config_dir, read_config(config_dir).await?).await)
+}
+
+async fn collect_config(
+    config_dir: &Path,
+    config: FileConfig,
+) -> (Settings, Vec<Arc<LoadedCert>>, Failures) {
     let mut loaded = Vec::new();
     let mut failures = Failures::default();
     for cert in config.certs.iter().filter(|cert| cert.enable) {
@@ -105,7 +111,7 @@ async fn collect(config_dir: &Path) -> anyhow::Result<(Settings, Vec<Arc<LoadedC
             }
         }
     }
-    Ok((config.settings, loaded, failures))
+    (config.settings, loaded, failures)
 }
 
 /// The certificate module runtime state: the published SNI index, the
@@ -125,15 +131,20 @@ pub struct SslState {
 /// state. A present-but-broken `ssl.json` fails module initialization;
 /// a failing single entry only excludes itself from the index.
 pub async fn load(config_dir: &Path) -> Result<SslState, anyhow::Error> {
-    let (settings, loaded, failures) = collect(config_dir).await?;
+    Ok(load_config(config_dir, read_config(config_dir).await?).await)
+}
+
+/// Builds certificate state from the same snapshot used by directory preflight.
+pub(crate) async fn load_config(config_dir: &Path, config: FileConfig) -> SslState {
+    let (settings, loaded, failures) = collect_config(config_dir, config).await;
     let provider = Provider::empty();
     provider.publish(CertIndex::build(loaded.iter().cloned()));
-    Ok(SslState {
+    SslState {
         provider: Arc::new(provider),
         settings: RwLock::new(settings),
         failures: Mutex::new(failures),
         loaded: Mutex::new(loaded),
-    })
+    }
 }
 
 impl SslState {

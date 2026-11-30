@@ -23,6 +23,159 @@ use super::common::*;
 const EAB_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 #[tokio::test]
+async fn directory_http01_preflight_rejects_invalid_prerequisites_without_secrets() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let web = json!({"settings":{"enable":true},"listeners":[{
+        "tls":true, "enable":true, "listenIp":"127.0.0.1", "port":18443
+    }]});
+    let write_web = |config: &Value| -> Result<()> {
+        std::fs::write(
+            directory.path().join("webservice.json"),
+            serde_json::to_vec(config)?,
+        )?;
+        Ok(())
+    };
+    write_web(&web)?;
+    let valid = json!({
+        "domains":["acme.example.test"], "challenge":"http",
+        "ca":"custom", "directoryUrl":"https://ca.example.test/directory",
+        "httpPort":18080
+    });
+    let mut ssl = json!({"certs":[{
+        "key":"enabled", "remark":"enabled", "source":"acme", "enable":true,
+        "acme":valid
+    }]});
+    let check = async |config: &Value| -> Result<std::process::Output> {
+        std::fs::write(
+            directory.path().join("ssl.json"),
+            serde_json::to_vec(config)?,
+        )?;
+        Ok(timeout(
+            DEADLINE,
+            Command::new(env!("CARGO_BIN_EXE_fgate"))
+                .args(["check", "--dir"])
+                .arg(directory.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??)
+    };
+    let output = check(&ssl).await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("directory ACME issuance is unavailable")
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("ca.example.test"));
+    assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+
+    for (field, value, expected) in [
+        (
+            "ca",
+            json!("fixture-secret-ca"),
+            "ca must be a known issuer or custom",
+        ),
+        (
+            "challenge",
+            json!("fixture-secret-challenge"),
+            "challenge must be dns or http",
+        ),
+        ("directoryUrl", json!(""), "custom ca requires directoryUrl"),
+        (
+            "directoryUrl",
+            json!("http://ca.example.test/fixture-secret"),
+            "directoryUrl must be a valid HTTPS URL",
+        ),
+        (
+            "directoryUrl",
+            json!("https://fixture:fixture-secret@ca.example.test/directory"),
+            "directoryUrl must be a valid HTTPS URL",
+        ),
+        ("httpPort", json!(0), "httpPort must be a TCP port"),
+        ("httpPort", json!(18443), "httpPort must be separate"),
+        ("domains", json!(["*.example.test"]), "without wildcards"),
+        ("domains", json!([]), "HTTP-01 requires 1..=20 identifiers"),
+        (
+            "domains",
+            json!(["example.test", "EXAMPLE.TEST"]),
+            "duplicate HTTP-01 identifier",
+        ),
+        ("domains", json!(["127.0.0.1"]), "profile = shortlived"),
+    ] {
+        ssl["certs"][0]["acme"] = valid.clone();
+        ssl["certs"][0]["acme"][field] = value;
+        let output = check(&ssl).await?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(!stderr.contains("fixture-secret"));
+    }
+
+    ssl["certs"][0]["acme"] = valid.clone();
+    let mut plain = web;
+    plain["listeners"][0]["tls"] = json!(false);
+    write_web(&plain)?;
+    let output = check(&ssl).await?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("enabled HTTPS business listener"));
+    ssl["settings"] = json!({"enable":false});
+    let output = check(&ssl).await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("directory ACME issuance"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_acme_diagnostic_retains_uploaded_tls_on_reload() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let key = rcgen::KeyPair::generate()?;
+    let existing =
+        rcgen::CertificateParams::new(vec!["acme.example.test".into()])?.self_signed(&key)?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[
+            {"key":"stored","remark":"stored","enable":true,"source":"upload",
+             "certPem":existing.pem(),"keyPem":key.serialize_pem()},
+            {"key":"issuer","remark":"issuer","enable":true,"source":"acme",
+             "acme":{"ca":"custom","directoryUrl":"http://ca.example.test/fixture-secret",
+                     "challenge":"http","domains":["acme.example.test"]}}
+        ]}))?,
+    )?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({"settings":{"enable":true},"listeners":[{
+            "tls":true, "enable":true, "listenIp":"127.0.0.1", "port":0, "sites":[{
+                "enable":true, "domains":["acme.example.test"], "siteType":"text", "textBody":"secured"
+            }]
+        }]}))?,
+    )?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    assert_eq!(
+        presented_certificate(gateway.addr, existing.der().clone()).await?,
+        *existing.der()
+    );
+    gateway.signal("-HUP").await?;
+    let warning = gateway
+        .wait_log("invalid directory ACME prerequisites")
+        .await?;
+    assert!(warning.contains("directoryUrl must be a valid HTTPS URL"));
+    assert!(!warning.contains("fixture-secret"));
+    gateway.wait_log("configuration reloaded").await?;
+    assert_eq!(
+        presented_certificate(gateway.addr, existing.der().clone()).await?,
+        *existing.der()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_invalid_acme_settings_at_config_check() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let state = directory.path().join("private");

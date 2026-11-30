@@ -38,7 +38,7 @@ pub use server::{
 /// The path is the legacy TOML file or (WP-39) a configuration directory.
 pub async fn check_config(path: &Path) -> anyhow::Result<()> {
     let config = if path.is_dir() {
-        dir_config::load(path, std::sync::Arc::default(), None).await?
+        dir_config::check(path).await?
     } else {
         config::load(path, std::sync::Arc::default()).await?
     };
