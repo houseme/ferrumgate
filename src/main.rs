@@ -20,7 +20,7 @@ use std::{
     path::PathBuf,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 
 #[derive(Parser)]
@@ -79,6 +79,12 @@ enum Command {
         /// Validate a configuration directory.
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Validate a management UI build directory without serving it (Unix only).
+        #[arg(long, requires = "dir")]
+        admin_ui_dir: Option<PathBuf>,
+        /// Also validate the management UI entry page under this gateway prefix.
+        #[arg(long, requires = "admin_ui_dir", value_parser = fg_admin::gateway::normalize_prefix)]
+        gateway_prefix: Option<String>,
     },
     /// Run the gateway and management API from a configuration directory.
     Run(RunOptions),
@@ -257,7 +263,12 @@ async fn main() -> Result<()> {
     let Cli { run, command } = Cli::parse();
     match command.unwrap_or(Command::Run(run)) {
         Command::ApiDocs { directory } => bootstrap::export_api_docs(&directory),
-        Command::Check { config, dir } => {
+        Command::Check {
+            config,
+            dir,
+            admin_ui_dir,
+            gateway_prefix,
+        } => {
             if let Some(dir) = &dir {
                 ensure!(
                     dir.is_dir(),
@@ -269,6 +280,18 @@ async fn main() -> Result<()> {
                 .or(dir)
                 .ok_or_else(|| anyhow::anyhow!("missing configuration path"))?;
             fg_gateway::check_config(&config).await?;
+            if let Some(directory) = admin_ui_dir {
+                tokio::task::spawn_blocking(move || {
+                    fg_admin::AdminAssets::from_directory(
+                        &directory,
+                        &config,
+                        "",
+                        gateway_prefix.as_deref(),
+                    )
+                })
+                .await?
+                .context("validate management UI assets")?;
+            }
             println!("configuration is valid");
             Ok(())
         }

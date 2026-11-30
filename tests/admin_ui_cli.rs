@@ -65,6 +65,47 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 }
 
 #[tokio::test]
+async fn check_validates_management_assets_without_writing_configuration() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let ui = tempfile::tempdir()?;
+    let assets = ui.path().join("assets/styles/theme/dark");
+    std::fs::create_dir_all(&assets)?;
+    std::fs::write(ui.path().join("index.html"), INDEX)?;
+    std::fs::write(assets.join("main.css"), "body{}")?;
+    std::fs::write(assets.join("main.css.gz"), CSS_GZIP)?;
+    let check = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+        command
+            .args(["check", "--dir"])
+            .arg(config.path())
+            .arg("--admin-ui-dir")
+            .arg(ui.path())
+            .args(["--gateway-prefix", "/app/admin"])
+            .kill_on_drop(true);
+        command
+    };
+    let output = timeout(WAIT, check().output()).await??;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    std::fs::write(assets.join("main.css"), "html{}")?;
+    let output = timeout(WAIT, check().output()).await??;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("validate management UI assets"), "{stderr}");
+    assert!(
+        stderr.contains("management gzip companion does not match asset"),
+        "{stderr}"
+    );
+    assert!(std::fs::read_dir(config.path())?.next().is_none());
+    assert_eq!(std::fs::read(assets.join("main.css.gz"))?, CSS_GZIP);
+    Ok(())
+}
+
+#[tokio::test]
 async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<()> {
     let config = tempfile::tempdir()?;
     let ui = tempfile::tempdir()?;
