@@ -21,7 +21,7 @@
 //! | PUT | `/api/cron/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
 //! | POST | `/api/cron/tasks-delete` | `{"keys":[…]}` | `{"removed":N}` |
 //! | POST | `/api/cron/tasks/{key}/run` | — | run `RecordView`, or `{"ok":true,"skipped":true}` when the previous run is still going, or `500 {"error":…}` on failure |
-//! | POST | `/api/cron/parse` | `{"spec":"…","after"?:"…"}` | `{"ok":true,"description":"…"}` plus `nextRun` (UTC RFC 3339 or null) when `after` is supplied |
+//! | POST | `/api/cron/parse` | `{"spec":"…","after"?:"…","count"?:1..=5}` | `{"ok":true,"description":"…"}` plus `nextRun` (UTC RFC 3339 or null) when `after` is supplied, and `nextRuns` with up to `count` timestamps when both are supplied |
 //!
 //! There is no settings endpoint and no standalone history endpoint: the
 //! run history is a read-only `history` field on each listed task
@@ -65,6 +65,7 @@ use crate::{
 pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
 
 const PARSE_BODY_MAX_BYTES: u64 = 4096;
+const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 
 /// Shared state behind the cron management routes.
 ///
@@ -874,14 +875,26 @@ async fn tasks_group(state: Arc<RoutesState>, body: Bytes) -> Response {
 }
 
 fn parse_spec(scheduler: &Scheduler, body: Bytes) -> Response {
-    let Ok(ParseRequest { spec, after }) = serde_json::from_slice::<ParseRequest>(&body) else {
+    let Ok(ParseRequest { spec, after, count }) = serde_json::from_slice::<ParseRequest>(&body)
+    else {
         return decode_error();
     };
+    if count.is_some_and(|count| !(1..=PREVIEW_MAX_OCCURRENCES).contains(&count)) {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            format!("count must be between 1 and {PREVIEW_MAX_OCCURRENCES}"),
+        )
+        .into_response();
+    }
     let parsed = match schedule::parse(&spec) {
         Ok(parsed) => parsed,
         Err(error) => return Failure::Api(StatusCode::BAD_REQUEST, error.0).into_response(),
     };
     let Some(after) = after else {
+        if count.is_some() {
+            return Failure::Api(StatusCode::BAD_REQUEST, "count requires after".into())
+                .into_response();
+        }
         return Json(json!({ "ok": true, "description": parsed.describe() })).into_response();
     };
     let Some(after) = OffsetDateTime::parse(&after, &Rfc3339)
@@ -901,12 +914,24 @@ fn parse_spec(scheduler: &Scheduler, body: Bytes) -> Response {
         )
         .into_response();
     };
-    let next_run = parsed
-        .next_in_zone(after, &zone)
-        .and_then(|next| next.checked_to_offset(UtcOffset::UTC))
-        .and_then(|next| next.format(&Rfc3339).ok());
-    Json(json!({ "ok": true, "description": parsed.describe(), "nextRun": next_run }))
+    let mut cursor = after;
+    let mut occurrences = std::iter::from_fn(|| {
+        cursor = parsed
+            .next_in_zone(cursor, &zone)?
+            .checked_to_offset(UtcOffset::UTC)?;
+        cursor.format(&Rfc3339).ok()
+    });
+    let description = parsed.describe();
+    if let Some(count) = count {
+        let runs = occurrences.take(usize::from(count)).collect::<Vec<_>>();
+        Json(json!({
+            "ok": true, "description": description, "nextRun": runs.first(), "nextRuns": runs,
+        }))
         .into_response()
+    } else {
+        Json(json!({ "ok": true, "description": description, "nextRun": occurrences.next() }))
+            .into_response()
+    }
 }
 
 fn decode_error() -> Response {
@@ -950,6 +975,7 @@ struct Remark {
 struct ParseRequest {
     spec: String,
     after: Option<String>,
+    count: Option<u8>,
 }
 
 #[cfg(test)]
@@ -1378,15 +1404,19 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["nextRun"], "2026-05-31T18:25:00Z");
+        assert!(body.get("nextRuns").is_none());
         let (status, body) = app
             .send(
                 "POST",
                 "/api/cron/parse",
-                Some(json!({ "spec": "0 0 31 2 *", "after": "2026-06-01T00:00:00Z" })),
+                Some(json!({
+                    "spec": "0 0 31 2 *", "after": "2026-06-01T00:00:00Z", "count": 5,
+                })),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body.get("nextRun"), Some(&serde_json::Value::Null));
+        assert_eq!(body["nextRuns"], json!([]));
         let (status, body) = app
             .send(
                 "POST",
@@ -1400,6 +1430,41 @@ mod tests {
             .send("POST", "/api/cron/parse", Some(json!({ "nope": 1 })))
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn parse_endpoint_bounds_occurrence_count() {
+        let app = harness().await;
+        let (status, body) = app
+            .send(
+                "POST",
+                "/api/cron/parse",
+                Some(json!({
+                    "spec": "@every 10m", "after": "2026-06-01T00:00:00+05:45", "count": 5,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["nextRun"], "2026-05-31T18:25:00Z");
+        assert_eq!(
+            body["nextRuns"],
+            json!([
+                "2026-05-31T18:25:00Z",
+                "2026-05-31T18:35:00Z",
+                "2026-05-31T18:45:00Z",
+                "2026-05-31T18:55:00Z",
+                "2026-05-31T19:05:00Z",
+            ])
+        );
+
+        for body in [
+            json!({ "spec": "@daily", "after": "2026-06-01T00:00:00Z", "count": 0 }),
+            json!({ "spec": "@daily", "after": "2026-06-01T00:00:00Z", "count": 6 }),
+            json!({ "spec": "@daily", "count": 1 }),
+        ] {
+            let (status, body) = app.send("POST", "/api/cron/parse", Some(body)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
     }
 
     #[cfg(unix)]

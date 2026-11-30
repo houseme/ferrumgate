@@ -138,7 +138,8 @@ async fn calendar_task_uses_configured_time_zone_in_fgate() -> Result<()> {
     let backend = listener.local_addr()?;
     let (mut child, admin) = start(directory.path(), &[]).await?;
 
-    let preview = Bytes::from_static(br#"{"spec":"@daily","after":"2026-01-01T12:00:00+05:45"}"#);
+    let preview =
+        Bytes::from_static(br#"{"spec":"@daily","after":"2026-01-01T12:00:00+05:45","count":3}"#);
     let path = "/api/cron/parse";
     let (status, _) =
         request_with_body(admin, Method::POST, path, Some(&read), preview.clone()).await?;
@@ -159,6 +160,14 @@ async fn calendar_task_uses_configured_time_zone_in_fgate() -> Result<()> {
     .await
     .context("cron timezone must become ready")??;
     assert_eq!(response["nextRun"], "2026-01-01T18:15:00Z");
+    assert_eq!(
+        response["nextRuns"],
+        json!([
+            "2026-01-01T18:15:00Z",
+            "2026-01-02T18:15:00Z",
+            "2026-01-03T18:15:00Z",
+        ])
+    );
 
     let (status, _) = request_with_body(
         admin,
