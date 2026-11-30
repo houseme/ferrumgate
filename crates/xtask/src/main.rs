@@ -1,12 +1,13 @@
 //! Repository maintenance tasks: `xtask i18n-extract`, `xtask i18n-check`,
 //! the WP-90 module manifest commands under `xtask modules`, the WP-91 CI
 //! jobs under `xtask ci`, the WP-92 packaging commands under `xtask package`,
-//! and WP-93 release artifact verification under `xtask sign verify`.
+//! WP-93 release artifact verification and WP-96 offline build request previews.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 
+mod build_plan;
 pub mod ci;
 pub mod i18n;
 pub mod modules;
@@ -52,6 +53,10 @@ fn main() -> Result<()> {
         "modules" => {
             let rest: Vec<String> = arguments.collect();
             modules::run(&root, &rest)
+        }
+        "build-plan" => {
+            let rest: Vec<String> = arguments.collect();
+            build_plan::run(&root, &rest)
         }
         "ci" => {
             let rest: Vec<String> = arguments.collect();
