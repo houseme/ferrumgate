@@ -33,8 +33,8 @@ pub struct MigrateOptions {
 /// new model cannot express yet — prefix routing needs `locations`.
 /// Serving-parity gate for the test harness: scenarios the new model
 /// cannot express yet fall back to the legacy TOML path. The CLI
-/// migration does NOT use this gate — it migrates with documented drops
-/// (`metrics_listen`, `path_prefix`, protection-only fields).
+/// migration does NOT use this gate; it reports documented drops such
+/// as `metrics_listen` and protection-only fields.
 fn ensure_serving_parity(config: &RawConfig, converted: &Converted) -> anyhow::Result<()> {
     if config.server.metrics_listen.is_some() {
         anyhow::bail!(

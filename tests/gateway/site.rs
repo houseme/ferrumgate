@@ -276,6 +276,69 @@ not_found = "404.html"
     )
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn migrate_static_options_are_applied_by_the_directory_runtime() -> Result<()> {
+    let asset_root = tempfile::tempdir()?;
+    std::fs::write(asset_root.path().join("about.html"), "extensionless")?;
+    std::fs::write(asset_root.path().join("404.html"), "missing asset")?;
+    let input = tempfile::NamedTempFile::new()?;
+    let destination = tempfile::tempdir()?;
+    let routes = static_route(asset_root.path()).replace("path_prefix = \"/assets\"\n", "");
+    let source = config(&routes, "", "");
+    std::fs::write(input.path(), &source)?;
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["migrate", "--config"])
+        .arg(input.path())
+        .arg("--dir")
+        .arg(destination.path())
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(input.path())?, source);
+
+    let gateway = Gateway::spawn_directory(destination).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    let (status, body) = get(&mut client, "app.test", "/about").await?;
+    assert_eq!(status, 200);
+    assert_eq!(&body[..], b"extensionless");
+    let (status, body) = get(&mut client, "app.test", "/unknown").await?;
+    assert_eq!(status, 404);
+    assert_eq!(&body[..], b"missing asset");
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_rejects_unrepresentable_prefix_without_touching_destination() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let input = tempfile::NamedTempFile::new()?;
+    let destination = tempfile::tempdir()?;
+    let settings_path = destination.path().join("webservice.json");
+    std::fs::write(&settings_path, "original")?;
+    let source = config(&static_route(root.path()), "", "");
+    std::fs::write(input.path(), &source)?;
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["migrate", "--force", "--config"])
+        .arg(input.path())
+        .arg("--dir")
+        .arg(destination.path())
+        .output()
+        .await?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("routes[0].path_prefix"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(input.path())?, source);
+    assert_eq!(std::fs::read_to_string(settings_path)?, "original");
+    assert_eq!(std::fs::read_dir(destination.path())?.count(), 1);
+    Ok(())
+}
+
 #[tokio::test]
 async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     let root = tempfile::tempdir()?;

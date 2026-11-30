@@ -35,15 +35,26 @@ fn default_change(report: &mut MigrateReport, field: &str, old: &str, new: &str)
 /// per site; unconfigured ones take the new default (connect) or keep
 /// the conservative 30s (response header — the new default "unlimited"
 /// would let a stuck backend hold connections forever).
-fn timeout_fields(config: &RawConfig, report: &mut MigrateReport) -> (u32, u32) {
+fn timeout_fields(config: &RawConfig, report: &mut MigrateReport) -> Result<(u32, u32), String> {
     let server = &config.server;
+    for (field, milliseconds) in [
+        ("connect_timeout_ms", server.connect_timeout_ms),
+        (
+            "response_header_timeout_ms",
+            server.response_header_timeout_ms,
+        ),
+    ] {
+        if !(1..=300_000).contains(&milliseconds) {
+            return Err(format!("server.{field} 必须在 1..=300000 毫秒范围内"));
+        }
+    }
     let connect = if server.connect_timeout_ms != 2_000 {
         map(
             "server.connect_timeout_ms",
             report,
             "sites[].timeoutsConnectSecs",
         );
-        ((server.connect_timeout_ms / 1000).max(1)) as u32
+        server.connect_timeout_ms.div_ceil(1000) as u32
     } else {
         default_change(
             report,
@@ -59,7 +70,7 @@ fn timeout_fields(config: &RawConfig, report: &mut MigrateReport) -> (u32, u32) 
             report,
             "sites[].timeoutsResponseSecs",
         );
-        ((server.response_header_timeout_ms / 1000).max(1)) as u32
+        server.response_header_timeout_ms.div_ceil(1000) as u32
     } else {
         default_change(
             report,
@@ -69,7 +80,7 @@ fn timeout_fields(config: &RawConfig, report: &mut MigrateReport) -> (u32, u32) 
         );
         30
     };
-    (connect, response)
+    Ok((connect, response))
 }
 
 fn server_drops(server: &fg_gateway::legacy_config::Settings, report: &mut MigrateReport) {
@@ -115,16 +126,6 @@ fn convert_route(
         timeouts_response_secs: timeouts.1,
         ..Site::default()
     };
-    if let Some(prefix) = &route.path_prefix
-        && prefix != "/"
-    {
-        drop_field(
-            report,
-            "routes[].path_prefix",
-            "新模型尚未包含 locations 分路径规则",
-            "该路由按独立站点迁移，前缀语义暂失；locations 落地后重新映射",
-        );
-    }
     if let Some(upstream) = &route.upstream {
         site.targets.push(normalize_target(upstream));
         map("routes[].upstream", report, "sites[].targets");
@@ -256,6 +257,26 @@ fn convert_route(
                 .and_then(|r| r.as_str())
                 .unwrap_or_default()
                 .to_owned();
+            site.clean_urls = value
+                .get("clean_urls")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or_default();
+            if site.clean_urls {
+                map("routes[].response.clean_urls", report, "sites[].cleanUrls");
+            }
+            if let Some(page) = value.get("not_found").and_then(serde_json::Value::as_str) {
+                if page.is_empty() {
+                    return Err(format!("routes[{host}] 静态 404 页面路径为空"));
+                }
+                site.not_found_page = page.to_owned();
+                map(
+                    "routes[].response.not_found",
+                    report,
+                    "sites[].notFoundPage",
+                );
+            }
+            site.validate_static_options()
+                .map_err(|(field, reason)| format!("routes[{host}] {field}: {reason}"))?;
         } else {
             return Err(format!("routes[{host}] response 变体无法识别"));
         }
@@ -279,7 +300,7 @@ fn normalize_target(upstream: &str) -> String {
 pub fn convert(config: &RawConfig, report: &mut MigrateReport) -> Result<FileConfig, String> {
     let mut file = FileConfig::default();
     file.settings.enable = config.server.http_enabled;
-    let timeouts = timeout_fields(config, report);
+    let timeouts = timeout_fields(config, report)?;
     let mut listener = Listener {
         key: "main".to_owned(),
         name: "Migrated listener".to_owned(),
@@ -291,7 +312,16 @@ pub fn convert(config: &RawConfig, report: &mut MigrateReport) -> Result<FileCon
     };
     map("server.listen", report, "listeners[0].listenIp + port");
     server_drops(&config.server, report);
-    for route in &config.routes {
+    for (index, route) in config.routes.iter().enumerate() {
+        if route
+            .path_prefix
+            .as_deref()
+            .is_some_and(|prefix| prefix != "/")
+        {
+            return Err(format!(
+                "routes[{index}].path_prefix 暂不支持等价迁移，请保留旧 TOML 运行路径"
+            ));
+        }
         listener
             .sites
             .push(convert_route(&route.host, route, timeouts, report)?);
@@ -362,6 +392,30 @@ mod tests {
     }
 
     #[test]
+    fn migration_rounds_up_timeouts_without_accepting_out_of_range_values() {
+        let input = concat!(
+            "schema_version = 1\n[server]\n",
+            "connect_timeout_ms = 2001\nresponse_header_timeout_ms = 299999\n",
+            "[[routes]]\nhost = 'app.test'\nupstream = '127.0.0.1:9001'\n",
+        );
+        let file = convert(&config(input), &mut MigrateReport::default()).expect("valid durations");
+        let site = &file.listeners[0].sites[0];
+        assert_eq!(site.timeouts_connect_secs, 3);
+        assert_eq!(site.timeouts_response_secs, 300);
+
+        for (field, old, invalid) in [
+            ("connect_timeout_ms", "2001", "0"),
+            ("connect_timeout_ms", "2001", "4294967296000"),
+            ("response_header_timeout_ms", "299999", "300001"),
+        ] {
+            let text = input.replace(old, invalid);
+            let error = convert(&config(&text), &mut MigrateReport::default())
+                .expect_err("out-of-range legacy duration");
+            assert!(error.starts_with(&format!("server.{field} ")), "{error}");
+        }
+    }
+
+    #[test]
     fn protection_only_fields_are_dropped_with_hints() {
         let text = concat!(
             "schema_version = 1\n",
@@ -404,6 +458,24 @@ mod tests {
         assert_eq!(site.redirect_to, "https://new.test/");
         assert_eq!(site.redirect_code, 301);
         assert!(site.keep_path);
+    }
+
+    #[test]
+    fn static_migration_preserves_options_and_rejects_nonportable_fallbacks() {
+        let input = concat!(
+            "schema_version = 1\n",
+            "[[routes]]\nhost = \"assets.test\"\n",
+            "response = { type = \"static\", root = \"/srv/site\", clean_urls = true, not_found = \"errors/404.html\" }\n",
+        );
+        let mut report = MigrateReport::default();
+        let file = convert(&config(input), &mut report).expect("converts static route");
+        let site = &file.listeners[0].sites[0];
+        assert!(site.clean_urls);
+        assert_eq!(site.not_found_page, "errors/404.html");
+        for path in ["", "../404.html"] {
+            let invalid = input.replace("errors/404.html", path);
+            assert!(convert(&config(&invalid), &mut MigrateReport::default()).is_err());
+        }
     }
 
     #[test]
