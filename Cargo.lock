@@ -1289,6 +1289,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "if-addrs",
  "percent-encoding",
  "rustix",
  "schemars 1.2.3",

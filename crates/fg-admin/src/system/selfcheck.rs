@@ -4,22 +4,36 @@
 use std::{
     collections::BTreeMap,
     io,
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use axum::{Json, http::Method};
+use axum::{
+    Json,
+    http::{Method, StatusCode},
+};
 use schemars::JsonSchema;
 use serde::Serialize;
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 
-use crate::{ApiRouter, RouteModels};
+use crate::{ApiError, ApiRouter, RouteModels, http::run_blocking};
 use fg_core::check::{CheckEnv, CheckResult, Status};
 
-/// Port and address families excluded from the NAT/direct checks: overlay
-/// networks (Tailscale, NetBird, EasyTier) legitimately own CGNAT and
-/// private ranges that would otherwise read as "behind carrier NAT".
-const OVERLAY_PREFIXES: [&str; 5] = ["100.100", "100.115", "100.72", "100.84", "fd7a"];
+/// Overlay interface names that should not count as direct or carrier NAT.
+const OVERLAY_PREFIXES: [&str; 11] = [
+    "tailscale",
+    "ts",
+    "netbird",
+    "wt",
+    "easytier",
+    "zerotier",
+    "100.100",
+    "100.115",
+    "100.72",
+    "100.84",
+    "fd7a",
+];
 
 /// Ports whose availability decides whether the host can serve public
 /// traffic directly.
@@ -31,19 +45,23 @@ pub struct SelfcheckResponse {
     pub results: Vec<CheckResult>,
 }
 
-pub(super) fn mount(router: ApiRouter, interfaces: fn() -> Vec<InterfaceAddress>) -> ApiRouter {
+pub(super) fn mount(router: ApiRouter) -> ApiRouter {
+    let workers = Arc::new(Semaphore::new(1));
     router.modeled_route(
         Method::POST,
         "/api/system/selfcheck",
         "Run local system self-checks",
         RouteModels::default().response::<SelfcheckResponse>(),
         move || async move {
-            let env = CheckEnv::default();
-            let mut results = Vec::new();
-            results.extend(address_checks(&interfaces(), &env));
+            let mut results = run_blocking(
+                &workers,
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "self-check is busy"),
+                || sampled_address_checks(local_interfaces()),
+            )
+            .await?;
             results.push(clock_check(None));
             results.extend(port_checks().await);
-            Json(SelfcheckResponse { results })
+            Ok::<_, ApiError>(Json(SelfcheckResponse { results }))
         },
     )
 }
@@ -54,45 +72,49 @@ pub struct InterfaceAddress {
     pub name: String,
 }
 
+fn local_interfaces() -> io::Result<Vec<InterfaceAddress>> {
+    Ok(if_addrs::get_if_addrs()?
+        .into_iter()
+        .map(|interface| InterfaceAddress {
+            address: interface.ip(),
+            name: interface.name,
+        })
+        .collect())
+}
+
+fn sampled_address_checks(interfaces: io::Result<Vec<InterfaceAddress>>) -> Vec<CheckResult> {
+    match interfaces {
+        Ok(interfaces) => address_checks(&interfaces, &CheckEnv::default()),
+        Err(_) => vec![CheckResult::info("net.interfaces.unavailable")],
+    }
+}
+
 /// Checks direct public ownership per family and the CGNAT situation,
 /// skipping overlay interfaces by name heuristics.
 pub fn address_checks(interfaces: &[InterfaceAddress], env: &CheckEnv) -> Vec<CheckResult> {
     let mut results = Vec::new();
-    let is_overlay = |name: &str| {
-        OVERLAY_PREFIXES
+    let ipv4_interfaces = || {
+        interfaces
             .iter()
-            .any(|prefix| name.starts_with(prefix))
-            || is_overlay_name(name)
+            .filter(|item| item.address.is_ipv4() && !is_overlay_name(&item.name))
     };
-    let v4: Vec<&InterfaceAddress> = interfaces
-        .iter()
-        .filter(|item| item.address.is_ipv4() && !is_overlay(&item.name))
-        .collect();
-    let has_public_v4 = v4.iter().any(|item| is_public_v4(item.address));
-    let has_cgnat = v4.iter().any(|item| is_cgnat(item.address));
-    results.push(if has_public_v4 {
-        let address = v4
-            .iter()
-            .find(|item| is_public_v4(item.address))
-            .expect("public address found");
-        CheckResult::ok("net.direct").param("interface", &address.name)
-    } else if has_cgnat {
-        let address = v4
-            .iter()
-            .find(|item| is_cgnat(item.address))
-            .expect("CGNAT address found");
-        CheckResult::info("net.cgnat")
-            .param("interface", &address.name)
-            .param("ip", address.address.to_string())
-    } else {
-        CheckResult::info("net.private")
-    });
+    results.push(
+        if let Some(address) = ipv4_interfaces().find(|item| is_public_v4(item.address)) {
+            CheckResult::ok("net.direct").param("interface", &address.name)
+        } else if let Some(address) = ipv4_interfaces().find(|item| is_cgnat(item.address)) {
+            CheckResult::info("net.cgnat")
+                .param("interface", &address.name)
+                .param("ip", address.address.to_string())
+        } else {
+            CheckResult::info("net.private")
+        },
+    );
     if env.public_ipv4.is_some() {
         results.push(CheckResult::ok("net.reachable4"));
     }
     let has_public_v6 = interfaces
         .iter()
-        .any(|item| is_public_v6(item.address) && !is_overlay(&item.name));
+        .any(|item| is_public_v6(item.address) && !is_overlay_name(&item.name));
     results.push(if has_public_v6 {
         CheckResult::ok("net.direct6")
     } else {
@@ -102,38 +124,26 @@ pub fn address_checks(interfaces: &[InterfaceAddress], env: &CheckEnv) -> Vec<Ch
 }
 
 fn is_overlay_name(name: &str) -> bool {
-    name.starts_with("tailscale")
-        || name.starts_with("ts")
-        || name.starts_with("netbird")
-        || name.starts_with("wt")
-        || name.starts_with("utun") && name.len() > 4
-        || name.starts_with("easytier")
-        || name.starts_with("ZeroTier")
+    let starts_with = |prefix: &str| {
+        name.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    };
+    name.len() > 4 && starts_with("utun") || OVERLAY_PREFIXES.into_iter().any(starts_with)
 }
 
 fn is_public_v4(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            !ip.is_loopback()
-                && !ip.is_private()
-                && !ip.is_link_local()
-                && !is_cgnat(IpAddr::V4(ip))
-                && !ip.is_broadcast()
-                && ip != Ipv4Addr::UNSPECIFIED
-        }
-        IpAddr::V6(_) => false,
-    }
+    matches!(
+        address,
+        IpAddr::V4(ip)
+            if !fg_net::client_addr::is_internal(address)
+                && !ip.is_multicast()
+                && !ip.is_documentation()
+    )
 }
 
 /// Carrier-grade NAT range 100.64.0.0/10.
 fn is_cgnat(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => {
-            let octets = ip.octets();
-            octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000
-        }
-        IpAddr::V6(_) => false,
-    }
+    matches!(address, IpAddr::V4(ip) if fg_net::client_addr::is_cgnat(ip))
 }
 
 fn is_public_v6(address: IpAddr) -> bool {
@@ -214,6 +224,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_interface_sampling_reports_unavailable() {
+        let failure = io::Error::new(io::ErrorKind::Unsupported, "platform detail");
+        assert_eq!(
+            sampled_address_checks(Err(failure)),
+            vec![CheckResult::info("net.interfaces.unavailable")]
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn samples_ipv4_from_local_interfaces() -> io::Result<()> {
+        assert!(
+            local_interfaces()?
+                .iter()
+                .any(|item| item.address.is_ipv4() && item.address.is_loopback()),
+            "the platform interface snapshot includes the local IPv4 loopback"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn nat_checks_ignore_overlay_interfaces() {
         let interfaces = |list: &[(&str, IpAddr)]| {
             list.iter()
@@ -225,7 +256,7 @@ mod tests {
         };
         // A Tailscale CGNAT address on its interface must not read as CGNAT.
         let overlay = interfaces(&[
-            ("tailscale0", "100.115.92.1".parse().unwrap()),
+            ("Tailscale", "100.115.92.1".parse().unwrap()),
             ("eth0", "192.168.1.10".parse().unwrap()),
         ]);
         let results = address_checks(&overlay, &CheckEnv::default());
@@ -235,7 +266,11 @@ mod tests {
         );
 
         // A non-overlay CGNAT address is reported.
-        let cgnat = interfaces(&[("eth0", "100.64.1.2".parse().unwrap())]);
+        let cgnat = interfaces(&[
+            ("eth0", "100.64.1.2".parse().unwrap()),
+            ("eth1", "203.0.113.7".parse().unwrap()),
+            ("eth1", "224.0.0.10".parse().unwrap()),
+        ]);
         let results = address_checks(&cgnat, &CheckEnv::default());
         assert!(
             results.iter().any(|result| result.id == "net.cgnat"),
@@ -243,7 +278,7 @@ mod tests {
         );
 
         // A direct public address is reported with its interface.
-        let public = interfaces(&[("eth0", "203.0.113.7".parse().unwrap())]);
+        let public = interfaces(&[("eth0", "1.1.1.1".parse().unwrap())]);
         let results = address_checks(&public, &CheckEnv::default());
         assert!(
             results.iter().any(|result| result.id == "net.direct"),

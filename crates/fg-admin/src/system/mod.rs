@@ -68,7 +68,7 @@ impl SystemRoutes {
         let public_ip = publicip::PublicIpCache::new(self.public_ip);
         let onboarding_store = self.onboarding_store;
         let router = probe::mount(router, self.probe_head);
-        let router = selfcheck::mount(router, local_interfaces);
+        let router = selfcheck::mount(router);
         let external_logs = PathBuf::from(&source.settings.log_dir);
         let external_logs = (!source.settings.disable_log_persist && external_logs.is_absolute())
             .then_some(external_logs);
@@ -101,51 +101,6 @@ impl SystemRoutes {
         );
         public_ip.mount(info::mount(status::mount(router, &source), &source))
     }
-}
-
-/// Enumerates local interface addresses for the NAT/direct checks.
-fn local_interfaces() -> Vec<selfcheck::InterfaceAddress> {
-    #[cfg(target_os = "linux")]
-    {
-        // Without a netlink library, /proc/net/if_inet6 gives IPv6 names
-        // and interface names come from /sys/class/net; IPv4 addresses are
-        // best effort via hostname resolution of each interface.
-        let mut found = Vec::new();
-        if let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") {
-            for line in text.lines() {
-                let mut parts = line.split_whitespace();
-                let address = parts.next();
-                let name = parts.nth(4);
-                if let (Some(address), Some(name)) = (address, name)
-                    && let Some(address) = parse_packed_v6(address)
-                {
-                    found.push(selfcheck::InterfaceAddress {
-                        address,
-                        name: name.to_owned(),
-                    });
-                }
-            }
-        }
-        found
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Vec::new()
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn parse_packed_v6(hex: &str) -> Option<std::net::IpAddr> {
-    use std::net::{IpAddr, Ipv6Addr};
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut segments = [0u16; 8];
-    for (index, chunk) in hex.as_bytes().chunks(4).enumerate() {
-        let text = std::str::from_utf8(chunk).ok()?;
-        segments[index] = u16::from_str_radix(text, 16).ok()?;
-    }
-    Some(IpAddr::V6(Ipv6Addr::from(segments)))
 }
 
 impl SummarySource {

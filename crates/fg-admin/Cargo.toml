@@ -24,6 +24,7 @@ subtle.workspace = true
 getrandom.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
+if-addrs.workspace = true
 percent-encoding.workspace = true
 schemars.workspace = true
 serde = { workspace = true, features = ["rc"] }
