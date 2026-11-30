@@ -19,6 +19,7 @@ mod protocol_view;
 mod runtime_settings_view;
 mod storage_view;
 mod system_view;
+mod update_state_view;
 mod web_view;
 mod wol_view;
 

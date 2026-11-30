@@ -7,6 +7,7 @@ use crate::confirm_view::ConfirmView;
 use crate::diagnostics_view::DiagnosticsView;
 use crate::runtime_settings_view::RuntimeSettingsView;
 use crate::storage_view::StorageView;
+use crate::update_state_view::UpdateStateView;
 
 const LOG_LIMIT: usize = 50;
 
@@ -77,6 +78,7 @@ pub fn SystemView(administrator: bool) -> impl IntoView {
             {administrator.then(|| view! { <DiagnosticsView/> })}
             {administrator.then(|| view! { <StorageView/> })}
             {administrator.then(|| view! { <RuntimeSettingsView/> })}
+            <UpdateStateView/>
             <section class="module-panel">
                 <h2>"构建信息"</h2>
                 {move || {
