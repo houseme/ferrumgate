@@ -10,6 +10,7 @@ use crate::{
 const CONTAINERS_PATH: &str = "api/docker/containers";
 const IMAGES_PATH: &str = "api/docker/images";
 const VOLUMES_PATH: &str = "api/docker/volumes";
+const NETWORKS_PATH: &str = "api/docker/networks";
 const VISIBLE_IMAGE_TAGS: usize = 3;
 
 #[derive(Deserialize)]
@@ -91,6 +92,20 @@ impl Image {
 struct Volume {
     name: String,
     driver: String,
+}
+
+#[derive(Deserialize)]
+struct Network {
+    name: String,
+    driver: String,
+    scope: String,
+    internal: bool,
+}
+
+impl Network {
+    fn internal_label(&self) -> &'static str {
+        if self.internal { "是" } else { "否" }
+    }
 }
 
 enum Load<T> {
@@ -281,6 +296,7 @@ pub fn DockerView() -> impl IntoView {
             })}
             <ImageInventory/>
             <VolumeInventory/>
+            <NetworkInventory/>
         </section>
     }
 }
@@ -495,6 +511,105 @@ fn volume_table(rows: &[Volume], filtered: &[usize], requested: RwSignal<usize>)
     .into_any()
 }
 
+#[component]
+fn NetworkInventory() -> impl IntoView {
+    let networks = RwSignal::new(None::<Load<Vec<Network>>>);
+    let query = RwSignal::new(String::new());
+    let requested_page = RwSignal::new(1_usize);
+    let matching = Memo::new(move |_| {
+        networks.with(|result| match result {
+            Some(Load::Ready(rows)) => Some(query.with(|query| matching_networks(rows, query))),
+            _ => None,
+        })
+    });
+    Effect::new(move |_| {
+        matching.with(|filtered| remember_inventory_page(filtered.as_deref(), requested_page));
+    });
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="docker-networks-heading">
+            <h2 id="docker-networks-heading">"网络"</h2>
+            <div class="list-toolbar">
+                <button type="button" class="quiet"
+                    disabled=move || networks.with(|result| matches!(result, Some(Load::Pending)))
+                    on:click=move |_| load_inventory(networks, NETWORKS_PATH, "此实例未提供网络清单接口。")>
+                    {move || if networks.with(Option::is_none) { "读取网络" } else { "刷新网络" }}
+                </button>
+                <Show when=move || networks.with(Option::is_some)>
+                    <label for="docker-network-filter">"筛选网络"</label>
+                    <input id="docker-network-filter" type="search" maxlength="128"
+                        prop:value=move || query.get()
+                        on:input=move |event| batch(|| {
+                            query.set(event_target_value(&event));
+                            requested_page.set(1);
+                        })/>
+                </Show>
+            </div>
+            {move || matching.with(|filtered| networks.with(|result| match result {
+                None => ().into_any(),
+                Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取网络…"</p> }.into_any(),
+                Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
+                Some(Load::Ready(rows)) => network_table(rows, filtered.as_deref().unwrap_or_default(), requested_page),
+            }))}
+        </section>
+    }
+}
+
+fn matching_networks(networks: &[Network], query: &str) -> Vec<usize> {
+    let indexed = networks.iter().enumerate().collect::<Vec<_>>();
+    filter_sorted(
+        &indexed,
+        query,
+        |(_, row)| {
+            [
+                row.name.as_str(),
+                row.driver.as_str(),
+                row.scope.as_str(),
+                row.internal_label(),
+            ]
+        },
+        |(_, left), (_, right)| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.driver.cmp(&right.driver))
+                .then_with(|| left.scope.cmp(&right.scope))
+        },
+    )
+    .into_iter()
+    .map(|(index, _)| *index)
+    .collect()
+}
+
+fn network_table(rows: &[Network], filtered: &[usize], requested: RwSignal<usize>) -> AnyView {
+    if rows.is_empty() {
+        return view! { <p class="list-empty" role="status">"暂无网络。"</p> }.into_any();
+    }
+    if filtered.is_empty() {
+        return view! { <p class="list-empty" role="status">"没有匹配的网络。"</p> }.into_any();
+    }
+    let page = paginate(filtered, requested.get(), DEFAULT_PAGE_SIZE);
+    let rendered = page.rows.iter().map(|&index| {
+        let row = &rows[index];
+        let name = row.name.chars().take(255).collect::<String>();
+        let driver = row.driver.chars().take(255).collect::<String>();
+        let scope = row.scope.chars().take(255).collect::<String>();
+        view! {
+            <tr><th scope="row">{name}</th><td>{driver}</td><td>{scope}</td><td>{row.internal_label()}</td></tr>
+        }
+    }).collect_view();
+    view! {
+        <div class="table-scroll configuration-panel">
+            <table>
+                <thead><tr><th scope="col">"网络名称"</th><th scope="col">"驱动"</th>
+                    <th scope="col">"作用域"</th><th scope="col">"内部网络"</th></tr></thead>
+                <tbody>{rendered}</tbody>
+            </table>
+        </div>
+        {list_pagination(requested, page.number, page.count, filtered.len(), "网络分页")}
+    }
+    .into_any()
+}
+
 fn container_table(
     rows: &[Container],
     filtered: &[usize],
@@ -692,5 +807,24 @@ mod tests {
         assert_eq!(matching_volumes(&rows, " CACHE "), [2, 0]);
         assert_eq!(matching_volumes(&rows, "vendor/plugin:1"), [1]);
         assert!(matching_volumes(&rows, "fixture").is_empty());
+    }
+
+    #[test]
+    fn network_inventory_filters_and_orders_only_visible_metadata() {
+        let rows: Vec<Network> = serde_json::from_str(
+            r#"[
+                {"name":"z-public","driver":"bridge","scope":"local","internal":false},
+                {"name":"a-overlay","driver":"overlay","scope":"swarm","internal":true,
+                    "ipam":{"subnet":"192.0.2.0/24"},"containers":["private-fixture"]},
+                {"name":"a-local","driver":"bridge","scope":"local","internal":true}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(matching_networks(&rows, ""), [2, 1, 0]);
+        assert_eq!(matching_networks(&rows, " BRIDGE "), [2, 0]);
+        assert_eq!(matching_networks(&rows, "SWARM"), [1]);
+        assert_eq!(matching_networks(&rows, "是"), [2, 1]);
+        assert!(matching_networks(&rows, "192.0.2").is_empty());
+        assert!(matching_networks(&rows, "fixture").is_empty());
     }
 }
