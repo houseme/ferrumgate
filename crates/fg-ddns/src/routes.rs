@@ -15,6 +15,7 @@
 //! |---|---|---|---|
 //! | GET | `/api/ddns/tasks` | — | `[TaskView]` (normalized, masked `credentials.secret`, read-only `status`) |
 //! | POST | `/api/ddns/tasks` | task draft in production, `Task` in the component router | staged `{"key":"…"}` in production, created `TaskView` in the component router |
+//! | GET | `/api/ddns/tasks/{key}/saved` | — | redacted task metadata from the managed configuration file |
 //! | POST | `/api/ddns/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, secrets filled from the source) |
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
 //! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` — managed staging only supports unused, disabled task drafts |
@@ -135,6 +136,8 @@ pub(crate) fn mount_admin(
     let settings_worker = worker.clone();
     let task_draft_store = store.clone();
     let task_draft_worker = worker.clone();
+    let saved_task_store = store.clone();
+    let saved_task_worker = worker.clone();
     let task_delete_store = store.clone();
     let task_delete_worker = worker.clone();
     let task_delete_config = tasks.config.clone();
@@ -206,6 +209,20 @@ pub(crate) fn mount_admin(
                         Ok((json!({"key": key}), changed))
                     },
                 )
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/tasks/{key}/saved",
+            "Get saved DDNS task metadata",
+            move |Path(key): Path<String>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(saved_task_store, saved_task_worker, move |_, _, config| {
+                    Ok((saved_task_summary(config.tasks, &key)?, false))
+                })
+                .await
             },
         )
         .route(
@@ -461,6 +478,38 @@ struct ManagedRecordDraft {
     line: String,
     remark: String,
     group: String,
+}
+
+fn saved_task_summary(tasks: Vec<Task>, key: &str) -> Result<Value, ApiError> {
+    let (_, task) = unique_managed_task(tasks, key)?;
+    let name = task.name.trim();
+    let provider = task.provider.trim();
+    let group = task.group.trim();
+    let remark = task.remark.trim();
+    if !valid_task_name(name)
+        || !valid_task_remark(remark)
+        || group.chars().count() > limits::GROUP_MAX_CHARS
+        || group.chars().any(char::is_control)
+        || !fg_dns::ALL_NAMES.contains(&provider)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "invalid DDNS task metadata",
+        ));
+    }
+    // Report stored timing options, including zero for automatic defaults.
+    Ok(json!({
+        "key": key,
+        "name": name,
+        "provider": provider,
+        "group": group,
+        "remark": remark,
+        "enable": task.enable,
+        "recordCount": task.records.len(),
+        "interval": task.interval,
+        "forceInterval": task.force_interval,
+        "httpTimeout": task.http_timeout,
+    }))
 }
 
 fn managed_record_inventory(tasks: &[Task], key: &str) -> Result<Vec<ManagedRecord>, ApiError> {
@@ -2369,6 +2418,46 @@ mod tests {
             Some(raw.as_slice())
         );
         Ok(())
+    }
+
+    #[test]
+    fn saved_task_summary_bounds_metadata_and_rejects_ambiguous_keys() {
+        let task = Task {
+            key: " home ".into(),
+            name: " Home ".into(),
+            provider: " cloudflare ".into(),
+            ..Task::default()
+        };
+        let summary = saved_task_summary(vec![task.clone()], "home").expect("legacy task key");
+        assert_eq!(summary["key"], "home");
+        assert_eq!(summary["name"], "Home");
+        assert_eq!(summary["provider"], "cloudflare");
+        for tasks in [
+            vec![
+                task.clone(),
+                Task {
+                    key: "home".into(),
+                    ..task.clone()
+                },
+            ],
+            vec![Task {
+                group: "界".repeat(limits::GROUP_MAX_CHARS + 1),
+                ..task.clone()
+            }],
+            vec![Task {
+                remark: "first\nsecond".into(),
+                ..task.clone()
+            }],
+            vec![Task {
+                provider: "invalid-provider".into(),
+                ..task
+            }],
+        ] {
+            assert!(matches!(
+                saved_task_summary(tasks, "home"),
+                Err(error) if error.status == StatusCode::CONFLICT
+            ));
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
-use leptos::prelude::*;
+use leptos::{html, prelude::*};
 use serde::{Deserialize, de::DeserializeOwned};
 use wasm_bindgen_futures::spawn_local;
+use web_sys::SubmitEvent;
 
 use crate::{
     api::{self, Error},
@@ -43,7 +44,7 @@ struct Record {
 
 enum Load<T> {
     Pending,
-    Ready(Vec<T>),
+    Ready(T),
     Failed(&'static str),
 }
 
@@ -54,18 +55,33 @@ struct SelectedTask {
     path: String,
 }
 
-fn records_path(key: &str) -> Option<String> {
-    (!key.is_empty()
+fn valid_task_key(key: &str) -> bool {
+    !key.is_empty()
         && key.len() <= 64
         && key != "batch-delete"
         && key
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-    .then(|| format!("{TASKS_PATH}/{key}/records"))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn records_path(key: &str) -> Option<String> {
+    valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/records"))
+}
+
+fn saved_task_path(key: &str) -> Option<String> {
+    valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/saved"))
+}
+
+fn ddns_notice(error: Error, not_found: &'static str) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效。请刷新页面后重新登录。",
+        Error::Http(404) => not_found,
+        _ => error.notice(),
+    }
 }
 
 fn load_rows<T: DeserializeOwned + Send + Sync + 'static>(
-    rows: RwSignal<Load<T>>,
+    rows: RwSignal<Load<Vec<T>>>,
     busy: RwSignal<bool>,
     path: String,
 ) {
@@ -79,9 +95,7 @@ fn load_rows<T: DeserializeOwned + Send + Sync + 'static>(
     spawn_local(async move {
         let result = match api::get(&path).await {
             Ok(items) => Load::Ready(items),
-            Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
-            Err(Error::Http(404)) => Load::Failed("当前 DDNS 数据不可用。"),
-            Err(error) => Load::Failed(error.notice()),
+            Err(error) => Load::Failed(ddns_notice(error, "当前 DDNS 数据不可用。")),
         };
         batch(|| {
             let _ = rows.try_set(result);
@@ -92,8 +106,8 @@ fn load_rows<T: DeserializeOwned + Send + Sync + 'static>(
 
 #[component]
 pub fn DdnsView() -> impl IntoView {
-    let tasks = RwSignal::new(Load::<Task>::Pending);
-    let records = RwSignal::new(Load::<Record>::Pending);
+    let tasks = RwSignal::new(Load::<Vec<Task>>::Pending);
+    let records = RwSignal::new(Load::<Vec<Record>>::Pending);
     let busy = RwSignal::new(false);
     let selected = RwSignal::new(None::<SelectedTask>);
     let task_query = RwSignal::new(String::new());
@@ -248,6 +262,74 @@ pub fn DdnsView() -> impl IntoView {
                     }.into_any()
                 })}
             </section>
+            <SavedTaskLookup/>
+        </section>
+    }
+}
+
+#[component]
+fn SavedTaskLookup() -> impl IntoView {
+    let input = NodeRef::<html::Input>::new();
+    let result = RwSignal::new(None::<Load<Task>>);
+    let pending = move || result.with(|result| matches!(result, Some(Load::Pending)));
+    let submit = move |event: SubmitEvent| {
+        event.prevent_default();
+        if result.with_untracked(|result| matches!(result, Some(Load::Pending))) {
+            return;
+        }
+        let Some(input) = input.get_untracked() else {
+            return;
+        };
+        let key = input.value();
+        let Some(path) = saved_task_path(&key) else {
+            result.set(Some(Load::Failed("任务标识无效。")));
+            return;
+        };
+        result.set(Some(Load::Pending));
+        spawn_local(async move {
+            let response = match api::get::<Task>(&path).await {
+                Ok(task) if task.key == key => Load::Ready(task),
+                Ok(_) => Load::Failed(Error::BadResponse.notice()),
+                Err(Error::Http(409)) => Load::Failed("已保存的任务标识重复或配置无效。"),
+                Err(error) => Load::Failed(ddns_notice(
+                    error,
+                    "找不到已保存的 DDNS 任务，或此实例未提供检视接口。",
+                )),
+            };
+            let _ = result.try_set(Some(response));
+        });
+    };
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="ddns-saved-heading">
+            <h2 id="ddns-saved-heading">"已保存任务摘要"</h2>
+            <p class="help">"按任务标识查看已保存的配置，包括尚未加载的草稿。"</p>
+            <form class="configuration-toolbar" method="get" on:submit=submit>
+                <label for="ddns-saved-key">"任务标识（key）"</label>
+                <input id="ddns-saved-key" node_ref=input type="text" required
+                    pattern=r"[A-Za-z0-9_\-]{1,64}" autocomplete="off" spellcheck="false"
+                    readonly=pending on:input=move |_| {
+                        if !result.with_untracked(|result| matches!(result, Some(Load::Pending))) {
+                            result.set(None);
+                        }
+                    }/>
+                <button type="submit" class="quiet" disabled=pending>"查看已保存任务"</button>
+            </form>
+            {move || result.with(|result| match result {
+                None => ().into_any(),
+                Some(Load::Pending) => status("正在读取已保存的 DDNS 任务…"),
+                Some(Load::Failed(reason)) => status(reason),
+                Some(Load::Ready(task)) => view! {
+                    <dl class="metrics">
+                        <div><dt>"名称"</dt><dd>{task.label().to_owned()}</dd></div>
+                        <div><dt>"任务标识"</dt><dd>{task.key.clone()}</dd></div>
+                        <div><dt>"DNS 提供商"</dt><dd>{task.provider.clone()}</dd></div>
+                        <div><dt>"分组"</dt><dd>{task.group.clone()}</dd></div>
+                        <div><dt>"记录数"</dt><dd>{task.record_count}</dd></div>
+                        <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
+                    </dl>
+                }.into_any(),
+            })}
         </section>
     }
 }
@@ -287,7 +369,7 @@ fn filter_records<'a>(rows: &'a [Record], query: &str) -> Vec<&'a Record> {
     )
 }
 
-fn records_table(result: &Load<Record>, query: &str, requested: RwSignal<usize>) -> AnyView {
+fn records_table(result: &Load<Vec<Record>>, query: &str, requested: RwSignal<usize>) -> AnyView {
     let rows = match result {
         Load::Pending => return status("正在读取 DNS 记录…"),
         Load::Failed(reason) => return status(reason),
@@ -376,7 +458,7 @@ fn page_controls(
 
 #[cfg(test)]
 mod tests {
-    use super::records_path;
+    use super::{Task, records_path, saved_task_path};
 
     #[test]
     fn record_requests_require_a_valid_task_key() {
@@ -384,7 +466,12 @@ mod tests {
             records_path("wan_1-edge").as_deref(),
             Some("api/ddns/tasks/wan_1-edge/records")
         );
+        assert_eq!(
+            saved_task_path("wan_1-edge").as_deref(),
+            Some("api/ddns/tasks/wan_1-edge/saved")
+        );
         assert!(records_path(&"a".repeat(64)).is_some());
+        assert!(saved_task_path(&"a".repeat(64)).is_some());
         for key in [
             "",
             "batch-delete",
@@ -400,7 +487,27 @@ mod tests {
                 records_path(key).is_none(),
                 "unexpected accepted key {key:?}"
             );
+            assert!(
+                saved_task_path(key).is_none(),
+                "unexpected accepted key {key:?}"
+            );
         }
         assert!(records_path(&"a".repeat(65)).is_none());
+        assert!(saved_task_path(&"a".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn saved_task_projection_keeps_disabled_draft_metadata() {
+        let task: Task = serde_json::from_str(
+            r#"{"key":"new-edge","name":"Edge draft","provider":"cloudflare","group":"sites",
+                "enable":false,"recordCount":0,"remark":"not displayed","interval":300}"#,
+        )
+        .unwrap();
+        assert_eq!(task.key, "new-edge");
+        assert_eq!(task.label(), "Edge draft");
+        assert_eq!(task.provider, "cloudflare");
+        assert_eq!(task.group, "sites");
+        assert_eq!(task.record_count, 0);
+        assert!(!task.enable);
     }
 }

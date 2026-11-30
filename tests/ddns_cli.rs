@@ -181,6 +181,36 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(body[0]["name"], "home");
     assert_eq!(body[0]["recordCount"], 2);
 
+    let saved_task_path = "/api/ddns/tasks/012345abcdef/saved";
+    for (path, credential, expected_status) in [
+        (saved_task_path, None, StatusCode::UNAUTHORIZED),
+        (
+            "/api/ddns/tasks/missing/saved",
+            Some(token.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/ddns/tasks/invalid.key/saved",
+            Some(token.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, bytes) = request(address, Method::GET, path, credential).await?;
+        assert_eq!(status, expected_status);
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-"));
+    }
+    let (status, headers, bytes) =
+        request_with_body(address, Method::GET, saved_task_path, Some(&token), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({
+            "key":"012345abcdef", "name":"home", "provider":"cloudflare", "group":"", "remark":"",
+            "enable":false, "recordCount":2, "interval":0, "forceInterval":3600, "httpTimeout":0,
+        })
+    );
+
     let records_path = "/api/ddns/tasks/012345abcdef/records";
     assert_eq!(
         request(address, Method::GET, records_path, None).await?.0,
@@ -531,6 +561,11 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(tasks[0]["name"], "home");
     assert_eq!(tasks[0]["enable"], false);
     assert!(tasks[0].get("remark").is_none());
+    let (status, bytes) = request(address, Method::GET, saved_task_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let saved_task: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(saved_task["name"], "家庭网关");
+    assert_eq!(saved_task["remark"], "备用接入");
 
     let (status, headers, _) =
         request_with_body(address, Method::PUT, metadata_path, Some(&writer), metadata).await?;
@@ -1030,6 +1065,17 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(status, StatusCode::OK);
     let active: Vec<Value> = serde_json::from_slice(&bytes)?;
     assert!(active.iter().all(|task| task["key"] != "spare"));
+    let saved_spare_path = "/api/ddns/tasks/spare/saved";
+    let (status, bytes) = request(address, Method::GET, saved_spare_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({
+            "key":"spare", "name":"Backup DNS", "provider":"cloudflare", "group":"Lab",
+            "remark":"Awaiting configuration", "enable":false, "recordCount":0,
+            "interval":0, "forceInterval":3600, "httpTimeout":0,
+        })
+    );
 
     let spare_path = "/api/ddns/tasks/spare";
     for (path, credential, expected_status) in [
@@ -1075,6 +1121,12 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let revisions = store.versions("ddns")?;
     assert_eq!(revisions.len(), 15);
     assert_eq!(store.read_version("ddns", &revisions[0].id)?, drafted);
+    assert_eq!(
+        request(address, Method::GET, saved_spare_path, Some(&token))
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
 
     let (status, headers, _) =
         request_with_body(address, Method::DELETE, spare_path, Some(&writer), None).await?;
