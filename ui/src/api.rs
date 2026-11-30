@@ -131,11 +131,15 @@ pub async fn status() -> Result<Status, Error> {
 }
 
 pub(crate) async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Error> {
-    json(&checked("GET", path, None).await?).await
+    json(&checked("GET", path, None, None).await?).await
+}
+
+pub(crate) async fn post_if_match<T: DeserializeOwned>(path: &str, id: &str) -> Result<T, Error> {
+    json(&checked("POST", path, None, Some(id)).await?).await
 }
 
 pub async fn log_in(credentials: &Credentials<'_>) -> Result<(), Error> {
-    let response = fetch("POST", "api/login", Some(encode(credentials)?)).await?;
+    let response = fetch("POST", "api/login", Some(encode(credentials)?), None).await?;
     match response.status() {
         401 => {
             #[derive(Deserialize)]
@@ -158,11 +162,11 @@ pub async fn log_in(credentials: &Credentials<'_>) -> Result<(), Error> {
 }
 
 pub async fn log_out() -> Result<(), Error> {
-    acknowledgement(checked("POST", "api/logout", None).await?).await
+    acknowledgement(checked("POST", "api/logout", None, None).await?).await
 }
 
 pub async fn change_password(credentials: &NewCredentials<'_>) -> Result<(), Error> {
-    let response = checked("PUT", "api/account", Some(encode(credentials)?)).await?;
+    let response = checked("PUT", "api/account", Some(encode(credentials)?), None).await?;
     acknowledgement(response).await
 }
 
@@ -179,8 +183,13 @@ fn encode(value: &impl Serialize) -> Result<String, Error> {
     serde_json::to_string(value).map_err(|_| Error::BadResponse)
 }
 
-async fn checked(method: &str, path: &str, body: Option<String>) -> Result<Response, Error> {
-    let response = fetch(method, path, body).await?;
+async fn checked(
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    expected_id: Option<&str>,
+) -> Result<Response, Error> {
+    let response = fetch(method, path, body, expected_id).await?;
     if response.ok() {
         Ok(response)
     } else {
@@ -188,7 +197,12 @@ async fn checked(method: &str, path: &str, body: Option<String>) -> Result<Respo
     }
 }
 
-async fn fetch(method: &str, path: &str, body: Option<String>) -> Result<Response, Error> {
+async fn fetch(
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    expected_id: Option<&str>,
+) -> Result<Response, Error> {
     let window = web_sys::window().ok_or(Error::Connection)?;
     let base = window
         .document()
@@ -223,6 +237,11 @@ async fn fetch(method: &str, path: &str, body: Option<String>) -> Result<Respons
     if body.is_some() {
         headers
             .set("Content-Type", "application/json")
+            .map_err(|_| Error::BadResponse)?;
+    }
+    if let Some(id) = expected_id {
+        headers
+            .set("If-Match", &format!("\"{id}\""))
             .map_err(|_| Error::BadResponse)?;
     }
     JsFuture::from(window.fetch_with_request(&request))

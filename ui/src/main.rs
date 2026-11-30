@@ -1,6 +1,7 @@
 mod api;
 mod audit_view;
 mod backup_view;
+mod confirm_view;
 mod docker_view;
 mod list;
 mod perf_view;
@@ -444,7 +445,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Web => view! { <web_view::WebView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
-            Route::System => view! { <system_view::SystemView/> }.into_any(),
+            Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView/> }.into_any(),
         }}
     }

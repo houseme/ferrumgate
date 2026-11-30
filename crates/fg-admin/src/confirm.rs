@@ -22,7 +22,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     ApiError, ApiRouter, RouteModels,
     access::listener::TcpAcceptedAt,
-    http::{confirmation_origin_matches, run_blocking},
+    http::{confirmation_origin_matches, confirmation_page_origin, run_blocking},
     login::{COOKIE_NAME, cookie},
 };
 use fg_auth::{AccountManager, Role};
@@ -53,39 +53,60 @@ pub struct ConfirmView {
     pub modules: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Vec<String>>,
+    /// The direct browser origin eligible to request cancellation before restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rollback_origin: Option<String>,
 }
 
 /// Mounts the read-only lifecycle view. Authentication and authorization
 /// follow the management router's existing administrator-session policy.
-fn mount_status(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
+fn mount_status(router: ApiRouter, state: ConfirmState, external_admin_origin: bool) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(1));
     router.modeled_route(
         Method::GET,
         "/api/system/confirm",
         "Get the pending save confirmation",
         RouteModels::default().response::<ConfirmView>(),
-        move || async move {
+        move |accepted: Option<Extension<TcpAcceptedAt>>,
+              source: Option<Extension<fg_net::ClientAddr>>,
+              uri: Uri,
+              headers: HeaderMap| async move {
             run_blocking(
                 &workers,
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation status busy"),
                 move || {
-                    let pending = confirm_state::read_status(store.dir()).map_err(|_| {
+                    let pending = confirm_state::read_status(state.store.dir()).map_err(|_| {
                         ApiError::new(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "confirmation status unavailable",
                         )
                     })?;
-                    Ok::<_, ApiError>(Json(match pending {
-                        Some(pending) => status_view(
-                            pending.deadline,
-                            SystemTime::now(),
-                            pending.rollback,
-                            pending.hold,
-                            pending.wait_restart,
-                            pending.modules().map(str::to_owned).collect(),
-                        ),
-                        None => inactive_view(),
-                    }))
+                    let Some(pending) = pending else {
+                        return Ok::<_, ApiError>(Json(inactive_view()));
+                    };
+                    let mut view = status_view(
+                        pending.deadline,
+                        SystemTime::now(),
+                        pending.rollback,
+                        pending.hold,
+                        pending.wait_restart,
+                        pending.modules().map(str::to_owned).collect(),
+                    );
+                    if !external_admin_origin
+                        && !crate::demo::enabled()
+                        && let Some(id) = pending.guarded_restart_id()
+                        && let Some(Extension(accepted)) = accepted
+                        && !forwarded_request(&headers, source.map(|Extension(source)| source))
+                        && !headers.contains_key(header::AUTHORIZATION)
+                        && cookie(&headers, COOKIE_NAME)
+                            .is_some_and(|session| writable_session(&state.accounts, session))
+                        && let Some(origin) =
+                            confirmation_page_origin(&headers, &uri, accepted.listener())
+                    {
+                        view.id = id.to_owned();
+                        view.rollback_origin = Some(origin);
+                    }
+                    Ok(Json(view))
                 },
             )
             .await?
@@ -101,7 +122,7 @@ pub(super) fn mount(
     external_admin_origin: bool,
 ) -> ApiRouter {
     let socket_workers = Arc::new(Semaphore::new(1));
-    mount_status(router, state.store.clone()).route(
+    mount_status(router, state.clone(), external_admin_origin).route(
         Method::GET,
         "/api/system/confirm/connect",
         "Confirm the pending change over a fresh management TCP connection",
@@ -196,6 +217,7 @@ fn status_view(
         status,
         modules,
         errors: None,
+        rollback_origin: None,
     }
 }
 
@@ -208,6 +230,7 @@ fn inactive_view() -> ConfirmView {
         status: "none",
         modules: Vec::new(),
         errors: None,
+        rollback_origin: None,
     }
 }
 

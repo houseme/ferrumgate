@@ -2,6 +2,7 @@ use leptos::prelude::*;
 use serde::Deserialize;
 
 use crate::api::{self, Error};
+use crate::confirm_view::ConfirmView;
 
 const LOG_LIMIT: usize = 50;
 
@@ -57,7 +58,7 @@ fn read_notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn SystemView() -> impl IntoView {
+pub fn SystemView(administrator: bool) -> impl IntoView {
     let info = LocalResource::new(|| api::get::<BuildInfo>("api/system/info"));
     let logs = Action::new_local(|_: &()| async {
         api::get::<Vec<LogEntry>>(&format!("api/logs?limit={LOG_LIMIT}")).await
@@ -67,6 +68,7 @@ pub fn SystemView() -> impl IntoView {
     view! {
         <section class="system-page">
             <h1>"系统"</h1>
+            {administrator.then(|| view! { <ConfirmView/> })}
             <section class="module-panel">
                 <h2>"构建信息"</h2>
                 {move || {

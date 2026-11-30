@@ -6,14 +6,19 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
     fs::{self, File, OpenOptions},
+    hash::{BuildHasher, RandomState},
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny, MapAccess, Visitor},
+};
 
 use crate::{
     ConfigStore, MAX_BYTES, Saved, check_size, open_config, read_limited, same_contents, stage,
@@ -249,13 +254,17 @@ impl ConfigStore {
             .map(std::str::from_utf8)
             .transpose()
             .context("invalid previous settings encoding")?;
-        let pending = new_pending(
+        let mut pending = new_pending(
             BTreeMap::from([(SETTINGS.to_owned(), original.map(str::to_owned))]),
             timeout,
             SystemTime::now(),
             true,
             None,
         )?;
+        // A new guarded write must have a distinct id even when the clock
+        // repeats. The token contains no bytes from the settings or archives.
+        let nonce = RandomState::new().hash_one(&pending.id);
+        pending.id.push_str(&format!("{nonce:016x}"));
         let state = StoredConfirm {
             pending,
             guarded_settings: Some(candidate.to_owned()),
@@ -276,6 +285,7 @@ impl ConfigStore {
     /// durable, before the pending record is removed. It must not use the store.
     pub fn rollback_settings_wait_restart(
         &self,
+        expected_id: Option<&str>,
         publish: impl FnOnce(Option<&str>) -> Result<()>,
     ) -> Result<GuardedRollback> {
         let dir = self.dir();
@@ -289,6 +299,9 @@ impl ConfigStore {
         let Some(mut stored) = read_state_checked(dir)? else {
             return Ok(GuardedRollback::None);
         };
+        if expected_id.is_some_and(|expected| expected != stored.pending.id) {
+            return Ok(GuardedRollback::Conflict);
+        }
         let Some(candidate) = stored.guarded_settings.as_deref() else {
             return Ok(GuardedRollback::Conflict);
         };
@@ -420,6 +433,8 @@ impl ConfigStore {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingStatus {
+    #[serde(default)]
+    id: String,
     pub deadline: SystemTime,
     #[serde(default)]
     pub wait_restart: bool,
@@ -427,10 +442,26 @@ pub struct PendingStatus {
     pub rollback: bool,
     #[serde(default)]
     pub hold: bool,
+    #[serde(default = "default_applied")]
+    applied: SystemTime,
+    guarded_settings: Option<IgnoredAny>,
     files: StatusFiles,
 }
 
 impl PendingStatus {
+    /// The version of a guarded settings change awaiting first activation.
+    pub fn guarded_restart_id(&self) -> Option<&str> {
+        (self.wait_restart
+            && !self.rollback
+            && !self.hold
+            && is_zero_time(&self.applied)
+            && self.guarded_settings.is_some()
+            && self.files.ferrumgate
+            && !self.files.has_other
+            && valid_guarded_id(&self.id))
+        .then_some(self.id.as_str())
+    }
+
     pub fn modules(&self) -> impl Iterator<Item = &'static str> {
         [
             ("ferrumgate", self.files.ferrumgate),
@@ -443,22 +474,70 @@ impl PendingStatus {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct StatusFiles {
-    #[serde(deserialize_with = "present")]
-    ferrumgate: bool,
-    #[serde(deserialize_with = "present")]
-    portforward: bool,
-    #[serde(deserialize_with = "present")]
-    protoroute: bool,
-    #[serde(deserialize_with = "present")]
-    webservice: bool,
+/// Validates a generated guarded version, including precondition-less saves
+/// written by earlier versions of the daemon.
+pub fn valid_guarded_id(id: &str) -> bool {
+    (16..=48).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn present<'de, D: Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
-    IgnoredAny::deserialize(value)?;
-    Ok(true)
+#[derive(Default)]
+struct StatusFiles {
+    ferrumgate: bool,
+    portforward: bool,
+    protoroute: bool,
+    webservice: bool,
+    has_other: bool,
+}
+
+impl<'de> Deserialize<'de> for StatusFiles {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(field_identifier, rename_all = "lowercase")]
+        enum Field {
+            Ferrumgate,
+            Portforward,
+            Protoroute,
+            Webservice,
+            #[serde(other)]
+            Unknown,
+        }
+
+        struct FilesVisitor;
+
+        impl<'de> Visitor<'de> for FilesVisitor {
+            type Value = StatusFiles;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("archived configuration files")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut files = StatusFiles::default();
+                while let Some((file, _)) = map.next_entry::<Field, IgnoredAny>()? {
+                    let (name, present) = match file {
+                        Field::Ferrumgate => (SETTINGS, &mut files.ferrumgate),
+                        Field::Portforward => ("portforward", &mut files.portforward),
+                        Field::Protoroute => ("protoroute", &mut files.protoroute),
+                        Field::Webservice => ("webservice", &mut files.webservice),
+                        Field::Unknown => {
+                            files.has_other = true;
+                            continue;
+                        }
+                    };
+                    files.has_other |= name != SETTINGS;
+                    if std::mem::replace(present, true) {
+                        return Err(de::Error::duplicate_field(name));
+                    }
+                }
+                Ok(files)
+            }
+        }
+
+        deserializer.deserialize_map(FilesVisitor)
+    }
 }
 
 /// Reads only bounded, regular pending-state files and skips archived
@@ -889,6 +968,12 @@ mod tests {
         let armed = read_state(dir.path()).expect("guarded registration");
         assert!(armed.wait_restart);
         assert_eq!(
+            read_status(dir.path())?
+                .as_ref()
+                .and_then(PendingStatus::guarded_restart_id),
+            Some(armed.id.as_str())
+        );
+        assert_eq!(
             armed.files[SETTINGS].as_deref().map(str::as_bytes),
             Some(original.as_slice())
         );
@@ -896,8 +981,16 @@ mod tests {
             .resume
             .expect("armed after restart");
         assert!(!running.wait_restart);
+        assert!(
+            read_status(dir.path())?
+                .as_ref()
+                .and_then(PendingStatus::guarded_restart_id)
+                .is_none()
+        );
         assert_eq!(
-            store.rollback_settings_wait_restart(|_| panic!("activated settings must stay"))?,
+            store.rollback_settings_wait_restart(Some(&armed.id), |_| {
+                panic!("activated settings must stay")
+            })?,
             GuardedRollback::Conflict
         );
         let rolled_back = recover(dir.path(), running.deadline)?;
@@ -921,7 +1014,7 @@ mod tests {
         let newer = b"{\"language\":\"zh\"}\n";
         store.write_raw(SETTINGS, newer)?;
         assert_eq!(
-            store.rollback_settings_wait_restart(|_| panic!("a newer file must stay"))?,
+            store.rollback_settings_wait_restart(None, |_| panic!("a newer file must stay"))?,
             GuardedRollback::Conflict
         );
         assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
@@ -929,7 +1022,7 @@ mod tests {
         store.write_raw(SETTINGS, candidate)?;
         assert!(
             store
-                .rollback_settings_wait_restart(|_| bail!("synthetic publication failure"))
+                .rollback_settings_wait_restart(None, |_| bail!("synthetic publication failure"))
                 .is_err()
         );
         assert!(read_state(dir.path()).unwrap().rollback);
@@ -944,7 +1037,7 @@ mod tests {
             "the rollback must remain available for publication retry"
         );
         assert_eq!(
-            store.rollback_settings_wait_restart(|contents| {
+            store.rollback_settings_wait_restart(None, |contents| {
                 assert_eq!(contents.map(str::as_bytes), Some(original.as_slice()));
                 Ok(())
             })?,
@@ -952,7 +1045,7 @@ mod tests {
         );
         assert!(read_state(dir.path()).is_none());
         assert_eq!(
-            store.rollback_settings_wait_restart(|_| panic!("nothing was pending"))?,
+            store.rollback_settings_wait_restart(None, |_| panic!("nothing was pending"))?,
             GuardedRollback::None
         );
         Ok(())
@@ -998,6 +1091,7 @@ mod tests {
         let replacement = b"{ \"language\":\"zh\" }\n";
         let next_proposal = b"{\"language\":\"zh\",\"disabledModules\":[\"ddns\"]}\n";
         store.save_settings_wait_restart(None, proposal, DEFAULT_TIMEOUT)?;
+        let first_id = read_state(dir.path()).expect("first registration").id;
         store.write_raw(SETTINGS, replacement)?;
 
         let state_path = dir.path().join(STATE_FILE);
@@ -1016,6 +1110,18 @@ mod tests {
         );
         let armed = read_state(dir.path()).expect("new registration");
         assert!(armed.wait_restart);
+        assert_ne!(armed.id, first_id);
+        assert_eq!(
+            store.rollback_settings_wait_restart(Some(&first_id), |_| {
+                panic!("an older view must not restore a new registration")
+            })?,
+            GuardedRollback::Conflict
+        );
+        assert_eq!(read_state(dir.path()).as_ref(), Some(&armed));
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(next_proposal.as_slice())
+        );
         assert_eq!(
             armed.files[SETTINGS].as_deref().map(str::as_bytes),
             Some(replacement.as_slice())
