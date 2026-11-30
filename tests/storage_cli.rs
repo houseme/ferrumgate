@@ -763,6 +763,105 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(serde_json::from_slice::<Value>(&cleared)?, expected);
     assert_eq!(store.versions("storage")?.len(), versions + 5);
 
+    const LOCAL_NAME: &str = "/api/storage/mounts/local/name";
+    const NAME: &str = r#"{"name":"  Local backups  "}"#;
+    for (path, token, payload, expected) in [
+        (LOCAL_NAME, None, NAME, StatusCode::UNAUTHORIZED),
+        (
+            LOCAL_NAME,
+            Some(reader.as_str()),
+            NAME,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/storage/mounts/dav/name",
+            Some(writer.as_str()),
+            NAME,
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            LOCAL_NAME,
+            Some(writer.as_str()),
+            r#"{"name":"   "}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            LOCAL_NAME,
+            Some(writer.as_str()),
+            r#"{"name":"new\nline"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            LOCAL_NAME,
+            Some(writer.as_str()),
+            r#"{"name":"Backup storage","path":"/"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            request(admin, Method::PUT, path, token, None, Some(payload))
+                .await?
+                .0,
+            expected
+        );
+    }
+    for (name, status) in [
+        ("界".repeat(43), StatusCode::BAD_REQUEST),
+        ("a".repeat(4096), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let payload = json!({"name": name}).to_string();
+        assert_eq!(
+            request(
+                admin,
+                Method::PUT,
+                LOCAL_NAME,
+                Some(&writer),
+                None,
+                Some(&payload)
+            )
+            .await?
+            .0,
+            status
+        );
+    }
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(cleared.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 5);
+
+    let (status, headers, body) = request(
+        admin,
+        Method::PUT,
+        LOCAL_NAME,
+        Some(&writer),
+        None,
+        Some(NAME),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    let renamed = store.load_raw("storage")?.context("staged mount name")?;
+    expected["mounts"][0]["name"] = json!("Local backups");
+    assert_eq!(serde_json::from_slice::<Value>(&renamed)?, expected);
+    let (status, headers, _) = request(
+        admin,
+        Method::PUT,
+        LOCAL_NAME,
+        Some(&writer),
+        None,
+        Some(NAME),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(renamed.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 6);
+
     let (_, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
     assert_eq!(serde_json::from_slice::<Value>(&data)?, inventory);
 
@@ -785,13 +884,11 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
             .context("reloaded writable mount")?
             .enable
     );
-    assert_eq!(
-        reloaded
-            .manager()
-            .get_mount("local")
-            .context("reloaded local mount")?
-            .remark,
-        "Backup clients"
-    );
+    let local = reloaded
+        .manager()
+        .get_mount("local")
+        .context("reloaded local mount")?;
+    assert_eq!(local.name, "Local backups");
+    assert_eq!(local.remark, "Backup clients");
     Ok(())
 }

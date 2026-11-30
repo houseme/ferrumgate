@@ -314,17 +314,42 @@ impl StorageManager {
             ));
         }
 
+        self.stage_local_mount_text(key, "remark", trimmed, |mount| &mut mount.remark)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn stage_local_mount_name(&self, key: &str, name: &str) -> Result<bool, ApiError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > crate::limits::MAX_NAME_LEN
+            || name.chars().any(char::is_control)
+        {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid mount name"));
+        }
+
+        self.stage_local_mount_text(key, "name", trimmed, |mount| &mut mount.name)
+    }
+
+    #[cfg(unix)]
+    fn stage_local_mount_text(
+        &self,
+        key: &str,
+        field: &str,
+        value: &str,
+        select: impl FnOnce(&mut Mount) -> &mut String,
+    ) -> Result<bool, ApiError> {
         self.edit_saved_mounts(|entries, candidate| {
             let (index, mount) = local_saved_mount(&mut candidate.mounts, key)?;
-            if mount.remark == trimmed {
+            let previous = select(mount);
+            if previous.as_str() == value {
                 return Ok((false, false));
             }
-            mount.remark = trimmed.to_owned();
+            *previous = value.to_owned();
             entries
                 .get_mut(index)
                 .and_then(Value::as_object_mut)
                 .ok_or_else(invalid_saved_config)?
-                .insert("remark".to_owned(), Value::String(mount.remark.clone()));
+                .insert(field.to_owned(), Value::String(previous.clone()));
             Ok((true, true))
         })
     }

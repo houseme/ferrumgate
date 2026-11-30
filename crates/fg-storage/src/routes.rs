@@ -76,6 +76,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let enable_budget = stage_budget.clone();
         let remark = manager.clone();
         let remark_budget = stage_budget.clone();
+        let name = manager.clone();
+        let name_budget = stage_budget.clone();
         let metadata = manager.clone();
         let stat_budget = budget.clone();
         let mount_test = manager.clone();
@@ -112,6 +114,18 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 move |Path(key): Path<String>, ApiJson(request): ApiJson<LocalMountRemark>| async move {
                     managed_edit_local_mount(remark, remark_budget, key, move |manager, key| {
                         manager.stage_local_mount_remark(key, &request.remark)
+                    })
+                    .await
+                },
+            )
+            .upload_route(
+                Method::PUT,
+                "/api/storage/mounts/{key}/name",
+                "Stage the display name of a local storage mount",
+                4096,
+                move |Path(key): Path<String>, ApiJson(request): ApiJson<LocalMountName>| async move {
+                    managed_edit_local_mount(name, name_budget, key, move |manager, key| {
+                        manager.stage_local_mount_name(key, &request.name)
                     })
                     .await
                 },
@@ -217,6 +231,13 @@ struct LocalMountDraft {
 #[serde(deny_unknown_fields)]
 struct LocalMountRemark {
     remark: String,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalMountName {
+    name: String,
 }
 
 #[cfg(unix)]
