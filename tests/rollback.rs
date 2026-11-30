@@ -287,3 +287,241 @@ async fn check_pending_save_on_start(wait_restart: bool) -> Result<()> {
     let _ = tokio::time::timeout(DEADLINE, child.wait()).await?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection() -> Result<()> {
+    use std::{
+        net::SocketAddr,
+        time::{Instant, SystemTime},
+    };
+
+    use anyhow::Context as _;
+    use fg_auth::{
+        AccountManager,
+        token::{TokenInput, TokenManager},
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use hyper::{StatusCode, header};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpStream, UnixStream},
+        time::timeout,
+    };
+    use tokio_tungstenite::{
+        client_async,
+        tungstenite::{Error, Message, client::IntoClientRequest},
+    };
+
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    store.save("ferrumgate", &json!({"language":"en"}))?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Initial-confirm$Fixture123"))?;
+    accounts.change_credentials(
+        "Initial-confirm$Fixture123",
+        "operator",
+        "Live-confirm$Fixture123",
+    )?;
+    let admin_session = accounts
+        .login("operator", "Live-confirm$Fixture123")?
+        .context("administrator session")?;
+    accounts.add_readonly_user(&admin_session.token, "viewer", "Read-confirm$Fixture123")?;
+    let readonly_session = accounts
+        .login("viewer", "Read-confirm$Fixture123")?
+        .context("readonly session")?;
+    drop(accounts);
+    let admin_cookie = format!("gately_token={}", admin_session.token);
+    let readonly_cookie = format!("gately_token={}", readonly_session.token);
+    let session_bearer = format!("Bearer {}", admin_session.token);
+    let tokens = TokenManager::open(store, ["status".into()], Instant::now())?;
+    let (_, api_token) = tokens.create(
+        TokenInput {
+            name: "confirm-test".into(),
+            scopes: vec!["*".into()],
+            expires_at: None,
+            disabled: false,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
+    let api_bearer = format!("Bearer {api_token}");
+    drop(tokens);
+
+    let gateway_dir = tempfile::tempdir()?;
+    let gateway = gateway_dir.path().join("admin.sock");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(directory.path())
+        .args(["--admin-listen", "127.0.0.1:0", "--gateway-socket"])
+        .arg(&gateway)
+        .args(["--gateway-prefix", "/ui"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
+        .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+        .env("FERRUMGATE_LOG_LEVEL", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stderr = child.stderr.take().context("management startup log")?;
+    let mut lines = BufReader::new(stderr).lines();
+    let address = timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("management ready") {
+                return Ok::<_, anyhow::Error>(
+                    line.split_whitespace()
+                        .find_map(|part| part.strip_prefix("listen="))
+                        .context("management address")?
+                        .parse::<SocketAddr>()?,
+                );
+            }
+        }
+        anyhow::bail!("management listener did not start")
+    })
+    .await??;
+    let origin = format!("http://{address}");
+    let different_scheme = format!("https://{address}");
+    let url = format!("ws://{address}/api/system/confirm/connect");
+    let request = |origin: Option<&str>, cookie: Option<&str>, authorization: Option<&str>| {
+        let mut request = url.as_str().into_client_request()?;
+        if let Some(origin) = origin {
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, origin.parse()?);
+        }
+        if let Some(cookie) = cookie {
+            request
+                .headers_mut()
+                .insert(header::COOKIE, cookie.parse()?);
+        }
+        if let Some(authorization) = authorization {
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, authorization.parse()?);
+        }
+        Ok::<_, anyhow::Error>(request)
+    };
+    timeout(DEADLINE, async {
+        let mut reused = TcpStream::connect(address).await?;
+        reused
+            .write_all(
+                format!(
+                    "HEAD /api/status HTTP/1.1\r\nHost: {address}\r\nCookie: {admin_cookie}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        {
+            let mut response = BufReader::new(&mut reused).lines();
+            assert_eq!(
+                response
+                    .next_line()
+                    .await?
+                    .as_deref()
+                    .and_then(|line| line.split_whitespace().nth(1)),
+                Some("200")
+            );
+            while response
+                .next_line()
+                .await?
+                .is_some_and(|line| !line.is_empty())
+            {}
+        }
+
+        let pending = fg_config::confirm::begin(
+            directory.path(),
+            [("ferrumgate".into(), Some("{\"language\":\"zh\"}\n".into()))]
+                .into_iter()
+                .collect(),
+            fg_config::confirm::DEFAULT_TIMEOUT,
+            SystemTime::now(),
+        )?;
+        for (source, cookie, bearer) in [
+            (None, Some(admin_cookie.as_str()), None),
+            (
+                Some("http://outside.test"),
+                Some(admin_cookie.as_str()),
+                None,
+            ),
+            (
+                Some(different_scheme.as_str()),
+                Some(admin_cookie.as_str()),
+                None,
+            ),
+            (Some(origin.as_str()), Some(readonly_cookie.as_str()), None),
+            (Some(origin.as_str()), None, Some(session_bearer.as_str())),
+            (
+                Some(origin.as_str()),
+                Some(admin_cookie.as_str()),
+                Some(api_bearer.as_str()),
+            ),
+        ] {
+            let Err(Error::Http(response)) = client_async(
+                request(source, cookie, bearer)?,
+                TcpStream::connect(address).await?,
+            )
+            .await
+            else {
+                anyhow::bail!("expected handshake rejection");
+            };
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        for (source, name, value) in [
+            ("http://outside.test", "host", "outside.test"),
+            (origin.as_str(), "x-forwarded-host", "outside.test"),
+            (origin.as_str(), "x-forwarded-for", "127.0.0.1"),
+            (origin.as_str(), "sec-fetch-site", "cross-site"),
+        ] {
+            let mut claim = request(Some(source), Some(&admin_cookie), None)?;
+            claim
+                .headers_mut()
+                .insert(hyper::header::HeaderName::from_static(name), value.parse()?);
+            let Err(Error::Http(response)) =
+                client_async(claim, TcpStream::connect(address).await?).await
+            else {
+                anyhow::bail!("expected {name} handshake rejection");
+            };
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let gateway_url = format!("ws://{address}/ui/api/system/confirm/connect");
+        let mut gateway_request = gateway_url.into_client_request()?;
+        gateway_request
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse()?);
+        gateway_request
+            .headers_mut()
+            .insert(header::COOKIE, admin_cookie.parse()?);
+        gateway_request
+            .headers_mut()
+            .insert("x-real-ip", "127.0.0.1".parse()?);
+        gateway_request
+            .headers_mut()
+            .insert("sec-fetch-site", "same-origin".parse()?);
+        let Err(Error::Http(response)) =
+            client_async(gateway_request, UnixStream::connect(&gateway).await?).await
+        else {
+            anyhow::bail!("expected gateway handshake rejection");
+        };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        for (stream, expected) in [
+            (reused, "applying"),
+            (TcpStream::connect(address).await?, "confirmed"),
+        ] {
+            let (mut websocket, _) =
+                client_async(request(Some(&origin), Some(&admin_cookie), None)?, stream).await?;
+            websocket.send(Message::text("confirm")).await?;
+            let frame = websocket.next().await.context("confirmation response")??;
+            let body: serde_json::Value = serde_json::from_str(frame.to_text()?)?;
+            assert_eq!(body, json!({ "result": expected }));
+            assert_eq!(
+                fg_config::confirm::read_state(directory.path()),
+                (expected == "applying").then(|| pending.clone())
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    child.kill().await?;
+    Ok(())
+}

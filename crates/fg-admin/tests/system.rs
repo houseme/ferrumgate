@@ -62,6 +62,7 @@ fn router_with(
         },
         hold: std::sync::Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse().unwrap(),
+        external_admin_origin: false,
         hops: std::sync::Arc::new(fg_core::access_path::HopRegistry::default()),
         signing_key: std::sync::Arc::new(vec![0u8; 32]),
         accounts: Arc::new(accounts),
@@ -438,6 +439,7 @@ async fn onboarding_scenes_done_and_dismiss_follow_the_validation_rules() -> Res
         onboarding_store: store.clone(),
         hold: std::sync::Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse().unwrap(),
+        external_admin_origin: false,
         hops: std::sync::Arc::new(fg_core::access_path::HopRegistry::default()),
         signing_key: std::sync::Arc::new(vec![0u8; 32]),
         accounts: accounts.clone(),
@@ -581,6 +583,7 @@ async fn confirmation_status_is_bounded_read_only_and_admin_session_only() -> Re
         onboarding_store: store,
         hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse()?,
+        external_admin_origin: false,
         hops: Arc::new(fg_core::access_path::HopRegistry::default()),
         signing_key: Arc::new(vec![0u8; 32]),
         accounts: Arc::new(accounts),
@@ -598,7 +601,10 @@ async fn confirmation_status_is_bounded_read_only_and_admin_session_only() -> Re
     .finish();
     let paths = &admin.document()["paths"];
     assert_eq!(paths[ROUTE]["get"]["x-token-allowed"], false);
-    assert!(paths.get("/api/system/confirm/connect").is_none());
+    assert_eq!(
+        paths["/api/system/confirm/connect"]["get"]["x-token-allowed"],
+        false
+    );
     assert!(paths.get("/api/system/confirm/rollback").is_none());
 
     let (status, body) = get(&admin, ROUTE).await?;
@@ -727,6 +733,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         onboarding_store: store.clone(),
         hold: std::sync::Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse().unwrap(),
+        external_admin_origin: false,
         hops: std::sync::Arc::new(fg_core::access_path::HopRegistry::default()),
         signing_key: std::sync::Arc::new(vec![0u8; 32]),
         accounts: Arc::new(accounts),

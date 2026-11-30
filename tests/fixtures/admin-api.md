@@ -96,6 +96,7 @@
 | GET | `/api/metrics` | Export Prometheus metrics | metrics:read |
 | GET | `/api/system/diagnostics` | Preview the diagnostic files or download a ZIP with preview=0 | !denied |
 | GET | `/api/system/confirm` | Get the pending save confirmation | !denied |
+| GET | `/api/system/confirm/connect` | Confirm the pending change over a fresh management TCP connection | !denied |
 | POST | `/api/system/changeset/begin` | Start a batch change; saves take effect only on apply | !denied |
 | POST | `/api/system/changeset/check` | Test that every enabled listener in the hold can still bind | !denied |
 | POST | `/api/system/changeset/apply` | Apply every held change in save order | !denied |

@@ -280,6 +280,41 @@ fn same_origin(request: &Request) -> bool {
         .is_none_or(|site| matches!(site, Some("same-origin" | "none")))
 }
 
+/// The confirmation socket runs on the direct, cleartext TCP listener.
+/// WebSocket GET requests need their own Origin check before upgrading.
+pub(super) fn confirmation_origin_matches(
+    headers: &HeaderMap,
+    uri: &Uri,
+    listener: std::net::SocketAddr,
+) -> bool {
+    if !listener.ip().is_loopback() || listener.port() == 0 {
+        return false;
+    }
+    // A browser may omit the default cleartext port from Host and Origin.
+    let explicit = listener.to_string();
+    let default_port = explicit.strip_suffix(":80");
+    let matches_listener = |value: &str| value == explicit || default_port == Some(value);
+    let host = single_header(headers, header::HOST)
+        .unwrap_or_else(|| uri.authority().map(|value| value.as_str()));
+    let origin = single_header(headers, header::ORIGIN)
+        .flatten()
+        .and_then(|value| value.parse::<Uri>().ok());
+    host.is_some_and(matches_listener)
+        && uri
+            .authority()
+            .is_none_or(|value| matches_listener(value.as_str()))
+        && origin.is_some_and(|origin| {
+            origin.scheme_str() == Some("http")
+                && origin.path() == "/"
+                && origin.query().is_none()
+                && origin
+                    .authority()
+                    .is_some_and(|value| matches_listener(value.as_str()))
+        })
+        && single_header(headers, header::HeaderName::from_static("sec-fetch-site"))
+            .is_none_or(|site| site == Some("same-origin"))
+}
+
 // The outer option distinguishes absence from a duplicate or malformed value.
 fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<Option<&str>> {
     let all = headers.get_all(name);
@@ -304,6 +339,34 @@ mod tests {
         task::{Context, Poll},
     };
     use tokio::time::{Instant, Sleep, sleep};
+
+    #[test]
+    fn confirmation_origin_uses_the_actual_loopback_authority() {
+        let path = Uri::from_static("/api/system/confirm/connect");
+        for (listener, host, origin, expected) in [
+            ("127.0.0.1:80", "127.0.0.1:80", "http://127.0.0.1", true),
+            ("[::1]:80", "[::1]", "http://[::1]:80", true),
+            ("[::1]:8080", "[::1]:8080", "http://[::1]:8080", true),
+            (
+                "127.0.0.1:8080",
+                "localhost:8080",
+                "http://localhost:8080",
+                false,
+            ),
+            ("127.0.0.1:8080", "127.0.0.1", "http://127.0.0.1", false),
+            ("0.0.0.0:8080", "0.0.0.0:8080", "http://0.0.0.0:8080", false),
+            ("127.0.0.1:0", "127.0.0.1:0", "http://127.0.0.1:0", false),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            headers.insert(header::ORIGIN, origin.parse().unwrap());
+            assert_eq!(
+                confirmation_origin_matches(&headers, &path, listener.parse().unwrap()),
+                expected,
+                "{listener} {host} {origin}"
+            );
+        }
+    }
 
     struct Drip {
         timer: Pin<Box<Sleep>>,

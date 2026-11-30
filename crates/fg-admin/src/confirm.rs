@@ -1,9 +1,10 @@
-//! Save-confirmation endpoints: status, WebSocket confirmation and manual
-//! rollback, all admin-session only. The state machine lives in
+//! Save-confirmation status and WebSocket confirmation, both admin-session
+//! only. The state machine lives in
 //! `fg_config::confirm`; this module wires it to HTTP.
 
 use std::{
     collections::BTreeMap,
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -11,7 +12,7 @@ use std::{
 use axum::{
     Extension, Json,
     extract::{WebSocketUpgrade, ws::Message},
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -21,8 +22,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::{
     ApiError, ApiRouter, RouteModels,
     access::listener::TcpAcceptedAt,
-    http::run_blocking,
-    login::{COOKIE_NAME, cookie, session_token},
+    http::{confirmation_origin_matches, run_blocking},
+    login::{COOKIE_NAME, cookie},
 };
 use fg_auth::{AccountManager, Role};
 use fg_config::{ConfigStore, confirm as confirm_state};
@@ -56,7 +57,7 @@ pub struct ConfirmView {
 
 /// Mounts the read-only lifecycle view. Authentication and authorization
 /// follow the management router's existing administrator-session policy.
-pub(super) fn mount_status(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
+fn mount_status(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(1));
     router.modeled_route(
         Method::GET,
@@ -92,86 +93,75 @@ pub(super) fn mount_status(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRou
     )
 }
 
-/// Prototype for the confirmation workflow. Production only mounts
-/// `mount_status` until registration and rollback share its guarantees.
-#[allow(dead_code)]
-pub(super) fn mount(router: ApiRouter, state: ConfirmState) -> ApiRouter {
-    let socket_state = state.clone();
+/// Mounts status and confirmation of the pending state observed at upgrade.
+pub(super) fn mount(
+    router: ApiRouter,
+    state: ConfirmState,
+    listener: SocketAddr,
+    external_admin_origin: bool,
+) -> ApiRouter {
     let socket_workers = Arc::new(Semaphore::new(1));
-    let store = state.store.clone();
-    let rollback_state = state;
-    mount_status(router, store)
-        .route(
-            Method::GET,
-            "/api/system/confirm/connect",
-            "Confirm the pending change over a fresh connection",
+    mount_status(router, state.store.clone()).route(
+        Method::GET,
+        "/api/system/confirm/connect",
+        "Confirm the pending change over a fresh management TCP connection",
+        move |accepted: Option<Extension<TcpAcceptedAt>>,
+              source: Option<Extension<fg_net::ClientAddr>>,
+              uri: Uri,
+              headers: HeaderMap,
+              upgrade: WebSocketUpgrade| async move {
+            if crate::demo::enabled() {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, crate::demo::MESSAGE));
+            }
+            let accepted = accepted
+                .map(|Extension(accepted)| accepted)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::FORBIDDEN,
+                        "fresh management TCP connection required",
+                    )
+                })?;
+            let forwarded = [
+                "forwarded",
+                "x-forwarded-for",
+                "x-forwarded-host",
+                "x-forwarded-port",
+                "x-forwarded-prefix",
+                "x-forwarded-proto",
+                "x-real-ip",
+            ];
+            if external_admin_origin
+                || source.is_some_and(|Extension(source)| source.verified)
+                || forwarded.iter().any(|name| headers.contains_key(*name))
+                || !confirmation_origin_matches(&headers, &uri, listener)
             {
-                let state = socket_state.clone();
-                move |accepted: Option<Extension<TcpAcceptedAt>>,
-                      headers: HeaderMap,
-                      upgrade: WebSocketUpgrade| async move {
-                    let accepted =
-                        accepted
-                            .map(|Extension(accepted)| accepted)
-                            .ok_or_else(|| {
-                                ApiError::new(
-                                    StatusCode::FORBIDDEN,
-                                    "fresh management TCP connection required",
-                                )
-                            })?;
-                    let session = session_token(&headers)
-                        .filter(|token| writable_session(&state.accounts, token))
-                        .ok_or_else(|| {
-                            ApiError::new(StatusCode::FORBIDDEN, "administrator session required")
-                        })?
-                        .to_owned();
-                    let permit = socket_workers.try_acquire_owned().map_err(|_| {
-                        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation busy")
-                    })?;
-                    Ok::<_, ApiError>(upgrade.max_message_size(32).max_frame_size(32).on_upgrade(
-                        move |socket| handle_socket(state, socket, accepted, session, permit),
-                    ))
-                }
-            },
-        )
-        .modeled_route(
-            Method::POST,
-            "/api/system/confirm/rollback",
-            "Roll back the pending change",
-            RouteModels::default().response::<ConfirmView>(),
-            move || {
-                let state = rollback_state.clone();
-                async move {
-                    let store = state.store.clone();
-                    tokio::task::spawn_blocking(move || {
-                        confirm_state::request_rollback(store.dir(), Vec::new()).map_err(
-                            |_: anyhow::Error| {
-                                ApiError::new(StatusCode::CONFLICT, "没有待确认的变更")
-                            },
-                        )
-                    })
-                    .await
-                    .map_err(|_| ApiError::internal())??;
-                    Ok::<_, ApiError>(Json(status(&state)))
-                }
-            },
-        )
-}
-
-fn status(state: &ConfirmState) -> ConfirmView {
-    confirm_state::read_state(state.store.dir()).map_or_else(inactive_view, |pending| {
-        let mut view = status_view(
-            pending.deadline,
-            SystemTime::now(),
-            pending.rollback,
-            pending.hold,
-            pending.wait_restart,
-            pending.files.into_keys().collect(),
-        );
-        view.id = pending.id;
-        view.errors = (!pending.errors.is_empty()).then_some(pending.errors);
-        view
-    })
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "same-origin loopback management WebSocket required",
+                ));
+            }
+            let session = cookie(&headers, COOKIE_NAME)
+                .filter(|token| {
+                    !headers.contains_key(header::AUTHORIZATION)
+                        && writable_session(&state.accounts, token)
+                })
+                .ok_or_else(|| {
+                    ApiError::new(StatusCode::FORBIDDEN, "administrator session required")
+                })?
+                .to_owned();
+            let permit = socket_workers
+                .try_acquire_owned()
+                .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation busy"))?;
+            Ok::<_, ApiError>(
+                upgrade
+                    .max_message_size(32)
+                    .max_frame_size(32)
+                    .on_upgrade(move |socket| {
+                        handle_socket(state, socket, accepted, session, permit)
+                    }),
+            )
+        },
+    )
 }
 
 fn status_view(
