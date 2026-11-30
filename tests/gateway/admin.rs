@@ -1282,6 +1282,9 @@ async fn notification_module_protects_channels_and_delivers_to_a_loopback_receiv
         &json!({"channels":[{
             "key":"012345abcdef", "name":"loopback", "enable":true, "kind":"webhook",
             "proxy":"direct", "config":{"url":format!("http://{}/fixture-delivery", origin.addr)}
+        },{
+            "key":"654321fedcba", "name":"disabled", "enable":false, "kind":"webhook",
+            "proxy":"direct", "config":{"url":format!(" http://{}/fixture-disabled ", origin.addr)}
         }], "rules":[{
             "key":"fedcba543210", "name":"upstream health", "enable":false,
             "events":["upstream.down"], "channels":["012345abcdef"]
@@ -1402,6 +1405,151 @@ async fn notification_module_protects_channels_and_delivers_to_a_loopback_receiv
         );
     }
     assert_eq!(store.versions("notify")?.len(), 4);
+
+    let metadata = r#"{"name":" On-call ","remark":" active "}"#;
+    for (identity, body, expected) in [
+        (&reader, metadata, StatusCode::FORBIDDEN),
+        (
+            &writer,
+            r#"{"name":"On-call","remark":"","enable":false}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (&writer, metadata, StatusCode::OK),
+        (&writer, metadata, StatusCode::OK),
+    ] {
+        let mut edit = request(
+            Method::PUT,
+            "/api/notify/channels/012345abcdef/metadata",
+            "localhost",
+            full(body),
+        );
+        edit.headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {identity}").parse()?);
+        edit.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse()?);
+        let response = send(&mut client, edit).await?;
+        assert_eq!(response.status(), expected);
+        let bytes = response.into_body().collect().await?.to_bytes();
+        if expected == StatusCode::OK {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes)?,
+                json!({"name":"On-call","remark":"active"})
+            );
+        }
+    }
+    assert_eq!(store.versions("notify")?.len(), 5);
+    let fg_config::Loaded::Found(persisted) = store.load::<fg_notify::FileConfig>("notify")? else {
+        anyhow::bail!("notification channels missing after metadata edit");
+    };
+    assert_eq!(persisted.channels[0].name, "On-call");
+    assert_eq!(persisted.channels[0].remark, "active");
+    assert!(persisted.channels[0].enable);
+    assert_eq!(
+        persisted.channels[0].config.url,
+        format!("http://{}/fixture-delivery", origin.addr)
+    );
+
+    for (identity, body, expected) in [
+        (
+            &reader,
+            r#"{"keys":["012345abcdef"],"group":"Ops"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            &writer,
+            r#"{"keys":["012345abcdef","missing"],"group":"Ops"}"#,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            &writer,
+            r#"{"keys":["012345abcdef"],"group":" Ops "}"#,
+            StatusCode::OK,
+        ),
+    ] {
+        let mut grouping = request(
+            Method::PUT,
+            "/api/notify/channels-group",
+            "localhost",
+            full(body),
+        );
+        grouping
+            .headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {identity}").parse()?);
+        grouping
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse()?);
+        let response = send(&mut client, grouping).await?;
+        assert_eq!(response.status(), expected);
+        let bytes = response.into_body().collect().await?.to_bytes();
+        if expected == StatusCode::OK {
+            assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"ok":true}));
+        }
+        let fg_config::Loaded::Found(after) = store.load::<fg_notify::FileConfig>("notify")? else {
+            anyhow::bail!("missing config after channel grouping");
+        };
+        let mut expected_config = persisted.clone();
+        if expected == StatusCode::OK {
+            expected_config.channels[0].group = "Ops".to_owned();
+        }
+        assert_eq!(after, expected_config);
+    }
+    assert_eq!(store.versions("notify")?.len(), 6);
+
+    let pre_order = store.load_raw("notify")?;
+    let fg_config::Loaded::Found(mut reordered) = store.load::<fg_notify::FileConfig>("notify")?
+    else {
+        anyhow::bail!("missing config before channel ordering");
+    };
+    reordered.channels.swap(0, 1);
+    let order = r#"{"keys":["654321fedcba","012345abcdef"]}"#;
+    for (identity, body, expected) in [
+        (&reader, order, StatusCode::FORBIDDEN),
+        (
+            &writer,
+            r#"{"keys":["012345abcdef"]}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (&writer, order, StatusCode::OK),
+        (&writer, order, StatusCode::OK),
+    ] {
+        let mut reorder = request(
+            Method::PUT,
+            "/api/notify/channels-order",
+            "localhost",
+            full(body),
+        );
+        reorder
+            .headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {identity}").parse()?);
+        reorder
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse()?);
+        let response = send(&mut client, reorder).await?;
+        assert_eq!(response.status(), expected);
+        let bytes = response.into_body().collect().await?.to_bytes();
+        if expected == StatusCode::OK {
+            assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"ok":true}));
+            let fg_config::Loaded::Found(after) = store.load::<fg_notify::FileConfig>("notify")?
+            else {
+                anyhow::bail!("missing config after channel ordering");
+            };
+            assert_eq!(after, reordered);
+            assert_eq!(store.versions("notify")?.len(), 7);
+        } else {
+            assert_eq!(store.load_raw("notify")?, pre_order);
+            assert_eq!(store.versions("notify")?.len(), 6);
+        }
+    }
+
+    let mut list = request(Method::GET, "/api/notify/channels", "localhost", full(""));
+    list.headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {reader}").parse()?);
+    let listed = send(&mut client, list).await?;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let channels: Value = serde_json::from_slice(&listed.into_body().collect().await?.to_bytes())?;
+    assert_eq!(channels[0]["key"], "654321fedcba");
+    assert_eq!(channels[0]["config"]["url"], "********");
+    assert_eq!(channels[1]["key"], "012345abcdef");
 
     backend_healthy.store(false, Ordering::Relaxed);
     let transition = timeout(DEADLINE, received.recv())

@@ -21,6 +21,7 @@
 //! | DELETE | `/api/notify/channels/{key}` | — | `{"removed":1}` (backlog dropped too) |
 //! | POST | `/api/notify/channels/{key}/copy` | `Channel` | created `Channel` (fresh key, secrets filled from the source) |
 //! | PUT | `/api/notify/channels/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
+//! | PUT | `/api/notify/channels/{key}/metadata` (managed API) | `{"name":string,"remark":string}` | trimmed name and remark |
 //! | GET | `/api/notify/channels/{key}/secrets` | — | `{"config.<field>": value, …}` unmasked |
 //! | POST | `/api/notify/channels/{key}/test` | — | `{"ok":true}` or `500 {"error":…}`; single send, no retry/pending |
 //! | GET | `/api/notify/rules` | — | `[Rule]` (normalized) |
@@ -267,7 +268,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
         )
 }
 
-/// Exposes channel activation, settings, rules, diagnostics and test deliveries.
+/// Exposes channel management, settings, rules, diagnostics and test deliveries.
 pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let (channels, rules) = (state.clone(), state.clone());
     let (history, pending) = (state.clone(), state.clone());
@@ -293,11 +294,41 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
         )
         .route(
             Method::PUT,
+            "/api/notify/channels/{key}/metadata",
+            "Replace notification channel display metadata",
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>,
+                      ApiJson(metadata): ApiJson<ChannelMetadata>| {
+                    channel_metadata(state, path, metadata)
+                }
+            },
+        )
+        .route(
+            Method::PUT,
             "/api/notify/channels-enable",
             "Set notification channels enabled state",
             {
                 let state = state.clone();
                 move |body: Bytes| collection_batch_enable(state, body, Which::Channels)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/channels-group",
+            "Set notification channel group",
+            {
+                let state = state.clone();
+                move |body: Bytes| collection_group(state, body, Which::Channels)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/notify/channels-order",
+            "Reorder notification channels",
+            {
+                let state = state.clone();
+                move |body: Bytes| collection_order(state, body, Which::Channels)
             },
         )
         .route(
@@ -753,6 +784,52 @@ async fn managed_channels_view(state: Arc<RoutesState>) -> Response {
         })
         .collect();
     Json(channels).into_response()
+}
+
+async fn channel_metadata(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    metadata: ChannelMetadata,
+) -> Response {
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(error) => return error.into_response(),
+    };
+    let name = metadata.name.trim().to_owned();
+    let remark = metadata.remark.trim().to_owned();
+    if name.is_empty() || name.chars().count() > limits::NAME_MAX_CHARS {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "name must contain 1 to {} characters",
+                limits::NAME_MAX_CHARS
+            ),
+        )
+        .into_response();
+    }
+    if remark.chars().count() > limits::REMARK_MAX_CHARS {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "remark must contain at most {} characters",
+                limits::REMARK_MAX_CHARS
+            ),
+        )
+        .into_response();
+    }
+    match mutate(&state, move |config| {
+        let index = locate(config, Which::Channels, &key)?;
+        let channel = &mut config.channels[index];
+        let changed = channel.name != name || channel.remark != remark;
+        channel.name.clone_from(&name);
+        channel.remark.clone_from(&remark);
+        Ok((Json(json!({ "name": name, "remark": remark })), changed))
+    })
+    .await
+    {
+        Ok(saved) => saved.into_response(),
+        Err(response) => response,
+    }
 }
 
 async fn collection_create(state: Arc<RoutesState>, body: Bytes, which: Which) -> Response {
@@ -1298,6 +1375,13 @@ struct Enable {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ChannelMetadata {
+    name: String,
+    remark: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchEnable {
     keys: Vec<String>,
     enable: bool,
@@ -1400,6 +1484,190 @@ mod tests {
         assert_eq!(reopened.backlog("first"), 0);
         assert_eq!(reopened.backlog("second"), 1);
         assert_eq!(module.dispatcher.history().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn channel_metadata_uses_cas_and_preserves_delivery_configuration() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(dir.path())?;
+        store.save(
+            "notify",
+            &json!({
+                "channels":[{
+                    "key":"first", "name":"Before", "remark":"old", "group":"ops", "enable":true,
+                    "kind":"webhook", "proxy":"direct",
+                    "config":{"url":" http://127.0.0.1:1/fixture ", "method":" post ",
+                              "headers":[" X-Fixture: local-value "]}
+                }],
+                "settings":{"serverName":" Local fixture "}
+            }),
+        )?;
+        let fg_config::Loaded::Found(mut expected) = store.load::<FileConfig>("notify")? else {
+            anyhow::bail!("missing fixture config");
+        };
+        store.enable_history(4, &[]);
+        let module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        let edit = |name: String, remark: String| {
+            channel_metadata(
+                module.state.clone(),
+                Ok(Path("first".into())),
+                ChannelMetadata { name, remark },
+            )
+        };
+        assert_eq!(
+            edit("甲".repeat(limits::NAME_MAX_CHARS + 1), String::new())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(store.versions("notify")?.is_empty());
+
+        for _ in 0..2 {
+            assert_eq!(
+                edit(" After ".into(), " note ".into()).await.status(),
+                StatusCode::OK
+            );
+        }
+        expected.channels[0].name = "After".into();
+        expected.channels[0].remark = "note".into();
+        assert_eq!(store.versions("notify")?.len(), 1);
+        assert!(matches!(
+            store.load::<FileConfig>("notify")?,
+            fg_config::Loaded::Found(found) if found == expected
+        ));
+
+        expected.settings.server_name = "external edit".into();
+        store.save("notify", &expected)?;
+        assert_eq!(
+            edit("Conflict".into(), String::new()).await.status(),
+            StatusCode::CONFLICT
+        );
+        let config = module.config();
+        assert_eq!(config.read().await.channels[0].name, "After");
+        assert_eq!(store.versions("notify")?.len(), 2);
+        assert!(matches!(
+            store.load::<FileConfig>("notify")?,
+            fg_config::Loaded::Found(found) if found == expected
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn channel_grouping_validates_every_key_before_saving() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(dir.path())?;
+        store.save(
+            "notify",
+            &json!({
+                "channels":[
+                    {"key":"first","name":" First ","group":"old-a","enable":true,"kind":"webhook",
+                     "config":{"url":" http://127.0.0.1:1/first ","headers":[" X-Fixture: one "]}},
+                    {"key":"second","name":"Second","group":"old-b","enable":false,"kind":"webhook",
+                     "config":{"url":"http://127.0.0.1:1/second"}},
+                    {"key":"untouched","name":"Untouched","group":" other ","enable":true,"kind":"webhook",
+                     "config":{"url":"http://127.0.0.1:1/other"}}
+                ]
+            }),
+        )?;
+        let fg_config::Loaded::Found(mut expected) = store.load::<FileConfig>("notify")? else {
+            anyhow::bail!("missing fixture config");
+        };
+        let original = store.load_raw("notify")?;
+        store.enable_history(4, &[]);
+        let module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        let group = |body| collection_group(module.state.clone(), body, Which::Channels);
+        let live = module.config();
+        assert_eq!(
+            group(Bytes::from_static(
+                br#"{"keys":["first","missing","second"],"group":"new"}"#
+            ))
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(store.load_raw("notify")?, original);
+        assert!(store.versions("notify")?.is_empty());
+        assert_eq!(live.read().await.channels[0].group, "old-a");
+        assert_eq!(live.read().await.channels[1].group, "old-b");
+
+        let body = Bytes::from_static(br#"{"keys":["first","second"],"group":" new "}"#);
+        assert_eq!(group(body.clone()).await.status(), StatusCode::OK);
+        assert_eq!(group(body).await.status(), StatusCode::OK);
+        for channel in &mut expected.channels[..2] {
+            channel.group = "new".into();
+        }
+        assert!(matches!(
+            store.load::<FileConfig>("notify")?,
+            fg_config::Loaded::Found(found) if found == expected
+        ));
+        assert_eq!(*live.read().await, normalize(expected));
+        assert_eq!(store.versions("notify")?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn channel_order_preserves_stored_delivery_configuration() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(dir.path())?;
+        store.save(
+            "notify",
+            &json!({
+                "channels":[
+                    {"key":"first","name":" First ","enable":true,"kind":"webhook",
+                     "config":{"url":" http://127.0.0.1:1/first ","method":" post ",
+                               "headers":[" X-Fixture: one "]}},
+                    {"key":"second","name":"Second","enable":false,"kind":"webhook",
+                     "config":{"url":"http://127.0.0.1:1/second"}}
+                ]
+            }),
+        )?;
+        let fg_config::Loaded::Found(mut expected) = store.load::<FileConfig>("notify")? else {
+            anyhow::bail!("missing fixture config");
+        };
+        let original = store.load_raw("notify")?;
+        store.enable_history(4, &[]);
+        let module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        let order = |body| collection_order(module.state.clone(), body, Which::Channels);
+        for invalid in [
+            br#"{"keys":["first"]}"#.as_slice(),
+            br#"{"keys":["first","first"]}"#,
+            br#"{"keys":["first","unknown"]}"#,
+        ] {
+            assert_eq!(
+                order(Bytes::from_static(invalid)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+            assert_eq!(store.load_raw("notify")?, original);
+            assert!(store.versions("notify")?.is_empty());
+        }
+
+        let permuted = Bytes::from_static(br#"{"keys":["second","first"]}"#);
+        assert_eq!(order(permuted.clone()).await.status(), StatusCode::OK);
+        assert_eq!(order(permuted).await.status(), StatusCode::OK);
+        expected.channels.swap(0, 1);
+        assert_eq!(store.versions("notify")?.len(), 1);
+        assert!(matches!(
+            store.load::<FileConfig>("notify")?,
+            fg_config::Loaded::Found(found) if found == expected
+        ));
+        assert_eq!(*module.config().read().await, normalize(expected));
         Ok(())
     }
 

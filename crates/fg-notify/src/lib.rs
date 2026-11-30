@@ -904,24 +904,60 @@ impl Module {
             }
             let mut disk = disk;
             if candidate.channels != current.channels {
-                // An activation edit leaves other stored fields untouched,
+                // Activation and display edits leave other stored fields untouched,
                 // including their original spelling and defaults.
-                let enable_only =
+                let limited_edit =
                     current.channels.len() == candidate.channels.len()
                         && current.channels.iter().zip(&candidate.channels).all(
                             |(before, after)| {
                                 if before == after {
                                     return true;
                                 }
-                                let mut enabled = before.clone();
-                                enabled.enable = after.enable;
-                                &enabled == after
+                                let mut updated = before.clone();
+                                updated.enable = after.enable;
+                                updated.name.clone_from(&after.name);
+                                updated.remark.clone_from(&after.remark);
+                                updated.group.clone_from(&after.group);
+                                &updated == after
                             },
                         );
-                if enable_only {
-                    for (saved, candidate) in disk.channels.iter_mut().zip(&candidate.channels) {
-                        saved.enable = candidate.enable;
+                if limited_edit {
+                    for (saved, (before, after)) in disk
+                        .channels
+                        .iter_mut()
+                        .zip(current.channels.iter().zip(&candidate.channels))
+                    {
+                        if before.enable != after.enable {
+                            saved.enable = after.enable;
+                        }
+                        if before.name != after.name {
+                            saved.name.clone_from(&after.name);
+                        }
+                        if before.remark != after.remark {
+                            saved.remark.clone_from(&after.remark);
+                        }
+                        if before.group != after.group {
+                            saved.group.clone_from(&after.group);
+                        }
                     }
+                } else if candidate.channels.len() == current.channels.len() {
+                    // A pure permutation moves original stored channel values
+                    // so sorting never canonicalizes delivery settings.
+                    let mut stored: BTreeMap<_, _> = current
+                        .channels
+                        .iter()
+                        .zip(std::mem::take(&mut disk.channels))
+                        .map(|(before, saved)| (before.key.as_str(), (before, saved)))
+                        .collect();
+                    let reordered = candidate
+                        .channels
+                        .iter()
+                        .map(|after| {
+                            let (before, saved) = stored.remove(after.key.as_str())?;
+                            (before == after).then_some(saved)
+                        })
+                        .collect::<Option<Vec<_>>>();
+                    disk.channels = reordered.unwrap_or_else(|| candidate.channels.clone());
                 } else {
                     disk.channels.clone_from(&candidate.channels);
                 }
