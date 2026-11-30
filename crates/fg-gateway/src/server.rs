@@ -77,7 +77,11 @@ impl WebObservations {
     pub fn stats(&self, uri: axum::http::Uri) -> axum::response::Response {
         let current = self.0.load();
         match current.proxy.observations() {
-            Some(hub) => crate::web::obs::routes::handle_stats(hub, uri),
+            Some(hub) => crate::web::obs::routes::handle_passive_stats(
+                hub,
+                current.proxy.observation_routes(),
+                uri,
+            ),
             None => axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND),
         }
     }

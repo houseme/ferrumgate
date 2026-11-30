@@ -12,6 +12,7 @@ pub(super) fn site_reader(observations: WebObservations) -> SiteStatsReader {
             .into_iter()
             .map(|site| SiteSnapshot {
                 name: site.key,
+                active: Some(site.active),
                 qps: site.qps,
                 err5xx: site.err5xx,
                 latency_p95: site.latency_p95,

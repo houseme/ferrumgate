@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     pin::Pin,
     sync::{Arc, OnceLock},
@@ -71,8 +72,29 @@ pub(crate) struct ResponseBody {
     observation: Option<ResponseBytes>,
 }
 
+struct ActiveSite(Arc<SiteObs>);
+
+impl ActiveSite {
+    fn new(site: &Arc<SiteObs>) -> Self {
+        site.topo.inc_active();
+        Self(Arc::clone(site))
+    }
+}
+
+impl Drop for ActiveSite {
+    fn drop(&mut self) {
+        self.0.topo.dec_active();
+    }
+}
+
+struct ObservedRequest<'a> {
+    route: &'a config::Route,
+    started: Instant,
+    active: Option<ActiveSite>,
+}
+
 struct ResponseBytes {
-    site: Arc<SiteObs>,
+    active: ActiveSite,
     minute: i64,
     bytes: u64,
 }
@@ -80,11 +102,13 @@ struct ResponseBytes {
 impl Drop for ResponseBytes {
     fn drop(&mut self) {
         if self.bytes != 0 {
-            self.site
+            self.active
+                .0
                 .cum_response_bytes
                 .fetch_add(self.bytes, std::sync::atomic::Ordering::Relaxed);
         }
-        self.site
+        self.active
+            .0
             .minute_ring
             .add_response_bytes(self.minute, self.bytes);
     }
@@ -130,26 +154,17 @@ const MAX_REPLAY_BYTES: usize = 256 * 1024;
 // add more concurrent password work.
 static PASSWORD_WORKERS: Semaphore = Semaphore::const_new(16);
 
-pub(crate) struct Proxy {
-    routes: Routes,
-    authenticator: Arc<Authenticator>,
+pub(crate) struct UpstreamClients {
     client: Client<HttpsConnector<HttpConnector>, RequestBody>,
     upgrade_client: Client<HttpsConnector<HttpConnector>, RequestBody>,
     h2c_client: Client<HttpConnector, RequestBody>,
-    response_header_timeout: Duration,
-    /// WP-26: the process-wide ban table and the subscription-list
-    /// registry the access decision chain queries. Empty by default
-    /// (the TOML path has no ban table yet); `with_access_state` wires
-    /// the real ones for directory-mode sites.
-    ban_table: Option<Arc<fg_net::banlist::BanTable>>,
-    list_registry: Arc<fg_net::ip_list::Registry>,
 }
 
-impl Proxy {
-    pub fn new(routes: Routes, settings: &Settings, tls: rustls::ClientConfig) -> Self {
+impl UpstreamClients {
+    fn new(connect_timeout: Duration, tls: &rustls::ClientConfig) -> Self {
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
-        connector.set_connect_timeout(Some(milliseconds(settings.connect_timeout_ms)));
+        connector.set_connect_timeout(Some(connect_timeout));
         connector.set_nodelay(true);
         let http1 = HttpsConnectorBuilder::new()
             .with_tls_config(tls.clone())
@@ -157,7 +172,7 @@ impl Proxy {
             .enable_http1()
             .wrap_connector(connector.clone());
         let negotiated = HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
+            .with_tls_config(tls.clone())
             .https_or_http()
             .enable_http1()
             .enable_http2()
@@ -176,6 +191,48 @@ impl Proxy {
             .http2_max_send_buf_size(64 * 1024);
 
         Self {
+            client: builder.build(negotiated),
+            upgrade_client: builder.build(http1),
+            h2c_client: builder.http2_only(true).build(connector),
+        }
+    }
+}
+
+pub(crate) struct Proxy {
+    routes: Routes,
+    authenticator: Arc<Authenticator>,
+    clients: UpstreamClients,
+    response_header_timeout: Duration,
+    /// WP-26: the process-wide ban table and the subscription-list
+    /// registry the decision chain queries. Empty by default
+    /// (the TOML path has no ban table yet); `with_access_state` wires
+    /// the real ones for directory-mode sites.
+    ban_table: Option<Arc<fg_net::banlist::BanTable>>,
+    list_registry: Arc<fg_net::ip_list::Registry>,
+}
+
+impl Proxy {
+    pub fn new(mut routes: Routes, settings: &Settings, tls: rustls::ClientConfig) -> Self {
+        let connect_timeout = milliseconds(settings.connect_timeout_ms);
+        let clients = UpstreamClients::new(connect_timeout, &tls);
+        let mut overrides = HashMap::new();
+        for route in routes.by_host.values_mut().flatten() {
+            if let RouteAction::Proxy(route) = &mut route.action
+                && let Some(timeout) = route
+                    .options
+                    .connect_timeout
+                    .filter(|&d| d != connect_timeout)
+            {
+                // Compile a pointer into the route so forwarding does not
+                // look up timeouts or construct a client per request.
+                let clients = overrides
+                    .entry(timeout)
+                    .or_insert_with(|| Arc::new(UpstreamClients::new(timeout, &tls)));
+                route.options.upstream_clients = Some(Arc::clone(clients));
+            }
+        }
+
+        Self {
             routes,
             // WP-24: the TOML path carries no auth users — an empty
             // authenticator behind the default options never dispatches,
@@ -185,9 +242,7 @@ impl Proxy {
             authenticator: Arc::new(Authenticator::new(&[], Vec::new())),
             ban_table: None,
             list_registry: Arc::new(fg_net::ip_list::Registry::new()),
-            client: builder.build(negotiated),
-            upgrade_client: builder.build(http1),
-            h2c_client: builder.http2_only(true).build(connector),
+            clients,
             response_header_timeout: milliseconds(settings.response_header_timeout_ms),
         }
     }
@@ -243,9 +298,9 @@ impl Proxy {
     {
         let request = request.map(RequestBody::from);
         let response = if h2c {
-            self.h2c_client.request(request)
+            self.clients.h2c_client.request(request)
         } else {
-            self.client.request(request)
+            self.clients.client.request(request)
         };
         response
             .await
@@ -258,6 +313,10 @@ impl Proxy {
 
     pub(crate) fn observations(&self) -> Option<&Arc<ObsHub>> {
         self.routes.observations.as_ref()
+    }
+
+    pub(crate) fn observation_routes(&self) -> &Routes {
+        &self.routes
     }
 
     pub async fn forward(
@@ -283,22 +342,29 @@ impl Proxy {
             .await;
         let status = response.status();
         response.map(|inner| {
-            let observation = observed.and_then(|(route, started)| {
-                let elapsed = started.elapsed();
-                if let Some(log) = &route.access_log {
-                    log.record(status, elapsed);
-                }
-                let site = route.observation.as_ref()?;
-                let minute = passive::record(site, status.as_u16(), elapsed);
-                (!is_head
-                    && !inner.is_end_stream()
-                    && !matches!(status.as_u16(), 100..=199 | 204 | 304))
-                .then(|| ResponseBytes {
-                    site: Arc::clone(site),
-                    minute,
-                    bytes: 0,
-                })
-            });
+            let observation = observed.and_then(
+                |ObservedRequest {
+                     route,
+                     started,
+                     active,
+                 }| {
+                    let elapsed = started.elapsed();
+                    if let Some(log) = &route.access_log {
+                        log.record(status, elapsed);
+                    }
+                    let active = active?;
+                    let minute = passive::record(&active.0, status.as_u16(), elapsed);
+                    // A completed HTTP handshake is not an active upgraded tunnel.
+                    (!is_head
+                        && !inner.is_end_stream()
+                        && !matches!(status.as_u16(), 100..=199 | 204 | 304))
+                    .then(move || ResponseBytes {
+                        active,
+                        minute,
+                        bytes: 0,
+                    })
+                },
+            );
             ResponseBody { inner, observation }
         })
     }
@@ -309,7 +375,7 @@ impl Proxy {
         peer: SocketAddr,
         tls_identity: Option<&ConnectionIdentity>,
         tunnel: Option<&OnceLock<Tunnel>>,
-        observed: Option<&mut Option<(&'a config::Route, Instant)>>,
+        observed: Option<&mut Option<ObservedRequest<'a>>>,
     ) -> Reply {
         let downstream_version = request.version();
         let downstream_h2 = downstream_version == Version::HTTP_2;
@@ -388,7 +454,11 @@ impl Proxy {
             if let Some(slot) = observed
                 && (route.observation.is_some() || route.access_log.is_some())
             {
-                *slot = Some((route, Instant::now()));
+                *slot = Some(ObservedRequest {
+                    route,
+                    started: Instant::now(),
+                    active: route.observation.as_ref().map(ActiveSite::new),
+                });
             }
             if let Some(limiter) = &route.limiter
                 && limiter
@@ -882,6 +952,11 @@ impl Proxy {
             .response_header_timeout
             .unwrap_or(self.response_header_timeout);
         let active = route.health.is_some();
+        let clients = route
+            .options
+            .upstream_clients
+            .as_deref()
+            .unwrap_or(&self.clients);
         let mut outcome = None;
         for (index, &backend) in attempts.iter().enumerate() {
             let upstream_path = if backend.base_path.is_empty() {
@@ -894,7 +969,7 @@ impl Proxy {
                 };
                 path
             };
-            pool.enter(backend);
+            let attempt = backend.enter();
             let mut parts = template.clone();
             // `use_target_host` keeps the legacy backend address as
             // `Host`, so it follows the attempt; otherwise the visitor's
@@ -910,14 +985,14 @@ impl Proxy {
                 .expect("validated authority and origin-form target");
             let request = Request::from_parts(parts, body_plan.take_body(upstream_trailers));
             let pending = if handshake.is_some() {
-                self.upgrade_client.request(request)
+                clients.upgrade_client.request(request)
             } else if route.upstream_h2c {
-                self.h2c_client.request(request)
+                clients.h2c_client.request(request)
             } else {
-                self.client.request(request)
+                clients.client.request(request)
             };
             let result = timeout(deadline, pending).await;
-            pool.leave(backend);
+            drop(attempt);
             match result {
                 Ok(Ok(response)) => {
                     pool.connected(backend, active);

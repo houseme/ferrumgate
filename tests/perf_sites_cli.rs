@@ -3,19 +3,27 @@
 use std::{
     net::SocketAddr,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
-use http_body_util::BodyExt;
-use hyper::{Method, StatusCode, client::conn::http1::SendRequest, header};
+use futures_util::{StreamExt, stream};
+use http_body_util::{BodyExt, StreamBody};
+use hyper::{
+    Method, StatusCode,
+    body::{Bytes, Frame},
+    client::conn::http1::SendRequest,
+    header,
+};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::Command,
+    sync::Notify,
     time::{sleep, timeout},
 };
 
@@ -30,6 +38,29 @@ async fn sites(
     token: Option<&str>,
 ) -> Result<(StatusCode, Value)> {
     call(admin, Method::GET, "/api/perf/sites", token, None).await
+}
+
+async fn active_gauge(admin: &mut SendRequest<TestBody>, token: &str) -> Result<u64> {
+    let mut req = request(
+        Method::GET,
+        "/api/webservice/metrics",
+        "localhost",
+        full(""),
+    );
+    req.headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+    let response = send(admin, req).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let line = std::str::from_utf8(&bytes)?
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(
+                "ferrumgate_site_active_requests{listener=\"edge\",site=\"site-one\"} ",
+            )
+        })
+        .context("missing site active gauge")?;
+    Ok(line.parse()?)
 }
 
 async fn call(
@@ -134,11 +165,15 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save("perf", &json!({"rules": []}))?;
-    let tokens = TokenManager::open(store.clone(), ["perf".into()], Instant::now())?;
+    let tokens = TokenManager::open(
+        store.clone(),
+        ["perf".into(), "webservice".into()],
+        Instant::now(),
+    )?;
     let (_, token) = tokens.create(
         TokenInput {
             name: "perf-site-reader".into(),
-            scopes: vec!["perf:read".into()],
+            scopes: vec!["perf:read".into(), "webservice:read".into()],
             disabled: false,
             expires_at: None,
             group: None,
@@ -158,18 +193,46 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
     drop(tokens);
 
     let port = free_tcp_ports(1)?[0];
-    let origin = common::Origin::spawn(|stream| {
-        common::serve_http(stream, |request| async move {
-            let status = if request.uri().path() == "/unavailable" {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::OK
-            };
-            hyper::Response::builder()
-                .status(status)
-                .body(full("fixture"))
-                .unwrap()
-        })
+    #[derive(Default)]
+    struct HeldResponse {
+        entered: Notify,
+        release_headers: Notify,
+        release_body: Notify,
+    }
+    let fixture = Arc::new(HeldResponse::default());
+    let origin = common::Origin::spawn({
+        let fixture = fixture.clone();
+        move |socket| {
+            let fixture = fixture.clone();
+            async move {
+                common::serve_http(socket, move |request| {
+                    let fixture = fixture.clone();
+                    async move {
+                        if request.uri().path() == "/held" {
+                            fixture.entered.notify_one();
+                            fixture.release_headers.notified().await;
+                            let chunks =
+                                stream::iter([Ok(Frame::data(Bytes::from_static(b"first")))])
+                                    .chain(stream::once(async move {
+                                        fixture.release_body.notified().await;
+                                        Ok(Frame::data(Bytes::from_static(b"last")))
+                                    }));
+                            return hyper::Response::new(StreamBody::new(chunks).boxed_unsync());
+                        }
+                        let status = if request.uri().path() == "/unavailable" {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::OK
+                        };
+                        hyper::Response::builder()
+                            .status(status)
+                            .body(full("fixture"))
+                            .unwrap()
+                    }
+                })
+                .await
+            }
+        }
     })
     .await?;
     let mut config = json!({
@@ -223,7 +286,7 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
             let (status, rows) = sites(&mut admin, Some(&token)).await?;
             assert_eq!(status, StatusCode::OK);
             if sampled(&rows, "site-one") {
-                assert!(rows[0]["active"].is_null());
+                assert_eq!(rows[0]["active"], 0);
                 break;
             }
             sleep(Duration::from_millis(100)).await;
@@ -255,6 +318,41 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
     .await
     .context("the sampled request window")??;
 
+    let mut held = BufReader::new(connect(([127, 0, 0, 1], port).into()).await?);
+    held.get_mut()
+        .write_all(b"GET /held HTTP/1.1\r\nHost: one.test\r\n\r\n")
+        .await?;
+    timeout(DEADLINE, fixture.entered.notified()).await?;
+    assert_eq!(active_gauge(&mut admin, &token).await?, 1);
+    fixture.release_headers.notify_one();
+    let mut response = String::new();
+    timeout(DEADLINE, held.read_line(&mut response)).await??;
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let (status, rows) = sites(&mut admin, Some(&token)).await?;
+            assert_eq!(status, StatusCode::OK);
+            if rows[0]["active"] == 1 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("held body still counts as active")??;
+    drop(held);
+    timeout(DEADLINE, async {
+        loop {
+            if active_gauge(&mut admin, &token).await? == 0 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("downstream disconnect releases the unfinished body")??;
+    fixture.release_body.notify_one();
+
     config["listeners"][0]["sites"][0]["key"] = "site-two".into();
     store.save("webservice", &config)?;
     let pid = child.id().context("fgate pid")?;
@@ -273,6 +371,7 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
                 assert_eq!(rows.as_array().unwrap().len(), 1);
                 assert_eq!(rows[0]["windowRequests"], 0);
                 assert!(rows[0]["latencyP95"].is_null());
+                assert_eq!(rows[0]["active"], 0);
                 return Ok::<_, anyhow::Error>(());
             }
             sleep(Duration::from_millis(100)).await;

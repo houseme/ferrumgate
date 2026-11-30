@@ -167,22 +167,7 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
         );
     }
 
-    // 2. ferrumgate_site_active_requests
-    emit_header(
-        &mut out,
-        "ferrumgate_site_active_requests",
-        "Current in-flight HTTP requests per site.",
-        "gauge",
-    );
-    for s in &snapshot.sites {
-        let _ = writeln!(
-            out,
-            "ferrumgate_site_active_requests{{listener=\"{}\",site=\"{}\"}} {}",
-            escape_label(&s.listener),
-            escape_label(&s.site),
-            s.active_requests
-        );
-    }
+    render_site_active(&mut out, &snapshot.sites);
 
     // 3. ferrumgate_site_blocked_total
     emit_header(
@@ -279,8 +264,27 @@ pub fn render_prometheus(snapshot: &MetricsSnapshot) -> String {
 /// Only observability families that are populated by the directory proxy.
 pub(crate) fn render_passive_prometheus(sites: &[SiteMetricRow]) -> String {
     let mut out = String::with_capacity(4096);
+    render_site_active(&mut out, sites);
     render_site_traffic(&mut out, sites);
     out
+}
+
+fn render_site_active(out: &mut String, sites: &[SiteMetricRow]) {
+    emit_header(
+        out,
+        "ferrumgate_site_active_requests",
+        "Current in-flight HTTP requests per site.",
+        "gauge",
+    );
+    for site in sites {
+        let _ = writeln!(
+            out,
+            "ferrumgate_site_active_requests{{listener=\"{}\",site=\"{}\"}} {}",
+            escape_label(&site.listener),
+            escape_label(&site.site),
+            site.active_requests
+        );
+    }
 }
 
 fn render_site_traffic(out: &mut String, sites: &[SiteMetricRow]) {

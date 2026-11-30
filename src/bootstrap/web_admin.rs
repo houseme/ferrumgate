@@ -168,11 +168,11 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
         .route(
             Method::POST,
             "/api/webservice/sites/batch",
-            "Set the display group for multiple sites",
+            "Update multiple sites",
             {
                 let state = state.clone();
                 move |ApiJson(batch): ApiJson<SiteBatch>| {
-                    edit_config(state, false, move |file| group_sites(file, batch))
+                    edit_config(state, move |file| update_sites(file, batch))
                 }
             },
         )
@@ -195,7 +195,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
 enum SiteBatch {
     SetOptions {
         sites: Vec<SiteReference>,
-        options: SiteGroup,
+        options: SiteOptions,
     },
 }
 
@@ -208,8 +208,9 @@ struct SiteReference {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SiteGroup {
-    group: String,
+struct SiteOptions {
+    group: Option<String>,
+    enable: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -218,7 +219,10 @@ struct SiteBatchCounts {
     unchanged: usize,
 }
 
-fn group_sites(file: &mut FileConfig, batch: SiteBatch) -> routes::Change<Json<SiteBatchCounts>> {
+fn update_sites(
+    file: &mut FileConfig,
+    batch: SiteBatch,
+) -> Result<(Json<SiteBatchCounts>, ConfigChange), routes::Failure> {
     let SiteBatch::SetOptions { sites, options } = batch;
     let invalid = |message| routes::Failure::Api(StatusCode::BAD_REQUEST, message);
     if sites.is_empty() || sites.len() > MAX_BATCH_SITES {
@@ -226,8 +230,11 @@ fn group_sites(file: &mut FileConfig, batch: SiteBatch) -> routes::Change<Json<S
             "batch must contain between 1 and 200 site references",
         ));
     }
-    let group = options.group.trim();
-    if group.chars().count() > 64 {
+    let group = options.group.as_deref().map(str::trim);
+    if group.is_none() && options.enable.is_none() {
+        return Err(invalid("batch options must specify group or enable"));
+    }
+    if group.is_some_and(|name| name.chars().count() > 64) {
         return Err(invalid("group name must have at most 64 characters"));
     }
     let mut requested = HashMap::new();
@@ -268,11 +275,20 @@ fn group_sites(file: &mut FileConfig, batch: SiteBatch) -> routes::Change<Json<S
         ))?;
 
     let mut changed = 0;
+    let mut changes_runtime = false;
     for (listener, site) in indices {
         let site = &mut file.listeners[listener].sites[site];
-        if site.group != group {
+        let group_changed = group.is_some_and(|name| site.group != name);
+        let enable_changed = options.enable.is_some_and(|enable| site.enable != enable);
+        if let Some(name) = group.filter(|_| group_changed) {
             site.group.clear();
-            site.group.push_str(group);
+            site.group.push_str(name);
+        }
+        if let Some(enable) = options.enable.filter(|_| enable_changed) {
+            site.enable = enable;
+            changes_runtime = true;
+        }
+        if group_changed || enable_changed {
             changed += 1;
         }
     }
@@ -281,7 +297,13 @@ fn group_sites(file: &mut FileConfig, batch: SiteBatch) -> routes::Change<Json<S
             changed,
             unchanged: sites.len() - changed,
         }),
-        changed != 0,
+        if changes_runtime {
+            ConfigChange::Runtime
+        } else if changed != 0 {
+            ConfigChange::Metadata
+        } else {
+            ConfigChange::Unchanged
+        },
     ))
 }
 
@@ -417,13 +439,30 @@ async fn change_config<T>(
 where
     T: IntoResponse + Send + 'static,
 {
-    edit_config(state, true, apply).await
+    edit_config(state, move |config| {
+        let (value, changed) = apply(config)?;
+        Ok((
+            value,
+            if changed {
+                ConfigChange::Runtime
+            } else {
+                ConfigChange::Unchanged
+            },
+        ))
+    })
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigChange {
+    Unchanged,
+    Metadata,
+    Runtime,
 }
 
 async fn edit_config<T>(
     state: Arc<WebAdmin>,
-    changes_runtime: bool,
-    apply: impl FnOnce(&mut FileConfig) -> routes::Change<T> + Send + 'static,
+    apply: impl FnOnce(&mut FileConfig) -> Result<(T, ConfigChange), routes::Failure> + Send + 'static,
 ) -> Response
 where
     T: IntoResponse + Send + 'static,
@@ -466,10 +505,12 @@ where
         Ok(Err(error)) => return candidate_error(error),
         Err(_) => return internal().into_response(),
     };
-    if !changed {
+    if changed == ConfigChange::Unchanged {
         return value.into_response();
     }
-    if changes_runtime && let Err(error) = routes::check_candidate(&config).await {
+    if changed == ConfigChange::Runtime
+        && let Err(error) = routes::check_candidate(&config).await
+    {
         return candidate_error(error);
     }
     let saved = tokio::task::spawn_blocking(move || {
@@ -482,7 +523,7 @@ where
     match saved {
         Ok(Ok(Some(saved))) => {
             let mut response = value.into_response();
-            if changes_runtime && saved.changed {
+            if changed == ConfigChange::Runtime && saved.changed {
                 response
                     .headers_mut()
                     .insert(ACTIVATION, HeaderValue::from_static(activation));
@@ -543,7 +584,7 @@ mod tests {
             "options":{"group":"new"}
         }))?;
         assert!(matches!(
-            group_sites(&mut file, batch),
+            update_sites(&mut file, batch),
             Err(routes::Failure::Api(StatusCode::CONFLICT, _))
         ));
         assert_eq!(file, before);

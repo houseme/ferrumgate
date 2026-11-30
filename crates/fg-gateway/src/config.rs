@@ -119,6 +119,10 @@ pub(crate) struct SiteProxyOptions {
     pub use_target_host: bool,
     /// Write X-Forwarded-* / X-Real-IP to the backend.
     pub forwarded_headers: bool,
+    /// Optional override for the upstream TCP connection deadline.
+    pub connect_timeout: Option<Duration>,
+    /// Shared by routes with matching overrides within the generation.
+    pub upstream_clients: Option<Arc<crate::proxy::UpstreamClients>>,
     /// Per-site response header deadline; None falls back to the
     /// settings-level timeout.
     pub response_header_timeout: Option<Duration>,
@@ -172,6 +176,8 @@ impl Default for SiteProxyOptions {
         Self {
             use_target_host: true,
             forwarded_headers: true,
+            connect_timeout: None,
+            upstream_clients: None,
             response_header_timeout: None,
             identity: Vec::new(),
             rewrites: Vec::new(),

@@ -36,8 +36,13 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::{
+    backend::BackendHealth,
+    config::{RouteAction, Routes},
+};
+
 use super::{
-    ObsHub,
+    ObsHub, SiteMeta, SiteObs,
     connections::{CloseBanError, ConnView, FinishedReq},
     metrics::PROMETHEUS_CONTENT_TYPE,
     minute_ring::{WindowSummary, unix_minute},
@@ -175,16 +180,44 @@ struct SiteBackendStats {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct PoolBackendStats {
+    domain_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location_index: Option<usize>,
+    backend_index: usize,
+    #[serde(flatten)]
+    health: BackendHealth,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SiteBackends {
+    Observed(Vec<SiteBackendStats>),
+    Pools(Vec<PoolBackendStats>),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct SiteStatsResponse {
     listener: String,
     site: String,
     site_name: String,
     range: String,
     summary: WindowSummary,
-    backends: Vec<SiteBackendStats>,
+    backends: SiteBackends,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backends_truncated: Option<bool>,
 }
 
 pub(crate) fn handle_stats(hub: &ObsHub, uri: Uri) -> Response {
+    stats_response(hub, None, uri)
+}
+
+pub(crate) fn handle_passive_stats(hub: &ObsHub, routes: &Routes, uri: Uri) -> Response {
+    stats_response(hub, Some(routes), uri)
+}
+
+fn stats_response(hub: &ObsHub, routes: Option<&Routes>, uri: Uri) -> Response {
     let q = parse_query(&uri);
     let Some(listener_key) = q.get("listener").filter(|s| !s.is_empty()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing listener parameter");
@@ -205,22 +238,28 @@ pub(crate) fn handle_stats(hub: &ObsHub, uri: Uri) -> Response {
     let from_min = to_min - minutes + 1;
     let summary = site.minute_ring.summary(from_min, to_min);
     let meta = site.meta_snapshot();
-    let backends = site
-        .upstreams_snapshot()
-        .into_iter()
-        .map(|u| SiteBackendStats {
-            url: u.url.clone(),
-            route: u.route.clone(),
-            healthy: u.is_healthy(),
-            weight: u.weight,
-            backup: u.backup,
-            conns: u.topo.active.load(std::sync::atomic::Ordering::Relaxed),
-            requests: u
-                .topo
-                .cum_requests
-                .load(std::sync::atomic::Ordering::Relaxed),
-        })
-        .collect();
+    let (backends, backends_truncated) = if let Some(routes) = routes {
+        let (rows, truncated) = pool_status(routes, &site, &meta);
+        (SiteBackends::Pools(rows), Some(truncated))
+    } else {
+        let rows = site
+            .upstreams_snapshot()
+            .into_iter()
+            .map(|u| SiteBackendStats {
+                url: u.url.clone(),
+                route: u.route.clone(),
+                healthy: u.is_healthy(),
+                weight: u.weight,
+                backup: u.backup,
+                conns: u.topo.active.load(std::sync::atomic::Ordering::Relaxed),
+                requests: u
+                    .topo
+                    .cum_requests
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            })
+            .collect();
+        (SiteBackends::Observed(rows), None)
+    };
 
     json_ok(&SiteStatsResponse {
         listener: listener_key.clone(),
@@ -229,7 +268,72 @@ pub(crate) fn handle_stats(hub: &ObsHub, uri: Uri) -> Response {
         range: range_label.to_owned(),
         summary,
         backends,
+        backends_truncated,
     })
+}
+
+/// Reads the exact generation selected for these site counters. The
+/// ordinals identify pools without exposing configured target data.
+fn pool_status(
+    routes: &Routes,
+    site: &Arc<SiteObs>,
+    meta: &SiteMeta,
+) -> (Vec<PoolBackendStats>, bool) {
+    const MAX_BACKEND_ROWS: usize = 256;
+    let mut rows = Vec::new();
+    if meta.site_type != "proxy" {
+        return (rows, false);
+    }
+
+    let domains = meta
+        .domains
+        .iter()
+        .map(String::as_str)
+        .chain(meta.domains.is_empty().then_some("*"));
+    for (domain, host) in domains.enumerate() {
+        let Some(normalized) = crate::domains::normalize(host) else {
+            continue;
+        };
+        let Some(route) = routes.by_host.get(&normalized).and_then(|routes| {
+            routes.iter().find_map(|route| {
+                if let RouteAction::Proxy(proxy) = &route.action
+                    && route
+                        .observation
+                        .as_ref()
+                        .is_some_and(|observer| Arc::ptr_eq(observer, site))
+                {
+                    Some(proxy)
+                } else {
+                    None
+                }
+            })
+        }) else {
+            continue;
+        };
+        let pools = std::iter::once((None, &route.backends)).chain(
+            route
+                .locations
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, location)| {
+                    location.backends.as_ref().map(|pool| (Some(idx + 1), pool))
+                }),
+        );
+        for (location_index, pool) in pools {
+            for (backend, health) in pool.health(route.health.is_some()).enumerate() {
+                if rows.len() == MAX_BACKEND_ROWS {
+                    return (rows, true);
+                }
+                rows.push(PoolBackendStats {
+                    domain_index: domain + 1,
+                    location_index,
+                    backend_index: backend + 1,
+                    health,
+                });
+            }
+        }
+    }
+    (rows, false)
 }
 
 #[derive(Serialize)]
@@ -443,4 +547,42 @@ fn metrics_response(text: String) -> Response {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::{
+        bridge::compile_routes_with_state,
+        model::{Listener, Site},
+        obs::passive,
+    };
+
+    #[tokio::test]
+    async fn passive_backend_health_reports_when_the_view_is_truncated() {
+        let listener = Listener {
+            key: "edge".into(),
+            sites: vec![Site {
+                key: "site".into(),
+                site_type: "proxy".into(),
+                domains: (0..17).map(|idx| format!("domain-{idx}.test")).collect(),
+                targets: (8000..8016)
+                    .map(|port| format!("http://127.0.0.1:{port}"))
+                    .collect(),
+                ..Site::default()
+            }],
+            ..Listener::default()
+        };
+        let hub = passive::prepare(&listener, None).unwrap();
+        let routes = compile_routes_with_state(&listener, Some(hub.clone()), None)
+            .await
+            .unwrap();
+        let site = hub.site("edge", "site").unwrap();
+        let (rows, truncated) = pool_status(&routes, &site, &site.meta_snapshot());
+        assert!(truncated);
+        assert_eq!(rows.len(), 256);
+        let last = rows.last().unwrap();
+        assert_eq!(last.domain_index, 16);
+        assert_eq!(last.backend_index, 16);
+    }
 }

@@ -1,20 +1,27 @@
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     Json,
     extract::Path,
-    http::{Method, StatusCode},
+    http::{Method, StatusCode, Uri},
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter};
 use fg_gateway::web::{
     FileConfig,
-    panel::{BUILTIN_ICONS, is_valid_key},
-    routes::{Change, Enable, Failure},
+    panel::{
+        BUILTIN_ICONS, Panel, PanelLink, is_valid_key,
+        limits::{MAX_LINKS_PER_PANEL, MAX_PANELS, MAX_URL_BYTES},
+        normalize_panel, validate_panel, validate_panels,
+    },
+    routes::{Change, Enable, Failure, Keys},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{WebAdmin, change_config, read_config};
+use super::{ConfigChange, WebAdmin, change_config, edit_config, read_config};
 
 const PANELS: &str = "/api/webservice/panels";
 
@@ -28,8 +35,49 @@ struct Summary {
     enable: bool,
 }
 
+impl From<&Panel> for Summary {
+    fn from(panel: &Panel) -> Self {
+        Self {
+            key: panel.key.clone(),
+            name: panel.name.clone(),
+            group: panel.group.clone(),
+            enable: panel.enable,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanelCreate {
+    key: Option<String>,
+    name: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    remark: String,
+    #[serde(default)]
+    links: Vec<PanelCreateLink>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanelCreateLink {
+    name: String,
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanelMetadata {
+    name: Option<String>,
+    remark: Option<String>,
+}
+
 pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let list = state.clone();
+    let create = state.clone();
+    let metadata = state.clone();
+    let order = state.clone();
     router
         .route(
             Method::GET,
@@ -37,17 +85,16 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
             "List navigation panel metadata",
             move || async move {
                 let file = read_config(list).await?;
-                let panels = file
-                    .panels
-                    .into_iter()
-                    .map(|panel| Summary {
-                        key: panel.key,
-                        name: panel.name,
-                        group: panel.group,
-                        enable: panel.enable,
-                    })
-                    .collect::<Vec<_>>();
+                let panels = file.panels.iter().map(Summary::from).collect::<Vec<_>>();
                 Ok::<_, ApiError>(Json(panels))
+            },
+        )
+        .route(
+            Method::POST,
+            PANELS,
+            "Create a disabled navigation panel with plain links",
+            move |ApiJson(request): ApiJson<PanelCreate>| {
+                edit_config(create, move |file| create_panel(file, request))
             },
         )
         .route(
@@ -55,6 +102,22 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
             "/api/webservice/panels/icons",
             "List built-in navigation panel icons",
             || async { Json(BUILTIN_ICONS) },
+        )
+        .route(
+            Method::PUT,
+            "/api/webservice/panels-order",
+            "Reorder navigation panels",
+            move |ApiJson(Keys { keys }): ApiJson<Keys>| {
+                edit_config(order, move |file| reorder_panels(file, &keys))
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/webservice/panels/{key}",
+            "Update a navigation panel name or remark",
+            move |Path(key): Path<String>, ApiJson(update): ApiJson<PanelMetadata>| {
+                edit_config(metadata, move |file| set_metadata(file, &key, update))
+            },
         )
         .route(
             Method::PUT,
@@ -66,16 +129,208 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
         )
 }
 
-fn set_enabled(file: &mut FileConfig, key: &str, enable: bool) -> Change<Json<Value>> {
-    if !is_valid_key(key) {
-        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid panel key"));
+fn create_panel(
+    file: &mut FileConfig,
+    request: PanelCreate,
+) -> Result<(Json<Summary>, ConfigChange), Failure> {
+    let key = if let Some(key) = request.key {
+        if !is_valid_key(&key) {
+            return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid panel key"));
+        }
+        key
+    } else {
+        new_key(&file.panels)?
+    };
+    if request.links.len() > MAX_LINKS_PER_PANEL {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "too many panel links",
+        ));
     }
-    let panel = file
+    let links = request
+        .links
+        .into_iter()
+        .map(|link| {
+            if !is_plain_link_url(link.url.trim()) {
+                return Err(Failure::Api(
+                    StatusCode::BAD_REQUEST,
+                    "panel links require an absolute HTTP or HTTPS URL without credentials, queries or fragments",
+                ));
+            }
+            Ok(PanelLink {
+                name: link.name,
+                url: link.url,
+                ..PanelLink::default()
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let panel = normalize_panel(Panel {
+        key,
+        name: request.name,
+        group: request.group,
+        remark: request.remark,
+        links,
+        enable: false,
+        ..Panel::default()
+    });
+
+    let mut matches = file.panels.iter().filter(|saved| saved.key == panel.key);
+    if let Some(saved) = matches.next() {
+        if matches.next().is_some() || *saved != panel {
+            return Err(Failure::Api(
+                StatusCode::CONFLICT,
+                "panel key is already in use",
+            ));
+        }
+        let problems = validate_panel(&panel);
+        if !problems.is_empty() {
+            return Err(Failure::Problems(problems));
+        }
+        return Ok((Json(Summary::from(saved)), ConfigChange::Unchanged));
+    }
+
+    let summary = Summary::from(&panel);
+    file.panels.push(panel);
+    Ok((Json(summary), ConfigChange::Runtime))
+}
+
+fn is_plain_link_url(url: &str) -> bool {
+    url.len() <= MAX_URL_BYTES
+        && !url.contains(['{', '}', '#', '\\'])
+        && url.parse::<Uri>().is_ok_and(|uri| {
+            matches!(uri.scheme_str(), Some("http" | "https"))
+                && uri.query().is_none()
+                && uri.authority().is_some_and(|authority| {
+                    !authority.host().is_empty() && !authority.as_str().contains(['@', '%'])
+                })
+        })
+}
+
+fn new_key(panels: &[Panel]) -> Result<String, Failure> {
+    for _ in 0..8 {
+        let mut bytes = [0; 6];
+        if getrandom::fill(&mut bytes).is_err() {
+            break;
+        }
+        let key: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        if panels.iter().all(|panel| panel.key != key) {
+            return Ok(key);
+        }
+    }
+    Err(Failure::Api(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "could not generate panel key",
+    ))
+}
+
+fn reorder_panels(
+    file: &mut FileConfig,
+    keys: &[String],
+) -> Result<(Json<Value>, ConfigChange), Failure> {
+    let invalid = || {
+        Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "order must include every panel once",
+        )
+    };
+    if keys.len() != file.panels.len() || keys.len() > MAX_PANELS {
+        return Err(invalid());
+    }
+    let order: HashMap<&str, usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.as_str(), index))
+        .collect();
+    let mut seen = HashSet::with_capacity(file.panels.len());
+    if order.len() != keys.len()
+        || !file.panels.iter().all(|panel| {
+            let key = panel.key.as_str();
+            seen.insert(key) && order.contains_key(key)
+        })
+    {
+        return Err(invalid());
+    }
+    let result = Json(json!({"ok": true}));
+    if file
         .panels
-        .iter_mut()
-        .find(|panel| panel.key == key)
-        .ok_or(Failure::Api(StatusCode::NOT_FOUND, "panel not found"))?;
+        .iter()
+        .zip(keys)
+        .all(|(panel, key)| panel.key == *key)
+    {
+        return Ok((result, ConfigChange::Unchanged));
+    }
+    let problems = validate_panels(&file.panels);
+    if !problems.is_empty() {
+        return Err(Failure::Problems(problems));
+    }
+    // Public rendering looks up the referenced panel by key. Reordering
+    // only changes the saved inventory and keeps the runtime snapshot.
+    file.panels
+        .sort_unstable_by_key(|panel| order[panel.key.as_str()]);
+    Ok((result, ConfigChange::Metadata))
+}
+
+fn set_enabled(file: &mut FileConfig, key: &str, enable: bool) -> Change<Json<Value>> {
+    let panel = panel_by_key_mut(file, key)?;
     let changed = panel.enable != enable;
     panel.enable = enable;
     Ok((Json(json!({"ok": true})), changed))
+}
+
+fn set_metadata(
+    file: &mut FileConfig,
+    key: &str,
+    update: PanelMetadata,
+) -> Result<(Json<Value>, ConfigChange), Failure> {
+    if update.name.is_none() && update.remark.is_none() {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "specify a panel name or remark",
+        ));
+    }
+    let panel = panel_by_key_mut(file, key)?;
+    let name = update
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|&name| name != panel.name);
+    let remark = update
+        .remark
+        .as_deref()
+        .map(str::trim)
+        .filter(|&remark| remark != panel.remark);
+    if let Some(remark) = remark {
+        panel.remark.clear();
+        panel.remark.push_str(remark);
+    }
+    let changed = if let Some(name) = name {
+        panel.name.clear();
+        panel.name.push_str(name);
+        ConfigChange::Runtime
+    } else if remark.is_some() {
+        // Remarks are management metadata. Validate their bounds without
+        // rebuilding gateway routes or the public panel snapshots.
+        let problems = validate_panel(panel);
+        if !problems.is_empty() {
+            return Err(Failure::Problems(problems));
+        }
+        ConfigChange::Metadata
+    } else {
+        ConfigChange::Unchanged
+    };
+    Ok((Json(json!({"ok": true})), changed))
+}
+
+fn panel_by_key_mut<'a>(file: &'a mut FileConfig, key: &str) -> Result<&'a mut Panel, Failure> {
+    if !is_valid_key(key) {
+        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid panel key"));
+    }
+    let mut matches = file.panels.iter_mut().filter(|panel| panel.key == key);
+    let panel = matches
+        .next()
+        .ok_or(Failure::Api(StatusCode::NOT_FOUND, "panel not found"))?;
+    if matches.next().is_some() {
+        return Err(Failure::Api(StatusCode::CONFLICT, "ambiguous panel key"));
+    }
+    Ok(panel)
 }

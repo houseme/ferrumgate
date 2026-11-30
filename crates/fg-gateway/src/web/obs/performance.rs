@@ -23,6 +23,7 @@ pub struct SitePerfSampler {
 
 pub struct SiteWindowSnapshot {
     pub key: String,
+    pub active: u64,
     pub qps: Option<f64>,
     pub err5xx: Option<f64>,
     pub latency_p95: Option<f64>,
@@ -107,6 +108,7 @@ impl SiteWindow {
         }
         let mut view = SiteWindowSnapshot {
             key,
+            active: u64::from(site.topo.active.load(Ordering::Relaxed)),
             qps: None,
             err5xx: None,
             latency_p95: None,
@@ -161,12 +163,16 @@ mod tests {
         let site = hub.site("edge", "test").unwrap();
         let now = Instant::now();
         let mut sampler = SitePerfSampler::default();
-        assert_eq!(sampler.sample(Some(&hub), now)[0].qps, None);
+        let baseline = sampler.sample(Some(&hub), now);
+        assert_eq!(baseline[0].qps, None);
+        assert_eq!(baseline[0].active, 0);
 
+        site.topo.inc_active();
         site.topo.cum_requests.store(20, Ordering::Relaxed);
         site.cum_by_class[3].store(2, Ordering::Relaxed);
         site.latency.observe_cumulative(Duration::from_millis(10));
         let window = sampler.sample(Some(&hub), now + Duration::from_secs(5));
+        assert_eq!(window[0].active, 1);
         assert_eq!(window[0].qps, Some(4.0));
         assert_eq!(window[0].err5xx, Some(10.0));
         assert_eq!(window[0].latency_p95, Some(10.0));
@@ -178,10 +184,13 @@ mod tests {
         site.reset();
         let reset = sampler.sample(Some(&hub), now + Duration::from_secs(71));
         assert_eq!(reset[0].qps, None);
+        assert_eq!(reset[0].active, 1);
+        site.topo.dec_active();
 
         let reloaded = passive::prepare(&listener, None)?;
         let replaced = sampler.sample(Some(&reloaded), now + Duration::from_secs(76));
         assert_eq!(replaced[0].window_span, Duration::ZERO);
+        assert_eq!(replaced[0].active, 0);
         assert!(sampler.sample(None, now).is_empty());
         assert!(sampler.sites.is_empty());
         Ok(())

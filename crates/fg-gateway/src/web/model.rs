@@ -2,6 +2,8 @@
 //! sites, settings, and the shared site field groups. Field names follow
 //! the upstream model (camelCase).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_RESPONSE_HEADER_TIMEOUT_MS: u64 = 300_000;
@@ -174,6 +176,10 @@ pub struct Site {
     pub keep_path: bool,
     /// Static-file fields (site_type = static).
     pub root: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clean_urls: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub not_found_page: String,
     /// Fixed-text fields (site_type = text).
     pub text_body: String,
     pub text_content_type: String,
@@ -294,6 +300,8 @@ impl Default for Site {
             redirect_code: 0,
             keep_path: false,
             root: String::new(),
+            clean_urls: false,
+            not_found_page: String::new(),
             text_body: String::new(),
             text_content_type: String::new(),
             text_status_code: 0,
@@ -321,6 +329,47 @@ impl Site {
     /// Serde field default: forwarding headers stay on unless disabled.
     fn default_true() -> bool {
         true
+    }
+
+    pub(crate) fn connect_timeout(&self) -> Result<Option<Duration>, &'static str> {
+        let seconds = self.timeouts_connect_secs;
+        if seconds > 300 {
+            return Err("timeoutsConnectSecs 范围是 1..=300（0 表示使用默认值）");
+        }
+        Ok((seconds != 0).then(|| Duration::from_secs(u64::from(seconds))))
+    }
+
+    pub(crate) fn response_header_timeout(&self) -> Result<Option<Duration>, &'static str> {
+        let seconds = self.timeouts_response_secs;
+        if seconds > 86_400 {
+            return Err("timeoutsResponseSecs 范围是 1..=86400（0 表示使用默认值）");
+        }
+        Ok((seconds != 0).then(|| Duration::from_secs(u64::from(seconds))))
+    }
+
+    /// Validates static-site settings for configuration compilation and migration.
+    pub fn validate_static_options(&self) -> Result<(), (&'static str, &'static str)> {
+        if self.site_type != "static" {
+            if self.clean_urls {
+                return Err(("cleanUrls", "cleanUrls requires a static site"));
+            }
+            if !self.not_found_page.is_empty() {
+                return Err(("notFoundPage", "notFoundPage requires a static site"));
+            }
+        }
+        let page = &self.not_found_page;
+        if !page.is_empty()
+            && (page.len() > 4096
+                || page.split('/').any(|segment| {
+                    matches!(segment, "" | "." | "..") || segment.contains(['\\', ':', '\0'])
+                }))
+        {
+            return Err((
+                "notFoundPage",
+                "notFoundPage must be a relative path of at most 4096 bytes inside the static root",
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_compression(&self) -> Result<(), &'static str> {

@@ -331,7 +331,7 @@ impl Topo {
     }
 
     pub fn dec_active(&self) {
-        // Saturating decrement prevents underflow if reset raced with an in-flight request.
+        // Avoid underflow if a caller releases an unregistered request.
         let _ = self
             .active
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1));
@@ -388,7 +388,7 @@ impl Topo {
 
     pub fn reset(&self) {
         self.rate.reset();
-        self.active.store(0, Ordering::Relaxed);
+        // In-flight guards still own their gauge contribution after a stats reset.
         self.cum_requests.store(0, Ordering::Relaxed);
         self.cum_errors.store(0, Ordering::Relaxed);
         for b in &self.blocked {

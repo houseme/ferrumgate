@@ -59,6 +59,26 @@ pub(crate) struct Backend {
     pub(crate) conns: AtomicI32,
 }
 
+pub(crate) struct BackendAttempt<'a>(&'a Backend);
+
+impl Drop for BackendAttempt<'_> {
+    fn drop(&mut self) {
+        // Match the lifetime of the awaited attempt, including cancellation.
+        let _ = self
+            .0
+            .conns
+            .try_update(Relaxed, Relaxed, |conns| (conns > 0).then(|| conns - 1));
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct BackendHealth {
+    pub healthy: bool,
+    pub weight: u16,
+    pub backup: bool,
+    pub conns: u32,
+}
+
 pub(crate) struct BackendPool {
     primary: Vec<Backend>,
     backup: Vec<Backend>,
@@ -165,6 +185,20 @@ impl BackendPool {
 
     pub fn iter(&self) -> impl Iterator<Item = &Backend> {
         self.primary.iter().chain(&self.backup)
+    }
+
+    pub(crate) fn health(&self, active: bool) -> impl Iterator<Item = BackendHealth> {
+        let now = if active { 0 } else { self.now_ms() };
+        self.primary
+            .iter()
+            .map(|backend| (backend, false))
+            .chain(self.backup.iter().map(|backend| (backend, true)))
+            .map(move |(backend, backup)| BackendHealth {
+                healthy: self.available(backend, now),
+                weight: backend.weight,
+                backup,
+                conns: backend.conns.load(Relaxed).max(0) as u32,
+            })
     }
 
     pub fn select(&self, active: bool) -> Option<&Backend> {
@@ -286,18 +320,6 @@ impl BackendPool {
         }
     }
 
-    /// Counts `backend` as an in-flight attempt (drives `least_conn`).
-    pub fn enter(&self, backend: &Backend) {
-        backend.conns.fetch_add(1, Relaxed);
-    }
-
-    /// Counts a finished attempt; the update guards the zero floor.
-    pub fn leave(&self, backend: &Backend) {
-        let _ = backend
-            .conns
-            .try_update(Relaxed, Relaxed, |conns| (conns > 0).then(|| conns - 1));
-    }
-
     pub fn connected(&self, backend: &Backend, active: bool) {
         if self.len() > 1 {
             if active {
@@ -351,6 +373,12 @@ fn random_u64() -> u64 {
 }
 
 impl Backend {
+    /// Counts one in-flight attempt for least-connections and status.
+    pub(crate) fn enter(&self) -> BackendAttempt<'_> {
+        self.conns.fetch_add(1, Relaxed);
+        BackendAttempt(self)
+    }
+
     pub fn mark_active(&self, healthy: bool) -> bool {
         if healthy {
             let was_passively_down = self.health.swap(0, Relaxed) >= FAILURE_THRESHOLD;
@@ -415,6 +443,11 @@ mod tests {
                 .is_none()
         );
         assert_eq!(pool.select(false).unwrap().authority.port_u16(), Some(8002));
+        let health: Vec<_> = pool.health(false).collect();
+        assert!(!health[0].healthy);
+        assert!(!health[0].backup);
+        assert!(health[1].healthy);
+        assert!(health[1].backup);
         assert!(
             pool.select_group(&pool.primary, now + COOLDOWN_MS)
                 .is_some()
@@ -536,14 +569,12 @@ mod tests {
         let client = "192.0.2.7".parse().unwrap();
         // Both idle: the earlier candidate wins the tie.
         assert_eq!(port(pool.attempts(false, client)[0]), 8001);
-        pool.enter(&pool.primary[0]);
+        let attempt = pool.primary[0].enter();
         assert_eq!(port(pool.attempts(false, client)[0]), 8002);
-        pool.leave(&pool.primary[0]);
+        assert_eq!(pool.health(false).next().unwrap().conns, 1);
+        drop(attempt);
         assert_eq!(port(pool.attempts(false, client)[0]), 8001);
-        // leave never drives the counter below zero.
-        assert_eq!(pool.primary[0].conns.load(Relaxed), 0);
-        pool.leave(&pool.primary[0]);
-        assert_eq!(pool.primary[0].conns.load(Relaxed), 0);
+        assert_eq!(pool.health(false).next().unwrap().conns, 0);
     }
 
     #[test]

@@ -23,6 +23,10 @@ mod site_batch;
 
 #[path = "web_listener_admin/panel.rs"]
 mod panel;
+#[path = "web_listener_admin/static_options.rs"]
+mod static_options;
+#[path = "web_listener_admin/timeout_options.rs"]
+mod timeout_options;
 
 use common::{DEADLINE, TestBody, connect, free_tcp_ports, full, get, http_client, request, send};
 
@@ -806,5 +810,114 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
         after_reload.into_body().collect().await?.to_bytes(),
         metrics
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_site_stats_reports_live_health_without_backend_details() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    drop(tokens);
+    let signal = Arc::new(AtomicBool::new(false));
+    let primary = common::Origin::spawn({
+        let signal = signal.clone();
+        move |stream| {
+            let signal = signal.clone();
+            common::serve_http(stream, move |_| {
+                let healthy = signal.load(Ordering::Relaxed);
+                async move {
+                    hyper::Response::builder()
+                        .status(if healthy { 200 } else { 503 })
+                        .body(full("fixture"))
+                        .unwrap()
+                }
+            })
+        }
+    })
+    .await?;
+    let location = common::Origin::spawn(|stream| {
+        common::serve_http(stream, |_| async { common::response("location") })
+    })
+    .await?;
+    let port = free_tcp_ports(1)?[0];
+    store.save(
+        "webservice",
+        &json!({
+            "settings": {"enable": true, "statsEnabled": true},
+            "listeners": [{
+                "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": port,
+                "sites": [{
+                    "key": "site", "siteType": "proxy", "domains": ["one.test", "alias.test"],
+                    "targets": [format!("http://{}", primary.addr)],
+                    "healthMode": "http", "healthPath": "/health", "healthIntervalSecs": 1,
+                    "healthFails": 1, "healthPasses": 1,
+                    "locations": [{
+                        "prefix": "/private-location-fixture",
+                        "targets": [format!("http://{}/private-backend-fixture", location.addr)]
+                    }]
+                }]
+            }]
+        }),
+    )?;
+    let (_child, _lines, addr) = start(directory.path()).await?;
+    let mut admin = http_client(connect(addr).await?).await?;
+    let path = format!("{STATS}?listener=edge&site=site");
+    assert_eq!(
+        api(&mut admin, Method::GET, &path, None, Value::Null)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    for healthy in [false, true] {
+        signal.store(healthy, Ordering::Relaxed);
+        let view = timeout(DEADLINE, async {
+            loop {
+                let (status, _, view) =
+                    api(&mut admin, Method::GET, &path, Some(&read), Value::Null).await?;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(view["backends"].as_array().unwrap().len(), 4);
+                if [0, 2]
+                    .iter()
+                    .all(|&index| view["backends"][index]["healthy"].as_bool() == Some(healthy))
+                {
+                    return Ok::<_, anyhow::Error>(view);
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await??;
+        assert_eq!(view["backendsTruncated"], false);
+        for (index, row) in view["backends"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(row["domainIndex"], index / 2 + 1);
+            assert_eq!(row["backendIndex"], 1);
+            assert_eq!(row["weight"], 1);
+            assert_eq!(row["backup"], false);
+            assert_eq!(row["conns"], 0);
+            if index % 2 == 0 {
+                assert!(row.get("locationIndex").is_none());
+            } else {
+                assert_eq!(row["locationIndex"], 1);
+                assert_eq!(row["healthy"], true);
+            }
+        }
+        let body = view.to_string();
+        for hidden in [
+            primary.addr.to_string(),
+            location.addr.to_string(),
+            "private-location-fixture".to_owned(),
+            "private-backend-fixture".to_owned(),
+        ] {
+            assert!(!body.contains(&hidden));
+        }
+    }
     Ok(())
 }

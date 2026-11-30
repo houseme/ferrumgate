@@ -233,6 +233,12 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
             reason: reason.to_owned(),
         });
     }
+    if let Err((name, reason)) = site.validate_static_options() {
+        problems.push(Problem {
+            field: field(name),
+            reason: reason.to_owned(),
+        });
+    }
 
     match site.site_type.trim() {
         "proxy" if site.targets.is_empty() => problems.push(Problem {
@@ -396,10 +402,19 @@ fn validate_proxy_fields(site: &Site, path: &str, problems: &mut Vec<Problem>) {
     }
 
     // `0` keeps the built-in default, so only values past the cap fail.
+    for (name, checked) in [
+        ("timeoutsConnectSecs", site.connect_timeout()),
+        ("timeoutsResponseSecs", site.response_header_timeout()),
+    ] {
+        if let Err(reason) = checked {
+            problems.push(Problem {
+                field: field(name),
+                reason: reason.to_owned(),
+            });
+        }
+    }
     for (name, secs, max) in [
-        ("timeoutsConnectSecs", site.timeouts_connect_secs, 300),
         ("timeoutsTlsSecs", site.timeouts_tls_secs, 300),
-        ("timeoutsResponseSecs", site.timeouts_response_secs, 86_400),
         ("clientIdleReadSecs", site.client_idle_read_secs, 3_600),
         ("clientIdleWriteSecs", site.client_idle_write_secs, 3_600),
     ] {

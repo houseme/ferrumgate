@@ -69,6 +69,8 @@ pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Ve
     }
     site.validate_compression()
         .map_err(|error| vec![format!("site {label}: compression: {error}")])?;
+    site.validate_static_options()
+        .map_err(|(field, error)| vec![format!("site {label}: {field}: {error}")])?;
     match site.site_type.as_str() {
         "proxy" => compile_proxy_site(site, &label),
         "redirect" => {
@@ -98,9 +100,12 @@ pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Ve
             compile_response(response, &label).await
         }
         "static" => {
-            let mut raw =
-                raw_static(&site.root).map_err(|error| vec![format!("site {label}: {error}")])?;
-            raw.gzip = site.compression.is_some_and(|config| config.enabled);
+            let raw = RawStatic::from_directory_site(
+                &site.root,
+                site.clean_urls,
+                &site.not_found_page,
+                site.compression.is_some_and(|config| config.enabled),
+            );
             compile_response(RawResponse::Static(raw), &label).await
         }
         "panel" => {
@@ -195,8 +200,14 @@ fn compile_wp23_options(
         allow_credentials: site.cors.allow_credentials,
         max_age_secs: site.cors.max_age_secs,
     });
-    let response_header_timeout = (site.timeouts_response_secs != 0)
-        .then(|| Duration::from_secs(u64::from(site.timeouts_response_secs)));
+    let mut checked_timeout = |timeout: Result<Option<Duration>, &'static str>| {
+        timeout.unwrap_or_else(|error| {
+            errors.push(format!("site {label}: {error}"));
+            None
+        })
+    };
+    let connect_timeout = checked_timeout(site.connect_timeout());
+    let response_header_timeout = checked_timeout(site.response_header_timeout());
     // WP-24 site authentication (§3.4): basic auth needs at least one
     // user; web auth needs one user or an enabled shared-user pool.
     if site.basic_auth && site.users.is_empty() {
@@ -210,6 +221,8 @@ fn compile_wp23_options(
     crate::config::SiteProxyOptions {
         use_target_host: site.use_target_host,
         forwarded_headers: site.forwarded_headers,
+        connect_timeout,
+        upstream_clients: None,
         response_header_timeout,
         identity,
         rewrites,
@@ -672,11 +685,6 @@ fn site_label(site: &Site) -> String {
     }
 }
 
-/// Synthesizes the raw static response for a site root.
-fn raw_static(root: &str) -> serde_json::Result<RawStatic> {
-    serde_json::from_value(json!({ "root": root }))
-}
-
 /// Synthesizes the raw health check from the site's health fields. Zero
 /// numeric values mean "legacy default" (the webservice model defaults
 /// them to 0), so the fields are omitted and `RawHealthCheck`'s serde
@@ -853,30 +861,40 @@ mod tests {
     async fn compile_static_site() {
         let dir = tempdir().unwrap();
         std::fs::write(dir.path().join("index.html"), "<h1>static-ok</h1>").unwrap();
+        std::fs::write(dir.path().join("about.html"), "<h1>about</h1>").unwrap();
+        std::fs::write(dir.path().join("missing.html"), "<h1>missing</h1>").unwrap();
         let mut static_site = site("static");
         static_site.root = dir.path().to_string_lossy().into_owned();
+        static_site.clean_urls = true;
+        static_site.not_found_page = "missing.html".to_owned();
         let CompiledSiteHandler::Response(response) =
             compile_site_handler(&static_site).await.unwrap()
         else {
             panic!("static site must compile to a response handler");
         };
-        let reply = response
-            .serve(
-                &Method::GET,
-                request_host("docs.test"),
-                &"/".parse::<PathAndQuery>().unwrap(),
-                "/",
-                &HeaderMap::new(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(reply.status(), StatusCode::OK);
-        assert_eq!(reply.headers().get(CONTENT_TYPE).unwrap(), "text/html");
-        let body = BodyExt::collect(reply.into_body())
-            .await
-            .unwrap()
-            .to_bytes();
-        assert_eq!(body, Bytes::from_static(b"<h1>static-ok</h1>"));
+        for (path, status, expected) in [
+            ("/", StatusCode::OK, "<h1>static-ok</h1>"),
+            ("/about", StatusCode::OK, "<h1>about</h1>"),
+            ("/unknown", StatusCode::NOT_FOUND, "<h1>missing</h1>"),
+        ] {
+            let reply = response
+                .serve(
+                    &Method::GET,
+                    request_host("docs.test"),
+                    &path.parse::<PathAndQuery>().unwrap(),
+                    "/",
+                    &HeaderMap::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), status);
+            assert_eq!(reply.headers().get(CONTENT_TYPE).unwrap(), "text/html");
+            let body = BodyExt::collect(reply.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, expected);
+        }
     }
 
     #[tokio::test]

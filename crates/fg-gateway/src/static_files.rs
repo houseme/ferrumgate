@@ -23,8 +23,8 @@ use hyper::{
     Method, Response, StatusCode,
     body::{Bytes, Frame},
     header::{
-        ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-        HeaderMap, HeaderValue, IF_RANGE, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
+        ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+        CONTENT_TYPE, HeaderMap, HeaderValue, IF_RANGE, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
     },
 };
 use percent_encoding::percent_decode_str;
@@ -40,7 +40,8 @@ use tokio_util::io::ReaderStream;
 use crate::web::compress;
 
 static FILE_LOOKUPS: Semaphore = Semaphore::const_new(32);
-static GZIP_WORKERS: Semaphore = Semaphore::const_new(16);
+const MAX_GZIP_RESPONSES: u32 = 16;
+static GZIP_WORKERS: Semaphore = Semaphore::const_new(MAX_GZIP_RESPONSES as usize);
 const CHUNK_BYTES: usize = 64 * 1024;
 const GZIP_QUEUE_DEPTH: usize = 2;
 
@@ -79,7 +80,23 @@ pub struct RawStatic {
     clean_urls: bool,
     not_found: Option<PathBuf>,
     #[serde(skip)]
-    pub(crate) gzip: bool,
+    gzip: bool,
+}
+
+impl RawStatic {
+    pub(crate) fn from_directory_site(
+        root: &str,
+        clean_urls: bool,
+        not_found_page: &str,
+        gzip: bool,
+    ) -> Self {
+        Self {
+            root: PathBuf::from(root),
+            clean_urls,
+            not_found: (!not_found_page.is_empty()).then(|| PathBuf::from(not_found_page)),
+            gzip,
+        }
+    }
 }
 
 pub(crate) struct StaticFiles {
@@ -208,18 +225,17 @@ impl StaticFiles {
             }
         }
 
-        let gzip = if gzip_available && compress::accepts_gzip(method, headers) {
+        let accepts_gzip = gzip_available && compress::accepts_gzip(method, headers);
+        let gzip = if accepts_gzip && method == Method::GET {
             GZIP_WORKERS.try_acquire().ok()
         } else {
             None
         };
-        let encoded = gzip.is_some();
-        let body = if let Some(permit) = gzip {
-            let chunks = if method == Method::HEAD {
-                GzipChunks::default()
-            } else {
+        let encoded = gzip.is_some() || (accepts_gzip && method == Method::HEAD);
+        let body = if encoded {
+            let chunks = gzip.map_or_else(GzipChunks::default, |permit| {
                 gzip_chunks(file, size, permit)
-            };
+            });
             Either::Right(StreamBody::new(
                 StreamEither::Right(chunks).map_ok(Frame::data as fn(Bytes) -> Frame<Bytes>),
             ))
@@ -253,6 +269,11 @@ impl StaticFiles {
         } else {
             headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
             headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            // A transiently saturated encoder pool shouldn't persist an
+            // identity representation under a gzip-capable cache key.
+            if accepts_gzip {
+                headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
         }
         if let Some(range) = range_header {
             headers.insert(
@@ -486,6 +507,36 @@ mod tests {
             .read_to_end(&mut decoded)
             .unwrap();
         assert_eq!(decoded, raw.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn gzip_head_stays_negotiated_when_compressors_are_busy() {
+        let site = tempdir().unwrap();
+        let raw = "Static response fixture. ".repeat(30);
+        write(site.path(), "index.html", &raw);
+        let mut files = compiled(site.path(), false, None).await;
+        files.gzip = true;
+        let busy = GZIP_WORKERS.try_acquire_many(MAX_GZIP_RESPONSES).unwrap();
+        let mut accept = HeaderMap::new();
+        accept.insert(
+            hyper::header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+
+        let head = files.serve(&Method::HEAD, "/", &accept).await.unwrap();
+        assert_eq!(head.headers()[CONTENT_ENCODING], "gzip");
+        assert_eq!(head.headers()[VARY], compress::GZIP_VARY);
+        assert!(!head.headers().contains_key(CONTENT_LENGTH));
+        assert!(!head.headers().contains_key(CACHE_CONTROL));
+        assert!(body_of(head).await.is_empty());
+
+        let fallback = files.serve(&Method::GET, "/", &accept).await.unwrap();
+        assert!(!fallback.headers().contains_key(CONTENT_ENCODING));
+        assert_eq!(fallback.headers()[VARY], compress::GZIP_VARY);
+        assert_eq!(fallback.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(fallback.headers()[CONTENT_LENGTH], raw.len().to_string());
+        assert_eq!(body_of(fallback).await.as_ref(), raw.as_bytes());
+        drop(busy);
     }
 
     #[tokio::test]

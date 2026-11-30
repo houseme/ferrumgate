@@ -1,9 +1,33 @@
 use super::*;
 
+async fn reload_panel(
+    pid: &str,
+    lines: &mut tokio::io::Lines<BufReader<ChildStderr>>,
+) -> Result<()> {
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", pid])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("configuration reloaded") {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("gateway stopped while reloading")
+    })
+    .await?
+}
+
 #[tokio::test]
 async fn panel_inventory_hides_destinations_and_activation_preserves_references() -> Result<()> {
     const PANELS: &str = "/api/webservice/panels";
     const ICONS: &str = "/api/webservice/panels/icons";
+    const EDIT: &str = "/api/webservice/panels/home";
+    const ORDER: &str = "/api/webservice/panels-order";
     const ENABLE: &str = "/api/webservice/panels/home/enable";
     const HOST: &str = "panel.test";
     let directory = tempfile::tempdir()?;
@@ -24,16 +48,19 @@ async fn panel_inventory_hides_destinations_and_activation_preserves_references(
                             {"name": "Public", "url": "https://public.invalid/"},
                             {"name": "Private", "url": "https://private.invalid/?token=panel-fixture", "authOnly": true},
                             {"name": "Hidden", "url": "https://hidden.invalid/", "hide": true}
-                        ]}],
+                        ]},
+                       {"key":"secondary", "name":"Secondary", "group":"Drafts", "enable":false}],
         }),
     )?;
     let initial = store.load_raw("webservice")?;
     let (child, mut lines, address) = start(directory.path()).await?;
+    let pid = child.id().context("fgate pid")?.to_string();
     let mut admin = http_client(connect(address).await?).await?;
     let mut web = http_client(connect(([127, 0, 0, 1], port).into()).await?).await?;
     let (status, body) = get(&mut web, HOST, "/").await?;
     assert_eq!(status, 200);
     let html = std::str::from_utf8(&body)?;
+    assert!(html.contains("<title>Home</title>"));
     assert!(html.contains("public.invalid"));
     assert!(!html.contains("private.invalid"));
     assert!(!html.contains("hidden.invalid"));
@@ -47,7 +74,10 @@ async fn panel_inventory_hides_destinations_and_activation_preserves_references(
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         panels,
-        json!([{"key": "home", "name": "Home", "group": "Launch", "enable": true}])
+        json!([
+            {"key":"home","name":"Home","group":"Launch","enable":true},
+            {"key":"secondary","name":"Secondary","group":"Drafts","enable":false}
+        ])
     );
     let (status, _, icons) = api(&mut admin, Method::GET, ICONS, Some(&read), Value::Null).await?;
     assert_eq!(status, StatusCode::OK);
@@ -60,6 +90,78 @@ async fn panel_inventory_hides_destinations_and_activation_preserves_references(
     );
 
     for (path, grant, request_body, expected) in [
+        (
+            ORDER,
+            None,
+            json!({"keys":["secondary","home"]}),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            ORDER,
+            Some(read.as_str()),
+            json!({"keys":["secondary","home"]}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            ORDER,
+            Some(write.as_str()),
+            json!({"keys":["home"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            ORDER,
+            Some(write.as_str()),
+            json!({"keys":["secondary","secondary"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            ORDER,
+            Some(write.as_str()),
+            json!({"keys":["secondary","missing"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            EDIT,
+            None,
+            json!({"name": "Operations"}),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            EDIT,
+            Some(read.as_str()),
+            json!({"name": "Operations"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            EDIT,
+            Some(write.as_str()),
+            json!({"links": []}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            EDIT,
+            Some(write.as_str()),
+            json!({"name": "  "}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            EDIT,
+            Some(write.as_str()),
+            json!({"remark": "字".repeat(201)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            EDIT,
+            Some(write.as_str()),
+            json!({}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/webservice/panels/missing",
+            Some(write.as_str()),
+            json!({"name": "Operations"}),
+            StatusCode::NOT_FOUND,
+        ),
         (
             ENABLE,
             None,
@@ -91,6 +193,96 @@ async fn panel_inventory_hides_destinations_and_activation_preserves_references(
         assert!(!activated);
     }
     assert_eq!(store.load_raw("webservice")?, initial);
+    assert!(store.versions("webservice")?.is_empty());
+
+    for (input, activation, saved_versions) in [
+        (json!({"remark": "  fixture internal note  "}), false, 1),
+        (json!({"remark": "fixture internal note"}), false, 1),
+        (
+            json!({"name": "  Operations  ", "remark": "fixture internal note"}),
+            true,
+            2,
+        ),
+        (json!({"name": "Operations"}), false, 2),
+    ] {
+        let (status, activated, body) =
+            api(&mut admin, Method::PUT, EDIT, Some(&write), input).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(activated, activation);
+        assert_eq!(body, json!({"ok":true}));
+        assert_eq!(store.versions("webservice")?.len(), saved_versions);
+    }
+    let raw = store
+        .load_raw("webservice")?
+        .context("edited web configuration")?;
+    let saved: fg_gateway::web::FileConfig = serde_json::from_slice(&raw)?;
+    let mut expected: fg_gateway::web::FileConfig =
+        serde_json::from_slice(initial.as_deref().context("original web configuration")?)?;
+    expected.panels[0].name = "Operations".into();
+    expected.panels[0].remark = "fixture internal note".into();
+    assert_eq!(saved, expected);
+    let (status, _, panels) =
+        api(&mut admin, Method::GET, PANELS, Some(&read), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        panels,
+        json!([
+            {"key":"home","name":"Operations","group":"Launch","enable":true},
+            {"key":"secondary","name":"Secondary","group":"Drafts","enable":false}
+        ])
+    );
+    let (status, before_reload) = get(&mut web, HOST, "/").await?;
+    assert_eq!(status, 200);
+    assert!(std::str::from_utf8(&before_reload)?.contains("<title>Home</title>"));
+    reload_panel(&pid, &mut lines).await?;
+    let (status, after_reload) = get(&mut web, HOST, "/").await?;
+    assert_eq!(status, 200);
+    let html = std::str::from_utf8(&after_reload)?;
+    assert!(html.contains("<title>Operations</title>"));
+    assert!(html.contains("public.invalid"));
+    for excluded in ["private.invalid", "hidden.invalid", "fixture internal note"] {
+        assert!(!html.contains(excluded));
+    }
+
+    for (keys, saved_versions) in [
+        (["home", "secondary"], 2),
+        (["secondary", "home"], 3),
+        (["secondary", "home"], 3),
+    ] {
+        let (status, activation, body) = api(
+            &mut admin,
+            Method::PUT,
+            ORDER,
+            Some(&write),
+            json!({"keys":keys}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!activation);
+        assert_eq!(body, json!({"ok":true}));
+        assert_eq!(store.versions("webservice")?.len(), saved_versions);
+    }
+    let versions = store.versions("webservice")?;
+    assert_eq!(store.read_version("webservice", &versions[0].id)?, raw);
+    let reordered = store
+        .load_raw("webservice")?
+        .context("reordered web configuration")?;
+    expected.panels.swap(0, 1);
+    assert_eq!(
+        serde_json::from_slice::<fg_gateway::web::FileConfig>(&reordered)?,
+        expected
+    );
+    let (status, _, panels) =
+        api(&mut admin, Method::GET, PANELS, Some(&read), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        panels,
+        json!([
+            {"key":"secondary","name":"Secondary","group":"Drafts","enable":false},
+            {"key":"home","name":"Operations","group":"Launch","enable":true}
+        ])
+    );
+    assert_eq!(get(&mut web, HOST, "/").await?, (200, after_reload));
 
     for activated in [true, false] {
         let (status, activation, response) = api(
@@ -104,41 +296,209 @@ async fn panel_inventory_hides_destinations_and_activation_preserves_references(
         assert_eq!(status, StatusCode::OK);
         assert_eq!(activation, activated);
         assert_eq!(response, json!({"ok": true}));
-        assert_eq!(store.versions("webservice")?.len(), 1);
+        assert_eq!(store.versions("webservice")?.len(), 4);
     }
     let from_disk = store
         .load_raw("webservice")?
         .context("staged web configuration")?;
     let staged: Value = serde_json::from_slice(&from_disk)?;
     assert_eq!(staged["listeners"][0]["sites"][0]["panel"], "home");
-    assert_eq!(staged["panels"][0]["enable"], false);
+    assert_eq!(staged["panels"][1]["key"], "home");
+    assert_eq!(staged["panels"][1]["enable"], false);
     assert_eq!(
-        staged["panels"][0]["links"][1]["url"],
+        staged["panels"][1]["links"][1]["url"],
         "https://private.invalid/?token=panel-fixture"
     );
     assert_eq!(get(&mut web, HOST, "/").await?.0, 200);
 
-    let pid = child.id().context("fgate pid")?;
-    assert!(
-        Command::new("kill")
-            .args(["-HUP", &pid.to_string()])
-            .status()
-            .await?
-            .success()
-    );
-    timeout(DEADLINE, async {
-        while let Some(line) = lines.next_line().await? {
-            if line.contains("configuration reloaded") {
-                return Ok(());
-            }
-        }
-        anyhow::bail!("gateway stopped while reloading")
-    })
-    .await??;
+    reload_panel(&pid, &mut lines).await?;
     let (status, body) = get(&mut web, HOST, "/").await?;
     assert_eq!(status, 503);
     let html = std::str::from_utf8(&body)?;
     assert!(html.contains(r#"data-panel-status="disabled""#));
     assert!(!html.contains(".invalid"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() -> Result<()> {
+    const PANELS: &str = "/api/webservice/panels";
+    const HOST: &str = "draft.test";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    store.save(
+        "webservice",
+        &json!({
+            "settings": {"enable":true},
+            "listeners": [{"key":"edge", "enable":true, "listenIp":"127.0.0.1","port":port,
+                           "sites":[{"key":"site","domains":[HOST],"siteType":"panel","panel":"draft"}]}],
+            "panels":[{"key":"saved","name":"Saved","group":"Original","links":[
+                {"name":"Private","url":"https://private.invalid/?token=panel-fixture","authOnly":true}
+            ]},{"key":"second","name":"Second","enable":false}]
+        }),
+    )?;
+    let initial = store
+        .load_raw("webservice")?
+        .context("initial configuration")?;
+    let original: fg_gateway::web::FileConfig = serde_json::from_slice(&initial)?;
+    let (child, mut lines, address) = start(directory.path()).await?;
+    let pid = child.id().context("fgate pid")?.to_string();
+    let mut admin = http_client(connect(address).await?).await?;
+    let mut web = http_client(connect(([127, 0, 0, 1], port).into()).await?).await?;
+    assert_eq!(get(&mut web, HOST, "/").await?.0, 404);
+
+    let (_, _, manifest) = api(
+        &mut admin,
+        Method::GET,
+        "/api/openapi.json",
+        Some(&read),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(
+        manifest["paths"][PANELS]["post"]["x-required-scope"],
+        "webservice:write"
+    );
+
+    for (auth, input, expected) in [
+        (None, json!({"name":"Draft"}), StatusCode::UNAUTHORIZED),
+        (
+            Some(read.as_str()),
+            json!({"name":"Draft"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","enable":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","customCss":"panel-fixture"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","links":[{"name":"Link","url":"https://example.invalid","authOnly":true}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","links":[{"name":"Link","url":"https://user:panel-fixture@example.invalid/"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","links":[{"name":"Link","url":"https://example.invalid/?token=panel-fixture"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","links":[{"name":"Link","url":"https://example.invalid/{host}"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","links":[{"name":"Link","url":"javascript:void(0)"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"  "}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"key":"icons","name":"Draft"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"key":"saved","name":"Draft"}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (status, activation, body) = api(&mut admin, Method::POST, PANELS, auth, input).await?;
+        assert_eq!(status, expected, "{body}");
+        assert!(!activation);
+        assert!(!body.to_string().contains("panel-fixture"));
+    }
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(initial.as_slice())
+    );
+    assert!(store.versions("webservice")?.is_empty());
+
+    let request_body = json!({
+        "key":"draft","name":"  Draft  ","group":"Ops","remark":"panel-fixture",
+        "links":[{"name":"Docs","url":"https://docs.invalid/guides"}]
+    });
+    let summary = json!({"key":"draft","name":"Draft","group":"Ops","enable":false});
+    for activation in [true, false] {
+        let (status, activated, body) = api(
+            &mut admin,
+            Method::POST,
+            PANELS,
+            Some(&write),
+            request_body.clone(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(activated, activation);
+        assert_eq!(body, summary);
+        assert_eq!(store.versions("webservice")?.len(), 1);
+    }
+    let versions = store.versions("webservice")?;
+    assert_eq!(store.read_version("webservice", &versions[0].id)?, initial);
+    let saved: fg_gateway::web::FileConfig =
+        serde_json::from_slice(&store.load_raw("webservice")?.context("saved draft")?)?;
+    assert_eq!(saved.settings, original.settings);
+    assert_eq!(saved.listeners, original.listeners);
+    assert_eq!(&saved.panels[..2], &original.panels);
+    assert_eq!(saved.panels[2].links[0].url, "https://docs.invalid/guides");
+    let (_, _, panels) = api(&mut admin, Method::GET, PANELS, Some(&read), Value::Null).await?;
+    assert_eq!(panels[0]["key"], "saved");
+    assert_eq!(panels[1]["key"], "second");
+    assert_eq!(panels[2], summary);
+    assert!(!panels.to_string().contains(".invalid"));
+    assert!(!panels.to_string().contains("panel-fixture"));
+
+    reload_panel(&pid, &mut lines).await?;
+    assert_eq!(get(&mut web, HOST, "/").await?.0, 503);
+    let (status, activation, _) = api(
+        &mut admin,
+        Method::PUT,
+        "/api/webservice/panels/draft/enable",
+        Some(&write),
+        json!({"enable":true}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activation);
+    reload_panel(&pid, &mut lines).await?;
+    let (status, page) = get(&mut web, HOST, "/").await?;
+    assert_eq!(status, 200);
+    assert!(std::str::from_utf8(&page)?.contains("https://docs.invalid/guides"));
+    assert!(!std::str::from_utf8(&page)?.contains("panel-fixture"));
+
+    let (status, activation, generated) = api(
+        &mut admin,
+        Method::POST,
+        PANELS,
+        Some(&write),
+        json!({"name":"Empty draft"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activation);
+    let key = generated["key"].as_str().context("generated panel key")?;
+    assert_eq!(key.len(), 12);
+    assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_eq!(generated["enable"], false);
     Ok(())
 }

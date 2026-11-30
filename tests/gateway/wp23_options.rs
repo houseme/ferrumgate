@@ -153,9 +153,7 @@ async fn spawn_frontend(proxy: Proxy) -> Result<SocketAddr> {
     Ok(addr)
 }
 
-/// Compiles the sites through the webservice bridge (exactly what the
-/// listener pipeline would store) and fronts them with one proxy.
-async fn spawn_gateway(sites: Vec<Site>) -> Result<SocketAddr> {
+async fn compile_gateway(sites: Vec<Site>) -> Result<Proxy> {
     let listener = Listener {
         key: "wp23".to_owned(),
         enable: true,
@@ -171,7 +169,12 @@ async fn spawn_gateway(sites: Vec<Site>) -> Result<SocketAddr> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(rustls::RootCertStore::empty())
     .with_no_client_auth();
-    spawn_frontend(Proxy::new(routes, &Settings::default(), tls)).await
+    Ok(Proxy::new(routes, &Settings::default(), tls))
+}
+
+/// Compiles the sites through the webservice bridge and serves them over loopback.
+async fn spawn_gateway(sites: Vec<Site>) -> Result<SocketAddr> {
+    spawn_frontend(compile_gateway(sites).await?).await
 }
 
 /// A proxy site on `domain` towards `backend`, with the WP-23 option
@@ -462,5 +465,34 @@ async fn site_response_header_timeout() -> Result<()> {
         Value::Null,
         "the 504 reply is the gateway's plain-text body, not the echo"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn equal_connect_timeouts_share_generation_clients() -> Result<()> {
+    let backend = "127.0.0.1:9000".parse()?;
+    let sites = [
+        ("one.test", 3),
+        ("two.test", 3),
+        ("other.test", 4),
+        ("default.test", 2),
+        ("inherit.test", 0),
+    ]
+    .into_iter()
+    .map(|(host, seconds)| proxy_site(host, backend, |site| site.timeouts_connect_secs = seconds))
+    .collect();
+    let proxy = compile_gateway(sites).await?;
+    let clients = |host| {
+        let route = &proxy.routes.by_host[host][0];
+        let crate::config::RouteAction::Proxy(route) = &route.action else {
+            unreachable!("fixture has only proxy sites");
+        };
+        route.options.upstream_clients.as_ref()
+    };
+    let first = clients("one.test").unwrap();
+    assert!(Arc::ptr_eq(first, clients("two.test").unwrap()));
+    assert!(!Arc::ptr_eq(first, clients("other.test").unwrap()));
+    assert!(clients("default.test").is_none());
+    assert!(clients("inherit.test").is_none());
     Ok(())
 }
