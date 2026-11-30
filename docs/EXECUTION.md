@@ -2489,3 +2489,49 @@ Chrome 直连与实际 Unix `/app/gately/` 前缀均通过。管理员和只读�
 恢复后的锁定 WASM 构建为 2,305,803 字节，gzip 为 333,746 字节。真实 Chrome 管理 TCP 和 Unix 网关前缀各录得 28 条预期同源 API 响应，均收到了 gzip。合成 Unix Docker socket 提供两个容器，分别按点击读取单次统计。备份页读取实际本地 ZIP 的元数据。管理员可读取测试生成的审计记录，只读会话未发送审计请求。两种身份均读到非零 RSS 历史样本，指标切换不补发请求，观察 5.5 秒无轮询。390 像素布局无横向溢出，脚本异常为 0。
 
 恢复后使用 macOS arm64 与 Rust stable 1.100.1 重新验收。锁定依赖的离线全工作区通过 3,020 项，忽略 22 项，失败 0 项。独立 UI 的 11 项 Rust 测试、WASM 严格 Clippy、锁定发布构建及 Docker 独立功能提交编译均通过。离线核心 API 快照、本机与 Linux x86_64 严格 Clippy 和 Rustdoc、最小及仅 WebDAV 构建、格式、差异、工作流和模块清单均通过。真实 Docker 引擎与生产负载仍需实测。
+
+### 2026-12-01 管理列表与运维暂存
+
+从 `c57cc40` 开始复核 90 份 Markdown 文档、79 个工作包及 27 个模块 ID。先整合到 `92a17c3`，再合入以 `936ee13` 为止的运维视图与账号轮换。主方案与本地细化索引一致。当前 6 项已完成，60 项部分实现，6 项有回环验收，7 项有组件验收。
+
+本轮基于 `92a17c3` 的快照在 macOS arm64、Rust stable 1.100.1 和独立 Cargo 构建目录中通过 3,023 项锁定依赖的离线工作区测试，失败 0 项。默认跳过的 9 项 Pebble 回环全部单独通过。文档测试按配置跳过 13 项。格式、严格 Clippy 与 Rustdoc、核心 API 契约、模块清单、无默认特性和全特性构建、`actionlint` 及差异检查均通过。
+
+管理台通过 6 项宿主单测和锁定依赖的离线 Trunk release 构建。通过本地服务加载产物并在 Chrome 登录后，确认总览的 27 个模块显示三页，刷新后留在第 2 页，按 `DOCKER` 筛选后再次刷新仍显示该查询和唯一结果。首次未登录的会话请求返回 401，浏览器的 favicon 请求返回 404。
+
+整合 `936ee13` 后，WebDAV、核心 API、Web 管理、DDNS、Docker、存储与备份共 24 项回归通过。管理台 11 项宿主单测和离线发布构建通过。Chrome 使用最终整合的后端及构建产物，复验筛选和页码保持，并确认 Docker、备份和审计入口仍可见。
+
+以 `92a17c3` 为基线对本轮代码做同机回环 HTTP/1.1 代理 ABBA 对照。8 条长连接请求固定 1 KiB 响应，每轮 80,000 次均返回 HTTP 200。A1/B1/B2/A2 吞吐依次为 36,971 / 36,782 / 35,684 / 35,656 请求每秒，p95 依次为 278 / 281 / 294 / 294 微秒。候选平均吞吐较基线低 0.22%，基线首尾漂移 3.55%，该负载下未得到可区分的吞吐变化。
+
+### WP-29 停用面板外观暂存
+
+`PUT /api/webservice/panels/{key}/appearance` 需要 `webservice:write`，接收最多 8 KiB 的标题、副标题、描述及桌面和移动端列数。仅允许停用面板，保存使用候选配置校验、版本比对和历史。已有富链接和分组保留，核心 API 快照包含新路由。
+
+### WP-40 DDNS 停用记录草稿
+
+`POST /api/ddns/tasks/{key}/records` 需要 `ddns:write`，接收最多 8 KiB 的记录草稿，复用任务和提供商配置规则。仅追加停用记录，返回记录键。完整原稿按版本比对保存，新草稿随下次启动可见，等价的显式键请求可重复提交。
+
+### WP-43 执行文件忙探测重试
+
+安装版本探测只在进程启动返回 `ExecutableFileBusy` 时等待 20 毫秒并重试一次，沿用总期限。新增 Linux 回归覆盖写描述符释放后的探测。本机 Linux arm64 的独立并发实验在 1,280 次启动中复现了 251 次繁忙错误，加入一次重试后未再出现该错误。`c57cc40` 的远端安装失败日志未记录实际系统错误码。[Rust 上游记录](https://github.com/rust-lang/rust/issues/114554)
+
+### WP-60 镜像清单
+
+`GET /api/docker/images` 需要 `docker:read`，通过显式配置的 Unix socket 查询固定的 Engine 镜像清单。复用四个读取名额和 3 秒期限，读取上限 4 MiB、至多 1,000 条。响应包含镜像标识、标签、摘要、时间、大小、容器数和悬空标记。[Docker Engine API](https://docs.docker.com/reference/api/engine/version/v1.52/)
+
+### WP-67 本地挂载启停暂存
+
+Unix `PUT /api/storage/mounts/{key}/enable` 需要 `storage:write`，接受最多 1 KiB 的布尔请求。仅本地挂载可通过该入口暂存，启用前重新打开运行时使用的受限路径。保存只更新启用值，使用精确版本比对和历史，变化在重启后应用。
+
+### WP-70 本地备份摘要核验
+
+Unix 管理员会话可用 `POST /api/backup/local/{name}/verify` 发送最多 1 KiB 的 JSON，提交 64 个十六进制字符的 SHA-256。用已有下载名额及固定描述符读取原始归档字节，64 KiB 分块下检查取消、30 秒期限和文件变更。响应只给匹配结果。
+
+### WP-81 总览模块列表
+
+沿用总览与 Web 只读页的共用搜索、排序和分页控件。总览刷新时在应用状态中保留搜索词与页码，数据减少时收拢并保存页码。进入登录或改密流程时重置总览查询。通用列表编辑、跨页选择和批量操作仍待接入。
+
+### WP-91 管理界面构建门禁
+
+独立 Ubuntu 作业预取 UI 锁文件的全部依赖，供 Trunk 读取未按目标筛选的 Cargo 元数据，并校验 Trunk 0.22.2 和 wasm-bindgen 0.2.130 的发布资产。`xtask ci ui` 离线运行 UI 格式检查、宿主单测与现有 Trunk release 构建。CI 复用独立 UI 目标缓存，首次远端运行待验。[Trunk 发布](https://github.com/trunk-rs/trunk/releases/tag/v0.22.2) · [wasm-bindgen 发布](https://github.com/wasm-bindgen/wasm-bindgen/releases/tag/0.2.130)
+
+`c57cc40` 的 CI 在托管程序安装探测用例失败，其后的 API 目录、Rustdoc 和 Pebble 因而跳过。该次日志未记录具体系统错误。供应链任务报告 `RUSTSEC-2023-0071`。[测试作业](https://github.com/houseme/ferrumgate/actions/runs/46469782105/job/142028203341) · [供应链作业](https://github.com/houseme/ferrumgate/actions/runs/46469782105/job/142028203857)
