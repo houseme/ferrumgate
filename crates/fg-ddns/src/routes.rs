@@ -19,6 +19,7 @@
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
 //! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` |
 //! | PUT | `/api/ddns/tasks/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
+//! | PUT | `/api/ddns/tasks/{key}/metadata` | `{"name"?:string,"remark"?:string}` (at least one) | `{"ok":true}` — managed staging for the next restart |
 //! | PUT | `/api/ddns/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
 //! | PUT | `/api/ddns/tasks-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` |
 //! | PUT | `/api/ddns/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
@@ -253,7 +254,7 @@ pub(crate) fn mount_admin(
         .upload_route(
             Method::PUT,
             "/api/ddns/tasks/{key}/metadata",
-            "Save a DDNS task's name and remark for the next restart",
+            "Save a DDNS task name or remark for the next restart",
             8 * 1024,
             move |Path(key): Path<String>, ApiJson(metadata): ApiJson<TaskMetadata>| async move {
                 if !valid_key(&key) {
@@ -661,21 +662,31 @@ fn stage_task_metadata(
     key: &str,
     metadata: TaskMetadata,
 ) -> Result<bool, ApiError> {
-    let name = metadata.name.trim();
-    let remark = metadata.remark.trim();
-    if name.is_empty()
-        || name.chars().count() > limits::NAME_MAX_CHARS
-        || name.chars().any(char::is_control)
-        || remark.chars().count() > limits::REMARK_FIELD_MAX_CHARS
-        || remark.chars().any(char::is_control)
-    {
+    let name = metadata.name.as_deref().map(str::trim);
+    let remark = metadata.remark.as_deref().map(str::trim);
+    if name.is_none() && remark.is_none() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "expected a DDNS task name or remark",
+        ));
+    }
+    if name.is_some_and(|name| {
+        name.is_empty()
+            || name.chars().count() > limits::NAME_MAX_CHARS
+            || name.chars().any(char::is_control)
+    }) || remark.is_some_and(|remark| {
+        remark.chars().count() > limits::REMARK_FIELD_MAX_CHARS
+            || remark.chars().any(char::is_control)
+    }) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid DDNS task name or remark",
         ));
     }
     let (index, task) = unique_managed_task(config.tasks, key)?;
-    if task.name.trim() == name && task.remark.trim() == remark {
+    if name.is_none_or(|name| task.name.trim() == name)
+        && remark.is_none_or(|remark| task.remark.trim() == remark)
+    {
         return Ok(false);
     }
     update_managed_document(store, raw, |document| {
@@ -684,8 +695,12 @@ fn stage_task_metadata(
             .and_then(|tasks| tasks.get_mut(index))
             .and_then(Value::as_object_mut)
             .ok_or_else(config_error)?;
-        entry.insert("name".to_owned(), Value::from(name));
-        entry.insert("remark".to_owned(), Value::from(remark));
+        if let Some(name) = name {
+            entry.insert("name".to_owned(), Value::from(name));
+        }
+        if let Some(remark) = remark {
+            entry.insert("remark".to_owned(), Value::from(remark));
+        }
         Ok(())
     })
 }
@@ -1923,8 +1938,14 @@ struct Enable {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskMetadata {
-    name: String,
-    remark: String,
+    #[serde(default, deserialize_with = "metadata_string")]
+    name: Option<String>,
+    #[serde(default, deserialize_with = "metadata_string")]
+    remark: Option<String>,
+}
+
+fn metadata_string<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -2289,8 +2310,8 @@ mod tests {
         store.save(crate::CONFIG_NAME, &original)?;
         let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
         let metadata = || TaskMetadata {
-            name: "after".to_owned(),
-            remark: "  note  ".to_owned(),
+            name: Some("after".to_owned()),
+            remark: Some("  note  ".to_owned()),
         };
         assert!(
             stage_task_metadata(

@@ -467,6 +467,18 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         (
             metadata_path,
             Some(writer.as_str()),
+            Some("{}"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(r#"{"name":null,"remark":"note"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
             Some(oversized.as_str()),
             StatusCode::BAD_REQUEST,
         ),
@@ -778,6 +790,68 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let saved = store.load_raw("ddns")?.context("generated-key draft")?;
     assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
     assert_eq!(store.versions("ddns")?.len(), 9);
+
+    let metadata_path = "/api/ddns/tasks/212345abcdef/metadata";
+    let mut previous = saved;
+    for (payload, field, value, revision_count) in [
+        (r#"{"name":"  Home lab  "}"#, "name", "Home lab", 10),
+        (
+            r#"{"remark":"  Secondary uplink  "}"#,
+            "remark",
+            "Secondary uplink",
+            11,
+        ),
+        (r#"{"remark":" "}"#, "remark", "", 12),
+    ] {
+        let (status, headers, bytes) = request_with_body(
+            address,
+            Method::PUT,
+            metadata_path,
+            Some(&writer),
+            Some(payload),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["x-ferrumgate-activation"], "restart");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes)?,
+            json!({"ok": true})
+        );
+        expected["tasks"][0][field] = json!(value);
+        let current = store
+            .load_raw("ddns")?
+            .context("partially saved task metadata")?;
+        assert_eq!(serde_json::from_slice::<Value>(&current)?, expected);
+        let revisions = store.versions("ddns")?;
+        assert_eq!(revisions.len(), revision_count);
+        assert_eq!(store.read_version("ddns", &revisions[0].id)?, previous);
+        previous = current;
+    }
+
+    let (status, headers, _) = request_with_body(
+        address,
+        Method::PUT,
+        metadata_path,
+        Some(&writer),
+        Some(r#"{"name":"Home lab"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.versions("ddns")?.len(), 12);
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(previous.as_slice())
+    );
+    let (status, bytes) = request(address, Method::GET, "/api/ddns/tasks", Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let tasks: Vec<Value> = serde_json::from_slice(&bytes)?;
+    let active_lab = tasks
+        .iter()
+        .find(|task| task["key"] == "212345abcdef")
+        .context("active lab task")?;
+    assert_eq!(active_lab["name"], "lab");
+    assert_eq!(active_lab["enable"], false);
 
     child.kill().await?;
     Ok(())
