@@ -10,14 +10,9 @@ pub mod runtime;
 pub mod session;
 pub mod validate;
 
-use std::{
-    collections::HashSet,
-    net::{IpAddr, Ipv4Addr},
-    sync::Arc,
-    time::SystemTime,
-};
+use std::{collections::HashSet, sync::Arc, time::SystemTime};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use fg_config::{ConfigStore, Loaded};
 use fg_core::events::EventBus;
 use fg_files::{FailureReporter, FileUsersStore, ServiceKind, ServiceUsage, Throttle};
@@ -79,25 +74,6 @@ impl Module {
         let Loaded::Found(mut settings) = store.load::<Settings>(CONFIG_NAME)? else {
             return Ok(None);
         };
-        if settings.enable {
-            ensure!(
-                !settings.tls_mode.requires_tls(),
-                "FTPS requires the live gateway certificate provider"
-            );
-            let listen = *settings
-                .listen_ip
-                .get_or_insert(IpAddr::V4(Ipv4Addr::LOCALHOST));
-            ensure!(
-                listen.is_loopback(),
-                "FTP control listener must bind to loopback"
-            );
-            ensure!(
-                settings.public_host.is_none_or(|address| address == listen),
-                "FTP publicHost must match its loopback listener"
-            );
-            // Directory-mode cleartext accepts passive file transfers only.
-            settings.disable_active_mode = true;
-        }
         let users = FileUsersStore::load_with_options(
             store.clone(),
             Arc::new(Throttle::new()),
@@ -105,37 +81,13 @@ impl Module {
             limits::DEFAULT_BCRYPT_COST,
             Arc::new(SystemTime::now),
         )
-        .or_else(|error| {
-            ensure!(
-                !(settings.enable && settings.shared_users),
-                "invalid shared users configuration for FTP"
-            );
-            Ok::<_, anyhow::Error>(error.store)
-        })?;
-        let problems =
-            validate::validate_settings(&settings, users.usable_user_count(), false, true);
-        ensure!(
-            problems.is_empty(),
-            "invalid FTP configuration fields: {}",
-            problems
-                .into_iter()
-                .map(|problem| problem.field)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        ensure!(
-            !settings
-                .users
-                .iter()
-                .any(|user| user.password == limits::SECRET_MASK)
-                && (!settings.shared_users
-                    || !users
-                        .snapshot()
-                        .users
-                        .iter()
-                        .any(|user| user.password == limits::SECRET_MASK)),
-            "FTP configuration contains a masked password instead of a stored credential"
-        );
+        .unwrap_or_else(|error| error.store);
+        validate::validate_managed_settings(&settings, &users)?;
+        if settings.enable {
+            settings.listen_ip = settings.managed_listen_ip();
+            // Directory-mode cleartext accepts passive file transfers only.
+            settings.disable_active_mode = true;
+        }
         Ok(Some(Self::from_config(store, Deps::new(users), settings)))
     }
 
@@ -193,6 +145,7 @@ impl Module {
         });
 
         let state = Arc::new(RoutesState {
+            store,
             settings: settings_lock,
             shared_users: deps.shared_users,
             runtime: Arc::clone(&runtime),

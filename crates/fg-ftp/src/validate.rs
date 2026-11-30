@@ -7,7 +7,8 @@ use std::{
     path::Path,
 };
 
-use fg_files::{hash_password, is_bcrypt_hash, is_exposable, mask_password};
+use anyhow::ensure;
+use fg_files::{FileUsersStore, hash_password, is_bcrypt_hash, is_exposable, mask_password};
 use serde::Serialize;
 
 use crate::model::{LocalUser, Settings, TlsMode, limits};
@@ -29,6 +30,55 @@ pub fn normalize_settings(settings: &mut Settings) {
     if settings.connection_timeout == 0 {
         settings.connection_timeout = limits::DEFAULT_CONNECTION_TIMEOUT_SECS;
     }
+}
+
+/// Validates the persisted configuration supported by directory-mode FTP.
+pub(crate) fn validate_managed_settings(
+    settings: &Settings,
+    users: &FileUsersStore,
+) -> anyhow::Result<()> {
+    if settings.enable {
+        ensure!(
+            !settings.tls_mode.requires_tls(),
+            "FTPS requires the live gateway certificate provider"
+        );
+        let listen = settings
+            .managed_listen_ip()
+            .filter(IpAddr::is_loopback)
+            .ok_or_else(|| anyhow::anyhow!("FTP control listener must bind to loopback"))?;
+        ensure!(
+            settings.public_host.is_none_or(|address| address == listen),
+            "FTP publicHost must match its loopback listener"
+        );
+        ensure!(
+            !settings.shared_users || !users.is_broken(),
+            "invalid shared users configuration for FTP"
+        );
+    }
+    let problems = validate_settings(settings, users.usable_user_count(), false, true);
+    ensure!(
+        problems.is_empty(),
+        "invalid FTP configuration fields: {}",
+        problems
+            .into_iter()
+            .map(|problem| problem.field)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    ensure!(
+        !settings
+            .users
+            .iter()
+            .any(|user| user.password == limits::SECRET_MASK)
+            && (!settings.shared_users
+                || !users
+                    .snapshot()
+                    .users
+                    .iter()
+                    .any(|user| user.password == limits::SECRET_MASK)),
+        "FTP configuration contains a masked password instead of a stored credential"
+    );
+    Ok(())
 }
 
 /// Returns a copy of `settings` with all non-empty local user passwords masked

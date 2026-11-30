@@ -1,6 +1,9 @@
 //! Configuration models, defaults, and resource limits for FTP & FTPS (`ftp.json`, WP-64).
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
 
 use fg_files::Mount;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -164,6 +167,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The loopback default of an enabled directory-mode control listener.
+    pub fn managed_listen_ip(&self) -> Option<IpAddr> {
+        self.listen_ip
+            .or_else(|| self.enable.then_some(Ipv4Addr::LOCALHOST.into()))
+    }
+
     /// Returns the effective idle timeout (`0` falls back to 900s).
     pub fn effective_idle_timeout(&self) -> Duration {
         let secs = if self.idle_timeout == 0 {

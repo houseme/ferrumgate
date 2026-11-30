@@ -1,11 +1,18 @@
-use std::sync::Arc;
+use std::{net::IpAddr, sync::Arc};
 
 use anyhow::Result;
-use axum::http::Method;
-use fg_admin::{ApiRouter, SettingsState};
+use axum::{
+    Json,
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
+};
+use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
-use fg_ftp::{Module, routes};
+use fg_ftp::{CONFIG_NAME, Module, RoutesState, RuntimeStatus, Settings, routes, validate};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+
+const SETTINGS_PATH: &str = "/api/ftp/settings";
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -26,19 +33,194 @@ pub(super) fn prepare(
 }
 
 pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
-    let settings = module.routes_state();
-    let status = settings.clone();
+    let state = module.routes_state();
+    let workers = Arc::new(Semaphore::new(2));
     router
         .route(
             Method::GET,
-            "/api/ftp/settings",
-            "Get masked FTP settings",
-            move || routes::get_settings(settings),
+            SETTINGS_PATH,
+            "Get masked desired FTP settings",
+            {
+                let state = state.clone();
+                let workers = workers.clone();
+                move || settings_view(state, workers, None)
+            },
         )
+        .route(Method::PUT, SETTINGS_PATH, "Stage FTP listener settings", {
+            let state = state.clone();
+            move |ApiJson(update): ApiJson<SettingsUpdate>| {
+                settings_view(state, workers, Some(update))
+            }
+        })
         .route(
             Method::GET,
             "/api/ftp/status",
             "Get FTP listener status",
-            move || routes::get_status(status),
+            move || routes::get_status(state),
         )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingsUpdate {
+    enable: Option<bool>,
+    listen_ip: Option<String>,
+    port: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct SettingsView {
+    #[serde(flatten)]
+    config: Settings,
+    status: RuntimeStatus,
+}
+
+async fn settings_view(
+    state: Arc<RoutesState>,
+    workers: Arc<Semaphore>,
+    update: Option<SettingsUpdate>,
+) -> Result<(HeaderMap, Json<SettingsView>), ApiError> {
+    let permit = workers.try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "FTP configuration workers are busy",
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let read_error = || {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not read FTP configuration",
+            )
+        };
+        let raw = state
+            .store
+            .load_raw(CONFIG_NAME)
+            .map_err(|_| read_error())?
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "FTP configuration is missing"))?;
+        let config = serde_json::from_slice(&raw).map_err(|_| read_error())?;
+        let (config, changed) = if let Some(update) = update {
+            stage_settings(&state, &raw, config, update)?
+        } else {
+            (config, false)
+        };
+        let mut config = validate::mask_settings(&config);
+        validate::normalize_settings(&mut config);
+        config.listen_ip = config.managed_listen_ip();
+        if config.enable {
+            config.disable_active_mode = true;
+        }
+        let mut headers = HeaderMap::new();
+        if changed {
+            headers.insert(
+                "x-ferrumgate-activation",
+                HeaderValue::from_static("restart"),
+            );
+        }
+        Ok((
+            headers,
+            Json(SettingsView {
+                config,
+                status: state.runtime.status(),
+            }),
+        ))
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "FTP configuration operation failed",
+        )
+    })?
+}
+
+fn stage_settings(
+    state: &RoutesState,
+    raw: &[u8],
+    mut config: Settings,
+    update: SettingsUpdate,
+) -> Result<(Settings, bool), ApiError> {
+    let enable = update.enable.unwrap_or(config.enable);
+    let port = update.port.unwrap_or(config.port);
+    let mut listen_ip = config.listen_ip;
+    if let Some(raw_ip) = update.listen_ip {
+        let raw_ip = raw_ip.trim();
+        let requested = if raw_ip.is_empty() {
+            None
+        } else {
+            Some(
+                raw_ip
+                    .parse::<IpAddr>()
+                    .ok()
+                    .filter(IpAddr::is_loopback)
+                    .ok_or_else(|| {
+                        ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "FTP listener must bind to loopback",
+                        )
+                    })?,
+            )
+        };
+        if requested != config.managed_listen_ip() {
+            listen_ip = requested;
+        }
+    }
+    if enable == config.enable && port == config.port && listen_ip == config.listen_ip {
+        return Ok((config, false));
+    }
+    config.enable = enable;
+    config.port = port;
+    config.listen_ip = listen_ip;
+    state
+        .validate_staged_settings(&config)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid staged FTP settings"))?;
+    let saved = state
+        .store
+        .save_if_unchanged(CONFIG_NAME, Some(raw), &config)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not save FTP configuration",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "FTP configuration changed; read it and retry",
+            )
+        })?;
+    Ok((config, saved.changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn staged_listener_rejects_stale_configuration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = ConfigStore::open(temp.path())?;
+        let config = Settings::default();
+        store.save(CONFIG_NAME, &config)?;
+        let module =
+            Module::configured(store.clone(), EventBus::default())?.expect("configured FTP");
+        let raw = store.load_raw(CONFIG_NAME)?.expect("initial settings");
+        let newer = Settings {
+            port: 2122,
+            ..Settings::default()
+        };
+        store.save(CONFIG_NAME, &newer)?;
+        let latest = store.load_raw(CONFIG_NAME)?;
+        let update = serde_json::from_str(r#"{"port":2123}"#)?;
+
+        assert_eq!(
+            stage_settings(&module.routes_state(), &raw, config, update)
+                .expect_err("conflicting staged write")
+                .status,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(store.load_raw(CONFIG_NAME)?, latest);
+        Ok(())
+    }
 }

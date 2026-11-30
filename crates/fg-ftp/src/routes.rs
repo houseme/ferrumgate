@@ -14,6 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use fg_config::ConfigStore;
 use fg_files::FileUsersStore;
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -25,11 +26,24 @@ pub type PersistFn = Arc<dyn Fn(&Settings) -> anyhow::Result<()> + Send + Sync>;
 
 /// Shared state for FTP management routes.
 pub struct RoutesState {
+    pub store: Arc<ConfigStore>,
     pub settings: Arc<RwLock<Settings>>,
     pub shared_users: Arc<FileUsersStore>,
     pub runtime: Arc<FtpRuntime>,
     pub persist: PersistFn,
     pub bcrypt_cost: u32,
+}
+
+impl RoutesState {
+    /// Validates desired settings against shared users available on restart.
+    pub fn validate_staged_settings(&self, settings: &Settings) -> anyhow::Result<()> {
+        if settings.shared_users {
+            let users = FileUsersStore::open(self.store.clone());
+            validate::validate_managed_settings(settings, &users)
+        } else {
+            validate::validate_managed_settings(settings, &self.shared_users)
+        }
+    }
 }
 
 /// Mounts `/api/ftp/*` management endpoints onto `router`:
