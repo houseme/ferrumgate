@@ -143,9 +143,25 @@ pub struct Recovery {
 /// Reads a bounded, regular pending state file. A missing or unreadable
 /// file is no pending change for callers of this best-effort reader.
 pub fn read_state(dir: &Path) -> Option<PendingConfirm> {
-    let file = open_state(dir).ok()??;
-    let bytes = read_limited(file, MAX_BYTES).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    read_state_checked(dir).ok().flatten()
+}
+
+fn read_state_checked(dir: &Path) -> Result<Option<PendingConfirm>> {
+    let Some(file) = open_state(dir).context("open pending confirmation state")? else {
+        return Ok(None);
+    };
+    let bytes = read_limited(file, MAX_BYTES).context("read pending confirmation state")?;
+    parse_pending(&bytes).map(Some)
+}
+
+fn parse_pending(bytes: &[u8]) -> Result<PendingConfirm> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "parse pending confirmation state at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })
 }
 
 /// The exact pending state observed when a confirmation connection begins.
@@ -200,8 +216,7 @@ impl ConfigStore {
         {
             return Ok(ConfirmResult::Stale);
         }
-        let pending: PendingConfirm =
-            serde_json::from_slice(&expected.bytes).context("decode pending confirmation")?;
+        let pending = parse_pending(&expected.bytes)?;
         if pending.rollback {
             return Ok(ConfirmResult::RollingBack);
         }
@@ -389,7 +404,7 @@ fn remove_state(dir: &Path) {
 /// archived contents. A deferred window starts on this boot.
 pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
     let _transaction = lock_state(dir, true)?;
-    let Some(mut pending) = read_state(dir) else {
+    let Some(mut pending) = read_state_checked(dir)? else {
         return Ok(Recovery {
             restore: BTreeMap::new(),
             rolled_back: Vec::new(),
@@ -485,7 +500,7 @@ pub fn discard(dir: &Path) {
 /// went wrong while the change was live.
 pub fn request_rollback(dir: &Path, errors: Vec<String>) -> Result<()> {
     let _transaction = lock_state(dir, true)?;
-    let Some(mut pending) = read_state(dir) else {
+    let Some(mut pending) = read_state_checked(dir)? else {
         bail!("没有待确认的变更");
     };
     pending.rollback = true;
@@ -494,45 +509,83 @@ pub fn request_rollback(dir: &Path, errors: Vec<String>) -> Result<()> {
 }
 
 /// Registers a new pending change or merges into the running one; merging
-/// keeps the first pre-save contents and restarts the window.
+/// keeps the first pre-save contents and restarts the window after any
+/// pending restart requirement is satisfied.
 pub fn begin(
     dir: &Path,
     files: BTreeMap<String, Option<String>>,
     timeout: Duration,
     now: SystemTime,
 ) -> Result<PendingConfirm> {
+    register(dir, files, timeout, now, false)
+}
+
+/// Registers the restart-required settings path, merging with any existing
+/// pending change and starting the window on the next boot.
+pub fn begin_wait_restart(
+    dir: &Path,
+    files: BTreeMap<String, Option<String>>,
+    timeout: Duration,
+    now: SystemTime,
+) -> Result<()> {
+    register(dir, files, timeout, now, true).map(|_| ())
+}
+
+fn register(
+    dir: &Path,
+    files: BTreeMap<String, Option<String>>,
+    timeout: Duration,
+    now: SystemTime,
+    wait_restart: bool,
+) -> Result<PendingConfirm> {
     let _transaction = lock_state(dir, true)?;
+    let previous = read_state_checked(dir)?;
+    anyhow::ensure!(
+        !previous.as_ref().is_some_and(|state| state.rollback),
+        "pending confirmation rollback in progress"
+    );
+    let wait_restart = wait_restart || previous.as_ref().is_some_and(|state| state.wait_restart);
     let timeout = if timeout.is_zero() {
         DEFAULT_TIMEOUT
     } else {
         timeout
     };
-    let pending = match read_state(dir) {
-        Some(existing) if !existing.rollback => {
-            // First pre-save contents win; later saves only re-time.
-            let mut merged = existing;
+    let (deadline, applied) = if wait_restart {
+        (now, SystemTime::UNIX_EPOCH)
+    } else {
+        (
+            now.checked_add(timeout)
+                .context("pending confirmation timeout exceeds supported time range")?,
+            now,
+        )
+    };
+    let pending = match previous {
+        Some(mut previous) => {
+            // Retain the original archived contents, even across a reboot.
             for (name, contents) in files {
-                merged.files.entry(name).or_insert(contents);
+                previous.files.entry(name).or_insert(contents);
             }
-            merged.timeout = timeout.as_secs();
-            merged.deadline = now + timeout;
-            merged.applied = now;
-            merged.hold = false;
-            merged.wait_restart = false;
-            merged
+            PendingConfirm {
+                deadline,
+                timeout: timeout.as_secs(),
+                wait_restart,
+                hold: false,
+                applied,
+                ..previous
+            }
         }
-        _ => PendingConfirm {
+        None => PendingConfirm {
             id: format!(
                 "{:016x}",
                 now.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos()
             ),
             created: now,
-            deadline: now + timeout,
+            deadline,
             timeout: timeout.as_secs(),
-            wait_restart: false,
+            wait_restart,
             rollback: false,
             hold: false,
-            applied: now,
+            applied,
             errors: Vec::new(),
             boots: 0,
             files,
@@ -540,38 +593,6 @@ pub fn begin(
     };
     write_state_locked(dir, &pending)?;
     Ok(pending)
-}
-
-/// Registers the restart-required settings path: `wait_restart` starts the
-/// window on the next boot.
-pub fn begin_wait_restart(
-    dir: &Path,
-    files: BTreeMap<String, Option<String>>,
-    timeout: Duration,
-    now: SystemTime,
-) -> Result<()> {
-    let timeout = if timeout.is_zero() {
-        DEFAULT_TIMEOUT
-    } else {
-        timeout
-    };
-    let pending = PendingConfirm {
-        id: format!(
-            "{:016x}",
-            now.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos()
-        ),
-        created: now,
-        deadline: now,
-        timeout: timeout.as_secs(),
-        wait_restart: true,
-        rollback: false,
-        hold: false,
-        applied: SystemTime::UNIX_EPOCH,
-        errors: Vec::new(),
-        boots: 0,
-        files,
-    };
-    write_state(dir, &pending)
 }
 
 #[cfg(test)]
@@ -623,6 +644,76 @@ mod tests {
         );
         assert_eq!(pending.files.get("extra"), Some(&None));
         assert_eq!(pending.deadline, later + Duration::from_secs(300));
+    }
+
+    #[test]
+    fn restart_registration_keeps_first_archives_and_boot_count() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = begin(dir.path(), files(), DEFAULT_TIMEOUT, now())?;
+        let running = recover(dir.path(), now())?.resume.unwrap();
+        let later = now() + Duration::from_secs(1);
+        let second = BTreeMap::from([
+            ("ddns".to_owned(), Some("{\"changed\":1}".to_owned())),
+            ("extra".to_owned(), None),
+        ]);
+        begin_wait_restart(dir.path(), second, DEFAULT_TIMEOUT, later)?;
+
+        let pending = read_state(dir.path()).context("read restart registration")?;
+        assert_eq!(pending.id, first.id);
+        assert_eq!(pending.created, first.created);
+        assert_eq!(pending.boots, running.boots);
+        assert_eq!(pending.files["ddns"], first.files["ddns"]);
+        assert_eq!(pending.files["extra"], None);
+        assert!(pending.wait_restart);
+        assert_eq!(pending.applied, SystemTime::UNIX_EPOCH);
+        assert_eq!(pending.deadline, later);
+
+        let merged = begin(dir.path(), files(), DEFAULT_TIMEOUT, later)?;
+        assert_eq!(merged, pending);
+        Ok(())
+    }
+
+    #[test]
+    fn new_registrations_cannot_replace_a_latched_rollback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        begin(dir.path(), files(), DEFAULT_TIMEOUT, now())?;
+        request_rollback(dir.path(), Vec::new())?;
+        let path = dir.path().join(STATE_FILE);
+        let saved = fs::read(&path)?;
+
+        assert!(begin(dir.path(), BTreeMap::new(), DEFAULT_TIMEOUT, now()).is_err());
+        assert!(begin_wait_restart(dir.path(), BTreeMap::new(), DEFAULT_TIMEOUT, now()).is_err());
+        assert_eq!(fs::read(path)?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_state_blocks_recovery_and_registration_without_exposing_contents() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut pending =
+            serde_json::to_value(begin(dir.path(), files(), DEFAULT_TIMEOUT, now())?)?;
+        pending["timeout"] = serde_json::json!("private-configuration-value");
+        let raw = serde_json::to_vec(&pending)?;
+        let state = dir.path().join(STATE_FILE);
+        let config = dir.path().join("ddns.json");
+        fs::write(&state, &raw)?;
+        fs::write(&config, b"{}\n")?;
+
+        let error = recover(dir.path(), now())
+            .err()
+            .context("reject corrupt state")?;
+        assert!(
+            error
+                .to_string()
+                .contains("parse pending confirmation state")
+        );
+        assert!(!format!("{error:#}").contains("private-configuration-value"));
+        assert!(begin(dir.path(), files(), DEFAULT_TIMEOUT, now()).is_err());
+        assert!(begin_wait_restart(dir.path(), files(), DEFAULT_TIMEOUT, now()).is_err());
+        assert!(request_rollback(dir.path(), Vec::new()).is_err());
+        assert_eq!(fs::read(state)?, raw);
+        assert_eq!(fs::read(config)?, b"{}\n");
+        Ok(())
     }
 
     #[test]
