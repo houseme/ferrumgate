@@ -112,8 +112,14 @@ impl Module {
             "invalid perf.json ({} validation problems)",
             problems.len()
         );
+        #[cfg(target_os = "linux")]
+        let (processes, process_reader) = procs::managed_readers();
         let deps = Deps {
             sysstat: procs::self_stats(),
+            #[cfg(target_os = "linux")]
+            managed_procs: Some(processes),
+            #[cfg(target_os = "linux")]
+            proc_reader: process_reader,
             ..Deps::default()
         };
         Ok(Some(Self::from_config(store, events, deps, Some(config))))

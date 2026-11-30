@@ -119,10 +119,16 @@ pub(crate) fn remove(owner: &Owner) {
 
 /// 全部运行中的托管进程（按归属排序）。
 pub fn running() -> Vec<RunningProc> {
+    running_limited(usize::MAX)
+}
+
+/// 按归属顺序最多复制 `limit` 条托管进程登记。
+pub fn running_limited(limit: usize) -> Vec<RunningProc> {
     REGISTRY
         .lock()
         .expect("proc registry poisoned")
         .values()
+        .take(limit)
         .cloned()
         .collect()
 }
@@ -144,6 +150,8 @@ mod tests {
         assert_eq!(entry.program, program);
         assert_eq!(entry.pid, Some(4242));
         assert_eq!(entry.restarts, 3);
+        assert_eq!(running_limited(1), [entry]);
+        assert!(running_limited(0).is_empty());
         remove(&owner);
         assert!(running().is_empty());
 

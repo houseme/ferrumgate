@@ -1910,6 +1910,7 @@ dependencies = [
  "fg-config",
  "fg-core",
  "fg-logging",
+ "fg-proc",
  "getrandom 0.4.3",
  "http-body-util",
  "hyper-util",

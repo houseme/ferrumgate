@@ -1,9 +1,8 @@
 //! Managed-process CPU and resident memory (WP-69 §3.3 托管进程): the
-//! registry (WP-43) lists the running programs, this module samples them
-//! per platform — Linux reads `/proc`, macOS shells out to `ps`, other
-//! platforms list the processes only. A process that vanished keeps its
-//! row for one window grace ([`limits::GONE_GRACE`]) so restarts do not
-//! blink the panel; a changed PID resets its CPU baseline.
+//! registry (WP-43) lists the running programs. Production managed-process
+//! sampling reads a bounded registry snapshot on Linux. A process that
+//! vanished keeps its row for one window grace ([`limits::GONE_GRACE`]).
+//! Linux measures CPU from the same PID and kernel start time.
 //!
 //! The raw reader is injectable so the tracker logic is testable without
 //! processes; the production reader keeps per-PID tick baselines for the
@@ -148,7 +147,7 @@ impl ProcTracker {
 pub fn sys_reader() -> RawReader {
     #[cfg(target_os = "linux")]
     {
-        linux_reader()
+        linux_reader(None, Arc::default())
     }
     #[cfg(target_os = "macos")]
     {
@@ -192,62 +191,123 @@ impl Sysstat for SelfStats {
     }
 }
 
-/// Linux `/proc/<pid>` reading: utime+stime deltas against the previous
-/// sample give the CPU percentage; statm gives the resident set.
 #[cfg(target_os = "linux")]
-fn linux_reader() -> RawReader {
-    // baselines: pid → (total ticks, monotonic sample instant)
-    let baselines: Mutex<BTreeMap<u32, (u64, Instant)>> = Mutex::new(BTreeMap::new());
+type LinuxBaselines = Arc<Mutex<BTreeMap<u32, (LinuxProc, Instant)>>>;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn managed_readers() -> (crate::ManagedProcsReader, RawReader) {
+    let baselines = LinuxBaselines::default();
+    let read = linux_reader(Some(std::process::id()), baselines.clone());
+    let list = Arc::new(move || {
+        let handles: Vec<_> = fg_proc::registry::running_limited(limits::MANAGED_PROCESS_MAX)
+            .into_iter()
+            .filter_map(registered_process)
+            .collect();
+        baselines
+            .lock()
+            .expect("proc baselines poisoned")
+            .retain(|pid, _| handles.iter().any(|handle| handle.pid == Some(*pid)));
+        handles
+    });
+    (list, read)
+}
+
+#[cfg(target_os = "linux")]
+fn registered_process(proc: fg_proc::RunningProc) -> Option<ProcHandle> {
+    let safe_component = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    };
+    let pid = proc.pid.filter(|pid| *pid != 0)?;
+    if !safe_component(proc.module)
+        || proc.instance.len() > 64
+        || !proc.instance.split(':').all(safe_component)
+        || proc.program.len() > 64
+        || !safe_component(&proc.program)
+    {
+        return None;
+    }
+    Some(ProcHandle {
+        key: format!("{}:{}", proc.module, proc.instance),
+        name: proc.program,
+        pid: Some(pid),
+    })
+}
+
+/// Reads CPU, ownership and RSS from one Linux process-stat snapshot.
+#[cfg(target_os = "linux")]
+fn linux_reader(parent: Option<u32>, baselines: LinuxBaselines) -> RawReader {
     let page_size = rustix::param::page_size() as u64;
     let clock_ticks_per_second = rustix::param::clock_ticks_per_second() as f64;
     Arc::new(move |handle: &ProcHandle| {
         let Some(pid) = handle.pid else {
             return RawProc::default();
         };
-        let rss_bytes = fs::read_to_string(format!("/proc/{pid}/statm"))
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
-            .and_then(|statm| {
-                statm
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|pages| pages.parse::<u64>().ok())
-            })
-            .filter(|_| page_size > 0)
-            .and_then(|pages| pages.checked_mul(page_size));
-        let ticks = fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| cpu_ticks(&stat));
+            .and_then(|text| linux_stat(&text))
+            .filter(|stat| parent.is_none_or(|parent| parent == stat.parent));
         let now = Instant::now();
         let mut baselines = baselines.lock().expect("proc baselines poisoned");
-        let cpu_percent = match (ticks, baselines.get(&pid).copied()) {
-            (Some(total), Some((previous, at))) if total >= previous => {
-                let elapsed = now.duration_since(at).as_secs_f64();
-                (elapsed > 0.0 && clock_ticks_per_second > 0.0)
-                    .then(|| (total - previous) as f64 / clock_ticks_per_second / elapsed * 100.0)
-            }
-            _ => None, // first sighting or counter reset: no percentage yet
-        };
-        if let Some(total) = ticks {
-            baselines.insert(pid, (total, now));
-        } else {
+        let Some(stat) = stat else {
             baselines.remove(&pid);
-        }
+            return RawProc::default();
+        };
+        let cpu_percent = baselines
+            .insert(pid, (stat, now))
+            .and_then(|(previous, at)| {
+                let elapsed = now.duration_since(at).as_secs_f64();
+                let ticks = stat.cpu_delta(previous)?;
+                (elapsed > 0.0 && clock_ticks_per_second > 0.0)
+                    .then(|| ticks as f64 / clock_ticks_per_second / elapsed * 100.0)
+            });
         RawProc {
             cpu_percent,
-            rss_bytes,
+            rss_bytes: stat
+                .resident_pages
+                .filter(|_| page_size > 0)
+                .and_then(|pages| pages.checked_mul(page_size)),
         }
     })
 }
 
-/// Field 14 (utime) and 15 (stime), 1-based, counted after the
-/// parenthesized command (which may contain spaces).
 #[cfg(any(target_os = "linux", test))]
-fn cpu_ticks(stat: &str) -> Option<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LinuxProc {
+    parent: u32,
+    ticks: u64,
+    start_ticks: u64,
+    resident_pages: Option<u64>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl LinuxProc {
+    fn cpu_delta(self, previous: Self) -> Option<u64> {
+        if self.start_ticks != previous.start_ticks {
+            return None;
+        }
+        self.ticks.checked_sub(previous.ticks)
+    }
+}
+
+/// Parse fields 4, 14–15, 22 and 24 after the parenthesized command.
+#[cfg(any(target_os = "linux", test))]
+fn linux_stat(stat: &str) -> Option<LinuxProc> {
     let after_command = stat.rsplit_once(')')?.1;
-    let mut fields = after_command.split_whitespace().skip(11);
-    let utime: u64 = fields.next()?.parse().ok()?;
+    let mut fields = after_command.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let utime: u64 = fields.nth(9)?.parse().ok()?;
     let stime: u64 = fields.next()?.parse().ok()?;
-    utime.checked_add(stime)
+    let start_ticks = fields.nth(6)?.parse().ok()?;
+    let resident_pages = fields.nth(1)?.parse().ok();
+    Some(LinuxProc {
+        parent,
+        ticks: utime.checked_add(stime)?,
+        start_ticks,
+        resident_pages,
+    })
 }
 
 /// macOS `ps` reading: `%cpu` is provided directly, `rss` is kilobytes.
@@ -406,10 +466,51 @@ mod tests {
     }
 
     #[test]
-    fn cpu_ticks_parses_after_command_with_spaces() {
-        let stat = "123 (my proc) R 1 2 3 4 5 6 7 8 9 10 40 15 17 0 0 0";
-        assert_eq!(cpu_ticks(stat), Some(55));
-        assert_eq!(cpu_ticks("1 (init) S 0 1 1 0 1 0 0 0 0 0 5 1"), Some(6));
-        assert_eq!(cpu_ticks("garbage"), None);
+    fn linux_stat_uses_kernel_start_time_for_cpu_baseline() {
+        let line = "123 (my ) proc) R 1 2 3 4 5 6 7 8 9 10 40 15 17 0 0 0 0 0 27 32 8";
+        let stat = linux_stat(line).expect("valid stat");
+        assert_eq!(
+            stat,
+            LinuxProc {
+                parent: 1,
+                ticks: 55,
+                start_ticks: 27,
+                resident_pages: Some(8)
+            }
+        );
+        assert_eq!(LinuxProc { ticks: 60, ..stat }.cpu_delta(stat), Some(5));
+        assert_eq!(
+            LinuxProc {
+                start_ticks: 28,
+                ..stat
+            }
+            .cpu_delta(stat),
+            None
+        );
+        assert_eq!(LinuxProc { ticks: 54, ..stat }.cpu_delta(stat), None);
+        assert_eq!(linux_stat("garbage"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_reader_rejects_unowned_pid_and_unsafe_registry_labels() {
+        let read = linux_reader(Some(std::process::id()), LinuxBaselines::default());
+        let process = handle("perf:current", Some(std::process::id()));
+        assert_eq!(read(&process), RawProc::default());
+
+        let mut registered = fg_proc::RunningProc {
+            module: "filebrowser",
+            instance: "fixture".into(),
+            program: "quantum".into(),
+            pid: Some(18),
+            since: None,
+            restarts: 0,
+        };
+        assert!(registered_process(registered.clone()).is_some());
+        registered.instance = "/private/config".into();
+        assert!(registered_process(registered.clone()).is_none());
+        registered.instance = "fixture".into();
+        registered.program = "quantum --token hidden".into();
+        assert!(registered_process(registered).is_none());
     }
 }

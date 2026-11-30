@@ -21,6 +21,7 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+fg-proc.workspace = true
 rustix = { workspace = true, features = ["param"] }
 
 [dev-dependencies]

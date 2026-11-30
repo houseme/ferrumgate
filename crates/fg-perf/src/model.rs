@@ -21,6 +21,9 @@ pub mod limits {
     /// Maximum time to wait for the macOS process sampling helper.
     #[cfg(target_os = "macos")]
     pub const PROCESS_READ_TIMEOUT: Duration = Duration::from_millis(500);
+    /// Maximum managed processes sampled per production Linux tick.
+    #[cfg(target_os = "linux")]
+    pub const MANAGED_PROCESS_MAX: usize = 64;
     /// Upstream `shortSlots`: 60 s / 5 s = samples in the short ring.
     pub const SHORT_SLOTS: usize = 12;
     /// 1-hour ring: one point per minute.
