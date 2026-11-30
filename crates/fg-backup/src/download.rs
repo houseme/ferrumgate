@@ -47,7 +47,7 @@ impl LocalDownloads {
         })
     }
 
-    pub(crate) fn try_slot(&self) -> Result<OwnedSemaphorePermit, ManagerError> {
+    fn try_slot(&self) -> Result<OwnedSemaphorePermit, ManagerError> {
         self.slots
             .clone()
             .try_acquire_owned()

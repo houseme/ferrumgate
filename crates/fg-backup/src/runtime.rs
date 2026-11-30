@@ -103,6 +103,8 @@ pub struct BackupManager {
     store: Arc<ConfigStore>,
     #[cfg(unix)]
     pub(crate) downloads: crate::download::LocalDownloads,
+    #[cfg(unix)]
+    export_slot: Arc<Semaphore>,
     settings: Arc<ArcSwap<Settings>>,
     storage: Option<Arc<StorageManager>>,
     events: Option<EventBus>,
@@ -192,6 +194,8 @@ impl BackupManager {
         Ok(Self {
             #[cfg(unix)]
             downloads: crate::download::LocalDownloads::open(store.dir())?,
+            #[cfg(unix)]
+            export_slot: Arc::new(Semaphore::new(1)),
             store,
             settings: Arc::new(ArcSwap::from_pointee(settings)),
             storage: deps.storage,
@@ -374,14 +378,17 @@ impl BackupManager {
     pub(crate) async fn export_config(
         &self,
     ) -> std::result::Result<(String, ExportedArchive), ManagerError> {
-        let downloads = self.downloads.clone();
-        let permit = downloads.try_slot()?;
+        let permit =
+            self.export_slot.clone().try_acquire_owned().map_err(|_| {
+                ManagerError::Conflict("a configuration export is in progress".into())
+            })?;
         let lock = self
             .run_lock
             .clone()
             .try_lock_owned()
             .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
         let cancel = self.cancel.clone();
+        let downloads = self.downloads.clone();
         let now = (self.clock)();
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
@@ -389,6 +396,9 @@ impl BackupManager {
                 return Err(ManagerError::Conflict("backup runtime is draining".into()));
             }
             let bytes = downloads.pack_current_config(now)?;
+            if cancel.is_cancelled() {
+                return Err(ManagerError::Conflict("backup runtime is draining".into()));
+            }
             let name = archive::format_backup_filename(now, false);
             Ok((
                 name,

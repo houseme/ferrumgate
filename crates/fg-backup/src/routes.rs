@@ -456,20 +456,38 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn current_export_holds_the_shared_download_slot_until_body_drop() -> anyhow::Result<()> {
+    async fn current_export_body_uses_its_own_slot_without_blocking_drain() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let store = fg_config::ConfigStore::open(directory.path())?;
         store.save("fixture", &json!({"enabled": true}))?;
-        let manager = BackupManager::load(store, crate::Deps::default())?;
+        let manager = Arc::new(BackupManager::load(store, crate::Deps::default())?);
 
-        let first = download_current(&manager).await?;
-        let _second = download_current(&manager).await?;
+        let export = download_current(&manager).await?;
+        let entry = manager
+            .run_backup_now()
+            .await?
+            .entry
+            .expect("manual run publishes a local archive");
+        let _first_download = local_download(&manager, &entry.name).await?;
+        let _second_download = local_download(&manager, &entry.name).await?;
         assert!(matches!(
             download_current(&manager).await,
             Err(ManagerError::Conflict(_))
         ));
-        drop(first);
-        let _replacement = download_current(&manager).await?;
+        drop(export);
+        let replacement = download_current(&manager).await?;
+
+        let (_signal, drain) = tokio::sync::watch::channel(true);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            manager.clone().run_scheduler(drain),
+        )
+        .await?;
+        drop(replacement);
+        assert!(matches!(
+            download_current(&manager).await,
+            Err(ManagerError::Conflict(_))
+        ));
         Ok(())
     }
 }
