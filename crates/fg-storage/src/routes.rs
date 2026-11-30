@@ -78,6 +78,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let remark_budget = stage_budget.clone();
         let name = manager.clone();
         let name_budget = stage_budget.clone();
+        let read_only = manager.clone();
+        let read_only_budget = stage_budget.clone();
         let metadata = manager.clone();
         let stat_budget = budget.clone();
         let mount_test = manager.clone();
@@ -126,6 +128,18 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 move |Path(key): Path<String>, ApiJson(request): ApiJson<LocalMountName>| async move {
                     managed_edit_local_mount(name, name_budget, key, move |manager, key| {
                         manager.stage_local_mount_name(key, &request.name)
+                    })
+                    .await
+                },
+            )
+            .upload_route(
+                Method::PUT,
+                "/api/storage/mounts/{key}/read-only",
+                "Stage the read-only policy of a local storage mount",
+                1024,
+                move |Path(key): Path<String>, ApiJson(request): ApiJson<LocalMountReadOnly>| async move {
+                    managed_edit_local_mount(read_only, read_only_budget, key, move |manager, key| {
+                        manager.stage_local_mount_read_only(key, request.read_only)
                     })
                     .await
                 },
@@ -238,6 +252,13 @@ struct LocalMountRemark {
 #[serde(deny_unknown_fields)]
 struct LocalMountName {
     name: String,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalMountReadOnly {
+    read_only: bool,
 }
 
 #[cfg(unix)]

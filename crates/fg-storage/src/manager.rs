@@ -276,9 +276,32 @@ impl StorageManager {
         key: &str,
         enable: bool,
     ) -> Result<bool, ApiError> {
+        self.stage_local_mount_flag(key, "enable", enable, enable, |mount| &mut mount.enable)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn stage_local_mount_read_only(
+        &self,
+        key: &str,
+        read_only: bool,
+    ) -> Result<bool, ApiError> {
+        self.stage_local_mount_flag(key, "readOnly", read_only, !read_only, |mount| {
+            &mut mount.read_only
+        })
+    }
+
+    #[cfg(unix)]
+    fn stage_local_mount_flag(
+        &self,
+        key: &str,
+        field: &str,
+        value: bool,
+        check_root: bool,
+        select: impl FnOnce(&mut Mount) -> &mut bool,
+    ) -> Result<bool, ApiError> {
         self.edit_saved_mounts(|entries, candidate| {
             let (index, mount) = local_saved_mount(&mut candidate.mounts, key)?;
-            if enable {
+            if check_root {
                 // Apply the same root and protected-path checks as the runtime.
                 fg_files::ConfinedRoot::open(&mount.path).map_err(|_| {
                     ApiError::new(
@@ -287,15 +310,16 @@ impl StorageManager {
                     )
                 })?;
             }
-            if mount.enable == enable {
+            let previous = select(mount);
+            if *previous == value {
                 return Ok((false, false));
             }
-            mount.enable = enable;
+            *previous = value;
             entries
                 .get_mut(index)
                 .and_then(Value::as_object_mut)
                 .ok_or_else(invalid_saved_config)?
-                .insert("enable".to_owned(), Value::Bool(enable));
+                .insert(field.to_owned(), Value::Bool(value));
             Ok((true, true))
         })
     }

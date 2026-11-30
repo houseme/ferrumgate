@@ -862,6 +862,121 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     );
     assert_eq!(store.versions("storage")?.len(), versions + 6);
 
+    const LOCAL_POLICY: &str = "/api/storage/mounts/local/read-only";
+    const WRITABLE: &str = r#"{"readOnly":false}"#;
+    const READ_ONLY: &str = r#"{"readOnly":true}"#;
+    for (path, token, payload, status) in [
+        (LOCAL_POLICY, None, WRITABLE, StatusCode::UNAUTHORIZED),
+        (
+            LOCAL_POLICY,
+            Some(reader.as_str()),
+            WRITABLE,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/storage/mounts/dav/read-only",
+            Some(writer.as_str()),
+            READ_ONLY,
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            "/api/storage/mounts/missing/read-only",
+            Some(writer.as_str()),
+            READ_ONLY,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            LOCAL_POLICY,
+            Some(writer.as_str()),
+            r#"{"readOnly":false,"path":"/"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            request(admin, Method::PUT, path, token, None, Some(payload))
+                .await?
+                .0,
+            status
+        );
+    }
+    let oversized = json!({"readOnly":false,"padding":"x".repeat(1024)}).to_string();
+    assert_eq!(
+        request(
+            admin,
+            Method::PUT,
+            LOCAL_POLICY,
+            Some(&writer),
+            None,
+            Some(&oversized)
+        )
+        .await?
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    // A draft's path can change after it was staged, so the writable policy
+    // must check it again.
+    std::fs::rename(&many, &relocated)?;
+    std::os::unix::fs::symlink(&directory, &many)?;
+    let (status, _, body) = request(
+        admin,
+        Method::PUT,
+        "/api/storage/mounts/draft/read-only",
+        Some(&writer),
+        None,
+        Some(WRITABLE),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!String::from_utf8_lossy(&body).contains(fixture.path().to_str().unwrap()));
+    std::fs::remove_file(&many)?;
+    std::fs::rename(&relocated, &many)?;
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(renamed.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 6);
+
+    for (path, payload, index, read_only) in [
+        (LOCAL_POLICY, WRITABLE, 0, false),
+        ("/api/storage/mounts/writable/read-only", READ_ONLY, 2, true),
+    ] {
+        let (status, headers, body) =
+            request(admin, Method::PUT, path, Some(&writer), None, Some(payload)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["x-ferrumgate-activation"], "restart");
+        assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+        expected["mounts"][index]["readOnly"] = json!(read_only);
+        let saved = store
+            .load_raw("storage")?
+            .context("staged read-only policy")?;
+        assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
+
+        let (status, headers, _) =
+            request(admin, Method::PUT, path, Some(&writer), None, Some(payload)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert_eq!(
+            store.load_raw("storage")?.as_deref(),
+            Some(saved.as_slice())
+        );
+    }
+    assert_eq!(store.versions("storage")?.len(), versions + 8);
+    assert_eq!(
+        request(
+            admin,
+            Method::POST,
+            "/api/storage/files/local/mkdir",
+            Some(&writer),
+            None,
+            Some(r#"{"path":"staged-policy"}"#),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!fixture.path().join("staged-policy").exists());
+
     let (_, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
     assert_eq!(serde_json::from_slice::<Value>(&data)?, inventory);
 
@@ -877,18 +992,18 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(draft.path, many);
     assert!(draft.enable);
     assert!(draft.read_only);
-    assert!(
-        !reloaded
-            .manager()
-            .get_mount("writable")
-            .context("reloaded writable mount")?
-            .enable
-    );
+    let writable = reloaded
+        .manager()
+        .get_mount("writable")
+        .context("reloaded writable mount")?;
+    assert!(!writable.enable);
+    assert!(writable.read_only);
     let local = reloaded
         .manager()
         .get_mount("local")
         .context("reloaded local mount")?;
     assert_eq!(local.name, "Local backups");
     assert_eq!(local.remark, "Backup clients");
+    assert!(!local.read_only);
     Ok(())
 }
