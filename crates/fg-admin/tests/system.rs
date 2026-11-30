@@ -212,6 +212,11 @@ async fn diagnostics_preview_and_zip_include_only_selected_facts() -> Result<()>
     assert!(bytes.len() <= 32 * 1024);
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     assert_eq!(archive.len(), 3);
+    #[cfg(unix)]
+    let volume_total = {
+        let stats = rustix::fs::statvfs(dir.path())?;
+        stats.f_frsize.checked_mul(stats.f_blocks).unwrap()
+    };
     let listed = preview["files"].as_array().unwrap();
     for (file, expected) in listed
         .iter()
@@ -239,6 +244,14 @@ async fn diagnostics_preview_and_zip_include_only_selected_facts() -> Result<()>
                 assert_eq!(summary["os"], std::env::consts::OS);
                 assert!(summary["uptimeSeconds"].is_u64());
                 assert!(summary["procRssBytes"].is_u64());
+                #[cfg(unix)]
+                {
+                    let filesystem = &summary["configFilesystem"];
+                    assert_eq!(filesystem["totalBytes"], volume_total);
+                    assert!(filesystem["availableBytes"].as_u64().unwrap() <= volume_total);
+                }
+                #[cfg(not(unix))]
+                assert!(summary.get("configFilesystem").is_none());
                 assert_eq!(
                     summary["locales"],
                     serde_json::json!(fg_core::features::LOCALES)
@@ -279,6 +292,22 @@ async fn diagnostics_preview_and_zip_include_only_selected_facts() -> Result<()>
     assert_eq!(get_raw(&readonly, &url).await?.0, StatusCode::FORBIDDEN);
     let anonymous = router_with(dir.path().into(), Settings::default(), |_| None);
     assert_eq!(get_raw(&anonymous, &url).await?.0, StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn diagnostics_omit_unavailable_configuration_filesystem() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let admin = router_with(dir.path().join("missing"), Settings::default(), |_| {
+        Some(Principal::Session { read_only: false })
+    });
+    let (status, preview) = get(&admin, "/api/system/diagnostics").await?;
+    assert_eq!(status, StatusCode::OK);
+    let file = &preview["files"][1];
+    assert_eq!(file["name"], "summary.json");
+    let summary: serde_json::Value = serde_json::from_str(file["content"].as_str().unwrap())?;
+    assert!(summary.get("configFilesystem").is_none());
     Ok(())
 }
 

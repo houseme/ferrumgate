@@ -30,6 +30,7 @@ const MAX_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 32 * 1024;
 const README: &str = "FerrumGate diagnostics\n\n\
     summary.json describes the build, current process counters, and module totals.\n\
+    When available, configFilesystem reports the configuration volume's total and available bytes.\n\
     modules.json lists individual module states.\n\
     The bundle is generated locally from selected runtime facts.\n";
 
@@ -151,6 +152,10 @@ fn collect(source: &SummarySource) -> Result<DiagnosticsPreview, ApiError> {
     }
     if let Some(open_fds) = process.open_fds {
         summary["procOpenFds"] = json!(open_fds);
+    }
+    #[cfg(unix)]
+    if let Some(filesystem) = super::storage::filesystem_usage(&source.config_dir) {
+        summary["configFilesystem"] = json!(filesystem);
     }
     let files = vec![
         DiagnosticsFile::new("README.txt", README.to_owned()),

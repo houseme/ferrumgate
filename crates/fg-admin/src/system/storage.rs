@@ -176,7 +176,7 @@ fn scan_usage(
 }
 
 #[cfg(unix)]
-fn filesystem_usage(dir: &Path) -> Option<FilesystemUsage> {
+pub(super) fn filesystem_usage(dir: &Path) -> Option<FilesystemUsage> {
     use rustix::fs::{Mode, OFlags, fstatvfs, open};
 
     let fd = open(
