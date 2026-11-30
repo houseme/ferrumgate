@@ -111,6 +111,9 @@ pub struct AdminOptions {
     /// Enable the management service on a loopback address.
     #[arg(long, requires = "admin_dir")]
     admin_listen: Option<SocketAddr>,
+    /// Serve an operator-provided management UI build directory (Unix only).
+    #[arg(long, requires = "admin_dir")]
+    pub(crate) admin_ui_dir: Option<PathBuf>,
     /// Enable management using this private directory and its configured listener.
     #[arg(long)]
     admin_dir: Option<PathBuf>,
@@ -279,6 +282,28 @@ pub async fn serve(
     logs.configure(logs.options(&started, settings.directory()))
         .await
         .context("configure runtime logging")?;
+    let assets = if let Some(directory) = options.admin_ui_dir.take() {
+        let data_config = config.clone();
+        let prefix = options.admin_prefix.clone();
+        let gateway_prefix = options
+            .gateway_socket
+            .as_ref()
+            .map(|_| options.gateway_prefix.clone());
+        Some(
+            tokio::task::spawn_blocking(move || {
+                fg_admin::AdminAssets::from_directory(
+                    &directory,
+                    &data_config,
+                    &prefix,
+                    gateway_prefix.as_deref(),
+                )
+            })
+            .await?
+            .context("load management UI assets")?,
+        )
+    } else {
+        None
+    };
     let address = match options.admin_listen {
         Some(address) => address,
         None => match started.listen.strip_prefix(':') {
@@ -322,6 +347,7 @@ pub async fn serve(
             };
             ManagementService {
                 listener,
+                assets,
                 options,
                 accounts,
                 tokens: tokens.clone(),
@@ -367,6 +393,7 @@ pub async fn serve(
 
 struct ManagementService {
     listener: TcpListener,
+    assets: Option<fg_admin::AdminAssets>,
     options: AdminOptions,
     accounts: Arc<AccountManager>,
     tokens: Arc<TokenManager>,
@@ -464,6 +491,7 @@ impl ManagementService {
     async fn run(self, ready: ManagementReady, logs: &RuntimeLogs) -> Result<Outcome> {
         let Self {
             listener,
+            assets,
             options,
             accounts,
             tokens,
@@ -513,6 +541,10 @@ impl ManagementService {
             .with_modules(MANAGEMENT_REGISTRY, enabled)
             .with_token_authentication(tokens.clone())
             .with_audit(audit.clone());
+        let router = match assets {
+            Some(assets) => router.with_assets(assets),
+            None => router,
+        };
         let origin = options.admin_origin.as_ref();
         let router = if let Some(origin) = origin {
             router.with_passkey_accounts(accounts.clone(), &options.admin_prefix, origin)?

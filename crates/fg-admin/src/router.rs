@@ -517,7 +517,15 @@ impl ApiRouter {
                     && !path.starts_with("/api/")
                     && let Some(assets) = assets.as_ref()
                 {
-                    return assets.serve(path, request.method(), request.headers());
+                    return assets.serve(
+                        path,
+                        request.method(),
+                        request.headers(),
+                        request
+                            .extensions()
+                            .get::<crate::gateway::ViaGateway>()
+                            .is_some(),
+                    );
                 }
                 if let Some((registry, enabled)) = modules.as_deref()
                     && let Some(id) = module_of(path)

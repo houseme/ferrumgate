@@ -674,6 +674,13 @@ fn rewrite_location_and_cookies(response: &mut Response, prefix: &str) {
 /// 首页 HTML 缓冲改写：注入 base meta、资源路径补前缀，更新 Content-Length。
 /// 缓冲失败（超上限或流错误）时丢弃已读内容、去掉 Content-Length，记日志。
 async fn rewrite_index_html(response: &mut Response, path: &str, prefix: &str) {
+    if response
+        .extensions()
+        .get::<crate::assets::GatewayIndex>()
+        .is_some()
+    {
+        return;
+    }
     let is_html = response
         .headers()
         .get(header::CONTENT_TYPE)

@@ -45,6 +45,9 @@ struct RunOptions {
     /// Override the loopback management listener.
     #[arg(long, alias = "listen")]
     admin_listen: Option<SocketAddr>,
+    /// Serve an operator-provided management UI build directory (Unix only).
+    #[arg(long)]
+    admin_ui_dir: Option<PathBuf>,
     /// External management origin for Passkey and OAuth callbacks.
     #[arg(long)]
     admin_origin: Option<fg_auth::passkey::Url>,
@@ -455,7 +458,7 @@ async fn main() -> Result<()> {
             let apply_dir = options
                 .apply
                 .or_else(|| std::env::var_os("FERRUMGATE_APPLY_DIR").map(PathBuf::from));
-            let admin = bootstrap::AdminOptions::for_directory(
+            let mut admin = bootstrap::AdminOptions::for_directory(
                 directory.clone(),
                 options.admin_listen,
                 options.admin_origin,
@@ -464,6 +467,7 @@ async fn main() -> Result<()> {
                 options.gateway_prefix.unwrap_or_default(),
                 options.demo,
             );
+            admin.admin_ui_dir = options.admin_ui_dir;
             serve(directory, options.log_level, None, admin).await
         }
         Command::Service { args } => service::run(args),
