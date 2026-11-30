@@ -95,6 +95,52 @@ fn matches_module_resolution_and_adds_ordered_packaging_metadata() {
     assert_eq!(plan["targets"][1]["id"], "fnos-arm");
     assert_eq!(plan["targets"][1]["kind"], "fpk");
     assert_eq!(plan["targets"].as_array().unwrap().len(), 2);
+    assert!(plan.get("artifactKey").is_none());
+}
+
+#[test]
+fn artifact_identity_covers_the_release_and_effective_selection() {
+    let resolve = |request| {
+        let output = preview(&serde_json::to_vec(&request).unwrap());
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let request = json!({
+        "version": "v2.3.4",
+        "modules": ["backup"],
+        "lang": "cjk-en",
+        "targets": ["fnos-arm", "linux-arm64", "fnos-arm"]
+    });
+    let plan = resolve(request.clone());
+    let key = &plan["artifactKey"];
+    assert_eq!(
+        key,
+        "22064949249643e5c59dc40e8dd28cf2c0b259006529a76b52686bd2368441d2"
+    );
+
+    let equivalent = resolve(json!({
+        "version": "v2.3.4",
+        "modules": ["storage", "webservice", "backup"],
+        "lang": "cjk-en",
+        "targets": ["linux-arm64", "fnos-arm"]
+    }));
+    assert_eq!(&equivalent["artifactKey"], key);
+    assert_eq!(equivalent["profile"], plan["profile"]);
+
+    for (field, value) in [
+        ("version", json!("v2.3.5")),
+        ("targets", json!(["linux-arm64"])),
+        ("lang", json!("zh")),
+        ("modules", json!(["storage"])),
+    ] {
+        let mut different = request.clone();
+        different[field] = value;
+        let other = resolve(different);
+        assert_ne!(&other["artifactKey"], key, "{field}");
+        if matches!(field, "version" | "targets") {
+            assert_eq!(other["profile"], plan["profile"], "{field}");
+        }
+    }
 }
 
 #[test]
@@ -111,6 +157,9 @@ fn preview_rejects_unknown_values_extra_fields_and_oversized_requests() {
         json!({"modules": [], "preset": "router"}),
         json!({"lang": "unknown"}),
         json!({"preset": "unknown"}),
+        json!({"version": null}),
+        json!({"version": "v1.2.3-dev"}),
+        json!({"version": "v1.2/3"}),
         json!({"modules": vec!["backup"; 25]}),
         json!({"targets": vec!["linux-arm64"; 20]}),
     ] {

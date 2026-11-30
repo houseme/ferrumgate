@@ -11,9 +11,12 @@ use crate::{
         generate::render_modules_json,
         implemented_modules,
         manifest::Manifest,
-        resolve::{ResolveOptions, Resolved, resolve},
+        resolve::{ResolveOptions, Resolved, resolve, version_ok},
     },
-    package::targets::{Target, parse_targets},
+    package::{
+        targets::{Target, parse_targets},
+        tools::sha256_bytes,
+    },
 };
 
 const MAX_REQUEST_BYTES: u64 = 16 * 1024;
@@ -29,6 +32,8 @@ struct BuildRequest {
     lang: Option<String>,
     #[serde(default, deserialize_with = "present")]
     targets: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    version: Option<String>,
 }
 
 /// Explicit fields must use their type. An omitted field gets the resolver default.
@@ -44,10 +49,19 @@ struct BuildPlan {
     selection: Resolved,
     locales: Vec<String>,
     targets: Vec<&'static Target>,
+    /// Identity of an artifact request, including its release and target set.
+    #[serde(rename = "artifactKey", skip_serializing_if = "Option::is_none")]
+    artifact_key: Option<String>,
 }
 
 impl BuildRequest {
     fn resolve(self, manifest: &Manifest, implemented: &[String]) -> Result<BuildPlan> {
+        if let Some(version) = &self.version {
+            ensure!(
+                version_ok(version),
+                "version must be a numeric release tag such as v1.2.3"
+            );
+        }
         if let Some(modules) = &self.modules {
             ensure!(
                 modules.len() <= manifest.optional().count(),
@@ -102,10 +116,24 @@ impl BuildRequest {
             .context("resolved language is not in the manifest")?
             .locales
             .clone();
+        let artifact_key = self.version.map(|version| {
+            let mut modules: Vec<_> = selection.included.iter().map(String::as_str).collect();
+            let mut target_ids: Vec<_> = targets.iter().map(|target| target.id).collect();
+            modules.sort_unstable();
+            target_ids.sort_unstable();
+            let material = format!(
+                "version={version};lang={};modules={};targets={}",
+                selection.lang,
+                modules.join(","),
+                target_ids.join(",")
+            );
+            sha256_bytes(material.as_bytes())
+        });
         Ok(BuildPlan {
             selection,
             locales,
             targets,
+            artifact_key,
         })
     }
 }
@@ -137,7 +165,8 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
         println!(concat!(
             "Usage: cargo xtask build-plan < request.json\n",
             "       cargo xtask build-plan --options\n\n",
-            "Request fields: modules (ID array) or preset (ID), lang (ID), targets (ID array)."
+            "Request fields: modules (ID array) or preset (ID), lang (ID), targets (ID array).\n",
+            "Set version (release tag, e.g. v1.2.3) to include artifactKey."
         ));
         return Ok(());
     }
