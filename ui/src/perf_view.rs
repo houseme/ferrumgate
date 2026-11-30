@@ -1,3 +1,6 @@
+#[path = "perf_history.rs"]
+mod perf_history;
+
 use leptos::prelude::*;
 use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
@@ -63,21 +66,27 @@ fn fetch_snapshot(state: RwSignal<LoadState>) {
     spawn_local(async move {
         let next = match api::get::<Vec<Site>>("api/perf/sites").await {
             Ok(sites) => LoadState::Loaded(Snapshot::new(sites)),
-            Err(error) => LoadState::Failed(match error {
-                Error::Http(401) => "会话已失效，请重新登录。",
-                Error::Http(403) => "性能监控未启用，或当前会话无读取权限。",
-                Error::Http(404) => "此实例未提供站点性能接口。",
-                _ => error.notice(),
-            }),
+            Err(error) => LoadState::Failed(perf_notice(error)),
         };
         // Navigation can dispose the view while its single request finishes.
         let _ = state.try_set(next);
     });
 }
 
+fn perf_notice(error: Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403) => "性能监控未启用，或当前会话无读取权限。",
+        Error::Http(404) => "此实例未提供性能监控接口。",
+        _ => error.notice(),
+    }
+}
+
 #[component]
 pub fn PerfView() -> impl IntoView {
     let state = RwSignal::new(LoadState::Loading);
+    let history_open = RwSignal::new(false);
+    let history_loaded = RwSignal::new(false);
     fetch_snapshot(state);
 
     view! {
@@ -102,6 +111,19 @@ pub fn PerfView() -> impl IntoView {
                 }.into_any(),
                 LoadState::Loaded(snapshot) => render_snapshot(snapshot).into_any(),
             })}
+            <div class="configuration-panel">
+                <button type="button" class="quiet" aria-controls="performance-history"
+                    aria-expanded=move || history_open.get().to_string()
+                    on:click=move |_| {
+                        history_open.update(|open| *open = !*open);
+                        if !history_loaded.get_untracked() {
+                            history_loaded.set(true);
+                        }
+                    }>{move || if history_open.get() { "收起性能历史" } else { "查看性能历史" }}</button>
+                <div id="performance-history" class="configuration-panel" hidden=move || !history_open.get()>
+                    {move || history_loaded.get().then(|| view! { <perf_history::PerfHistory/> })}
+                </div>
+            </div>
         </section>
     }
 }
