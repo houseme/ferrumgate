@@ -111,6 +111,109 @@ async fn panel_preview_only_renders_an_unsaved_plain_draft() -> Result<()> {
 }
 
 #[tokio::test]
+async fn panel_delete_requires_disabled_unreferenced_draft() -> Result<()> {
+    use fg_gateway::web::FileConfig;
+
+    const DRAFT: &str = "/api/webservice/panels/draft";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let ports = free_tcp_ports(2)?;
+    store.save(
+        "webservice",
+        &json!({
+            "settings":{"enable":true},
+            "listeners":[
+                {"key":"edge","enable":true,"listenIp":"127.0.0.1","port":ports[0],
+                    "sites":[{"key":"live","domains":["live.test"],"siteType":"panel","panel":" referenced "}]},
+                {"key":"paused","enable":false,"listenIp":"127.0.0.1","port":ports[1],
+                    "sites":[{"key":"paused-site","enable":false,"domains":["paused.test"],
+                              "siteType":"panel","panel":"dormant"}]}
+            ],
+            "panels":[
+                {"key":"active","name":"Active","enable":true},
+                {"key":"referenced","name":"Referenced","enable":false},
+                {"key":"dormant","name":"Dormant","enable":false},
+                {"key":"draft","name":"Draft","enable":false,"links":[
+                    {"name":"Private","url":"https://private.invalid/docs","authOnly":true}
+                ]}
+            ]
+        }),
+    )?;
+    let before = store.load_raw("webservice")?.context("saved panels")?;
+    let mut expected: FileConfig = serde_json::from_slice(&before)?;
+    expected.panels.retain(|panel| panel.key != "draft");
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    let versions_before = store.versions("webservice")?.len();
+
+    for (path, auth, expected_status) in [
+        (DRAFT, None, StatusCode::UNAUTHORIZED),
+        (DRAFT, Some(read.as_str()), StatusCode::FORBIDDEN),
+        (
+            "/api/webservice/panels/preview",
+            Some(write.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/webservice/panels/missing",
+            Some(write.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/webservice/panels/active",
+            Some(write.as_str()),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "/api/webservice/panels/referenced",
+            Some(write.as_str()),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "/api/webservice/panels/dormant",
+            Some(write.as_str()),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let mut admin = http_client(connect(address).await?).await?;
+        let (status, activation, response) =
+            api(&mut admin, Method::DELETE, path, auth, Value::Null).await?;
+        assert_eq!(status, expected_status, "{path}: {response}");
+        assert!(!activation);
+        assert_eq!(store.load_raw("webservice")?.as_deref(), Some(&before[..]));
+        assert_eq!(store.versions("webservice")?.len(), versions_before);
+    }
+
+    let mut admin = http_client(connect(address).await?).await?;
+    let (status, activation, response) =
+        api(&mut admin, Method::DELETE, DRAFT, Some(&write), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(activation);
+    assert_eq!(response, json!({"removed":1}));
+    let saved = store.load_raw("webservice")?.context("updated panels")?;
+    assert_eq!(serde_json::from_slice::<FileConfig>(&saved)?, expected);
+    let versions = store.versions("webservice")?;
+    assert_eq!(versions.len(), versions_before + 1);
+    assert!(versions.iter().any(|version| {
+        store
+            .read_version("webservice", &version.id)
+            .is_ok_and(|raw| raw == before)
+    }));
+
+    let (status, activation, _) =
+        api(&mut admin, Method::DELETE, DRAFT, Some(&write), Value::Null).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!activation);
+    assert_eq!(store.load_raw("webservice")?, Some(saved));
+    assert_eq!(store.versions("webservice")?.len(), versions.len());
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn panel_copy_stages_a_disabled_draft_with_independent_rich_fields() -> Result<()> {
     use fg_gateway::web::{
         FileConfig,

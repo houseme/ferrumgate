@@ -52,6 +52,7 @@
 | POST | `/api/webservice/panels-preview` | Preview a navigation panel with plain links without saving | webservice:write |
 | PUT | `/api/webservice/panels-order` | Reorder navigation panels | webservice:write |
 | PUT | `/api/webservice/panels/{key}` | Update a navigation panel name or remark | webservice:write |
+| DELETE | `/api/webservice/panels/{key}` | Delete a disabled unreferenced navigation panel | webservice:write |
 | PUT | `/api/webservice/panels/{key}/links` | Replace plain links on a disabled navigation panel | webservice:write |
 | GET | `/api/webservice/panels/{key}/appearance` | Read navigation panel appearance | webservice:read |
 | PUT | `/api/webservice/panels/{key}/appearance` | Stage the appearance of a disabled navigation panel | webservice:write |

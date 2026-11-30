@@ -129,6 +129,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let list = state.clone();
     let create = state.clone();
     let copy = state.clone();
+    let delete = state.clone();
     let metadata = state.clone();
     let links = state.clone();
     let preview = state.clone();
@@ -205,6 +206,17 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
             "Update a navigation panel name or remark",
             move |Path(key): Path<String>, ApiJson(update): ApiJson<PanelMetadata>| {
                 edit_config(metadata, move |file| set_metadata(file, &key, update))
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/webservice/panels/{key}",
+            "Delete a disabled unreferenced navigation panel",
+            move |Path(key): Path<String>| async move {
+                if let Err(error) = validate_panel_key(&key) {
+                    return error.into_response();
+                }
+                change_config(delete, move |file| delete_panel(file, &key)).await
             },
         )
         .route(
@@ -371,6 +383,29 @@ fn copy_panel(file: &mut FileConfig, key: &str) -> Change<Json<Summary>> {
     let summary = Summary::from(&draft);
     file.panels.insert(index + 1, draft);
     Ok((Json(summary), true))
+}
+
+fn delete_panel(file: &mut FileConfig, key: &str) -> Change<Json<Value>> {
+    let index = panel_index(&file.panels, key)?;
+    if file.panels[index].enable {
+        return Err(Failure::Api(
+            StatusCode::CONFLICT,
+            "disable the panel before deleting it",
+        ));
+    }
+    if file
+        .listeners
+        .iter()
+        .flat_map(|listener| &listener.sites)
+        .any(|site| site.panel.trim() == key)
+    {
+        return Err(Failure::Api(
+            StatusCode::CONFLICT,
+            "panel is referenced by a configured site",
+        ));
+    }
+    file.panels.remove(index);
+    Ok((Json(json!({"removed": 1})), true))
 }
 
 fn replace_plain_links(
