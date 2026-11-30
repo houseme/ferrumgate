@@ -22,8 +22,20 @@ const STATE: &str = "/api/system/update/state";
 
 #[tokio::test]
 async fn cached_update_state_is_scoped_available_in_demo_and_safe_to_display() -> Result<()> {
+    cached_state_case(true).await
+}
+
+#[tokio::test]
+async fn manual_release_check_is_mounted_and_respects_outbound_policy() -> Result<()> {
+    cached_state_case(false).await
+}
+
+async fn cached_state_case(demo: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;
+    if !demo {
+        store.save("ferrumgate", &json!({"restrictOutbound":true}))?;
+    }
     let cache = UpdateCache {
         checked_at: Some(OffsetDateTime::UNIX_EPOCH),
         failed_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(1)),
@@ -73,6 +85,7 @@ async fn cached_update_state_is_scoped_available_in_demo_and_safe_to_display() -
             .1)
     };
     let reader = create("status:read")?;
+    let writer = create("status:write")?;
     let other = create("ssl:read")?;
     drop(tokens);
 
@@ -83,7 +96,7 @@ async fn cached_update_state_is_scoped_available_in_demo_and_safe_to_display() -
         .env_remove("FERRUMGATE_APPLY_DIR")
         .env_remove("FERRUMGATE_LOG_LEVEL")
         .env("FERRUMGATE_INITIAL_PASSWORD", "Fixture-update$123")
-        .env("FERRUMGATE_DEMO", "1")
+        .env("FERRUMGATE_DEMO", if demo { "1" } else { "0" })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -156,7 +169,32 @@ async fn cached_update_state_is_scoped_available_in_demo_and_safe_to_display() -
             doc["paths"][STATE]["get"]["x-required-scope"],
             json!("status:read")
         );
-        assert!(doc["paths"]["/api/system/update"].is_null());
+        let manual = "/api/system/update";
+        if demo {
+            assert!(doc["paths"][manual].is_null());
+        } else {
+            assert_eq!(
+                doc["paths"][manual]["post"]["x-required-scope"],
+                "status:write"
+            );
+        }
+        for (token, status) in [
+            (&reader, StatusCode::FORBIDDEN),
+            (
+                &writer,
+                if demo {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::SERVICE_UNAVAILABLE
+                },
+            ),
+        ] {
+            let mut request = request(manual, Some(token))?;
+            *request.method_mut() = hyper::Method::POST;
+            let response = sender.send_request(request).await?;
+            assert_eq!(response.status(), status);
+            response.into_body().collect().await?;
+        }
         assert!(doc["paths"]["/api/system/upgrade"].is_null());
         Ok::<(), anyhow::Error>(())
     })

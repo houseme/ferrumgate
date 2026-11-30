@@ -72,6 +72,7 @@ mod smb;
 mod stun;
 #[cfg(feature = "mod-tailscale")]
 mod tailscale;
+mod update;
 #[cfg(feature = "mod-waf")]
 mod waf;
 mod web_admin;
@@ -586,8 +587,7 @@ impl ManagementService {
             router
         };
         let router = modules.mount(router);
-        let router =
-            fg_admin::update::mount_cached_state(router, update_cache, env!("CARGO_PKG_VERSION"));
+        let router = update::mount(router, update_cache, &store, &settings, ready.drain.clone());
         let router = match ready.web_observations {
             Some(observations) => {
                 let metrics = observations.clone();

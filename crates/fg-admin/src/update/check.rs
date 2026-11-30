@@ -123,20 +123,33 @@ struct InFlight {
     rx: watch::Receiver<Option<UpdateView>>,
 }
 
+struct CacheState {
+    data: UpdateCache,
+    display: Option<Arc<UpdateView>>,
+}
+
 /// Coordinates periodic and manual update checks, caching, deduplication, and
 /// notifications.
 pub struct UpdateChecker {
     config: UpdateCheckerConfig,
-    cache: Mutex<UpdateCache>,
+    cache: Mutex<CacheState>,
     in_flight: tokio::sync::Mutex<Option<InFlight>>,
 }
 
 impl UpdateChecker {
     pub fn new(config: UpdateCheckerConfig) -> Arc<Self> {
         let cache = load_cache(&config.config_dir);
+        Self::with_cache(config, cache)
+    }
+
+    /// Uses a cache loaded by the caller on a blocking worker.
+    pub fn with_cache(config: UpdateCheckerConfig, cache: UpdateCache) -> Arc<Self> {
         Arc::new(Self {
             config,
-            cache: Mutex::new(cache),
+            cache: Mutex::new(CacheState {
+                data: cache,
+                display: None,
+            }),
             in_flight: tokio::sync::Mutex::new(None),
         })
     }
@@ -152,11 +165,7 @@ impl UpdateChecker {
     /// calls. Used by `/api/system/update/state` and read-only callers of
     /// `/api/system/update`.
     pub fn view(&self) -> UpdateView {
-        let cache = self
-            .cache
-            .lock()
-            .expect("update cache lock poisoned")
-            .clone();
+        let cache = self.cached();
         let settings = (self.config.settings)();
         compute_view(
             &cache,
@@ -171,7 +180,25 @@ impl UpdateChecker {
         self.cache
             .lock()
             .expect("update cache lock poisoned")
+            .data
             .clone()
+    }
+
+    pub(super) fn display_view(&self) -> Arc<UpdateView> {
+        let mut cache = self.cache.lock().expect("update cache lock poisoned");
+        if let Some(view) = &cache.display {
+            return Arc::clone(view);
+        }
+        let view = Arc::new(super::state::cached_view(
+            cache.data.clone(),
+            &self.config.current_version,
+        ));
+        cache.display = Some(Arc::clone(&view));
+        view
+    }
+
+    pub(super) fn settings(&self) -> UpdateSettingsSnapshot {
+        (self.config.settings)()
     }
 
     /// Triggers an update check (decoupled from the caller's request lifetime).
@@ -182,6 +209,15 @@ impl UpdateChecker {
     /// - Calls within [`MANUAL_CHECK_MIN_GAP`] (30s) of the last attempt
     ///   (whether it succeeded or failed) return the cached view immediately.
     pub async fn check_now(self: &Arc<Self>, manual: bool) -> UpdateView {
+        let (_cancel_tx, cancel) = watch::channel(false);
+        self.check_now_with_cancel(manual, cancel).await
+    }
+
+    pub(super) async fn check_now_with_cancel(
+        self: &Arc<Self>,
+        manual: bool,
+        cancel: watch::Receiver<bool>,
+    ) -> UpdateView {
         let mut rx = {
             let mut guard = self.in_flight.lock().await;
             if let Some(flight) = guard.as_ref() {
@@ -196,8 +232,7 @@ impl UpdateChecker {
                 // Detach from caller future so dropping an HTTP request never
                 // aborts or marks an in-progress update check as failed.
                 tokio::spawn(async move {
-                    let (_cancel_tx, cancel_rx) = watch::channel(false);
-                    let view = checker.execute_check(cancel_rx).await;
+                    let view = checker.execute_check(cancel).await;
                     {
                         let mut guard = checker.in_flight.lock().await;
                         *guard = None;
@@ -258,7 +293,7 @@ impl UpdateChecker {
 
             let delay = {
                 let cache = self.cache.lock().expect("update cache lock poisoned");
-                next_check(&cache, self.now())
+                next_check(&cache.data, self.now())
             };
             tokio::select! {
                 biased;
@@ -285,7 +320,8 @@ impl UpdateChecker {
 
     fn within_manual_throttle(&self) -> bool {
         let now = self.now();
-        let cache = self.cache.lock().expect("update cache lock poisoned");
+        let state = self.cache.lock().expect("update cache lock poisoned");
+        let cache = &state.data;
         let last = match (cache.checked_at, cache.failed_at) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
@@ -382,11 +418,12 @@ impl UpdateChecker {
         let (releases, advisories) = match fetched {
             Ok(Ok(data)) => data,
             Ok(Err(err)) => {
-                self.record_failure(now, err.to_string());
+                self.record_failure(now, err.to_string()).await;
                 return self.view();
             }
             Err(_) => {
-                self.record_failure(now, "update check timed out".into());
+                self.record_failure(now, "update check timed out".into())
+                    .await;
                 return self.view();
             }
         };
@@ -403,6 +440,7 @@ impl UpdateChecker {
             .cache
             .lock()
             .expect("update cache lock poisoned")
+            .data
             .programs
             .clone();
         let updated_programs = if self.config.programs.is_empty() {
@@ -426,7 +464,9 @@ impl UpdateChecker {
         let auto_check = !(self.config.settings)().disable_update_check;
 
         let (view, pending, snapshot_to_save) = {
-            let mut cache = self.cache.lock().expect("update cache lock poisoned");
+            let mut state = self.cache.lock().expect("update cache lock poisoned");
+            state.display = None;
+            let cache = &mut state.data;
             cache.checked_at = Some(now);
             cache.failed_at = None;
             cache.error = None;
@@ -437,21 +477,19 @@ impl UpdateChecker {
             cache.programs = updated_programs;
 
             let view = compute_view(
-                &cache,
+                cache,
                 &self.config.current_version,
                 auto_check,
                 self_upgrade,
             );
-            let pending = pending_notifications(&cache, &view);
+            let pending = pending_notifications(cache, &view);
             for item in &pending {
                 cache.notified.insert(item.dedup_key(), now);
             }
             (view, pending, cache.clone())
         };
 
-        if let Err(err) = save_cache(&self.config.config_dir, &snapshot_to_save) {
-            tracing::warn!(error = %err, "failed to save update cache");
-        }
+        self.persist(snapshot_to_save).await;
 
         if let Some(bus) = &self.config.events {
             publish_notifications(bus, &pending);
@@ -460,15 +498,24 @@ impl UpdateChecker {
         view
     }
 
-    fn record_failure(&self, now: OffsetDateTime, message: String) {
+    async fn record_failure(&self, now: OffsetDateTime, message: String) {
         let snapshot = {
-            let mut cache = self.cache.lock().expect("update cache lock poisoned");
+            let mut state = self.cache.lock().expect("update cache lock poisoned");
+            state.display = None;
+            let cache = &mut state.data;
             cache.failed_at = Some(now);
             cache.error = Some(message);
             cache.clone()
         };
-        if let Err(err) = save_cache(&self.config.config_dir, &snapshot) {
-            tracing::warn!(error = %err, "failed to save failed update check state");
+        self.persist(snapshot).await;
+    }
+
+    async fn persist(&self, snapshot: UpdateCache) {
+        let dir = self.config.config_dir.clone();
+        match tokio::task::spawn_blocking(move || save_cache(&dir, &snapshot)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "failed to save update cache"),
+            Err(error) => tracing::warn!(%error, "failed to join update cache writer"),
         }
     }
 }

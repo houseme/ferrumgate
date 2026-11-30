@@ -34,8 +34,8 @@ use fg_admin::{
         UpgradeState, UpgradeStatus, UpgradeSupport, affects, checksum_for, compare_version,
         compute_view, deploy_upgrade_support, detect_upgrade_support, executable_dir_writable,
         extract_binary, has_security_section, install_binary, load_cache, mount_cached_state,
-        mount_update_routes, next_check, parse_advisories, parse_loose_version, parse_releases,
-        parse_version, pending_notifications, probe_binary, release_base,
+        mount_manual_check, mount_update_routes, next_check, parse_advisories, parse_loose_version,
+        parse_releases, parse_version, pending_notifications, probe_binary, release_base,
         release_requires_signature, sanitize_repo_url, save_cache, verify_release_signature,
         verify_sha256, version_comparable, version_in_range, version_newer,
     },
@@ -1484,6 +1484,101 @@ fn auth_from_header(headers: &HeaderMap) -> Option<Principal> {
         }),
         _ => None,
     }
+}
+
+#[tokio::test]
+async fn manual_release_check_requires_write_and_preserves_safe_status() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let now = Arc::new(Mutex::new(OffsetDateTime::UNIX_EPOCH));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&fetches);
+    let fetch: FetchFn = Arc::new(move |request| {
+        let attempt = count.fetch_add(1, AtomicOrdering::Relaxed);
+        Box::pin(async move {
+            let body = match attempt {
+                0 => {
+                    assert!(request.url.ends_with("/releases?per_page=100"));
+                    br#"[{"tag_name":"v1.3.0","html_url":"https://example.test/private","body":"private notes"}]"#
+                        .to_vec()
+                }
+                1 => {
+                    assert!(request.url.contains("/security-advisories?state=published"));
+                    b"[]".to_vec()
+                }
+                _ => bail!("private transport error"),
+            };
+            Ok(FetchResponse { status: 200, body })
+        })
+    });
+    let mut config = UpdateCheckerConfig::new(
+        dir.path().to_owned(),
+        "v1.2.0",
+        fetch,
+        Arc::new(|| UpgradeSupport {
+            supported: false,
+            reason: None,
+            executable: None,
+            custom: false,
+        }),
+    );
+    let clock = Arc::clone(&now);
+    config.now_fn = Some(Arc::new(move || *clock.lock().unwrap()));
+    let (drain, signal) = watch::channel(false);
+    let admin = mount_manual_check(
+        ApiRouter::new(auth_from_header),
+        UpdateChecker::new(config),
+        signal,
+    )
+    .finish();
+    let path = "/api/system/update";
+    let state = "/api/system/update/state";
+    for (headers, expected) in [
+        (vec![], StatusCode::UNAUTHORIZED),
+        (vec![("x-test-role", "token-read")], StatusCode::FORBIDDEN),
+        (
+            vec![("x-test-role", "admin"), ("origin", "https://other.test")],
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            send_duplex_json(&admin, "POST", path, &headers, Vec::new())
+                .await?
+                .0,
+            expected
+        );
+    }
+    let read_headers = [("x-test-role", "token-read")];
+    let get_state = || send_duplex_json(&admin, "GET", state, &read_headers, Vec::new());
+    assert_eq!(get_state().await?.1["latest"], "");
+    assert_eq!(fetches.load(AtomicOrdering::Relaxed), 0);
+
+    let write_headers = [("x-test-role", "token-write")];
+    let check = || send_duplex_json(&admin, "POST", path, &write_headers, Vec::new());
+    let (status, refreshed) = check().await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(refreshed["latest"], "v1.3.0");
+    assert_eq!(refreshed["notes"], "");
+    assert_eq!(
+        refreshed["url"],
+        format!("{DEFAULT_REPO_BASE}/releases/tag/v1.3.0")
+    );
+    assert_eq!(get_state().await?.1, refreshed);
+    assert_eq!(check().await?.1, refreshed);
+    assert_eq!(fetches.load(AtomicOrdering::Relaxed), 2);
+
+    *now.lock().unwrap() += time::Duration::seconds(31);
+    let (status, failed) = check().await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(failed["latest"], "v1.3.0");
+    assert_eq!(failed["failedAt"], "1970-01-01T00:00:31Z");
+    assert!(failed.get("error").is_none());
+    assert_eq!(get_state().await?.1, failed);
+    assert_eq!(load_cache(dir.path()).latest.unwrap().tag, "v1.3.0");
+
+    drain.send_replace(true);
+    assert_eq!(check().await?.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fetches.load(AtomicOrdering::Relaxed), 3);
+    Ok(())
 }
 
 #[tokio::test]

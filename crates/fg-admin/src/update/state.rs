@@ -1,14 +1,18 @@
-//! Read-only update status for a process without a release fetcher or installer.
+//! Redacted management status and explicit release checks.
 
 use std::{future::ready, sync::Arc};
 
-use axum::{Json, http::Method};
+use axum::{
+    Json,
+    http::{Method, StatusCode},
+};
+use tokio::sync::watch;
 
 use super::{
-    DEFAULT_REPO_BASE, ReleaseBrief, SecurityAdvisory, UpdateCache, UpdateView, UpgradeSupport,
-    compute_view, parse_version,
+    DEFAULT_REPO_BASE, ReleaseBrief, SecurityAdvisory, UpdateCache, UpdateChecker, UpdateView,
+    UpgradeSupport, compute_view, parse_version,
 };
-use crate::{ApiRouter, RouteModels};
+use crate::{ApiError, ApiRouter, RouteModels};
 
 /// Publishes an immutable update-cache snapshot through the `status:read`
 /// endpoint. This entry point does not check for releases or install upgrades.
@@ -27,7 +31,45 @@ pub fn mount_cached_state(
     )
 }
 
-fn cached_view(mut cache: UpdateCache, current_version: &str) -> UpdateView {
+/// Mounts manual checks and the read-only projection of their shared cache.
+/// Automatic scheduling and installation remain independent.
+pub fn mount_manual_check(
+    router: ApiRouter,
+    checker: Arc<UpdateChecker>,
+    drain: watch::Receiver<bool>,
+) -> ApiRouter {
+    let state = checker.clone();
+    router
+        .modeled_route(
+            Method::GET,
+            "/api/system/update/state",
+            "Get cached update status",
+            RouteModels::default().response::<UpdateView>(),
+            move || ready(Json(state.display_view())),
+        )
+        .modeled_route(
+            Method::POST,
+            "/api/system/update",
+            "Check the official release source",
+            RouteModels::default().response::<UpdateView>(),
+            move || async move {
+                let settings = checker.settings();
+                if *drain.borrow()
+                    || settings.restrict_outbound
+                    || !settings.update_proxy.trim().is_empty()
+                {
+                    return Err(ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "release checks are unavailable under the current outbound policy",
+                    ));
+                }
+                checker.check_now_with_cancel(true, drain).await;
+                Ok(Json(checker.display_view()))
+            },
+        )
+}
+
+pub(super) fn cached_view(mut cache: UpdateCache, current_version: &str) -> UpdateView {
     cache.latest = cache.latest.and_then(release_summary);
     cache.security_releases = cache
         .security_releases
