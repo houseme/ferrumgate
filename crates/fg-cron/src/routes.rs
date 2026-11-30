@@ -21,7 +21,7 @@
 //! | PUT | `/api/cron/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
 //! | POST | `/api/cron/tasks-delete` | `{"keys":[…]}` | `{"removed":N}` |
 //! | POST | `/api/cron/tasks/{key}/run` | — | run `RecordView`, or `{"ok":true,"skipped":true}` when the previous run is still going, or `500 {"error":…}` on failure |
-//! | POST | `/api/cron/parse` | `{"spec":"…"}` | `{"ok":true,"description":"…"}` |
+//! | POST | `/api/cron/parse` | `{"spec":"…","after"?:"…"}` | `{"ok":true,"description":"…"}` plus `nextRun` (UTC RFC 3339 or null) when `after` is supplied |
 //!
 //! There is no settings endpoint and no standalone history endpoint: the
 //! run history is a read-only `history` field on each listed task
@@ -42,7 +42,7 @@ use std::{collections::HashMap, sync::Arc};
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{Path, rejection::PathRejection},
+    extract::{DefaultBodyLimit, Path, rejection::PathRejection},
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -50,7 +50,7 @@ use axum::{
 use fg_admin::{ApiRouter, ReadOnly, SECRET_MASK};
 use serde::Deserialize;
 use serde_json::json;
-use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::sync::RwLock;
 
 use crate::{
@@ -63,6 +63,8 @@ use crate::{
 
 /// Writes the whole [`FileConfig`] to `cron.json`.
 pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
+
+const PARSE_BODY_MAX_BYTES: u64 = 4096;
 
 /// Shared state behind the cron management routes.
 ///
@@ -141,6 +143,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
     let remark = state.clone();
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
+    let scheduler = state.scheduler.clone();
     let batch_delete = state;
     router
         .route(
@@ -209,7 +212,11 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             "/api/cron/tasks-delete",
             post(move |body: Bytes| async move { tasks_batch_delete(batch_delete, body).await }),
         )
-        .route("/api/cron/parse", post(parse_spec))
+        .route(
+            "/api/cron/parse",
+            post(move |body: Bytes| async move { parse_spec(&scheduler, body) })
+                .layer(DefaultBodyLimit::max(PARSE_BODY_MAX_BYTES as usize)),
+        )
 }
 
 /// Adds cron operations to the authenticated management API and its OpenAPI document.
@@ -220,6 +227,7 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let remark = state.clone();
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
+    let scheduler = state.scheduler.clone();
     router
         .route(
             Method::GET,
@@ -301,11 +309,12 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
             "Delete multiple scheduled tasks",
             move |body: Bytes| tasks_batch_delete(state, body),
         )
-        .route(
+        .upload_route(
             Method::POST,
             "/api/cron/parse",
             "Validate a cron expression",
-            parse_spec,
+            PARSE_BODY_MAX_BYTES,
+            move |body: Bytes| async move { parse_spec(&scheduler, body) },
         )
 }
 
@@ -864,14 +873,40 @@ async fn tasks_group(state: Arc<RoutesState>, body: Bytes) -> Response {
     }
 }
 
-async fn parse_spec(body: Bytes) -> Response {
-    let Ok(ParseRequest { spec }) = serde_json::from_slice::<ParseRequest>(&body) else {
+fn parse_spec(scheduler: &Scheduler, body: Bytes) -> Response {
+    let Ok(ParseRequest { spec, after }) = serde_json::from_slice::<ParseRequest>(&body) else {
         return decode_error();
     };
-    match schedule::parse(&spec) {
-        Ok(parsed) => Json(json!({ "ok": true, "description": parsed.describe() })).into_response(),
-        Err(error) => Failure::Api(StatusCode::BAD_REQUEST, error.0).into_response(),
-    }
+    let parsed = match schedule::parse(&spec) {
+        Ok(parsed) => parsed,
+        Err(error) => return Failure::Api(StatusCode::BAD_REQUEST, error.0).into_response(),
+    };
+    let Some(after) = after else {
+        return Json(json!({ "ok": true, "description": parsed.describe() })).into_response();
+    };
+    let Some(after) = OffsetDateTime::parse(&after, &Rfc3339)
+        .ok()
+        .and_then(|after| after.checked_to_offset(UtcOffset::UTC))
+    else {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "after must be an RFC 3339 timestamp".into(),
+        )
+        .into_response();
+    };
+    let Some(zone) = scheduler.effective_zone() else {
+        return Failure::Api(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cron time zone is not ready".into(),
+        )
+        .into_response();
+    };
+    let next_run = parsed
+        .next_in_zone(after, &zone)
+        .and_then(|next| next.checked_to_offset(UtcOffset::UTC))
+        .and_then(|next| next.format(&Rfc3339).ok());
+    Json(json!({ "ok": true, "description": parsed.describe(), "nextRun": next_run }))
+        .into_response()
 }
 
 fn decode_error() -> Response {
@@ -914,6 +949,7 @@ struct Remark {
 #[serde(deny_unknown_fields)]
 struct ParseRequest {
     spec: String,
+    after: Option<String>,
 }
 
 #[cfg(test)]
@@ -1332,8 +1368,25 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(body["ok"], true);
-        assert_eq!(body["description"], "每 10 分钟");
+        assert_eq!(body, json!({ "ok": true, "description": "每 10 分钟" }));
+        let (status, body) = app
+            .send(
+                "POST",
+                "/api/cron/parse",
+                Some(json!({ "spec": "@every 10m", "after": "2026-06-01T00:00:00+05:45" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["nextRun"], "2026-05-31T18:25:00Z");
+        let (status, body) = app
+            .send(
+                "POST",
+                "/api/cron/parse",
+                Some(json!({ "spec": "0 0 31 2 *", "after": "2026-06-01T00:00:00Z" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.get("nextRun"), Some(&serde_json::Value::Null));
         let (status, body) = app
             .send(
                 "POST",

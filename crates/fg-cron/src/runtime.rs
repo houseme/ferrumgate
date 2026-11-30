@@ -140,6 +140,7 @@ pub struct Scheduler {
     reload_tx: watch::Sender<u64>,
     reload_rx: watch::Receiver<u64>,
     settings: Option<watch::Receiver<Arc<Settings>>>,
+    zone: watch::Sender<Option<TimeZone>>,
 }
 
 impl Scheduler {
@@ -173,6 +174,7 @@ impl Scheduler {
             reload_tx,
             reload_rx,
             settings: None,
+            zone: watch::Sender::new(Some(TimeZone::UTC)),
         }
     }
 
@@ -180,8 +182,16 @@ impl Scheduler {
         mut self,
         settings: Option<watch::Receiver<Arc<Settings>>>,
     ) -> Self {
+        if settings.is_some() {
+            self.zone.send_replace(None);
+        }
         self.settings = settings;
         self
+    }
+
+    /// Same effective timezone used when arming calendar tasks.
+    pub(crate) fn effective_zone(&self) -> Option<TimeZone> {
+        self.zone.borrow().clone()
     }
 
     /// The change hook for the routes: bumps the generation so the module
@@ -255,7 +265,8 @@ impl Scheduler {
             Some(settings) => load_time_zone(&settings.time_zone).await,
             None => TimeZone::UTC,
         };
-        let (zone_tx, zone_rx) = watch::channel(initial_zone);
+        self.zone.send_replace(Some(initial_zone));
+        let zone_rx = self.zone.subscribe();
         let mut loops = JoinSet::new();
         self.spawn_enabled(&mut loops, &zone_rx).await;
         loop {
@@ -282,7 +293,8 @@ impl Scheduler {
                 } => {
                     if let Some(current) = current {
                         if applied.as_ref().is_some_and(|old| old.time_zone != current.time_zone) {
-                            zone_tx.send_replace(load_time_zone(&current.time_zone).await);
+                            let zone = load_time_zone(&current.time_zone).await;
+                            self.zone.send_replace(Some(zone));
                         }
                         applied = Some(current);
                     } else {
@@ -368,7 +380,7 @@ impl Scheduler {
     async fn spawn_enabled(
         self: &Arc<Self>,
         loops: &mut JoinSet<()>,
-        zone: &watch::Receiver<TimeZone>,
+        zone: &watch::Receiver<Option<TimeZone>>,
     ) {
         for task in self
             .config
@@ -387,7 +399,7 @@ impl Scheduler {
         self: &Arc<Self>,
         task: Task,
         loops: &mut JoinSet<()>,
-        zone: watch::Receiver<TimeZone>,
+        zone: watch::Receiver<Option<TimeZone>>,
     ) {
         let token = CancellationToken::new();
         let (next_run, observed) = watch::channel(None);
@@ -434,7 +446,7 @@ async fn task_loop(
     scheduler: &Arc<Scheduler>,
     task: Task,
     token: CancellationToken,
-    mut zone_updates: watch::Receiver<TimeZone>,
+    mut zone_updates: watch::Receiver<Option<TimeZone>>,
     next_run: watch::Sender<Option<OffsetDateTime>>,
 ) {
     let parsed = match schedule::parse(&task.spec) {
@@ -445,7 +457,10 @@ async fn task_loop(
         }
     };
     let calendar = parsed.is_calendar();
-    let mut zone = zone_updates.borrow_and_update().clone();
+    let mut zone = zone_updates
+        .borrow_and_update()
+        .clone()
+        .unwrap_or(TimeZone::UTC);
     loop {
         if token.is_cancelled() {
             return;
@@ -465,7 +480,7 @@ async fn task_loop(
                     return;
                 }
                 next_run.send_replace(None);
-                zone = zone_updates.borrow_and_update().clone();
+                zone = zone_updates.borrow_and_update().clone().unwrap_or(TimeZone::UTC);
                 continue;
             }
             _ = tokio::time::sleep(wait) => {}

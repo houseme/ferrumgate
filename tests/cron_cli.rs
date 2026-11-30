@@ -132,10 +132,58 @@ async fn calendar_task_uses_configured_time_zone_in_fgate() -> Result<()> {
     )?;
     let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
     let write = token(&tokens, "write")?;
+    let read = token(&tokens, "read")?;
     drop(tokens);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let backend = listener.local_addr()?;
     let (mut child, admin) = start(directory.path(), &[]).await?;
+
+    let preview = Bytes::from_static(br#"{"spec":"@daily","after":"2026-01-01T12:00:00+05:45"}"#);
+    let path = "/api/cron/parse";
+    let (status, _) =
+        request_with_body(admin, Method::POST, path, Some(&read), preview.clone()).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let before_preview = std::fs::read(directory.path().join("cron.json"))?;
+    let response = timeout(DEADLINE, async {
+        loop {
+            let (status, response) =
+                request_with_body(admin, Method::POST, path, Some(&write), preview.clone()).await?;
+            if status != StatusCode::SERVICE_UNAVAILABLE {
+                assert_eq!(status, StatusCode::OK, "{response}");
+                return Ok::<_, anyhow::Error>(response);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("cron timezone must become ready")??;
+    assert_eq!(response["nextRun"], "2026-01-01T18:15:00Z");
+
+    let (status, _) = request_with_body(
+        admin,
+        Method::POST,
+        path,
+        Some(&write),
+        Bytes::from_static(br#"{"spec":"@daily","after":"yesterday"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = request_with_body(
+        admin,
+        Method::POST,
+        path,
+        Some(&write),
+        serde_json::to_vec(&json!({"spec": " ".repeat(4096)}))?.into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        std::fs::read(directory.path().join("cron.json"))?,
+        before_preview
+    );
+    let (status, tasks) = request(admin, Method::GET, "/api/cron/tasks", Some(&read)).await?;
+    assert_eq!((status, tasks), (StatusCode::OK, json!([])));
 
     let upcoming = (OffsetDateTime::now_utc() + time::Duration::seconds(4))
         .to_offset(UtcOffset::from_hms(5, 45, 0)?);
