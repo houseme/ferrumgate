@@ -137,6 +137,27 @@ impl ManagedWol {
         self.0.policy.has_changed().is_err() || self.0.policy.borrow().restrict_outbound
     }
 
+    /// Reports startup wake eligibility under the current outbound policy without probing the device.
+    pub fn wake_readiness(&self, key: &str) -> Result<impl Serialize, ManagedWakeError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Readiness {
+            enable: bool,
+            wake_available: bool,
+            outbound_restricted: bool,
+            ready: bool,
+        }
+
+        let device = self.device(key)?;
+        let outbound_restricted = self.outbound_restricted();
+        Ok(Readiness {
+            enable: device.enable,
+            wake_available: device.wake_available,
+            outbound_restricted,
+            ready: device.wake_available && !outbound_restricted,
+        })
+    }
+
     /// Stages group changes for explicitly selected devices and leaves active wake plans intact.
     pub async fn group_devices(
         &self,
@@ -189,12 +210,7 @@ impl ManagedWol {
         if self.outbound_restricted() {
             return Err(ManagedWakeError::Restricted);
         }
-        let device = self
-            .0
-            .devices
-            .iter()
-            .find(|device| device.key == key)
-            .ok_or(ManagedWakeError::Missing)?;
+        let device = self.device(key)?;
         let plan = device.plan.as_ref().ok_or(ManagedWakeError::Unavailable)?;
         let _permit = self
             .0
@@ -211,6 +227,14 @@ impl ManagedWol {
                     .map_err(|_| ManagedWakeError::SendFailed)
             }
         }
+    }
+
+    fn device(&self, key: &str) -> Result<&ManagedDevice, ManagedWakeError> {
+        self.0
+            .devices
+            .iter()
+            .find(|device| device.key == key)
+            .ok_or(ManagedWakeError::Missing)
     }
 }
 

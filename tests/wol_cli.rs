@@ -29,6 +29,7 @@ const DEVICES: &str = "/api/wol/devices";
 const GROUP: &str = "/api/wol/devices-group";
 const NAME: &str = "/api/wol/devices/012345abcdef/name";
 const REMARK: &str = "/api/wol/devices/012345abcdef/remark";
+const READINESS: &str = "/api/wol/devices/012345abcdef/readiness";
 const WAKE: &str = "/api/wol/devices/012345abcdef/wake";
 const SETTINGS: &str = "/api/system/settings";
 
@@ -183,6 +184,31 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     assert_eq!(views[1]["wakeAvailable"], false);
     assert_eq!(views[2]["enable"], false);
     assert_eq!(views[2]["wakeAvailable"], false);
+    assert_eq!(
+        call(admin, Method::GET, READINESS, None, Bytes::new())
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, readiness, _) =
+        call(admin, Method::GET, READINESS, read.clone(), Bytes::new()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        readiness,
+        json!({"enable":true,"wakeAvailable":true,"outboundRestricted":true,"ready":false})
+    );
+    assert_eq!(
+        call(
+            admin,
+            Method::GET,
+            "/api/wol/devices/missing/readiness",
+            read.clone(),
+            Bytes::new()
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
     let (_, settings, _) = call(
         admin,
         Method::GET,
@@ -383,7 +409,7 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
         "display edits must leave the running inventory and wake plans unchanged"
     );
 
-    for credentials in [read, write.clone()] {
+    for credentials in [read.clone(), write.clone()] {
         assert_eq!(
             call(admin, Method::POST, WAKE, credentials, Bytes::new())
                 .await?
@@ -398,6 +424,12 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     );
 
     update_policy(admin, &cookie, false).await?;
+    let (status, readiness, _) = call(admin, Method::GET, READINESS, read, Bytes::new()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        readiness,
+        json!({"enable":true,"wakeAvailable":true,"outboundRestricted":false,"ready":true})
+    );
     for key in ["112345abcdef", "212345abcdef"] {
         assert_eq!(
             call(

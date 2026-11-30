@@ -52,6 +52,7 @@ pub(super) fn prepare(
 pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
     let devices = module.clone();
     let settings = module.clone();
+    let readiness = module.clone();
     let wake = module.clone();
     let edit = module.clone();
     let rename = module.clone();
@@ -62,6 +63,15 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
             "/api/wol/devices",
             "List Wake-on-LAN inventory",
             move || async move { Json(devices.devices()).into_response() },
+        )
+        .route(
+            Method::GET,
+            "/api/wol/devices/{key}/readiness",
+            "Show Wake-on-LAN device readiness",
+            move |Path(key): Path<String>| async move {
+                let result = readiness.wake_readiness(&key).map_err(wake_error)?;
+                Ok::<_, ApiError>(Json(result).into_response())
+            },
         )
         .route(
             Method::GET,
