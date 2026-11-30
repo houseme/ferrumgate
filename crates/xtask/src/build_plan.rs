@@ -1,12 +1,14 @@
-//! Offline WP-96 request preview using the module resolver and the packaging matrix.
+//! Offline WP-96 build options and previews from the module and packaging metadata.
 
 use std::{io::Read, path::Path};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::{
     modules::{
+        generate::render_modules_json,
         implemented_modules,
         manifest::Manifest,
         resolve::{ResolveOptions, Resolved, resolve},
@@ -108,13 +110,39 @@ impl BuildRequest {
     }
 }
 
+fn build_options(root: &Path) -> Result<()> {
+    let manifest = Manifest::load(&root.join("features.toml"))?;
+    let mut catalog: Value = serde_json::from_str(&render_modules_json(&manifest)?)?;
+    let options = catalog.as_object_mut().context("invalid module catalog")?;
+    let target_spec = manifest.target_ids().collect::<Vec<_>>().join(",");
+    options.remove("$comment");
+    options.insert(
+        "targets".into(),
+        serde_json::to_value(parse_targets(&target_spec)?)?,
+    );
+    options.insert(
+        "defaultLanguage".into(),
+        serde_json::to_value(&manifest.default_language().id)?,
+    );
+    options.insert(
+        "implementedOptionalModules".into(),
+        serde_json::to_value(implemented_modules(root, &manifest))?,
+    );
+    println!("{}", serde_json::to_string(&catalog)?);
+    Ok(())
+}
+
 pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
     if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
-        println!(
-            "Usage: cargo xtask build-plan < request.json\n\
-             Request fields: modules (ID array) or preset (ID), lang (ID), targets (ID array)."
-        );
+        println!(concat!(
+            "Usage: cargo xtask build-plan < request.json\n",
+            "       cargo xtask build-plan --options\n\n",
+            "Request fields: modules (ID array) or preset (ID), lang (ID), targets (ID array)."
+        ));
         return Ok(());
+    }
+    if matches!(args, [flag] if flag == "--options") {
+        return build_options(root);
     }
     ensure!(
         args.is_empty(),

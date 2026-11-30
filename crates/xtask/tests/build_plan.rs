@@ -1,5 +1,6 @@
 use std::{
     io::{Seek, Write},
+    path::Path,
     process::{Command, Output, Stdio},
 };
 
@@ -14,6 +15,52 @@ fn preview(input: &[u8]) -> Output {
         .stdin(Stdio::from(data))
         .output()
         .unwrap()
+}
+
+#[test]
+fn options_match_manifest_catalog_and_preview_without_input() {
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["build-plan", "--options"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let options: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let catalog: Value =
+        serde_json::from_slice(&std::fs::read(root.join("modules.json")).unwrap()).unwrap();
+    for key in ["schema", "groups", "modules", "languages", "presets"] {
+        assert_eq!(options[key], catalog[key], "{key}");
+    }
+
+    let plan = preview(br#"{"preset":"minimal"}"#);
+    assert!(plan.status.success(), "{plan:?}");
+    let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(options["defaultLanguage"], plan["lang"]);
+    assert_eq!(options["targets"], plan["targets"]);
+    let target_ids: Vec<_> = options["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|target| &target["id"])
+        .collect();
+    assert_eq!(
+        target_ids,
+        catalog["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>()
+    );
+    let available: Vec<_> = catalog["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|module| module["core"] == false)
+        .filter_map(|module| module["id"].as_str())
+        .filter(|id| root.join(format!("crates/fg-{id}/Cargo.toml")).is_file())
+        .collect();
+    assert_eq!(options["implementedOptionalModules"], json!(available));
 }
 
 #[test]
