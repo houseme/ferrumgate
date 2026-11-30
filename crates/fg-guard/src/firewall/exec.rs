@@ -1,9 +1,9 @@
 //! Platform layer of the firewall sync. Only Linux touches the system:
 //! the command backend drives `nft`, `iptables` (legacy) and `ipset` with
 //! argument arrays and stdin payloads (never a shell), with a hard
-//! [`NFT_TIMEOUT`] per invocation and error classification for the status
+//! `NFT_TIMEOUT` per invocation and error classification for the status
 //! display. Every other platform compiles the explicit unsupported
-//! implementation reporting [`FwError::Unsupported`] / the `not_linux`
+//! implementation reporting [`super::FwError::Unsupported`] / the `not_linux`
 //! reason; the public API is identical on both.
 
 #[cfg(not(target_os = "linux"))]
@@ -457,7 +457,7 @@ mod linux {
     }
 
     /// Runs `bin` with an argument array (never a shell) and an optional
-    /// stdin payload, with a hard [`NFT_TIMEOUT`]. Output is captured;
+    /// stdin payload, with a hard `NFT_TIMEOUT`. Output is captured;
     /// failures are classified for the status display.
     fn run<S: AsRef<std::ffi::OsStr>>(
         stdin: Option<&str>,

@@ -1,6 +1,6 @@
 //! Plain HTTP recognition: the request line (methods, WebDAV verbs and
 //! cleartext HTTP/2 prior knowledge, "h2c") decides the protocol; the
-//! incremental refinement scans up to [`HTTP_HEAD_MAX`] bytes of headers
+//! incremental refinement scans up to `HTTP_HEAD_MAX` bytes of headers
 //! for the `Host` header. RTSP and SIP share the line scanner but are
 //! distinguished by their version token in `detect`.
 

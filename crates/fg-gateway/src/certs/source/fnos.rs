@@ -17,9 +17,9 @@
 //!   two are ignored and lines with fewer than two fields are skipped;
 //! * `path` must be absolute — relative paths are skipped;
 //! * domains are compared lowercased with trailing dots removed (see
-//!   [`normalize_domain`]); a later line for the same domain overwrites
+//!   `normalize_domain`); a later line for the same domain overwrites
 //!   the earlier one (renewals land in fresh directories);
-//! * the file is capped at [`FNOS_INDEX_LIMIT`] bytes: everything past
+//! * the file is capped at `FNOS_INDEX_LIMIT` bytes: everything past
 //!   the cap is ignored, including a line cut mid-way.
 //!
 //! Certificate locations (assumed file names too): a directory
@@ -111,7 +111,7 @@ async fn read_capped(path: &Path, limit: usize) -> std::io::Result<Vec<u8>> {
 }
 
 /// Loads the current certificate for the entry's domain: reads the
-/// registry (capped at [`FNOS_INDEX_LIMIT`]; read failure → error),
+/// registry (capped at `FNOS_INDEX_LIMIT`; read failure → error),
 /// looks up `fnos_domain` (lowercased, trailing dots ignored) and parses
 /// the location's chain + key. An unregistered domain → `Ok(None)` (the
 /// caller keeps its last loaded `Arc`).

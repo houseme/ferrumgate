@@ -233,6 +233,7 @@ mod tests {
             "clippy",
             "test",
             "api-docs",
+            "docs",
             "modules-check",
             "supply-chain",
             "matrix --json",

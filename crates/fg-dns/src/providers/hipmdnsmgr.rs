@@ -1,6 +1,6 @@
 //! HiPM DNSMgr（HiDNS，上游 hipmdnsmgr.go）：自建的多服务商 DNS 管理面板，
 //! Gately 通过它的 REST 接口写入解析。凭据：ID 为面板地址（例如
-//! https://dnsmgr.example.com），Secret 为面板里创建的 API 令牌，以
+//! <https://dnsmgr.example.com>），Secret 为面板里创建的 API 令牌，以
 //! Authorization: Bearer 发送。响应统一为 {code, msg, data}，code 为 0 表示
 //! 成功。记录的 name 是相对主机记录（根域名为 @），更新不传线路，面板会
 //! 保留记录原有线路。

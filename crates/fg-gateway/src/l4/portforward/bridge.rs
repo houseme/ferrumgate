@@ -1,7 +1,7 @@
 //! Bridges the portforward.json model onto the legacy TCP/UDP forward data
 //! plane (WP-34 step 7-10).
 //!
-//! [`to_tcp_forward`] and [`to_udp_forward`] map one [`CompiledRule`] onto
+//! `to_tcp_forward` and `to_udp_forward` map one [`super::compile::CompiledRule`] onto
 //! the `RawForward`/`RawUdpForward` shapes that `TcpForward::compile` and
 //! `UdpForward::compile` already validate, so every existing guarantee
 //! (target distinctness, port ranges, listener conflicts, source policies)

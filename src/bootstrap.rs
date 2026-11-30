@@ -123,7 +123,7 @@ pub struct AdminOptions {
     /// External path prefix removed by the trusted reverse proxy.
     #[arg(long, default_value = "", requires = "admin_dir")]
     admin_prefix: String,
-    /// Apply declarative <name>.json files from this directory at startup.
+    /// Apply declarative `<name>.json` files from this directory at startup.
     #[arg(long = "apply", env = "FERRUMGATE_APPLY_DIR", requires = "admin_dir")]
     apply_dir: Option<PathBuf>,
     /// Run in read-only demo mode for visitors.

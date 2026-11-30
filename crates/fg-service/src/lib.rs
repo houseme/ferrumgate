@@ -154,7 +154,7 @@ pub fn is_windows_service() -> bool {
 }
 
 /// Run a service workload controlled by `controller`, recording SCM lifecycle transitions
-/// (`StartPending` -> `Running` -> [`StopPending`] -> `Stopped`) and returning its exit code.
+/// (`StartPending` -> `Running` -> [`ServiceState::StopPending`] -> `Stopped`) and returning its exit code.
 pub fn run_service_loop(
     controller: &ServiceController,
     run_fn: impl FnOnce(CancellationToken) -> i32,

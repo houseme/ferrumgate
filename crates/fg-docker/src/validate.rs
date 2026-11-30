@@ -197,7 +197,7 @@ pub fn merge_settings(existing: &Settings, incoming: Settings) -> Settings {
     merged
 }
 
-/// Normalizes a registry server address to bare host[:port] (lowercase), mapping Docker Hub aliases to `docker.io`.
+/// Normalizes a registry server address to bare `host[:port]` (lowercase), mapping Docker Hub aliases to `docker.io`.
 pub fn normalize_registry_host(server: &str) -> String {
     let mut s = server.trim();
     if let Some(rest) = s.strip_prefix("https://") {

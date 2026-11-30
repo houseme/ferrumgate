@@ -155,7 +155,7 @@ impl GuardService {
     }
 
     /// An in-memory service (tests, standalone consumers). Never starts
-    /// the firewall sync on its own; inject one with [`set_firewall`]
+    /// the firewall sync on its own; inject one with [`Self::set_firewall`]
     /// ([`GuardService::set_firewall`]) if needed.
     pub fn open_memory(settings: &Settings, events: EventBus) -> Arc<Self> {
         Self::open_memory_with_clock(settings, events, fg_net::banlist::system_clock())

@@ -1,7 +1,7 @@
 //! WP-55 WAF integration layer (`fg-waf`, optional module, Cargo feature `waf`).
 //!
 //! Sits on top of [`fg_waf_engine`] and provides:
-//! - Instance configuration model (`waf.json`) & pure validation ([`model`], [`validate`])
+//! - Instance configuration model (`waf.json`) & pure validation ([`model`], [`mod@validate`])
 //! - Bypass rules for admin sessions, trusted authenticated users, and dual-layer markers ([`bypass`])
 //! - Request body buffering, `reject` / `partial`, `skipBodyPaths`, and HTTP/2 gRPC streaming bypass ([`buffer`])
 //! - WebDAV compatibility mode & `Expect: 100-continue` support ([`webdav_mode`])

@@ -9,9 +9,9 @@
 //!   每页 100 条，按 pagination.next 的时间戳翻页。响应
 //!   {records:[{id,name,type,value,ttl}], pagination:{count,next,prev}}。
 //! - 创建：`POST /v2/domains/{zone}/records`，请求体
-//!   {name,type,value,comment:"Created by FerrumGate"[,ttl]}；未指定 TTL
+//!   `{name,type,value,comment:"Created by FerrumGate"[,ttl]}`；未指定 TTL
 //!   时不发送（服务商默认 60）。
-//! - 更新：`PATCH /v1/domains/records/{id}`，请求体 {type,value[,ttl]}；
+//! - 更新：`PATCH /v1/domains/records/{id}`，请求体 `{type,value[,ttl]}`；
 //!   优先使用值相同的记录，其次取第一条。
 //! - 删除：`DELETE /v2/domains/{zone}/records/{id}`。
 //! - 名称写法：主机记录转成 Vercel 的写法——根域名是空字符串（不是 @）。

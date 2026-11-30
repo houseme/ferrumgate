@@ -8,7 +8,7 @@
 //! `Signature=`。
 //!
 //! - 动作：`DescribeSubDomainRecords`（SubDomain=FQDN/DomainName/Type/PageSize=100）、
-//!   `AddDomainRecord`（DomainName/RR/Type/Value[/TTL][/Line]）、
+//!   `AddDomainRecord`（`DomainName/RR/Type/Value[/TTL][/Line]`）、
 //!   `UpdateDomainRecord`（RecordId + 同上）、`UpdateDomainRecordRemark`、
 //!   `DeleteDomainRecord`（RecordId）。
 //! - 线路（LINE）：Line，空对应默认线路 `default`；未指定线路时只处理默认

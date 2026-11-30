@@ -1,6 +1,6 @@
 //! The WAF rule engine layer (WP-55, Tranches 1 & 2):
 //!
-//! - Tranche 1 (JSON rule sets): [`request`], [`rule`], [`compile`],
+//! - Tranche 1 (JSON rule sets): [`request`], [`rule`], [`mod@compile`],
 //!   [`engine`], [`limits`], [`metrics`].
 //! - Tranche 2 (SecLang & CRS-compatible engine):
 //!   - [`seclang`] — linear-time SecLang lexer, parser, AST, and `Include`

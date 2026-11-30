@@ -44,7 +44,7 @@ pub static META_COM: Meta = Meta::new("dnspodcom", "DNSPod (国际站 Token)")
     .acme()
     .delete();
 
-/// 发给 DNSPod 的 UA（形如 FerrumGate/0.1.0 (+https://github.com/houseme/ferrumgate)）。
+/// 发给 DNSPod 的 UA（形如 `FerrumGate/0.1.0 (+https://github.com/houseme/ferrumgate)`）。
 /// 网关会对含「DDNS Client」字样的 UA 直接返回 403，回归保护见契约测试。
 pub fn dnspod_user_agent() -> &'static str {
     crate::http::USER_AGENT_VALUE

@@ -3,7 +3,7 @@
 //! axum while mirroring the fg-admin `Collection<T>` contract (JSON
 //! shapes, status codes, key handling) against
 //! [`crate::model::FileConfig`] like the fg-cron module does.
-//! The production management router uses [`mount_admin`] to expose the
+//! The production management router uses `mount_admin` to expose the
 //! redacted reads and restricted writes through fg-admin's permission checks.
 //!
 //! Endpoints (permission domain `ddns`, 21 of the upstream 25 operations;
@@ -32,7 +32,7 @@
 //! | PUT | `/api/ddns/settings` | `Settings` | normalized `Settings` |
 //! | GET | `/api/ddns/providers` | — | provider list (`fg_dns::Meta` JSON + `available` flag) |
 //! | GET | `/api/ddns/netinterfaces` | — | `{"interfaces":[{"name":…,"ipv4":[…],"ipv6":[…]}]}` |
-//! | POST | `/api/ddns/iptest` | `{"family":"ipv4"|"ipv6","source":IpSource,"timeout":sec}` | `{"ip":"…"}` or `400 {"error":…}` |
+//! | POST | `/api/ddns/iptest` | `{"family":"ipv4" or "ipv6","source":IpSource,"timeout":sec}` | `{"ip":"…"}` or `400 {"error":…}` |
 //! | GET | `/api/ddns/defaults` | — | upstream defaults incl. the public IP query service lists |
 //!
 //! Every mutation runs normalize → validate → apply → persist →

@@ -288,7 +288,7 @@ pub struct Offense {
 
 /// The persisted file format (`guard/bans.json`). The serde impls serve
 /// consumers that embed the types; the file itself is written and parsed
-/// by the internal JSON codec ([`bans_io`]) because fg-net carries no JSON
+/// by the internal JSON codec (`bans_io`) because fg-net carries no JSON
 /// dependency.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]

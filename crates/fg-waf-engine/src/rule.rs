@@ -2,7 +2,7 @@
 //! document describing ordered rules with a matcher tree and an action.
 //! This is the FerrumGate-native format consumed by
 //! [`RuleSetFile::from_json`]; the SecLang directive parser (WP-55 step
-//! E1/E2) compiles into the same [`crate::compile`] types later.
+//! E1/E2) compiles into the same [`mod@crate::compile`] types later.
 //!
 //! JSON conventions follow `docs/plan/00-conventions.md` §2: camelCase
 //! field names, `deny_unknown_fields`, and `default` for every optional
@@ -31,7 +31,7 @@
 //! `op` and `value` (optional `name` for headers, `negate`,
 //! `caseInsensitive`), or one of the group forms `{"all": [...]}`,
 //! `{"any": [...]}` and `{"not": {...}}`. The XOR shape is validated at
-//! compile time ([`crate::compile`]) with per-rule errors; serde alone
+//! compile time ([`crate::compile()`]) with per-rule errors; serde alone
 //! rejects unknown keys and wrong types.
 
 use serde::{Deserialize, Serialize};

@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::model::{AuthMethod, Instance};
 
 /// The admin password reference written into the config file; the real
-/// value travels in [`limits::PASSWORD_ENV`] (see `instance.rs`).
+/// value travels in `limits::PASSWORD_ENV` (see `instance.rs`).
 const PASSWORD_ENV_REFERENCE: &str = "${FILEBROWSER_ADMIN_PASSWORD}";
 
 /// Renders the Quantum config for one instance. `data_dir` is the

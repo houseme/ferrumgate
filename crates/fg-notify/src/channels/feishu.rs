@@ -2,7 +2,7 @@
 //! `{msg_type:"text",content:{text}}`; the response's `code` must be 0
 //! (legacy responses carry the same value in `StatusCode`). When a signing
 //! secret is configured the body carries `timestamp` (seconds) and `sign` —
-//! base64 of HMAC-SHA256 keyed by `"<timestamp>\n<secret>"` over the empty
+//! base64 of HMAC-SHA256 keyed by ``"<timestamp>\n<secret>"`` over the empty
 //! message.
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -14,7 +14,7 @@ use crate::channels::{Message, http_request, require_2xx};
 use crate::model::ChannelConfig;
 use crate::proxy::Effective;
 
-/// Feishu signature: base64(HMAC-SHA256(key = "<timestamp>\n<secret>",
+/// Feishu signature: base64(HMAC-SHA256(key = `"<timestamp>\n<secret>"`,
 /// data = "")).
 pub fn sign(secret: &str, timestamp_seconds: u64) -> String {
     use base64::Engine as _;

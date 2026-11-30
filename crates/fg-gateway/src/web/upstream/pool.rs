@@ -52,7 +52,7 @@ impl std::fmt::Display for PoolError {
 impl std::error::Error for PoolError {}
 
 /// A compiled backend pool. Each config generation owns its own pool and
-/// therefore its own [`BackendState`]; no locking beyond the atomics.
+/// therefore its own [`super::BackendState`]; no locking beyond the atomics.
 pub struct Pool {
     pub backends: Vec<Arc<Backend>>,
     primary: Vec<usize>,

@@ -46,7 +46,7 @@ pub struct UserTrapListener {
 }
 
 impl UserTrapListener {
-    /// A listener with no ports yet; [`replace_ports`] fills it.
+    /// A listener with no ports yet; [`Self::replace_ports`] fills it.
     pub fn start(handler: HitHandler) -> Arc<Self> {
         Arc::new(Self {
             handler,

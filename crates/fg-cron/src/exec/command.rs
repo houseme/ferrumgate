@@ -1,7 +1,7 @@
 //! Command execution (WP-62 §3.3): run the task's shell command through
 //! `sh -c` (a temporary `.bat` through `cmd /C` on Windows) with the task
 //! name injected into the environment, a fixed timeout and a merged output
-//! summary truncated to [`limits::OUTPUT_MAX_CHARS`].
+//! summary truncated to `limits::OUTPUT_MAX_CHARS`.
 //!
 //! The command string is user configuration and executed verbatim; access
 //! to this module's write scope is the authorization boundary (WP-62 §8).

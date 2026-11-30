@@ -38,7 +38,7 @@ use crate::model::limits;
 pub const MIN_PACKET_LEN: usize = 64;
 /// Maximum packet length in bytes (upstream `MaxPacketLen`).
 pub const MAX_PACKET_LEN: usize = 1500;
-/// Protocol version produced by [`encode`] (upstream `3.0.0`).
+/// Protocol version produced by [`encode()`] (upstream `3.0.0`).
 pub const PROTOCOL_VERSION: &str = "3.0.0";
 /// Fixed base64 prefix of OpenSSL salted ciphertext (`base64("Salted__")`).
 pub const B64_PREFIX: &str = "U2FsdGVkX1";
@@ -46,7 +46,7 @@ pub const B64_PREFIX: &str = "U2FsdGVkX1";
 pub const SALT_PREFIX: &[u8; 8] = b"Salted__";
 /// Maximum number of ports requested by one packet (upstream `maxAccess`).
 pub const MAX_ACCESS: usize = limits::RULE_PORTS_MAX;
-/// Length of the random field produced by [`encode`] (fwknop: 16 chars).
+/// Length of the random field produced by [`encode()`] (fwknop: 16 chars).
 pub const RAND_LEN: usize = 16;
 
 /// Transport protocol of one requested port.
@@ -102,7 +102,7 @@ impl fmt::Display for Access {
 }
 
 /// SPA message types (FKO command codes). Only [`MsgType::Access`] and
-/// [`MsgType::ClientTimeoutAccess`] are accepted by [`decode`].
+/// [`MsgType::ClientTimeoutAccess`] are accepted by [`decode()`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MsgType {
     Command,

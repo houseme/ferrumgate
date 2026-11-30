@@ -94,7 +94,7 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
         /// The target configuration directory; must be new or empty
-        /// unless --force (existing documents move to backup-<timestamp>).
+        /// unless --force (existing documents move to `backup-<timestamp>`).
         #[arg(long)]
         dir: PathBuf,
         /// Back up and replace existing documents in the target directory.
