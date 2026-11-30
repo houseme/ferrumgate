@@ -1,6 +1,9 @@
 use std::process::Command;
 
 use anyhow::Result;
+use aws_lc_rs::digest::{SHA256, digest};
+use data_encoding::HEXLOWER;
+use serde_json::Value;
 
 #[test]
 fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()> {
@@ -27,7 +30,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
             "{file} differs between independent exports"
         );
     }
-    let spec: serde_json::Value =
+    let spec: Value =
         serde_json::from_slice(&std::fs::read(directory.path().join("openapi.json"))?)?;
     assert_eq!(spec["openapi"], "3.0.3");
     assert_eq!(
@@ -67,5 +70,35 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         b"this is deliberately invalid config"
     );
     assert_eq!(std::fs::read_dir(config.path())?.count(), 1);
+    check_snapshots(spec, &markdown)?;
+    Ok(())
+}
+
+fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
+    // Canonicalize object keys across serde_json feature combinations.
+    // Keep array order and all schema and operation metadata in the digest.
+    spec.sort_all_objects();
+    let fingerprint = HEXLOWER.encode(digest(&SHA256, &serde_json::to_vec(&spec)?).as_ref());
+    if std::env::var_os("FERRUMGATE_UPDATE_API_SNAPSHOT").is_some_and(|value| value == "1") {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        std::fs::write(fixtures.join("admin-api.md"), markdown)?;
+        std::fs::write(
+            fixtures.join("admin-api.openapi.sha256"),
+            format!("{fingerprint}\n"),
+        )?;
+    } else {
+        const REFRESH: &str = "Review the generated API changes before refreshing snapshots with \
+            FERRUMGATE_UPDATE_API_SNAPSHOT=1 cargo test --workspace --locked --test admin_docs";
+        assert_eq!(
+            markdown,
+            include_str!("fixtures/admin-api.md").replace("\r\n", "\n"),
+            "{REFRESH}"
+        );
+        assert_eq!(
+            fingerprint,
+            include_str!("fixtures/admin-api.openapi.sha256").trim_end(),
+            "OpenAPI fingerprint mismatch. {REFRESH}"
+        );
+    }
     Ok(())
 }
