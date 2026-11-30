@@ -13,6 +13,8 @@ use std::{
 use hmac::{KeyInit, Mac, SimpleHmac};
 use serde::Serialize;
 
+use crate::settings::management_bind_address;
+
 /// A tracer never follows more hops than this; a registration loop must
 /// degrade into a truncated path instead of hanging.
 pub const MAX_HOPS: usize = 8;
@@ -366,22 +368,39 @@ pub fn risks(
         });
     }
     // Admin listener change.
+    let mut unavailable = None;
     if change.path == "/api/system/settings"
         && let Some(listen) = change
             .body
             .get("listen")
             .and_then(serde_json::Value::as_str)
-            .and_then(|text| text.parse::<SocketAddr>().ok())
+            .and_then(|text| management_bind_address(text.trim()).ok())
         && listen != saved.admin_listen
     {
+        let target = listen.to_string();
         found.push(PathRisk {
             kind: RiskKind::AdminListen,
             hop: 0,
             module: "settings".to_owned(),
             fields: vec!["listen".to_owned()],
-            addr: listen.to_string(),
+            addr: target.clone(),
             error: String::new(),
         });
+        let error = if listen.ip().is_loopback() {
+            bind(listen).err()
+        } else {
+            Some("management listener must bind to loopback".to_owned())
+        };
+        if let Some(error) = error {
+            unavailable = Some(PathRisk {
+                kind: RiskKind::ListenUnavailable,
+                hop: 0,
+                module: "settings".to_owned(),
+                fields: vec!["listen".to_owned()],
+                addr: target,
+                error,
+            });
+        }
     }
     // LAN-only from outside.
     if change.path == "/api/system/settings"
@@ -411,26 +430,7 @@ pub fn risks(
             error: String::new(),
         });
     }
-    // The admin listener the change switches to must be bindable.
-    let admin_targets: Vec<String> = found
-        .iter()
-        .filter(|risk| risk.kind == RiskKind::AdminListen)
-        .map(|risk| risk.addr.clone())
-        .collect();
-    for target in admin_targets {
-        if let Ok(address) = target.parse()
-            && let Err(error) = bind(address)
-        {
-            found.push(PathRisk {
-                kind: RiskKind::ListenUnavailable,
-                hop: 0,
-                module: "settings".to_owned(),
-                fields: vec!["listen".to_owned()],
-                addr: target,
-                error,
-            });
-        }
-    }
+    found.extend(unavailable);
     found
 }
 
@@ -662,6 +662,41 @@ mod tests {
         let found = risks(&local, &settings, &saved(), true, true, &bind_ok);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind, RiskKind::AdminListen);
+    }
+
+    #[test]
+    fn admin_listen_preflight_resolves_compact_loopback_and_refuses_non_loopback() {
+        let local = path(vec![hop("local", "", "127.0.0.1")]);
+        let same = change(
+            "PUT",
+            "/api/system/settings",
+            serde_json::json!({"listen": " :16680 "}),
+        );
+        let no_probe = |_| panic!("unchanged or prohibited listener must not be bound");
+        assert!(risks(&local, &same, &saved(), true, false, &no_probe).is_empty());
+
+        let compact = change(
+            "PUT",
+            "/api/system/settings",
+            serde_json::json!({"listen": " :16690 "}),
+        );
+        let found = risks(&local, &compact, &saved(), true, false, &|address| {
+            assert_eq!(address, "127.0.0.1:16690".parse().unwrap());
+            Err("busy".to_owned())
+        });
+        assert_eq!(found[0].kind, RiskKind::AdminListen);
+        assert_eq!(found[1].kind, RiskKind::ListenUnavailable);
+        assert_eq!(found[1].error, "busy");
+
+        let external = change(
+            "PUT",
+            "/api/system/settings",
+            serde_json::json!({"listen": "0.0.0.0:16690"}),
+        );
+        let found = risks(&local, &external, &saved(), true, false, &no_probe);
+        assert_eq!(found[0].kind, RiskKind::AdminListen);
+        assert_eq!(found[1].kind, RiskKind::ListenUnavailable);
+        assert_eq!(found[1].error, "management listener must bind to loopback");
     }
 
     #[test]

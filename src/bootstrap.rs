@@ -24,6 +24,7 @@ use fg_core::{
     events::EventBus,
     settings::{
         DEFAULT_LOCK_MINUTES, DEFAULT_LOGIN_GLOBAL_LIMIT, DEFAULT_MAX_LOGIN_FAILURES, Settings,
+        management_bind_address,
     },
 };
 use fg_gateway::ManagementReady;
@@ -307,10 +308,8 @@ pub async fn serve(
     };
     let address = match options.admin_listen {
         Some(address) => address,
-        None => match started.listen.strip_prefix(':') {
-            Some(port) => SocketAddr::from((Ipv4Addr::LOCALHOST, port.parse::<u16>()?)),
-            None => started.listen.parse()?,
-        },
+        None => management_bind_address(&started.listen)
+            .context("invalid management listener address")?,
     };
     ensure!(
         address.ip().is_loopback(),

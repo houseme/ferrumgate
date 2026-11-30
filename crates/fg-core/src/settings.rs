@@ -1,6 +1,6 @@
 use std::{
     collections::HashSet,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{AddrParseError, IpAddr, Ipv4Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -492,6 +492,19 @@ pub fn valid_oauth_endpoint(url: &Url) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
+}
+
+/// Resolves the actual management bind address. The compact form binds only
+/// the IPv4 loopback interface. Callers enforce the loopback-only policy for
+/// explicitly supplied addresses.
+pub fn management_bind_address(value: &str) -> Result<SocketAddr, AddrParseError> {
+    if let Some(port) = value.strip_prefix(':')
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    }
+    value.parse()
 }
 
 fn listener_address(value: &str) -> Option<SocketAddr> {

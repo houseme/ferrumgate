@@ -1062,6 +1062,25 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         "!denied"
     );
 
+    let on_hold = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = on_hold.local_addr()?;
+    let probe = serde_json::json!({
+        "method": "PUT",
+        "path": "/api/system/settings",
+        "body": {"listen": format!(" :{} ", address.port())},
+    });
+    let (status, body) = post_json(
+        &admin,
+        "/api/system/access-path/check",
+        &serde_json::to_string(&probe)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["kind"], "adminListen");
+    assert_eq!(body[0]["addr"], address.to_string());
+    assert_eq!(body[1]["kind"], "listenUnavailable");
+    assert_eq!(body[1]["addr"], address.to_string());
+
     // An opt-in settings save may coexist with an empty batch. Discard must
     // leave its exact persisted confirmation and settings versions unchanged.
     let state_path = dir.path().join("pending-confirm.state");
