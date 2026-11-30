@@ -2130,3 +2130,51 @@ macOS arm64、Rust stable 1.100.1。合并同期提交后，锁定依赖的离�
 ### WP-70 拟用保留策略预览
 
 Unix 管理员会话可用 `POST /api/backup/retention-preview` 提交最多 1 KiB 的保留份数和天数配置。复用有界私有目录扫描和现有清理候选计算，只返回候选归档基名。预览不打开归档、不保存策略或删除文件。原 GET 仍需 `backup:read`，使用已保存的策略。
+
+### 2026-11-30 配置保真与管理入口验收
+
+逐项核对 90 份 Markdown 文档、79 个工作包及 27 个运行模块的装配入口。状态基于实际 `fgate` 入口、已实现组件和执行证据。工作区并发改动期间，用 `ce8bae8` 基线和本轮文件构建独立副本，验收范围以该副本为准。
+
+macOS arm64 与 Rust stable 1.100.1。隔离工作区的离线全量单元和集成测试通过 2,976 项，失败 0 项。另跑 9 项 Pebble 回环测试全部通过，文档测试执行成功并跳过 13 项预标记的示例。全量测试使用首次解析的锁文件。最终锁文件进一步保留 `tempfile` 原有的传递依赖，只提交 `curve25519-dalek` 变更。用最终锁文件复跑 57 项定向测试全部通过，另通过严格 Clippy、无默认特性与全特性编译和模块清单检查。工作区格式、差异及 `actionlint` 检查通过。
+
+上一轮远端 CI 的测试（含离线 API 目录）、Linux Clippy、可选功能检查及构建矩阵均通过。供应链失败包含 `RUSTSEC-2026-0620` 和 `RUSTSEC-2023-0071`。本轮的 `Cargo.lock` 只更新 `curve25519-dalek` 到 5.1.0，在同一份本地告警库中重跑 `cargo audit --no-fetch` 后第一项消失。`openidconnect` 仍解析到受告警的 `rsa 0.9.10`，门禁继续报告该项。[上一轮 CI](https://github.com/houseme/ferrumgate/actions/runs/46431802296) · [RustSec 公告](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
+### WP-04 超时回滚的重试
+
+启动恢复先持久化超时回滚决定，再写入第一个还原文件。部分还原失败后即使系统时钟回拨，下一次启动仍继续回滚。完整状态读取复用有界普通文件读取逻辑。
+
+### WP-11 核心 API 契约快照
+
+现有 `xtask ci api-docs` 检查核心离线目录的 Markdown 路由全文及规范化 OpenAPI JSON 的 SHA-256。运行方式仍会在隔离目录重复导出并对比内容。改动核心路由或模型后，用 `FERRUMGATE_UPDATE_API_SNAPSHOT=1 cargo test --workspace --locked --test admin_docs` 有意刷新快照。可选模块的配置相关运行目录继续由各模块入口验收。
+
+### WP-31 停用上传证书清理
+
+`DELETE /api/ssl/certs/{key}` 需要 `ssl:write`，仅接受键唯一、已停用且无部署目标的上传条目。按照原配置版本保存并记录历史，保留其余条目的原有顺序。已加载证书继续按当前运行配置选择。
+
+### WP-39 全局设置迁移
+
+`fgate migrate` 写入包含关停时限、停用模块及自定义上游 CA 的 `ferrumgate.json`。相对 CA 转为以旧 TOML 所在目录为基准的绝对路径，保留用于轮换的符号链接。全局值与报告路径在发布文档前校验。强制迁移将既有配置文件移入独立备份目录，再发布已暂存的文件。
+
+### WP-40 DDNS 任务元数据
+
+`PUT /api/ddns/tasks/{key}/metadata` 需要 `ddns:write`，只接受名称和备注。读取原始任务行并按版本比对写入，重复提交不增加历史。运行中调度继续沿用启动配置，新元数据随下次启动应用。
+
+### WP-66 File Browser 实例排序
+
+`PUT /api/filebrowser/instances-order` 需要 `filebrowser:write`，接受最多 64 个实例键的完整排列。校验后线性重排原始配置行，按版本记录历史。下次启动按新顺序读取实例。
+
+### WP-67 本地条目元数据
+
+Unix 的 `GET /api/storage/files/{key}/stat?path=…` 是 FerrumGate 本地扩展，受 `storage:write` 权限保护。它复用 8 个并行读取名额，路径最多 4,096 字节。逐目录打开描述符，读取普通文件或目录元数据，拒绝受保护路径与符号链接。文件正文和目录列表无需读取。
+
+### WP-70 即时配置归档导出
+
+Unix 的本地备份模块可通过管理员会话访问 `GET /api/system/backup`。它在已打开的配置目录中读取当前私有根部 JSON，使用现有条目及大小限制生成 ZIP。打包复用备份工作锁，占用的下载名额随响应体释放。归档不发布到磁盘或记录为备份历史。文件按捕获过程逐项读取。
+
+### WP-80 管理静态资源预压缩
+
+`--admin-ui-dir` 支持普通资源旁的 `.gz` 文件，两种表示共用数量和字节预算。启动时流式解码验证伴随文件与原始内容一致。请求按现有内容协商返回缓存中的表示，范围请求使用原始字节。gzip 解码只在启动校验时执行。
+
+### WP-96 构建计划选项目录
+
+`cargo run --locked -p xtask -- build-plan --options` 展示模块分组、依赖、语言、预设与目标元数据，复用清单和打包规划。该查询无需输入，构建计划仍使用原有 JSON 请求。
