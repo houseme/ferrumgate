@@ -1844,6 +1844,7 @@ pub fn compute_container_stats(raw: &Value) -> ContainerStats {
     let online_cpus = raw
         .pointer("/cpu_stats/online_cpus")
         .and_then(Value::as_u64)
+        .filter(|count| *count != 0)
         .or_else(|| {
             raw.pointer("/cpu_stats/cpu_usage/percpu_usage")
                 .and_then(Value::as_array)
@@ -1865,8 +1866,12 @@ pub fn compute_container_stats(raw: &Value) -> ContainerStats {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let mem_cache = raw
-        .pointer("/memory_stats/stats/cache")
-        .and_then(Value::as_u64)
+        .pointer("/memory_stats/stats")
+        .and_then(|stats| {
+            ["total_inactive_file", "inactive_file", "cache"]
+                .into_iter()
+                .find_map(|field| stats.get(field)?.as_u64())
+        })
         .unwrap_or(0);
     let effective_mem = mem_usage.saturating_sub(mem_cache);
     let mem_limit = raw
@@ -1883,8 +1888,10 @@ pub fn compute_container_stats(raw: &Value) -> ContainerStats {
     let mut net_tx_bytes = 0u64;
     if let Some(nets) = raw.get("networks").and_then(Value::as_object) {
         for iface in nets.values() {
-            net_rx_bytes += iface.get("rx_bytes").and_then(Value::as_u64).unwrap_or(0);
-            net_tx_bytes += iface.get("tx_bytes").and_then(Value::as_u64).unwrap_or(0);
+            net_rx_bytes = net_rx_bytes
+                .saturating_add(iface.get("rx_bytes").and_then(Value::as_u64).unwrap_or(0));
+            net_tx_bytes = net_tx_bytes
+                .saturating_add(iface.get("tx_bytes").and_then(Value::as_u64).unwrap_or(0));
         }
     }
 
@@ -1898,9 +1905,9 @@ pub fn compute_container_stats(raw: &Value) -> ContainerStats {
             let op = entry.get("op").and_then(Value::as_str).unwrap_or("");
             let val = entry.get("value").and_then(Value::as_u64).unwrap_or(0);
             if op.eq_ignore_ascii_case("read") {
-                blk_read_bytes += val;
+                blk_read_bytes = blk_read_bytes.saturating_add(val);
             } else if op.eq_ignore_ascii_case("write") {
-                blk_write_bytes += val;
+                blk_write_bytes = blk_write_bytes.saturating_add(val);
             }
         }
     }
