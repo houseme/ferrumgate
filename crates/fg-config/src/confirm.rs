@@ -709,13 +709,37 @@ impl RestoreGuard<'_> {
 /// Marks the state for rollback on the next start; `errors` records what
 /// went wrong while the change was live.
 pub fn request_rollback(dir: &Path, errors: Vec<String>) -> Result<()> {
+    anyhow::ensure!(
+        request_rollback_matching(dir, errors, |_| true)?,
+        "没有待确认的变更"
+    );
+    Ok(())
+}
+
+/// Latches rollback only for a pending batch, preserving unrelated saves
+/// and any previous rollback decision.
+pub fn request_hold_rollback(dir: &Path) -> Result<bool> {
+    request_rollback_matching(dir, Vec::new(), |state| {
+        state.pending.hold && !state.pending.rollback && state.guarded_settings.is_none()
+    })
+}
+
+fn request_rollback_matching(
+    dir: &Path,
+    errors: Vec<String>,
+    eligible: impl FnOnce(&StoredConfirm) -> bool,
+) -> Result<bool> {
     let _transaction = lock_state(dir, true)?;
     let Some(mut stored) = read_state_checked(dir)? else {
-        bail!("没有待确认的变更");
+        return Ok(false);
     };
+    if !eligible(&stored) {
+        return Ok(false);
+    }
     stored.pending.rollback = true;
     stored.pending.errors = errors;
-    write_state_locked(dir, &stored)
+    write_state_locked(dir, &stored)?;
+    Ok(true)
 }
 
 /// Registers a new pending change or merges into the running one; merging

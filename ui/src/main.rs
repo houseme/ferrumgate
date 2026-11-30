@@ -1,10 +1,49 @@
 mod api;
+mod list;
+mod perf_view;
+mod system_view;
+mod web_view;
 
 use leptos::{html, prelude::*};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use api::{Credentials, Error, ModuleStatus, NewCredentials, Session, Status};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Route {
+    #[default]
+    Overview,
+    Web,
+    Performance,
+    System,
+}
+
+impl Route {
+    const ALL: [Self; 4] = [Self::Overview, Self::Web, Self::Performance, Self::System];
+
+    fn path(self) -> &'static str {
+        match self {
+            Self::Overview => "#/overview",
+            Self::Web => "#/web",
+            Self::Performance => "#/performance",
+            Self::System => "#/system",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "总览",
+            Self::Web => "Web 服务",
+            Self::Performance => "站点性能",
+            Self::System => "系统",
+        }
+    }
+
+    fn parse(hash: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|route| route.path() == hash)
+    }
+}
 
 #[derive(Clone)]
 enum Screen {
@@ -16,11 +55,11 @@ enum Screen {
 }
 
 impl Screen {
-    fn route(&self) -> &'static str {
+    fn route(&self, page: Route) -> &'static str {
         match self {
             Self::SignIn => "#/login",
             Self::ChangePassword(_) => "#/account/password",
-            Self::Overview(..) => "#/overview",
+            Self::Overview(..) => page.path(),
             _ => "",
         }
     }
@@ -32,12 +71,27 @@ struct AppState {
     busy: RwSignal<bool>,
     notice: RwSignal<Option<&'static str>>,
     totp: RwSignal<bool>,
+    route: RwSignal<Route>,
 }
 
 impl AppState {
     fn transition(self, screen: Screen) {
-        sync_hash(&screen);
+        replace_hash(screen.route(self.route.get_untracked()));
         self.screen.set(screen);
+    }
+
+    fn location_changed(self) {
+        let selected = Route::parse(&location_hash());
+        if let Some(route) = selected
+            && self.route.get_untracked() != route
+        {
+            self.route.set(route);
+        }
+        self.screen.with_untracked(|screen| {
+            if !matches!(screen, Screen::Overview(..)) || selected.is_none() {
+                replace_hash(screen.route(self.route.get_untracked()));
+            }
+        });
     }
 
     fn begin(self) -> bool {
@@ -84,6 +138,7 @@ impl AppState {
                 match api::log_out().await {
                     Ok(()) | Err(Error::Http(401)) => {
                         self.totp.set(false);
+                        self.route.set(Route::Overview);
                         self.transition(Screen::SignIn);
                     }
                     Err(error) => self.notice.set(Some(error.notice())),
@@ -94,14 +149,28 @@ impl AppState {
     }
 }
 
-fn sync_hash(screen: &Screen) {
-    if let Some(window) = web_sys::window() {
-        let route = screen.route();
-        let location = window.location();
-        if !route.is_empty() && location.hash().ok().as_deref() != Some(route) {
-            let _ = location.replace(route);
-        }
+fn location_hash() -> String {
+    web_sys::window()
+        .and_then(|window| window.location().hash().ok())
+        .unwrap_or_default()
+}
+
+fn replace_hash(route: &str) {
+    if !route.is_empty()
+        && location_hash() != route
+        && let Some(window) = web_sys::window()
+        && let Some(url) = url_with_hash(route)
+    {
+        let _ = window.location().replace(&url);
     }
+}
+
+fn url_with_hash(route: &str) -> Option<String> {
+    // Keep the document path and query. The server's <base> is for API URLs.
+    let current = web_sys::window()?.location().href().ok()?;
+    let url = web_sys::Url::new(&current).ok()?;
+    url.set_hash(route);
+    Some(url.href())
 }
 
 #[component]
@@ -111,10 +180,9 @@ fn App() -> impl IntoView {
         busy: RwSignal::new(false),
         notice: RwSignal::new(None),
         totp: RwSignal::new(false),
+        route: RwSignal::new(Route::parse(&location_hash()).unwrap_or_default()),
     };
-    window_event_listener(leptos::ev::hashchange, move |_| {
-        app.screen.with_untracked(sync_hash);
-    });
+    window_event_listener(leptos::ev::hashchange, move |_| app.location_changed());
     app.refresh();
 
     view! {
@@ -144,7 +212,7 @@ fn App() -> impl IntoView {
                 Screen::ChangePassword(session) => view! {
                     <ChangePassword app username=session.username/>
                 }.into_any(),
-                Screen::Overview(_, status) => view! { <Overview app status/> }.into_any(),
+                Screen::Overview(_, status) => view! { <Workspace app status/> }.into_any(),
                 Screen::Unavailable => view! {
                     <section class="auth-panel">
                         <h1>"管理服务暂不可用"</h1>
@@ -305,25 +373,34 @@ fn ChangePassword(app: AppState, username: String) -> impl IntoView {
 }
 
 #[component]
+fn Workspace(app: AppState, status: Status) -> impl IntoView {
+    let status = StoredValue::new(status);
+    let links = Route::ALL.map(|route| {
+        view! {
+            <a href=url_with_hash(route.path()).unwrap_or_else(|| route.path().to_owned())
+                aria-current=move || (app.route.get() == route).then_some("page")>
+                {route.label()}
+            </a>
+        }
+    });
+    view! {
+        <nav class="workspace-nav" aria-label="管理页面">{links}</nav>
+        {move || match app.route.get() {
+            Route::Overview => view! { <Overview app status=status.get_value()/> }.into_any(),
+            Route::Web => view! { <web_view::WebView/> }.into_any(),
+            Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
+            Route::System => view! { <system_view::SystemView/> }.into_any(),
+        }}
+    }
+}
+
+#[component]
 fn Overview(app: AppState, status: Status) -> impl IntoView {
     let enabled = status
         .modules
         .iter()
         .filter(|module| module.status == ModuleStatus::Enabled)
         .count();
-    let modules = status
-        .modules
-        .into_iter()
-        .map(|module| {
-            view! {
-                <tr>
-                    <th scope="row">{module.id}</th>
-                    <td>{module.group}</td>
-                    <td><span class=module.status.class()>{module.status.label()}</span></td>
-                </tr>
-            }
-        })
-        .collect_view();
     let platform = format!("{} / {}", status.os, status.arch);
     view! {
         <section class="overview">
@@ -340,13 +417,71 @@ fn Overview(app: AppState, status: Status) -> impl IntoView {
                 <div><dt>"服务版本"</dt><dd>{status.version}</dd></div>
             </dl>
             <p class="platform"><span>{platform}</span><span>{status.timezone}</span></p>
-            <section class="module-panel">
-                <h2>"模块状态"</h2>
-                <table>
-                    <thead><tr><th scope="col">"模块"</th><th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
-                    <tbody>{modules}</tbody>
-                </table>
-            </section>
+            <ModuleList modules=status.modules/>
+        </section>
+    }
+}
+
+#[component]
+fn ModuleList(modules: Vec<api::Module>) -> impl IntoView {
+    const MODULE_PAGE_SIZE: usize = 10;
+    let query = RwSignal::new(String::new());
+    let page = RwSignal::new(1_usize);
+    let filtered = Memo::new(move |_| {
+        list::filter_sorted(
+            &modules,
+            &query.get(),
+            |row| [row.id.as_str(), row.group.as_str(), row.status.label()],
+            |left, right| left.id.cmp(&right.id),
+        )
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>()
+    });
+    view! {
+        <section class="module-panel">
+            <h2>"模块状态"</h2>
+            <div class="list-toolbar">
+                <label for="module-filter">"筛选模块"</label>
+                <input id="module-filter" type="search" maxlength="128"
+                    on:input=move |event| {
+                        query.set(event_target_value(&event));
+                        page.set(1);
+                    }/>
+            </div>
+            {move || filtered.with(|rows| {
+                if rows.is_empty() {
+                    return view! { <p class="list-empty" role="status">"没有匹配的模块"</p> }.into_any();
+                }
+                let window = list::paginate(rows, page.get(), MODULE_PAGE_SIZE);
+                let current = window.number;
+                let pages = window.count;
+                let count = format!("第 {current} / {pages} 页，共 {} 项", rows.len());
+                let items = window.rows.iter().map(|module| {
+                    view! {
+                        <tr>
+                            <th scope="row">{module.id.clone()}</th>
+                            <td>{module.group.clone()}</td>
+                            <td><span class=module.status.class()>{module.status.label()}</span></td>
+                        </tr>
+                    }
+                }).collect_view();
+                view! {
+                    <div class="table-scroll">
+                        <table>
+                            <thead><tr><th scope="col">"模块"</th><th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
+                            <tbody>{items}</tbody>
+                        </table>
+                    </div>
+                    <div class="list-pagination">
+                        <span role="status">{count}</span>
+                        <button class="quiet" type="button" disabled=current == 1
+                            on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+                        <button class="quiet" type="button" disabled={current >= pages}
+                            on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+                    </div>
+                }.into_any()
+            })}
         </section>
     }
 }

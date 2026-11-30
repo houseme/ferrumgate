@@ -1,0 +1,345 @@
+use leptos::prelude::*;
+use serde::{Deserialize, de::DeserializeOwned};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api::{self, Error},
+    list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
+};
+
+const LISTENERS_PATH: &str = "api/webservice/listeners";
+const DISPLAY_DOMAINS: usize = 6;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Listener {
+    key: String,
+    name: String,
+    enable: bool,
+    listen_ip: String,
+    port: u16,
+    tls: bool,
+}
+
+impl Listener {
+    fn label(&self) -> &str {
+        label(&self.name, &self.key)
+    }
+
+    fn address(&self) -> String {
+        match self.listen_ip.as_str() {
+            "" => format!("*:{}", self.port),
+            ip if ip.contains(':') && !ip.starts_with('[') => format!("[{ip}]:{}", self.port),
+            ip => format!("{ip}:{}", self.port),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Site {
+    key: String,
+    name: String,
+    enable: bool,
+    domains: Vec<String>,
+    site_type: String,
+}
+
+enum Load<T> {
+    Pending,
+    Ready(T),
+    Failed(&'static str),
+}
+
+fn label<'a>(name: &'a str, key: &'a str) -> &'a str {
+    if name.is_empty() { key } else { name }
+}
+
+fn sites_path(key: &str) -> Option<String> {
+    (!key.is_empty()
+        && key.len() <= 64
+        && key != "batch-delete"
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+    .then(|| format!("{LISTENERS_PATH}/{key}/sites"))
+}
+
+fn load_rows<T: DeserializeOwned + Send + Sync + 'static>(
+    state: RwSignal<Load<Vec<T>>>,
+    busy: RwSignal<bool>,
+    path: String,
+) {
+    busy.set(true);
+    state.set(Load::Pending);
+    spawn_local(async move {
+        let result = match api::get(&path).await {
+            Ok(rows) => Load::Ready(rows),
+            Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
+            Err(error) => Load::Failed(error.notice()),
+        };
+        let _ = state.try_set(result);
+        let _ = busy.try_set(false);
+    });
+}
+
+#[component]
+pub fn WebView() -> impl IntoView {
+    let busy = RwSignal::new(false);
+    let listeners = RwSignal::new(Load::<Vec<Listener>>::Pending);
+    let sites = RwSignal::new(Load::<Vec<Site>>::Pending);
+    let selected = RwSignal::new(None::<(String, String)>);
+    let listener_query = RwSignal::new(String::new());
+    let site_query = RwSignal::new(String::new());
+    let listener_page = RwSignal::new(1_usize);
+    let site_page = RwSignal::new(1_usize);
+    load_rows(listeners, busy, LISTENERS_PATH.to_owned());
+
+    view! {
+        <section class="overview configuration-view">
+            <div class="overview-heading">
+                <h1>"Web 服务"</h1>
+                <button class="quiet" type="button" disabled=move || busy.get()
+                    on:click=move |_| {
+                        if !busy.get_untracked() {
+                            selected.set(None);
+                            load_rows(listeners, busy, LISTENERS_PATH.to_owned());
+                        }
+                    }>"刷新监听器"</button>
+            </div>
+            <section class="module-panel configuration-panel">
+                <h2>"监听器"</h2>
+                <div class="configuration-toolbar">
+                    <label for="listener-filter">"筛选监听器"</label>
+                    <input id="listener-filter" type="search" maxlength="128"
+                        prop:value=move || listener_query.get()
+                        on:input=move |event| {
+                            listener_query.set(event_target_value(&event));
+                            listener_page.set(1);
+                        }/>
+                </div>
+                {move || listeners.with(|result| match result {
+                    Load::Pending => status("正在读取监听器…").into_any(),
+                    Load::Failed(reason) => status(reason).into_any(),
+                    Load::Ready(rows) if rows.is_empty() => status("暂无监听器。").into_any(),
+                    Load::Ready(rows) => {
+                        let filtered = filter_sorted(
+                            rows,
+                            &listener_query.get(),
+                            |listener| [listener.label(), &listener.key, &listener.listen_ip],
+                            |left, right| left.label().cmp(right.label()).then(left.key.cmp(&right.key)),
+                        );
+                        let page = paginate(&filtered, listener_page.get(), DEFAULT_PAGE_SIZE);
+                        if page.rows.is_empty() {
+                            return status("没有匹配的监听器。").into_any();
+                        }
+                        let rendered = page.rows.iter().map(|listener| {
+                            let key = listener.key.clone();
+                            let name = listener.label().to_owned();
+                            let path = sites_path(&key);
+                            let pressed_key = key.clone();
+                            let valid = path.is_some();
+                            let text = name.clone();
+                            let protocol = if listener.tls { "HTTPS" } else { "HTTP" };
+                            let address = listener.address();
+                            view! {
+                                <tr>
+                                    <th scope="row">
+                                        <button type="button" class="quiet"
+                                            disabled=move || !valid || busy.get()
+                                            aria-pressed=move || selected.with(|item| {
+                                                item.as_ref().is_some_and(|(key, _)| key == &pressed_key)
+                                            }).to_string()
+                                            on:click=move |_| {
+                                                if !busy.get_untracked() && let Some(path) = &path {
+                                                    load_rows(sites, busy, path.clone());
+                                                    selected.set(Some((key.clone(), name.clone())));
+                                                    site_query.set(String::new());
+                                                    site_page.set(1);
+                                                }
+                                            }>{text}</button>
+                                        {(!valid).then(|| view! { <div class="help">"站点无法读取"</div> })}
+                                    </th>
+                                    <td>{address}</td>
+                                    <td>{protocol}</td>
+                                    <td>{enabled_badge(listener.enable)}</td>
+                                </tr>
+                            }
+                        }).collect_view();
+                        view! {
+                            <div class="configuration-table">
+                                <table>
+                                    <thead><tr><th scope="col">"名称"</th><th scope="col">"地址"</th>
+                                        <th scope="col">"协议"</th><th scope="col">"状态"</th></tr></thead>
+                                    <tbody>{rendered}</tbody>
+                                </table>
+                            </div>
+                            {page_controls("监听器分页", page.number, page.count, listener_page)}
+                        }.into_any()
+                    }
+                })}
+            </section>
+            <section class="module-panel configuration-panel">
+                <h2>"站点"</h2>
+                {move || selected.with(|selection| {
+                    let Some((key, name)) = selection else {
+                        return status("请选择监听器查看站点。").into_any();
+                    };
+                    let path = sites_path(key);
+                    let name = name.clone();
+                    view! {
+                        <div class="configuration-toolbar">
+                            <p>{name}</p>
+                            <button type="button" class="quiet" disabled=move || busy.get()
+                                on:click=move |_| {
+                                    if !busy.get_untracked() && let Some(path) = &path {
+                                        load_rows(sites, busy, path.clone());
+                                    }
+                                }>"刷新站点"</button>
+                            <label for="site-filter">"筛选站点"</label>
+                            <input id="site-filter" type="search" maxlength="128"
+                                prop:value=move || site_query.get()
+                                on:input=move |event| {
+                                    site_query.set(event_target_value(&event));
+                                    site_page.set(1);
+                                }/>
+                        </div>
+                        {move || sites.with(|result| sites_table(result, &site_query.get(), site_page))}
+                    }.into_any()
+                })}
+            </section>
+        </section>
+    }
+}
+
+fn sites_table(result: &Load<Vec<Site>>, query: &str, requested: RwSignal<usize>) -> AnyView {
+    let rows = match result {
+        Load::Pending => return status("正在读取站点…").into_any(),
+        Load::Failed(reason) => return status(reason).into_any(),
+        Load::Ready(rows) if rows.is_empty() => return status("当前监听器暂无站点。").into_any(),
+        Load::Ready(rows) => rows,
+    };
+    let filtered = filter_sorted(
+        rows,
+        query,
+        |site| {
+            [
+                label(&site.name, &site.key),
+                &site.key,
+                &site.site_type,
+                site.domains.first().map_or("", String::as_str),
+            ]
+        },
+        |left, right| {
+            label(&left.name, &left.key)
+                .cmp(label(&right.name, &right.key))
+                .then(left.key.cmp(&right.key))
+        },
+    );
+    let page = paginate(&filtered, requested.get(), DEFAULT_PAGE_SIZE);
+    if page.rows.is_empty() {
+        return status("没有匹配的站点。").into_any();
+    }
+    let rendered = page
+        .rows
+        .iter()
+        .map(|site| {
+            let name = label(&site.name, &site.key).to_owned();
+            let kind = site.site_type.clone();
+            let domains = domain_preview(&site.domains);
+            view! {
+                <tr>
+                    <th scope="row">{name}</th>
+                    <td class="site-domains">{domains}</td>
+                    <td>{kind}</td>
+                    <td>{enabled_badge(site.enable)}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="configuration-table">
+            <table>
+                <thead><tr><th scope="col">"名称"</th><th scope="col">"域名"</th>
+                    <th scope="col">"类型"</th><th scope="col">"状态"</th></tr></thead>
+                <tbody>{rendered}</tbody>
+            </table>
+        </div>
+        {page_controls("站点分页", page.number, page.count, requested)}
+    }
+    .into_any()
+}
+
+fn domain_preview(domains: &[String]) -> String {
+    if domains.is_empty() {
+        return "—".to_owned();
+    }
+    let shown = domains.len().min(DISPLAY_DOMAINS);
+    let mut text = domains[..shown].join("、");
+    if domains.len() > shown {
+        text.push_str(&format!(" 等 {} 个域名", domains.len()));
+    }
+    text
+}
+
+fn enabled_badge(enabled: bool) -> impl IntoView {
+    view! {
+        <span class:enabled=enabled class="module-status">
+            {if enabled { "已启用" } else { "已停用" }}
+        </span>
+    }
+}
+
+fn status(message: &'static str) -> impl IntoView {
+    view! { <p class="configuration-message" role="status">{message}</p> }
+}
+
+fn page_controls(
+    label: &'static str,
+    current: usize,
+    count: usize,
+    page: RwSignal<usize>,
+) -> AnyView {
+    if count <= 1 {
+        return ().into_any();
+    }
+    view! {
+        <nav aria-label=label class="list-pagination">
+            <button type="button" class="quiet" disabled={current <= 1}
+                on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+            <span role="status">{format!("第 {current}/{count} 页")}</span>
+            <button type="button" class="quiet" disabled={current >= count}
+                on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+        </nav>
+    }
+    .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_key_is_a_single_safe_path_segment() {
+        assert_eq!(
+            sites_path("edge-1"),
+            Some("api/webservice/listeners/edge-1/sites".into())
+        );
+        for invalid in ["", "batch-delete", "..", "x/y", "x%2Fy", "x?z", "x#z"] {
+            assert_eq!(sites_path(invalid), None);
+        }
+        assert_eq!(sites_path(&"x".repeat(65)), None);
+    }
+
+    #[test]
+    fn domain_preview_bounds_text_entries_and_keeps_the_total() {
+        assert_eq!(domain_preview(&[]), "—");
+        let domains: Vec<_> = (1..=7)
+            .map(|index| format!("fixture-{index}.test"))
+            .collect();
+        let preview = domain_preview(&domains);
+        assert!(preview.contains("fixture-6.test"));
+        assert!(!preview.contains("fixture-7.test"));
+        assert!(preview.ends_with("等 7 个域名"));
+    }
+}
