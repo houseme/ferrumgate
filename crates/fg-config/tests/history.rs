@@ -56,6 +56,34 @@ fn history_restore_can_be_undone() -> Result<()> {
 }
 
 #[test]
+fn comparison_inputs_have_a_separate_size_limit_and_observe_deletion() -> Result<()> {
+    let dir = TempConfigDir::new()?;
+    let store = ConfigStore::open(&dir.path())?;
+    store.enable_history(3, &[]);
+    store.write_raw("webservice", b"old")?;
+    store.write_raw("webservice", b"new")?;
+    let id = store.versions("webservice")?.remove(0).id;
+    let load = || store.history_comparison_inputs("webservice", &id);
+
+    let inputs = load()?.expect("retained history");
+    assert_eq!(inputs.archived, b"old");
+    assert_eq!(inputs.current.as_deref(), Some(b"new".as_slice()));
+    store.write_raw("webservice", &vec![b'x'; 1024 * 1024 + 1])?;
+    assert!(load().is_err());
+    store.remove("webservice")?;
+    let versions = store.versions("webservice")?;
+    assert!(
+        store
+            .history_comparison_inputs("webservice", &versions[0].id)
+            .is_err()
+    );
+    assert!(load()?.expect("retained history").current.is_none());
+    store.enable_history(3, &["webservice"]);
+    assert!(load()?.is_none());
+    Ok(())
+}
+
+#[test]
 fn history_skips_private_configurations_and_custom_exclusions() -> Result<()> {
     let dir = TempConfigDir::new()?;
     let store = ConfigStore::open(&dir.path())?;
@@ -199,5 +227,6 @@ fn history_files_are_private_and_symlinks_are_unavailable() -> Result<()> {
     assert!(store.history_catalog()?.is_empty());
     assert!(store.recent_history_versions("webservice")?.0.is_empty());
     assert!(store.read_version("webservice", id).is_err());
+    assert!(store.history_comparison_inputs("webservice", id).is_err());
     Ok(())
 }

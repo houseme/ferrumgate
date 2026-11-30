@@ -126,13 +126,24 @@ async fn configuration_history_reports_bounded_metadata_to_administrator_session
     const CATALOG: &str = "/api/history";
     const VERSIONS: &str = "/api/history/versions";
     const WEB_VERSIONS: &str = "/api/history/versions?name=webservice";
-    const OLD_CONFIG: &[u8] = br#"{"previous":"history-content-fixture"}"#;
+    const COMPARE: &str = "/api/history/compare";
+    const OLD_CONFIG: &[u8] = br#"{
+        "removed-fixture":"history-content-fixture",
+        "sensitive-private-fixture":{"auth":"old-secret-fixture"},
+        "same-fixture":{"a":[1,2],"b":true}
+    }"#;
+    const CURRENT_CONFIG: &[u8] = br#"{
+        "added-fixture":"current-content-fixture",
+        "sensitive-private-fixture":{"auth":"new-secret-fixture"},
+        "same-fixture":{"b":true,"a":[1,2]}
+    }"#;
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;
     store.enable_history(DEFAULT_HISTORY_KEEP, &["custom-private"]);
     store.write_raw("webservice", OLD_CONFIG)?;
-    store.write_raw("webservice", br#"{"current":"current-content-fixture"}"#)?;
+    store.write_raw("webservice", CURRENT_CONFIG)?;
     let original = store.versions("webservice")?.remove(0);
+    let comparison = format!("{COMPARE}?name=webservice&version={}", original.id);
 
     // Add filesystem fixtures to exercise retained data from earlier policies.
     let history = dir.path().join("history");
@@ -217,13 +228,13 @@ async fn configuration_history_reports_bounded_metadata_to_administrator_session
     .register(router)
     .finish();
 
-    for path in [CATALOG, VERSIONS] {
+    for path in [CATALOG, VERSIONS, COMPARE] {
         let document = &admin.document()["paths"][path];
         assert_eq!(document["get"]["x-required-scope"], "!denied");
         assert_eq!(document["get"]["x-token-allowed"], false);
         assert_eq!(document.as_object().unwrap().len(), 1);
     }
-    for path in [CATALOG, WEB_VERSIONS] {
+    for path in [CATALOG, WEB_VERSIONS, comparison.as_str()] {
         assert_eq!(get_raw(&admin, path).await?.0, StatusCode::UNAUTHORIZED);
         for headers in [
             [("cookie", viewer_cookie.as_str())],
@@ -292,6 +303,69 @@ async fn configuration_history_reports_bounded_metadata_to_administrator_session
             serde_json::from_slice::<Value>(&body)?,
             json!({"error":"invalid configuration history query"})
         );
+    }
+
+    let (status, response_headers, body) =
+        get_raw_with_headers(&admin, &comparison, &headers).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response_headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"currentExists":true,"added":1,"removed":1,"changed":1,"unchanged":1})
+    );
+
+    for path in [
+        COMPARE,
+        "/api/history/compare?name=webservice&version=invalid",
+        "/api/history/compare?name=.&version=20000101T000000.000000000Z",
+    ] {
+        let (status, _, body) = get_raw_with_headers(&admin, path, &headers).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error":"invalid configuration history query"})
+        );
+    }
+    for name in ["account", "custom-private", "missing-config"] {
+        let path = format!("{COMPARE}?name={name}&version=20000101T000000.000000000Z");
+        let (status, _, body) = get_raw_with_headers(&admin, &path, &headers).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error":"configuration history version not found"})
+        );
+    }
+
+    let current_path = dir.path().join("webservice.json");
+    std::fs::remove_file(&current_path)?;
+    let (status, _, body) = get_raw_with_headers(&admin, &comparison, &headers).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"currentExists":false,"added":0,"removed":3,"changed":0,"unchanged":0})
+    );
+
+    let archived_path = history
+        .join("webservice")
+        .join(format!("{}.json", original.id));
+    for path in [&current_path, &archived_path] {
+        for invalid in [b"[]".as_slice(), br#"{"private-parse-fixture":"#] {
+            std::fs::write(path, invalid)?;
+            let (status, _, body) = get_raw_with_headers(&admin, &comparison, &headers).await?;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body)?,
+                json!({"error":"configuration history comparison requires JSON objects"})
+            );
+        }
+        std::fs::File::create(path)?.set_len((1 << 20) + 1)?;
+        let (status, _, body) = get_raw_with_headers(&admin, &comparison, &headers).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error":"configuration history is unavailable"})
+        );
+        std::fs::write(path, CURRENT_CONFIG)?;
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
 use leptos::prelude::*;
 use serde::Deserialize;
+use wasm_bindgen_futures::spawn_local;
 
 use crate::api::{self, Error};
 
@@ -40,6 +41,21 @@ struct Version {
     size: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Comparison {
+    current_exists: bool,
+    added: u64,
+    removed: u64,
+    changed: u64,
+    unchanged: u64,
+}
+
+struct ComparisonLoad {
+    version: String,
+    result: Option<Result<Comparison, Error>>,
+}
+
 impl VersionList {
     fn bounded(mut self) -> Self {
         self.truncated |= self.versions.len() > MAX_VERSIONS;
@@ -51,14 +67,7 @@ impl VersionList {
 
 impl Version {
     fn has_safe_labels(&self) -> bool {
-        let id = self.id.as_bytes();
-        id.len() == 26
-            && id.iter().enumerate().all(|(index, byte)| match index {
-                8 => *byte == b'T',
-                15 => *byte == b'.',
-                25 => *byte == b'Z',
-                _ => byte.is_ascii_digit(),
-            })
+        valid_version(&self.id)
             && (20..=35).contains(&self.time.len())
             && self.time.as_bytes()[10] == b'T'
             && self
@@ -66,6 +75,19 @@ impl Version {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || b"-T:.+Z".contains(&byte))
     }
+}
+
+fn valid_version(version: &str) -> bool {
+    version.len() == 26
+        && version
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| match index {
+                8 => byte == b'T',
+                15 => byte == b'.',
+                25 => byte == b'Z',
+                _ => byte.is_ascii_digit(),
+            })
 }
 
 fn valid_name(name: &str) -> bool {
@@ -79,6 +101,36 @@ fn valid_name(name: &str) -> bool {
 fn versions_path(name: &str) -> Option<String> {
     // Configuration names contain only URI-unreserved bytes.
     valid_name(name).then(|| format!("api/history/versions?name={name}"))
+}
+
+fn comparison_path(name: &str, version: &str) -> Option<String> {
+    (valid_name(name) && valid_version(version))
+        .then(|| format!("api/history/compare?name={name}&version={version}"))
+}
+
+fn comparing(load: &Option<ComparisonLoad>) -> bool {
+    load.as_ref().is_some_and(|load| load.result.is_none())
+}
+
+fn compare_version(comparison: RwSignal<Option<ComparisonLoad>>, name: &str, version: &str) {
+    let Some(path) = comparison_path(name, version) else {
+        return;
+    };
+    if comparison.with_untracked(comparing) {
+        return;
+    }
+    comparison.set(Some(ComparisonLoad {
+        version: version.to_owned(),
+        result: None,
+    }));
+    spawn_local(async move {
+        let result = api::get::<Comparison>(&path).await;
+        let _ = comparison.try_update(|state| {
+            if let Some(load) = state {
+                load.result = Some(result);
+            }
+        });
+    });
 }
 
 #[component]
@@ -98,7 +150,9 @@ pub fn HistoryView() -> impl IntoView {
         }
     });
     let selected = RwSignal::new(String::new());
-    let busy = move || configs.pending().get() || versions.pending().get();
+    let comparison = RwSignal::new(None);
+    let busy =
+        move || configs.pending().get() || versions.pending().get() || comparison.with(comparing);
     configs.dispatch(());
 
     view! {
@@ -107,7 +161,10 @@ pub fn HistoryView() -> impl IntoView {
                 <h1 id="history-heading">"配置历史"</h1>
                 <button class="quiet" type="button" disabled=busy
                     on:click=move |_| {
-                        if !configs.pending().get_untracked() && !versions.pending().get_untracked() {
+                        if !configs.pending().get_untracked() && !versions.pending().get_untracked()
+                            && !comparison.with_untracked(comparing)
+                        {
+                            comparison.set(None);
                             selected.set(String::new());
                             versions.value().set(None);
                             configs.dispatch(());
@@ -138,7 +195,7 @@ pub fn HistoryView() -> impl IntoView {
                                 <div class="list-toolbar">
                                     <label for="history-config">"配置"</label>
                                     <select id="history-config" prop:value=move || selected.get()
-                                        disabled=move || versions.pending().get()
+                                        disabled=move || versions.pending().get() || comparison.with(comparing)
                                         on:change=move |event| {
                                             let name = event_target_value(&event);
                                             let known = configs.value().with_untracked(|current| {
@@ -147,7 +204,9 @@ pub fn HistoryView() -> impl IntoView {
                                             });
                                             if known && !configs.pending().get_untracked()
                                                 && !versions.pending().get_untracked()
+                                                && !comparison.with_untracked(comparing)
                                             {
+                                                comparison.set(None);
                                                 versions.value().set(None);
                                                 selected.set(name.clone());
                                                 versions.dispatch(name);
@@ -157,12 +216,15 @@ pub fn HistoryView() -> impl IntoView {
                                         {options}
                                     </select>
                                     <button class="quiet" type="button"
-                                        disabled=move || selected.with(String::is_empty) || versions.pending().get()
+                                        disabled=move || selected.with(String::is_empty)
+                                            || versions.pending().get() || comparison.with(comparing)
                                         on:click=move |_| {
                                             let name = selected.get_untracked();
                                             if !name.is_empty() && !configs.pending().get_untracked()
                                                 && !versions.pending().get_untracked()
+                                                && !comparison.with_untracked(comparing)
                                             {
+                                                comparison.set(None);
                                                 versions.dispatch(name);
                                             }
                                         }>"刷新版本"</button>
@@ -186,15 +248,20 @@ pub fn HistoryView() -> impl IntoView {
                         Some(Ok(list)) if list.versions.is_empty() => view! {
                             <p class="list-empty" role="status">"此配置暂无历史版本。"</p>
                         }.into_any(),
-                        Some(Ok(list)) => version_table(list).into_any(),
+                        Some(Ok(list)) => version_table(list, &selected.get_untracked(), comparison).into_any(),
                     })
                 }}
+                {move || comparison.with(|state| state.as_ref().map(comparison_view))}
             </section>
         </section>
     }
 }
 
-fn version_table(list: &VersionList) -> impl IntoView + use<> {
+fn version_table(
+    list: &VersionList,
+    name: &str,
+    comparison: RwSignal<Option<ComparisonLoad>>,
+) -> impl IntoView + use<> {
     let truncated = list.truncated;
     let rows = list
         .versions
@@ -204,11 +271,20 @@ fn version_table(list: &VersionList) -> impl IntoView + use<> {
             let time = version.time.clone();
             let datetime = time.clone();
             let size = format!("{} 字节", version.size);
+            let query_name = name.to_owned();
+            let query_version = id.clone();
+            let compare_label = format!("对比当前配置 · {id}");
             view! {
                 <tr>
                     <th scope="row"><code>{id}</code></th>
                     <td><time datetime=datetime>{time}</time></td>
                     <td>{size}</td>
+                    <td>
+                        <button class="quiet" type="button" aria-label=compare_label
+                            disabled=move || comparison.with(comparing)
+                            on:click=move |_| compare_version(comparison, &query_name, &query_version)
+                        >"对比当前配置"</button>
+                    </td>
                 </tr>
             }
         })
@@ -220,11 +296,57 @@ fn version_table(list: &VersionList) -> impl IntoView + use<> {
         <div class="table-scroll">
             <table aria-label="配置历史版本">
                 <thead><tr>
-                    <th scope="col">"版本"</th><th scope="col">"保存时间"</th><th scope="col">"大小"</th>
+                    <th scope="col">"版本"</th><th scope="col">"保存时间"</th>
+                    <th scope="col">"大小"</th><th scope="col">"对比"</th>
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
+    }
+}
+
+fn comparison_view(load: &ComparisonLoad) -> impl IntoView + use<> {
+    let version = load.version.clone();
+    let details = match &load.result {
+        None => view! { <p class="help" role="status">"正在对比配置…"</p> }.into_any(),
+        Some(Err(Error::Http(404))) => view! {
+            <p class="help" role="status">"该历史版本已不可用，请刷新版本。"</p>
+        }
+        .into_any(),
+        Some(Err(error)) => {
+            view! { <p class="help" role="status">{read_notice(error)}</p> }.into_any()
+        }
+        Some(Ok(comparison)) => {
+            let current = if comparison.current_exists {
+                "当前配置存在。"
+            } else {
+                "当前配置不存在。"
+            };
+            let Comparison {
+                added,
+                removed,
+                changed,
+                unchanged,
+                ..
+            } = *comparison;
+            view! {
+                <p class="help" role="status">{current}</p>
+                <dl class="metrics system-details">
+                    <div><dt>"新增字段"</dt><dd>{added}</dd></div>
+                    <div><dt>"移除字段"</dt><dd>{removed}</dd></div>
+                    <div><dt>"变更字段"</dt><dd>{changed}</dd></div>
+                    <div><dt>"未变字段"</dt><dd>{unchanged}</dd></div>
+                </dl>
+            }
+            .into_any()
+        }
+    };
+    view! {
+        <section id="history-comparison" aria-labelledby="history-comparison-heading">
+            <h2 id="history-comparison-heading">"配置对比摘要"</h2>
+            <p class="help">"当前配置相对此历史版本的顶层字段变化 "<code>{version}</code></p>
+            {details}
+        </section>
     }
 }
 
@@ -261,6 +383,32 @@ mod tests {
         for bad in ["", "../config", "x?next", "x&name=account", "x%26", "账户"] {
             assert_eq!(versions_path(bad), None);
         }
+    }
+
+    #[test]
+    fn comparison_uses_only_valid_selection_and_decodes_only_aggregate_counts() {
+        let id = "20261201T012345.000000000Z";
+        assert_eq!(
+            comparison_path("cron", id).as_deref(),
+            Some("api/history/compare?name=cron&version=20261201T012345.000000000Z")
+        );
+        assert!(comparison_path("cron&extra=1", id).is_none());
+        assert!(comparison_path("cron", "20261201T012345/000000000Z").is_none());
+        let comparison = serde_json::from_value::<Comparison>(serde_json::json!({
+            "currentExists":false,"added":0,"removed":3,"changed":0,"unchanged":0,
+            "fieldNames":["private"],"values":["private"]
+        }))
+        .unwrap();
+        assert!(!comparison.current_exists);
+        assert_eq!(
+            (
+                comparison.added,
+                comparison.removed,
+                comparison.changed,
+                comparison.unchanged
+            ),
+            (0, 3, 0, 0)
+        );
     }
 
     #[test]

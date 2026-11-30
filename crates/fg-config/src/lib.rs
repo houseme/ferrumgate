@@ -22,7 +22,7 @@ pub mod rollback;
 
 pub use diff::{DiffLine, Op, diff};
 use history::History;
-pub use history::{DEFAULT_HISTORY_KEEP, Version, VersionId};
+pub use history::{DEFAULT_HISTORY_KEEP, HistoryComparisonInputs, Version, VersionId};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 

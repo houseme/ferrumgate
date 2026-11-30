@@ -21,6 +21,7 @@ use crate::{
 pub const DEFAULT_HISTORY_KEEP: usize = 30;
 const MAX_METADATA_ENTRIES: usize = 4_096;
 const MAX_CATALOG_CONFIGS: usize = 256;
+const MAX_COMPARISON_BYTES: usize = 1024 * 1024;
 const SKIP: &[&str] = &[
     "account",
     "account-reset",
@@ -89,6 +90,12 @@ pub struct Version {
     pub id: VersionId,
     pub time: OffsetDateTime,
     pub size: u64,
+}
+
+/// Bounded inputs captured together for an administrator's history comparison.
+pub struct HistoryComparisonInputs {
+    pub archived: Vec<u8>,
+    pub current: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -220,6 +227,30 @@ impl ConfigStore {
         self.read_version_locked(name, id)
     }
 
+    /// Pins both inputs under the same configuration lock. Excluded names
+    /// and missing versions have the same result. Each file is limited to 1 MiB.
+    pub fn history_comparison_inputs(
+        &self,
+        name: &str,
+        id: &VersionId,
+    ) -> Result<Option<HistoryComparisonInputs>> {
+        let current_path = self.path(name)?;
+        let history = self.lock.lock().expect("config store lock poisoned");
+        if SKIP.contains(&name) || history.skip.contains(name) {
+            return Ok(None);
+        }
+        let Some((archived, current)) = comparison_files(&self.dir, name, id, &current_path)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(HistoryComparisonInputs {
+            archived: read_limited(archived, MAX_COMPARISON_BYTES)?,
+            current: current
+                .map(|file| read_limited(file, MAX_COMPARISON_BYTES))
+                .transpose()?,
+        }))
+    }
+
     pub fn restore_version(&self, name: &str, id: &VersionId) -> Result<()> {
         let mut history = self.lock.lock().expect("config store lock poisoned");
         self.restore_locked(name, id, &mut history)
@@ -343,6 +374,83 @@ fn validate_history_name(name: &str) -> Result<()> {
         "history is unavailable for this configuration"
     );
     Ok(())
+}
+
+#[cfg(unix)]
+fn comparison_files(
+    root: &Path,
+    name: &str,
+    id: &VersionId,
+    current_path: &Path,
+) -> Result<Option<(File, Option<File>)>> {
+    use rustix::{
+        fd::AsFd,
+        fs::{Mode, OFlags, open, openat},
+        io::Errno,
+    };
+
+    fn open_optional(directory: impl AsFd, leaf: &Path, flags: OFlags) -> io::Result<Option<File>> {
+        match openat(directory, leaf, flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(File::from(fd))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    let common = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = common | OFlags::DIRECTORY;
+    let root = open(root, directory, Mode::empty())?;
+    let Some(history) = open_optional(&root, Path::new("history"), directory)? else {
+        return Ok(None);
+    };
+    let Some(versions) = open_optional(&history, Path::new(name), directory)? else {
+        return Ok(None);
+    };
+    let files = common | OFlags::NONBLOCK;
+    let Some(archived) = open_optional(&versions, Path::new(&id.filename()), files)? else {
+        return Ok(None);
+    };
+    let leaf = current_path
+        .file_name()
+        .context("missing configuration filename")?;
+    let current = open_optional(&root, Path::new(leaf), files)?;
+    ensure!(
+        archived.metadata()?.is_file()
+            && current
+                .as_ref()
+                .map(File::metadata)
+                .transpose()?
+                .is_none_or(|meta| meta.is_file()),
+        "expected regular configuration comparison files"
+    );
+    Ok(Some((archived, current)))
+}
+
+#[cfg(not(unix))]
+fn comparison_files(
+    root: &Path,
+    name: &str,
+    id: &VersionId,
+    current_path: &Path,
+) -> Result<Option<(File, Option<File>)>> {
+    fn open_regular(path: &Path) -> Result<Option<File>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => ensure!(meta.is_file(), "expected a regular comparison file"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        Ok(open_config(path)?)
+    }
+
+    let history = root.join("history");
+    let versions = history.join(name);
+    if !check_dir(&history)? || !check_dir(&versions)? {
+        return Ok(None);
+    }
+    let Some(archived) = open_regular(&versions.join(id.filename()))? else {
+        return Ok(None);
+    };
+    Ok(Some((archived, open_regular(current_path)?)))
 }
 
 fn spend_metadata_entry(remaining: &mut usize) -> Result<()> {
