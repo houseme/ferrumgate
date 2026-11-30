@@ -1634,6 +1634,9 @@ async fn demo_mode_refuses_writes_and_sensitive_reads_for_everyone() -> Result<(
     let config_path = directory.path().join("gateway.toml");
     let accounts = directory.path().join("accounts");
     let backend = Origin::http("demo fixture").await?;
+    // Occupy the configured business port. The demo must still start.
+    let business_port = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let business_addr = business_port.local_addr()?;
     {
         let store = fg_config::ConfigStore::open(&accounts)?;
         let (manager, _) = fg_auth::AccountManager::open(store, Some("Fixture-initial$23"))?;
@@ -1641,7 +1644,8 @@ async fn demo_mode_refuses_writes_and_sensitive_reads_for_everyone() -> Result<(
     }
     std::fs::write(
         &config_path,
-        config(&route("app.test", backend.addr, "/"), "", ""),
+        config(&route("app.test", backend.addr, "/"), "", "")
+            .replace("127.0.0.1:0", &business_addr.to_string()),
     )?;
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["serve", "--config"])
@@ -1712,7 +1716,18 @@ async fn demo_mode_refuses_writes_and_sensitive_reads_for_everyone() -> Result<(
     session
         .headers_mut()
         .insert(header::COOKIE, cookie.parse()?);
-    assert_eq!(send(&mut client, session).await?.status(), StatusCode::OK);
+    let response = send(&mut client, session).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let session: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let disabled = session["disabledModules"]
+        .as_array()
+        .context("demo disabled module list")?;
+    for id in ["webservice", "ssl", "portforward"] {
+        assert!(
+            disabled.iter().any(|entry| entry == id),
+            "{id} should be dormant in demo mode"
+        );
+    }
     stop_management(&mut child).await?;
     Ok(())
 }

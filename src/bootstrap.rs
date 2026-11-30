@@ -167,7 +167,12 @@ pub async fn serve(
     mut options: AdminOptions,
     logs: &RuntimeLogs,
 ) -> Result<Outcome> {
+    let demo = fg_admin::demo::from_environment_with(options.demo, |name| std::env::var(name).ok());
     let Some(directory) = options.admin_dir.take() else {
+        ensure!(
+            !demo,
+            "demo mode requires a management configuration directory"
+        );
         return fg_gateway::serve(config).await.map(|()| Outcome::Exit);
     };
     ensure!(
@@ -182,7 +187,6 @@ pub async fn serve(
         std::future::ready(())
     })?;
     let origin = options.admin_origin.clone();
-    let demo = fg_admin::demo::from_environment_with(options.demo, |name| std::env::var(name).ok());
     let setup_events = events.clone();
     let apply_dir = options.apply_dir.take();
     let data_config = config.clone();
@@ -297,12 +301,20 @@ pub async fn serve(
     let process_start = std::time::SystemTime::now();
     let result: Result<Outcome> = async {
         let (ready, waiting) = oneshot::channel();
-        let gateway = fg_gateway::serve_with_management_events(
-            config,
-            &started.disabled_modules,
-            ready,
-            events.clone(),
-        );
+        let gateway_events = events.clone();
+        let gateway = async move {
+            if demo {
+                fg_gateway::serve_management_only(ready).await
+            } else {
+                fg_gateway::serve_with_management_events(
+                    config,
+                    &started.disabled_modules,
+                    ready,
+                    gateway_events,
+                )
+                .await
+            }
+        };
         let restarted = restart.clone();
         let management = async {
             let Ok(ready) = waiting.await else {
@@ -808,7 +820,7 @@ impl ManagementService {
                 result = &mut server => result.context("serve management"),
                 () = maintenance => server.await.context("drain management"),
                 () = runtime => server.await.context("serve management after settings watcher closed"),
-                () = third_login.run() => server.await.context("serve management after OAuth settings watcher closed"),
+                () = third_login.run(), if !fg_admin::demo::enabled() => server.await.context("serve management after OAuth settings watcher closed"),
             }
         };
         let served = tokio::try_join!(serve, run_modules).map(|((), ())| ());

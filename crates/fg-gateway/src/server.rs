@@ -129,6 +129,53 @@ pub async fn serve_with_management_events(
     serve_gateway(path, disabled, Some(ready), Some(events)).await
 }
 
+/// Coordinates management readiness and shutdown without loading a data plane.
+pub async fn serve_management_only(ready: oneshot::Sender<ManagementReady>) -> Result<()> {
+    let shutdown = shutdown_signal()?;
+    #[cfg(unix)]
+    let _hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let (drain, drain_rx) = watch::channel(false);
+    let disabled = [Web::ID, Certificates::ID, L4::ID].map(str::to_owned);
+    if ready
+        .send(ManagementReady {
+            registry: REGISTRY,
+            enabled: REGISTRY.resolve_enabled(&disabled, false),
+            drain: drain_rx,
+            web_observations: None,
+        })
+        .is_err()
+    {
+        return Ok(());
+    }
+    let result = shutdown.await;
+    drain.send_replace(true);
+    result.context("wait for management shutdown signal")
+}
+
+fn shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{SignalKind, signal};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    Ok(async move {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                biased;
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    })
+}
+
 async fn serve_gateway(
     path: PathBuf,
     disabled: &[String],
@@ -160,33 +207,10 @@ async fn serve_gateway(
         _ => None,
     };
 
+    let shutdown = shutdown_signal()?;
+    tokio::pin!(shutdown);
     #[cfg(unix)]
-    let (mut interrupt, mut terminate, mut hangup) = {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        (
-            signal(SignalKind::interrupt())?,
-            signal(SignalKind::terminate())?,
-            signal(SignalKind::hangup())?,
-        )
-    };
-    let interrupt = async {
-        #[cfg(unix)]
-        {
-            interrupt.recv().await;
-            Ok(())
-        }
-        #[cfg(not(unix))]
-        tokio::signal::ctrl_c().await
-    };
-    tokio::pin!(interrupt);
-    let termination = async {
-        #[cfg(unix)]
-        terminate.recv().await;
-        #[cfg(not(unix))]
-        std::future::pending::<()>().await;
-    };
-    tokio::pin!(termination);
+    let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
     // Bind every enabled listener before starting any task.
     let http = if enabled.contains(Web::ID) && settings.http_enabled {
@@ -342,8 +366,7 @@ async fn serve_gateway(
         loop {
             tokio::select! {
                 biased;
-                result = &mut interrupt => break result,
-                _ = &mut termination => break Ok(()),
+                result = &mut shutdown => break result,
                 _ = &mut reload => unreachable!(),
                 Some(result) = modules.join_next(), if !modules.is_empty() => {
                     if let Err(error) = result {
