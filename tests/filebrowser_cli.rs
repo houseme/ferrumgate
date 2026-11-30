@@ -78,6 +78,82 @@ async fn request(
     timeout(DEADLINE, request).await?
 }
 
+async fn assert_staged_order(
+    address: SocketAddr,
+    store: &ConfigStore,
+    reader: &str,
+    writer: &str,
+) -> Result<()> {
+    let order = "/api/filebrowser/instances-order";
+    let payload = json!({ "keys": ["archive", "localfiles"] });
+    let before = store.load_raw("filebrowser")?.context("saved config")?;
+    let count = store.versions("filebrowser")?.len();
+    for (access, body, expected) in [
+        (None, payload.clone(), StatusCode::UNAUTHORIZED),
+        (Some(reader), payload.clone(), StatusCode::FORBIDDEN),
+        (
+            Some(writer),
+            json!({"keys":["archive"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer),
+            json!({"keys":["archive", "archive"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer),
+            json!({"keys":vec!["archive"; 65]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer),
+            json!({"keys":["archive", "missing"]}),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, restart, body) =
+            request(address, Method::PUT, order, access, Some(body)).await?;
+        assert_eq!(status, expected, "{body}");
+        assert!(!restart);
+    }
+    assert_eq!(
+        store.load_raw("filebrowser")?.as_deref(),
+        Some(before.as_slice())
+    );
+    assert_eq!(store.versions("filebrowser")?.len(), count);
+
+    for changed in [true, false] {
+        let (status, restart, body) = request(
+            address,
+            Method::PUT,
+            order,
+            Some(writer),
+            Some(payload.clone()),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(restart, changed);
+        assert_eq!(body, json!({"ok": true}));
+    }
+    let staged = store.load_raw("filebrowser")?.context("staged order")?;
+    let mut expected: Value = serde_json::from_slice(&before)?;
+    expected["instances"]
+        .as_array_mut()
+        .context("fixture instances")?
+        .swap(0, 1);
+    assert_eq!(serde_json::from_slice::<Value>(&staged)?, expected);
+    let versions = store.versions("filebrowser")?;
+    assert_eq!(versions.len(), count + 1);
+    assert_eq!(store.read_version("filebrowser", &versions[0].id)?, before);
+
+    let (_, live) = read(address, "/api/filebrowser/instances", Some(reader)).await?;
+    assert_eq!(live["instances"][0]["key"], "localfiles");
+    assert_eq!(live["instances"][0]["running"], true);
+    assert_eq!(live["instances"][1]["key"], "archive");
+    Ok(())
+}
+
 #[tokio::test]
 async fn filebrowser_starts_only_the_configured_program_and_protects_management_reads() -> Result<()>
 {
@@ -183,7 +259,10 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
             loop {
                 let (status, body) = read(address, path, Some(&credential)).await?;
                 assert_eq!(status, StatusCode::OK);
-                let view = &body["instances"][0];
+                let view = body["instances"]
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|row| row["key"] == "localfiles"))
+                    .context("local instance status")?;
                 if view["running"] == true || view["failed"].is_string() || already_staged {
                     return Ok::<Value, anyhow::Error>(view.clone());
                 }
@@ -206,7 +285,9 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
         );
         if already_staged {
             let (_, live) = read(address, path, Some(&credential)).await?;
-            assert_eq!(live["instances"][1]["group"], "Operations");
+            assert_eq!(live["instances"][0]["key"], "archive");
+            assert_eq!(live["instances"][0]["group"], "Operations");
+            assert_eq!(live["instances"][1]["key"], "localfiles");
         }
         let (status, settings) =
             read(address, "/api/filebrowser/settings", Some(&credential)).await?;
@@ -430,6 +511,7 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
                 let (_, live) = read(address, path, Some(&credential)).await?;
                 assert_eq!(live["instances"][0]["enable"], true);
                 assert!(TcpStream::connect(listener).await.is_ok());
+                assert_staged_order(address, &store, &credential, &writer).await?;
             } else {
                 let (status, restart, _) = request(
                     address,

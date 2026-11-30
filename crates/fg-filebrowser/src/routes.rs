@@ -8,7 +8,7 @@
 //! `filebrowser`).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path as FsPath, PathBuf},
     sync::Arc,
 };
@@ -289,6 +289,7 @@ pub(crate) fn mount_admin(
     let worker = Arc::new(Semaphore::new(1));
     let (enable_store, enable_worker) = (store.clone(), worker.clone());
     let (group_store, group_worker) = (store.clone(), worker.clone());
+    let (order_store, order_worker) = (store.clone(), worker.clone());
     router
         .route(
             Method::PUT,
@@ -345,6 +346,25 @@ pub(crate) fn mount_admin(
                 let group = group.to_owned();
                 save_staged_change(group_store, group_worker, move |store| {
                     stage_instance_groups(store, keys, group)
+                })
+                .await
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/filebrowser/instances-order",
+            "Save the File Browser instance order for the next restart",
+            move |ApiJson(Keys { keys }): ApiJson<Keys>| async move {
+                if keys.len() > limits::INSTANCES_MAX
+                    || keys.iter().any(|key| !validate::safe_key(key))
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid instance keys",
+                    ));
+                }
+                save_staged_change(order_store, order_worker, move |store| {
+                    stage_instance_order(store, &keys)
                 })
                 .await
             },
@@ -478,6 +498,27 @@ fn stage_instance_groups(
     }
     let saved = save_managed_config(store, &raw, &disk)?;
     Ok((json!({ "changed": changed.len() }), saved))
+}
+
+fn stage_instance_order(store: &ConfigStore, keys: &[String]) -> Result<(Value, bool), ApiError> {
+    let raw = load_managed_config(store)?;
+    let mut candidate: FileConfig = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    let destinations = order_destinations(&candidate.instances, keys)?;
+    let payload = json!({ "ok": true });
+    if destinations.iter().copied().eq(0..destinations.len()) {
+        return Ok((payload, false));
+    }
+
+    validate_staged_config(store, &mut candidate)?;
+    // Move the persisted rows to retain defaults, credentials and other fields.
+    let mut disk: Value = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    let instances = disk
+        .get_mut("instances")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(config_error)?;
+    apply_order(instances, destinations);
+    let saved = save_managed_config(store, &raw, &disk)?;
+    Ok((payload, saved))
 }
 
 fn load_managed_config(store: &ConfigStore) -> Result<Vec<u8>, ApiError> {
@@ -870,34 +911,59 @@ async fn reorder(state: Arc<RoutesState>, body: Bytes) -> Response {
         return decode_error();
     };
     match mutate(&state, move |config| {
-        if keys.len() != config.instances.len() {
-            return Err(Failure::bad_request("order must include every item once"));
-        }
-        let indices: Vec<usize> = keys
-            .iter()
-            .map(|key| locate(config, key))
-            .collect::<Result<Vec<_>, _>>()?;
-        let unchanged = indices.iter().enumerate().all(|(index, &old)| index == old);
-        if unchanged {
+        let destinations =
+            order_destinations(&config.instances, &keys).map_err(|error| Failure {
+                status: error.status,
+                message: error.message.into(),
+            })?;
+        if destinations.iter().copied().eq(0..destinations.len()) {
             return Ok((json!({ "ok": true }), false));
         }
-        let mut destination = vec![0; indices.len()];
-        for (new, old) in indices.into_iter().enumerate() {
-            destination[old] = new;
-        }
-        for index in 0..destination.len() {
-            while destination[index] != index {
-                let new = destination[index];
-                config.instances.swap(index, new);
-                destination.swap(index, new);
-            }
-        }
+        apply_order(&mut config.instances, destinations);
         Ok((json!({ "ok": true }), true))
     })
     .await
     {
         Ok(value) => Json(value).into_response(),
         Err(response) => response,
+    }
+}
+
+fn order_destinations(instances: &[Instance], keys: &[String]) -> Result<Vec<usize>, ApiError> {
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "order must include every item once",
+        )
+    };
+    if keys.len() != instances.len() {
+        return Err(invalid());
+    }
+    let mut positions: HashMap<_, _> = keys
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.as_str(), index))
+        .collect();
+    if positions.len() != keys.len() {
+        return Err(invalid());
+    }
+    instances
+        .iter()
+        .map(|instance| {
+            positions
+                .remove(instance.key.as_str())
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))
+        })
+        .collect()
+}
+
+fn apply_order<T>(items: &mut [T], mut destinations: Vec<usize>) {
+    for index in 0..destinations.len() {
+        while destinations[index] != index {
+            let target = destinations[index];
+            items.swap(index, target);
+            destinations.swap(index, target);
+        }
     }
 }
 
