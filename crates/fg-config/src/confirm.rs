@@ -140,10 +140,11 @@ pub struct Recovery {
     pub resume: Option<PendingConfirm>,
 }
 
-/// Reads the pending state; a missing or unreadable file is no pending
-/// change (the workflow never blocks startup on a corrupt file).
+/// Reads a bounded, regular pending state file. A missing or unreadable
+/// file is no pending change for callers of this best-effort reader.
 pub fn read_state(dir: &Path) -> Option<PendingConfirm> {
-    let bytes = fs::read(dir.join(STATE_FILE)).ok()?;
+    let file = open_state(dir).ok()??;
+    let bytes = read_limited(file, MAX_BYTES).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -431,6 +432,12 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
     };
     for name in pending.files.keys() {
         validate_name(name).context("validate pending rollback configuration name")?;
+    }
+    if reason == RollbackReason::Timeout && !pending.rollback {
+        // An expired deadline depends on wall time. Latch the decision before
+        // touching any config so a backwards clock cannot resume a partial rollback.
+        pending.rollback = true;
+        write_state_locked(dir, &pending).context("persist expired confirmation rollback")?;
     }
     for (name, contents) in &pending.files {
         let path = dir.join(format!("{name}.json"));
@@ -919,6 +926,32 @@ mod tests {
             assert_eq!(recovery.rolled_back, ["ddns", "locked"]);
             assert!(read_state(dir.path()).is_none());
         }
+    }
+
+    #[test]
+    fn expired_partial_rollback_stays_decided_after_the_clock_moves_back() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut archived = files();
+        archived.insert("locked".to_owned(), None);
+        let pending = begin(dir.path(), archived, DEFAULT_TIMEOUT, now())?;
+        fs::write(dir.path().join("ddns.json"), "{\"live\":1}")?;
+        fs::create_dir(dir.path().join("locked.json"))?;
+
+        assert!(recover(dir.path(), pending.deadline).is_err());
+        let saved = read_state(dir.path()).context("retain pending rollback")?;
+        assert!(saved.rollback);
+        assert_eq!(saved.files, pending.files);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("ddns.json"))?,
+            "{\"previous\":true}\n"
+        );
+
+        fs::remove_dir(dir.path().join("locked.json"))?;
+        let retry = recover(dir.path(), now() + Duration::from_secs(1))?;
+        assert_eq!(retry.reason, Some(RollbackReason::Timeout));
+        assert_eq!(retry.rolled_back, ["ddns", "locked"]);
+        assert!(read_state(dir.path()).is_none());
+        Ok(())
     }
 
     #[test]
