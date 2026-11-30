@@ -34,6 +34,7 @@
 //! | DELETE | `/api/notify/rules/{key}` | — | `{"removed":1}` |
 //! | POST | `/api/notify/rules/{key}/copy` | `Rule` | created `Rule` (fresh key, after the source) |
 //! | PUT | `/api/notify/rules/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
+//! | PUT | `/api/notify/rules/{key}/metadata` (managed API) | `{"name":string,"remark":string}` | trimmed name and remark for a disabled rule |
 //! | POST | `/api/notify/rules/{key}/preview` (managed API) | `{"event":string,"level"?:string}` | `{"event","level","matched"}` without delivery |
 //! | GET | `/api/notify/event-types` | — | `[{"name","defaultLevel","titleKey"}]` (fg-core kinds) |
 //! | GET | `/api/notify/history` | optional `event`, `outcome`, `limit` (1–200) | `[{"at","event","channel","outcome","attempts","error"}]` with fixed failure text |
@@ -300,8 +301,8 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
             {
                 let state = state.clone();
                 move |path: Result<Path<String>, PathRejection>,
-                      ApiJson(metadata): ApiJson<ChannelMetadata>| {
-                    channel_metadata(state, path, metadata)
+                      ApiJson(metadata): ApiJson<DisplayMetadata>| {
+                    display_metadata(state, path, metadata, Which::Channels)
                 }
             },
         )
@@ -388,6 +389,19 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
                 let state = state.clone();
                 move |path: Result<Path<String>, PathRejection>, body: Bytes| {
                     collection_enable(state, path, body, Which::Rules)
+                }
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/notify/rules/{key}/metadata",
+            "Replace disabled notification rule display metadata",
+            8 * 1024,
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>,
+                      ApiJson(metadata): ApiJson<DisplayMetadata>| {
+                    display_metadata(state, path, metadata, Which::Rules)
                 }
             },
         )
@@ -553,6 +567,15 @@ async fn mutate<T: Send + 'static>(
     state: &Arc<RoutesState>,
     change: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
 ) -> Result<T, Response> {
+    mutate_config(state, change, true).await
+}
+
+#[allow(clippy::result_large_err)]
+async fn mutate_config<T: Send + 'static>(
+    state: &Arc<RoutesState>,
+    change: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
+    wake_dispatcher: bool,
+) -> Result<T, Response> {
     let permit = state.writer.clone().try_acquire_owned().map_err(|_| {
         Failure::Api(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -610,7 +633,9 @@ async fn mutate<T: Send + 'static>(
             .drop_channels_backlog(dropped.iter().map(String::as_str));
         *live = candidate;
         drop(live);
-        (state.on_change)();
+        if wake_dispatcher {
+            (state.on_change)();
+        }
         Ok(value)
     })
     .await
@@ -800,10 +825,11 @@ async fn managed_channels_view(state: Arc<RoutesState>) -> Response {
     Json(channels).into_response()
 }
 
-async fn channel_metadata(
+async fn display_metadata(
     state: Arc<RoutesState>,
     path: Result<Path<String>, PathRejection>,
-    metadata: ChannelMetadata,
+    metadata: DisplayMetadata,
+    which: Which,
 ) -> Response {
     let key = match item_key(path) {
         Ok(key) => key,
@@ -831,14 +857,33 @@ async fn channel_metadata(
         )
         .into_response();
     }
-    match mutate(&state, move |config| {
-        let index = locate(config, Which::Channels, &key)?;
-        let channel = &mut config.channels[index];
-        let changed = channel.name != name || channel.remark != remark;
-        channel.name.clone_from(&name);
-        channel.remark.clone_from(&remark);
-        Ok((Json(json!({ "name": name, "remark": remark })), changed))
-    })
+    match mutate_config(
+        &state,
+        move |config| {
+            let index = locate(config, which, &key)?;
+            let (saved_name, saved_remark) = match which {
+                Which::Channels => {
+                    let channel = &mut config.channels[index];
+                    (&mut channel.name, &mut channel.remark)
+                }
+                Which::Rules => {
+                    let rule = &mut config.rules[index];
+                    if rule.enable {
+                        return Err(Failure::Api(
+                            StatusCode::CONFLICT,
+                            "notification rule must be disabled".into(),
+                        ));
+                    }
+                    (&mut rule.name, &mut rule.remark)
+                }
+            };
+            let changed = *saved_name != name || *saved_remark != remark;
+            saved_name.clone_from(&name);
+            saved_remark.clone_from(&remark);
+            Ok((Json(json!({ "name": name, "remark": remark })), changed))
+        },
+        matches!(which, Which::Channels),
+    )
     .await
     {
         Ok(saved) => saved.into_response(),
@@ -1480,7 +1525,7 @@ struct Enable {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ChannelMetadata {
+struct DisplayMetadata {
     name: String,
     remark: String,
 }
@@ -1627,10 +1672,11 @@ mod tests {
         )?
         .expect("configured notify");
         let edit = |name: String, remark: String| {
-            channel_metadata(
+            display_metadata(
                 module.state.clone(),
                 Ok(Path("first".into())),
-                ChannelMetadata { name, remark },
+                DisplayMetadata { name, remark },
+                Which::Channels,
             )
         };
         assert_eq!(
@@ -2061,6 +2107,137 @@ mod tests {
         let reloaded = store.load::<FileConfig>("notify")?;
         assert!(matches!(reloaded, fg_config::Loaded::Found(reread) if reread == saved));
         assert_eq!(store.versions("notify")?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_rule_metadata_edits_only_disabled_rule_labels() -> anyhow::Result<()> {
+        use fg_admin::Principal;
+
+        const PATH: &str = "/api/notify/rules/fixture/metadata";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        store.save(
+            "notify",
+            &json!({
+                "channels":[{"key":"local","name":"Local","kind":"webhook",
+                             "config":{"url":"http://127.0.0.1:1/fixture"}}],
+                "rules":[
+                    {"key":"fixture","name":"Before","enable":false,"channels":[" local "],
+                     "events":[" upstream.down "],"template":" {event} ","remark":"before"},
+                    {"key":"active","name":" Active ","enable":true,"channels":["local"],
+                     "events":["upstream.down"],"remark":" untouched "}
+                ]
+            }),
+        )?;
+        let original = store.load_raw("notify")?.expect("saved fixture");
+        let mut expected: FileConfig = serde_json::from_slice(&original)?;
+        store.enable_history(4, &[]);
+        let mut module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        Arc::get_mut(&mut module.state)
+            .expect("only the fixture owns routes state")
+            .on_change = Arc::new(|| panic!("label edits must not wake the dispatcher"));
+        let app = module
+            .mount_admin(ApiRouter::new(|headers| {
+                let scope = match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => "notify:read",
+                    "writer" => "notify:write",
+                    _ => return None,
+                };
+                Some(Principal::Token {
+                    scopes: vec![scope.into()],
+                })
+            }))
+            .finish()
+            .router;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let request = |path, identity, body| send_request(addr, "PUT", path, identity, Some(body));
+        let edit = json!({"name":" After ","remark":" note "});
+        assert_eq!(
+            request(PATH, "", edit.clone()).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(PATH, "reader", edit.clone()).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request("/api/notify/rules/active/metadata", "writer", edit.clone())
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            request(
+                PATH,
+                "writer",
+                json!({"name":"After","remark":"","enable":true})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            request(
+                PATH,
+                "writer",
+                json!({"name":"甲".repeat(limits::NAME_MAX_CHARS + 1),"remark":""})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            request(
+                PATH,
+                "writer",
+                json!({"name":"After","remark":"x".repeat(8 * 1024)})
+            )
+            .await
+            .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(store.versions("notify")?.is_empty());
+        assert_eq!(
+            store.load_raw("notify")?.as_deref(),
+            Some(original.as_slice())
+        );
+
+        for _ in 0..2 {
+            assert_eq!(
+                request(PATH, "writer", edit.clone()).await,
+                (StatusCode::OK, json!({"name":"After","remark":"note"}))
+            );
+        }
+        expected.rules[0].name = "After".into();
+        expected.rules[0].remark = "note".into();
+        assert!(matches!(
+            store.load::<FileConfig>("notify")?,
+            fg_config::Loaded::Found(found) if found == expected
+        ));
+        let versions = store.versions("notify")?;
+        assert_eq!(versions.len(), 1);
+        assert_eq!(store.read_version("notify", &versions[0].id)?, original);
+        assert_eq!(*module.config().read().await, normalize(expected.clone()));
+
+        expected.rules[0].enable = true;
+        store.save("notify", &expected)?;
+        assert_eq!(
+            request(PATH, "writer", json!({"name":"Conflict","remark":""}))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert!(!module.config().read().await.rules[0].enable);
+        assert_eq!(store.versions("notify")?.len(), 2);
+        server.abort();
         Ok(())
     }
 

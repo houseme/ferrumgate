@@ -971,7 +971,36 @@ impl Module {
                 }
             }
             if candidate.rules != current.rules {
-                disk.rules.clone_from(&candidate.rules);
+                let display_only = current.rules.len() == candidate.rules.len()
+                    && current
+                        .rules
+                        .iter()
+                        .zip(&candidate.rules)
+                        .all(|(before, after)| {
+                            if before == after {
+                                return true;
+                            }
+                            let mut updated = before.clone();
+                            updated.name.clone_from(&after.name);
+                            updated.remark.clone_from(&after.remark);
+                            updated == *after
+                        });
+                if display_only {
+                    for (saved, (before, after)) in disk
+                        .rules
+                        .iter_mut()
+                        .zip(current.rules.iter().zip(&candidate.rules))
+                    {
+                        if before.name != after.name {
+                            saved.name.clone_from(&after.name);
+                        }
+                        if before.remark != after.remark {
+                            saved.remark.clone_from(&after.remark);
+                        }
+                    }
+                } else {
+                    disk.rules.clone_from(&candidate.rules);
+                }
             }
             if candidate.settings != current.settings {
                 disk.settings.clone_from(&candidate.settings);
