@@ -142,7 +142,13 @@ impl LoginLimiter {
     }
 
     pub fn begin(&self, address: IpAddr) -> Result<Attempt<'_>, LoginError> {
-        let reservation = self.state().reserve(source_key(address), Instant::now())?;
+        self.begin_source(Some(address))
+    }
+
+    pub(super) fn begin_source(&self, address: Option<IpAddr>) -> Result<Attempt<'_>, LoginError> {
+        let reservation = self
+            .state()
+            .reserve(address.map(source_key), Instant::now())?;
         Ok(Attempt {
             limiter: self,
             reservation: Some(reservation),
@@ -209,7 +215,7 @@ pub(super) struct KnownSource {
 }
 
 struct Reservation {
-    key: IpAddr,
+    key: Option<IpAddr>,
     unknown: bool,
 }
 
@@ -247,7 +253,8 @@ struct Unknown {
 
 struct State {
     limits: LoginLimits,
-    sources: HashMap<IpAddr, Source>,
+    // Gateway requests share a bucket without claiming any real client IP.
+    sources: HashMap<Option<IpAddr>, Source>,
     known: HashMap<IpAddr, KnownSource>,
     unknown: Unknown,
     running: u32,
@@ -277,8 +284,8 @@ impl State {
         }
     }
 
-    fn reserve(&mut self, key: IpAddr, now: Instant) -> Result<Reservation, LoginError> {
-        let known = self.known.contains_key(&key);
+    fn reserve(&mut self, key: Option<IpAddr>, now: Instant) -> Result<Reservation, LoginError> {
+        let known = key.is_some_and(|key| self.known.contains_key(&key));
         let mut unknown = false;
         if let Some(limit) = self.limits.unknown_failures.filter(|_| !known) {
             let budget = &mut self.unknown;
@@ -371,7 +378,9 @@ impl State {
             Some(true) => {
                 source.started = now;
                 source.failed = 0;
-                if self.track_known {
+                if self.track_known
+                    && let Some(key) = key
+                {
                     completion.new_source = self.remember(key, now);
                     completion.save_known = self.known_dirty;
                 }
@@ -458,6 +467,27 @@ mod tests {
     const SOURCE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
     #[test]
+    fn gateway_bucket_applies_limits_without_learning_an_ip() -> Result<()> {
+        let now = Instant::now();
+        let mut state = State::new(now);
+        let successful = state.reserve(None, now)?;
+        let completion = state.finish(successful, Some(true), now);
+        assert!(!completion.new_source);
+        assert!(!completion.save_known);
+        assert!(state.known.is_empty());
+        for _ in 0..state.limits.max_failures {
+            let attempt = state.reserve(None, now)?;
+            state.finish(attempt, Some(false), now);
+        }
+        assert!(matches!(
+            state.reserve(None, now),
+            Err(LoginError::Locked(_))
+        ));
+        assert!(state.reserve(Some(SOURCE), now).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn lockout_uses_the_default_window_and_caps_escalation() -> Result<()> {
         let mut now = Instant::now();
         let mut state = State::new(now);
@@ -466,22 +496,22 @@ mod tests {
             900, 1_800, 3_600, 7_200, 14_400, 28_800, 57_600, 86_400, 86_400,
         ] {
             for _ in 0..5 {
-                let attempt = state.reserve(SOURCE, now)?;
+                let attempt = state.reserve(Some(SOURCE), now)?;
                 state.finish(attempt, Some(false), now);
             }
             let interval = Duration::from_secs(seconds);
             assert!(
-                matches!(state.reserve(SOURCE, now), Err(LoginError::Locked(time)) if time == interval)
+                matches!(state.reserve(Some(SOURCE), now), Err(LoginError::Locked(time)) if time == interval)
             );
             now += interval;
         }
         now += MAX_LOCK;
         for _ in 0..5 {
-            let attempt = state.reserve(SOURCE, now)?;
+            let attempt = state.reserve(Some(SOURCE), now)?;
             state.finish(attempt, Some(false), now);
         }
         assert!(matches!(
-            state.reserve(SOURCE, now),
+            state.reserve(Some(SOURCE), now),
             Err(LoginError::Locked(FAILURE_WINDOW))
         ));
         Ok(())
@@ -532,18 +562,24 @@ mod tests {
         state.limits.unknown_failures = Some(2);
         let other = "192.0.2.2".parse()?;
         let trusted = "192.0.2.3".parse()?;
-        let attempt = state.reserve(trusted, now)?;
+        let attempt = state.reserve(Some(trusted), now)?;
         assert!(state.finish(attempt, Some(true), now).save_known);
-        let first = state.reserve(SOURCE, now)?;
-        let second = state.reserve(other, now)?;
-        assert!(matches!(state.reserve(other, now), Err(LoginError::Busy)));
+        let first = state.reserve(Some(SOURCE), now)?;
+        let second = state.reserve(Some(other), now)?;
+        assert!(matches!(
+            state.reserve(Some(other), now),
+            Err(LoginError::Busy)
+        ));
         assert_eq!(state.finish(first, Some(false), now).flood, None);
         assert_eq!(state.finish(second, None, now).flood, None);
-        let second = state.reserve(other, now)?;
+        let second = state.reserve(Some(other), now)?;
         assert_eq!(state.finish(second, Some(false), now).flood, Some(2));
-        assert!(matches!(state.reserve(other, now), Err(LoginError::Flood)));
-        assert!(state.reserve(trusted, now).is_ok());
-        assert!(state.reserve(other, now + UNKNOWN_WINDOW).is_ok());
+        assert!(matches!(
+            state.reserve(Some(other), now),
+            Err(LoginError::Flood)
+        ));
+        assert!(state.reserve(Some(trusted), now).is_ok());
+        assert!(state.reserve(Some(other), now + UNKNOWN_WINDOW).is_ok());
         Ok(())
     }
 
@@ -554,14 +590,17 @@ mod tests {
         state.limits.unknown_failures = None;
         state.remember(SOURCE, now);
         for index in 0..(MAX_SOURCES - MAX_KNOWN) as u32 {
-            let attempt = state.reserve(Ipv4Addr::from(0x0a00_0000 + index).into(), now)?;
+            let attempt = state.reserve(Some(Ipv4Addr::from(0x0a00_0000 + index).into()), now)?;
             state.finish(attempt, Some(false), now);
         }
         let unseen = "198.51.100.1".parse()?;
-        assert!(matches!(state.reserve(unseen, now), Err(LoginError::Busy)));
-        let known = state.reserve(SOURCE, now)?;
+        assert!(matches!(
+            state.reserve(Some(unseen), now),
+            Err(LoginError::Busy)
+        ));
+        let known = state.reserve(Some(SOURCE), now)?;
         state.finish(known, Some(true), now);
-        assert!(state.reserve(unseen, now + FAILURE_WINDOW).is_ok());
+        assert!(state.reserve(Some(unseen), now + FAILURE_WINDOW).is_ok());
         assert_eq!(state.sources.len(), 1);
         Ok(())
     }
