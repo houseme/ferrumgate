@@ -50,6 +50,7 @@
 | PUT | `/api/webservice/panels-order` | Reorder navigation panels | webservice:write |
 | PUT | `/api/webservice/panels/{key}` | Update a navigation panel name or remark | webservice:write |
 | PUT | `/api/webservice/panels/{key}/enable` | Enable or disable a navigation panel | webservice:write |
+| POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
 | GET | `/api/webservice/listeners` | List configured Web listeners | webservice:read |
 | POST | `/api/webservice/listeners` | Create a Web listener | webservice:write |
 | POST | `/api/webservice/listeners/{key}/copy` | Copy a Web listener | webservice:write |

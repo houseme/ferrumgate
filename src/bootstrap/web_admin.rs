@@ -13,6 +13,7 @@ use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
 use fg_config::{ConfigStore, Loaded};
 use fg_gateway::web::{
     FileConfig, Listener, Settings, Site,
+    auth::login_page::{self, LoginPage},
     model::AuthUserSite,
     routes::{self, BatchEnable, Enable, Keys},
 };
@@ -26,6 +27,8 @@ const ACTIVATION: &str = "x-ferrumgate-activation";
 const SETTINGS: &str = "/api/webservice/settings";
 const SITES: &str = "/api/webservice/listeners/{key}/sites";
 const MAX_BATCH_SITES: usize = 200;
+const LOGIN_PREVIEW_LIMIT: u64 = 4 * 1024;
+const LOGIN_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n";
 
 struct WebAdmin {
     store: Arc<ConfigStore>,
@@ -39,6 +42,13 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
     });
     let router = panel_admin::mount(router, state.clone());
     router
+        .upload_route(
+            Method::POST,
+            "/api/webservice/loginpage/preview",
+            "Preview site login appearance without saving",
+            LOGIN_PREVIEW_LIMIT,
+            login_preview,
+        )
         .route(
             Method::GET,
             "/api/webservice/listeners",
@@ -188,6 +198,46 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 change_config(state, move |file| update_settings(file, update))
             }
         })
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+struct LoginPreview {
+    style: Option<String>,
+    title: String,
+    description: String,
+    hide_footer: bool,
+}
+
+#[derive(Serialize)]
+struct LoginPreviewDocument {
+    html: String,
+}
+
+async fn login_preview(
+    ApiJson(request): ApiJson<LoginPreview>,
+) -> Result<Json<LoginPreviewDocument>, ApiError> {
+    let defaults = LoginPage::default();
+    let page = LoginPage {
+        style: request.style.unwrap_or(defaults.style),
+        title: request.title,
+        description: request.description,
+        hide_footer: request.hide_footer,
+        ..defaults
+    };
+    if !login_page::validate(&page).is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid login page appearance",
+        ));
+    }
+    let mut html = login_page::render(&page, None, false, "preview.local", "/");
+    // The HTML is inserted into srcdoc. The policy must travel in the
+    // document itself rather than only in the enclosing JSON response.
+    let head = "<head>\n";
+    let head_start = html.find(head).ok_or_else(internal)?;
+    html.insert_str(head_start + head.len(), LOGIN_PREVIEW_POLICY);
+    Ok(Json(LoginPreviewDocument { html }))
 }
 
 #[derive(Deserialize)]

@@ -106,6 +106,94 @@ async fn start(
 }
 
 #[tokio::test]
+async fn login_appearance_preview_is_scoped_bounded_and_inert() -> Result<()> {
+    const PREVIEW: &str = "/api/webservice/loginpage/preview";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    store.save(
+        "webservice",
+        &json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "key":"preview", "enable":true, "listenIp":"127.0.0.1", "port":port,
+                "sites":[{"key":"preview", "domains":["preview.test"], "siteType":"text",
+                          "textBody":"preview fixture"}],
+            }],
+        }),
+    )?;
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    let before = store.load_raw("webservice")?;
+    let history_len = store.versions("webservice")?.len();
+
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(read.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let mut admin = http_client(connect(address).await?).await?;
+        let (status, _, _) = api(&mut admin, Method::POST, PREVIEW, token, json!({})).await?;
+        assert_eq!(status, expected);
+    }
+
+    let mut admin = http_client(connect(address).await?).await?;
+    let (status, activation, response) = api(
+        &mut admin,
+        Method::POST,
+        PREVIEW,
+        Some(&write),
+        json!({
+            "style":"split",
+            "title":"<strong>Preview</strong>",
+            "description":"Unsaved appearance",
+            "hideFooter":true,
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activation);
+    let html = response["html"].as_str().context("preview document")?;
+    assert!(html.contains(concat!(
+        "<head>\n<meta http-equiv=\"Content-Security-Policy\" content=\"",
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+    )));
+    assert!(html.contains("skin-split"));
+    assert!(html.contains("&lt;strong&gt;Preview&lt;/strong&gt;"));
+    assert!(html.contains("Unsaved appearance"));
+    assert!(!html.contains("<strong>Preview</strong>"));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("<footer"));
+
+    for (invalid, expected) in [
+        (json!({"html":"markup"}), StatusCode::BAD_REQUEST),
+        (json!({"css":"body {}"}), StatusCode::BAD_REQUEST),
+        (json!({"password":"fixture"}), StatusCode::BAD_REQUEST),
+        (
+            json!({"backgroundUrl":"https://example.invalid"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({"style":"unknown"}), StatusCode::BAD_REQUEST),
+        (json!({"title":"a".repeat(61)}), StatusCode::BAD_REQUEST),
+        (
+            json!({"title":"a".repeat(4096)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut admin = http_client(connect(address).await?).await?;
+        let (status, _, _) = api(&mut admin, Method::POST, PREVIEW, Some(&write), invalid).await?;
+        assert_eq!(status, expected);
+    }
+
+    assert_eq!(store.load_raw("webservice")?, before);
+    assert_eq!(store.versions("webservice")?.len(), history_len);
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn site_access_log_is_opt_in_and_records_only_response_metadata() -> Result<()> {
     const ACCESS_LOG: &str = "/api/webservice/logs?source=web%3A%3Aaccess";
     let directory = tempfile::tempdir()?;

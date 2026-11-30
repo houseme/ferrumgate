@@ -49,6 +49,7 @@ fn skipped_write(method: &Method, path: &str) -> bool {
             "/api/system/selfcheck"
                 | "/api/system/public-ip"
                 | "/api/account/passkeys/begin"
+                | "/api/webservice/loginpage/preview"
                 | "/api/webservice/panels/preview"
                 | "/api/webservice/panels/sunpanel"
                 | "/api/system/access-path/check"
@@ -78,6 +79,7 @@ mod tests {
             "/api/system/selfcheck",
             "/api/system/public-ip",
             "/api/account/passkeys/begin",
+            "/api/webservice/loginpage/preview",
             "/api/webservice/panels/preview",
             "/api/webservice/panels/sunpanel",
             "/api/system/access-path/check",
