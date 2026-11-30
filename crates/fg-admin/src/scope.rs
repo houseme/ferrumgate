@@ -219,6 +219,9 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
             level,
         })
     };
+    if *method == Method::POST && path == "/api/system/update" {
+        return scope("status", Level::Write);
+    }
     match path {
         "/api/session" | "/api/openapi.json" | "/api/geoip/lookup" => return Access::Any,
         "/api/status"
