@@ -307,6 +307,72 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let archive = dir.path().join("backups").join(&name);
         let bytes = std::fs::read(&archive)?;
         let current = store.load_raw("fixture")?;
+        let verify =
+            |path: &str, token: Option<&str>, cookie: Option<&str>, body: Value| -> Result<_> {
+                let mut req = request(Method::POST, &format!("{path}/verify"), token)?;
+                req.headers_mut()
+                    .insert(header::CONTENT_TYPE, "application/json".parse()?);
+                if let Some(cookie) = cookie {
+                    req.headers_mut().insert(header::COOKIE, cookie.parse()?);
+                }
+                *req.body_mut() = Full::new(serde_json::to_vec(&body)?.into());
+                Ok(req)
+            };
+        let digest = fg_backup::archive::sha256_hex(&bytes);
+        let expected_digest = json!({"sha256": digest.to_ascii_uppercase()});
+        for (token, cookie, status) in [
+            (None, None, StatusCode::UNAUTHORIZED),
+            (Some(reader.as_str()), None, StatusCode::FORBIDDEN),
+            (Some(writer.as_str()), None, StatusCode::FORBIDDEN),
+            (None, Some(viewer_cookie.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            let (response, body) = send_once(
+                address,
+                verify(&archive_path, token, cookie, expected_digest.clone())?,
+            )
+            .await?;
+            assert_eq!(response.status, status);
+            assert!(!std::str::from_utf8(&body)?.contains(&digest));
+        }
+        let (response, body) = send_once(
+            address,
+            verify(&archive_path, None, Some(&admin_cookie), expected_digest)?,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"matches": true})
+        );
+        let other = json!({"sha256": fg_backup::archive::sha256_hex(b"other archive")});
+        let (response, body) = send_once(
+            address,
+            verify(&archive_path, None, Some(&admin_cookie), other)?,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"matches": false})
+        );
+        for (input, expected) in [
+            (json!({"sha256": "z".repeat(64)}), StatusCode::BAD_REQUEST),
+            (
+                json!({"sha256": digest, "extra": true}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"sha256": "a".repeat(1024)}),
+                StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let (response, _) = send_once(
+                address,
+                verify(&archive_path, None, Some(&admin_cookie), input)?,
+            )
+            .await?;
+            assert_eq!(response.status, expected);
+        }
         let mut preflight = request(Method::GET, &preflight_path, None)?;
         preflight
             .headers_mut()
@@ -380,6 +446,12 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             assert_eq!(response.status(), status);
             let error = response.into_body().collect().await?.to_bytes();
             assert!(!std::str::from_utf8(&error)?.contains("fixture-"));
+            let (response, _) = send_once(
+                address,
+                verify(&path, None, Some(&admin_cookie), json!({"sha256": digest}))?,
+            )
+            .await?;
+            assert_eq!(response.status, status);
         }
         let backups = dir.path().join("backups");
         let older: Vec<_> = (1..=8)
@@ -513,6 +585,9 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             uploaded_preflight["x-upload-max-bytes"],
             fg_backup::model::limits::MAX_UPLOAD_BYTES as u64
         );
+        let verify = &doc["paths"]["/api/backup/local/{name}/verify"]["post"];
+        assert_eq!(verify["x-token-allowed"], false);
+        assert_eq!(verify["x-upload-max-bytes"], 1024);
         for path in [
             "/api/backup/secrets",
             "/api/backup/download/{name}",

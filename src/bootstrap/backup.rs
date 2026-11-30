@@ -35,6 +35,13 @@ struct EncryptedPreflight {
 #[cfg(unix)]
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ArchiveVerification {
+    sha256: String,
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UploadPreflightQuery {
     #[serde(default)]
     compare: bool,
@@ -104,6 +111,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             );
         let preflight = manager.clone();
         let encrypted_preflight = manager.clone();
+        let verify = manager.clone();
         let upload_preflight = manager.clone();
         let router = router
             .route(
@@ -129,6 +137,34 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                         .local_encrypted_restore_preflight(name, body.password)
                         .await
                         .map(Json)
+                        .map_err(preflight_error)
+                },
+            )
+            .upload_route(
+                Method::POST,
+                "/api/backup/local/{name}/verify",
+                "Compare a local backup archive with an expected SHA-256 digest",
+                1024,
+                move |axum::extract::Path(name): axum::extract::Path<String>,
+                      ApiJson(body): ApiJson<ArchiveVerification>| async move {
+                    let mut expected = [0; 32];
+                    if body.sha256.len() != 64
+                        || !body.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "sha256 must contain 64 hexadecimal digits",
+                        ));
+                    }
+                    let (digit_pairs, _) = body.sha256.as_bytes().as_chunks::<2>();
+                    for (digit_pair, byte) in digit_pairs.iter().zip(&mut expected) {
+                        let digits = std::str::from_utf8(digit_pair).expect("validated ASCII hex");
+                        *byte = u8::from_str_radix(digits, 16).expect("validated hex byte");
+                    }
+                    verify
+                        .verify_local_archive(name, expected)
+                        .await
+                        .map(|matches| Json(json!({ "matches": matches })))
                         .map_err(preflight_error)
                 },
             )

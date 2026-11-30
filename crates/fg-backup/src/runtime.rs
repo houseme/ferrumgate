@@ -765,6 +765,18 @@ impl BackupManager {
         self.check_local_archive(name, None).await
     }
 
+    /// Checks the exact local archive bytes against an expected SHA-256 digest.
+    #[cfg(unix)]
+    pub async fn verify_local_archive(
+        &self,
+        name: String,
+        digest: [u8; 32],
+    ) -> std::result::Result<bool, ManagerError> {
+        self.downloads
+            .verify_archive(name, digest, &self.cancel)
+            .await
+    }
+
     /// Reads and checks one administrator's plain backup upload without staging it.
     /// The input slot covers both upload and validation, even if the client disconnects
     /// while the blocking validator is running.

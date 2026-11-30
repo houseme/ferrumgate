@@ -6,12 +6,14 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use rustix::{
     fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat},
     io::Errno,
 };
+use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf, Take},
@@ -78,6 +80,64 @@ impl LocalDownloads {
             },
             size,
         ))
+    }
+
+    pub(crate) async fn verify_archive(
+        &self,
+        name: String,
+        expected: [u8; 32],
+        cancel: &CancellationToken,
+    ) -> Result<bool, ManagerError> {
+        if parse_backup_timestamp(&name).is_none() {
+            return Err(ManagerError::BadRequest("invalid backup filename".into()));
+        }
+        let permit = self.try_slot()?;
+        let config_dir = self.config_dir.clone();
+        let cancel = cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancel.is_cancelled() {
+                return Err(verification_canceled());
+            }
+            let (mut file, size) = open_archive(&config_dir, &name)?;
+            let before = file.metadata().map_err(io_error)?;
+            let mut hash = Sha256::new();
+            let mut buffer = [0; 64 * 1024];
+            let mut remaining = size;
+            while remaining != 0 {
+                if cancel.is_cancelled() {
+                    return Err(verification_canceled());
+                }
+                let len = remaining.min(buffer.len() as u64) as usize;
+                file.read_exact(&mut buffer[..len]).map_err(|error| {
+                    if error.kind() == io::ErrorKind::UnexpectedEof {
+                        verification_changed()
+                    } else {
+                        io_error(error)
+                    }
+                })?;
+                hash.update(&buffer[..len]);
+                remaining -= len as u64;
+            }
+            let after = file.metadata().map_err(io_error)?;
+            if before.len() != size
+                || after.len() != size
+                || (before.mtime(), before.mtime_nsec()) != (after.mtime(), after.mtime_nsec())
+                || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
+            {
+                return Err(verification_changed());
+            }
+            if cancel.is_cancelled() {
+                return Err(verification_canceled());
+            }
+            let actual: [u8; 32] = hash.finalize().into();
+            Ok(actual == expected)
+        });
+        tokio::time::timeout(Duration::from_secs(30), worker)
+            .await
+            .map_err(|_| ManagerError::Io("backup verification timed out".into()))?
+            .map_err(|_| ManagerError::Io("backup verification failed".into()))?
     }
 
     /// Packs private top-level JSON files from the pinned configuration directory.
@@ -349,6 +409,14 @@ fn io_error(_: io::Error) -> ManagerError {
     ManagerError::Io("backup download failed".into())
 }
 
+fn verification_canceled() -> ManagerError {
+    ManagerError::Conflict("backup verification was canceled".into())
+}
+
+fn verification_changed() -> ManagerError {
+    ManagerError::Conflict("backup archive changed during verification".into())
+}
+
 fn export_invalid() -> ManagerError {
     ManagerError::Io("cannot export current configuration".into())
 }
@@ -407,6 +475,12 @@ mod tests {
             downloads.open_archive(NAME).await,
             Err(ManagerError::Conflict(_))
         ));
+        assert!(matches!(
+            downloads
+                .verify_archive(NAME.into(), [0; 32], &CancellationToken::new())
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
         drop(second);
         fs::remove_file(&path)?;
         write_private(&path, b"replacement")?;
@@ -417,6 +491,36 @@ mod tests {
         current.read_to_end(&mut replaced).await?;
         assert_eq!(original, b"first archive");
         assert_eq!(replaced, b"replacement");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verification_checks_cancellation_and_archive_size() -> anyhow::Result<()> {
+        let config = tempfile::tempdir()?;
+        let directory = config.path().join(limits::LOCAL_BACKUP_DIR);
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(directory.join(NAME))?;
+        file.set_len(limits::MAX_LOCAL_DOWNLOAD_BYTES + 1)?;
+        let downloads = LocalDownloads::open(config.path())?;
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            downloads
+                .verify_archive(NAME.into(), [0; 32], &cancel)
+                .await,
+            Err(ManagerError::Conflict(_))
+        ));
+        assert!(matches!(
+            downloads
+                .verify_archive(NAME.into(), [0; 32], &CancellationToken::new())
+                .await,
+            Err(ManagerError::BadRequest(_))
+        ));
         Ok(())
     }
 
