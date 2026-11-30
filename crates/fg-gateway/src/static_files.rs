@@ -25,7 +25,7 @@ use hyper::{
     body::{Bytes, Frame},
     header::{
         ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
+        CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
         LAST_MODIFIED, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
     },
 };
@@ -114,6 +114,7 @@ struct OpenStaticFile {
     name: PathBuf,
     size: u64,
     modified: Option<SystemTime>,
+    etag: Option<HeaderValue>,
     status: StatusCode,
 }
 
@@ -210,6 +211,7 @@ impl StaticFiles {
             name,
             size,
             modified,
+            etag,
             mut status,
         } = result;
         let media = mime_guess::from_path(&name).first_or_octet_stream();
@@ -218,11 +220,20 @@ impl StaticFiles {
             && size >= compress::MIN_COMPRESS_SIZE as u64
             && compress::compressible(media.as_ref());
         let last_modified = modified.and_then(file_modification_date);
-        if let Some((date, value)) = &last_modified
-            && not_modified_since(headers, *date)
+        if status == StatusCode::OK
+            && not_modified(
+                headers,
+                last_modified.as_ref().map(|(date, _)| *date),
+                etag.as_ref(),
+            )
         {
             let mut reply = empty_reply(StatusCode::NOT_MODIFIED);
-            reply.headers_mut().insert(LAST_MODIFIED, value.clone());
+            if let Some((_, value)) = last_modified {
+                reply.headers_mut().insert(LAST_MODIFIED, value);
+            }
+            if let Some(value) = etag {
+                reply.headers_mut().insert(ETAG, value);
+            }
             if gzip_available {
                 reply.headers_mut().insert(VARY, compress::GZIP_VARY);
             }
@@ -290,6 +301,9 @@ impl StaticFiles {
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         if let Some((_, value)) = last_modified {
             headers.insert(LAST_MODIFIED, value);
+        }
+        if let Some(value) = etag {
+            headers.insert(ETAG, value);
         }
         if gzip_available {
             headers.insert(VARY, compress::GZIP_VARY);
@@ -428,8 +442,37 @@ fn open_file(root: &Dir, path: &Path, status: StatusCode) -> Option<OpenStaticFi
         name: path.to_owned(),
         size: metadata.len(),
         modified,
+        #[cfg(unix)]
+        etag: if status == StatusCode::OK {
+            file_etag(&metadata)
+        } else {
+            None
+        },
+        #[cfg(not(unix))]
+        etag: None,
         status,
     })
+}
+
+#[cfg(unix)]
+fn file_etag(metadata: &cap_std::fs::Metadata) -> Option<HeaderValue> {
+    use cap_std::fs::MetadataExt;
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    // Include inode identity and change time to distinguish replacements and
+    // changes that preserve length and mtime, without reading the file body.
+    let mut hasher = DefaultHasher::new();
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+        .hash(&mut hasher);
+    HeaderValue::try_from(format!("W/\"{:016x}\"", hasher.finish())).ok()
 }
 
 fn file_modification_date(modified: SystemTime) -> Option<(SystemTime, HeaderValue)> {
@@ -448,10 +491,33 @@ fn file_modification_date(modified: SystemTime) -> Option<(SystemTime, HeaderVal
     Some((date, header))
 }
 
-fn not_modified_since(headers: &HeaderMap, modified: SystemTime) -> bool {
-    if headers.contains_key(IF_NONE_MATCH) {
-        return false;
+fn not_modified(
+    headers: &HeaderMap,
+    modified: Option<SystemTime>,
+    etag: Option<&HeaderValue>,
+) -> bool {
+    let mut tags = headers.get_all(IF_NONE_MATCH).iter();
+    if let Some(first) = tags.next() {
+        if first.as_bytes().trim_ascii() == b"*" {
+            return tags.next().is_none();
+        }
+        let Some(etag) = etag else {
+            return false;
+        };
+        let mut matched =
+            fg_core::http_validators::weak_etag_matches(first.as_bytes(), etag.as_bytes());
+        for value in tags {
+            if value.as_bytes().trim_ascii() == b"*" {
+                return false;
+            }
+            matched |=
+                fg_core::http_validators::weak_etag_matches(value.as_bytes(), etag.as_bytes());
+        }
+        return matched;
     }
+    let Some(modified) = modified else {
+        return false;
+    };
     let mut values = headers.get_all(IF_MODIFIED_SINCE).iter();
     let Some(value) = values.next() else {
         return false;

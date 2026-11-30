@@ -346,36 +346,7 @@ fn matches_entity_tag(request: &HeaderMap, etag: &HeaderValue) -> bool {
     request
         .get_all(header::IF_NONE_MATCH)
         .iter()
-        .any(|value| weak_etag_matches(value.as_bytes(), etag.as_bytes()))
-}
-
-fn weak_etag_matches(value: &[u8], etag: &[u8]) -> bool {
-    let mut remaining = value.trim_ascii();
-    if remaining == b"*" {
-        return true;
-    }
-    let mut matched = false;
-    while !remaining.is_empty() {
-        if let Some(rest) = remaining.strip_prefix(b",") {
-            remaining = rest.trim_ascii_start();
-            continue;
-        }
-        let tag = remaining.strip_prefix(b"W/").unwrap_or(remaining);
-        let Some(opaque) = tag.strip_prefix(b"\"") else {
-            return false;
-        };
-        // A quoted opaque tag may itself contain commas.
-        let Some(end) = opaque.iter().position(|&byte| byte == b'"') else {
-            return false;
-        };
-        let suffix = opaque[end + 1..].trim_ascii_start();
-        if !suffix.is_empty() && !suffix.starts_with(b",") {
-            return false;
-        }
-        matched |= &tag[..end + 2] == etag;
-        remaining = suffix;
-    }
-    matched
+        .any(|value| fg_core::http_validators::weak_etag_matches(value.as_bytes(), etag.as_bytes()))
 }
 
 pub(super) fn normalized_prefix(prefix: &str) -> Result<&str> {

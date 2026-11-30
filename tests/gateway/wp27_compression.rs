@@ -161,6 +161,8 @@ async fn directory_static_gzip_streams_and_preserves_identity_ranges() -> Result
     assert!(!response.headers().contains_key(header::ACCEPT_RANGES));
     let vary = response.headers()[header::VARY].clone();
     let modified = response.headers()[header::LAST_MODIFIED].clone();
+    #[cfg(unix)]
+    let etag = response.headers()[header::ETAG].clone();
     let encoded = timeout(DEADLINE, response.into_body().collect())
         .await??
         .to_bytes();
@@ -176,6 +178,19 @@ async fn directory_static_gzip_streams_and_preserves_identity_ranges() -> Result
     assert_eq!(unchanged.headers()[header::VARY], vary);
     assert!(!unchanged.headers().contains_key(header::CONTENT_ENCODING));
     assert!(unchanged.into_body().collect().await?.to_bytes().is_empty());
+
+    #[cfg(unix)]
+    {
+        let mut identity = request(Method::GET, "/", "static.test", full(""));
+        identity
+            .headers_mut()
+            .insert(header::IF_NONE_MATCH, etag.clone());
+        let unchanged = send(&mut client, identity).await?;
+        assert_eq!(unchanged.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(unchanged.headers()[header::ETAG], etag);
+        assert_eq!(unchanged.headers()[header::VARY], vary);
+        assert!(unchanged.into_body().collect().await?.to_bytes().is_empty());
+    }
 
     let head = send(&mut client, gzip(Method::HEAD, "/", "static.test")).await?;
     assert_eq!(head.status(), StatusCode::OK);

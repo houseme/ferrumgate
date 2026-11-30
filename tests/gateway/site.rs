@@ -3,7 +3,8 @@ use http_body_util::BodyExt;
 use hyper::{
     Method,
     header::{
-        CONTENT_LENGTH, CONTENT_TYPE, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION,
+        CONTENT_LENGTH, CONTENT_TYPE, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED,
+        LOCATION,
     },
 };
 
@@ -621,7 +622,34 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     assert_eq!(head.headers()[CONTENT_TYPE], "text/plain");
     let last_modified = head.headers()[LAST_MODIFIED].clone();
     assert_eq!(last_modified, "Tue, 14 Nov 2023 22:13:20 GMT");
+    #[cfg(unix)]
+    let etag = head.headers()[ETAG].clone();
     assert!(head.into_body().collect().await?.to_bytes().is_empty());
+
+    let mut wildcard = request(Method::GET, path, "app.test", full(""));
+    wildcard.headers_mut().insert(IF_NONE_MATCH, "*".parse()?);
+    let reply = send(&mut client, wildcard).await?;
+    assert_eq!(reply.status(), 304);
+    assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+
+    #[cfg(unix)]
+    {
+        let strong = etag
+            .to_str()?
+            .strip_prefix("W/")
+            .expect("weak static validator");
+        let mut req = request(Method::GET, path, "app.test", full(""));
+        req.headers_mut().insert(
+            IF_NONE_MATCH,
+            format!("\"different,tag\", {strong}").parse()?,
+        );
+        req.headers_mut()
+            .insert(IF_MODIFIED_SINCE, "Mon, 13 Nov 2023 22:13:20 GMT".parse()?);
+        let reply = send(&mut client, req).await?;
+        assert_eq!(reply.status(), 304);
+        assert_eq!(reply.headers()[ETAG], etag);
+        assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+    }
 
     for method in [Method::GET, Method::HEAD] {
         let mut req = request(method, path, "app.test", full(""));
@@ -694,6 +722,7 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     let reply = send(&mut client, missing).await?;
     assert_eq!(reply.status(), 404);
     assert!(!reply.headers().contains_key(LAST_MODIFIED));
+    assert!(!reply.headers().contains_key(ETAG));
     assert_eq!(
         reply.into_body().collect().await?.to_bytes(),
         "custom missing"
@@ -705,6 +734,22 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     .await?;
     assert_eq!(post.status(), 405);
     assert_eq!(post.headers()["allow"], "GET, HEAD");
+
+    #[cfg(unix)]
+    {
+        // A replacement can preserve length and the modification date.
+        let replacement = root.path().join("replacement");
+        std::fs::write(&replacement, "abcdefghij")?;
+        std::fs::File::open(&replacement)?.set_modified(std::fs::metadata(&asset)?.modified()?)?;
+        std::fs::rename(replacement, &asset)?;
+        let mut req = request(Method::GET, path, "app.test", full(""));
+        req.headers_mut().insert(IF_NONE_MATCH, etag.clone());
+        let reply = send(&mut client, req).await?;
+        assert_eq!(reply.status(), 200);
+        assert_ne!(reply.headers()[ETAG], etag);
+        assert_eq!(reply.headers()[LAST_MODIFIED], last_modified);
+        assert_eq!(reply.into_body().collect().await?.to_bytes(), "abcdefghij");
+    }
     Ok(())
 }
 

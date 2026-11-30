@@ -6,6 +6,7 @@ pub mod check;
 pub mod events;
 pub mod features;
 pub mod fsperm;
+pub mod http_validators;
 pub mod metrics;
 pub mod module;
 pub mod registry;
