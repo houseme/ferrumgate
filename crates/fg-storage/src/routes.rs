@@ -68,16 +68,34 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
     let list_budget = budget.clone();
     #[cfg(unix)]
     let router = {
+        let metadata = manager.clone();
+        let stat_budget = budget.clone();
         let create = manager.clone();
         let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_MKDIRS));
-        router.route(
-            Method::POST,
-            "/api/storage/files/{key}/mkdir",
-            "Create a confined local directory",
-            move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| async move {
-                managed_mkdir(create, budget, path, parse_path_query(&uri), body).await
-            },
-        )
+        router
+            .route(
+                Method::GET,
+                "/api/storage/files/{key}/stat",
+                "Read metadata of a confined local entry",
+                move |path: Result<Path<String>, PathRejection>, uri: Uri| async move {
+                    let Ok(permit) = stat_budget.try_acquire_owned() else {
+                        return managed_busy();
+                    };
+                    managed_read(async move {
+                        let _permit = permit;
+                        managed_stat(metadata, path, parse_path_query(&uri)).await
+                    })
+                    .await
+                },
+            )
+            .route(
+                Method::POST,
+                "/api/storage/files/{key}/mkdir",
+                "Create a confined local directory",
+                move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| async move {
+                    managed_mkdir(create, budget, path, parse_path_query(&uri), body).await
+                },
+            )
     };
     router
         .route(
@@ -126,6 +144,33 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 managed_read(file_download(manager, path, parse_path_query(&uri), headers, Some(permit))).await
             },
         )
+}
+
+#[cfg(unix)]
+async fn managed_stat(
+    manager: Arc<StorageManager>,
+    path: Result<Path<String>, PathRejection>,
+    query: PathQuery,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let path = query.path.unwrap_or_default();
+    if path.len() > limits::MAX_MANAGED_STAT_PATH_BYTES {
+        return bad_request("path exceeds 4096 bytes");
+    }
+    let clean = match normalize_rel_path(&path) {
+        Ok(segments) => join_segments(&segments),
+        Err(error) => return fs_error_response(error),
+    };
+    match tokio::task::spawn_blocking(move || manager.stat_local(&key, &clean)).await {
+        Ok(Ok((entry, read_only))) => {
+            Json(json!({"entry": entry, "readOnly": read_only})).into_response()
+        }
+        Ok(Err(error)) => fs_error_response(error),
+        Err(_) => fs_error_response(FsError::Backend("metadata lookup task failed".into())),
+    }
 }
 
 #[cfg(unix)]

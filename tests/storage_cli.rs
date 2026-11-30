@@ -189,6 +189,74 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         StatusCode::NOT_IMPLEMENTED
     );
 
+    let stat = format!("{LOCAL_FILES}/stat");
+    let file_stat = format!("{stat}?path=visible.txt");
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(get(admin, &file_stat, token, None).await?.0, expected);
+    }
+    let (status, _, data) = get(admin, &file_stat, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let file: Value = serde_json::from_slice(&data)?;
+    assert_eq!(file["readOnly"], true);
+    assert_eq!(file["entry"]["name"], "visible.txt");
+    assert_eq!(file["entry"]["path"], "visible.txt");
+    assert_eq!(file["entry"]["isDir"], false);
+    assert_eq!(file["entry"]["size"], 10);
+    assert_eq!(file["entry"]["mime"], "text/plain");
+    let (status, _, data) = get(admin, &format!("{stat}?path=many"), Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let dir: Value = serde_json::from_slice(&data)?;
+    assert_eq!(dir["entry"]["isDir"], true);
+    assert_eq!(dir["entry"]["size"], 0);
+    assert!(dir["entry"].get("mime").is_none());
+
+    std::os::unix::fs::symlink(&directory, fixture.path().join("private-alias"))?;
+    std::os::unix::fs::symlink(
+        fixture.path().join("visible.txt"),
+        fixture.path().join("file-alias"),
+    )?;
+    for (request, status) in [
+        (
+            format!("{stat}?path=private-config%2Fhidden.txt"),
+            StatusCode::NOT_FOUND,
+        ),
+        (format!("{stat}?path=file-alias"), StatusCode::NOT_FOUND),
+        (
+            format!("{stat}?path=..%2Fvisible.txt"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            format!("{stat}?path={}", "a".repeat(4097)),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/storage/files/dav/stat?path=visible.txt".to_owned(),
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            "/api/storage/files/disabled/stat?path=visible.txt".to_owned(),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            get(admin, &request, Some(&writer), None).await?.0,
+            status,
+            "{request}"
+        );
+    }
+    let (status, _, data) = get(
+        admin,
+        &format!("{stat}?path=private-alias%2Fhidden.txt"),
+        Some(&writer),
+        None,
+    )
+    .await?;
+    assert!(!status.is_success());
+    assert!(!String::from_utf8_lossy(&data).contains("protected fixture"));
+
     let (status, headers, bytes) = get(
         admin,
         &format!("{LOCAL_FILES}/download?path=visible.txt"),

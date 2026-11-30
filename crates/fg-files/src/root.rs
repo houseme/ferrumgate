@@ -274,6 +274,24 @@ impl ConfinedRoot {
         Ok(entry_from_meta(name, &meta))
     }
 
+    /// Returns regular-file or directory metadata without following links.
+    #[cfg(unix)]
+    pub fn stat_no_follow(&self, rel: &str) -> Result<EntryInfo, DirError> {
+        let path: PathBuf = parse_rel_segments(rel)?.iter().collect();
+        if self.is_hidden_rel(&path) {
+            return Err(DirError::NotFound);
+        }
+        let Some(name) = path.file_name() else {
+            return Ok(entry_from_meta(String::new(), &self.dir.dir_metadata()?));
+        };
+        let parent = self.open_resolved_directory(path.parent().ok_or(DirError::Forbidden)?)?;
+        let meta = parent.symlink_metadata(name)?;
+        if !meta.is_file() && !meta.is_dir() {
+            return Err(DirError::NotFound);
+        }
+        Ok(entry_from_meta(name.to_string_lossy().into_owned(), &meta))
+    }
+
     /// Opens an existing regular file for reading.
     pub fn open_read(&self, rel: &str) -> Result<(File, Metadata), DirError> {
         let resolved = self.resolve_existing(rel)?;

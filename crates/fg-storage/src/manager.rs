@@ -192,16 +192,34 @@ impl StorageManager {
     }
 
     #[cfg(unix)]
+    pub(crate) fn stat_local(&self, key: &str, path: &str) -> Result<(FileEntry, bool), FsError> {
+        use crate::fs::{guess_mime, local::map_dir_error};
+
+        let config = self.snapshot();
+        let mount = enabled_local_mount(&config, key)?;
+        let root =
+            fg_files::ConfinedRoot::open(&mount.path).map_err(|err| map_dir_error(err, key))?;
+        let info = root
+            .stat_no_follow(path)
+            .map_err(|err| map_dir_error(err, path))?;
+        let mime = (!info.is_dir).then(|| guess_mime(&info.name));
+        let entry = FileEntry {
+            name: info.name,
+            path: path.to_owned(),
+            is_dir: info.is_dir,
+            size: info.size,
+            modified: info.modified,
+            mime,
+        };
+        Ok((entry, mount.read_only))
+    }
+
+    #[cfg(unix)]
     pub(crate) fn create_local_directory(&self, key: &str, path: &str) -> Result<(), FsError> {
         use crate::fs::local::map_dir_error;
 
         let config = self.snapshot();
-        let mount = enabled_mount(&config, key)?;
-        if mount.kind != MountKind::Local {
-            return Err(FsError::Unsupported(
-                "remote storage mounts are unavailable in this runtime".into(),
-            ));
-        }
+        let mount = enabled_local_mount(&config, key)?;
         if mount.read_only {
             return Err(FsError::ReadOnly);
         }
@@ -390,6 +408,17 @@ fn enabled_mount<'a>(config: &'a FileConfig, key: &str) -> Result<&'a Mount, FsE
         .ok_or_else(|| FsError::NotFound(format!("mount {key:?}")))?;
     if !mount.enable {
         return Err(FsError::Disabled(key.to_owned()));
+    }
+    Ok(mount)
+}
+
+#[cfg(unix)]
+fn enabled_local_mount<'a>(config: &'a FileConfig, key: &str) -> Result<&'a Mount, FsError> {
+    let mount = enabled_mount(config, key)?;
+    if mount.kind != MountKind::Local {
+        return Err(FsError::Unsupported(
+            "remote storage mounts are unavailable in this runtime".into(),
+        ));
     }
     Ok(mount)
 }
