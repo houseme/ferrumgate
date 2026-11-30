@@ -74,6 +74,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let stage_budget = Arc::new(Semaphore::new(1));
         let enable = manager.clone();
         let enable_budget = stage_budget.clone();
+        let remark = manager.clone();
+        let remark_budget = stage_budget.clone();
         let metadata = manager.clone();
         let stat_budget = budget.clone();
         let mount_test = manager.clone();
@@ -96,8 +98,22 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 "Stage activation of a local storage mount",
                 1024,
                 move |Path(key): Path<String>, ApiJson(request): ApiJson<EnableBody>| async move {
-                    managed_stage_local_mount_enable(enable, enable_budget, key, request.enable)
-                        .await
+                    managed_edit_local_mount(enable, enable_budget, key, move |manager, key| {
+                        manager.stage_local_mount_enable(key, request.enable)
+                    })
+                    .await
+                },
+            )
+            .upload_route(
+                Method::PUT,
+                "/api/storage/mounts/{key}/remark",
+                "Stage the remark of a local storage mount",
+                4096,
+                move |Path(key): Path<String>, ApiJson(request): ApiJson<LocalMountRemark>| async move {
+                    managed_edit_local_mount(remark, remark_budget, key, move |manager, key| {
+                        manager.stage_local_mount_remark(key, &request.remark)
+                    })
+                    .await
                 },
             )
             .route(
@@ -197,6 +213,13 @@ struct LocalMountDraft {
 }
 
 #[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalMountRemark {
+    remark: String,
+}
+
+#[cfg(unix)]
 async fn managed_stage_local_mount(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
@@ -249,11 +272,11 @@ async fn managed_stage_local_mount(
 }
 
 #[cfg(unix)]
-async fn managed_stage_local_mount_enable(
+async fn managed_edit_local_mount(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
     key: String,
-    enable: bool,
+    edit: impl FnOnce(&StorageManager, &str) -> Result<bool, fg_admin::ApiError> + Send + 'static,
 ) -> Result<Response, fg_admin::ApiError> {
     use fg_admin::ApiError;
 
@@ -268,13 +291,13 @@ async fn managed_stage_local_mount_enable(
     })?;
     let changed = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        manager.stage_local_mount_enable(&key, enable)
+        edit(&manager, &key)
     })
     .await
     .map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "could not stage local mount activation",
+            "could not stage local mount edit",
         )
     })??;
     let mut response = Json(json!({"ok": true})).into_response();

@@ -277,26 +277,7 @@ impl StorageManager {
         enable: bool,
     ) -> Result<bool, ApiError> {
         self.edit_saved_mounts(|entries, candidate| {
-            let mut matches = candidate
-                .mounts
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, mount)| mount.key == key);
-            let (index, mount) = matches
-                .next()
-                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "storage mount not found"))?;
-            if matches.next().is_some() {
-                return Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "mount key is ambiguous",
-                ));
-            }
-            if mount.kind != MountKind::Local {
-                return Err(ApiError::new(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "only local storage mounts can be staged",
-                ));
-            }
+            let (index, mount) = local_saved_mount(&mut candidate.mounts, key)?;
             if enable {
                 // Apply the same root and protected-path checks as the runtime.
                 fg_files::ConfinedRoot::open(&mount.path).map_err(|_| {
@@ -315,6 +296,35 @@ impl StorageManager {
                 .and_then(Value::as_object_mut)
                 .ok_or_else(invalid_saved_config)?
                 .insert("enable".to_owned(), Value::Bool(enable));
+            Ok((true, true))
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn stage_local_mount_remark(
+        &self,
+        key: &str,
+        remark: &str,
+    ) -> Result<bool, ApiError> {
+        let trimmed = remark.trim();
+        if trimmed.len() > crate::limits::MAX_REMARK_LEN || remark.chars().any(char::is_control) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid mount remark",
+            ));
+        }
+
+        self.edit_saved_mounts(|entries, candidate| {
+            let (index, mount) = local_saved_mount(&mut candidate.mounts, key)?;
+            if mount.remark == trimmed {
+                return Ok((false, false));
+            }
+            mount.remark = trimmed.to_owned();
+            entries
+                .get_mut(index)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid_saved_config)?
+                .insert("remark".to_owned(), Value::String(mount.remark.clone()));
             Ok((true, true))
         })
     }
@@ -562,6 +572,33 @@ impl StorageManager {
 #[cfg(unix)]
 fn invalid_saved_config() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid storage configuration")
+}
+
+#[cfg(unix)]
+fn local_saved_mount<'a>(
+    mounts: &'a mut [Mount],
+    key: &str,
+) -> Result<(usize, &'a mut Mount), ApiError> {
+    let mut matches = mounts
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, mount)| mount.key == key);
+    let (index, mount) = matches
+        .next()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "storage mount not found"))?;
+    if matches.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "mount key is ambiguous",
+        ));
+    }
+    if mount.kind != MountKind::Local {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "only local storage mounts can be staged",
+        ));
+    }
+    Ok((index, mount))
 }
 
 fn enabled_mount<'a>(config: &'a FileConfig, key: &str) -> Result<&'a Mount, FsError> {

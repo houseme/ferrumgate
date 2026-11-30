@@ -653,6 +653,116 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let final_config = store.load_raw("storage")?.context("staged disable")?;
     assert_eq!(serde_json::from_slice::<Value>(&final_config)?, expected);
     assert_eq!(store.versions("storage")?.len(), versions + 3);
+
+    const LOCAL_REMARK: &str = "/api/storage/mounts/local/remark";
+    const REMARK: &str = r#"{"remark":"  Backup clients  "}"#;
+    for (path, token, payload, status) in [
+        (LOCAL_REMARK, None, REMARK, StatusCode::UNAUTHORIZED),
+        (
+            LOCAL_REMARK,
+            Some(reader.as_str()),
+            REMARK,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/storage/mounts/dav/remark",
+            Some(writer.as_str()),
+            REMARK,
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            "/api/storage/mounts/missing/remark",
+            Some(writer.as_str()),
+            REMARK,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            LOCAL_REMARK,
+            Some(writer.as_str()),
+            r#"{"remark":"new","enable":false}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            LOCAL_REMARK,
+            Some(writer.as_str()),
+            r#"{"remark":"new\nline"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            request(admin, Method::PUT, path, token, None, Some(payload))
+                .await?
+                .0,
+            status
+        );
+    }
+    let too_many_bytes = json!({"remark":"界".repeat(171)}).to_string();
+    assert_eq!(
+        request(
+            admin,
+            Method::PUT,
+            LOCAL_REMARK,
+            Some(&writer),
+            None,
+            Some(&too_many_bytes)
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(final_config.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 3);
+
+    let (status, headers, body) = request(
+        admin,
+        Method::PUT,
+        LOCAL_REMARK,
+        Some(&writer),
+        None,
+        Some(REMARK),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    let with_remark = store.load_raw("storage")?.context("staged remark")?;
+    expected["mounts"][0]["remark"] = json!("Backup clients");
+    assert_eq!(serde_json::from_slice::<Value>(&with_remark)?, expected);
+    let (status, headers, _) = request(
+        admin,
+        Method::PUT,
+        LOCAL_REMARK,
+        Some(&writer),
+        None,
+        Some(REMARK),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(with_remark.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 4);
+
+    let (status, _, _) = request(
+        admin,
+        Method::PUT,
+        "/api/storage/mounts/draft/remark",
+        Some(&writer),
+        None,
+        Some(r#"{"remark":"  "}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    expected["mounts"][existing.len()]["remark"] = json!("");
+    let cleared = store.load_raw("storage")?.context("cleared remark")?;
+    assert_eq!(serde_json::from_slice::<Value>(&cleared)?, expected);
+    assert_eq!(store.versions("storage")?.len(), versions + 5);
+
     let (_, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
     assert_eq!(serde_json::from_slice::<Value>(&data)?, inventory);
 
@@ -664,7 +774,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         .context("reloaded draft")?;
     assert_eq!(draft.name, "Local draft");
     assert_eq!(draft.group, "New");
-    assert_eq!(draft.remark, "Staged");
+    assert!(draft.remark.is_empty());
     assert_eq!(draft.path, many);
     assert!(draft.enable);
     assert!(draft.read_only);
@@ -674,6 +784,14 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
             .get_mount("writable")
             .context("reloaded writable mount")?
             .enable
+    );
+    assert_eq!(
+        reloaded
+            .manager()
+            .get_mount("local")
+            .context("reloaded local mount")?
+            .remark,
+        "Backup clients"
     );
     Ok(())
 }
