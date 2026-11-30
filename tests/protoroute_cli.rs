@@ -2,6 +2,7 @@
 
 use std::{
     net::SocketAddr,
+    path::Path,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -9,8 +10,8 @@ use std::{
 use anyhow::{Context, Result};
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
-use hyper::{Request, StatusCode, body::Bytes, header};
+use http_body_util::{BodyExt, Full};
+use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -23,73 +24,59 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/protoroute/rules";
+const RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdef/enable";
+const FIREWALL_RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdee/enable";
 
 async fn read_rules(address: SocketAddr, token: Option<&str>) -> Result<(StatusCode, Value)> {
+    let (status, _, body) = api_request(address, Method::GET, RULES, token, "").await?;
+    Ok((status, body))
+}
+
+async fn api_request(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> Result<(StatusCode, bool, Value)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection);
-        let mut request = Request::get(RULES)
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
             .header(header::HOST, address.to_string())
-            .header(header::CONNECTION, "close");
+            .header(header::CONNECTION, "close")
+            .header(header::CONTENT_TYPE, "application/json");
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
         let response = sender
-            .send_request(request.body(Empty::<Bytes>::new())?)
+            .send_request(request.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))?)
             .await?;
         let status = response.status();
+        let restart = response
+            .headers()
+            .get("x-ferrumgate-activation")
+            .is_some_and(|value| value == "restart");
         let bytes = response.into_body().collect().await?.to_bytes();
-        Ok((status, serde_json::from_slice(&bytes)?))
+        Ok((status, restart, serde_json::from_slice(&bytes)?))
     })
     .await?
 }
 
-#[tokio::test]
-async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let store = ConfigStore::open(directory.path())?;
-    store.save(
-        "account",
-        &json!({
-            "username": "operator",
-            "passwordHash": bcrypt::hash("Fixture-protoroute$123", 4)?,
-            "sessionSecret": "fixture-session-secret-for-protoroute"
-        }),
-    )?;
-    let backend = TcpListener::bind("127.0.0.1:0").await?;
-    let reserved = TcpListener::bind("127.0.0.1:0").await?;
-    let relay = reserved.local_addr()?;
-    store.save(
-        "protoroute",
-        &json!({"rules": [{
-            "key": "012345abcdef", "name": "fixture rule", "enable": true,
-            "protocols": ["tcp4"], "listenAddress": "127.0.0.1",
-            "listenPorts": relay.port().to_string(),
-            "routes": [{
-                "name": "fixture HTTP route", "protocol": "http", "domains": ["app.test"],
-                "targetAddresses": ["127.0.0.1"], "targetPort": backend.local_addr()?.port()
-            }]
-        }]}),
-    )?;
-    let manager = TokenManager::open(store, ["protoroute".into()], Instant::now())?;
-    let (_, token) = manager.create(
-        TokenInput {
-            name: "routing-reader".into(),
-            scopes: vec!["protoroute:read".into()],
-            disabled: false,
-            expires_at: None,
-            group: None,
-        },
-        OffsetDateTime::now_utc(),
-    )?;
-    drop(manager);
-    drop(reserved);
-
+async fn start_fgate(
+    directory: &Path,
+) -> Result<(
+    tokio::process::Child,
+    SocketAddr,
+    tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
+)> {
     let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["run", "-c"])
-        .arg(directory.path())
+        .arg(directory)
         .args(["--admin-listen", "127.0.0.1:0"])
         .env_remove("FERRUMGATE_APPLY_DIR")
         .env_remove("FERRUMGATE_LOG_LEVEL")
@@ -116,6 +103,63 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
         anyhow::bail!("management listener did not start")
     })
     .await??;
+    Ok((fgate, admin, output))
+}
+
+#[tokio::test]
+async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-protoroute$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-protoroute"
+        }),
+    )?;
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let relay = reserved.local_addr()?;
+    let configured = json!({"rules": [{
+        "key": "012345abcdef", "name": "fixture rule", "enable": true,
+        "protocols": ["tcp4"], "listenAddress": "127.0.0.1",
+        "listenPorts": relay.port().to_string(),
+        "routes": [{
+            "name": "fixture HTTP route", "protocol": "http", "domains": ["app.test"],
+            "targetAddresses": ["127.0.0.1"], "targetPort": backend.local_addr()?.port()
+        }]
+    }, {
+        "key": "012345abcdee", "name": "inactive firewall fixture", "enable": false,
+        "autoFirewall": true, "protocols": ["tcp4"], "listenAddress": "127.0.0.1",
+        "listenPorts": relay.port().to_string()
+    }]});
+    store.save("protoroute", &configured)?;
+    let manager = TokenManager::open(store.clone(), ["protoroute".into()], Instant::now())?;
+    let (_, token) = manager.create(
+        TokenInput {
+            name: "routing-reader".into(),
+            scopes: vec!["protoroute:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let (_, writer) = manager.create(
+        TokenInput {
+            name: "routing-writer".into(),
+            scopes: vec!["protoroute:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(manager);
+    drop(reserved);
+
+    let (mut fgate, admin, _output) = start_fgate(directory.path()).await?;
     assert_eq!(read_rules(admin, None).await?.0, StatusCode::UNAUTHORIZED);
     timeout(DEADLINE, async {
         loop {
@@ -143,6 +187,78 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
     let (_, rules) = read_rules(admin, Some(&token)).await?;
     assert_eq!(rules[0]["routeHits"][0], 1);
 
+    for (path, actor, body, expected) in [
+        (
+            RULE_ENABLE,
+            None,
+            r#"{"enable":false}"#,
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            RULE_ENABLE,
+            Some(token.as_str()),
+            r#"{"enable":false}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            RULE_ENABLE,
+            Some(writer.as_str()),
+            r#"{"enable":false,"listenPorts":"1"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            FIREWALL_RULE_ENABLE,
+            Some(writer.as_str()),
+            r#"{"enable":true}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, restart, _) = api_request(admin, Method::PUT, path, actor, body).await?;
+        assert_eq!(status, expected);
+        assert!(!restart);
+    }
+    let read_saved = || -> Result<Value> {
+        let raw = store
+            .load_raw("protoroute")?
+            .context("saved protocol routing config")?;
+        Ok(serde_json::from_slice(&raw)?)
+    };
+    assert_eq!(read_saved()?, configured);
+    assert!(store.versions("protoroute")?.is_empty());
+    let (status, restart, response) = api_request(
+        admin,
+        Method::PUT,
+        RULE_ENABLE,
+        Some(&writer),
+        r#"{"enable":false}"#,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(restart);
+    assert_eq!(response["ok"], true);
+    let mut staged = configured.clone();
+    staged["rules"][0]["enable"] = Value::Bool(false);
+    assert_eq!(read_saved()?, staged);
+    let versions = store.versions("protoroute")?;
+    assert_eq!(versions.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&store.read_version("protoroute", &versions[0].id)?)?,
+        configured
+    );
+    let (_, restart, _) = api_request(
+        admin,
+        Method::PUT,
+        RULE_ENABLE,
+        Some(&writer),
+        r#"{"enable":false}"#,
+    )
+    .await?;
+    assert!(!restart);
+    assert_eq!(store.versions("protoroute")?.len(), 1);
+    let (_, active) = read_rules(admin, Some(&token)).await?;
+    assert_eq!(active[0]["enable"], true);
+    assert_eq!(active[0]["listening"], true);
+
     let pid = fgate.id().context("fgate pid")?.to_string();
     assert!(
         Command::new("kill")
@@ -159,6 +275,12 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
             .success()
     );
     assert_eq!(timeout(DEADLINE, client.read(&mut [0u8; 1])).await??, 0);
+    assert!(TcpStream::connect(relay).await.is_err());
+    let (_restarted, restarted_admin, _output) = start_fgate(directory.path()).await?;
+    let (status, active) = read_rules(restarted_admin, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(active[0]["enable"], false);
+    assert_eq!(active[0]["listening"], false);
     assert!(TcpStream::connect(relay).await.is_err());
     Ok(())
 }

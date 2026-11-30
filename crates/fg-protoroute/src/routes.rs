@@ -289,8 +289,8 @@ fn created_json<T: Serialize>(value: &T) -> Response {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct EnableBody {
-    enable: bool,
+pub struct EnableBody {
+    pub enable: bool,
 }
 
 #[derive(Deserialize)]

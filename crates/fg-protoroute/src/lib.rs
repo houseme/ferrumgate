@@ -16,7 +16,7 @@ pub mod validate;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use axum::Router;
 use fg_config::{ConfigStore, Loaded};
 use fg_core::metrics::Sample;
@@ -82,14 +82,6 @@ impl Module {
             return Ok(None);
         };
         let config = validate::normalize_managed(config)?;
-        ensure!(
-            !config.settings.enable
-                || !config
-                    .rules
-                    .iter()
-                    .any(|rule| rule.enable && rule.auto_firewall),
-            "protocol routing autoFirewall requires the firewall runtime"
-        );
         Ok(Some(Self {
             store,
             manager: Arc::new(Manager::new(config, Deps::default())),
@@ -100,6 +92,11 @@ impl Module {
     /// Handle to the runtime manager for status, hot-reloads, and tests.
     pub fn manager(&self) -> Arc<Manager> {
         Arc::clone(&self.manager)
+    }
+
+    /// The desired configuration store for staged directory-mode changes.
+    pub fn config_store(&self) -> &Arc<ConfigStore> {
+        &self.store
     }
 
     /// Management API router mounting `/api/protoroute/*`.
