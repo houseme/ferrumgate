@@ -259,6 +259,7 @@ impl Module {
         });
 
         let state = Arc::new(RoutesState {
+            store,
             settings: settings_lock,
             shared_users,
             runtime: Arc::clone(&runtime),

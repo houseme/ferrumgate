@@ -20,6 +20,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use fg_config::ConfigStore;
 use fg_files::FileUsersStore;
 use serde_json::json;
 use tokio::sync::RwLock;
@@ -36,6 +37,7 @@ pub type PersistFn = Arc<dyn Fn(&Settings) -> anyhow::Result<()> + Send + Sync>;
 
 /// Shared state for SMB management routes.
 pub struct RoutesState {
+    pub store: Arc<ConfigStore>,
     pub settings: Arc<RwLock<Settings>>,
     pub shared_users: Arc<FileUsersStore>,
     pub runtime: Arc<SmbRuntime>,
@@ -98,12 +100,6 @@ async fn get_settings(state: Arc<RoutesState>) -> Response {
         obj.insert("skippedSharedUsers".to_string(), json!(resolved.warnings));
     }
     Json(val).into_response()
-}
-
-/// Returns masked settings without filesystem operations.
-pub async fn managed_settings(state: Arc<RoutesState>) -> Response {
-    let settings = state.settings.read().await;
-    Json(validate::mask_settings(&settings)).into_response()
 }
 
 /// Returns the supervisor state with a safe failure summary.

@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -107,6 +107,16 @@ async fn api(
     path: &str,
     authorization: Option<&str>,
 ) -> Result<(StatusCode, Bytes)> {
+    api_with_body(address, method, path, authorization, None).await
+}
+
+async fn api_with_body(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    authorization: Option<&str>,
+    body: Option<&str>,
+) -> Result<(StatusCode, Bytes)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -120,15 +130,53 @@ async fn api(
         if let Some(value) = authorization {
             request = request.header(header::AUTHORIZATION, value);
         }
-        let response = sender
-            .send_request(request.body(Empty::<Bytes>::new())?)
-            .await?;
+        if body.is_some() {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+        }
+        let body = Full::new(Bytes::copy_from_slice(body.unwrap_or_default().as_bytes()));
+        let response = sender.send_request(request.body(body)?).await?;
         Ok((
             response.status(),
             response.into_body().collect().await?.to_bytes(),
         ))
     })
     .await?
+}
+
+async fn start_fgate(
+    config: &Path,
+) -> Result<(
+    tokio::process::Child,
+    tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
+    SocketAddr,
+)> {
+    let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(config)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_DEMO")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stderr = BufReader::new(fgate.stderr.take().context("fgate stderr")?).lines();
+    let admin = timeout(DEADLINE, async {
+        while let Some(line) = stderr.next_line().await? {
+            if line.contains("management ready") {
+                return line
+                    .split_whitespace()
+                    .find_map(|entry| entry.strip_prefix("listen="))
+                    .context("management address")?
+                    .parse::<SocketAddr>()
+                    .map_err(anyhow::Error::from);
+            }
+        }
+        anyhow::bail!("fgate did not start management")
+    })
+    .await??;
+    Ok((fgate, stderr, admin))
 }
 
 #[tokio::test]
@@ -176,32 +224,7 @@ async fn directory_smb_supervises_a_trusted_loopback_fixture_and_masks_settings(
     drop(tokens);
     drop(reserved);
 
-    let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
-        .args(["run", "-c"])
-        .arg(&config)
-        .args(["--admin-listen", "127.0.0.1:0"])
-        .env_remove("FERRUMGATE_APPLY_DIR")
-        .env_remove("FERRUMGATE_LOG_LEVEL")
-        .env_remove("FERRUMGATE_DEMO")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stderr = BufReader::new(fgate.stderr.take().context("fgate stderr")?).lines();
-    let admin = timeout(DEADLINE, async {
-        while let Some(line) = stderr.next_line().await? {
-            if line.contains("management ready") {
-                return line
-                    .split_whitespace()
-                    .find_map(|entry| entry.strip_prefix("listen="))
-                    .context("management address")?
-                    .parse::<SocketAddr>()
-                    .map_err(anyhow::Error::from);
-            }
-        }
-        anyhow::bail!("fgate did not start management")
-    })
-    .await??;
+    let (mut fgate, _stderr, admin) = start_fgate(&config).await?;
 
     let bearer = format!("Bearer {token}");
     let path = "/api/smb/settings";
@@ -250,5 +273,128 @@ async fn directory_smb_supervises_a_trusted_loopback_fixture_and_masks_settings(
     );
     assert!(timeout(DEADLINE, fgate.wait()).await??.success());
     assert!(TcpStream::connect(smb).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn smb_local_user_remark_stages_only_display_metadata() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let share = temporary.path().join("share");
+    fs::create_dir(&share)?;
+    let config = temporary.path().join("config");
+    let store = ConfigStore::open(&config)?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-smb-remark$123", 4)?,
+            "sessionSecret": "fixture-session-for-smb-remark-tests"
+        }),
+    )?;
+    let before: fg_smb::Settings = serde_json::from_value(json!({
+        "enable": false,
+        "requireEncryption": true,
+        "smbdPath": temporary.path().join("operator-smbd"),
+        "users": [{
+            "name": "local",
+            "password": FIXTURE_PASSWORD,
+            "mounts": [{"name": "files", "path": share, "readOnly": true}],
+            "remark": "before"
+        }]
+    }))?;
+    store.save("smb", &before)?;
+
+    let tokens = TokenManager::open(store.clone(), ["smb".into()], Instant::now())?;
+    let auth = |scope: &str| -> Result<String> {
+        let (_, token) = tokens.create(
+            TokenInput {
+                name: format!("smb-{scope}"),
+                scopes: vec![scope.into()],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            OffsetDateTime::now_utc(),
+        )?;
+        Ok(format!("Bearer {token}"))
+    };
+    let read = auth("smb:read")?;
+    let write = auth("smb:write")?;
+    drop(tokens);
+    let (mut fgate, _stderr, address) = start_fgate(&config).await?;
+    let remark_path = "/api/smb/users/LOCAL/remark";
+    let update = r#"{"remark":"  Display only  "}"#;
+    assert_eq!(
+        api_with_body(address, Method::PUT, remark_path, Some(&read), Some(update))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    for body in [
+        r#"{"remark":"bad","password":"not-an-editable-field"}"#,
+        r#"{"remark":"line\ncontrol"}"#,
+    ] {
+        assert_eq!(
+            api_with_body(address, Method::PUT, remark_path, Some(&write), Some(body))
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        api_with_body(
+            address,
+            Method::PUT,
+            "/api/smb/users/missing/remark",
+            Some(&write),
+            Some(update),
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    let (code, data) = api_with_body(
+        address,
+        Method::PUT,
+        remark_path,
+        Some(&write),
+        Some(update),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&data).contains(FIXTURE_PASSWORD));
+    let written: Value = serde_json::from_slice(&data)?;
+    assert_eq!(written["users"][0]["remark"], "Display only");
+    assert_eq!(written["users"][0]["password"], "********");
+
+    let (code, data) = api(address, Method::GET, "/api/smb/settings", Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&data)?, written);
+    let mut expected = before;
+    expected.users[0].remark = "Display only".into();
+    assert_eq!(store.load("smb")?, fg_config::Loaded::Found(expected));
+    let versions = store.versions("smb")?;
+    assert_eq!(versions.len(), 1);
+
+    assert_eq!(
+        api_with_body(
+            address,
+            Method::PUT,
+            remark_path,
+            Some(&write),
+            Some(update)
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(store.versions("smb")?.len(), versions.len());
+    let (code, data) = api(address, Method::GET, "/api/smb/status", Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&data)?["running"], false);
+    assert!(!config.join("smb/smb.conf").exists());
+
+    fgate.kill().await?;
     Ok(())
 }
