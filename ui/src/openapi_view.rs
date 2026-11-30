@@ -1,0 +1,486 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use leptos::prelude::*;
+use serde::{Deserialize, de::IgnoredAny};
+use serde_json::Value;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api::{self, Error},
+    list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
+};
+
+const DOCUMENT_PATH: &str = "api/openapi.json";
+
+#[derive(Deserialize)]
+struct Document {
+    openapi: String,
+    paths: BTreeMap<String, PathItem>,
+}
+
+#[derive(Deserialize)]
+struct PathItem {
+    get: Option<Operation>,
+    head: Option<Operation>,
+    post: Option<Operation>,
+    put: Option<Operation>,
+    patch: Option<Operation>,
+    delete: Option<Operation>,
+    options: Option<Operation>,
+    trace: Option<Operation>,
+}
+
+impl PathItem {
+    fn operations(self) -> impl Iterator<Item = (&'static str, Operation)> {
+        [
+            ("GET", self.get),
+            ("HEAD", self.head),
+            ("POST", self.post),
+            ("PUT", self.put),
+            ("PATCH", self.patch),
+            ("DELETE", self.delete),
+            ("OPTIONS", self.options),
+            ("TRACE", self.trace),
+        ]
+        .into_iter()
+        .filter_map(|(method, operation)| operation.map(|operation| (method, operation)))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Operation {
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    parameters: Vec<Parameter>,
+    request_body: Option<RequestBody>,
+    #[serde(default)]
+    responses: BTreeMap<String, Response>,
+    #[serde(rename = "x-required-scope")]
+    scope: Option<String>,
+    #[serde(rename = "x-token-allowed")]
+    token_allowed: Option<bool>,
+    #[serde(rename = "x-stream", default)]
+    stream: bool,
+    #[serde(rename = "x-upload-max-bytes")]
+    upload_limit: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Parameter {
+    name: String,
+    #[serde(rename = "in")]
+    location: String,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    schema: Value,
+}
+
+#[derive(Deserialize)]
+struct RequestBody {
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    content: BTreeMap<String, RequestMedia>,
+}
+
+#[derive(Deserialize)]
+struct RequestMedia {
+    #[serde(default)]
+    schema: Value,
+}
+
+#[derive(Deserialize)]
+struct Response {
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    content: BTreeMap<String, IgnoredAny>,
+}
+
+struct Entry {
+    method: &'static str,
+    path: String,
+    module: String,
+    operation: Operation,
+}
+
+impl Entry {
+    fn access(&self) -> &str {
+        match self.operation.scope.as_deref() {
+            Some("!denied") => "仅限会话",
+            Some("!public") => "模块凭证",
+            Some("") => "已认证",
+            Some(scope) => scope,
+            None => "未声明",
+        }
+    }
+}
+
+struct Catalogue {
+    entries: Vec<Entry>,
+    modules: BTreeSet<String>,
+}
+
+impl Catalogue {
+    fn from_document(document: Document) -> Result<Self, Error> {
+        if !document.openapi.starts_with("3.") {
+            return Err(Error::BadResponse);
+        }
+        let mut entries = Vec::new();
+        let mut modules = BTreeSet::new();
+        for (path, item) in document.paths {
+            let Some(module) = path
+                .strip_prefix("/api/")
+                .and_then(|rest| rest.split('/').next())
+                .filter(|module| !module.is_empty())
+            else {
+                continue;
+            };
+            for (method, mut operation) in item.operations() {
+                // The generator gives each operation a single module tag.
+                let module = operation
+                    .tags
+                    .drain(..)
+                    .next()
+                    .filter(|tag| !tag.is_empty())
+                    .unwrap_or_else(|| module.to_owned());
+                modules.insert(module.clone());
+                entries.push(Entry {
+                    method,
+                    path: path.clone(),
+                    module,
+                    operation,
+                });
+            }
+        }
+        Ok(Self { entries, modules })
+    }
+
+    fn matching(&self, query: &str, module: &str) -> Vec<usize> {
+        let candidates = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| module.is_empty() || row.module == module)
+            .collect::<Vec<_>>();
+        filter_sorted(
+            &candidates,
+            query,
+            |(_, row)| [row.method, &row.path, &row.operation.summary, &row.module],
+            |_, _| Ordering::Equal,
+        )
+        .into_iter()
+        .map(|(index, _)| *index)
+        .collect()
+    }
+}
+
+type LoadState = RwSignal<Option<Result<Catalogue, Error>>>;
+
+fn load_document(state: LoadState) {
+    state.set(None);
+    spawn_local(async move {
+        let result = api::get(DOCUMENT_PATH)
+            .await
+            .and_then(Catalogue::from_document);
+        let _ = state.try_set(Some(result));
+    });
+}
+
+fn read_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403) => "当前会话无权读取管理 API 文档。",
+        Error::Http(404) => "此实例未提供管理 API 文档。",
+        _ => error.notice(),
+    }
+}
+
+#[component]
+pub fn OpenApiView() -> impl IntoView {
+    let state = LoadState::new(None);
+    let query = RwSignal::new(String::new());
+    let module = RwSignal::new(String::new());
+    let requested = RwSignal::new(1_usize);
+    let matching = Memo::new(move |_| {
+        let module = module.get();
+        let query = query.get();
+        state.with(|value| match value {
+            Some(Ok(catalogue)) => catalogue.matching(&query, &module),
+            _ => Vec::new(),
+        })
+    });
+    load_document(state);
+
+    view! {
+        <section class="overview configuration-view" aria-labelledby="openapi-heading">
+            <div class="overview-heading">
+                <h1 id="openapi-heading">"管理 API 文档"</h1>
+                <button type="button" class="quiet" disabled=move || state.with(Option::is_none)
+                    on:click=move |_| {
+                        if state.with_untracked(Option::is_some) {
+                            requested.set(1);
+                            module.set(String::new());
+                            load_document(state);
+                        }
+                    }>"刷新文档"</button>
+            </div>
+            <section class="module-panel configuration-panel" aria-label="API 目录">
+                <div class="list-toolbar">
+                    <label for="openapi-filter">"筛选操作"</label>
+                    <input id="openapi-filter" type="search" maxlength="128"
+                        on:input=move |event| {
+                            query.set(event_target_value(&event));
+                            requested.set(1);
+                        }/>
+                    <label for="openapi-module">"模块"</label>
+                    <select id="openapi-module" prop:value=move || module.get()
+                        disabled=move || state.with(|value| !matches!(value, Some(Ok(_))))
+                        on:change=move |event| {
+                            let select = event_target::<web_sys::HtmlSelectElement>(&event);
+                            module.set(select.value());
+                            requested.set(1);
+                        }>
+                        <option value="">"全部模块"</option>
+                        {move || state.with(|value| match value {
+                            Some(Ok(catalogue)) => catalogue.modules.iter().map(|name| {
+                                let name = name.clone();
+                                let value = name.clone();
+                                view! { <option value=value>{name}</option> }
+                            }).collect_view(),
+                            _ => Vec::new(),
+                        })}
+                    </select>
+                </div>
+                {move || matching.with(|matched| state.with(|value| match value {
+                    None => status("正在读取管理 API 文档…").into_any(),
+                    Some(Err(error)) => status(read_notice(error)).into_any(),
+                    Some(Ok(catalogue)) if catalogue.entries.is_empty() => status("当前文档没有管理 API 操作。").into_any(),
+                    Some(Ok(_)) if matched.is_empty() => status("没有匹配的 API 操作。").into_any(),
+                    Some(Ok(catalogue)) => catalogue_table(catalogue, matched, requested, state),
+                }))}
+            </section>
+        </section>
+    }
+}
+
+fn status(message: &'static str) -> impl IntoView {
+    view! { <p class="list-empty" role="status">{message}</p> }
+}
+
+fn catalogue_table(
+    catalogue: &Catalogue,
+    matching: &[usize],
+    requested: RwSignal<usize>,
+    state: LoadState,
+) -> AnyView {
+    let page = paginate(matching, requested.get(), DEFAULT_PAGE_SIZE);
+    let (number, count) = (page.number, page.count);
+    let summary = format!("第 {number} / {count} 页，共 {} 项", matching.len());
+    let rows = page
+        .rows
+        .iter()
+        .map(|&index| operation_row(&catalogue.entries[index], index, state))
+        .collect_view();
+    view! {
+        <div class="table-scroll">
+            <table aria-label="管理 API 操作">
+                <thead><tr>
+                    <th scope="col">"方法"</th><th scope="col">"接口路径"</th>
+                    <th scope="col">"模块"</th><th scope="col">"摘要"</th>
+                    <th scope="col">"权限要求"</th><th scope="col">"详情"</th>
+                </tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+        <nav aria-label="API 文档分页" class="list-pagination">
+            <span role="status">{summary}</span>
+            <button type="button" class="quiet" disabled={number <= 1}
+                on:click=move |_| requested.set(number.saturating_sub(1))>"上一页"</button>
+            <button type="button" class="quiet" disabled={number >= count}
+                on:click=move |_| requested.set(number.saturating_add(1))>"下一页"</button>
+        </nav>
+    }
+    .into_any()
+}
+
+fn operation_row(entry: &Entry, index: usize, state: LoadState) -> impl IntoView + use<> {
+    let method = entry.method;
+    let path = entry.path.clone();
+    let module = entry.module.clone();
+    let summary = entry.operation.summary.clone();
+    let access = entry.access().to_owned();
+    let open = RwSignal::new(false);
+    view! {
+        <tr>
+            <td>{method}</td><th scope="row"><code>{path}</code></th><td>{module}</td>
+            <td>{summary}</td><td>{access}</td>
+            <td><details on:toggle=move |event| {
+                let element = event_target::<web_sys::Element>(&event);
+                let _ = open.try_set(element.has_attribute("open"));
+            }>
+                <summary>"查看操作"</summary>
+                {move || open.get().then(|| state.with_untracked(|value| match value {
+                    Some(Ok(catalogue)) => catalogue.entries.get(index).map(|entry| details(&entry.operation)),
+                    _ => None,
+                })).flatten()}
+            </details></td>
+        </tr>
+    }
+}
+
+fn details(operation: &Operation) -> impl IntoView + use<> {
+    let token = match operation.token_allowed {
+        Some(true) => "接口支持令牌认证。",
+        Some(false) => "接口不接受令牌。",
+        None => "未声明令牌认证支持。",
+    };
+    let stream = operation.stream.then_some("流式接口。");
+    let upload = operation
+        .upload_limit
+        .map(|limit| format!("上传上限 {limit} 字节。"));
+    let parameters = operation
+        .parameters
+        .iter()
+        .filter_map(|parameter| {
+            let location = match parameter.location.as_str() {
+                "path" => "路径",
+                "query" => "查询",
+                _ => return None,
+            };
+            let value_type = schema_type(&parameter.schema);
+            let label = format!(
+                "{} · {location} · {value_type} · {}",
+                parameter.name,
+                requirement(parameter.required)
+            );
+            Some(view! { <li>{label}</li> })
+        })
+        .collect_view();
+    let request = operation.request_body.as_ref().map(render_body);
+    let responses = operation
+        .responses
+        .iter()
+        .map(|(code, response)| {
+            let label = format!("{code} {}", response.description);
+            let media = response
+                .content
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" / ");
+            view! { <li>{label} {(!media.is_empty()).then(|| format!(" · {media}"))}</li> }
+        })
+        .collect_view();
+    view! {
+        <p>{token} {stream} {upload}</p>
+        {(!parameters.is_empty()).then(|| view! { <p>"参数"</p><ul>{parameters}</ul> })}
+        {request}
+        {(!responses.is_empty()).then(|| view! { <p>"响应"</p><ul>{responses}</ul> })}
+    }
+}
+
+fn render_body(body: &RequestBody) -> impl IntoView + use<> {
+    let content = body
+        .content
+        .iter()
+        .map(|(media, request)| {
+            let label = format!("{media} · {}", schema_type(&request.schema));
+            let fields = request.schema["properties"].as_object().map(|fields| {
+                let required = request.schema["required"].as_array();
+                let rows = fields
+                    .iter()
+                    .map(|(name, schema)| {
+                        let required = required
+                            .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some(name)));
+                        let label = format!(
+                            "{name} · {} · {}",
+                            schema_type(schema),
+                            requirement(required)
+                        );
+                        view! { <li>{label}</li> }
+                    })
+                    .collect_view();
+                view! { <ul>{rows}</ul> }
+            });
+            view! { <li>{label}{fields}</li> }
+        })
+        .collect_view();
+    let required = requirement(body.required);
+    view! { <p>"请求体 · " {required}</p><ul>{content}</ul> }
+}
+
+fn schema_type(schema: &Value) -> &str {
+    schema["type"].as_str().unwrap_or("类型未声明")
+}
+
+fn requirement(required: bool) -> &'static str {
+    if required { "必填" } else { "可选" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_generated_operations_and_distinguishes_access_modes() {
+        let document = serde_json::from_str(
+            r#"{
+                "openapi":"3.0.3",
+                "components":{"securitySchemes":{"sessionCookie":{"name":"unused"}}},
+                "paths":{
+                    "/api/openapi.json":{"get":{"tags":["system"],"summary":"Read schema",
+                        "x-required-scope":"","x-token-allowed":true}},
+                    "/api/system/logs/export":{"get":{"tags":["system"],"summary":"Export logs",
+                        "x-required-scope":"!denied","x-token-allowed":false,"x-stream":true,
+                        "responses":{"200":{"description":"Success","content":{"text/plain":{}}}}},
+                        "parameters":[],"x-example":{"summary":"Ignored"}},
+                    "/api/example/public/status":{"get":{"summary":"Module status","tags":["example"],
+                        "x-required-scope":"!public","x-token-allowed":false}},
+                    "/api/example/{key}":{"put":{"summary":"Replace fixture","tags":["example"],
+                        "x-required-scope":"example:write","x-token-allowed":true,"x-upload-max-bytes":4096,
+                        "parameters":[{"name":"key","in":"path","required":true,"schema":{"type":"string"}}],
+                        "requestBody":{"required":true,"content":{"application/json":{"schema":{
+                            "type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}},
+                    "/foreign":{"get":{"summary":"Ignored"}}
+                }
+            }"#,
+        )
+        .unwrap();
+        let catalogue = Catalogue::from_document(document).unwrap();
+        assert_eq!(catalogue.entries.len(), 4);
+        assert_eq!(
+            catalogue.modules.iter().collect::<Vec<_>>(),
+            ["example", "system"]
+        );
+        assert_eq!(catalogue.matching("EXPORT", ""), vec![3]);
+        assert_eq!(catalogue.matching("/API/", "example"), vec![0, 1]);
+        assert!(catalogue.matching("ignored", "").is_empty());
+        let entries = &catalogue.entries;
+        assert_eq!(entries[0].access(), "模块凭证");
+        let put = &entries[1];
+        assert_eq!(put.access(), "example:write");
+        assert_eq!(put.operation.upload_limit, Some(4096));
+        assert_eq!(schema_type(&put.operation.parameters[0].schema), "string");
+        let body = put.operation.request_body.as_ref().unwrap();
+        assert_eq!(
+            schema_type(&body.content["application/json"].schema),
+            "object"
+        );
+        assert_eq!(entries[2].access(), "已认证");
+        assert_eq!(entries[3].access(), "仅限会话");
+        assert!(entries[3].operation.stream);
+        assert_eq!(entries[3].operation.token_allowed, Some(false));
+        assert!(
+            entries[3].operation.responses["200"]
+                .content
+                .contains_key("text/plain")
+        );
+    }
+}

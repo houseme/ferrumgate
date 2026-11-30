@@ -1,13 +1,18 @@
 mod api;
 mod audit_view;
 mod backup_view;
+mod cert_view;
+mod changeset_view;
 mod confirm_view;
 mod cron_view;
 mod ddns_view;
+mod diagnostics_view;
 mod docker_view;
 mod forward_view;
 mod list;
+mod openapi_view;
 mod perf_view;
+mod storage_view;
 mod system_view;
 mod web_view;
 
@@ -23,26 +28,30 @@ enum Route {
     Overview,
     Ddns,
     Web,
+    Certificates,
     Forward,
     Performance,
     Docker,
     Cron,
     System,
     Backup,
+    ApiDocs,
     Audit,
 }
 
 impl Route {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
+        Self::Certificates,
         Self::Forward,
         Self::Performance,
         Self::Docker,
         Self::Cron,
         Self::System,
         Self::Backup,
+        Self::ApiDocs,
         Self::Audit,
     ];
 
@@ -51,12 +60,14 @@ impl Route {
             Self::Overview => "#/overview",
             Self::Ddns => "#/ddns",
             Self::Web => "#/web",
+            Self::Certificates => "#/certificates",
             Self::Forward => "#/forward",
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
             Self::Cron => "#/cron",
             Self::System => "#/system",
             Self::Backup => "#/backup",
+            Self::ApiDocs => "#/api-docs",
             Self::Audit => "#/audit",
         }
     }
@@ -66,12 +77,14 @@ impl Route {
             Self::Overview => "总览",
             Self::Ddns => "动态域名",
             Self::Web => "Web 服务",
+            Self::Certificates => "SSL 证书",
             Self::Forward => "端口转发",
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
             Self::Cron => "计划任务",
             Self::System => "系统",
             Self::Backup => "备份",
+            Self::ApiDocs => "API 文档",
             Self::Audit => "操作审计",
         }
     }
@@ -459,12 +472,14 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Overview | Route::Audit => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Ddns => view! { <ddns_view::DdnsView/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
+            Route::Certificates => view! { <cert_view::CertView/> }.into_any(),
             Route::Forward => view! { <forward_view::ForwardView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
+            Route::ApiDocs => view! { <openapi_view::OpenApiView/> }.into_any(),
         }}
     }
 }

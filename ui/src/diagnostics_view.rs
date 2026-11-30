@@ -1,0 +1,199 @@
+use leptos::prelude::*;
+use serde::Deserialize;
+
+use crate::{
+    api::{self, Error},
+    format_uptime,
+};
+
+const PREVIEW_PATH: &str = "api/system/diagnostics?preview=1";
+const PREVIEW_FILES: [&str; 3] = ["README.txt", "summary.json", "modules.json"];
+const MAX_CONTENT_BYTES: usize = 16 * 1024;
+
+#[derive(Deserialize)]
+struct DiagnosticsPreview {
+    files: Vec<DiagnosticFile>,
+}
+
+#[derive(Deserialize)]
+struct DiagnosticFile {
+    name: String,
+    size: usize,
+    content: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiagnosticSummary {
+    uptime_seconds: u64,
+    proc_rss_bytes: u64,
+    proc_threads: Option<u64>,
+    proc_open_fds: Option<u64>,
+    module_counts: ModuleCounts,
+}
+
+#[derive(Deserialize)]
+struct ModuleCounts {
+    enabled: usize,
+    disabled: usize,
+    absent: usize,
+}
+
+struct PreviewSnapshot {
+    file_sizes: [usize; PREVIEW_FILES.len()],
+    summary: DiagnosticSummary,
+}
+
+impl DiagnosticsPreview {
+    fn snapshot(self) -> Result<PreviewSnapshot, Error> {
+        if self.files.len() != PREVIEW_FILES.len() {
+            return Err(Error::BadResponse);
+        }
+
+        let mut sizes = [None; PREVIEW_FILES.len()];
+        let mut total = 0;
+        let mut summary = None;
+        for file in self.files {
+            let index = PREVIEW_FILES
+                .iter()
+                .position(|&name| name == file.name)
+                .ok_or(Error::BadResponse)?;
+            if sizes[index].is_some()
+                || file.size != file.content.len()
+                || file.size > MAX_CONTENT_BYTES - total
+            {
+                return Err(Error::BadResponse);
+            }
+            sizes[index] = Some(file.size);
+            total += file.size;
+            if file.name == "summary.json" {
+                summary =
+                    Some(serde_json::from_str(&file.content).map_err(|_| Error::BadResponse)?);
+            }
+        }
+
+        Ok(PreviewSnapshot {
+            file_sizes: sizes.map(Option::unwrap_or_default),
+            summary: summary.ok_or(Error::BadResponse)?,
+        })
+    }
+}
+
+fn notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403) => "当前会话无诊断预览权限。",
+        Error::Http(404) => "此实例未提供诊断预览。",
+        Error::Http(503) => "诊断服务繁忙，请稍后重试。",
+        _ => error.notice(),
+    }
+}
+
+#[component]
+pub fn DiagnosticsView() -> impl IntoView {
+    let preview = Action::new_local(|_: &()| async {
+        api::get::<DiagnosticsPreview>(PREVIEW_PATH)
+            .await?
+            .snapshot()
+    });
+
+    view! {
+        <section class="module-panel" aria-labelledby="system-diagnostics-heading"
+            aria-busy=move || if preview.pending().get() { "true" } else { "false" }>
+            <div class="overview-heading">
+                <h2 id="system-diagnostics-heading">"系统诊断"</h2>
+                <button type="button" class="quiet" disabled=move || preview.pending().get()
+                    on:click=move |_| {
+                        if !preview.pending().get_untracked() {
+                            preview.dispatch(());
+                        }
+                    }>"预览诊断"</button>
+            </div>
+            <div aria-live="polite">
+                {move || {
+                    if preview.pending().get() {
+                        return view! { <p class="help">"正在读取诊断摘要…"</p> }.into_any();
+                    }
+                    preview.value().with(|value| value.as_ref().map(|result| match result {
+                        Ok(snapshot) => preview_details(snapshot).into_any(),
+                        Err(error) => view! { <p class="help">{notice(error)}</p> }.into_any(),
+                    })).into_any()
+                }}
+            </div>
+        </section>
+    }
+}
+
+fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
+    let summary = &snapshot.summary;
+    let uptime = format_uptime(summary.uptime_seconds);
+    let rss = match summary.proc_rss_bytes {
+        0 => "未采集".to_owned(),
+        bytes => format!("{bytes} 字节"),
+    };
+    let counts = &summary.module_counts;
+    let (enabled, disabled, absent) = (counts.enabled, counts.disabled, counts.absent);
+    let threads = summary.proc_threads;
+    let open_fds = summary.proc_open_fds;
+    let files = PREVIEW_FILES
+        .into_iter()
+        .zip(snapshot.file_sizes)
+        .map(|(name, size)| view! { <li><code>{name}</code>" · "{size}" 字节"</li> })
+        .collect_view();
+
+    view! {
+        <dl class="metrics system-details">
+            <div><dt>"运行时间"</dt><dd>{uptime}</dd></div>
+            <div><dt>"进程常驻内存"</dt><dd>{rss}</dd></div>
+            <div><dt>"启用模块"</dt><dd>{enabled}</dd></div>
+            <div><dt>"停用模块"</dt><dd>{disabled}</dd></div>
+            <div><dt>"未编译模块"</dt><dd>{absent}</dd></div>
+            {threads.map(|count| view! { <div><dt>"进程线程"</dt><dd>{count}</dd></div> })}
+            {open_fds.map(|count| view! { <div><dt>"打开的文件描述符"</dt><dd>{count}</dd></div> })}
+        </dl>
+        <h3 id="system-diagnostics-files-heading">"预览文件"</h3>
+        <ul aria-labelledby="system-diagnostics-files-heading">{files}</ul>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_preview_projects_only_bounded_known_files_and_numeric_facts() {
+        let summary = r#"{"uptimeSeconds":300,"procRssBytes":4096,
+            "moduleCounts":{"enabled":2,"disabled":1,"absent":24},"unrecognized":"discarded"}"#;
+        let fixture = || DiagnosticsPreview {
+            files: [
+                ("modules.json", "[]"),
+                ("README.txt", "说明"),
+                ("summary.json", summary),
+            ]
+            .into_iter()
+            .map(|(name, content)| DiagnosticFile {
+                name: name.into(),
+                size: content.len(),
+                content: content.into(),
+            })
+            .collect(),
+        };
+
+        let snapshot = fixture().snapshot().unwrap();
+        assert_eq!(snapshot.file_sizes, [6, summary.len(), 2]);
+        assert_eq!(snapshot.summary.uptime_seconds, 300);
+        assert_eq!(snapshot.summary.module_counts.disabled, 1);
+        assert!(snapshot.summary.proc_open_fds.is_none());
+
+        let mut duplicate = fixture();
+        duplicate.files[1].name = "modules.json".into();
+        assert!(matches!(duplicate.snapshot(), Err(Error::BadResponse)));
+        let mut wrong_size = fixture();
+        wrong_size.files[1].size = 2;
+        assert!(matches!(wrong_size.snapshot(), Err(Error::BadResponse)));
+        let mut large = fixture();
+        large.files[1].content = "x".repeat(MAX_CONTENT_BYTES);
+        large.files[1].size = MAX_CONTENT_BYTES;
+        assert!(matches!(large.snapshot(), Err(Error::BadResponse)));
+    }
+}
