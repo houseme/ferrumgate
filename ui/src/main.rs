@@ -4,11 +4,12 @@ mod backup_view;
 mod changeset_view;
 mod confirm_view;
 mod cron_view;
-mod docker_view;
 mod diagnostics_view;
+mod docker_view;
 mod forward_view;
 mod list;
 mod perf_view;
+mod storage_view;
 mod system_view;
 mod web_view;
 
