@@ -1,4 +1,4 @@
-//! Deterministic `.tar.gz` release archive builder (WP-92 §3.3).
+//! Staged `.tar.gz` release archive builder (WP-92 §3.3).
 //!
 //! Bundles `<fgate|fgate.exe>` (mode `0755`), `LICENSE` (`0644`), and
 //! `README.md` (`0644`) in fixed order by invoking the system `tar` binary
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
+use fg_release_sig::artifact_name_key;
 
 use crate::package::targets::{Target, local_asset_name, tar_asset_name};
 
@@ -50,68 +51,63 @@ pub fn build_tar_gz(
         readme.display()
     );
 
-    std::fs::create_dir_all(out_dir)
-        .with_context(|| format!("failed to create output directory {}", out_dir.display()))?;
-
     let asset_name = match profile {
         Some(key) => local_asset_name(version, key, target.id),
         None => tar_asset_name(version, target.id),
     };
+    artifact_name_key(&asset_name).context("invalid release archive name")?;
     let archive_path = out_dir.join(&asset_name);
 
-    // Stage into a sibling temporary directory so we can enforce exact filenames
-    // and POSIX mode bits without mutating the caller's source files.
-    let stage_dir = out_dir.join(format!(".stage-tar-{}", target.id));
-    if stage_dir.exists() {
-        std::fs::remove_dir_all(&stage_dir)
-            .with_context(|| format!("failed to clean staging dir {}", stage_dir.display()))?;
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("failed to create output directory {}", out_dir.display()))?;
+
+    // Stage each invocation independently and keep its partial archive off
+    // the final name. Staging under the destination makes publication atomic.
+    let stage_dir = tempfile::Builder::new()
+        .prefix(".stage-tar-")
+        .tempdir_in(out_dir)
+        .with_context(|| format!("failed to create staging dir in {}", out_dir.display()))?;
+    let exe_dest = stage_dir.path().join(target.exe_name());
+    let license_dest = stage_dir.path().join("LICENSE");
+    let readme_dest = stage_dir.path().join("README.md");
+
+    std::fs::copy(binary, &exe_dest)
+        .with_context(|| format!("failed to stage {}", binary.display()))?;
+    std::fs::copy(license, &license_dest)
+        .with_context(|| format!("failed to stage {}", license.display()))?;
+    std::fs::copy(readme, &readme_dest)
+        .with_context(|| format!("failed to stage {}", readme.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe_dest, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("failed to chmod 0755 {}", exe_dest.display()))?;
+        std::fs::set_permissions(&license_dest, std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("failed to chmod 0644 {}", license_dest.display()))?;
+        std::fs::set_permissions(&readme_dest, std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("failed to chmod 0644 {}", readme_dest.display()))?;
     }
-    std::fs::create_dir_all(&stage_dir)
-        .with_context(|| format!("failed to create staging dir {}", stage_dir.display()))?;
 
-    let result = (|| -> Result<PathBuf> {
-        let exe_dest = stage_dir.join(target.exe_name());
-        let license_dest = stage_dir.join("LICENSE");
-        let readme_dest = stage_dir.join("README.md");
-
-        std::fs::copy(binary, &exe_dest)
-            .with_context(|| format!("failed to stage {}", binary.display()))?;
-        std::fs::copy(license, &license_dest)
-            .with_context(|| format!("failed to stage {}", license.display()))?;
-        std::fs::copy(readme, &readme_dest)
-            .with_context(|| format!("failed to stage {}", readme.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&exe_dest, std::fs::Permissions::from_mode(0o755))
-                .with_context(|| format!("failed to chmod 0755 {}", exe_dest.display()))?;
-            std::fs::set_permissions(&license_dest, std::fs::Permissions::from_mode(0o644))
-                .with_context(|| format!("failed to chmod 0644 {}", license_dest.display()))?;
-            std::fs::set_permissions(&readme_dest, std::fs::Permissions::from_mode(0o644))
-                .with_context(|| format!("failed to chmod 0644 {}", readme_dest.display()))?;
-        }
-
-        let members = archive_member_order(target);
-        let mut cmd = Command::new("tar");
-        cmd.env("COPYFILE_DISABLE", "1")
-            .arg("-czf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&stage_dir)
-            .args(members);
-
-        let status = cmd
-            .status()
-            .context("failed to spawn `tar` for archive creation")?;
-        if !status.success() {
-            bail!("`tar -czf {}` failed with {status}", archive_path.display());
-        }
-        Ok(archive_path)
-    })();
-
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    result
+    let staged_archive = stage_dir.path().join(".archive.tar.gz");
+    let status = Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-czf")
+        .arg(&staged_archive)
+        .arg("-C")
+        .arg(stage_dir.path())
+        .args(archive_member_order(target))
+        .status()
+        .context("failed to spawn `tar` for archive creation")?;
+    if !status.success() {
+        bail!(
+            "`tar -czf {}` failed with {status}",
+            staged_archive.display()
+        );
+    }
+    std::fs::rename(&staged_archive, &archive_path)
+        .with_context(|| format!("failed to publish archive {}", archive_path.display()))?;
+    Ok(archive_path)
 }
 
 /// Lists entries and permissions of a `.tar.gz` archive via `tar -tvzf` (arg array).

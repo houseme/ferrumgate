@@ -219,6 +219,10 @@ fn tar_contains_exe_license_readme_in_order() {
 
     let out_dir = temp.path().join("dist");
     let linux_target = find_target("linux-amd64").unwrap();
+    let existing_stage = out_dir.join(".stage-tar-linux-amd64");
+    std::fs::create_dir_all(&existing_stage).unwrap();
+    let marker = existing_stage.join("fixture");
+    std::fs::write(&marker, b"separate staging directory").unwrap();
     let archive = build_tar_gz(
         &bin,
         &license,
@@ -229,6 +233,10 @@ fn tar_contains_exe_license_readme_in_order() {
         &out_dir,
     )
     .expect("build linux tar.gz");
+    assert_eq!(
+        std::fs::read(marker).unwrap(),
+        b"separate staging directory"
+    );
     assert_eq!(
         archive.file_name().unwrap().to_str().unwrap(),
         "fgate_v0.5.4_linux_amd64.tar.gz"
@@ -262,6 +270,30 @@ fn tar_contains_exe_license_readme_in_order() {
     let win_entries = inspect_tar_gz(&win_archive).expect("inspect windows tar.gz");
     let win_names: Vec<&str> = win_entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(win_names, ["fgate.exe", "LICENSE", "README.md"]);
+}
+
+#[test]
+fn tar_rejects_nonportable_basename_before_creating_output() {
+    let temp = TempDir::new().expect("tempdir");
+    let binary = temp.path().join("fixture");
+    let out = temp.path().join("dist");
+    std::fs::write(&binary, b"not an executable").unwrap();
+    let failure = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["package", "tar", "--binary"])
+        .arg(&binary)
+        .args([
+            "--version",
+            "v0.5.4 local",
+            "--target",
+            "linux-amd64",
+            "--out",
+        ])
+        .arg(&out)
+        .output()
+        .expect("invoke package tar");
+    assert!(!failure.status.success());
+    assert!(String::from_utf8_lossy(&failure.stderr).contains("invalid release archive name"));
+    assert!(!out.exists());
 }
 
 #[test]
