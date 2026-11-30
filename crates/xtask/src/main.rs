@@ -13,6 +13,7 @@ pub mod i18n;
 pub mod modules;
 pub mod package;
 mod sign;
+mod ui_build;
 
 fn main() -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -70,6 +71,7 @@ fn main() -> Result<()> {
             let rest: Vec<String> = arguments.collect();
             sign::run(&rest)
         }
+        "ui-build" => ui_build::run(&root, &arguments.collect::<Vec<_>>()),
         other => bail!("unknown task {other}"),
     }
 }

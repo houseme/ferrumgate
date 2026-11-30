@@ -1,0 +1,10 @@
+required-version = "=0.22.2"
+
+[build]
+locked = true
+filehash = false
+inject_scripts = false
+public_url = "./"
+
+[tools]
+wasm_bindgen = "0.2.130"

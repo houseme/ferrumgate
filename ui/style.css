@@ -1,0 +1,193 @@
+:root {
+    color-scheme: light dark;
+    font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: #eef1f0;
+    color: #182725;
+    --surface: #fff;
+    --muted: #4d635c;
+    --line: #dce5e1;
+    --accent: #076b55;
+    --button-text: #fff;
+    --notice-bg: #fff3dd;
+    --notice-text: #664312;
+    --enabled-bg: #dcf1e7;
+    --enabled-text: #125844;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        background: #101a17;
+        color: #e7f1ec;
+        --surface: #182521;
+        --muted: #afc4bb;
+        --line: #30463c;
+        --accent: #80d7be;
+        --button-text: #0d2e26;
+        --notice-bg: #433321;
+        --notice-text: #ffdfa7;
+        --enabled-bg: #29473e;
+        --enabled-text: #a7e9d1;
+    }
+}
+
+* { box-sizing: border-box; }
+
+body { margin: 0; line-height: 1.5; }
+
+.masthead {
+    min-height: 3.75rem;
+    padding: .6rem clamp(1rem, 5vw, 4rem);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .75rem;
+    flex-wrap: wrap;
+    background: #122b25;
+    color: #f0f9f4;
+    border-bottom: 3px solid #80d7be;
+}
+
+.wordmark {
+    font-family: ui-monospace, "SFMono-Regular", monospace;
+    font-weight: 750;
+    letter-spacing: .025em;
+    font-size: 1.18rem;
+}
+
+.session { display: flex; align-items: center; gap: .55rem; flex-wrap: wrap; }
+
+.account-name { overflow-wrap: anywhere; max-width: 15rem; }
+
+.account-role { color: #b8ded2; font-size: .86rem; }
+
+.layout { max-width: 70rem; margin: auto; padding: clamp(1rem, 4vw, 3.1rem); }
+
+.auth-panel, .module-panel, .metrics > div {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: .75rem;
+}
+
+.auth-panel {
+    width: min(100%, 27rem);
+    margin: clamp(1.25rem, 6vw, 4.5rem) auto;
+    padding: clamp(1.2rem, 5vw, 2rem);
+}
+
+h1 { font-size: clamp(1.5rem, 4vw, 2rem); margin: 0; line-height: 1.24; }
+
+h2 { font-size: 1.15rem; margin: 0; padding: 1.1rem 1.25rem; }
+
+form { display: grid; gap: .5rem; margin-top: 1.4rem; }
+
+label { font-size: .93rem; font-weight: 620; }
+
+input {
+    width: 100%;
+    min-height: 2.65rem;
+    font: inherit;
+    color: inherit;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: .42rem;
+    padding: .45rem .6rem;
+    margin-bottom: .4rem;
+}
+
+button {
+    font: inherit;
+    font-weight: 630;
+    min-height: 2.4rem;
+    border: 1px solid transparent;
+    border-radius: .42rem;
+    padding: .35rem .8rem;
+    cursor: pointer;
+    color: var(--button-text);
+    background: var(--accent);
+}
+
+button.quiet {
+    background: transparent;
+    color: inherit;
+    border-color: currentColor;
+}
+
+button:disabled { opacity: .60; cursor: wait; }
+
+input:focus-visible, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+}
+
+.masthead button:focus-visible { outline-color: #b8ded2; }
+
+.notice {
+    width: fit-content;
+    color: var(--notice-text);
+    background: var(--notice-bg);
+    border-radius: .45rem;
+    padding: .65rem .9rem;
+    margin: 0 auto 1rem;
+}
+
+.notice:empty { margin: 0; padding: 0; }
+
+.help, .platform { color: var(--muted); }
+
+.overview-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+}
+
+.metrics {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: .75rem;
+    margin: 1.25rem 0 .5rem;
+}
+
+.metrics > div { padding: 1.15rem; }
+
+dt { color: var(--muted); font-size: .88rem; }
+
+dd { margin: .35rem 0 0; overflow-wrap: anywhere; font-size: 1.25rem; font-weight: 680; }
+
+.platform {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .8rem;
+    font-family: ui-monospace, monospace;
+    font-size: .86rem;
+    margin: .65rem 0 1.25rem;
+}
+
+table { border-collapse: collapse; width: 100%; }
+
+th, td {
+    text-align: left;
+    border-top: 1px solid var(--line);
+    padding: .55rem 1.2rem;
+}
+
+thead { color: var(--muted); font-size: .86rem; }
+
+tbody th { font-family: ui-monospace, monospace; font-size: .92rem; overflow-wrap: anywhere; }
+
+.module-status {
+    display: inline-block;
+    border-radius: .3rem;
+    white-space: nowrap;
+    padding: .12rem .45rem;
+    font-size: .83rem;
+    color: var(--muted);
+}
+
+.module-status.enabled { background: var(--enabled-bg); color: var(--enabled-text); }
+
+@media (max-width: 550px) {
+    .metrics { grid-template-columns: 1fr; }
+    .metrics > div { padding: .75rem; }
+    th, td { padding: .45rem .6rem; }
+}
