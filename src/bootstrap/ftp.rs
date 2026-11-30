@@ -66,6 +66,10 @@ struct SettingsUpdate {
     enable: Option<bool>,
     listen_ip: Option<String>,
     port: Option<u16>,
+    passive_start: Option<u16>,
+    passive_end: Option<u16>,
+    idle_timeout: Option<u32>,
+    connection_timeout: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -143,6 +147,12 @@ fn stage_settings(
 ) -> Result<(Settings, bool), ApiError> {
     let enable = update.enable.unwrap_or(config.enable);
     let port = update.port.unwrap_or(config.port);
+    let passive_start = update.passive_start.unwrap_or(config.passive_start);
+    let passive_end = update.passive_end.unwrap_or(config.passive_end);
+    let idle_timeout = update.idle_timeout.unwrap_or(config.idle_timeout);
+    let connection_timeout = update
+        .connection_timeout
+        .unwrap_or(config.connection_timeout);
     let mut listen_ip = config.listen_ip;
     if let Some(raw_ip) = update.listen_ip {
         let raw_ip = raw_ip.trim();
@@ -166,12 +176,23 @@ fn stage_settings(
             listen_ip = requested;
         }
     }
-    if enable == config.enable && port == config.port && listen_ip == config.listen_ip {
+    if enable == config.enable
+        && port == config.port
+        && listen_ip == config.listen_ip
+        && passive_start == config.passive_start
+        && passive_end == config.passive_end
+        && idle_timeout == config.idle_timeout
+        && connection_timeout == config.connection_timeout
+    {
         return Ok((config, false));
     }
     config.enable = enable;
     config.port = port;
     config.listen_ip = listen_ip;
+    config.passive_start = passive_start;
+    config.passive_end = passive_end;
+    config.idle_timeout = idle_timeout;
+    config.connection_timeout = connection_timeout;
     state
         .validate_staged_settings(&config)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid staged FTP settings"))?;
