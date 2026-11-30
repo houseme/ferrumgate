@@ -8,7 +8,7 @@ use fg_auth::{
     token::{TokenInput, TokenManager},
 };
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -22,6 +22,7 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const CLIENTS: &str = "/api/frp/clients";
+const IMPORT: &str = "/api/frp/import";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -61,6 +62,16 @@ async fn request(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Value)> {
+    request_json(admin, method, path, token, None).await
+}
+
+async fn request_json(
+    admin: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value)> {
     timeout(DEADLINE, async move {
         let stream = TcpStream::connect(admin).await?;
         let (mut sender, connection) =
@@ -74,9 +85,13 @@ async fn request(
         if let Some(token) = token {
             builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
-        let response = sender
-            .send_request(builder.body(Empty::<Bytes>::new())?)
-            .await?;
+        let bytes = if let Some(body) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Bytes::from(serde_json::to_vec(&body)?)
+        } else {
+            Bytes::new()
+        };
+        let response = sender.send_request(builder.body(Full::new(bytes))?).await?;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();
         let json = if bytes.is_empty() {
@@ -123,6 +138,7 @@ async fn frp_inventory_is_opt_in_scoped_and_keeps_processes_stopped() -> Result<
     let (status, spec) = request(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert!(spec["paths"][CLIENTS].is_null());
+    assert!(spec["paths"][IMPORT].is_null());
     child.kill().await?;
 
     store.save(
@@ -184,6 +200,62 @@ async fn frp_inventory_is_opt_in_scoped_and_keeps_processes_stopped() -> Result<
             .await?
             .0
             .is_client_error()
+    );
+    assert!(spec["paths"][IMPORT]["post"].is_object());
+    let config = json!({
+        "content": "[common]\nbind_port=7001\ntoken=fixture-secret\nunknown=/fixture-secret/path\n"
+    });
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(read.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request_json(admin, Method::POST, IMPORT, token, Some(config.clone()))
+                .await?
+                .0,
+            expected
+        );
+    }
+    let (status, preview) =
+        request_json(admin, Method::POST, IMPORT, Some(&write), Some(config)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        preview,
+        json!({"clients":[], "servers":[{"bindPort":7001}], "proxies":[], "ignoredCount":1})
+    );
+    let (status, error) = request_json(
+        admin,
+        Method::POST,
+        IMPORT,
+        Some(&write),
+        Some(json!({"content": "token = ['fixture-secret'"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!error.to_string().contains("fixture-secret"));
+    assert_eq!(
+        request_json(
+            admin,
+            Method::POST,
+            IMPORT,
+            Some(&write),
+            Some(json!({"content":"bindPort=7001","apply":{"target":"new"}}))
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request_json(
+            admin,
+            Method::POST,
+            IMPORT,
+            Some(&write),
+            Some(json!({"content":" ".repeat((128 << 10) + 1)}))
+        )
+        .await?
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
     );
     assert_eq!(store.load_raw("frp")?, before);
     assert!(!store.data_dir("frp")?.exists());

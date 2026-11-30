@@ -50,9 +50,48 @@ pub type ImportError = String;
 pub fn parse(content: &str) -> Result<ImportPreview, ImportError> {
     let trimmed = content.trim_start();
     if looks_like_ini(trimmed) {
-        return ini::parse(trimmed);
+        // A modern TOML config may start with a table or an array of tables.
+        return ini::parse(trimmed)
+            .or_else(|ini_error| toml::parse(trimmed).map_err(|_| ini_error));
     }
     toml::parse(trimmed)
+}
+
+const MAX_PREVIEW_BYTES: usize = 128 << 10;
+const MAX_PREVIEW_ENTRIES: usize = 500;
+
+/// Stable failure kinds for the credential-free management preview.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreviewError {
+    Limit,
+    Invalid,
+}
+
+/// Previews bounded import text using typed values and ignored-field counts.
+/// User-controlled strings, paths and parser diagnostics are excluded.
+pub fn preview_metadata(content: &str) -> Result<serde_json::Value, PreviewError> {
+    if content.len() > MAX_PREVIEW_BYTES {
+        return Err(PreviewError::Limit);
+    }
+    let preview = parse(content).map_err(|_| PreviewError::Invalid)?;
+    if preview.clients.len() > MAX_PREVIEW_ENTRIES
+        || preview.servers.len() > MAX_PREVIEW_ENTRIES
+        || preview.proxies.len() > MAX_PREVIEW_ENTRIES
+    {
+        return Err(PreviewError::Limit);
+    }
+    Ok(serde_json::json!({
+        "clients": preview.clients.iter().map(|item| {
+            serde_json::json!({"protocol":item.protocol, "tls":item.tls})
+        }).collect::<Vec<_>>(),
+        "servers": preview.servers.iter().map(|item| {
+            serde_json::json!({"bindPort":item.bind_port})
+        }).collect::<Vec<_>>(),
+        "proxies": preview.proxies.iter().map(|item| {
+            serde_json::json!({"type":item.typ})
+        }).collect::<Vec<_>>(),
+        "ignoredCount": preview.ignored.len(),
+    }))
 }
 
 /// INI content starts with a `[section]` header or `key = value` line;
@@ -220,6 +259,62 @@ pub fn new_key(existing: &[&str]) -> String {
 mod tests {
     use super::*;
     use crate::model::{Client, Proxy, Server};
+
+    #[test]
+    fn management_preview_reports_only_typed_metadata() {
+        let ini = r#"
+[common]
+server_addr = fixture-secret.example.test
+token = fixture-secret
+protocol = quic
+[fixture-secret]
+type = stcp
+local_port = 22
+sk = fixture-secret
+fixture_secret_key = /fixture-secret/path
+"#;
+        assert_eq!(
+            preview_metadata(ini),
+            Ok(serde_json::json!({
+                "clients":[{"protocol":"quic","tls":null}],
+                "servers":[],
+                "proxies":[{"type":"stcp"}],
+                "ignoredCount":1
+            }))
+        );
+        let toml = "[[proxies]]\nname = 'fixture-secret'\ntype = 'https'\nlocalPort = 443\n";
+        assert_eq!(
+            preview_metadata(toml),
+            Ok(serde_json::json!({
+                "clients":[{"protocol":"tcp","tls":null}],
+                "servers":[],
+                "proxies":[{"type":"https"}],
+                "ignoredCount":0
+            }))
+        );
+    }
+
+    #[test]
+    fn management_preview_bounds_content_and_entries() {
+        assert_eq!(
+            preview_metadata("token = ['fixture-secret'"),
+            Err(PreviewError::Invalid)
+        );
+        assert_eq!(
+            preview_metadata(&" ".repeat(MAX_PREVIEW_BYTES + 1)),
+            Err(PreviewError::Limit)
+        );
+        let mut ini = "[common]\nserver_addr = example.test\n".to_owned();
+        for index in 0..=MAX_PREVIEW_ENTRIES {
+            use std::fmt::Write as _;
+            writeln!(
+                ini,
+                "[proxy{index}]\ntype=tcp\nlocal_port=80\nremote_port=8000"
+            )
+            .unwrap();
+        }
+        assert_eq!(preview_metadata(&ini), Err(PreviewError::Limit));
+    }
 
     fn preview_with_client() -> ImportPreview {
         ImportPreview {
