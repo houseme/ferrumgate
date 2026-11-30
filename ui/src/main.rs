@@ -8,6 +8,7 @@ mod cron_view;
 mod ddns_view;
 mod diagnostics_view;
 mod docker_view;
+mod filebrowser_view;
 mod forward_view;
 mod list;
 mod openapi_view;
@@ -34,6 +35,7 @@ enum Route {
     Protocol,
     Performance,
     Docker,
+    FileBrowser,
     Cron,
     System,
     Backup,
@@ -42,7 +44,7 @@ enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -51,6 +53,7 @@ impl Route {
         Self::Protocol,
         Self::Performance,
         Self::Docker,
+        Self::FileBrowser,
         Self::Cron,
         Self::System,
         Self::Backup,
@@ -68,6 +71,7 @@ impl Route {
             Self::Protocol => "#/protocol-routing",
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
+            Self::FileBrowser => "#/filebrowser",
             Self::Cron => "#/cron",
             Self::System => "#/system",
             Self::Backup => "#/backup",
@@ -86,6 +90,7 @@ impl Route {
             Self::Protocol => "协议分流",
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
+            Self::FileBrowser => "File Browser",
             Self::Cron => "计划任务",
             Self::System => "系统",
             Self::Backup => "备份",
@@ -482,6 +487,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Protocol => view! { <protocol_view::ProtocolView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
+            Route::FileBrowser => view! { <filebrowser_view::FileBrowserView/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
