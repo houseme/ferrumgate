@@ -30,7 +30,7 @@ mod websocket;
 use std::path::Path;
 
 pub use server::{
-    DirectoryCertificates, ManagementReady, REGISTRY, WebObservations, serve,
+    DirectoryCertificates, ManagementReady, REGISTRY, WebObservations, serve, serve_managed,
     serve_management_only, serve_with_management, serve_with_management_events, serve_with_ready,
 };
 

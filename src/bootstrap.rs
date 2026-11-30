@@ -327,21 +327,23 @@ pub async fn serve(
     let process_start = std::time::SystemTime::now();
     let result: Result<Outcome> = async {
         let (ready, waiting) = oneshot::channel();
+        let (request_shutdown, shutdown) = oneshot::channel();
         let gateway_events = events.clone();
         let gateway = async move {
-            if demo {
-                fg_gateway::serve_management_only(ready).await
-            } else {
-                fg_gateway::serve_with_management_events(
-                    config,
-                    &started.disabled_modules,
-                    ready,
-                    gateway_events,
-                )
-                .await
-            }
+            fg_gateway::serve_managed(
+                (!demo).then_some(config),
+                &started.disabled_modules,
+                ready,
+                gateway_events,
+                shutdown,
+            )
+            .await
         };
         let restarted = restart.clone();
+        let request_restart = async move {
+            restarted.notified().await;
+            let _ = request_shutdown.send(());
+        };
         let management = async {
             let Ok(ready) = waiting.await else {
                 return Ok(Outcome::Exit);
@@ -364,22 +366,34 @@ pub async fn serve(
             .run(ready, logs)
             .await
         };
-        tokio::pin!(gateway, management);
-        tokio::select! {
-            biased;
-            // Restart wins over concurrent drains: re-execute flushes state
-            // below and replaces the process in main.
-            () = restarted.notified() => Ok(Outcome::Restart),
-            result = &mut gateway => {
-                result?;
-                tokio::time::timeout(Duration::from_secs(3), management).await
-                    .context("management drain deadline expired")?
+        tokio::pin!(gateway, management, request_restart);
+        let mut restarting = false;
+        let management_result = loop {
+            tokio::select! {
+                biased;
+                // One restart request initiates the same drain as a shutdown signal.
+                () = &mut request_restart, if !restarting => restarting = true,
+                result = &mut gateway => {
+                    result?;
+                    break tokio::time::timeout(Duration::from_secs(3), management).await
+                        .context("management drain deadline expired")
+                        .and_then(std::convert::identity);
+                }
+                result = &mut management => {
+                    if restarting || result.is_ok() {
+                        gateway.await?;
+                    }
+                    break result;
+                }
             }
-            result = &mut management => {
-                result?;
-                // The gateway owns the process signal and data-plane drain.
-                gateway.await.map(|()| Outcome::Exit)
+        };
+        if restarting {
+            if let Err(error) = management_result {
+                tracing::warn!(%error, "management drain did not complete before restart");
             }
+            Ok(Outcome::Restart)
+        } else {
+            management_result
         }
     }
     .await;

@@ -1754,7 +1754,28 @@ async fn management_restart_reexeces_with_same_pid_and_listener() -> Result<()> 
     let directory = tempfile::tempdir()?;
     let config_path = directory.path().join("gateway.toml");
     let accounts = directory.path().join("accounts");
-    let backend = Origin::http("restart fixture").await?;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Origin::spawn({
+        let (entered, release) = (entered.clone(), release.clone());
+        move |socket| {
+            let (entered, release) = (entered.clone(), release.clone());
+            async move {
+                serve_http(socket, move |request| {
+                    let (entered, release) = (entered.clone(), release.clone());
+                    async move {
+                        if request.uri().path() == "/hold" {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        super::common::response("restart fixture")
+                    }
+                })
+                .await
+            }
+        }
+    })
+    .await?;
     let initial = "Fixture-initial$23";
     let password = "Lk8$yN3-pv";
     {
@@ -1781,6 +1802,7 @@ async fn management_restart_reexeces_with_same_pid_and_listener() -> Result<()> 
         .spawn()?;
     let pid = child.id();
     let mut lines = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+    let gateway = wait_listener(&mut lines, "gateway ready").await?;
     wait_listener(&mut lines, "management ready").await?;
     let login = |password: &str| {
         let mut request = request(
@@ -1803,6 +1825,10 @@ async fn management_restart_reexeces_with_same_pid_and_listener() -> Result<()> 
         .next()
         .unwrap()
         .to_owned();
+    let mut proxy = http_client(connect(gateway).await?).await?;
+    let pending = tokio::spawn(async move { get(&mut proxy, "app.test", "/hold").await });
+    timeout(DEADLINE, entered.notified()).await?;
+
     let mut restart = request(Method::POST, "/api/system/restart", "localhost", full(""));
     restart
         .headers_mut()
@@ -1811,8 +1837,17 @@ async fn management_restart_reexeces_with_same_pid_and_listener() -> Result<()> 
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     assert_eq!(body["ok"], true, "the response is written before re-exec");
-    // The old image keeps serving until exec; wait for the restarted
-    // process to announce the same listener instead of racing a connect.
+    drop(client);
+    wait_log_message(&mut lines, "gateway draining connections").await?;
+    release.notify_one();
+    let (status, body) = timeout(DEADLINE, pending).await???;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body, "restart fixture",
+        "the in-flight response is complete"
+    );
+
+    let gateway = wait_listener(&mut lines, "gateway ready").await?;
     let restarted = timeout(std::time::Duration::from_secs(20), async {
         loop {
             let address = wait_listener(&mut lines, "management ready").await?;
@@ -1825,12 +1860,16 @@ async fn management_restart_reexeces_with_same_pid_and_listener() -> Result<()> 
     assert_eq!(restarted, admin);
     assert_eq!(child.id(), pid, "exec replaces the image, not the process");
     assert!(child.try_wait()?.is_none(), "service keeps running");
+    let mut proxy = http_client(connect(gateway).await?).await?;
+    assert_eq!(get(&mut proxy, "app.test", "/").await?.1, "restart fixture");
     let mut client = http_client(connect(admin).await?).await?;
     assert_eq!(
         send(&mut client, login(password)).await?.status(),
         StatusCode::OK,
         "credentials survive the restart"
     );
+    drop(client);
+    drop(proxy);
     stop_management(&mut child).await?;
     Ok(())
 }

@@ -61,7 +61,7 @@ impl Generation {
 
 /// Run the configured data plane until a process shutdown signal arrives.
 pub async fn serve(path: PathBuf) -> Result<()> {
-    serve_gateway(path, &[], None, None).await
+    serve_gateway(path, &[], None, None, None).await
 }
 
 pub struct ManagementReady {
@@ -170,7 +170,7 @@ pub async fn serve_with_management(
     disabled: &[String],
     ready: oneshot::Sender<ManagementReady>,
 ) -> Result<()> {
-    serve_gateway(path, disabled, Some(ready), None).await
+    serve_gateway(path, disabled, Some(ready), None, None).await
 }
 
 /// Runs the data plane using the management process's event bus.
@@ -180,12 +180,36 @@ pub async fn serve_with_management_events(
     ready: oneshot::Sender<ManagementReady>,
     events: EventBus,
 ) -> Result<()> {
-    serve_gateway(path, disabled, Some(ready), Some(events)).await
+    serve_gateway(path, disabled, Some(ready), Some(events), None).await
 }
 
 /// Coordinates management readiness and shutdown without loading a data plane.
 pub async fn serve_management_only(ready: oneshot::Sender<ManagementReady>) -> Result<()> {
-    let shutdown = shutdown_signal()?;
+    serve_management_only_until(ready, None).await
+}
+
+/// Runs the managed service until a process signal or an explicit shutdown request.
+/// Omit the configuration path to run management without a data plane.
+pub async fn serve_managed(
+    path: Option<PathBuf>,
+    disabled: &[String],
+    ready: oneshot::Sender<ManagementReady>,
+    events: EventBus,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<()> {
+    match path {
+        Some(path) => {
+            serve_gateway(path, disabled, Some(ready), Some(events), Some(shutdown)).await
+        }
+        None => serve_management_only_until(ready, Some(shutdown)).await,
+    }
+}
+
+async fn serve_management_only_until(
+    ready: oneshot::Sender<ManagementReady>,
+    shutdown: Option<oneshot::Receiver<()>>,
+) -> Result<()> {
+    let shutdown = wait_for_shutdown(shutdown)?;
     #[cfg(unix)]
     let _hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let (drain, drain_rx) = watch::channel(false);
@@ -204,10 +228,12 @@ pub async fn serve_management_only(ready: oneshot::Sender<ManagementReady>) -> R
     }
     let result = shutdown.await;
     drain.send_replace(true);
-    result.context("wait for management shutdown signal")
+    result.context("wait for management shutdown")
 }
 
-fn shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
+fn wait_for_shutdown(
+    requested: Option<oneshot::Receiver<()>>,
+) -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
     #[cfg(unix)]
     let (mut interrupt, mut terminate) = {
         use tokio::signal::unix::{SignalKind, signal};
@@ -216,7 +242,7 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>
             signal(SignalKind::terminate())?,
         )
     };
-    Ok(async move {
+    let signal = async move {
         #[cfg(unix)]
         {
             tokio::select! {
@@ -228,6 +254,17 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>
         }
         #[cfg(not(unix))]
         tokio::signal::ctrl_c().await
+    };
+    Ok(async move {
+        if let Some(requested) = requested {
+            tokio::select! {
+                biased;
+                Ok(()) = requested => Ok(()),
+                result = signal => result,
+            }
+        } else {
+            signal.await
+        }
     })
 }
 
@@ -236,6 +273,7 @@ async fn serve_gateway(
     disabled: &[String],
     ready: Option<oneshot::Sender<ManagementReady>>,
     events: Option<EventBus>,
+    shutdown: Option<oneshot::Receiver<()>>,
 ) -> Result<()> {
     let managed = Arc::new(Managed::default());
     // WP-39: the path is either the legacy TOML file or the new
@@ -263,7 +301,7 @@ async fn serve_gateway(
         _ => None,
     };
 
-    let shutdown = shutdown_signal()?;
+    let shutdown = wait_for_shutdown(shutdown)?;
     tokio::pin!(shutdown);
     #[cfg(unix)]
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -447,7 +485,7 @@ async fn serve_gateway(
         tracing::warn!("drain deadline expired");
         modules.shutdown().await;
     }
-    shutdown_result.context("wait for shutdown signal")
+    shutdown_result.context("wait for gateway shutdown")
 }
 
 fn start<M: Module>(module: M, drain: watch::Receiver<bool>, tasks: &mut JoinSet<()>) {
