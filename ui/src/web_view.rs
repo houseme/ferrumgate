@@ -85,7 +85,7 @@ fn sites_path(key: &str) -> Option<String> {
     .then(|| format!("{LISTENERS_PATH}/{key}/sites"))
 }
 
-fn appearance_path(key: &str) -> Option<String> {
+fn panel_path(key: &str, suffix: &'static str) -> Option<String> {
     (!key.is_empty()
         && key.len() <= 64
         && !matches!(
@@ -104,7 +104,15 @@ fn appearance_path(key: &str) -> Option<String> {
         && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-    .then(|| format!("{PANELS_PATH}/{key}/appearance"))
+    .then(|| format!("{PANELS_PATH}/{key}/{suffix}"))
+}
+
+async fn fetch_load<T: DeserializeOwned>(path: &str) -> Load<T> {
+    match api::get(path).await {
+        Ok(value) => Load::Ready(value),
+        Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
+        Err(error) => Load::Failed(error.notice()),
+    }
 }
 
 fn load<T: DeserializeOwned + Send + Sync + 'static>(
@@ -115,18 +123,13 @@ fn load<T: DeserializeOwned + Send + Sync + 'static>(
     busy.set(true);
     state.set(Load::Pending);
     spawn_local(async move {
-        let result = match api::get(&path).await {
-            Ok(rows) => Load::Ready(rows),
-            Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
-            Err(error) => Load::Failed(error.notice()),
-        };
-        let _ = state.try_set(result);
+        let _ = state.try_set(fetch_load(&path).await);
         let _ = busy.try_set(false);
     });
 }
 
 #[component]
-pub fn WebView() -> impl IntoView {
+pub fn WebView(administrator: bool) -> impl IntoView {
     let busy = RwSignal::new(false);
     let listeners = RwSignal::new(Load::<Vec<Listener>>::Pending);
     let sites = RwSignal::new(Load::<Vec<Site>>::Pending);
@@ -303,19 +306,21 @@ pub fn WebView() -> impl IntoView {
                     }.into_any()
                 })}
             </section>
-            <PanelLibrary/>
+            <PanelLibrary administrator/>
         </section>
     }
 }
 
 #[component]
-fn PanelLibrary() -> impl IntoView {
+fn PanelLibrary(administrator: bool) -> impl IntoView {
     let requested = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let panels = RwSignal::new(Load::<Vec<PanelSummary>>::Pending);
     let appearance = RwSignal::new(Load::<PanelAppearance>::Pending);
     let selected = RwSignal::new(None::<(String, String)>);
     let page_number = RwSignal::new(1_usize);
+    let copy_armed = RwSignal::new(false);
+    let copy_notice = RwSignal::new(None::<String>);
 
     view! {
         <section class="module-panel configuration-panel">
@@ -328,6 +333,8 @@ fn PanelLibrary() -> impl IntoView {
                                 requested.set(true);
                                 selected.set(None);
                                 page_number.set(1);
+                                copy_armed.set(false);
+                                copy_notice.set(None);
                                 load(panels, busy, PANELS_PATH.to_owned());
                             });
                         }
@@ -347,7 +354,7 @@ fn PanelLibrary() -> impl IntoView {
                     let name = label(&panel.name, &key).to_owned();
                     let text = name.clone();
                     let group = if panel.group.is_empty() { "—".to_owned() } else { panel.group.clone() };
-                    let path = appearance_path(&key);
+                    let path = panel_path(&key, "appearance");
                     let valid = path.is_some();
                     view! {
                         <tr>
@@ -361,6 +368,8 @@ fn PanelLibrary() -> impl IntoView {
                                         if !busy.get_untracked() && let Some(path) = &path {
                                             batch(|| {
                                                 selected.set(Some((key.clone(), name.clone())));
+                                                copy_armed.set(false);
+                                                copy_notice.set(None);
                                                 load(appearance, busy, path.clone());
                                             });
                                         }
@@ -382,15 +391,78 @@ fn PanelLibrary() -> impl IntoView {
                     {page_controls("导航面板分页", page.number, page.count, page_number)}
                 }.into_any()
             }))}
-            {move || selected.with(|selection| selection.as_ref().map(|(_, name)| {
+            {move || selected.with(|selection| selection.as_ref().map(|(key, name)| {
                 let heading = format!("{name} 的外观");
+                let copy_path = administrator.then(|| panel_path(key, "copy")).flatten();
+                let source = name.clone();
                 view! {
                     <div class="configuration-toolbar"><h3>{heading}</h3></div>
                     {move || appearance.with(panel_appearance)}
+                    {copy_path.map(|path| view! {
+                        {move || if copy_armed.get() {
+                            let path = path.clone();
+                            view! {
+                                <div class="configuration-toolbar">
+                                    <p>{format!("将「{source}」复制为停用草稿？")}</p>
+                                    <button class="quiet" type="button"
+                                        on:click=move |_| copy_armed.set(false)>"取消"</button>
+                                    <button type="button" disabled=move || busy.get()
+                                        on:click=move |_| {
+                                            if !busy.get_untracked() && copy_armed.get_untracked() {
+                                                copy_armed.set(false);
+                                                copy_panel(path.clone(), panels, busy, copy_notice);
+                                            }
+                                        }>"确认复制"</button>
+                                </div>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <button class="quiet" type="button" disabled=move || busy.get()
+                                    on:click=move |_| {
+                                        if !busy.get_untracked() {
+                                            copy_armed.set(true);
+                                            copy_notice.set(None);
+                                        }
+                                    }>"复制为停用草稿"</button>
+                            }.into_any()
+                        }}
+                    })}
                 }
             }))}
+            {move || copy_notice.get().map(|notice| {
+                view! { <p class="configuration-message" role="status">{notice}</p> }
+            })}
         </section>
     }
+}
+
+fn copy_panel(
+    path: String,
+    panels: RwSignal<Load<Vec<PanelSummary>>>,
+    busy: RwSignal<bool>,
+    notice: RwSignal<Option<String>>,
+) {
+    busy.set(true);
+    notice.set(Some("正在复制面板…".into()));
+    spawn_local(async move {
+        let message = match api::post::<PanelSummary>(&path, &serde_json::json!({})).await {
+            Ok(draft) if !draft.enable => {
+                if panels.try_set(Load::Pending).is_none() {
+                    let _ = panels.try_set(fetch_load(PANELS_PATH).await);
+                }
+                format!("停用草稿「{}」已保存。", label(&draft.name, &draft.key))
+            }
+            Ok(_) => Error::BadResponse.notice().into(),
+            Err(Error::Http(401)) => "会话已失效。请刷新页面后重新登录。".into(),
+            Err(Error::Http(404)) => "源面板已不存在。请刷新清单。".into(),
+            Err(Error::Http(409)) => "配置已变更或已达面板数量上限。请刷新清单。".into(),
+            Err(error) => error.notice().into(),
+        };
+        batch(|| {
+            let _ = notice.try_set(Some(message));
+            let _ = busy.try_set(false);
+        });
+    });
 }
 
 fn panel_appearance(result: &Load<PanelAppearance>) -> AnyView {
@@ -548,10 +620,14 @@ mod tests {
     }
 
     #[test]
-    fn panel_appearance_accepts_only_supported_keys() {
+    fn panel_routes_accept_only_supported_keys() {
         assert_eq!(
-            appearance_path("panel-1"),
+            panel_path("panel-1", "appearance"),
             Some("api/webservice/panels/panel-1/appearance".into())
+        );
+        assert_eq!(
+            panel_path("panel-1", "copy"),
+            Some("api/webservice/panels/panel-1/copy".into())
         );
         for invalid in [
             "",
@@ -564,9 +640,10 @@ mod tests {
             "x?z",
             "x#z",
         ] {
-            assert_eq!(appearance_path(invalid), None);
+            assert_eq!(panel_path(invalid, "appearance"), None);
+            assert_eq!(panel_path(invalid, "copy"), None);
         }
-        assert_eq!(appearance_path(&"x".repeat(65)), None);
+        assert_eq!(panel_path(&"x".repeat(65), "copy"), None);
     }
 
     #[test]
