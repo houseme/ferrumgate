@@ -336,6 +336,10 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         "ssl:write"
     );
     assert_eq!(
+        docs["paths"]["/api/ssl/certs/{key}"]["delete"]["x-required-scope"],
+        "ssl:write"
+    );
+    assert_eq!(
         docs["paths"]["/api/ssl/certs/{key}/copy"]["post"]["x-required-scope"],
         "ssl:write"
     );
@@ -902,6 +906,83 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         let live = connect_uploaded()
             .await?
             .context("connect after reloading the disabled certificate copy")?;
+        assert_eq!(peer(&live).as_ref(), Some(rotated_cert.der()));
+        check_certificate().await?;
+
+        let delete_path = format!("{CERTS}/{draft_key}");
+        let mut expected = saved;
+        let mut deployed = expected["certs"][1].clone();
+        deployed["key"] = "deployment-draft".into();
+        deployed["deploys"] = json!([{"key": "existing", "enable": false}]);
+        expected["certs"]
+            .as_array_mut()
+            .context("certificate entries")?
+            .push(deployed);
+        store.save("ssl", &expected)?;
+        let before_delete = store.load_raw("ssl")?.context("SSL before delete")?;
+        let versions_before = store.versions("ssl")?.len();
+        for (path, token, expected_status) in [
+            (delete_path.as_str(), None, StatusCode::UNAUTHORIZED),
+            (
+                delete_path.as_str(),
+                Some(read.as_str()),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                entry_path.as_str(),
+                Some(writer.as_str()),
+                StatusCode::CONFLICT,
+            ),
+            (
+                "/api/ssl/certs/deployment-draft",
+                Some(writer.as_str()),
+                StatusCode::CONFLICT,
+            ),
+            (
+                "/api/ssl/certs/pending",
+                Some(writer.as_str()),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let (status, response) = call(admin, Method::DELETE, path, token).await?;
+            assert_eq!(status, expected_status);
+            assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
+        }
+        assert!(store.load_raw("ssl")?.as_deref() == Some(before_delete.as_slice()));
+        assert_eq!(store.versions("ssl")?.len(), versions_before);
+
+        let (status, headers, body) = call_with_headers(
+            admin,
+            Method::DELETE,
+            &delete_path,
+            Some(&writer),
+            Bytes::new(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok": true}));
+        let versions = store.versions("ssl")?;
+        assert_eq!(versions.len(), versions_before + 1);
+        assert!(store.read_version("ssl", &versions[0].id)? == before_delete);
+        expected["certs"]
+            .as_array_mut()
+            .context("certificate entries")?
+            .remove(1);
+        let deleted = store.load_raw("ssl")?.context("SSL after delete")?;
+        let saved: Value = serde_json::from_slice(&deleted)?;
+        assert!(
+            saved == expected,
+            "deletion only removes the selected draft"
+        );
+        let (status, _) = call(admin, Method::DELETE, &delete_path, Some(&writer)).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(store.load_raw("ssl")?.as_deref() == Some(deleted.as_slice()));
+        assert_eq!(store.versions("ssl")?.len(), versions_before + 1);
+        reload().await?;
+        let live = connect_uploaded()
+            .await?
+            .context("connect after deleting and reloading the certificate copy")?;
         assert_eq!(peer(&live).as_ref(), Some(rotated_cert.der()));
         check_certificate().await?;
     }

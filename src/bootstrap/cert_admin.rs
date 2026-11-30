@@ -93,6 +93,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
     let (list_store, list_workers) = (store.clone(), workers.clone());
     let (upload_store, upload_workers) = (store.clone(), workers.clone());
     let (entry_store, entry_workers) = (store.clone(), workers.clone());
+    let (delete_store, delete_workers) = (store.clone(), workers.clone());
     let (copy_store, copy_workers) = (store.clone(), workers.clone());
     let (order_store, order_workers) = (store.clone(), workers.clone());
     let (group_store, group_workers) = (store.clone(), workers.clone());
@@ -168,6 +169,16 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                     );
                 }
                 Ok::<_, ApiError>(response)
+            },
+        )
+        .route(
+            Method::DELETE,
+            CERT_ENTRY,
+            "Delete a disabled uploaded certificate without deployment targets",
+            move |Path(key): Path<String>| {
+                with_config(delete_store, delete_workers, move |store, raw, config| {
+                    delete_upload(store, raw, config, &key)
+                })
             },
         )
         .route(
@@ -357,6 +368,25 @@ fn copy_upload(
     config.certs.insert(index + 1, draft);
     save_config(store, raw, &config)?;
     Ok(response)
+}
+
+fn delete_upload(
+    store: &ConfigStore,
+    raw: Option<&[u8]>,
+    mut config: FileConfig,
+    key: &str,
+) -> Result<Value, ApiError> {
+    let index = upload_entry_index(&config, key)?;
+    let cert = &config.certs[index];
+    if cert.enable || !cert.deploys.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "certificate must be disabled and have no deployment targets",
+        ));
+    }
+    config.certs.remove(index);
+    save_config(store, raw, &config)?;
+    Ok(json!({"ok": true}))
 }
 
 fn upload_entry_index(config: &FileConfig, key: &str) -> Result<usize, ApiError> {
@@ -629,6 +659,29 @@ mod tests {
         let stale = serde_json::from_slice(&raw)?;
         let error = rename_upload(&store, Some(&raw), stale, "target", "renamed".into())
             .expect_err("stale rename must fail");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(CONFIG)?, current);
+        assert!(store.versions(CONFIG)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upload_delete_never_uses_stale_eligibility() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let mut config = json!({"certs": [{
+            "key": "target", "source": "upload", "enable": false
+        }]});
+        store.save(CONFIG, &config)?;
+        let raw = store.load_raw(CONFIG)?.expect("original config bytes");
+        config["certs"][0]["enable"] = true.into();
+        store.save(CONFIG, &config)?;
+        let current = store.load_raw(CONFIG)?;
+        store.enable_history(5, &[]);
+
+        let stale = serde_json::from_slice(&raw)?;
+        let error = delete_upload(&store, Some(&raw), stale, "target")
+            .expect_err("stale deletion must fail");
         assert_eq!(error.status, StatusCode::CONFLICT);
         assert_eq!(store.load_raw(CONFIG)?, current);
         assert!(store.versions(CONFIG)?.is_empty());
