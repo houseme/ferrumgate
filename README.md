@@ -11,6 +11,8 @@ cargo build --release --locked -p ferrumgate
 
 默认在回环地址 `127.0.0.1:16680` 提供管理 API。首次启动时若未预设管理员密码，进程会生成密码并打印到终端。配置目录可通过 `-c` 或 `FERRUMGATE_CONFIG_DIR` 指定。`fgate check --dir ./data` 校验目录中的数据面配置。
 
+Unix 管理实例可用 `--admin-ui-dir <构建目录>` 加载部署方提供的静态界面产物。资源在启动时校验并加载到内存。[资源约束](docs/EXECUTION.md#wp-80-显式挂载管理界面资源)
+
 要运行代理样例，可先用 `fgate migrate --config ferrumgate.example.toml --dir ./demo-data` 转换配置，再用 `fgate run -c ./demo-data` 启动。样例将 `app.test:8080` 转发至 `127.0.0.1:9000`。[执行手册](docs/EXECUTION.md)
 
 目录模式支持代理站点按路径分流、静态文件流式 gzip、Nginx 和 Nginx Proxy Manager 配置导入，以及证书上传和轮换。站点支持批量分组、Prometheus 指标和可选响应日志。通知设置、规则及渠道启停可在线管理，计划任务按全局时区调度并输出执行结果日志。Linux 和 macOS 可用 `fgate service install --dry-run` 预览服务配置。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
@@ -37,7 +39,7 @@ TLS 监听器通过 ALPN 提供 HTTP/2 和 HTTP/1.1。明文 HTTP/2 后端的路
 
 为 `fgate serve --config <TOML>` 加上 `--log-dir <绝对路径>` 可启用运行日志落盘，保存当前和上一份日志，并在重启后恢复近期记录。[运行日志验证](docs/EXECUTION.md#wp-09-运行日志基础链路)
 
-运行中的 `GET /api/openapi.json` 提供该实例已注册的管理路由。[管理 API 验收](docs/EXECUTION.md#wp-11-管理-api-基础链路)
+运行中的 `GET /api/openapi.json` 提供该实例已注册的管理路由。`fgate api-docs <目录>` 可离线导出核心目录、系统、账户、令牌和日志接口。[管理 API 导出](docs/EXECUTION.md#wp-11-离线管理-api-目录)
 
 在根目录运行 `cargo test --workspace --locked`，可执行 Rust 单元测试和真实回环端到端测试。
 
