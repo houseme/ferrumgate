@@ -15,6 +15,7 @@ mod history_view;
 mod list;
 mod mounts_view;
 mod notify_view;
+mod onboarding_view;
 mod openapi_view;
 mod perf_view;
 mod protocol_view;
