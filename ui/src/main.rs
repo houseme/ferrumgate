@@ -5,6 +5,7 @@ mod changeset_view;
 mod confirm_view;
 mod cron_view;
 mod docker_view;
+mod diagnostics_view;
 mod forward_view;
 mod list;
 mod perf_view;
