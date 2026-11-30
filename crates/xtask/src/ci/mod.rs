@@ -108,6 +108,7 @@ fn print_help() {
     println!("  matrix --json   print the build matrix as one line of JSON for the");
     println!("                  workflow file (fromJSON), never hand-written in YAML");
     println!("  matrix --variant <id>   run just the named build variant");
+    println!("  api-docs        check the core offline API catalogue via fgate");
     println!("  pebble          run the offline ACME fixtures using local Pebble binaries");
     println!();
     println!("jobs:");
@@ -231,6 +232,7 @@ mod tests {
             "fmt",
             "clippy",
             "test",
+            "api-docs",
             "modules-check",
             "supply-chain",
             "matrix --json",

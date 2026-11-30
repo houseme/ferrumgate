@@ -368,6 +368,86 @@ struct ManagementService {
     process_start: std::time::SystemTime,
 }
 
+fn mount_directory_routes(router: ApiRouter, store: &Arc<ConfigStore>) -> ApiRouter {
+    let router = nginx_import::mount(router, store.clone());
+    let router = web_admin::mount(router, store.clone());
+    let router = portforward_admin::mount(router, store.clone());
+    cert_admin::mount(router, store.clone())
+}
+
+fn mount_restart_route(router: ApiRouter, restart: RestartTrigger) -> ApiRouter {
+    router.route(
+        Method::POST,
+        "/api/system/restart",
+        "Restart the service",
+        move || {
+            let restart = restart.clone();
+            async move {
+                // Let the response leave before the process is replaced.
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    restart.notify();
+                });
+                axum::Json(serde_json::json!({"ok": true}))
+            }
+        },
+    )
+}
+
+pub(crate) fn export_api_docs(directory: &Path) -> Result<()> {
+    // Handler state is built against a disposable store. Exporting the
+    // catalogue never opens the operator's config or starts any listener.
+    let fixture = tempfile::tempdir().context("create an API documentation fixture")?;
+    let store = ConfigStore::open(fixture.path())?;
+    let (accounts, _) = AccountManager::open(store.clone(), None)?;
+    let accounts = Arc::new(accounts);
+    let tokens = Arc::new(TokenManager::open(store.clone(), [], Instant::now())?);
+    let settings = Arc::new(SettingsState::open(store.clone(), MANAGEMENT_REGISTRY)?);
+    let enabled = MANAGEMENT_REGISTRY.resolve_enabled(&[], false);
+    let logs = fg_logging::Logs::start(fg_logging::Options::default(), std::io::sink())?;
+    let router = ApiRouter::default()
+        .with_modules(MANAGEMENT_REGISTRY, enabled.clone())
+        .with_token_authentication(tokens.clone())
+        .with_audit(AuditLog::open(store.dir())?)
+        .with_accounts(accounts.clone(), "", false)?
+        .with_logs(logs.handle())
+        .with_token_management(tokens)
+        .with_security_status(
+            accounts.clone(),
+            SecurityExposure {
+                exposed: false,
+                secure: false,
+                protected_entry: false,
+                passkey_rp: None,
+            },
+        )
+        .with_settings(settings.clone(), accounts.clone());
+    let router = mount_restart_route(router, RestartTrigger::default());
+    let router = mount_directory_routes(router, &store);
+    let router = fg_admin::update::mount_cached_state(
+        router,
+        fg_admin::update::UpdateCache::default(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    fg_admin::SystemRoutes {
+        config_dir: store.dir().to_owned(),
+        modules: Arc::new((MANAGEMENT_REGISTRY, enabled)),
+        started_at: std::time::SystemTime::now(),
+        settings: settings.snapshot(),
+        public_ip: Arc::new(|_| Box::pin(async { Err("offline catalog".to_owned()) })),
+        probe_head: Arc::new(|_, _| Box::pin(async { Err("offline catalog".to_owned()) })),
+        onboarding_store: store,
+        hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
+        admin_listen: (Ipv4Addr::LOCALHOST, 0).into(),
+        hops: Arc::new(fg_core::access_path::HopRegistry::default()),
+        signing_key: Arc::new(vec![0; 32]),
+        accounts,
+    }
+    .register(router)
+    .finish()
+    .export(directory)
+}
+
 impl ManagementService {
     async fn run(self, ready: ManagementReady, logs: &RuntimeLogs) -> Result<Outcome> {
         let Self {
@@ -439,7 +519,6 @@ impl ManagementService {
             &options.admin_prefix,
             Some(audit.clone()),
         )?);
-        let delayed = restart.clone();
         let server_language =
             fg_i18n::lang::server_language(&started.language, &started.ui_language, |name| {
                 std::env::var(name).ok()
@@ -454,29 +533,10 @@ impl ManagementService {
             .with_security_status(accounts.clone(), exposure)
             .with_token_management(tokens.clone())
             .with_managed_third_login(third_login.clone())
-            .with_settings(settings.clone(), accounts.clone())
-            .route(
-                Method::POST,
-                "/api/system/restart",
-                "Restart the service",
-                move || {
-                    let delayed = delayed.clone();
-                    async move {
-                        // Let the response leave before the process is
-                        // replaced.
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                            delayed.notify();
-                        });
-                        axum::Json(serde_json::json!({"ok": true}))
-                    }
-                },
-            );
+            .with_settings(settings.clone(), accounts.clone());
+        let router = mount_restart_route(router, restart.clone());
         let router = if shared_config_dir {
-            let router = nginx_import::mount(router, store.clone());
-            let router = web_admin::mount(router, store.clone());
-            let router = portforward_admin::mount(router, store.clone());
-            cert_admin::mount(router, store.clone())
+            mount_directory_routes(router, &store)
         } else {
             router
         };

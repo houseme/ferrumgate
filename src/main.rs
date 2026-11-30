@@ -67,7 +67,7 @@ struct RunOptions {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Export management API documentation without starting a listener.
+    /// Export core management API documentation without starting a listener.
     ApiDocs { directory: PathBuf },
     /// Validate and compile the configuration without opening listeners.
     Check {
@@ -253,9 +253,7 @@ struct McpArgs {
 async fn main() -> Result<()> {
     let Cli { run, command } = Cli::parse();
     match command.unwrap_or(Command::Run(run)) {
-        Command::ApiDocs { directory } => {
-            fg_admin::ApiRouter::default().finish().export(&directory)
-        }
+        Command::ApiDocs { directory } => bootstrap::export_api_docs(&directory),
         Command::Check { config, dir } => {
             if let Some(dir) = &dir {
                 ensure!(

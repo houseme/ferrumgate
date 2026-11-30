@@ -34,6 +34,15 @@ pub const DOC_ARGS: &[&str] = &[
     "--no-deps",
     "--document-private-items",
 ];
+// Keep the workspace feature graph used by the preceding test step.
+const API_DOCS_ARGS: &[&str] = &[
+    "test",
+    "--workspace",
+    "--locked",
+    "--offline",
+    "--test",
+    "admin_docs",
+];
 const PEBBLE_ARGS: &[&str] = &[
     "test",
     "--locked",
@@ -164,6 +173,7 @@ impl Job {
                 | Job::Matrix
                 | Job::EachFeature
                 | Job::Docs
+                | Job::ApiDocs
                 | Job::SupplyChain
                 | Job::Pebble
         )
@@ -178,7 +188,6 @@ impl Job {
             Job::X86 => "waiting on WP-65: the SMB parser crate is not testable on i686 yet",
             Job::Ui => "waiting on WP-80: the trunk-based UI build is not wired yet",
             Job::E2e => "waiting on WP-80: the browser end-to-end cases are not wired yet",
-            Job::ApiDocs => "waiting on WP-11: `fgate api-docs` snapshot comparison",
             Job::Msrv => {
                 "no minimum supported toolchain declared yet; per AGENT.md a lower toolchain must run CI before it is announced"
             }
@@ -227,6 +236,7 @@ impl Job {
                 doc.env("RUSTDOCFLAGS", RUSTDOCFLAGS_DENY_WARNINGS);
                 run_command(&mut doc, "cargo doc")?;
             }
+            Job::ApiDocs => cargo(root, API_DOCS_ARGS)?,
             Job::SupplyChain => {
                 // WP-91 §3.3: licenses + advisories + sources through
                 // cargo-deny, the RustSec audit, and an informational
@@ -485,6 +495,24 @@ mod tests {
             );
         }
         assert!(!Job::default_plan().contains(&Job::Pebble));
+    }
+
+    #[test]
+    fn api_docs_job_runs_only_the_offline_export_fixture() {
+        assert!(Job::ApiDocs.available());
+        assert!(Job::default_plan().contains(&Job::ApiDocs));
+        assert!(!Job::ApiDocs.needs_network());
+        assert_eq!(
+            API_DOCS_ARGS,
+            [
+                "test",
+                "--workspace",
+                "--locked",
+                "--offline",
+                "--test",
+                "admin_docs"
+            ]
+        );
     }
 
     #[test]

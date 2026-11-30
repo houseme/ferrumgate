@@ -488,6 +488,9 @@ impl ApiRouter {
     }
 
     pub fn finish(mut self) -> Admin {
+        if let Some(audit) = self.audit.clone() {
+            self = crate::audit::mount_query(self, audit);
+        }
         let openapi = Operation::new(
             Method::GET,
             "/api/openapi.json".into(),
@@ -504,9 +507,6 @@ impl ApiRouter {
         self.mount(openapi, move || async move {
             ([(header::CONTENT_TYPE, "application/json")], spec).into_response()
         });
-        if let Some(audit) = self.audit.clone() {
-            self = crate::audit::mount_query(self, audit);
-        }
         let modules = self.modules;
         let assets = self.assets;
         let router = self
