@@ -23,6 +23,7 @@ mod protocol_view;
 mod runtime_settings_view;
 mod storage_view;
 mod system_view;
+mod tokens_view;
 mod update_state_view;
 mod web_view;
 mod wol_view;
@@ -53,12 +54,13 @@ enum Route {
     System,
     Backup,
     ApiDocs,
+    ApiTokens,
     History,
     Audit,
 }
 
 impl Route {
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -76,6 +78,7 @@ impl Route {
         Self::System,
         Self::Backup,
         Self::ApiDocs,
+        Self::ApiTokens,
         Self::History,
         Self::Audit,
     ];
@@ -99,6 +102,7 @@ impl Route {
             Self::System => "#/system",
             Self::Backup => "#/backup",
             Self::ApiDocs => "#/api-docs",
+            Self::ApiTokens => "#/api-tokens",
             Self::History => "#/history",
             Self::Audit => "#/audit",
         }
@@ -123,13 +127,14 @@ impl Route {
             Self::System => "系统",
             Self::Backup => "备份",
             Self::ApiDocs => "API 文档",
+            Self::ApiTokens => "API 令牌",
             Self::History => "配置历史",
             Self::Audit => "操作审计",
         }
     }
 
     fn requires_admin(self) -> bool {
-        matches!(self, Self::Audit | Self::History)
+        matches!(self, Self::Audit | Self::History | Self::ApiTokens)
     }
 
     fn parse(hash: &str) -> Option<Self> {
@@ -509,7 +514,8 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
         {move || match app.route.get() {
             Route::Audit if administrator => view! { <audit_view::AuditView/> }.into_any(),
             Route::History if administrator => view! { <history_view::HistoryView/> }.into_any(),
-            Route::Overview | Route::Audit | Route::History => view! { <Overview app status=status.get_value()/> }.into_any(),
+            Route::ApiTokens if administrator => view! { <tokens_view::TokensView/> }.into_any(),
+            Route::Overview | Route::Audit | Route::History | Route::ApiTokens => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Ddns => view! { <ddns_view::DdnsView/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
             Route::Certificates => view! { <cert_view::CertView/> }.into_any(),
