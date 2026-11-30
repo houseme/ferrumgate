@@ -5,6 +5,7 @@ use crate::api::{self, Error};
 use crate::changeset_view::ChangesetView;
 use crate::confirm_view::ConfirmView;
 use crate::diagnostics_view::DiagnosticsView;
+use crate::log_sources_view::LogSourcesView;
 use crate::onboarding_view::OnboardingView;
 use crate::runtime_settings_view::RuntimeSettingsView;
 use crate::storage_view::StorageView;
@@ -81,6 +82,7 @@ pub fn SystemView(administrator: bool) -> impl IntoView {
             {administrator.then(|| view! { <RuntimeSettingsView/> })}
             {administrator.then(|| view! { <OnboardingView/> })}
             <UpdateStateView/>
+            <LogSourcesView/>
             <section class="module-panel">
                 <h2>"构建信息"</h2>
                 {move || {
