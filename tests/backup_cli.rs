@@ -22,6 +22,7 @@ use tokio::{
 };
 
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+const EXPORT_PATH: &str = "/api/system/backup";
 const SETTINGS_PATH: &str = "/api/backup/settings";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-archive-password";
@@ -207,6 +208,60 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(initial_preview["keepDays"], 0);
         assert_eq!(initial_preview["candidates"], json!([]));
         assert!(!dir.path().join("backups").exists());
+
+        for (token, cookie, expected) in [
+            (None, None, StatusCode::UNAUTHORIZED),
+            (Some(reader.as_str()), None, StatusCode::FORBIDDEN),
+            (Some(writer.as_str()), None, StatusCode::FORBIDDEN),
+            (None, Some(viewer_cookie.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            let mut export = request(Method::GET, EXPORT_PATH, token)?;
+            if let Some(cookie) = cookie {
+                export.headers_mut().insert(header::COOKIE, cookie.parse()?);
+            }
+            let response = sender.send_request(export).await?;
+            assert_eq!(response.status(), expected);
+            let error = response.into_body().collect().await?.to_bytes();
+            assert!(!std::str::from_utf8(&error)?.contains("fixture-"));
+        }
+        let mut export = request(Method::GET, EXPORT_PATH, None)?;
+        export
+            .headers_mut()
+            .insert(header::COOKIE, admin_cookie.parse()?);
+        let response = sender.send_request(export).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+        assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+        let disposition = response.headers()[header::CONTENT_DISPOSITION].to_str()?;
+        assert!(disposition.starts_with("attachment; filename=\"ferrumgate-backup-"));
+        assert!(disposition.ends_with(".zip\""));
+        let size: usize = response.headers()[header::CONTENT_LENGTH]
+            .to_str()?
+            .parse()?;
+        let bytes = response.into_body().collect().await?.to_bytes();
+        assert_eq!(size, bytes.len());
+        let exported = unpack_and_validate(&bytes)?;
+        let entry = |filename: &str| {
+            exported
+                .entries
+                .iter()
+                .find(|entry| entry.name == filename)
+                .map(|entry| entry.data.as_slice())
+        };
+        assert_eq!(entry("fixture.json"), store.load_raw("fixture")?.as_deref());
+        assert_eq!(entry("backup.json"), Some(serialized.as_slice()));
+        assert!(entry("account.json").is_some());
+        assert!(!dir.path().join("backups").exists());
+        let current_history = store.versions("backup")?;
+        assert_eq!(current_history.len(), 1);
+        assert_eq!(current_history[0].id, history[0].id);
+        let response = sender
+            .send_request(request(Method::GET, "/api/backup/status", Some(&reader))?)
+            .await?;
+        let after_export: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(after_export, active);
 
         let response = sender
             .send_request(request(Method::POST, "/api/backup/run", Some(&writer))?)
@@ -433,9 +488,11 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             doc["paths"][RETENTION_PATH]["post"]["x-token-allowed"],
             false
         );
-        let operation = &doc["paths"]["/api/backup/local/{name}"]["get"];
-        assert_eq!(operation["x-token-allowed"], false);
-        assert_eq!(operation["x-stream"], true);
+        for path in [EXPORT_PATH, "/api/backup/local/{name}"] {
+            let operation = &doc["paths"][path]["get"];
+            assert_eq!(operation["x-token-allowed"], false);
+            assert_eq!(operation["x-stream"], true);
+        }
         assert_eq!(
             doc["paths"]["/api/backup/local/{name}/preflight"]["post"]["x-token-allowed"],
             false

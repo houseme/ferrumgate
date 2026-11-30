@@ -51,7 +51,19 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
         let manager = module.manager();
         let preview = manager.clone();
         let propose = manager.clone();
+        let export = manager.clone();
         let router = router
+            .stream_route(
+                Method::GET,
+                "/api/system/backup",
+                "Download the current configuration as a private ZIP archive",
+                fg_admin::StreamPolicy::WritersOnly,
+                move || async move {
+                    fg_backup::routes::download_current(&export)
+                        .await
+                        .map_err(api_error)
+                },
+            )
             .route(
                 Method::GET,
                 RETENTION_PATH,

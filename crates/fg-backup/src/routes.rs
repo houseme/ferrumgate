@@ -43,18 +43,41 @@ pub async fn local_download(manager: &BackupManager, name: &str) -> Result<Respo
         "application/zip"
     };
     let stream = tokio_util::io::ReaderStream::with_capacity(reader, 64 * 1024);
-    Ok(Response::builder()
+    Ok(archive_response(
+        name,
+        content_type,
+        size,
+        Body::from_stream(stream),
+    ))
+}
+
+/// Exports the current configuration for the host's administrator-session route.
+#[cfg(unix)]
+pub async fn download_current(manager: &BackupManager) -> Result<Response, ManagerError> {
+    let (name, archive) = manager.export_config().await?;
+    let bytes = Bytes::from_owner(archive);
+    Ok(archive_response(
+        &name,
+        "application/zip",
+        bytes.len() as u64,
+        Body::from(bytes),
+    ))
+}
+
+#[cfg(unix)]
+fn archive_response(name: &str, content_type: &str, size: u64, body: Body) -> Response {
+    Response::builder()
         .header(CACHE_CONTROL, "no-store")
         .header(CONTENT_TYPE, content_type)
         .header(CONTENT_LENGTH, size)
-        // open_archive only accepts a canonical ASCII backup filename.
+        // Both archive paths use canonical ASCII backup filenames.
         .header(
             CONTENT_DISPOSITION,
             format!("attachment; filename=\"{name}\""),
         )
         .header("x-content-type-options", "nosniff")
-        .body(Body::from_stream(stream))
-        .expect("valid backup download headers"))
+        .body(body)
+        .expect("valid backup download headers")
 }
 
 /// Mounts all `/api/backup/*` management routes onto `router`.
@@ -426,4 +449,27 @@ fn restore_error_response(err: RestoreError) -> Response {
         }
     };
     error_response(status, &err.to_string())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn current_export_holds_the_shared_download_slot_until_body_drop() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        store.save("fixture", &json!({"enabled": true}))?;
+        let manager = BackupManager::load(store, crate::Deps::default())?;
+
+        let first = download_current(&manager).await?;
+        let _second = download_current(&manager).await?;
+        assert!(matches!(
+            download_current(&manager).await,
+            Err(ManagerError::Conflict(_))
+        ));
+        drop(first);
+        let _replacement = download_current(&manager).await?;
+        Ok(())
+    }
 }

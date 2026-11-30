@@ -130,6 +130,20 @@ impl Drop for RunningGuard {
     }
 }
 
+#[cfg(unix)]
+pub(crate) struct ExportedArchive {
+    bytes: Vec<u8>,
+    // Keep the bounded output slot until the response body releases the bytes.
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(unix)]
+impl AsRef<[u8]> for ExportedArchive {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl BackupManager {
     /// Loads `backup.json` from `store` (or initializes defaults if missing).
     pub fn load(store: Arc<ConfigStore>, deps: Deps) -> Result<Self> {
@@ -353,6 +367,39 @@ impl BackupManager {
     /// Triggers an immediate manual backup.
     pub async fn run_backup_now(&self) -> std::result::Result<BackupRunResult, ManagerError> {
         self.run_backup(BackupTrigger::Manual).await
+    }
+
+    /// Packs the current root configuration for download without publishing a backup.
+    #[cfg(unix)]
+    pub(crate) async fn export_config(
+        &self,
+    ) -> std::result::Result<(String, ExportedArchive), ManagerError> {
+        let downloads = self.downloads.clone();
+        let permit = downloads.try_slot()?;
+        let lock = self
+            .run_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
+        let cancel = self.cancel.clone();
+        let now = (self.clock)();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            if cancel.is_cancelled() {
+                return Err(ManagerError::Conflict("backup runtime is draining".into()));
+            }
+            let bytes = downloads.pack_current_config(now)?;
+            let name = archive::format_backup_filename(now, false);
+            Ok((
+                name,
+                ExportedArchive {
+                    bytes,
+                    _permit: permit,
+                },
+            ))
+        })
+        .await
+        .map_err(|_| ManagerError::Io("backup export failed".into()))?
     }
 
     /// Executes a backup run (packing, optional encryption, writing to target, pruning old backups,

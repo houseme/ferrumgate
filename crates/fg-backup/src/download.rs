@@ -12,12 +12,14 @@ use rustix::{
     fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat},
     io::Errno,
 };
+use time::OffsetDateTime;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf, Take},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
 use crate::{
+    archive::{self, ArchiveEntry},
     model::limits,
     restore::{self, RestoreError, RestorePreflight},
     retention::{RetentionCandidate, parse_backup_timestamp},
@@ -45,6 +47,13 @@ impl LocalDownloads {
         })
     }
 
+    pub(crate) fn try_slot(&self) -> Result<OwnedSemaphorePermit, ManagerError> {
+        self.slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ManagerError::Conflict("backup downloads are busy".into()))
+    }
+
     pub(crate) async fn open_archive(
         &self,
         name: &str,
@@ -52,11 +61,7 @@ impl LocalDownloads {
         if parse_backup_timestamp(name).is_none() {
             return Err(ManagerError::BadRequest("invalid backup filename".into()));
         }
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| ManagerError::Conflict("backup downloads are busy".into()))?;
+        let permit = self.try_slot()?;
         let config_dir = self.config_dir.clone();
         let name = name.to_owned();
         let (file, size, permit) = tokio::task::spawn_blocking(move || {
@@ -72,6 +77,68 @@ impl LocalDownloads {
             },
             size,
         ))
+    }
+
+    /// Packs private top-level JSON files from the pinned configuration directory.
+    pub(crate) fn pack_current_config(&self, now: OffsetDateTime) -> Result<Vec<u8>, ManagerError> {
+        let owner = self.config_dir.metadata().map_err(io_error)?.uid();
+        let mut entries = Vec::new();
+        let mut remaining = limits::MAX_ARCHIVE_BYTES;
+        let names = Dir::read_from(self.config_dir.as_ref()).map_err(open_error)?;
+        for (index, entry) in names.enumerate() {
+            if index >= limits::MAX_LOCAL_DIRECTORY_ENTRIES + 2 {
+                return Err(export_invalid());
+            }
+            let entry = entry.map_err(open_error)?;
+            let name = entry.file_name();
+            let Ok(basename) = name.to_str() else {
+                continue;
+            };
+            if !archive::is_valid_config_filename(basename) {
+                continue;
+            }
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            let file = match openat(self.config_dir.as_ref(), name, flags, Mode::empty()) {
+                Ok(file) => File::from(file),
+                Err(Errno::NOENT | Errno::LOOP) => continue,
+                Err(error) => return Err(open_error(error)),
+            };
+            let meta = file.metadata().map_err(io_error)?;
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.uid() != owner || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+                return Err(ManagerError::Forbidden(
+                    "configuration file is not private".into(),
+                ));
+            }
+            let limit = remaining.min(limits::MAX_SINGLE_FILE_BYTES);
+            if entries.len() == limits::MAX_ARCHIVE_ENTRIES || meta.len() > limit as u64 {
+                return Err(export_invalid());
+            }
+            let mut data = Vec::with_capacity(meta.len() as usize);
+            file.take(limit as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(io_error)?;
+            if data.len() > limit {
+                return Err(export_invalid());
+            }
+            let json = std::str::from_utf8(&data).map_err(|_| export_invalid())?;
+            serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| export_invalid())?;
+            remaining -= data.len();
+            entries.push(ArchiveEntry {
+                name: basename.into(),
+                data,
+            });
+        }
+        if entries.is_empty() {
+            return Err(export_invalid());
+        }
+        let archive = archive::pack_entries(&entries, now).map_err(|_| export_invalid())?;
+        if archive.len() as u64 > limits::MAX_LOCAL_DOWNLOAD_BYTES {
+            return Err(export_invalid());
+        }
+        Ok(archive)
     }
 
     /// Preflights a pinned local archive without opening any live settings.
@@ -194,6 +261,10 @@ fn open_error(error: Errno) -> ManagerError {
 
 fn io_error(_: io::Error) -> ManagerError {
     ManagerError::Io("backup download failed".into())
+}
+
+fn export_invalid() -> ManagerError {
+    ManagerError::Io("cannot export current configuration".into())
 }
 
 /// A download retains its slot and original file until the response body is dropped.
