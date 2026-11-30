@@ -7,9 +7,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::config::Routes;
+
 use super::{
     ObsHub, SiteObs,
     latency::{LATENCY_BUCKETS, quantile_from_counts},
+    minute_ring::BackendPerfSnapshot,
+    routes::pool_status,
 };
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -29,6 +33,8 @@ pub struct SiteWindowSnapshot {
     pub latency_p95: Option<f64>,
     pub window_requests: u64,
     pub window_span: Duration,
+    pub backends: Vec<BackendPerfSnapshot>,
+    pub backends_truncated: bool,
 }
 
 struct SiteWindow {
@@ -44,7 +50,12 @@ struct Counters {
 }
 
 impl SitePerfSampler {
-    pub(crate) fn sample(&mut self, hub: Option<&ObsHub>, now: Instant) -> Vec<SiteWindowSnapshot> {
+    pub(crate) fn sample(
+        &mut self,
+        hub: Option<&ObsHub>,
+        routes: Option<&Routes>,
+        now: Instant,
+    ) -> Vec<SiteWindowSnapshot> {
         let Some(hub) = hub else {
             self.sites.clear();
             return Vec::new();
@@ -78,7 +89,28 @@ impl SitePerfSampler {
                         source,
                         samples: VecDeque::with_capacity(MAX_SAMPLES),
                     });
-                out.push(window.observe(site_key.clone(), site, now));
+                let mut sample = window.observe(site_key.clone(), site, now);
+                if let Some(routes) = routes {
+                    let (rows, truncated) = pool_status(routes, site, &site.meta_snapshot());
+                    sample.backends_truncated = truncated;
+                    sample.backends = rows
+                        .into_iter()
+                        .map(|row| {
+                            let domain = row.domain_index;
+                            let backend = row.backend_index;
+                            let name = match row.location_index {
+                                Some(location) => format!("d{domain}:l{location}:b{backend}"),
+                                None => format!("d{domain}:b{backend}"),
+                            };
+                            BackendPerfSnapshot {
+                                name,
+                                healthy: row.health.healthy,
+                                conns: u64::from(row.health.conns),
+                            }
+                        })
+                        .collect();
+                }
+                out.push(sample);
                 self.sites.insert(key, window);
             }
         }
@@ -114,6 +146,8 @@ impl SiteWindow {
             latency_p95: None,
             window_requests: 0,
             window_span: Duration::ZERO,
+            backends: Vec::new(),
+            backends_truncated: false,
         };
         if let Some(oldest) = self.samples.front() {
             let span = now.duration_since(oldest.at);
@@ -163,7 +197,7 @@ mod tests {
         let site = hub.site("edge", "test").unwrap();
         let now = Instant::now();
         let mut sampler = SitePerfSampler::default();
-        let baseline = sampler.sample(Some(&hub), now);
+        let baseline = sampler.sample(Some(&hub), None, now);
         assert_eq!(baseline[0].qps, None);
         assert_eq!(baseline[0].active, 0);
 
@@ -171,27 +205,27 @@ mod tests {
         site.topo.cum_requests.store(20, Ordering::Relaxed);
         site.cum_by_class[3].store(2, Ordering::Relaxed);
         site.latency.observe_cumulative(Duration::from_millis(10));
-        let window = sampler.sample(Some(&hub), now + Duration::from_secs(5));
+        let window = sampler.sample(Some(&hub), None, now + Duration::from_secs(5));
         assert_eq!(window[0].active, 1);
         assert_eq!(window[0].qps, Some(4.0));
         assert_eq!(window[0].err5xx, Some(10.0));
         assert_eq!(window[0].latency_p95, Some(10.0));
         assert_eq!(window[0].window_requests, 20);
 
-        let late = sampler.sample(Some(&hub), now + Duration::from_secs(66));
+        let late = sampler.sample(Some(&hub), None, now + Duration::from_secs(66));
         assert_eq!(late[0].qps, None);
         assert_eq!(late[0].latency_p95, None);
         site.reset();
-        let reset = sampler.sample(Some(&hub), now + Duration::from_secs(71));
+        let reset = sampler.sample(Some(&hub), None, now + Duration::from_secs(71));
         assert_eq!(reset[0].qps, None);
         assert_eq!(reset[0].active, 1);
         site.topo.dec_active();
 
         let reloaded = passive::prepare(&listener, None)?;
-        let replaced = sampler.sample(Some(&reloaded), now + Duration::from_secs(76));
+        let replaced = sampler.sample(Some(&reloaded), None, now + Duration::from_secs(76));
         assert_eq!(replaced[0].window_span, Duration::ZERO);
         assert_eq!(replaced[0].active, 0);
-        assert!(sampler.sample(None, now).is_empty());
+        assert!(sampler.sample(None, None, now).is_empty());
         assert!(sampler.sites.is_empty());
         Ok(())
     }

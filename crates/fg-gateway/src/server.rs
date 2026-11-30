@@ -104,7 +104,11 @@ impl WebObservations {
     ) -> Vec<crate::web::obs::performance::SiteWindowSnapshot> {
         let current = self.0.load();
         let hub = current.proxy.observations().map(Arc::as_ref);
-        sampler.sample(hub, std::time::Instant::now())
+        sampler.sample(
+            hub,
+            Some(current.proxy.observation_routes()),
+            std::time::Instant::now(),
+        )
     }
 }
 

@@ -77,6 +77,7 @@ pub struct SiteSnapshot {
     pub window_requests: u64,
     pub window_span: Duration,
     pub backends: Vec<BackendSnapshot>,
+    pub backends_truncated: bool,
 }
 
 /// Row returned by `GET /api/perf/sites`.
@@ -92,6 +93,7 @@ pub struct SiteView {
     pub healthy_backends: usize,
     pub total_backends: usize,
     pub backends: Vec<BackendSnapshot>,
+    pub backends_truncated: bool,
 }
 
 impl From<&SiteSnapshot> for SiteView {
@@ -107,6 +109,7 @@ impl From<&SiteSnapshot> for SiteView {
             healthy_backends,
             total_backends: site.backends.len(),
             backends: site.backends.clone(),
+            backends_truncated: site.backends_truncated,
         }
     }
 }

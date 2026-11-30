@@ -195,6 +195,7 @@ async fn harness() -> Harness {
                 latency_p95: Some(12.0),
                 window_requests: 50,
                 window_span: Duration::from_secs(60),
+                backends_truncated: false,
                 backends: vec![BackendSnapshot {
                     name: "up1".to_owned(),
                     healthy: true,

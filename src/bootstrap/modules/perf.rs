@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use fg_gateway::{WebObservations, web::obs::performance::SitePerfSampler};
-use fg_perf::{SiteSnapshot, SiteStatsReader};
+use fg_perf::{BackendSnapshot, SiteSnapshot, SiteStatsReader};
 
 pub(super) fn site_reader(observations: WebObservations) -> SiteStatsReader {
     let sampler = Mutex::new(SitePerfSampler::default());
@@ -18,7 +18,16 @@ pub(super) fn site_reader(observations: WebObservations) -> SiteStatsReader {
                 latency_p95: site.latency_p95,
                 window_requests: site.window_requests,
                 window_span: site.window_span,
-                ..SiteSnapshot::default()
+                backends: site
+                    .backends
+                    .into_iter()
+                    .map(|backend| BackendSnapshot {
+                        name: backend.name,
+                        healthy: backend.healthy,
+                        conns: backend.conns,
+                    })
+                    .collect(),
+                backends_truncated: site.backends_truncated,
             })
             .collect()
     })
