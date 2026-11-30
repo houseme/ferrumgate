@@ -8,6 +8,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::i18n::Locale;
 
+pub use crate::login_style::BASE_SHELL_CSS;
+
 /// Verified HTML fragment that has already been escaped or sanitized.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafeHtml(pub(crate) String);
@@ -204,37 +206,6 @@ pub fn format_utc_timestamp(ts: OffsetDateTime) -> String {
     dt.format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
-
-/// Shared base CSS variables and reset using system UI and monospace font
-/// stacks (zero external fonts or CDN URLs).
-pub const BASE_SHELL_CSS: &str = r#"
-:root {
-  color-scheme: light dark;
-  --fg-font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --fg-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --fg-font-serif: ui-serif, Georgia, Cambria, "Times New Roman", "Songti SC", serif;
-  --fg-accent: #10b981;
-  --fg-accent-ink: #ffffff;
-  --fg-bg: #f8fafc;
-  --fg-surface: #ffffff;
-  --fg-text: #0f172a;
-  --fg-muted: #64748b;
-  --fg-border: #e2e8f0;
-  --fg-danger: #ef4444;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --fg-bg: #090d16;
-    --fg-surface: #111827;
-    --fg-text: #f1f5f9;
-    --fg-muted: #94a3b8;
-    --fg-border: #1e293b;
-    --fg-danger: #f87171;
-  }
-}
-*, *::before, *::after { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; min-height: 100%; font-family: var(--fg-font-sans); background: var(--fg-bg); color: var(--fg-text); -webkit-font-smoothing: antialiased; }
-"#;
 
 /// Parameters for assembling a complete HTML5 visitor document.
 #[derive(Clone, Debug)]

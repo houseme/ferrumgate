@@ -1,19 +1,18 @@
 //! Login page model and rendering (WP-24 steps 8/10): the `loginPage`
 //! branding model (WP-24 §3.3「登录页外观」), its limit validation
-//! (§3.4) and the one style this package renders — a complete
-//! default-look login document built from inline styles.
+//! (§3.4) and the standalone site login document with optional built-in skins.
 //!
 //! Legal style ids and their plan §3.3 counterparts (English names are
 //! chosen by this task):
 //! `default`=默认样式、`split`=分屏、`minimal`=极简、`terminal`=终端、
 //! `letter`=信笺、`brutal`=粗野、`aurora`=极光、`pixel`=像素、
 //! `blueprint`=蓝图. (The plan also names 锁屏 — upstream `lockscreen`;
-//! the fixed legal set of this task does not carry a separate id for it,
-//! these nine values are the only ones accepted.) Only the `default`
-//! look is rendered here; the other style assets migrate with WP-86.
+//! these nine IDs are the original model values.) Non-default site overrides
+//! select built-in styles from `fg-page`.
 #![allow(dead_code)]
 
 use super::AUTH_PATH;
+use fg_page::login_style::{BASE_SHELL_CSS, LoginSkin};
 use serde::{Deserialize, Serialize};
 
 /// §3.4: the login-page title is at most 60 characters.
@@ -136,7 +135,7 @@ const DEFAULT_TITLE: &str = "请登录";
 /// See [`DEFAULT_TITLE`].
 const DEFAULT_DESCRIPTION: &str = "此站点受保护，请输入用户名与密码继续访问。";
 
-/// Renders the default look: a complete standalone HTML document with
+/// Renders a complete standalone HTML document with
 /// inline styles only (no scripts, no external resources). The form
 /// posts to [`AUTH_PATH`]; `next` rides along as a hidden field;
 /// `error` (when present) shows above the form; `need_code` adds the
@@ -152,6 +151,13 @@ pub fn render(
     shown_host: &str,
     next: &str,
 ) -> String {
+    let requested_skin = page.style.trim();
+    let skin = if requested_skin.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        LoginSkin::from_id(requested_skin)
+    };
+    let styled = |markup| if skin.is_some() { markup } else { "" };
     let title = if page.title.is_empty() {
         DEFAULT_TITLE
     } else {
@@ -162,26 +168,54 @@ pub fn render(
     } else {
         &page.description
     };
-    let mut out = String::with_capacity(4096 + page.css.len());
+    let base_capacity = if skin.is_some() { 8192 } else { 4096 };
+    let mut out = String::with_capacity(base_capacity + page.css.len());
     out.push_str("<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n");
     out.push_str("<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     out.push_str("<meta name=\"robots\" content=\"noindex,nofollow\">\n<title>");
     out.push_str(&html_escape(title));
     out.push_str("</title>\n<style>");
-    out.push_str(BASE_CSS);
+    if let Some(skin) = skin {
+        out.push_str(BASE_SHELL_CSS);
+        out.push_str(".fg-login-card label { display: block; margin-bottom: 1rem; }\n");
+        skin.append_styles(&mut out);
+    } else {
+        out.push_str(BASE_CSS);
+    }
     out.push_str("</style>\n");
     if !page.css.is_empty() {
         out.push_str("<style>");
         out.push_str(&css_escape(&page.css));
         out.push_str("</style>\n");
     }
-    out.push_str("</head>\n<body>\n<main>\n<h1>");
+    out.push_str("</head>\n");
+    if let Some(skin) = skin {
+        out.push_str("<body class=\"fg-login-body skin-");
+        out.push_str(skin.as_str());
+        out.push_str("\">\n<main class=\"fg-login-shell\"><div class=\"fg-login-frame\">\n");
+        if skin == LoginSkin::Split {
+            out.push_str("<aside class=\"fg-login-showcase\"><h2>");
+            out.push_str(&html_escape(shown_host));
+            out.push_str("</h2></aside>\n");
+        }
+        out.push_str("<section class=\"fg-login-card\"><header class=\"fg-login-header\">\n");
+    } else {
+        out.push_str("<body>\n<main>\n");
+    }
+    out.push_str("<h1");
+    out.push_str(styled(" class=\"fg-login-title\""));
+    out.push('>');
     out.push_str(&html_escape(title));
-    out.push_str("</h1>\n<p class=\"desc\">");
+    out.push_str("</h1>\n<p class=\"desc");
+    out.push_str(styled(" fg-login-subtitle"));
+    out.push_str("\">");
     out.push_str(&html_escape(description));
     out.push_str("</p>\n");
+    out.push_str(styled("</header>\n"));
     if let Some(message) = error {
-        out.push_str("<p class=\"error\" role=\"alert\">");
+        out.push_str("<p class=\"error");
+        out.push_str(styled(" fg-login-alert"));
+        out.push_str("\" role=\"alert\">");
         out.push_str(&html_escape(message));
         out.push_str("</p>\n");
     }
@@ -189,17 +223,31 @@ pub fn render(
     out.push_str(AUTH_PATH);
     out.push_str("\">\n<input type=\"hidden\" name=\"next\" value=\"");
     out.push_str(&html_escape(next));
-    out.push_str("\">\n<label>用户名\n<input name=\"username\" autocomplete=\"username\" required></label>\n");
-    out.push_str("<label>密码\n<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label>\n");
+    out.push_str("\">\n<label>用户名\n<input");
+    out.push_str(styled(" class=\"fg-input\""));
+    out.push_str(" name=\"username\" autocomplete=\"username\" required></label>\n");
+    out.push_str("<label>密码\n<input");
+    out.push_str(styled(" class=\"fg-input\""));
+    out.push_str(" type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label>\n");
     if need_code {
-        out.push_str("<label>验证码\n<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required></label>\n");
+        out.push_str("<label>验证码\n<input");
+        out.push_str(styled(" class=\"fg-input fg-input-totp\""));
+        out.push_str(" name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required></label>\n");
     }
-    out.push_str("<button type=\"submit\">登录</button>\n</form>\n</main>\n");
+    out.push_str("<button");
+    out.push_str(styled(" class=\"fg-btn fg-btn-primary\""));
+    out.push_str(" type=\"submit\">登录</button>\n</form>\n");
+    if skin.is_none() {
+        out.push_str("</main>\n");
+    }
     if !page.hide_footer {
-        out.push_str("<footer>");
+        out.push_str("<footer");
+        out.push_str(styled(" class=\"fg-login-foot\""));
+        out.push('>');
         out.push_str(&html_escape(shown_host));
         out.push_str(" · FerrumGate</footer>\n");
     }
+    out.push_str(styled("</section></div></main>\n"));
     out.push_str("</body>\n</html>\n");
     out
 }
@@ -237,7 +285,10 @@ fn css_escape(value: &str) -> String {
 use super::AuthPathReply;
 
 /// Content type of every rendered page.
-const HTML: &str = "text/html; charset=utf-8";
+pub(crate) const HTML: &str = "text/html; charset=utf-8";
+/// Script-free site login pages admit local form posts and inline skin CSS only.
+pub(crate) const CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'";
 /// Content type of the empty-body redirects and throttle replies.
 const TEXT: &str = "text/plain; charset=utf-8";
 

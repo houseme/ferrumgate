@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod login_style;
+
 use axum::{
     body::{Body, Bytes},
     http::{HeaderMap, HeaderValue, StatusCode, header},
