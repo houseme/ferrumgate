@@ -2,6 +2,7 @@ use leptos::prelude::*;
 use serde::Deserialize;
 
 use crate::api::{self, Error};
+use crate::changeset_view::ChangesetView;
 use crate::confirm_view::ConfirmView;
 
 const LOG_LIMIT: usize = 50;
@@ -69,6 +70,7 @@ pub fn SystemView(administrator: bool) -> impl IntoView {
         <section class="system-page">
             <h1>"系统"</h1>
             {administrator.then(|| view! { <ConfirmView/> })}
+            {administrator.then(|| view! { <ChangesetView/> })}
             <section class="module-panel">
                 <h2>"构建信息"</h2>
                 {move || {

@@ -1,6 +1,7 @@
 mod api;
 mod audit_view;
 mod backup_view;
+mod changeset_view;
 mod confirm_view;
 mod cron_view;
 mod docker_view;
