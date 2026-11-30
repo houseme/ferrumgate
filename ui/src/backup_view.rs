@@ -10,6 +10,7 @@ use crate::{
 
 const MAX_PREFLIGHT_ENTRIES: usize = 256;
 const PREFLIGHT_NAMES_PER_GROUP: usize = 12;
+const MAX_RETENTION_CANDIDATES: usize = 4096;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,6 +40,31 @@ struct BackupEntry {
     size: u64,
     created_at: String,
     encrypted: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetentionPreview {
+    evaluated_at: String,
+    keep_count: u32,
+    keep_days: u32,
+    candidates: Vec<String>,
+}
+
+impl RetentionPreview {
+    fn validate(self) -> Result<Self, Error> {
+        if self.candidates.len() > MAX_RETENTION_CANDIDATES
+            || !self.candidates.iter().all(|name| {
+                name.starts_with("ferrumgate-backup-")
+                    && !name.contains(['/', '\\'])
+                    && !name.chars().any(char::is_control)
+                    && (name.ends_with(".zip") || name.ends_with(".zip.enc"))
+            })
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Deserialize)]
@@ -280,6 +306,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                     ).into_any(),
                 })}
             </section>
+            <RetentionPanel/>
             {move || selection.with(|selection| selection.as_ref().map(preflight_panel))}
             {move || verification.archive.get().map(|archive| view! {
                 <VerificationPanel archive verifying=verification.running/>
@@ -400,6 +427,103 @@ fn archive_table(
 }
 
 #[component]
+fn RetentionPanel() -> impl IntoView {
+    let preview = Action::new_local(|_: &()| async {
+        api::get::<RetentionPreview>("api/backup/retention-preview")
+            .await?
+            .validate()
+    });
+    let page = RwSignal::new(1_usize);
+    let busy = move || preview.pending().get();
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="backup-retention-heading"
+            aria-busy=move || if busy() { "true" } else { "false" }>
+            <div class="overview-heading">
+                <h2 id="backup-retention-heading">"本地保留策略"</h2>
+                <button class="quiet" type="button" disabled=busy on:click=move |_| {
+                    if !preview.pending().get_untracked() {
+                        page.set(1);
+                        preview.dispatch(());
+                    }
+                }>"预览清理候选"</button>
+            </div>
+            {move || {
+                if busy() {
+                    return view! { <p class="list-empty" role="status">"正在计算清理候选…"</p> }.into_any();
+                }
+                preview.value().with(|result| match result {
+                    None => ().into_any(),
+                    Some(Ok(result)) => retention_details(result, page).into_any(),
+                    Some(Err(error)) => {
+                        let message = match error {
+                            Error::Http(403) => "当前会话无预览权限，或备份目录无法读取。",
+                            Error::Http(404) => "此实例未提供本地保留策略预览。",
+                            Error::Http(409) => "备份服务繁忙，请稍后重试。",
+                            Error::Http(503) => "备份目录条目超过预览上限。",
+                            other => read_notice(other),
+                        };
+                        view! { <p class="list-empty" role="status">{message}</p> }.into_any()
+                    }
+                })
+            }}
+        </section>
+    }
+}
+
+fn retention_details(result: &RetentionPreview, page: RwSignal<usize>) -> impl IntoView + use<> {
+    let at = result.evaluated_at.clone();
+    let keep_count = match result.keep_count {
+        0 => "不限".to_owned(),
+        count => format!("{count} 份"),
+    };
+    let keep_days = match result.keep_days {
+        0 => "不限".to_owned(),
+        days => format!("{days} 天"),
+    };
+    let window = paginate(&result.candidates, page.get(), DEFAULT_PAGE_SIZE);
+    let current = window.number;
+    let pages = window.count;
+    let summary = format!(
+        "第 {current} / {pages} 页，共 {} 项",
+        result.candidates.len()
+    );
+    let rows = window
+        .rows
+        .iter()
+        .map(|name| {
+            view! { <tr><td>{name.clone()}</td></tr> }
+        })
+        .collect_view();
+    let time_text = at.clone();
+    view! {
+        <dl class="metrics">
+            <div><dt>"最多保留"</dt><dd>{keep_count}</dd></div>
+            <div><dt>"保留时间"</dt><dd>{keep_days}</dd></div>
+            <div><dt>"评估时间"</dt><dd><time datetime=at>{time_text}</time></dd></div>
+        </dl>
+        {if result.candidates.is_empty() {
+            view! { <p class="list-empty" role="status">"当前没有清理候选。"</p> }.into_any()
+        } else {
+            view! {
+                <div class="configuration-table">
+                    <table aria-label="本地备份清理候选">
+                        <thead><tr><th scope="col">"候选归档（最旧优先）"</th></tr></thead>
+                        <tbody>{rows}</tbody>
+                    </table>
+                </div>
+                <div class="list-pagination">
+                    <span role="status">{summary}</span>
+                    <button class="quiet" type="button" disabled=current == 1
+                        on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+                    <button class="quiet" type="button" disabled={current >= pages}
+                        on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+                </div>
+            }.into_any()
+        }}
+    }
+}
+
+#[component]
 fn VerificationPanel(archive: ArchiveToVerify, verifying: RwSignal<bool>) -> impl IntoView {
     let digest = NodeRef::<html::Input>::new();
     let result = RwSignal::new(None::<Result<VerificationResult, Error>>);
@@ -509,6 +633,40 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_candidates_require_bounded_local_archive_names() {
+        let preview = |candidates| RetentionPreview {
+            evaluated_at: "2026-12-01T00:00:00Z".into(),
+            keep_count: 7,
+            keep_days: 0,
+            candidates,
+        };
+        assert!(
+            preview(vec!["ferrumgate-backup-旧归档.zip.enc".into()])
+                .validate()
+                .is_ok()
+        );
+        for name in [
+            "/backup/ferrumgate-backup-archive.zip",
+            "ferrumgate-backup-folder/archive.zip",
+            "ferrumgate-backup-archive\n.zip",
+            "gately-backup-archive.zip",
+        ] {
+            assert!(matches!(
+                preview(vec![name.into()]).validate(),
+                Err(Error::BadResponse)
+            ));
+        }
+        assert!(matches!(
+            preview(vec![
+                "ferrumgate-backup-archive.zip".into();
+                MAX_RETENTION_CANDIDATES + 1
+            ])
+            .validate(),
+            Err(Error::BadResponse)
+        ));
+    }
 
     #[test]
     fn archives_accept_safe_names_without_using_private_metadata() {
