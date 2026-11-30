@@ -87,7 +87,10 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         "credentials":{"id":"fixture-ddns-id","secret":"fixture-ddns-secret","extra":{"credential":"fixture-ddns-extra"}},
         "ipv4":{"command":"fixture-ddns-command"},
         "webhook":{"url":"https://fixture.test/fixture-ddns-hook","proxy":"http://user:fixture-ddns-proxy@127.0.0.1:18080"},
-        "records":[{"key":"112345abcdef", "zone":"example.test", "value":"fixture-ddns-record"}],
+        "records":[
+            {"key":" 112345abcdef ", "zone":"example.test", "value":"fixture-ddns-record", "group":"old"},
+            {"key":"312345abcdef", "zone":"example.test", "sub":"lab", "ttl":120, "group":"leave-me"},
+        ],
     },{
         "key":"212345abcdef", "name":"lab", "provider":"cloudflare", "group":"old",
         "credentials":{"id":"fixture-ddns-id-2","secret":"fixture-ddns-secret-2"},
@@ -176,7 +179,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert!(!std::str::from_utf8(&body)?.contains("fixture-ddns-"));
     let body: Value = serde_json::from_slice(&body)?;
     assert_eq!(body[0]["name"], "home");
-    assert_eq!(body[0]["recordCount"], 1);
+    assert_eq!(body[0]["recordCount"], 2);
     assert_eq!(
         request(address, Method::POST, "/api/ddns/tasks", Some(&token))
             .await?
@@ -480,6 +483,77 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert!(!headers.contains_key("x-ferrumgate-activation"));
     assert_eq!(store.versions("ddns")?.len(), 5);
     assert_eq!(store.load_raw("ddns")?.as_deref(), Some(saved.as_slice()));
+
+    let layout_path = "/api/ddns/tasks/012345abcdef/records-layout";
+    let layout =
+        Some(r#"{"keys":["312345abcdef","112345abcdef"],"groups":{"112345abcdef":"  家庭  "}}"#);
+    let oversized_group = json!({
+        "keys": ["312345abcdef", "112345abcdef"],
+        "groups": {"112345abcdef": "组".repeat(65)},
+    })
+    .to_string();
+    for (credential, payload, expected_status) in [
+        (None, layout, StatusCode::UNAUTHORIZED),
+        (Some(token.as_str()), layout, StatusCode::FORBIDDEN),
+        (
+            Some(writer.as_str()),
+            Some(r#"{"keys":["112345abcdef","112345abcdef"]}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Some(r#"{"keys":["312345abcdef"]}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Some(r#"{"keys":["312345abcdef","112345abcdef"],"groups":{"missing":"ops"}}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Some(oversized_group.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Some(
+                r#"{"keys":["312345abcdef","112345abcdef"],"groups":{"112345abcdef":"ops\u0000team"}}"#,
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, headers, body) =
+            request_with_body(address, Method::PUT, layout_path, credential, payload).await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&body)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(saved.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 5);
+
+    let (status, headers, body) =
+        request_with_body(address, Method::PUT, layout_path, Some(&writer), layout).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    let records = expected["tasks"][1]["records"]
+        .as_array_mut()
+        .context("expected records")?;
+    records.swap(0, 1);
+    records[1]["group"] = "家庭".into();
+    let layout_saved = store.load_raw("ddns")?.context("saved record layout")?;
+    assert_eq!(serde_json::from_slice::<Value>(&layout_saved)?, expected);
+
+    let (status, headers, _) =
+        request_with_body(address, Method::PUT, layout_path, Some(&writer), layout).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.versions("ddns")?.len(), 6);
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(layout_saved.as_slice())
+    );
     child.kill().await?;
     Ok(())
 }

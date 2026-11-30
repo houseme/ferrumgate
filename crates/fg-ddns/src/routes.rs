@@ -131,6 +131,8 @@ pub(crate) fn mount_admin(
     let settings_worker = worker.clone();
     let metadata_store = store.clone();
     let metadata_worker = worker.clone();
+    let layout_store = store.clone();
+    let layout_worker = worker.clone();
     let group_store = store.clone();
     let group_worker = worker.clone();
     let order_store = store.clone();
@@ -231,6 +233,22 @@ pub(crate) fn mount_admin(
                         Ok((json!({"ok": true}), changed))
                     },
                 )
+                .await
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/records-layout",
+            "Save DDNS record order and groups for the next restart",
+            512 * 1024,
+            move |Path(key): Path<String>, ApiJson(layout): ApiJson<Layout>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(layout_store, layout_worker, move |store, raw, config| {
+                    let changed = stage_records_layout(store, raw, config, &key, layout)?;
+                    Ok((json!({"ok": true}), changed))
+                })
                 .await
             },
         )
@@ -406,6 +424,76 @@ fn stage_task_metadata(
             .ok_or_else(config_error)?;
         entry.insert("name".to_owned(), Value::from(name));
         entry.insert("remark".to_owned(), Value::from(remark));
+        Ok(())
+    })
+}
+
+fn stage_records_layout(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    key: &str,
+    Layout { keys, groups }: Layout,
+) -> Result<bool, ApiError> {
+    let (task_index, task) = unique_managed_task(config.tasks, key)?;
+    if keys.len() != task.records.len()
+        || keys.len() > limits::RECORDS_MAX
+        || keys.iter().any(String::is_empty)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "layout must include every valid record once",
+        ));
+    }
+    let indices = find_record_indices(task.records.iter().map(|record| record.key.trim()), &keys)
+        .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "layout contains an unknown or duplicate record key",
+        )
+    })?;
+    let mut groups = groups.unwrap_or_default();
+    let mut changed_groups = Vec::new();
+    for (key, &index) in keys.iter().zip(&indices) {
+        if let Some(group) = groups.remove(key) {
+            let group = group.trim();
+            if group.chars().count() > limits::GROUP_MAX_CHARS
+                || group.chars().any(char::is_control)
+            {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid DDNS record group name",
+                ));
+            }
+            if task.records[index].group.trim() != group {
+                changed_groups.push((index, group.to_owned()));
+            }
+        }
+    }
+    if !groups.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "layout contains a group for an unknown record",
+        ));
+    }
+    if changed_groups.is_empty() && indices.iter().copied().eq(0..indices.len()) {
+        return Ok(false);
+    }
+
+    update_managed_document(store, raw, |document| {
+        let records = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(task_index))
+            .and_then(|task| task.get_mut("records"))
+            .and_then(Value::as_array_mut)
+            .ok_or_else(config_error)?;
+        for (index, group) in changed_groups {
+            records[index]
+                .as_object_mut()
+                .ok_or_else(config_error)?
+                .insert("group".to_owned(), Value::from(group));
+        }
+        reorder(records, indices);
         Ok(())
     })
 }
@@ -1157,14 +1245,15 @@ async fn records_layout(
         let index = locate(&config.tasks, &task_key)?;
         let task = &mut config.tasks[index];
         // The full ordered list of the task's record keys.
-        let record_keys: Vec<String> = task.records.iter().map(|r| r.key.clone()).collect();
-        if keys.len() != record_keys.len() {
+        if keys.len() != task.records.len() {
             return Err(Failure::Api(
                 StatusCode::BAD_REQUEST,
                 "layout must include every record once".into(),
             ));
         }
-        let Some(indices) = find_record_indices(&record_keys, &keys) else {
+        let Some(indices) =
+            find_record_indices(task.records.iter().map(|record| record.key.as_str()), &keys)
+        else {
             return Err(Failure::Api(
                 StatusCode::BAD_REQUEST,
                 "layout contains an unknown or duplicate record key".into(),
@@ -1194,7 +1283,10 @@ async fn records_layout(
 
 /// Maps requested record keys (each once) onto positions; `None` when a
 /// key is unknown or duplicated.
-fn find_record_indices(records: &[String], keys: &[String]) -> Option<Vec<usize>> {
+fn find_record_indices<'a>(
+    records: impl Iterator<Item = &'a str>,
+    keys: &[String],
+) -> Option<Vec<usize>> {
     let mut slots: HashMap<_, _> = keys
         .iter()
         .enumerate()
@@ -1204,8 +1296,8 @@ fn find_record_indices(records: &[String], keys: &[String]) -> Option<Vec<usize>
         return None;
     }
     let mut indices = vec![0; keys.len()];
-    for (index, key) in records.iter().enumerate() {
-        if let Some(slot) = slots.remove(key.as_str()) {
+    for (index, key) in records.enumerate() {
+        if let Some(slot) = slots.remove(key) {
             indices[slot] = index;
             if slots.is_empty() {
                 break;
