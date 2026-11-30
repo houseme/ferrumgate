@@ -9,8 +9,14 @@ use std::{io::Cursor, sync::Arc};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
+#[cfg(unix)]
+use axum::http::StatusCode;
+#[cfg(unix)]
+use fg_admin::ApiError;
 use fg_config::{ConfigStore, Loaded};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde_json::Value;
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     sync::Mutex,
@@ -238,13 +244,87 @@ impl StorageManager {
     }
 
     #[cfg(unix)]
-    pub(crate) fn stage_local_mount(&self, mut mount: Mount) -> Result<String, fg_admin::ApiError> {
-        use axum::http::StatusCode;
-        use fg_admin::ApiError;
-        use serde_json::Value;
+    pub(crate) fn stage_local_mount(&self, mut mount: Mount) -> Result<String, ApiError> {
+        self.edit_saved_mounts(|entries, candidate| {
+            validate::normalize_mount(&mut mount);
+            if candidate
+                .mounts
+                .iter()
+                .any(|current| current.key == mount.key)
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "mount key is already configured",
+                ));
+            }
+            validate::validate_local_path(&mount.path, true).map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "local mount path is unavailable or protected",
+                )
+            })?;
+            let key = mount.key.clone();
+            entries.push(serde_json::to_value(&mount).map_err(|_| invalid_saved_config())?);
+            candidate.mounts.push(mount);
+            Ok((key, true))
+        })
+    }
 
-        let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid storage configuration");
-        let store = self.store.as_deref().ok_or_else(invalid)?;
+    #[cfg(unix)]
+    pub(crate) fn stage_local_mount_enable(
+        &self,
+        key: &str,
+        enable: bool,
+    ) -> Result<bool, ApiError> {
+        self.edit_saved_mounts(|entries, candidate| {
+            let mut matches = candidate
+                .mounts
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, mount)| mount.key == key);
+            let (index, mount) = matches
+                .next()
+                .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "storage mount not found"))?;
+            if matches.next().is_some() {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "mount key is ambiguous",
+                ));
+            }
+            if mount.kind != MountKind::Local {
+                return Err(ApiError::new(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "only local storage mounts can be staged",
+                ));
+            }
+            if enable {
+                // Apply the same root and protected-path checks as the runtime.
+                fg_files::ConfinedRoot::open(&mount.path).map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "local mount path is unavailable or protected",
+                    )
+                })?;
+            }
+            if mount.enable == enable {
+                return Ok((false, false));
+            }
+            mount.enable = enable;
+            entries
+                .get_mut(index)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(invalid_saved_config)?
+                .insert("enable".to_owned(), Value::Bool(enable));
+            Ok((true, true))
+        })
+    }
+
+    #[cfg(unix)]
+    fn edit_saved_mounts<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<Value>, &mut FileConfig) -> Result<(T, bool), ApiError>,
+    ) -> Result<T, ApiError> {
+        let store = self.store.as_deref().ok_or_else(invalid_saved_config)?;
         let raw = store
             .load_raw(CONFIG_NAME)
             .map_err(|_| {
@@ -256,40 +336,25 @@ impl StorageManager {
             .ok_or_else(|| {
                 ApiError::new(StatusCode::NOT_FOUND, "storage configuration is missing")
             })?;
-        let mut document: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-        let mut candidate = FileConfig::deserialize(&document).map_err(|_| invalid())?;
+        let mut document: Value =
+            serde_json::from_slice(&raw).map_err(|_| invalid_saved_config())?;
+        let mut candidate =
+            FileConfig::deserialize(&document).map_err(|_| invalid_saved_config())?;
         validate::normalize_config(&mut candidate);
-        validate::normalize_mount(&mut mount);
-        if candidate
-            .mounts
-            .iter()
-            .any(|current| current.key == mount.key)
-        {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "mount key is already configured",
-            ));
-        }
-        let key = mount.key.clone();
-        validate::validate_local_path(&mount.path, true).map_err(|_| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "local mount path is unavailable or protected",
-            )
-        })?;
-        let entry = serde_json::to_value(&mount).map_err(|_| invalid())?;
-        candidate.mounts.push(mount);
-        if !validate::validate_config(&candidate, false).is_empty() {
-            return Err(invalid());
-        }
-        document
+        let entries = document
             .as_object_mut()
-            .ok_or_else(invalid)?
+            .ok_or_else(invalid_saved_config)?
             .entry("mounts")
             .or_insert_with(|| Value::Array(Vec::new()))
             .as_array_mut()
-            .ok_or_else(invalid)?
-            .push(entry);
+            .ok_or_else(invalid_saved_config)?;
+        let (value, changed) = edit(entries, &mut candidate)?;
+        if !changed {
+            return Ok(value);
+        }
+        if !validate::validate_config(&candidate, false).is_empty() {
+            return Err(invalid_saved_config());
+        }
         if store
             .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
             .map_err(|_| {
@@ -305,7 +370,7 @@ impl StorageManager {
                 "storage configuration changed",
             ));
         }
-        Ok(key)
+        Ok(value)
     }
 
     #[cfg(unix)]
@@ -492,6 +557,11 @@ impl StorageManager {
         let target = backup_target_path(dir, filename)?;
         fs.remove(&target, false).await
     }
+}
+
+#[cfg(unix)]
+fn invalid_saved_config() -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid storage configuration")
 }
 
 fn enabled_mount<'a>(config: &'a FileConfig, key: &str) -> Result<&'a Mount, FsError> {

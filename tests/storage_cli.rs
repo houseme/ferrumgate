@@ -556,6 +556,106 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let (_, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
     assert_eq!(serde_json::from_slice::<Value>(&data)?, inventory);
 
+    const DRAFT_ENABLE: &str = "/api/storage/mounts/draft/enable";
+    const ENABLE: &str = r#"{"enable":true}"#;
+    const DISABLE: &str = r#"{"enable":false}"#;
+    let toggle = |token, payload| request(admin, Method::PUT, DRAFT_ENABLE, token, None, payload);
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(toggle(token, Some(ENABLE)).await?.0, expected);
+    }
+    assert_eq!(
+        toggle(Some(&writer), Some(r#"{"enable":true,"path":"/"}"#))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let oversized = format!("{{\"enable\":true,\"extra\":\"{}\"}}", "a".repeat(1024));
+    assert_eq!(
+        request(
+            admin,
+            Method::PUT,
+            DRAFT_ENABLE,
+            Some(&writer),
+            None,
+            Some(&oversized)
+        )
+        .await?
+        .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    for (path, expected) in [
+        (
+            "/api/storage/mounts/dav/enable",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        ("/api/storage/mounts/missing/enable", StatusCode::NOT_FOUND),
+    ] {
+        assert_eq!(
+            request(admin, Method::PUT, path, Some(&writer), None, Some(DISABLE))
+                .await?
+                .0,
+            expected
+        );
+    }
+    let (status, headers, _) = toggle(Some(&writer), Some(DISABLE)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+
+    // Repoint the draft path after creation and before attempting activation.
+    std::fs::rename(&many, &relocated)?;
+    std::os::unix::fs::symlink(&directory, &many)?;
+    let (status, _, response) = toggle(Some(&writer), Some(ENABLE)).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!String::from_utf8_lossy(&response).contains(fixture.path().to_str().unwrap()));
+    std::fs::remove_file(&many)?;
+    std::fs::rename(&relocated, &many)?;
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(saved.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 1);
+
+    let (status, headers, response) = toggle(Some(&writer), Some(ENABLE)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response)?,
+        json!({"ok":true})
+    );
+    let enabled = store.load_raw("storage")?.context("enabled draft")?;
+    let mut expected = document;
+    expected["mounts"][existing.len()]["enable"] = json!(true);
+    assert_eq!(serde_json::from_slice::<Value>(&enabled)?, expected);
+    let (status, headers, _) = toggle(Some(&writer), Some(ENABLE)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(enabled.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 2);
+
+    let (status, headers, _) = request(
+        admin,
+        Method::PUT,
+        "/api/storage/mounts/writable/enable",
+        Some(&writer),
+        None,
+        Some(DISABLE),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    expected["mounts"][2]["enable"] = json!(false);
+    let final_config = store.load_raw("storage")?.context("staged disable")?;
+    assert_eq!(serde_json::from_slice::<Value>(&final_config)?, expected);
+    assert_eq!(store.versions("storage")?.len(), versions + 3);
+    let (_, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&data)?, inventory);
+
     fgate.kill().await?;
     let reloaded = fg_storage::Module::configured(store)?.context("reloaded storage module")?;
     let draft = reloaded
@@ -566,7 +666,14 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(draft.group, "New");
     assert_eq!(draft.remark, "Staged");
     assert_eq!(draft.path, many);
-    assert!(!draft.enable);
+    assert!(draft.enable);
     assert!(draft.read_only);
+    assert!(
+        !reloaded
+            .manager()
+            .get_mount("writable")
+            .context("reloaded writable mount")?
+            .enable
+    );
     Ok(())
 }

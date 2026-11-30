@@ -72,6 +72,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
 
         let stage = manager.clone();
         let stage_budget = Arc::new(Semaphore::new(1));
+        let enable = manager.clone();
+        let enable_budget = stage_budget.clone();
         let metadata = manager.clone();
         let stat_budget = budget.clone();
         let mount_test = manager.clone();
@@ -86,6 +88,16 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 8192,
                 move |ApiJson(request): ApiJson<LocalMountDraft>| async move {
                     managed_stage_local_mount(stage, stage_budget, request).await
+                },
+            )
+            .upload_route(
+                Method::PUT,
+                "/api/storage/mounts/{key}/enable",
+                "Stage activation of a local storage mount",
+                1024,
+                move |Path(key): Path<String>, ApiJson(request): ApiJson<EnableBody>| async move {
+                    managed_stage_local_mount_enable(enable, enable_budget, key, request.enable)
+                        .await
                 },
             )
             .route(
@@ -233,6 +245,45 @@ async fn managed_stage_local_mount(
         "x-ferrumgate-activation",
         HeaderValue::from_static("restart"),
     );
+    Ok(response)
+}
+
+#[cfg(unix)]
+async fn managed_stage_local_mount_enable(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    key: String,
+    enable: bool,
+) -> Result<Response, fg_admin::ApiError> {
+    use fg_admin::ApiError;
+
+    if !validate::is_valid_key(&key) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid mount key"));
+    }
+    let permit = budget.try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage configuration is busy",
+        )
+    })?;
+    let changed = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        manager.stage_local_mount_enable(&key, enable)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not stage local mount activation",
+        )
+    })??;
+    let mut response = Json(json!({"ok": true})).into_response();
+    if changed {
+        response.headers_mut().insert(
+            "x-ferrumgate-activation",
+            HeaderValue::from_static("restart"),
+        );
+    }
     Ok(response)
 }
 
