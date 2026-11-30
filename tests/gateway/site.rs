@@ -339,6 +339,148 @@ async fn migrate_rejects_unrepresentable_prefix_without_touching_destination() -
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn migrate_preserves_globals_and_reads_source_relative_ca_from_the_directory() -> Result<()> {
+    let source_dir = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    ca.write(source_dir.path())?;
+    let ca_link = source_dir.path().join("trusted.pem");
+    std::os::unix::fs::symlink("ca.pem", &ca_link)?;
+    let upstream = Origin::spawn({
+        let acceptor = ca.identity("localhost")?.acceptor(b"http/1.1")?;
+        move |socket| {
+            let acceptor = acceptor.clone();
+            async move {
+                let stream = acceptor.accept(socket).await?;
+                serve_http(stream, |_| async { response("trusted") }).await
+            }
+        }
+    })
+    .await?;
+    let source_path = source_dir.path().join("legacy.toml");
+    let settings_path = destination.path().join("ferrumgate.json");
+    let original_settings = br#"{"language":"en"}"#;
+    std::fs::write(&settings_path, original_settings)?;
+    let source = config(
+        &format!(
+            "[[routes]]\nhost = \"app.test\"\nupstream = \"https://localhost:{}\"\n",
+            upstream.addr.port()
+        ),
+        "shutdown_timeout_ms = 1250",
+        "disabled_modules = [\"portforward\"]\nupstream_ca_file = \"trusted.pem\"",
+    );
+    std::fs::write(&source_path, &source)?;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["migrate", "--force", "--config"])
+        .arg(&source_path)
+        .arg("--dir")
+        .arg(destination.path())
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&source_path)?, source);
+    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(settings_path)?)?;
+    assert_eq!(
+        settings,
+        serde_json::json!({
+            "disabledModules": ["portforward"],
+            "shutdownTimeoutMs": 1250,
+            "upstreamCaFile": std::path::absolute(ca_link)?
+        })
+    );
+    let backup = std::fs::read_dir(destination.path())?
+        .filter_map(std::result::Result::ok)
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("backup-"))
+        .expect("migration backup");
+    assert_eq!(
+        std::fs::read(backup.path().join("ferrumgate.json"))?,
+        original_settings
+    );
+    let gateway = Gateway::spawn_directory(destination).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    let (status, body) = get(&mut client, "app.test", "/").await?;
+    assert_eq!((status, body.as_ref()), (200, b"trusted".as_slice()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_invalid_global_settings_leave_forced_destination_untouched() -> Result<()> {
+    let source_dir = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let source_path = source_dir.path().join("legacy.toml");
+    std::fs::write(source_dir.path().join("invalid-ca.pem"), "invalid PEM")?;
+    let routes = route("app.test", "127.0.0.1:1234".parse()?, "/");
+    let settings = destination.path().join("ferrumgate.json");
+    let ssl = destination.path().join("ssl.json");
+    std::fs::write(&settings, "original settings")?;
+    std::fs::write(&ssl, "original ssl")?;
+    for (source, expected) in [
+        (
+            config(&routes, "shutdown_timeout_ms = 0", ""),
+            "server.shutdown_timeout_ms",
+        ),
+        (
+            config(&routes, "", "disabled_modules = [\"unknown-fixture\"]"),
+            "disabled_modules",
+        ),
+        (
+            config(&routes, "", "upstream_ca_file = \"missing.pem\""),
+            "upstream_ca_file",
+        ),
+        (
+            config(&routes, "", "upstream_ca_file = \"invalid-ca.pem\""),
+            "upstream_ca_file",
+        ),
+    ] {
+        std::fs::write(&source_path, &source)?;
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["migrate", "--force", "--config"])
+            .arg(&source_path)
+            .arg("--dir")
+            .arg(destination.path())
+            .output()
+            .await?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&source_path)?, source);
+        assert_eq!(std::fs::read_to_string(&settings)?, "original settings");
+        assert_eq!(std::fs::read_to_string(&ssl)?, "original ssl");
+        assert_eq!(std::fs::read_dir(destination.path())?.count(), 2);
+    }
+    let source = config(&routes, "", "");
+    std::fs::write(&source_path, &source)?;
+    for report in [
+        &source_path,
+        &settings,
+        &destination.path().join("webservice.json"),
+    ] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["migrate", "--force", "--config"])
+            .arg(&source_path)
+            .arg("--dir")
+            .arg(destination.path())
+            .arg("--report")
+            .arg(report)
+            .output()
+            .await?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("迁移报告路径"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&source_path)?, source);
+        assert_eq!(std::fs::read_to_string(&settings)?, "original settings");
+        assert_eq!(std::fs::read_to_string(&ssl)?, "original ssl");
+        assert_eq!(std::fs::read_dir(destination.path())?.count(), 2);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     let root = tempfile::tempdir()?;

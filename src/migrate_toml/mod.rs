@@ -123,10 +123,10 @@ pub fn convert_to_dir(config_path: &Path, dir: &Path) -> anyhow::Result<()> {
 
 /// Reads the legacy TOML, converts it, writes the target directory
 /// (which must be new or empty; `--force` moves existing documents into
-/// `backup-<timestamp>`), self-checks, and rolls the writes back on any
+/// a unique `backup-*` directory), self-checks, and rolls the writes back on any
 /// failure. The source file is never modified.
 pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
-    use anyhow::Context;
+    use std::io::{ErrorKind, Write as _};
 
     let text = std::fs::read_to_string(&options.config)
         .with_context(|| format!("读取旧配置失败：{}", options.config.display()))?;
@@ -143,102 +143,174 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
                 ))
             }
         })?;
-    let converted = convert(&raw).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    fg_gateway::REGISTRY
+        .validate_disabled(&raw.disabled_modules, false)
+        .context("disabled_modules 无效")?;
+    let mut converted = convert(&raw).map_err(|error| anyhow::anyhow!(error.to_string()))?;
     ensure_no_duplicate_domains(&converted)?;
+    let source = std::fs::canonicalize(&options.config).context("解析旧配置路径失败")?;
+    let ca_file = resolve_upstream_ca(&options.config, raw.upstream_ca_file.as_deref())?;
+    let canonical_ca = ca_file.as_ref().map(|(_, canonical)| canonical);
+    if let Some((path, _)) = &ca_file {
+        converted.management["upstreamCaFile"] = serde_json::json!(path);
+    }
+    let report_json = serde_json::to_string_pretty(&converted.report)?;
 
+    let documents = [
+        (
+            "ferrumgate.json",
+            serde_json::to_vec_pretty(&converted.management)?,
+        ),
+        (
+            "webservice.json",
+            serde_json::to_vec_pretty(&converted.webservice)?,
+        ),
+        ("ssl.json", serde_json::to_vec_pretty(&converted.ssl)?),
+        (
+            "portforward.json",
+            serde_json::to_vec_pretty(&converted.portforward)?,
+        ),
+    ];
     let dir = &options.dir;
-    let mut backup: Option<std::path::PathBuf> = None;
-    if dir.exists() {
-        let empty = std::fs::read_dir(dir)
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false);
-        if !empty && !options.force {
+    let existed = dir.try_exists()?;
+    if existed {
+        let nonempty = std::fs::read_dir(dir)?.next().transpose()?.is_some();
+        if nonempty && !options.force {
             anyhow::bail!(
                 "目标目录 {} 非空；确认后加 --force（已有同名文件会先备份）",
                 dir.display()
             );
-        }
-        if !empty {
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs())
-                .unwrap_or(0);
-            let target = dir.join(format!("backup-{stamp}"));
-            std::fs::create_dir_all(&target)
-                .with_context(|| format!("创建备份目录失败：{}", target.display()))?;
-            for name in ["webservice.json", "ssl.json", "portforward.json"] {
-                let from = dir.join(name);
-                if from.exists() {
-                    std::fs::rename(&from, target.join(name))
-                        .with_context(|| format!("备份 {} 失败", from.display()))?;
-                }
-            }
-            backup = Some(target);
         }
     } else {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("创建目标目录失败：{}", dir.display()))?;
     }
 
-    let documents: [(&str, serde_json::Value); 3] = [
-        (
-            "webservice.json",
-            serde_json::to_value(&converted.webservice)?,
-        ),
-        ("ssl.json", serde_json::to_value(&converted.ssl)?),
-        (
-            "portforward.json",
-            serde_json::to_value(&converted.portforward)?,
-        ),
-    ];
+    let mut existing = Vec::new();
+    let mut staged = Vec::new();
+    let mut backed_up = Vec::new();
     let mut written = Vec::new();
-    let mut write_error: Option<anyhow::Error> = None;
-    for (name, value) in &documents {
-        let path = dir.join(name);
-        let body = serde_json::to_string_pretty(value)?;
-        match std::fs::write(&path, body).with_context(|| format!("写入 {} 失败", path.display()))
-        {
-            Ok(()) => written.push(path),
-            Err(error) => {
-                write_error = Some(error);
-                break;
+    let mut backup = None;
+    let outcome = (|| -> anyhow::Result<()> {
+        let report = options
+            .report
+            .as_ref()
+            .map(|path| -> anyhow::Result<_> {
+                let parent = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let filename = path.file_name().context("迁移报告必须指定文件名")?;
+                let target = parent.canonicalize()?.join(filename);
+                let target_dir = dir.canonicalize()?;
+                anyhow::ensure!(
+                    target != source
+                        && canonical_ca != Some(&target)
+                        && !documents
+                            .iter()
+                            .any(|(name, _)| target == target_dir.join(name)),
+                    "迁移报告路径与源文件或目标配置重叠"
+                );
+                match std::fs::symlink_metadata(&target) {
+                    Ok(metadata) => {
+                        anyhow::ensure!(metadata.is_file(), "迁移报告路径必须是普通文件");
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error).context("检查迁移报告路径失败"),
+                }
+                let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+                staged.write_all(report_json.as_bytes())?;
+                staged.as_file().sync_all()?;
+                Ok(staged)
+            })
+            .transpose()?;
+
+        for (name, body) in &documents {
+            let path = dir.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => {
+                    anyhow::ensure!(
+                        options.force && metadata.is_file(),
+                        "目标 {name} 必须是普通文件"
+                    );
+                    let current = std::fs::canonicalize(&path)?;
+                    anyhow::ensure!(
+                        current != source && canonical_ca != Some(&current),
+                        "目标 {name} 与旧配置或 CA 文件重叠"
+                    );
+                    existing.push(*name);
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!("检查 {name} 失败")),
+            }
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(body)?;
+            file.as_file().sync_all()?;
+            staged.push((*name, file));
+        }
+        if !existing.is_empty() {
+            let target = tempfile::Builder::new()
+                .prefix("backup-")
+                .tempdir_in(dir)?
+                .keep();
+            let target = backup.insert(target);
+            for name in &existing {
+                std::fs::rename(dir.join(name), target.join(name))
+                    .with_context(|| format!("备份 {name} 失败"))?;
+                backed_up.push(*name);
             }
         }
-    }
-    // ssl.json carries private keys and credential material: 0600.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ =
-            std::fs::set_permissions(dir.join("ssl.json"), std::fs::Permissions::from_mode(0o600));
-    }
-
-    let outcome = if let Some(error) = &write_error {
-        Err(vec![format!("写入失败：{error}")])
-    } else {
+        for (name, file) in staged.drain(..) {
+            let path = dir.join(name);
+            file.persist_noclobber(&path)
+                .with_context(|| format!("写入 {name} 失败"))?;
+            written.push(path);
+        }
         verify_written(dir)
-    };
-    if let Err(problems) = outcome {
-        // Roll back: remove what this run wrote and restore the backup.
+            .map_err(|problems| anyhow::anyhow!("自检失败：{}", problems.join("；")))?;
+        if let (Some(report), Some(path)) = (report, &options.report) {
+            report
+                .persist(path)
+                .with_context(|| format!("写入迁移报告失败：{}", path.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        drop(staged);
+        let mut rollback_errors = Vec::new();
         for path in &written {
-            let _ = std::fs::remove_file(path);
+            if let Err(error) = std::fs::remove_file(path) {
+                rollback_errors.push(error);
+            }
         }
         if let Some(backup_dir) = &backup {
-            for name in ["webservice.json", "ssl.json", "portforward.json"] {
-                let from = backup_dir.join(name);
-                if from.exists() {
-                    let _ = std::fs::rename(&from, dir.join(name));
+            for name in backed_up {
+                if let Err(error) = std::fs::rename(backup_dir.join(name), dir.join(name)) {
+                    rollback_errors.push(error);
                 }
             }
+            if rollback_errors.is_empty()
+                && let Err(error) = std::fs::remove_dir(backup_dir)
+            {
+                rollback_errors.push(error);
+            }
         }
-        anyhow::bail!("自检失败，本次写入已回滚：{}", problems.join("；"));
+        if !existed && let Err(error) = std::fs::remove_dir(dir) {
+            rollback_errors.push(error);
+        }
+        if let Some(rollback_error) = rollback_errors.first() {
+            return Err(error.context(format!(
+                "迁移回滚失败：{rollback_error}；备份目录：{}",
+                backup
+                    .as_deref()
+                    .map_or_else(|| dir.display(), Path::display)
+            )));
+        }
+        return Err(error.context("迁移失败，本次写入已回滚"));
     }
 
-    let report_json = serde_json::to_string_pretty(&converted.report)?;
-    match &options.report {
-        Some(path) => std::fs::write(path, report_json)
-            .with_context(|| format!("写入迁移报告失败：{}", path.display()))?,
-        None => println!("{}", report_json),
+    if options.report.is_none() {
+        println!("{report_json}");
     }
     println!(
         "迁移完成：{} → {}（备份：{}）",
@@ -252,14 +324,60 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keep a relative CA bundle tied to the source TOML's directory.
+fn resolve_upstream_ca(
+    config: &Path,
+    file: Option<&Path>,
+) -> anyhow::Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+    use std::io::Read as _;
+
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    const MAX_CA_BYTES: u64 = 1024 * 1024;
+    // Keep the configured path so a symlink used for CA rotation keeps
+    // working. Use the canonical path only for overlap checks.
+    let path = std::path::absolute(config.parent().context("旧配置必须是文件")?.join(file))
+        .context("解析 upstream_ca_file 路径失败")?;
+    let canonical = path.canonicalize().context("读取 upstream_ca_file 失败")?;
+    anyhow::ensure!(canonical.is_file(), "upstream_ca_file 必须是普通文件");
+    let mut bytes = Vec::new();
+    std::fs::File::open(&canonical)
+        .context("打开 upstream_ca_file 失败")?
+        .take(MAX_CA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("读取 upstream_ca_file 失败")?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_CA_BYTES,
+        "upstream_ca_file 超过 1 MiB"
+    );
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(&bytes) {
+        roots
+            .add(cert.context("upstream_ca_file 的 PEM 无效")?)
+            .context("upstream_ca_file 的信任锚无效")?;
+    }
+    anyhow::ensure!(!roots.is_empty(), "upstream_ca_file 缺少 PEM 证书");
+    anyhow::ensure!(path.to_str().is_some(), "upstream_ca_file 路径必须是 UTF-8");
+    Ok(Some((path, canonical)))
+}
+
 /// Converts a validated legacy config into the new model documents plus
 /// the mapping report. Pure function: no I/O.
 pub fn convert(config: &RawConfig) -> Result<Converted, MigrateError> {
+    let shutdown_timeout = config.server.shutdown_timeout_ms;
+    if !(1..=300_000).contains(&shutdown_timeout) {
+        return Err(MigrateError::Invalid(
+            "server.shutdown_timeout_ms 必须在 1..=300000 范围内".to_owned(),
+        ));
+    }
     let mut report = MigrateReport::default();
     let webservice = web::convert(config, &mut report).map_err(MigrateError::Invalid)?;
     let ssl = certs::convert(config, &mut report).map_err(MigrateError::Invalid)?;
     let portforward = portforward::convert(config, &mut report).map_err(MigrateError::Invalid)?;
     report.summary.files = vec![
+        ("ferrumgate.json".to_owned(), 1),
         ("webservice.json".to_owned(), {
             let listeners = &webservice.listeners;
             listeners
@@ -270,8 +388,6 @@ pub fn convert(config: &RawConfig) -> Result<Converted, MigrateError> {
         ("ssl.json".to_owned(), ssl.certs.len()),
         ("portforward.json".to_owned(), portforward.rules.len()),
     ];
-    // The legacy globals carry over into ferrumgate.json (null when the
-    // option was unset; the settings schema handles both).
     let mut management = serde_json::Map::new();
     management.insert(
         "disabledModules".to_owned(),
@@ -279,13 +395,29 @@ pub fn convert(config: &RawConfig) -> Result<Converted, MigrateError> {
     );
     management.insert(
         "shutdownTimeoutMs".to_owned(),
-        serde_json::json!(config.server.shutdown_timeout_ms as i64),
+        serde_json::json!(shutdown_timeout),
     );
+    for (from, to) in [
+        ("disabled_modules", "ferrumgate.json.disabledModules"),
+        (
+            "server.shutdown_timeout_ms",
+            "ferrumgate.json.shutdownTimeoutMs",
+        ),
+    ] {
+        report.mapped.push(FieldMap {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+    }
     if let Some(ca_file) = &config.upstream_ca_file {
         management.insert(
             "upstreamCaFile".to_owned(),
             serde_json::json!(ca_file.display().to_string()),
         );
+        report.mapped.push(FieldMap {
+            from: "upstream_ca_file".to_owned(),
+            to: "ferrumgate.json.upstreamCaFile".to_owned(),
+        });
     }
     Ok(Converted {
         webservice,
@@ -305,6 +437,12 @@ pub fn verify_written(dir: &Path) -> Result<(), Vec<String>> {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
     };
+    if read("ferrumgate.json")
+        .and_then(|value| serde_json::from_value::<fg_core::settings::Settings>(value).ok())
+        .is_none()
+    {
+        problems.push("ferrumgate.json 无法读取或解析".to_owned());
+    }
     if let Some(value) = read("webservice.json")
         && let Ok(config) = serde_json::from_value::<fg_gateway::web::model::FileConfig>(value)
     {
