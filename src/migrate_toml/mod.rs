@@ -11,7 +11,7 @@ pub mod portforward;
 pub mod report;
 pub mod web;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use fg_gateway::legacy_config::RawConfig;
 
@@ -149,10 +149,45 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
     let mut converted = convert(&raw).map_err(|error| anyhow::anyhow!(error.to_string()))?;
     ensure_no_duplicate_domains(&converted)?;
     let source = std::fs::canonicalize(&options.config).context("解析旧配置路径失败")?;
-    let ca_file = resolve_upstream_ca(&options.config, raw.upstream_ca_file.as_deref())?;
-    let canonical_ca = ca_file.as_ref().map(|(_, canonical)| canonical);
-    if let Some((path, _)) = &ca_file {
+    let mut protected = vec![source];
+    if let Some((path, canonical)) =
+        resolve_upstream_ca(&options.config, raw.upstream_ca_file.as_deref())?
+    {
+        protected.push(canonical);
         converted.management["upstreamCaFile"] = serde_json::json!(path);
+    }
+    for (index, cert) in converted.ssl.certs.iter_mut().enumerate() {
+        if cert.source != fg_gateway::certs::model::CertSource::File {
+            continue;
+        }
+        for (field, file) in [
+            ("cert_file", &mut cert.cert_file),
+            ("key_file", &mut cert.key_file),
+        ] {
+            let (path, canonical) = resolve_legacy_file(&options.config, Path::new(file))
+                .with_context(|| format!("certificates[{index}].{field} 无效"))?;
+            let path = path.to_str().context("证书路径必须是 UTF-8")?;
+            anyhow::ensure!(path.trim() == path, "证书路径末尾不能包含空白字符");
+            protected.push(canonical);
+            *file = path.to_owned();
+        }
+    }
+    for site in converted
+        .webservice
+        .listeners
+        .iter()
+        .flat_map(|listener| &listener.sites)
+    {
+        if site.site_type == "static" {
+            let root = Path::new(&site.root);
+            anyhow::ensure!(root.is_absolute(), "静态站点根目录必须为绝对路径");
+            let root = root.canonicalize().context("解析静态站点根目录失败")?;
+            anyhow::ensure!(root.is_dir(), "静态站点根目录必须是目录");
+            anyhow::ensure!(
+                !protected.iter().any(|path| path.starts_with(&root)),
+                "静态站点根目录包含旧配置或 TLS 源文件"
+            );
+        }
     }
     let report_json = serde_json::to_string_pretty(&converted.report)?;
 
@@ -204,8 +239,7 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
                 let target = parent.canonicalize()?.join(filename);
                 let target_dir = dir.canonicalize()?;
                 anyhow::ensure!(
-                    target != source
-                        && canonical_ca != Some(&target)
+                    !protected.contains(&target)
                         && !documents
                             .iter()
                             .any(|(name, _)| target == target_dir.join(name)),
@@ -235,8 +269,8 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
                     );
                     let current = std::fs::canonicalize(&path)?;
                     anyhow::ensure!(
-                        current != source && canonical_ca != Some(&current),
-                        "目标 {name} 与旧配置或 CA 文件重叠"
+                        !protected.contains(&current),
+                        "目标 {name} 与旧配置或 TLS 源文件重叠"
                     );
                     existing.push(*name);
                 }
@@ -328,7 +362,7 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
 fn resolve_upstream_ca(
     config: &Path,
     file: Option<&Path>,
-) -> anyhow::Result<Option<(std::path::PathBuf, std::path::PathBuf)>> {
+) -> anyhow::Result<Option<(PathBuf, PathBuf)>> {
     use rustls::pki_types::{CertificateDer, pem::PemObject as _};
     use std::io::Read as _;
 
@@ -336,12 +370,8 @@ fn resolve_upstream_ca(
         return Ok(None);
     };
     const MAX_CA_BYTES: u64 = 1024 * 1024;
-    // Keep the configured path so a symlink used for CA rotation keeps
-    // working. Use the canonical path only for overlap checks.
-    let path = std::path::absolute(config.parent().context("旧配置必须是文件")?.join(file))
-        .context("解析 upstream_ca_file 路径失败")?;
-    let canonical = path.canonicalize().context("读取 upstream_ca_file 失败")?;
-    anyhow::ensure!(canonical.is_file(), "upstream_ca_file 必须是普通文件");
+    let (path, canonical) =
+        resolve_legacy_file(config, file).context("解析 upstream_ca_file 失败")?;
     let mut bytes = Vec::new();
     std::fs::File::open(&canonical)
         .context("打开 upstream_ca_file 失败")?
@@ -361,6 +391,15 @@ fn resolve_upstream_ca(
     anyhow::ensure!(!roots.is_empty(), "upstream_ca_file 缺少 PEM 证书");
     anyhow::ensure!(path.to_str().is_some(), "upstream_ca_file 路径必须是 UTF-8");
     Ok(Some((path, canonical)))
+}
+
+/// Keep the configured path for rotation. The canonical endpoint is used
+/// to detect overlap and validate the file currently at that path.
+fn resolve_legacy_file(config: &Path, file: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    let path = std::path::absolute(config.parent().context("旧配置必须是文件")?.join(file))?;
+    let canonical = path.canonicalize()?;
+    anyhow::ensure!(canonical.is_file(), "TLS 源路径必须是普通文件");
+    Ok((path, canonical))
 }
 
 /// Converts a validated legacy config into the new model documents plus

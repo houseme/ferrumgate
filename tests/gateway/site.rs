@@ -409,6 +409,108 @@ async fn migrate_preserves_globals_and_reads_source_relative_ca_from_the_directo
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn migrate_keeps_source_relative_tls_files_and_rotation_links() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let source_dir = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    ca.identity("app.test")?.write(source_dir.path(), "leaf")?;
+    symlink("leaf.pem", source_dir.path().join("current.pem"))?;
+    symlink("leaf.key", source_dir.path().join("current.key"))?;
+    let routes = concat!(
+        "[[routes]]\nhost = 'app.test'\n",
+        "response = { type = 'text', body = 'secure migration' }\n",
+    );
+    let source = config(
+        &format!("{routes}{}", certificate("app.test", "current")),
+        "tls = true",
+        "",
+    );
+    let source_path = source_dir.path().join("legacy.toml");
+    std::fs::write(&source_path, &source)?;
+
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["migrate", "--config"])
+        .arg(&source_path)
+        .arg("--dir")
+        .arg(destination.path())
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&source_path)?, source);
+    let ssl: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(destination.path().join("ssl.json"))?)?;
+    assert_eq!(
+        ssl["certs"][0]["certFile"],
+        serde_json::json!(std::path::absolute(source_dir.path().join("current.pem"))?)
+    );
+    assert_eq!(
+        ssl["certs"][0]["keyFile"],
+        serde_json::json!(std::path::absolute(source_dir.path().join("current.key"))?)
+    );
+
+    let gateway = Gateway::spawn_directory(destination).await?;
+    let mut client = http_client(ca.connect(gateway.addr, "app.test", b"http/1.1").await?).await?;
+    let (status, body) = get(&mut client, "app.test", "/").await?;
+    assert_eq!(
+        (status, body.as_ref()),
+        (200, b"secure migration".as_slice())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn migrate_rejects_missing_or_overlapping_tls_files_before_replacing_target() -> Result<()> {
+    let source_dir = tempfile::tempdir()?;
+    let destination = tempfile::tempdir()?;
+    let source_path = source_dir.path().join("legacy.toml");
+    let original_target = destination.path().join("ssl.json");
+    std::fs::write(&original_target, b"original settings")?;
+    let ca = Ca::new()?;
+    ca.identity("app.test")?.write(source_dir.path(), "leaf")?;
+    let report_path = source_dir.path().join("leaf.pem");
+    let original_cert = std::fs::read(&report_path)?;
+    let mut migration = tokio::process::Command::new(env!("CARGO_BIN_EXE_fgate"));
+    migration
+        .args(["migrate", "--force", "--config"])
+        .arg(&source_path)
+        .arg("--dir")
+        .arg(destination.path())
+        .arg("--report")
+        .arg(&report_path);
+    let routes = concat!(
+        "[[routes]]\nhost = 'app.test'\n",
+        "response = { type = 'text', body = 'secure migration' }\n",
+    );
+    for (name, expected) in [
+        ("missing", "certificates[0].cert_file"),
+        ("leaf", "迁移报告路径"),
+    ] {
+        let source = config(
+            &format!("{routes}{}", certificate("app.test", name)),
+            "tls = true",
+            "",
+        );
+        std::fs::write(&source_path, &source)?;
+        let output = migration.output().await?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&source_path)?, source);
+        assert_eq!(std::fs::read(&report_path)?, original_cert);
+        assert_eq!(std::fs::read(&original_target)?, b"original settings");
+        assert_eq!(std::fs::read_dir(destination.path())?.count(), 1);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn migrate_invalid_global_settings_leave_forced_destination_untouched() -> Result<()> {
     let source_dir = tempfile::tempdir()?;
