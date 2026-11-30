@@ -31,6 +31,8 @@ const MAX_INFO_BYTES: usize = 256 * 1024;
 const MAX_CONTAINER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGES: usize = 1_000;
+const MAX_VOLUME_BYTES: usize = 4 * 1024 * 1024;
+const MAX_VOLUMES: usize = 1_000;
 
 /// The request-driven Docker inventory does not run Docker workers.
 #[derive(Clone)]
@@ -49,6 +51,19 @@ struct EngineInfo {
 struct ContainerQuery {
     #[serde(default)]
     status: ContainerFilter,
+}
+
+#[derive(Deserialize)]
+struct VolumeList {
+    #[serde(rename = "Volumes")]
+    volumes: Option<Vec<InventoryVolume>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase"))]
+struct InventoryVolume {
+    name: String,
+    driver: String,
 }
 
 // Deserialize only fields allowed in the management response. Engine details
@@ -169,13 +184,14 @@ impl Inventory {
         }))
     }
 
-    /// Registers read-only Engine, container and image metadata under `docker:read`.
+    /// Registers read-only Engine, container, image and volume metadata under `docker:read`.
     pub fn mount_admin(&self, router: ApiRouter) -> ApiRouter {
         let info = self.clone();
         let containers = self.clone();
         let detail = self.clone();
         let stats = self.clone();
         let images = self.clone();
+        let volumes = self.clone();
         router
             .route(
                 Method::GET,
@@ -208,6 +224,12 @@ impl Inventory {
                 "/api/docker/images",
                 "List bounded Docker image summaries from the local Engine",
                 move || async move { images.images().await.map(Json) },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/volumes",
+                "List bounded Docker volume names and drivers from the local Engine",
+                move || async move { volumes.volumes().await.map(Json) },
             )
     }
 
@@ -323,6 +345,21 @@ impl Inventory {
                 image.classify_dangling();
             }
             Ok(images)
+        })
+        .await
+    }
+
+    async fn volumes(&self) -> Result<Vec<InventoryVolume>, ApiError> {
+        self.read(async {
+            let response: VolumeList = self
+                .client
+                .inventory_json("/volumes", MAX_VOLUME_BYTES)
+                .await?;
+            let volumes = response.volumes.unwrap_or_default();
+            if volumes.len() > MAX_VOLUMES {
+                return Err(DockerError::Protocol("Too many Docker volumes".into()));
+            }
+            Ok(volumes)
         })
         .await
     }

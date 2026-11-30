@@ -31,6 +31,7 @@ const CONTAINERS: &str = "/api/docker/containers";
 const DETAIL: &str = "/api/docker/containers/0123456789ab";
 const STATS: &str = "/api/docker/containers/0123456789ab/stats";
 const IMAGES: &str = "/api/docker/images";
+const VOLUMES: &str = "/api/docker/volumes";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn stats_fixture() -> Value {
@@ -181,6 +182,25 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     ])).unwrap())),
                                 }
                             }
+                            "/volumes" => {
+                                assert!(req.uri().query().is_none());
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+                                    3 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!({
+                                        "Volumes": vec![json!({"Name":"data", "Driver":"local"}); 1001],
+                                    })).unwrap())),
+                                    4 => (StatusCode::OK, Bytes::from_static(br#"{"Volumes":{"Name":"data"}}"#)),
+                                    5 => (StatusCode::OK, Bytes::from_static(br#"{"Volumes":null,"Warnings":["engine-private-warning"]}"#)),
+                                    _ => (StatusCode::OK, Bytes::from_static(br#"{
+                                        "Volumes":[
+                                            {"Name":"data","Driver":"local","Mountpoint":"/private-volume-path","Labels":{"key":"private-label"},"Options":{"device":"private-device"},"Status":{"secret":"private-status"}},
+                                            {"Name":"backup","Driver":"vendor/plugin:1"}
+                                        ],
+                                        "Warnings":["engine-private-warning"]
+                                    }"#)),
+                                }
+                            }
                             path => panic!("unexpected Docker fixture path {path}"),
                         };
                         async move {
@@ -310,21 +330,23 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         .0,
         StatusCode::BAD_REQUEST
     );
-    for (credential, expected) in [
-        (None, StatusCode::UNAUTHORIZED),
-        (Some(wrong_scope.as_str()), StatusCode::FORBIDDEN),
-    ] {
-        assert_eq!(
-            call(address, Method::GET, IMAGES, credential).await?.0,
-            expected,
+    for path in [IMAGES, VOLUMES] {
+        for (credential, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(wrong_scope.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                call(address, Method::GET, path, credential).await?.0,
+                expected,
+            );
+        }
+        assert!(
+            call(address, Method::POST, path, Some(&writer))
+                .await?
+                .0
+                .is_client_error()
         );
     }
-    assert!(
-        call(address, Method::POST, IMAGES, Some(&writer))
-            .await?
-            .0
-            .is_client_error()
-    );
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 
     let (status, document) = call(address, Method::GET, "/api/openapi.json", Some(&reader)).await?;
@@ -342,11 +364,13 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         document["paths"]["/api/docker/containers/{id}/stats"]["get"]["x-required-scope"],
         "docker:read"
     );
-    assert_eq!(
-        document["paths"][IMAGES]["get"]["x-required-scope"],
-        "docker:read"
-    );
-    assert!(document["paths"][IMAGES]["post"].is_null());
+    for path in [IMAGES, VOLUMES] {
+        assert_eq!(
+            document["paths"][path]["get"]["x-required-scope"],
+            "docker:read"
+        );
+        assert!(document["paths"][path]["post"].is_null());
+    }
 
     let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
@@ -477,6 +501,35 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
     }
+
+    container_mode.store(0, Ordering::Relaxed);
+    for credential in [&reader, &writer] {
+        let (status, body) = call(
+            address,
+            Method::GET,
+            "/api/docker/volumes?filters=ignored",
+            Some(credential),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!([
+                {"name":"data","driver":"local"},
+                {"name":"backup","driver":"vendor/plugin:1"},
+            ]),
+        );
+    }
+    for mode in 1..=4 {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, VOLUMES, Some(&reader)).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+    }
+    container_mode.store(5, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, VOLUMES, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
     child.kill().await?;
     engine.abort();
     Ok(())
