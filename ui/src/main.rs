@@ -8,6 +8,7 @@ mod cron_view;
 mod ddns_view;
 mod diagnostics_view;
 mod docker_view;
+mod file_services_view;
 mod filebrowser_view;
 mod forward_view;
 mod history_view;
@@ -42,6 +43,7 @@ enum Route {
     Performance,
     Docker,
     FileBrowser,
+    FileServices,
     Mounts,
     Cron,
     Notify,
@@ -54,7 +56,7 @@ enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -64,6 +66,7 @@ impl Route {
         Self::Performance,
         Self::Docker,
         Self::FileBrowser,
+        Self::FileServices,
         Self::Mounts,
         Self::Cron,
         Self::Notify,
@@ -86,6 +89,7 @@ impl Route {
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
             Self::FileBrowser => "#/filebrowser",
+            Self::FileServices => "#/file-services",
             Self::Mounts => "#/mounts",
             Self::Cron => "#/cron",
             Self::Notify => "#/notify",
@@ -109,6 +113,7 @@ impl Route {
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
             Self::FileBrowser => "File Browser",
+            Self::FileServices => "文件服务",
             Self::Mounts => "存储挂载",
             Self::Cron => "计划任务",
             Self::Notify => "通知历史",
@@ -511,6 +516,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::FileBrowser => view! { <filebrowser_view::FileBrowserView/> }.into_any(),
+            Route::FileServices => view! { <file_services_view::FileServicesView/> }.into_any(),
             Route::Mounts => view! { <mounts_view::MountsView/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::Notify => view! { <notify_view::NotifyView/> }.into_any(),
