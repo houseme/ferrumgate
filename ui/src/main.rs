@@ -16,6 +16,7 @@ mod mounts_view;
 mod openapi_view;
 mod perf_view;
 mod protocol_view;
+mod runtime_settings_view;
 mod storage_view;
 mod system_view;
 mod web_view;
