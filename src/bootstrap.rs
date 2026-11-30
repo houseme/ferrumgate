@@ -507,9 +507,9 @@ impl ManagementService {
             process_start,
         } = self;
         let started = settings.snapshot();
-        #[cfg(feature = "mod-webdav")]
+        #[cfg(any(feature = "mod-webdav", feature = "mod-ftp"))]
         if shared_config_dir && let Some(certificates) = ready.directory_certificates {
-            modules.attach_webdav_tls(move |name| certificates.select(name));
+            modules.attach_directory_tls(certificates);
         }
         let updates = settings.subscribe();
         let directory = settings.directory().to_owned();

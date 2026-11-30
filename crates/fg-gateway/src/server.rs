@@ -73,6 +73,18 @@ pub struct ManagementReady {
 pub struct DirectoryCertificates(Arc<ArcSwap<Generation>>);
 
 impl DirectoryCertificates {
+    /// Reports whether the current generation has an unexpired DNS certificate.
+    pub fn has_valid_dns_certificate(&self) -> bool {
+        self.0
+            .load()
+            .certs
+            .valid_domain_names(std::time::SystemTime::now())
+            .into_iter()
+            .any(|name| {
+                !name.is_empty() && name != "*" && name.parse::<std::net::IpAddr>().is_err()
+            })
+    }
+
     pub fn select(&self, name: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
         use crate::certs::provider::CertificateSource as _;
 

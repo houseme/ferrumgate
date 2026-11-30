@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -17,7 +17,10 @@ use anyhow::{Context as _, Result, anyhow};
 use arc_swap::ArcSwap;
 use fg_files::{FileUsersStore, SharedUser};
 use fg_net::openports::{OpenPort, OpenPorts, Proto, Release};
-use rustls::server::ResolvesServerCert;
+use rustls::{
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+};
 use serde::Serialize;
 use tokio::{net::TcpListener, sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_rustls::TlsAcceptor;
@@ -90,6 +93,28 @@ impl Drop for ActiveConnection {
     }
 }
 
+struct DirectoryResolver<F>(F);
+
+impl<F> std::fmt::Debug for DirectoryResolver<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DirectoryResolver")
+    }
+}
+
+impl<F> ResolvesServerCert for DirectoryResolver<F>
+where
+    F: Fn(&str) -> Option<Arc<CertifiedKey>> + Send + Sync,
+{
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        (self.0)(hello.server_name()?)
+    }
+}
+
+struct DirectoryCertificateSource {
+    resolver: Arc<dyn ResolvesServerCert>,
+    available: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
 /// Manages the live FTP/FTPS TCP listener, active session registry, and
 /// hot-reloadable configuration.
 pub struct FtpRuntime {
@@ -99,6 +124,7 @@ pub struct FtpRuntime {
     sessions: Arc<SessionRegistry>,
     timeouts: RuntimeTimeouts,
     certs: Option<Arc<dyn ResolvesServerCert>>,
+    directory_certs: OnceLock<DirectoryCertificateSource>,
     open_ports: Option<Arc<OpenPorts>>,
     active_conns: Arc<AtomicUsize>,
     listener: AsyncMutex<Option<ActiveListener>>,
@@ -145,6 +171,7 @@ impl FtpRuntime {
             sessions: Arc::new(SessionRegistry::new()),
             timeouts,
             certs,
+            directory_certs: OnceLock::new(),
             open_ports,
             active_conns: Arc::new(AtomicUsize::new(0)),
             listener: AsyncMutex::new(None),
@@ -154,9 +181,26 @@ impl FtpRuntime {
         })
     }
 
+    /// Supplies the live DNS certificate lookup before the directory listener starts.
+    pub fn set_directory_certificate_lookup(
+        &self,
+        lookup: impl Fn(&str) -> Option<Arc<CertifiedKey>> + Send + Sync + 'static,
+        available: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        self.directory_certs
+            .get_or_init(|| DirectoryCertificateSource {
+                resolver: Arc::new(DirectoryResolver(lookup)),
+                available: Box::new(available),
+            });
+    }
+
     /// Returns `true` if a TLS certificate resolver is configured.
     pub fn has_certs(&self) -> bool {
         self.certs.is_some()
+            || self
+                .directory_certs
+                .get()
+                .is_some_and(|source| (source.available)())
     }
 
     /// Returns the currently bound control socket address if listening.
@@ -238,7 +282,7 @@ impl FtpRuntime {
     /// both internally in the accept loop and in direct duplex protocol tests).
     pub fn session_context(&self) -> Result<Arc<SessionContext>> {
         let settings = self.snapshot.load();
-        let tls_acceptor = build_optional_tls_acceptor(settings.tls_mode, self.certs.clone())?;
+        let tls_acceptor = self.tls_acceptor(settings.tls_mode)?;
         Ok(Arc::new(SessionContext {
             snapshot: Arc::clone(&self.snapshot),
             auth: Arc::clone(&self.auth),
@@ -318,13 +362,25 @@ impl FtpRuntime {
         self.stop_locked(&mut guard).await;
     }
 
+    fn tls_acceptor(&self, mode: TlsMode) -> Result<Option<TlsAcceptor>> {
+        let directory = self
+            .directory_certs
+            .get()
+            .filter(|source| mode.requires_tls() && (source.available)());
+        let certs = self
+            .certs
+            .clone()
+            .or_else(|| directory.map(|source| source.resolver.clone()));
+        build_optional_tls_acceptor(mode, certs, directory.is_some())
+    }
+
     async fn start_locked(
         &self,
         guard: &mut Option<ActiveListener>,
         key: BindKey,
         passive_range: Option<(u16, u16)>,
     ) -> Result<()> {
-        let tls_acceptor = match build_optional_tls_acceptor(key.tls_mode, self.certs.clone()) {
+        let tls_acceptor = match self.tls_acceptor(key.tls_mode) {
             Ok(acc) => acc,
             Err(err) => {
                 *self.last_error.lock().expect("last_error lock poisoned") = Some(err.to_string());
@@ -457,6 +513,7 @@ pub fn build_open_ports_list(
 fn build_optional_tls_acceptor(
     tls_mode: TlsMode,
     certs: Option<Arc<dyn ResolvesServerCert>>,
+    check_certificate_on_each_connection: bool,
 ) -> Result<Option<TlsAcceptor>> {
     let Some(resolver) = certs else {
         if tls_mode.requires_tls() {
@@ -468,13 +525,17 @@ fn build_optional_tls_acceptor(
         return Ok(None);
     };
 
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .context("configure rustls protocol versions")?
     .with_no_client_auth()
     .with_cert_resolver(resolver);
+    if check_certificate_on_each_connection {
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+    }
     Ok(Some(TlsAcceptor::from(Arc::new(cfg))))
 }
 
