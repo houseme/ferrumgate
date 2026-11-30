@@ -224,6 +224,7 @@ async fn sample_loop_reads_site_stats_and_proc_registry() {
         latency_p95: Some(45.0),
         window_requests: 120,
         window_span: Duration::from_secs(60),
+        backends_truncated: false,
         backends: vec![
             BackendSnapshot {
                 name: "127.0.0.1:8081".to_owned(),

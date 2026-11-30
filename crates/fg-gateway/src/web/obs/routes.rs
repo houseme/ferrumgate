@@ -180,13 +180,13 @@ struct SiteBackendStats {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PoolBackendStats {
-    domain_index: usize,
+pub(super) struct PoolBackendStats {
+    pub(super) domain_index: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    location_index: Option<usize>,
-    backend_index: usize,
+    pub(super) location_index: Option<usize>,
+    pub(super) backend_index: usize,
     #[serde(flatten)]
-    health: BackendHealth,
+    pub(super) health: BackendHealth,
 }
 
 #[derive(Serialize)]
@@ -274,7 +274,7 @@ fn stats_response(hub: &ObsHub, routes: Option<&Routes>, uri: Uri) -> Response {
 
 /// Reads the exact generation selected for these site counters. The
 /// ordinals identify pools without exposing configured target data.
-fn pool_status(
+pub(super) fn pool_status(
     routes: &Routes,
     site: &Arc<SiteObs>,
     meta: &SiteMeta,

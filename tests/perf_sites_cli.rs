@@ -287,6 +287,17 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
             assert_eq!(status, StatusCode::OK);
             if sampled(&rows, "site-one") {
                 assert_eq!(rows[0]["active"], 0);
+                assert_eq!(rows[0]["healthyBackends"], 2);
+                assert_eq!(rows[0]["totalBackends"], 2);
+                assert_eq!(rows[0]["backendsTruncated"], false);
+                assert_eq!(
+                    rows[0]["backends"],
+                    json!([
+                        {"name":"d1:b1","healthy":true,"conns":0},
+                        {"name":"d2:b1","healthy":true,"conns":0},
+                    ])
+                );
+                assert!(!rows.to_string().contains(&origin.addr.to_string()));
                 break;
             }
             sleep(Duration::from_millis(100)).await;
@@ -324,6 +335,38 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
         .await?;
     timeout(DEADLINE, fixture.entered.notified()).await?;
     assert_eq!(active_gauge(&mut admin, &token).await?, 1);
+    // The existing backend gauge tracks attempts through response headers.
+    timeout(Duration::from_secs(8), async {
+        loop {
+            let (status, rows) = sites(&mut admin, Some(&token)).await?;
+            assert_eq!(status, StatusCode::OK);
+            if rows[0]["backends"][0]["conns"] == 1 {
+                assert_eq!(rows[0]["backends"][1]["conns"], 0);
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("sampled active backend attempt")??;
+    let (status, overview) = call(
+        &mut admin,
+        Method::GET,
+        "/api/perf/overview?range=60s",
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let points = overview["series"]["backendConns"]["points"]
+        .as_array()
+        .context("backend connection history")?;
+    assert!(
+        points
+            .iter()
+            .any(|point| point["value"].as_f64() == Some(1.0))
+    );
     fixture.release_headers.notify_one();
     let mut response = String::new();
     timeout(DEADLINE, held.read_line(&mut response)).await??;
@@ -332,7 +375,7 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
         loop {
             let (status, rows) = sites(&mut admin, Some(&token)).await?;
             assert_eq!(status, StatusCode::OK);
-            if rows[0]["active"] == 1 {
+            if rows[0]["active"] == 1 && rows[0]["backends"][0]["conns"] == 0 {
                 return Ok::<_, anyhow::Error>(());
             }
             sleep(Duration::from_millis(50)).await;
