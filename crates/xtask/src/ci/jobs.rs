@@ -174,6 +174,7 @@ impl Job {
                 | Job::EachFeature
                 | Job::Docs
                 | Job::ApiDocs
+                | Job::Ui
                 | Job::SupplyChain
                 | Job::Pebble
         )
@@ -186,7 +187,6 @@ impl Job {
                 "waiting on WP-92: cross-compilation tool (cargo-zigbuild or cross) to be picked"
             }
             Job::X86 => "waiting on WP-65: the SMB parser crate is not testable on i686 yet",
-            Job::Ui => "waiting on WP-80: the trunk-based UI build is not wired yet",
             Job::E2e => "waiting on WP-80: the browser end-to-end cases are not wired yet",
             Job::Msrv => {
                 "no minimum supported toolchain declared yet; per AGENT.md a lower toolchain must run CI before it is announced"
@@ -237,6 +237,14 @@ impl Job {
                 run_command(&mut doc, "cargo doc")?;
             }
             Job::ApiDocs => cargo(root, API_DOCS_ARGS)?,
+            Job::Ui => {
+                cargo(
+                    root,
+                    &["fmt", "--manifest-path", "ui/Cargo.toml", "--check"],
+                )?;
+                run_command(&mut ui_test_command(root), "cargo test (management UI)")?;
+                crate::ui_build::run(root, &["--offline".to_string()])?;
+            }
             Job::SupplyChain => {
                 // WP-91 §3.3: licenses + advisories + sources through
                 // cargo-deny, the RustSec audit, and an informational
@@ -271,6 +279,24 @@ impl Job {
         }
         Ok(())
     }
+}
+
+fn ui_test_command(root: &Path) -> Command {
+    let target = root.join("target/ui-cargo");
+    let mut command = cargo_command(
+        root,
+        &[
+            "test",
+            "--manifest-path",
+            "ui/Cargo.toml",
+            "--locked",
+            "--offline",
+        ],
+    );
+    command
+        .env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_BUILD_BUILD_DIR", &target);
+    command
 }
 
 fn pebble_command(root: &Path, binaries: &PebbleBinaries) -> Command {
@@ -420,7 +446,7 @@ mod tests {
             assert!(Job::all().contains(job));
         }
         for job in Job::all() {
-            if job.available() && *job != Job::Pebble {
+            if job.available() && !matches!(job, Job::Pebble | Job::Ui) {
                 assert!(
                     Job::default_plan().contains(job),
                     "{} ready but not planned",
@@ -494,6 +520,30 @@ mod tests {
             );
         }
         assert!(!Job::default_plan().contains(&Job::Pebble));
+    }
+
+    #[test]
+    fn ui_job_targets_the_standalone_workspace_offline() {
+        let command = ui_test_command(Path::new("fixture"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "test",
+                "--manifest-path",
+                "ui/Cargo.toml",
+                "--locked",
+                "--offline"
+            ]
+        );
+        let target = Path::new("fixture").join("target/ui-cargo");
+        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            assert_eq!(
+                command.get_envs().find(|(key, _)| *key == name),
+                Some((std::ffi::OsStr::new(name), Some(target.as_os_str())))
+            );
+        }
+        assert!(Job::Ui.available());
+        assert!(!Job::default_plan().contains(&Job::Ui));
     }
 
     #[test]

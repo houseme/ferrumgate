@@ -5,7 +5,7 @@
 //! here so every CI failure can be replayed locally with the same command
 //! (WP-91 §3.3「原则」/ §8). The plan order mirrors the doc's local sequence:
 //! fmt → clippy → test → modules-check → matrix → each-feature → docs →
-//! api-docs, with the external-setup jobs (Docker, Pebble, browser) only
+//! api-docs, with the external-setup jobs (Docker, Pebble, UI tools, browser) only
 //! requested by `ci --all` and skipped with an explicit reason.
 
 pub mod env;
@@ -24,8 +24,8 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
         // `cargo xtask ci` (no arguments): every job that needs no external
         // setup, in the doc's local-reproduction order (WP-91 §3.3).
         None => run_plan(root, Job::default_plan(), &env::detect()),
-        // `--all` additionally requests the jobs that need Docker, Pebble or
-        // a browser; missing setups are reported as skips, never silent.
+        // `--all` also requests jobs that need external tools; missing
+        // setups are reported as skips, never silent.
         Some("--all") => run_plan(root, Job::all(), &env::detect()),
         Some("--help" | "-h") => {
             print_help();
@@ -103,13 +103,14 @@ fn print_help() {
     println!("  (no arguments)  run every job that needs no external setup, in the");
     println!("                  WP-91 §3.3 order: fmt → clippy → test → modules-check");
     println!("                  → matrix → each-feature → docs → api-docs");
-    println!("  --all           additionally request the jobs that need Docker, Pebble");
-    println!("                  or a browser; missing setups are reported as skips");
+    println!("  --all           additionally request jobs that need external tools");
+    println!("                  with missing setups reported as skips");
     println!("  matrix --json   print the build matrix as one line of JSON for the");
     println!("                  workflow file (fromJSON), never hand-written in YAML");
     println!("  matrix --variant <id>   run just the named build variant");
     println!("  api-docs        check the core offline API catalogue via fgate");
     println!("  pebble          run the offline ACME fixtures using local Pebble binaries");
+    println!("  ui              check, test and build the standalone UI offline after Cargo fetch");
     println!();
     println!("jobs:");
     for job in Job::all() {
@@ -131,6 +132,7 @@ mod tests {
         let env = Env {
             has_pebble: false,
             has_docker: false,
+            has_ui_tools: false,
             net_test: false,
             lucky_sample: None,
         };
@@ -235,6 +237,7 @@ mod tests {
             "api-docs",
             "docs",
             "pebble",
+            "ui",
             "modules-check",
             "supply-chain",
             "matrix --json",

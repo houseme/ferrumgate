@@ -22,6 +22,7 @@ const PEBBLE_SETUP: &str = "needs executable Pebble and pebble-challtestsrv: set
 pub struct Env {
     pub has_pebble: bool,
     pub has_docker: bool,
+    pub has_ui_tools: bool,
     pub net_test: bool,
     pub lucky_sample: Option<PathBuf>,
 }
@@ -34,6 +35,10 @@ impl Env {
         match job {
             Job::Pebble if !cfg!(unix) => Err("Pebble ACME fixtures require Unix".to_string()),
             Job::Pebble if !self.has_pebble => Err(PEBBLE_SETUP.to_string()),
+            Job::Ui if !self.has_ui_tools => Err(
+                "needs pinned Trunk, wasm-bindgen and gzip on PATH, plus the wasm32-unknown-unknown Rust target"
+                    .to_string(),
+            ),
             Job::OpenwrtSmoke if !self.has_docker => {
                 Err("needs Docker for the pinned-Alpine smoke-test container".to_string())
             }
@@ -55,6 +60,9 @@ pub fn detect() -> Env {
     Env {
         has_pebble: pebble_binaries().is_ok(),
         has_docker: has_binary("docker"),
+        has_ui_tools: ["trunk", "wasm-bindgen", "gzip"]
+            .into_iter()
+            .all(has_binary),
         net_test: std::env::var_os("GATELY_NET_TEST").is_some_and(|value| value == "1"),
         lucky_sample: std::env::var_os("GATELY_LUCKY_SAMPLE")
             .map(PathBuf::from)
@@ -151,6 +159,7 @@ mod tests {
         Env {
             has_pebble: false,
             has_docker: false,
+            has_ui_tools: false,
             net_test: false,
             lucky_sample: None,
         }
@@ -172,6 +181,8 @@ mod tests {
         );
         let docker = env.ready_for(Job::OpenwrtSmoke).unwrap_err();
         assert!(docker.contains("Docker"), "{docker}");
+        let ui = env.ready_for(Job::Ui).unwrap_err();
+        assert!(ui.contains("Trunk") && ui.contains("wasm-bindgen"), "{ui}");
         // Jobs without external needs are never blocked by the environment.
         for job in [Job::Clippy, Job::Matrix, Job::Docs] {
             assert!(
@@ -187,11 +198,13 @@ mod tests {
         let env = Env {
             has_pebble: true,
             has_docker: true,
+            has_ui_tools: true,
             net_test: true,
             lucky_sample: None,
         };
         assert_eq!(env.ready_for(Job::Pebble).is_ok(), cfg!(unix));
         assert!(env.ready_for(Job::OpenwrtSmoke).is_ok());
+        assert!(env.ready_for(Job::Ui).is_ok());
         assert!(env.real_network_hint().is_none());
     }
 

@@ -3,7 +3,7 @@
 # 原则（WP-91 §3.3 / §8）：工作流只负责「在哪个系统上、装什么工具、按什么顺序
 # 触发」；检查逻辑都在 `cargo xtask ci <job>`，本地用同一条命令即可复现 CI 的
 # 失败。默认特性由 workspace test 覆盖，其他构建组合由 xtask 生成。
-# cross、x86、ui、e2e、msrv、openwrt 随对应工作包
+# cross、x86、e2e、msrv、openwrt 随对应工作包
 # （WP-32/65/80/92 等）逐步加入。
 #
 # 平台：全部 job 运行在 ubuntu（部署目标，WP-91 §3.3 job 表）；macOS arm64 是
@@ -148,6 +148,66 @@ jobs:
             "$fixture_dir" "$fixture_dir" >> "$GITHUB_ENV"
       - name: ACME loopback tests with Pebble
         run: cargo run --locked -p xtask -- ci pebble
+
+  ui:
+    name: Management UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable with the Wasm target
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          components: rustfmt
+          target: wasm32-unknown-unknown
+          build-warnings: warn
+          cache: false
+      - name: Identify Rust compiler
+        id: ui-toolchain
+        run: |
+          printf 'commit=%s\n' "$(rustc -vV | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo dependencies and standalone UI builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/ui-cargo
+          key: ${{ runner.os }}-ui-${{ steps.ui-toolchain.outputs.commit }}-${{ hashFiles('Cargo.lock', 'ui/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ui-${{ steps.ui-toolchain.outputs.commit }}-
+      - name: Install verified Trunk and wasm-bindgen CLI assets
+        shell: bash
+        run: |
+          tools=$(mktemp -d "$RUNNER_TEMP/ui-tools.XXXXXX")
+          while read -r tool digest url; do
+            archive="$tools/$tool.tar.gz"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+              --max-time 60 --retry-max-time 120 -o "$archive" "$url"
+            printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+            member=$(tar -tzf "$archive" | awk -F/ -v tool="$tool" \
+              '$NF == tool { print; count++ } END { if (count != 1) exit 1 }')
+            tar -xzOf "$archive" -- "$member" > "$tools/$tool"
+            chmod 0755 "$tools/$tool"
+          done <<'UI_ASSETS'
+          trunk 26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz
+          wasm-bindgen 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
+          UI_ASSETS
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+      - name: Prepare locked UI dependencies
+        run: |
+          cargo build --locked -p xtask
+          # Trunk calls unfiltered cargo metadata even for a Wasm build.
+          cargo fetch --locked --manifest-path ui/Cargo.toml
+      - name: Test and build the management UI offline
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: cargo run --locked -p xtask -- ci ui
 
   # WP-90：features.toml ↔ 生成物 ↔ 模块 crate 的一致性检查进 CI
   # （改特性不改生成物、清单与 crate 脱节都会在这里失败）。
