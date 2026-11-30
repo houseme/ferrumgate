@@ -277,6 +277,8 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
     for invalid in [
         json!({"port":0}),
         json!({"listenIp":"192.0.2.1"}),
+        json!({"passiveStart":2200}),
+        json!({"passiveStart":2201,"passiveEnd":2200}),
         json!({"tlsMode":1}),
         json!({"users":[]}),
     ] {
@@ -291,8 +293,18 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
 
     let reserved = TcpListener::bind("127.0.0.1:0").await?;
     let ftp = reserved.local_addr()?;
+    let passive = TcpListener::bind("127.0.0.1:0").await?;
+    let passive_port = passive.local_addr()?.port();
     drop(reserved);
-    let update = json!({"enable": true, "listenIp":"127.0.0.1", "port": ftp.port()});
+    let update = json!({
+        "enable": true,
+        "listenIp": "127.0.0.1",
+        "port": ftp.port(),
+        "passiveStart": passive_port,
+        "passiveEnd": passive_port,
+        "idleTimeout": 60,
+        "connectionTimeout": 5
+    });
     let (status, headers, _) =
         http(admin, Method::PUT, SETTINGS, Some(&write), Some(&update)).await?;
     assert_eq!(status, StatusCode::OK);
@@ -302,6 +314,10 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
     let desired: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(desired["enable"], true);
     assert_eq!(desired["port"], ftp.port());
+    assert_eq!(desired["passiveStart"], passive_port);
+    assert_eq!(desired["passiveEnd"], passive_port);
+    assert_eq!(desired["idleTimeout"], 60);
+    assert_eq!(desired["connectionTimeout"], 5);
     assert_eq!(desired["users"][0]["password"], "********");
     assert_eq!(desired["status"]["running"], false);
 
@@ -334,6 +350,14 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
     .await??;
     let mut control = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
     reply(&mut control, "220 ").await?;
+    send(&mut control, "USER local\r\n", "331 ").await?;
+    send(&mut control, "PASS Fixture-local-FTP\r\n", "230 ").await?;
+    // Keep the port reserved through the process restart, so the new admin
+    // listener cannot take it while binding its own ephemeral port.
+    drop(passive);
+    let reply = send(&mut control, "EPSV\r\n", "229 ").await?;
+    let port: u16 = reply.split('|').nth(3).context("EPSV port")?.parse()?;
+    assert_eq!(port, passive_port);
     fgate.kill().await?;
     Ok(())
 }
