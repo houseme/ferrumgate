@@ -9,6 +9,8 @@ use crate::{
 
 const LISTENERS_PATH: &str = "api/webservice/listeners";
 const DISPLAY_DOMAINS: usize = 6;
+const PANELS_PATH: &str = "api/webservice/panels";
+const MAX_PANELS: usize = 50;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +47,24 @@ struct Site {
     site_type: String,
 }
 
+#[derive(Deserialize)]
+struct PanelSummary {
+    key: String,
+    name: String,
+    group: String,
+    enable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelAppearance {
+    title: String,
+    subtitle: String,
+    description: String,
+    columns: u8,
+    mobile_columns: u8,
+}
+
 enum Load<T> {
     Pending,
     Ready(T),
@@ -65,8 +85,30 @@ fn sites_path(key: &str) -> Option<String> {
     .then(|| format!("{LISTENERS_PATH}/{key}/sites"))
 }
 
-fn load_rows<T: DeserializeOwned + Send + Sync + 'static>(
-    state: RwSignal<Load<Vec<T>>>,
+fn appearance_path(key: &str) -> Option<String> {
+    (!key.is_empty()
+        && key.len() <= 64
+        && !matches!(
+            key,
+            "icons"
+                | "favicon"
+                | "preview"
+                | "sunpanel"
+                | "import"
+                | "batch-delete"
+                | "panels-order"
+                | "panels-enable"
+                | "panels-group"
+                | "panels-delete"
+        )
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+    .then(|| format!("{PANELS_PATH}/{key}/appearance"))
+}
+
+fn load<T: DeserializeOwned + Send + Sync + 'static>(
+    state: RwSignal<Load<T>>,
     busy: RwSignal<bool>,
     path: String,
 ) {
@@ -142,7 +184,7 @@ pub fn WebView() -> impl IntoView {
             site_page.set(page);
         }
     });
-    load_rows(listeners, busy, LISTENERS_PATH.to_owned());
+    load(listeners, busy, LISTENERS_PATH.to_owned());
 
     view! {
         <section class="overview configuration-view">
@@ -151,7 +193,7 @@ pub fn WebView() -> impl IntoView {
                 <button class="quiet" type="button" disabled=move || busy.get()
                     on:click=move |_| {
                         if !busy.get_untracked() {
-                            load_rows(listeners, busy, LISTENERS_PATH.to_owned());
+                            load(listeners, busy, LISTENERS_PATH.to_owned());
                         }
                     }>"刷新监听器"</button>
             </div>
@@ -205,7 +247,7 @@ pub fn WebView() -> impl IntoView {
                                                             site_query.set(String::new());
                                                             site_page.set(1);
                                                         }
-                                                        load_rows(sites, busy, path.clone());
+                                                        load(sites, busy, path.clone());
                                                     });
                                                 }
                                             }>{text}</button>
@@ -244,7 +286,7 @@ pub fn WebView() -> impl IntoView {
                             <button type="button" class="quiet" disabled=move || busy.get()
                                 on:click=move |_| {
                                     if !busy.get_untracked() && let Some(path) = &path {
-                                        load_rows(sites, busy, path.clone());
+                                        load(sites, busy, path.clone());
                                     }
                                 }>"刷新站点"</button>
                             <label for="site-filter">"筛选站点"</label>
@@ -261,8 +303,112 @@ pub fn WebView() -> impl IntoView {
                     }.into_any()
                 })}
             </section>
+            <PanelLibrary/>
         </section>
     }
+}
+
+#[component]
+fn PanelLibrary() -> impl IntoView {
+    let requested = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let panels = RwSignal::new(Load::<Vec<PanelSummary>>::Pending);
+    let appearance = RwSignal::new(Load::<PanelAppearance>::Pending);
+    let selected = RwSignal::new(None::<(String, String)>);
+    let page_number = RwSignal::new(1_usize);
+
+    view! {
+        <section class="module-panel configuration-panel">
+            <h2>"导航面板"</h2>
+            <div class="configuration-toolbar">
+                <button class="quiet" type="button" disabled=move || busy.get()
+                    on:click=move |_| {
+                        if !busy.get_untracked() {
+                            batch(|| {
+                                requested.set(true);
+                                selected.set(None);
+                                page_number.set(1);
+                                load(panels, busy, PANELS_PATH.to_owned());
+                            });
+                        }
+                    }>{move || if requested.get() { "刷新面板" } else { "读取面板" }}</button>
+            </div>
+            {move || requested.get().then(|| panels.with(|result| {
+                let rows = match result {
+                    Load::Pending => return status("正在读取面板…").into_any(),
+                    Load::Failed(reason) => return status(reason).into_any(),
+                    Load::Ready(rows) if rows.is_empty() => return status("暂无导航面板。").into_any(),
+                    Load::Ready(rows) => rows,
+                };
+                let page = paginate(&rows[..rows.len().min(MAX_PANELS)], page_number.get(), DEFAULT_PAGE_SIZE);
+                let rendered = page.rows.iter().map(|panel| {
+                    let key = panel.key.clone();
+                    let pressed_key = key.clone();
+                    let name = label(&panel.name, &key).to_owned();
+                    let text = name.clone();
+                    let group = if panel.group.is_empty() { "—".to_owned() } else { panel.group.clone() };
+                    let path = appearance_path(&key);
+                    let valid = path.is_some();
+                    view! {
+                        <tr>
+                            <th scope="row">
+                                <button type="button" class="quiet"
+                                    disabled=move || !valid || busy.get()
+                                    aria-pressed=move || selected.with(|item| {
+                                        item.as_ref().is_some_and(|(key, _)| key == &pressed_key)
+                                    }).to_string()
+                                    on:click=move |_| {
+                                        if !busy.get_untracked() && let Some(path) = &path {
+                                            batch(|| {
+                                                selected.set(Some((key.clone(), name.clone())));
+                                                load(appearance, busy, path.clone());
+                                            });
+                                        }
+                                    }>{text}</button>
+                            </th>
+                            <td>{group}</td>
+                            <td>{enabled_badge(panel.enable)}</td>
+                        </tr>
+                    }
+                }).collect_view();
+                view! {
+                    <div class="configuration-table">
+                        <table>
+                            <thead><tr><th scope="col">"名称"</th><th scope="col">"分组"</th>
+                                <th scope="col">"状态"</th></tr></thead>
+                            <tbody>{rendered}</tbody>
+                        </table>
+                    </div>
+                    {page_controls("导航面板分页", page.number, page.count, page_number)}
+                }.into_any()
+            }))}
+            {move || selected.with(|selection| selection.as_ref().map(|(_, name)| {
+                let heading = format!("{name} 的外观");
+                view! {
+                    <div class="configuration-toolbar"><h3>{heading}</h3></div>
+                    {move || appearance.with(panel_appearance)}
+                }
+            }))}
+        </section>
+    }
+}
+
+fn panel_appearance(result: &Load<PanelAppearance>) -> AnyView {
+    let appearance = match result {
+        Load::Pending => return status("正在读取面板外观…").into_any(),
+        Load::Failed(reason) => return status(reason).into_any(),
+        Load::Ready(appearance) => appearance,
+    };
+    view! {
+        <dl class="metrics system-details">
+            <div><dt>"标题"</dt><dd>{label(&appearance.title, "—").to_owned()}</dd></div>
+            <div><dt>"副标题"</dt><dd>{label(&appearance.subtitle, "—").to_owned()}</dd></div>
+            <div><dt>"描述"</dt><dd>{label(&appearance.description, "—").to_owned()}</dd></div>
+            <div><dt>"桌面列数"</dt><dd>{appearance.columns}</dd></div>
+            <div><dt>"移动端列数"</dt><dd>{appearance.mobile_columns}</dd></div>
+        </dl>
+    }
+    .into_any()
 }
 
 fn filter_listeners<'a>(rows: &'a [Listener], query: &str) -> Vec<&'a Listener> {
@@ -399,6 +545,28 @@ mod tests {
             assert_eq!(sites_path(invalid), None);
         }
         assert_eq!(sites_path(&"x".repeat(65)), None);
+    }
+
+    #[test]
+    fn panel_appearance_accepts_only_supported_keys() {
+        assert_eq!(
+            appearance_path("panel-1"),
+            Some("api/webservice/panels/panel-1/appearance".into())
+        );
+        for invalid in [
+            "",
+            "preview",
+            "icons",
+            "panels-order",
+            "..",
+            "x/y",
+            "x%2Fy",
+            "x?z",
+            "x#z",
+        ] {
+            assert_eq!(appearance_path(invalid), None);
+        }
+        assert_eq!(appearance_path(&"x".repeat(65)), None);
     }
 
     #[test]
