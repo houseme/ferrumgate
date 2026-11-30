@@ -3,6 +3,7 @@
 use std::{
     net::SocketAddr,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -12,14 +13,17 @@ use fg_config::ConfigStore;
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
+use rcgen::{CertificateParams, KeyPair};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     process::Command,
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -105,16 +109,190 @@ async fn start(
     Ok((fgate, admin, stderr))
 }
 
-async fn reply(control: &mut BufReader<TcpStream>, prefix: &str) -> Result<String> {
+async fn reply(control: &mut BufReader<impl AsyncRead + Unpin>, prefix: &str) -> Result<String> {
     let mut line = String::new();
     timeout(DEADLINE, control.read_line(&mut line)).await??;
     ensure!(line.starts_with(prefix), "expected {prefix}, got {line:?}");
     Ok(line)
 }
 
-async fn send(control: &mut BufReader<TcpStream>, command: &str, prefix: &str) -> Result<String> {
+async fn send(
+    control: &mut BufReader<impl AsyncRead + AsyncWrite + Unpin>,
+    command: &str,
+    prefix: &str,
+) -> Result<String> {
     timeout(DEADLINE, control.get_mut().write_all(command.as_bytes())).await??;
     reply(control, prefix).await
+}
+
+#[tokio::test]
+async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certificates() -> Result<()>
+{
+    const NAME: &str = "ftp.fixture.test";
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let shared = temporary.path().join("share");
+    std::fs::create_dir(&shared)?;
+    let file = shared.join("fixture.txt");
+    std::fs::write(&file, "FTPS fixture body")?;
+    let store = ConfigStore::open(&directory)?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let address = reserved.local_addr()?;
+    let password = "Fixture-FTPS-credential";
+    store.save(
+        "ftp",
+        &json!({"enable": true, "tlsMode": 1, "port": address.port(), "users": [{
+            "name": "fixture", "password": bcrypt::hash(password, 4)?, "root": shared
+        }]}),
+    )?;
+    let parameters = CertificateParams::new(vec![NAME.into(), "127.0.0.1".into()])?;
+    let key = KeyPair::generate()?;
+    let certificate = parameters.self_signed(&key)?;
+    let replacement_key = KeyPair::generate()?;
+    let replacement = parameters.self_signed(&replacement_key)?;
+    let save_certificate = |certificate: &rcgen::Certificate, key: &KeyPair| -> Result<()> {
+        store.save(
+            "ssl",
+            &json!({"settings":{"enable":false}, "certs":[{
+                "key":"fixture", "remark":"fixture", "source":"upload", "enable":true,
+                "certPem":certificate.pem(), "keyPem":key.serialize_pem()
+            }]}),
+        )?;
+        Ok(())
+    };
+    save_certificate(&certificate, &key)?;
+    drop(reserved);
+    let (mut server, _admin, _stderr) = start(&directory).await?;
+
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.der().clone())?;
+    roots.add(replacement.der().clone())?;
+    let client = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client));
+    let open_control = async || -> Result<_> {
+        let stream = timeout(DEADLINE, async {
+            loop {
+                if let Ok(stream) = TcpStream::connect(address).await {
+                    break stream;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let mut control = BufReader::new(stream);
+        reply(&mut control, "220").await?;
+        Ok(control)
+    };
+    let secure = async |mut control: BufReader<TcpStream>, name: &'static str| -> Result<_> {
+        send(&mut control, "AUTH TLS\r\n", "234").await?;
+        Ok(timeout(
+            DEADLINE,
+            connector.connect(ServerName::try_from(name)?, control.into_inner()),
+        )
+        .await??)
+    };
+
+    assert!(secure(open_control().await?, "127.0.0.1").await.is_err());
+    assert!(
+        secure(open_control().await?, "unknown.fixture.test")
+            .await
+            .is_err()
+    );
+    let mut plain = open_control().await?;
+    send(&mut plain, "USER fixture\r\n", "530").await?;
+    let encrypted = secure(plain, NAME).await?;
+    assert_eq!(
+        encrypted
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first()),
+        Some(certificate.der())
+    );
+    let mut control = BufReader::new(encrypted);
+    send(&mut control, "USER fixture\r\n", "331").await?;
+    send(&mut control, &format!("PASS {password}\r\n"), "230").await?;
+    send(&mut control, "EPSV\r\n", "534").await?;
+    send(&mut control, "PBSZ 0\r\n", "200").await?;
+    send(&mut control, "PROT C\r\n", "534").await?;
+    send(&mut control, "PROT P\r\n", "200").await?;
+    // A rejected downgrade must not clear previously negotiated protection.
+    send(&mut control, "PROT C\r\n", "534").await?;
+    let passive = |response: String| -> Result<SocketAddr> {
+        let port = response
+            .split("|||")
+            .nth(1)
+            .context("EPSV port")?
+            .split('|')
+            .next()
+            .context("EPSV port value")?
+            .parse()?;
+        Ok(SocketAddr::new(address.ip(), port))
+    };
+
+    let upload = passive(send(&mut control, "EPSV\r\n", "229").await?)?;
+    let mut unprotected = timeout(DEADLINE, TcpStream::connect(upload)).await??;
+    send(&mut control, "STOR fixture.txt\r\n", "150").await?;
+    unprotected.write_all(b"not a TLS record").await?;
+    unprotected.shutdown().await?;
+    reply(&mut control, "425").await?;
+    assert_eq!(std::fs::read_to_string(&file)?, "FTPS fixture body");
+
+    let download = passive(send(&mut control, "EPSV\r\n", "229").await?)?;
+    let raw = timeout(DEADLINE, TcpStream::connect(download)).await??;
+    send(&mut control, "RETR fixture.txt\r\n", "150").await?;
+    let mut encrypted = timeout(
+        DEADLINE,
+        connector.connect(ServerName::try_from(NAME)?, raw),
+    )
+    .await??;
+    let mut contents = Vec::new();
+    timeout(DEADLINE, encrypted.read_to_end(&mut contents)).await??;
+    assert_eq!(contents, b"FTPS fixture body");
+    reply(&mut control, "226").await?;
+    send(&mut control, "QUIT\r\n", "221").await?;
+
+    save_certificate(&replacement, &replacement_key)?;
+    ensure!(
+        Command::new("kill")
+            .args(["-HUP", &server.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success(),
+        "reload fgate"
+    );
+    timeout(DEADLINE, async {
+        loop {
+            let stream = secure(open_control().await?, NAME).await?;
+            if stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                == Some(replacement.der())
+            {
+                break Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    ensure!(
+        Command::new("kill")
+            .args(["-TERM", &server.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success(),
+        "stop fgate"
+    );
+    ensure!(
+        timeout(DEADLINE, server.wait()).await??.success(),
+        "drain fgate"
+    );
+    Ok(())
 }
 
 #[tokio::test]

@@ -25,6 +25,7 @@ use crate::{
     ApiError, ApiJson, ApiRouter, RouteModels,
     assets::normalized_prefix,
     audit::{AuditLog, RequestSource},
+    gateway::ViaGateway,
     models::OkResponse,
 };
 
@@ -184,34 +185,48 @@ impl Sessions {
     async fn login(
         self: Arc<Self>,
         peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+        via_gateway: Option<Extension<ViaGateway>>,
         source: RequestSource,
         request: LoginRequest,
     ) -> Result<Response, ApiError> {
-        let Extension(ConnectInfo(peer)) = peer.ok_or_else(ApiError::internal)?;
-        let ip = peer.ip();
-        let source = source.0.unwrap_or((ip, None));
+        let ip = match peer {
+            Some(Extension(ConnectInfo(peer))) => Some(peer.ip()),
+            None if via_gateway.is_some() => None,
+            None => return Err(ApiError::internal()),
+        };
+        let source = ip.map(|ip| source.0.unwrap_or((ip, None)));
         let attempted = request.username.clone();
         let accounts = self.accounts.clone();
         let outcome = self
             .work(move || {
-                accounts
-                    .login_with_totp_from(
+                let session = match ip {
+                    Some(ip) => accounts.login_with_totp_from(
                         ip,
                         &request.username,
                         &request.password,
                         request.code.as_deref(),
-                    )
-                    .map(|session| (session, request.username))
+                    ),
+                    None => accounts.login_password_via_gateway(
+                        &request.username,
+                        &request.password,
+                        request.code.as_deref(),
+                    ),
+                }?;
+                Ok((session, request.username))
             })
             .await?;
         match outcome {
             Ok((session, username)) => {
-                self.record_login(source, &username, true, "/api/login", "");
+                if let Some(source) = source {
+                    self.record_login(source, &username, true, "/api/login", "");
+                }
                 self.cookies.response(session, username)
             }
             Err(error) => {
                 let detail = login_detail_key(&error);
-                self.record_login(source, &attempted, false, "/api/login", detail);
+                if let Some(source) = source {
+                    self.record_login(source, &attempted, false, "/api/login", detail);
+                }
                 Ok(login_error(error))
             }
         }
@@ -341,7 +356,9 @@ pub(super) fn mount(
                 Method::POST,
                 "/api/login",
                 "Sign in with an administrator password",
-                move |peer, source, ApiJson(request)| login.login(peer, source, request),
+                move |peer, gateway, source, ApiJson(request)| {
+                    login.login(peer, gateway, source, request)
+                },
             )
             .public_route(
                 Method::POST,

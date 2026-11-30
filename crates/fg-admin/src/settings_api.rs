@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use fg_auth::{AccountManager, MAX_SESSION_HOURS, third_login::ThirdLoginConfig};
-use fg_config::{ConfigStore, Loaded};
+use fg_config::{ConfigStore, Loaded, confirm::GuardedRollback};
 use fg_core::{
     registry::{CATALOG, Registry},
     settings::{Effect, Settings, ThirdLoginSettings},
@@ -162,6 +162,51 @@ impl SettingsState {
             gateway_available: false,
             modules: self.modules.clone(),
             effects: self.effects.clone(),
+        }
+    }
+
+    fn direct_confirmation_session(
+        &self,
+        accepted: Option<Extension<TcpAcceptedAt>>,
+        source: Option<Extension<fg_net::ClientAddr>>,
+        uri: &Uri,
+        headers: &HeaderMap,
+        accounts: &AccountManager,
+    ) -> bool {
+        self.origin.is_none()
+            && accepted.is_some_and(|Extension(accepted)| {
+                confirmation_origin_matches(headers, uri, accepted.listener())
+            })
+            && !forwarded_request(headers, source.map(|Extension(source)| source))
+            && !headers.contains_key(header::AUTHORIZATION)
+            && cookie(headers, COOKIE_NAME)
+                .is_some_and(|session| writable_session(accounts, session))
+    }
+
+    fn rollback_guarded_settings(&self) -> Result<Json<serde_json::Value>, ApiError> {
+        let outcome = self
+            .store
+            .rollback_settings_wait_restart(|original| {
+                // A guarded save changes only disabledModules. Preserve all
+                // other live settings, including in-memory migration defaults.
+                let mut restored: Settings = match original {
+                    Some(contents) => serde_json::from_str(contents)?,
+                    None => Settings::default(),
+                };
+                restored.normalize();
+                let mut current = self.snapshot().as_ref().clone();
+                current.disabled_modules = restored.disabled_modules;
+                self.current.send_replace(Arc::new(current));
+                Ok(())
+            })
+            .map_err(|_| ApiError::internal())?;
+        match outcome {
+            GuardedRollback::None => Ok(Json(serde_json::json!({"result":"none"}))),
+            GuardedRollback::Restored => Ok(Json(serde_json::json!({"result":"rolledBack"}))),
+            GuardedRollback::Conflict => Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "only an unchanged guarded settings save awaiting restart can be rolled back",
+            )),
         }
     }
 
@@ -347,6 +392,8 @@ impl ApiRouter {
         let get = state.clone();
         let get_accounts = accounts.clone();
         let put = state.clone();
+        let rollback = state.clone();
+        let rollback_accounts = accounts.clone();
         self.modeled_route(
             Method::GET,
             PATH,
@@ -392,17 +439,9 @@ impl ApiRouter {
                             }
                         };
                         if guarded
-                            && (put.origin.is_some()
-                                || !accepted.is_some_and(|Extension(accepted)| {
-                                    confirmation_origin_matches(&headers, &uri, accepted.listener())
-                                })
-                                || forwarded_request(
-                                    &headers,
-                                    source.map(|Extension(source)| source),
-                                )
-                                || headers.contains_key(header::AUTHORIZATION)
-                                || !cookie(&headers, COOKIE_NAME)
-                                    .is_some_and(|session| writable_session(&accounts, session)))
+                            && !put.direct_confirmation_session(
+                                accepted, source, &uri, &headers, &accounts,
+                            )
                         {
                             return ApiError::new(
                                 StatusCode::FORBIDDEN,
@@ -420,6 +459,40 @@ impl ApiRouter {
                     },
                 )
                 .await
+            },
+        )
+        .route(
+            Method::POST,
+            "/api/system/confirm/rollback",
+            "Cancel a guarded settings save awaiting restart",
+            move |accepted: Option<Extension<TcpAcceptedAt>>,
+                  source: Option<Extension<fg_net::ClientAddr>>,
+                  uri: Uri,
+                  headers: HeaderMap| async move {
+                let writer = rollback.writer.clone();
+                run_blocking(
+                    &writer,
+                    ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "global settings writes are busy",
+                    ),
+                    move || {
+                        if !rollback.direct_confirmation_session(
+                            accepted,
+                            source,
+                            &uri,
+                            &headers,
+                            &rollback_accounts,
+                        ) {
+                            return Err(ApiError::new(
+                                StatusCode::FORBIDDEN,
+                                "direct administrator session required for save cancellation",
+                            ));
+                        }
+                        rollback.rollback_guarded_settings()
+                    },
+                )
+                .await?
             },
         )
         .modeled_route(

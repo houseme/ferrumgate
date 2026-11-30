@@ -98,6 +98,14 @@ pub enum ConfirmResult {
     Stale,
 }
 
+/// Outcome of cancelling a guarded save before its restart has taken effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardedRollback {
+    None,
+    Restored,
+    Conflict,
+}
+
 impl ConfirmResult {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -248,6 +256,65 @@ impl ConfigStore {
             sync_directory(self.dir())?;
         }
         result.map(Some)
+    }
+
+    /// Restores a guarded settings save which has not yet taken effect.
+    /// `publish` updates the caller's memory after the restored files are
+    /// durable, before the pending record is removed. It must not use the store.
+    pub fn rollback_settings_wait_restart(
+        &self,
+        publish: impl FnOnce(Option<&str>) -> Result<()>,
+    ) -> Result<GuardedRollback> {
+        let dir = self.dir();
+        let Some(_transaction) = lock_state(dir, false)? else {
+            return Ok(if open_state(dir)?.is_none() {
+                GuardedRollback::None
+            } else {
+                GuardedRollback::Conflict
+            });
+        };
+        let Some(mut stored) = read_state_checked(dir)? else {
+            return Ok(GuardedRollback::None);
+        };
+        let Some(candidate) = stored.guarded_settings.as_deref() else {
+            return Ok(GuardedRollback::Conflict);
+        };
+        if !stored.pending.wait_restart
+            || stored.pending.hold
+            || stored.pending.applied != SystemTime::UNIX_EPOCH
+        {
+            return Ok(GuardedRollback::Conflict);
+        }
+        // Use the same lock order as registration and confirmation. Normal
+        // settings writes cannot race the comparison, restore, or publication.
+        let _settings = self.lock.lock().expect("config store lock poisoned");
+        let original = stored.pending.files[SETTINGS].as_deref();
+        let candidate_matches = matches_settings(dir, Some(candidate.as_bytes()))?;
+        if !candidate_matches
+            && !(stored.pending.rollback && matches_settings(dir, original.map(str::as_bytes))?)
+        {
+            return Ok(GuardedRollback::Conflict);
+        }
+        if !stored.pending.rollback {
+            stored.pending.rollback = true;
+            write_state_locked(dir, &stored).context("persist guarded settings rollback")?;
+        }
+        if candidate_matches {
+            let path = self.path(SETTINGS)?;
+            match original {
+                Some(contents) => {
+                    check_size(SETTINGS, contents.len())?;
+                    let staged = stage(dir, SETTINGS, |file| file.write_all(contents.as_bytes()))?;
+                    staged.persist(&path).context("restore guarded settings")?;
+                }
+                None => fs::remove_file(path).context("remove guarded settings")?,
+            }
+        }
+        sync_directory(dir).context("sync restored guarded settings")?;
+        publish(original)?;
+        fs::remove_file(dir.join(STATE_FILE)).context("remove guarded settings state")?;
+        sync_directory(dir).context("sync guarded settings state removal")?;
+        Ok(GuardedRollback::Restored)
     }
 
     /// Captures the present generation from a bounded, regular state file.
@@ -792,6 +859,10 @@ mod tests {
             .resume
             .expect("armed after restart");
         assert!(!running.wait_restart);
+        assert_eq!(
+            store.rollback_settings_wait_restart(|_| panic!("activated settings must stay"))?,
+            GuardedRollback::Conflict
+        );
         let rolled_back = recover(dir.path(), running.deadline)?;
         assert_eq!(rolled_back.rolled_back, [SETTINGS]);
         assert_eq!(
@@ -799,6 +870,48 @@ mod tests {
             Some(original.as_slice())
         );
         assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_rollback_retries_after_restored_bytes_and_preserves_a_newer_write() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let original = b"{ \"disabledModules\" : [] }\n";
+        let candidate = b"{\"disabledModules\":[\"ddns\"]}\n";
+        store.write_raw(SETTINGS, original)?;
+        store.save_settings_wait_restart(Some(original), candidate, DEFAULT_TIMEOUT)?;
+        let newer = b"{\"language\":\"zh\"}\n";
+        store.write_raw(SETTINGS, newer)?;
+        assert_eq!(
+            store.rollback_settings_wait_restart(|_| panic!("a newer file must stay"))?,
+            GuardedRollback::Conflict
+        );
+        assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
+        assert!(!read_state(dir.path()).unwrap().rollback);
+        store.write_raw(SETTINGS, candidate)?;
+        assert!(
+            store
+                .rollback_settings_wait_restart(|_| bail!("synthetic publication failure"))
+                .is_err()
+        );
+        assert!(read_state(dir.path()).unwrap().rollback);
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(original.as_slice())
+        );
+        assert_eq!(
+            store.rollback_settings_wait_restart(|contents| {
+                assert_eq!(contents.map(str::as_bytes), Some(original.as_slice()));
+                Ok(())
+            })?,
+            GuardedRollback::Restored
+        );
+        assert!(read_state(dir.path()).is_none());
+        assert_eq!(
+            store.rollback_settings_wait_restart(|_| panic!("nothing was pending"))?,
+            GuardedRollback::None
+        );
         Ok(())
     }
 

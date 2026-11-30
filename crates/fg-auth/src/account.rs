@@ -288,7 +288,28 @@ impl AccountManager {
         password: &str,
         code: Option<&str>,
     ) -> Result<Session, LoginError> {
-        let attempt = self.limiter.begin(address)?;
+        self.login_password(Some(address), username, password, code)
+    }
+
+    /// Verifies password and TOTP for a request from a trusted gateway socket.
+    /// The gateway bucket is shared and does not learn any client addresses.
+    pub fn login_password_via_gateway(
+        &self,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<Session, LoginError> {
+        self.login_password(None, username, password, code)
+    }
+
+    fn login_password(
+        &self,
+        address: Option<IpAddr>,
+        username: &str,
+        password: &str,
+        code: Option<&str>,
+    ) -> Result<Session, LoginError> {
+        let attempt = self.limiter.begin_source(address)?;
         let snapshot = self.snapshot.load_full();
         let account = &snapshot.account;
         let readonly = account.users.iter().find(|user| user.username == username);
@@ -452,7 +473,12 @@ impl AccountManager {
         }
     }
 
-    pub(super) fn report_login(&self, address: IpAddr, accepted: bool, completion: &Completion) {
+    pub(super) fn report_login(
+        &self,
+        address: Option<IpAddr>,
+        accepted: bool,
+        completion: &Completion,
+    ) {
         let Some(events) = &self.login_events else {
             return;
         };
@@ -464,9 +490,11 @@ impl AccountManager {
             if publish {
                 events.publish_with(|| {
                     let mut event = Event::new(kind, "auth");
-                    event
-                        .fields
-                        .push(("ip", address.to_canonical().to_string()));
+                    if let Some(address) = address {
+                        event
+                            .fields
+                            .push(("ip", address.to_canonical().to_string()));
+                    }
                     event
                 });
             }

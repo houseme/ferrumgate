@@ -367,7 +367,7 @@ impl ThirdLogin {
         }
         let completion = attempt.complete(result.is_ok());
         self.accounts
-            .report_login(address, result.is_ok(), &completion);
+            .report_login(Some(address), result.is_ok(), &completion);
         if completion.save_known {
             let accounts = self.accounts.clone();
             tokio::task::spawn_blocking(move || accounts.save_login_sources())

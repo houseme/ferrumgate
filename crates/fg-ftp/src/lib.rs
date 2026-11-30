@@ -82,10 +82,12 @@ impl Module {
             Arc::new(SystemTime::now),
         )
         .unwrap_or_else(|error| error.store);
-        validate::validate_managed_settings(&settings, &users)?;
+        // The gateway supplies managed certificates before the module runs.
+        // Mandatory TLS is checked again by the runtime before it binds.
+        validate::validate_managed_settings(&settings, &users, true)?;
         if settings.enable {
             settings.listen_ip = settings.managed_listen_ip();
-            // Directory-mode cleartext accepts passive file transfers only.
+            // Directory-mode FTP and FTPS accept passive file transfers only.
             settings.disable_active_mode = true;
         }
         Ok(Some(Self::from_config(store, Deps::new(users), settings)))
@@ -198,15 +200,28 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn configured_requires_opt_in_and_rejects_nonlocal_or_unavailable_tls() -> Result<()> {
+    async fn configured_requires_opt_in_and_refuses_to_bind_without_a_tls_provider() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let store = ConfigStore::open(directory.path())?;
+        let share = directory.path().join("share");
+        std::fs::create_dir(&share)?;
+        let store = ConfigStore::open(&directory.path().join("private"))?;
         let events = EventBus::default();
         assert!(Module::configured(store.clone(), events.clone())?.is_none());
 
-        store.save(CONFIG_NAME, &json!({"enable": true, "tlsMode": 2}))?;
-        let result = Module::configured(store.clone(), events.clone());
-        assert!(matches!(result, Err(error) if error.to_string().contains("certificate provider")));
+        store.save(
+            CONFIG_NAME,
+            &json!({"enable": true, "tlsMode": 2, "users": [{
+                "name": "fixture", "password": "fixture-password", "root": share
+            }]}),
+        )?;
+        let module = Module::configured(store.clone(), events.clone())?.expect("configured FTP");
+        let runtime = module.runtime();
+        let err = runtime
+            .apply((*runtime.snapshot()).clone())
+            .await
+            .expect_err("mandatory TLS needs a certificate provider");
+        assert!(err.to_string().contains("certificate provider"));
+        assert!(runtime.bound_addr().is_none());
 
         store.save(CONFIG_NAME, &json!({"enable": true, "listenIp": "0.0.0.0"}))?;
         let result = Module::configured(store, events);

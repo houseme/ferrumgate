@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     task::{Context, Poll},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use arc_swap::ArcSwap;
@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     auth::{AuthenticatedUser, FtpAuth, FtpAuthError},
-    data::{DataTransport, PendingDataChannel},
+    data::{DataStream, DataTransport, PendingDataChannel},
     model::{RuntimeTimeouts, Settings, TlsMode, limits},
 };
 
@@ -478,6 +478,18 @@ pub async fn serve_session<S>(
                             break;
                         }
                     }
+                    "C" if tls_mode.requires_tls() => {
+                        if write_reply(
+                            &mut reader,
+                            534,
+                            "Encrypted data channel required (PROT P).",
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
                     "C" => {
                         data_tls = false;
                         if write_reply(&mut reader, 200, "Protection level set to C.")
@@ -657,6 +669,35 @@ pub async fn serve_session<S>(
             }
             continue;
         };
+
+        if tls_mode.requires_tls()
+            && !data_tls
+            && matches!(
+                cmd.as_str(),
+                "PASV"
+                    | "EPSV"
+                    | "PORT"
+                    | "EPRT"
+                    | "LIST"
+                    | "NLST"
+                    | "MLSD"
+                    | "RETR"
+                    | "STOR"
+                    | "APPE"
+            )
+        {
+            if write_reply(
+                &mut reader,
+                534,
+                "Encrypted data channel required (PROT P).",
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            continue;
+        }
 
         // Any command other than RNTO clears a stale rename_from.
         if cmd != "RNTO" {
@@ -1192,6 +1233,17 @@ pub async fn serve_session<S>(
                         continue;
                     }
                 };
+                // A failed TLS handshake must not create or truncate the target.
+                // Plain FTP keeps the existing filesystem-error reply order.
+                let (protected, pending) = if data_tls {
+                    match prepare_upload(&mut reader, channel, &ctx, data_timeout, true).await {
+                        Ok(Some(stream)) => (Some(stream), None),
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    }
+                } else {
+                    (None, Some(channel))
+                };
                 let root = state.root.clone();
                 let open_res = tokio::task::spawn_blocking(move || {
                     open_for_stor(&root, &target, append, offset)
@@ -1199,35 +1251,16 @@ pub async fn serve_session<S>(
                 .await;
                 match open_res {
                     Ok(Ok(file)) => {
-                        if write_reply(&mut reader, 150, "Ok to send data.")
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        let mut data_stream = match channel
-                            .establish(
-                                ctx.transport.as_ref(),
-                                data_timeout,
-                                ctx.tls_acceptor.as_ref(),
-                                data_tls,
-                            )
-                            .await
-                        {
-                            Ok(s) => s,
-                            Err(err) => {
-                                if write_reply(
-                                    &mut reader,
-                                    425,
-                                    &format!("Can't open data connection: {err}."),
-                                )
+                        let mut data_stream = if let Some(channel) = pending {
+                            match prepare_upload(&mut reader, channel, &ctx, data_timeout, false)
                                 .await
-                                .is_err()
-                                {
-                                    break;
-                                }
-                                continue;
+                            {
+                                Ok(Some(stream)) => stream,
+                                Ok(None) => continue,
+                                Err(_) => break,
                             }
+                        } else {
+                            protected.expect("protected upload data stream is established")
                         };
                         let xfer = stream_data_to_file(&mut data_stream, file, &cancel).await;
                         match xfer {
@@ -1397,6 +1430,31 @@ pub async fn serve_session<S>(
     }
 
     let _ = reader.into_inner().shutdown().await;
+}
+
+async fn prepare_upload<S: AsyncRead + AsyncWrite + Unpin>(
+    reader: &mut BufReader<S>,
+    channel: PendingDataChannel,
+    ctx: &SessionContext,
+    timeout: Duration,
+    data_tls: bool,
+) -> io::Result<Option<DataStream>> {
+    write_reply(reader, 150, "Ok to send data.").await?;
+    match channel
+        .establish(
+            ctx.transport.as_ref(),
+            timeout,
+            ctx.tls_acceptor.as_ref(),
+            data_tls,
+        )
+        .await
+    {
+        Ok(stream) => Ok(Some(stream)),
+        Err(err) => {
+            write_reply(reader, 425, &format!("Can't open data connection: {err}.")).await?;
+            Ok(None)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

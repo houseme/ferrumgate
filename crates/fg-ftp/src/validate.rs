@@ -36,10 +36,11 @@ pub fn normalize_settings(settings: &mut Settings) {
 pub(crate) fn validate_managed_settings(
     settings: &Settings,
     users: &FileUsersStore,
+    has_certificate_source: bool,
 ) -> anyhow::Result<()> {
     if settings.enable {
         ensure!(
-            !settings.tls_mode.requires_tls(),
+            !settings.tls_mode.requires_tls() || has_certificate_source,
             "FTPS requires the live gateway certificate provider"
         );
         let listen = settings
@@ -55,7 +56,12 @@ pub(crate) fn validate_managed_settings(
             "invalid shared users configuration for FTP"
         );
     }
-    let problems = validate_settings(settings, users.usable_user_count(), false, true);
+    let problems = validate_settings(
+        settings,
+        users.usable_user_count(),
+        has_certificate_source,
+        true,
+    );
     ensure!(
         problems.is_empty(),
         "invalid FTP configuration fields: {}",

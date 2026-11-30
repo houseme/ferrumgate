@@ -58,6 +58,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/system/restart", "post"),
         ("/api/system/confirm", "get"),
         ("/api/system/confirm/connect", "get"),
+        ("/api/system/confirm/rollback", "post"),
         ("/api/audit", "get"),
     ] {
         assert_eq!(

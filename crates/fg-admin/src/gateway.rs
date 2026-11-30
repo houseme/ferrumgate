@@ -552,6 +552,11 @@ pub async fn origin_guard(
         }
         OriginCheck::UntrustedPresent => {
             if needs_guard && !login_exception {
+                if let Some(authority) = browser_account_authority(&request) {
+                    let mut request = request;
+                    request.headers_mut().insert(header::HOST, authority);
+                    return next.run(request).await;
+                }
                 log_rejected_origin(
                     origin.as_deref(),
                     host.as_deref(),
@@ -564,6 +569,46 @@ pub async fn origin_guard(
         }
         OriginCheck::NoOrigin => next.run(request).await,
     }
+}
+
+// A first visit has no established origin. Browser-reported same-origin
+// account actions can use the matching authority for this request, leaving
+// authentication and credential validation to the regular API handlers.
+fn browser_account_authority(request: &Request) -> Option<HeaderValue> {
+    if !matches!(
+        (request.method(), request.uri().path()),
+        (&Method::POST, "/api/login" | "/api/logout") | (&Method::PUT, "/api/account")
+    ) {
+        return None;
+    }
+    let field = |name| crate::http::single_header(request.headers(), name).flatten();
+    if field(header::HeaderName::from_static("sec-fetch-site")) != Some("same-origin") {
+        return None;
+    }
+    let origin = field(header::ORIGIN)?.parse::<Uri>().ok()?;
+    let default_port = match origin.scheme_str() {
+        Some("http") => 80,
+        Some("https") => 443,
+        _ => return None,
+    };
+    let authority = origin.authority()?;
+    let host = field(header::HOST)?
+        .parse::<axum::http::uri::Authority>()
+        .ok()?;
+    if origin.path() != "/"
+        || origin.query().is_some()
+        || authority.as_str().contains('@')
+        || host.as_str().contains('@')
+        || (authority.port_u16().is_none() && authority.as_str() != authority.host())
+        || (host.port_u16().is_none() && host.as_str() != host.host())
+        || !host.host().eq_ignore_ascii_case(authority.host())
+        || host
+            .port_u16()
+            .is_some_and(|port| port != authority.port_u16().unwrap_or(default_port))
+    {
+        return None;
+    }
+    HeaderValue::from_str(authority.as_str()).ok()
 }
 
 /// WebSocket 握手判定：`from_fn` 拿不到 upgrade token，用
@@ -1529,6 +1574,75 @@ mod tests {
         )
         .await;
         assert_eq!(status, hyper::StatusCode::FORBIDDEN);
+        assert!(ConfirmedOrigins::load(&state.store).list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_same_origin_account_actions_use_a_transient_authority() {
+        let (state, _dir) = guard_state();
+        let addr = serve(guard_app(state.clone())).await;
+        let origin = "https://nas.local:5666";
+        for (method, path) in [
+            ("POST", "/api/login"),
+            ("POST", "/api/logout"),
+            ("PUT", "/api/account"),
+        ] {
+            let (status, _, body) = send(
+                addr,
+                method,
+                path,
+                &[
+                    ("host", "NAS.Local"),
+                    ("origin", origin),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+            )
+            .await;
+            assert_eq!(status, hyper::StatusCode::OK, "{method} {path}");
+            assert_eq!(
+                json_body(&body)["host"],
+                serde_json::json!(["nas.local:5666"])
+            );
+        }
+        for (method, path, host, site, origin) in [
+            ("POST", "/api/login", "other.local", "same-origin", origin),
+            (
+                "POST",
+                "/api/logout",
+                "nas.local:5667",
+                "same-origin",
+                origin,
+            ),
+            ("PUT", "/api/account", "nas.local", "same-site", origin),
+            ("POST", "/api/login", "nas.local", "cross-site", origin),
+            (
+                "POST",
+                "/api/login",
+                "nas.local",
+                "same-origin",
+                "https://nas.local:5666/suffix",
+            ),
+            (
+                "PUT",
+                "/api/system/settings",
+                "nas.local",
+                "same-origin",
+                origin,
+            ),
+        ] {
+            let (status, _, _) = send(
+                addr,
+                method,
+                path,
+                &[("host", host), ("origin", origin), ("sec-fetch-site", site)],
+            )
+            .await;
+            assert_eq!(
+                status,
+                hyper::StatusCode::FORBIDDEN,
+                "{method} {path} {host}"
+            );
+        }
         assert!(ConfirmedOrigins::load(&state.store).list.is_empty());
     }
 

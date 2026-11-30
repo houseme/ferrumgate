@@ -305,7 +305,7 @@ WP-07 接入全局设置并校验可发布路径，WP-28 接入 Web 访问日志
 
 `AdminAssets` 使用显式登记的构建产物和内存字节快照。资源变体单项限 16 MiB，整个资源包限 64 MiB，最多登记 1,024 项。首页按外部网关前缀预生成 `<base>`，并使用 `no-cache` 和页面 CSP。声明为内容寻址的构建资源在 `/assets/` 下使用一年缓存。gzip 变体直接发送，gzip-only 的原始版本在装配时一次解压。各表示分别计算强 ETag，`If-None-Match` 命中时返回 304。HEAD 复用所选表示的长度，单段 Range 使用原始字节，`If-Range` 按原始表示的强标签判断，`Vary` 覆盖编码协商。兼容层改写首页字节后移除旧标签。
 
-API 路径保持独立，缺失资源返回 404。Unix 管理进程可通过 `--admin-ui-dir` 显式加载部署方的构建目录。加载在启动时完成并遵循有界、不跟随符号链接的文件描述符检查。发现 `.gz` 伴随资源时，启动阶段流式校验解压内容与原始文件一致。TCP 与受信 Unix 网关各使用预构建的首页前缀。完整管理 SPA 仍需由界面工作包交付。
+API 路径保持独立，缺失资源返回 404。Unix 管理进程可通过 `--admin-ui-dir` 显式加载部署方的构建目录。加载在启动时完成并遵循有界、不跟随符号链接的文件描述符检查。发现 `.gz` 伴随资源时，启动阶段流式校验解压内容与原始文件一致。TCP 与受信 Unix 网关各使用预构建的首页前缀。独立 Leptos 管理壳经 `xtask ui-build` 生成内容寻址的部署目录，支持密码登录、会话和只读总览。完整管理页和二进制嵌入仍待交付。
 
 ### 通用日志与 OpenAPI 模型
 
@@ -485,7 +485,7 @@ OpenAPI 只读取登记的路由和类型定义。鉴权后发送同一份静态
 
 管理界面保存可能切断自身访问路径的配置（`portforward`、`protoroute`、`webservice` 三个模块文件，以及需重启才生效的全局设置）后，变更必须经确认，否则超时回滚。状态机与状态文件（`pending-confirm.state`，字段名与上游一致，不以 `.json` 结尾因此不进备份、历史与声明式目录）在 `fg_config::confirm`：登记保留第一次保存前的内容并入重新计时，`recover` 在启动时、加载任何配置之前执行——`rollback` 标记、截止已过或启动满 3 次都恢复归档内容（`None` 表示删除文件），部分恢复失败让启动失败并保留状态供重试；否则继续计时并以 45 秒启动宽限为下限；`wait_restart` 登记在下一次启动时开始计时。从备份或历史恢复配置时放弃待确认变更（用户明确选择优先）。API 令牌与脚本的保存不登记，不会被意外回滚。
 
-生产管理会话可用 `GET /api/system/confirm` 读取脱敏阶段和期限。`GET /api/system/confirm/connect` 使用实际回环管理监听、同源 Host/Origin、可写会话和服务器记录的 TCP 接入时间确认当前状态。确认在状态锁内核对观察版本与生效时间。可写管理员从上述回环监听使用 `X-Gately-Confirm: 1` 提交 `disabledModules` 时，写前原子登记原稿与候选版本，等待重启并进入确认窗口。其他生产写入的登记、运行中回退和手动回滚仍待接线。
+生产管理会话可用 `GET /api/system/confirm` 读取脱敏阶段和期限。`GET /api/system/confirm/connect` 使用实际回环管理监听、同源 Host/Origin、可写会话和服务器记录的 TCP 接入时间确认当前状态。确认在状态锁内核对观察版本与生效时间。可写管理员从上述回环监听使用 `X-Gately-Confirm: 1` 提交 `disabledModules` 时，写前原子登记原稿与候选版本，等待重启并进入确认窗口。同一回环会话可用 `POST /api/system/confirm/rollback` 撤销尚待重启的受保护设置。撤销先持久化决定，再恢复原稿并刷新内存设置。已经生效或被较新写入替代的候选被拒绝。其他生产写入的登记和运行中回退仍待接线。
 
 ## 24. 批量修改与访问路径识别（WP-05）
 
@@ -505,7 +505,7 @@ OpenAPI 只读取登记的路由和类型定义。鉴权后发送同一份静态
 
 统一网关（fnOS 把 `https://<域名>/<前缀>/…` 转发到应用目录下的 Unix Socket）的机制层是纯函数：前缀规范化以 `/` 开头、去掉末尾 `/`、空值表示不加前缀、不含 `? # " ' < >` 与空格；`listen_unix` 先清理上次异常退出遗留的 Socket 文件，同名普通文件报错不覆盖，权限 `0660`。页面来源确认有三个依据——浏览器写入的 `Sec-Fetch-Site: same-origin`、自定义头 `X-Gately-Page`、已确认来源列表——来源只在带管理员会话且浏览器标明同源、或管理员登录成功时记为已确认，只读账号与凭飞牛登录态的登录不能确认；已确认来源持久化在 `gateway_origins.json`，最多 16 个、超出丢弃最早。响应改写把 `Set-Cookie` 的 `Path=/` 换成 `Path=<前缀>`、站内绝对重定向地址补前缀，`index.html` 的相对资源路径改写为带前缀的绝对路径并注入 HTML 转义过的 `gately-base`。经网关的客户端地址不可信（浏览器直连网关时为空），登录限流改按飞牛用户（`fnOS:<用户名>`）计算且不计入陌生来源预算，登录失败事件不带地址。访问控制守卫以中间件挂在路由边界，位于鉴权与业务处理器之前，未通过入口的请求在进入业务路由前就被拒绝；管理 HTTPS 的共享证书装配继续由证书工作包推进。
 
-管理监听经 `src/listen.rs` 的自定义 accept 循环服务：drain 优先于 accept，每条连接先经 `accept_action`——`close` 直接断开、`drop` 进入共享 `HoldSlots` 池（256 条、单连接至多 2 分钟、读取丢弃上限 64 KiB，drain 时立即中止），其余连接交给 hyper-util 的 auto builder（支持 WebSocket 升级与 h2 CONNECT 协议）；每连接以 `Router::clone` 层注入 `ConnectInfo`，drain 后 in-flight 连接有 3 秒收尾窗口。`--gateway-socket`/`--gateway-prefix` 启用统一网关 serve 链：网关路由变体以 restore 整体包裹管理路由（axum 0.8 的 layer 在路由匹配之后，前缀剥离必须包裹路由器），随后 origin guard 与 rewrite_response；网关路径跳过仅内网、安全入口与强制 HTTPS（访问控制由飞牛负责），来源确认照常生效。`POST /api/login/fnos` 在 Socket 标记、`gatewaySSO` 开启、网关标明管理员并带用户名、且无既有会话四条件齐备时签发管理员会话（跳过两步验证，Cookie 前缀取网关路径、Secure 随来源协议），失败统一 403 不泄漏账号状态；`X-Trim-*` 只信任 Socket 入口。访问入口路径本身会种植签名标记 Cookie（密钥随会话密钥轮换），后续请求凭它通过门禁直至 30 天 TTL。
+管理监听经 `src/listen.rs` 的自定义 accept 循环服务：drain 优先于 accept，每条连接先经 `accept_action`——`close` 直接断开、`drop` 进入共享 `HoldSlots` 池（256 条、单连接至多 2 分钟、读取丢弃上限 64 KiB，drain 时立即中止），其余连接交给 hyper-util 的 auto builder（支持 WebSocket 升级与 h2 CONNECT 协议）；每连接以 `Router::clone` 层注入 `ConnectInfo`，drain 后 in-flight 连接有 3 秒收尾窗口。`--gateway-socket`/`--gateway-prefix` 启用统一网关 serve 链：网关路由变体以 restore 整体包裹管理路由（axum 0.8 的 layer 在路由匹配之后，前缀剥离必须包裹路由器），随后 origin guard 与 rewrite_response；网关路径跳过仅内网、安全入口与强制 HTTPS（访问控制由飞牛负责），来源确认照常生效。`POST /api/login/fnos` 在 Socket 标记、`gatewaySSO` 开启、网关标明管理员并带用户名、且无既有会话四条件齐备时签发管理员会话（跳过两步验证，Cookie 前缀取网关路径、Secure 随来源协议），失败统一 403 不泄漏账号状态；`X-Trim-*` 只信任 Socket 入口。访问入口路径本身会种植签名标记 Cookie（密钥随会话密钥轮换），后续请求凭它通过门禁直至 30 天 TTL。 首次使用密码登录、改密或退出时，网关要求浏览器同源标记和匹配的 Origin/Host，仅对当前请求补齐外部端口。认证和凭据校验仍由原接口执行。
 
 ## 26. L4 共用基础（WP-36）
 

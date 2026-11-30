@@ -29,7 +29,31 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(8);
 const CONTAINERS: &str = "/api/docker/containers";
 const DETAIL: &str = "/api/docker/containers/0123456789ab";
+const STATS: &str = "/api/docker/containers/0123456789ab/stats";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn stats_fixture() -> Value {
+    json!({
+        "id": CONTAINER_ID,
+        "name": "/secret-fixture-container-name",
+        "cpu_stats": {
+            "cpu_usage": {"total_usage": 300, "percpu_usage": [150, 150]},
+            "system_cpu_usage": 2000,
+            "online_cpus": 0,
+        },
+        "precpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 1000},
+        "memory_stats": {"usage": 150, "limit": 1000, "stats": {"inactive_file": 50}},
+        "networks": {
+            "secret-fixture-network": {"rx_bytes": u64::MAX, "tx_bytes": 20},
+            "eth0": {"rx_bytes": 10, "tx_bytes": 30},
+        },
+        "blkio_stats": {"io_service_bytes_recursive": [
+            {"op": "read", "value": 4096}, {"op": "write", "value": 8192},
+        ]},
+        "pids_stats": {"current": 3},
+        "unexpected": "secret-fixture-field",
+    })
+}
 
 async fn call(
     address: SocketAddr,
@@ -124,6 +148,16 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                         "Mounts": [{"Source": "/secret-fixture-mount"}],
                                         "NetworkSettings": {"Networks": {"secret-fixture-network": {}}},
                                     })).unwrap())),
+                                }
+                            }
+                            "/containers/0123456789ab/stats" => {
+                                assert_eq!(req.uri().query(), Some("stream=false"));
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::NOT_FOUND, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+                                    3 => (StatusCode::OK, Bytes::from_static(br#"{"id":"9876543210abcdef9876543210abcdef9876543210abcdef9876543210abcdef"}"#)),
+                                    4 => (StatusCode::OK, Bytes::from_static(br#"[1,2]"#)),
+                                    _ => (StatusCode::OK, Bytes::from(serde_json::to_vec(&stats_fixture()).unwrap())),
                                 }
                             }
                             path => panic!("unexpected Docker fixture path {path}"),
@@ -234,6 +268,27 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
             .0
             .is_client_error()
     );
+    assert_eq!(
+        call(address, Method::GET, STATS, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(address, Method::GET, STATS, Some(&wrong_scope))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            address,
+            Method::GET,
+            "/api/docker/containers/not-an-id/stats",
+            Some(&reader),
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 
     let (status, document) = call(address, Method::GET, "/api/openapi.json", Some(&reader)).await?;
@@ -247,6 +302,10 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     let detail_path = &document["paths"]["/api/docker/containers/{id}"];
     assert_eq!(detail_path["get"]["x-required-scope"], "docker:read");
     assert!(detail_path["delete"].is_null());
+    assert_eq!(
+        document["paths"]["/api/docker/containers/{id}/stats"]["get"]["x-required-scope"],
+        "docker:read"
+    );
 
     let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
@@ -302,6 +361,35 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     ] {
         container_mode.store(mode, Ordering::Relaxed);
         let (status, body) = call(address, Method::GET, DETAIL, Some(&reader)).await?;
+        assert_eq!(status, expected);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+    }
+
+    container_mode.store(0, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, STATS, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({
+            "cpuPercent": 40.0,
+            "memUsage": 100,
+            "memLimit": 1000,
+            "memPercent": 10.0,
+            "netRxBytes": u64::MAX,
+            "netTxBytes": 50,
+            "blkReadBytes": 4096,
+            "blkWriteBytes": 8192,
+            "pids": 3,
+        }),
+    );
+    for (mode, expected) in [
+        (1, StatusCode::NOT_FOUND),
+        (2, StatusCode::BAD_GATEWAY),
+        (3, StatusCode::BAD_GATEWAY),
+        (4, StatusCode::BAD_GATEWAY),
+    ] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, STATS, Some(&reader)).await?;
         assert_eq!(status, expected);
         assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
     }

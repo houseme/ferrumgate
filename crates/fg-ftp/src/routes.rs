@@ -39,9 +39,13 @@ impl RoutesState {
     pub fn validate_staged_settings(&self, settings: &Settings) -> anyhow::Result<()> {
         if settings.shared_users {
             let users = FileUsersStore::open(self.store.clone());
-            validate::validate_managed_settings(settings, &users)
+            validate::validate_managed_settings(settings, &users, self.runtime.has_certs())
         } else {
-            validate::validate_managed_settings(settings, &self.shared_users)
+            validate::validate_managed_settings(
+                settings,
+                &self.shared_users,
+                self.runtime.has_certs(),
+            )
         }
     }
 }

@@ -158,13 +158,23 @@ pub(super) struct ManagementModules {
 }
 
 impl ManagementModules {
-    #[cfg(feature = "mod-webdav")]
-    pub(super) fn attach_webdav_tls(
-        &self,
-        lookup: impl Fn(&str) -> Option<Arc<rustls::sign::CertifiedKey>> + Send + Sync + 'static,
-    ) {
+    #[cfg(any(feature = "mod-webdav", feature = "mod-ftp"))]
+    pub(super) fn attach_directory_tls(&self, certificates: fg_gateway::DirectoryCertificates) {
+        let certificates = Arc::new(certificates);
+        #[cfg(feature = "mod-ftp")]
+        if let Some(module) = &self.ftp {
+            let lookup = certificates.clone();
+            let available = certificates.clone();
+            module.runtime().set_directory_certificate_lookup(
+                move |name| lookup.select(name),
+                move || available.has_valid_dns_certificate(),
+            );
+        }
+        #[cfg(feature = "mod-webdav")]
         if let Some(module) = &self.webdav {
-            module.runtime().set_directory_certificate_lookup(lookup);
+            module
+                .runtime()
+                .set_directory_certificate_lookup(move |name| certificates.select(name));
         }
     }
 

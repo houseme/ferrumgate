@@ -552,6 +552,35 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
             Ok::<_, anyhow::Error>((status, serde_json::from_slice::<serde_json::Value>(&body)?))
         }
     };
+    let confirm_http = |address: SocketAddr,
+                        method: hyper::Method,
+                        path: &'static str,
+                        cookie: &str,
+                        origin: Option<&str>,
+                        bearer: Option<&str>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, address.to_string())
+            .header(header::COOKIE, cookie);
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, bearer);
+        }
+        let request = request.body(Full::new(Bytes::new()));
+        async move {
+            let (mut sender, connection) =
+                http1::handshake(TokioIo::new(TcpStream::connect(address).await?)).await?;
+            tokio::spawn(connection);
+            let response = timeout(DEADLINE, sender.send_request(request?)).await??;
+            let status = response.status();
+            let body = response.into_body().collect().await?.to_bytes();
+            Ok::<_, anyhow::Error>((status, body))
+        }
+    };
+    const ROLLBACK: &str = "/api/system/confirm/rollback";
     let proposal = json!({"language":"en","disabledModules":["ddns"]});
     let originals = std::fs::read(directory.path().join("ferrumgate.json"))?;
     for (cookie, bearer, body, expected) in [
@@ -587,7 +616,7 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
             originals
         );
     }
-    let (status, response) = put(address, &admin_cookie, None, true, proposal).await?;
+    let (status, response) = put(address, &admin_cookie, None, true, proposal.clone()).await?;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["restartRequired"], true);
     let guarded = fg_config::confirm::read_state(directory.path()).context("guarded state")?;
@@ -610,7 +639,72 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
     );
     assert_eq!(
         fg_config::confirm::read_state(directory.path()),
-        Some(guarded)
+        Some(guarded.clone())
+    );
+
+    for (cookie, origin, bearer) in [
+        (readonly_cookie.as_str(), Some(origin.as_str()), None),
+        (admin_cookie.as_str(), None, None),
+        (admin_cookie.as_str(), Some(different_scheme.as_str()), None),
+        (
+            admin_cookie.as_str(),
+            Some(origin.as_str()),
+            Some(session_bearer.as_str()),
+        ),
+    ] {
+        let (status, _) = confirm_http(
+            address,
+            hyper::Method::POST,
+            ROLLBACK,
+            cookie,
+            origin,
+            bearer,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            fg_config::confirm::read_state(directory.path()),
+            Some(guarded.clone())
+        );
+    }
+    for result in ["rolledBack", "none"] {
+        let (status, body) = confirm_http(
+            address,
+            hyper::Method::POST,
+            ROLLBACK,
+            &admin_cookie,
+            Some(&origin),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body)?,
+            json!({"result":result})
+        );
+        assert!(fg_config::confirm::read_state(directory.path()).is_none());
+        assert_eq!(
+            std::fs::read(directory.path().join("ferrumgate.json"))?,
+            originals
+        );
+    }
+    let (status, body) = confirm_http(
+        address,
+        hyper::Method::GET,
+        "/api/system/settings",
+        &admin_cookie,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let settings: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(settings["restartRequired"], false);
+    assert_eq!(settings["disabledModules"], json!([]));
+
+    assert_eq!(
+        put(address, &admin_cookie, None, true, proposal).await?.0,
+        StatusCode::OK
     );
 
     child.kill().await?;
@@ -648,6 +742,23 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
     .await??;
     let resumed = fg_config::confirm::read_state(directory.path()).context("resumed state")?;
     assert!(!resumed.wait_restart);
+    assert_eq!(
+        confirm_http(
+            next_address,
+            hyper::Method::POST,
+            ROLLBACK,
+            &admin_cookie,
+            Some(&format!("http://{next_address}")),
+            None,
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fg_config::confirm::read_state(directory.path()),
+        Some(resumed)
+    );
     let mut fresh =
         format!("ws://{next_address}/api/system/confirm/connect").into_client_request()?;
     fresh

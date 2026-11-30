@@ -316,7 +316,7 @@ pub(super) fn confirmation_origin_matches(
 }
 
 // The outer option distinguishes absence from a duplicate or malformed value.
-fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<Option<&str>> {
+pub(super) fn single_header(headers: &HeaderMap, name: header::HeaderName) -> Option<Option<&str>> {
     let all = headers.get_all(name);
     let mut fields = all.iter();
     let first = fields.next()?;

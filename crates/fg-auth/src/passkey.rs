@@ -349,7 +349,7 @@ impl Passkeys {
                         self.accounts.limiter.remember_success(address);
                 }
                 self.accounts
-                    .report_login(address, session.is_some(), &completion);
+                    .report_login(Some(address), session.is_some(), &completion);
                 let session = session.ok_or(LoginError::InvalidCredentials)?;
                 if completion.save_known {
                     self.accounts.save_login_sources();

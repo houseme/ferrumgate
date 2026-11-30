@@ -11,12 +11,15 @@ use axum::{
 use fg_admin::{ApiError, ApiRouter};
 use fg_config::{ConfigStore, Loaded};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::{sync::Semaphore, time::timeout};
 
 use crate::{
     CONFIG_NAME,
-    client::{DockerClient, DockerError},
-    model::{ContainerFilter, ContainerSummary, DockerVersion, Settings, SystemInfo},
+    client::{DockerClient, DockerError, compute_container_stats},
+    model::{
+        ContainerFilter, ContainerStats, ContainerSummary, DockerVersion, Settings, SystemInfo,
+    },
     redact::redact_container_summary,
     validate::validate_host,
 };
@@ -168,6 +171,7 @@ impl Inventory {
         let info = self.clone();
         let containers = self.clone();
         let detail = self.clone();
+        let stats = self.clone();
         router
             .route(
                 Method::GET,
@@ -188,6 +192,12 @@ impl Inventory {
                 "/api/docker/containers/{id}",
                 "Read redacted Docker container status and resource limits",
                 move |Path(id): Path<String>| async move { detail.container(&id).await.map(Json) },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/containers/{id}/stats",
+                "Read one Docker container resource usage snapshot",
+                move |Path(id): Path<String>| async move { stats.stats(&id).await.map(Json) },
             )
     }
 
@@ -252,6 +262,42 @@ impl Inventory {
             })
             .await?;
         detail.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
+    }
+
+    async fn stats(&self, id: &str) -> Result<ContainerStats, ApiError> {
+        if !valid_container_id(id) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Docker container ID must be 12 to 64 hex digits",
+            ));
+        }
+        let id = id.to_ascii_lowercase();
+        // The non-streaming response retains the previous CPU sample.
+        let path = format!("/containers/{id}/stats?stream=false");
+        self.read(async {
+            let raw: Value = match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
+                Ok(raw) => raw,
+                Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            // Older daemons may omit the identity. A supplied identity must match.
+            let mismatched_id =
+                raw.get("id")
+                    .filter(|value| !value.is_null())
+                    .is_some_and(|value| {
+                        !value.as_str().is_some_and(|value| {
+                            value.len() == 64 && valid_container_id(value) && value.starts_with(&id)
+                        })
+                    });
+            if !raw.is_object() || mismatched_id {
+                return Err(DockerError::Protocol(
+                    "Invalid Docker statistics response".into(),
+                ));
+            }
+            Ok(Some(compute_container_stats(&raw)))
+        })
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
     }
 
     async fn read<T>(
