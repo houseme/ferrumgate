@@ -34,6 +34,8 @@ pub struct SystemRoutes {
     pub hold: Arc<fg_core::apply_hold::ApplyHold>,
     /// The management listener this process started with.
     pub admin_listen: SocketAddr,
+    /// Whether the administrator configured an external browser origin.
+    pub external_admin_origin: bool,
     /// L4 hop registrations for access-path tracing.
     pub hops: Arc<fg_core::access_path::HopRegistry>,
     /// Signing key for Web-service path headers.
@@ -73,16 +75,22 @@ impl SystemRoutes {
         let router = onboarding::mount(router, onboarding_store.clone(), self.accounts.clone());
         let router = metrics::mount(router, self.started_at);
         let router = diagnostics::mount(router, source.clone());
-        let router = crate::confirm::mount_status(router, onboarding_store.clone());
+        let confirm = crate::confirm::ConfirmState {
+            store: onboarding_store.clone(),
+            accounts: self.accounts,
+        };
+        let router = crate::confirm::mount(
+            router,
+            confirm.clone(),
+            self.admin_listen,
+            self.external_admin_origin,
+        );
         let router = crate::changeset::mount(
             router,
             Arc::new(crate::changeset::ChangesetState {
                 hold: self.hold,
                 store: onboarding_store.clone(),
-                confirm: crate::confirm::ConfirmState {
-                    store: onboarding_store.clone(),
-                    accounts: self.accounts,
-                },
+                confirm,
                 admin_listen: self.admin_listen,
                 settings: source.settings.clone(),
                 hops: self.hops,
