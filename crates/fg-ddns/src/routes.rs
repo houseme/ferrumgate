@@ -129,6 +129,8 @@ pub(crate) fn mount_admin(
     let read_worker = worker.clone();
     let settings_store = store.clone();
     let settings_worker = worker.clone();
+    let metadata_store = store.clone();
+    let metadata_worker = worker.clone();
     let group_store = store.clone();
     let group_worker = worker.clone();
     let order_store = store.clone();
@@ -209,6 +211,26 @@ pub(crate) fn mount_admin(
                     let changed = stage_task_enable(store, raw, config, &key, enable)?;
                     Ok((json!({"ok": true}), changed))
                 })
+                .await
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/metadata",
+            "Save a DDNS task's name and remark for the next restart",
+            8 * 1024,
+            move |Path(key): Path<String>, ApiJson(metadata): ApiJson<TaskMetadata>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(
+                    metadata_store,
+                    metadata_worker,
+                    move |store, raw, config| {
+                        let changed = stage_task_metadata(store, raw, config, &key, metadata)?;
+                        Ok((json!({"ok": true}), changed))
+                    },
+                )
                 .await
             },
         )
@@ -323,22 +345,7 @@ fn stage_task_enable(
     key: &str,
     enable: bool,
 ) -> Result<bool, ApiError> {
-    // Match the key shown by the normalized runtime inventory.
-    let mut matching = config
-        .tasks
-        .into_iter()
-        .enumerate()
-        .filter(|(_, task)| task.key.trim() == key);
-    let (index, mut task) = matching
-        .next()
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
-    if matching.next().is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "ambiguous DDNS task key",
-        ));
-    }
-    drop(matching);
+    let (index, mut task) = unique_managed_task(config.tasks, key)?;
     if task.enable == enable {
         return Ok(false);
     }
@@ -365,6 +372,60 @@ fn stage_task_enable(
         entry.insert("enable".to_owned(), Value::from(enable));
         Ok(())
     })
+}
+
+fn stage_task_metadata(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    key: &str,
+    metadata: TaskMetadata,
+) -> Result<bool, ApiError> {
+    let name = metadata.name.trim();
+    let remark = metadata.remark.trim();
+    if name.is_empty()
+        || name.chars().count() > limits::NAME_MAX_CHARS
+        || name.chars().any(char::is_control)
+        || remark.chars().count() > limits::REMARK_FIELD_MAX_CHARS
+        || remark.chars().any(char::is_control)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid DDNS task name or remark",
+        ));
+    }
+    let (index, task) = unique_managed_task(config.tasks, key)?;
+    if task.name.trim() == name && task.remark.trim() == remark {
+        return Ok(false);
+    }
+    update_managed_document(store, raw, |document| {
+        let entry = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(index))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(config_error)?;
+        entry.insert("name".to_owned(), Value::from(name));
+        entry.insert("remark".to_owned(), Value::from(remark));
+        Ok(())
+    })
+}
+
+fn unique_managed_task(tasks: Vec<Task>, key: &str) -> Result<(usize, Task), ApiError> {
+    // Match the key shown by the normalized runtime inventory.
+    let mut matching = tasks
+        .into_iter()
+        .enumerate()
+        .filter(|(_, task)| task.key.trim() == key);
+    let found = matching
+        .next()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
+    if matching.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "ambiguous DDNS task key",
+        ));
+    }
+    Ok(found)
 }
 
 fn stage_task_groups(
@@ -1507,6 +1568,13 @@ struct Enable {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TaskMetadata {
+    name: String,
+    remark: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchEnable {
     keys: Vec<String>,
     enable: bool,
@@ -1664,6 +1732,65 @@ mod tests {
             .expect_err("enable requires valid task configuration");
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert!(!error.message.contains("fixture-invalid-provider"));
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(raw.as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_task_metadata_matches_legacy_and_conflicting_keys() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let original = json!({"tasks": [{"key": " home ", "name": "before"}]});
+        store.save(crate::CONFIG_NAME, &original)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let metadata = || TaskMetadata {
+            name: "after".to_owned(),
+            remark: "  note  ".to_owned(),
+        };
+        assert!(
+            stage_task_metadata(
+                &store,
+                &raw,
+                serde_json::from_slice(&raw)?,
+                "home",
+                metadata()
+            )
+            .expect("stage the selected task")
+        );
+        let module = crate::Module::configured(store.clone(), crate::Deps::default())?
+            .expect("staged configuration is still present");
+        let config = module.config();
+        let snapshot = config.try_read()?;
+        assert_eq!(snapshot.tasks[0].name, "after");
+        assert_eq!(snapshot.tasks[0].remark, "note");
+
+        let committed = store.load_raw(crate::CONFIG_NAME)?;
+        let error = stage_task_metadata(
+            &store,
+            &raw,
+            serde_json::from_slice(&raw)?,
+            "home",
+            metadata(),
+        )
+        .expect_err("must not overwrite a newer version");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(crate::CONFIG_NAME)?, committed);
+
+        let duplicate = json!({"tasks": [{"key":"home"},{"key":" home "} ]});
+        store.save(crate::CONFIG_NAME, &duplicate)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let error = stage_task_metadata(
+            &store,
+            &raw,
+            serde_json::from_slice(&raw)?,
+            "home",
+            metadata(),
+        )
+        .expect_err("ambiguous task key");
+        assert_eq!(error.status, StatusCode::CONFLICT);
         assert_eq!(
             store.load_raw(crate::CONFIG_NAME)?.as_deref(),
             Some(raw.as_slice())

@@ -397,6 +397,89 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("x-ferrumgate-activation"));
     assert_eq!(store.versions("ddns")?.len(), 4);
+
+    let metadata_path = "/api/ddns/tasks/012345abcdef/metadata";
+    let metadata = Some(r#"{"name":" 家庭网关 ","remark":" 备用接入 "}"#);
+    let oversized = json!({"name":"家".repeat(129),"remark":""}).to_string();
+    let oversized_remark = json!({"name":"家","remark":"注".repeat(513)}).to_string();
+    let oversized_body = " ".repeat(8193);
+    let raw = store.load_raw("ddns")?;
+    for (path, credential, payload, expected_status) in [
+        (metadata_path, None, metadata, StatusCode::UNAUTHORIZED),
+        (
+            metadata_path,
+            Some(token.as_str()),
+            metadata,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(r#"{"name":"改名","remark":"","enable":false}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(r#"{"name":"改\u0000名","remark":""}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(oversized.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(oversized_remark.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(oversized_body.as_str()),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "/api/ddns/tasks/missing/metadata",
+            Some(writer.as_str()),
+            metadata,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, headers, body) =
+            request_with_body(address, Method::PUT, path, credential, payload).await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&body)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(store.load_raw("ddns")?, raw);
+    assert_eq!(store.versions("ddns")?.len(), 4);
+
+    let (status, headers, body) =
+        request_with_body(address, Method::PUT, metadata_path, Some(&writer), metadata).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    expected["tasks"][1]["name"] = "家庭网关".into();
+    expected["tasks"][1]["remark"] = "备用接入".into();
+    let saved = store.load_raw("ddns")?.context("saved task metadata")?;
+    assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
+    let (status, tasks) = request(address, Method::GET, "/api/ddns/tasks", Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let tasks: Vec<Value> = serde_json::from_slice(&tasks)?;
+    assert_eq!(tasks[0]["name"], "home");
+    assert_eq!(tasks[0]["enable"], false);
+    assert!(tasks[0].get("remark").is_none());
+
+    let (status, headers, _) =
+        request_with_body(address, Method::PUT, metadata_path, Some(&writer), metadata).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.versions("ddns")?.len(), 5);
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(saved.as_slice()));
     child.kill().await?;
     Ok(())
 }
