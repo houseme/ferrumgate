@@ -1,6 +1,7 @@
 mod api;
 mod audit_view;
 mod backup_view;
+mod cert_view;
 mod changeset_view;
 mod confirm_view;
 mod cron_view;
@@ -24,6 +25,7 @@ enum Route {
     #[default]
     Overview,
     Web,
+    Certificates,
     Forward,
     Performance,
     Docker,
@@ -34,9 +36,10 @@ enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Overview,
         Self::Web,
+        Self::Certificates,
         Self::Forward,
         Self::Performance,
         Self::Docker,
@@ -50,6 +53,7 @@ impl Route {
         match self {
             Self::Overview => "#/overview",
             Self::Web => "#/web",
+            Self::Certificates => "#/certificates",
             Self::Forward => "#/forward",
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
@@ -64,6 +68,7 @@ impl Route {
         match self {
             Self::Overview => "总览",
             Self::Web => "Web 服务",
+            Self::Certificates => "SSL 证书",
             Self::Forward => "端口转发",
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
@@ -456,6 +461,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Audit if administrator => view! { <audit_view::AuditView/> }.into_any(),
             Route::Overview | Route::Audit => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
+            Route::Certificates => view! { <cert_view::CertView/> }.into_any(),
             Route::Forward => view! { <forward_view::ForwardView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),

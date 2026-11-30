@@ -1,0 +1,258 @@
+use std::cmp::Ordering;
+
+use leptos::prelude::*;
+use serde::Deserialize;
+use wasm_bindgen::JsValue;
+use web_sys::js_sys::Date;
+
+use crate::{
+    api::{self, Error},
+    list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
+};
+
+const DOMAIN_PREVIEW: usize = 6;
+
+#[derive(Deserialize)]
+struct CertList {
+    certs: Vec<Certificate>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Certificate {
+    key: String,
+    remark: String,
+    source: Source,
+    enable: bool,
+    domains: Vec<String>,
+    not_after: String,
+    days_remaining: Option<u64>,
+    needs_renewal: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Source {
+    Acme,
+    Upload,
+    File,
+    FnOS,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Source {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Acme => "ACME",
+            Self::Upload => "上传",
+            Self::File => "本地文件",
+            Self::FnOS => "飞牛系统",
+            Self::Unknown => "未知",
+        }
+    }
+}
+
+impl Certificate {
+    fn label(&self) -> &str {
+        match (self.remark.trim(), self.key.trim()) {
+            ("", "") => "未命名证书",
+            ("", key) => key,
+            (remark, _) => remark,
+        }
+    }
+
+    fn search_fields(&self) -> [&str; DOMAIN_PREVIEW + 2] {
+        let mut fields = [""; DOMAIN_PREVIEW + 2];
+        fields[0] = self.label();
+        fields[1] = self.source.label();
+        for (field, domain) in fields[2..].iter_mut().zip(&self.domains) {
+            *field = domain;
+        }
+        fields
+    }
+
+    fn domain_preview(&self) -> String {
+        if self.domains.is_empty() {
+            return "未提供".into();
+        }
+        let shown = self.domains.len().min(DOMAIN_PREVIEW);
+        let mut preview = self.domains[..shown].join("、");
+        if shown < self.domains.len() {
+            preview.push_str(&format!(" 等 {} 项", self.domains.len()));
+        }
+        preview
+    }
+
+    fn expiry_status(&self) -> Option<&'static str> {
+        if !self.not_after.is_empty() && self.days_remaining.is_none() {
+            Some("已过期")
+        } else if self.needs_renewal {
+            Some("需续签")
+        } else {
+            None
+        }
+    }
+}
+
+fn expiry_date(seconds: &str) -> Option<String> {
+    // The list API supplies Unix seconds as a string. Zero can also
+    // represent a pre-epoch date, and ECMAScript Date has a finite range.
+    let seconds = seconds.parse::<u64>().ok()?;
+    (seconds != 0 && seconds <= 8_640_000_000_000)
+        .then(|| Date::new(&JsValue::from_f64(seconds as f64 * 1000.0)))
+        .and_then(|date| date.to_iso_string().as_string())
+}
+
+fn notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效。请刷新页面后重新登录。",
+        Error::Http(403) => "SSL 模块未启用，或当前会话无读取权限。",
+        Error::Http(404) => "此实例未提供证书条目接口。",
+        Error::Http(503) => "证书配置读取繁忙。请稍后重试。",
+        _ => error.notice(),
+    }
+}
+
+#[component]
+pub fn CertView() -> impl IntoView {
+    let certificates =
+        Action::new_local(|_: &()| async { api::get::<CertList>("api/ssl/certs").await });
+    let query = RwSignal::new(String::new());
+    let requested = RwSignal::new(1_usize);
+    certificates.dispatch(());
+
+    view! {
+        <section class="overview configuration-view cert-view" aria-labelledby="cert-heading">
+            <div class="overview-heading">
+                <h1 id="cert-heading">"SSL 证书"</h1>
+                <button type="button" class="quiet" disabled=move || certificates.pending().get()
+                    on:click=move |_| {
+                        if !certificates.pending().get_untracked() {
+                            certificates.dispatch(());
+                        }
+                    }>"刷新证书"</button>
+            </div>
+            <section class="module-panel configuration-panel" aria-labelledby="cert-list-heading"
+                aria-busy=move || if certificates.pending().get() { "true" } else { "false" }>
+                <h2 id="cert-list-heading">"证书条目"</h2>
+                <div class="configuration-toolbar">
+                    <label for="cert-filter">"筛选证书"</label>
+                    <input id="cert-filter" type="search" maxlength="128"
+                        on:input=move |event| {
+                            query.set(event_target_value(&event));
+                            requested.set(1);
+                        }/>
+                </div>
+                {move || certificates.value().with(|snapshot| match snapshot.as_ref() {
+                    None => status("正在读取证书条目…").into_any(),
+                    Some(Err(error)) => status(notice(error)).into_any(),
+                    Some(Ok(list)) if list.certs.is_empty() => status("暂无证书条目。").into_any(),
+                    Some(Ok(list)) => certificate_table(&list.certs, &query.get(), requested),
+                })}
+            </section>
+        </section>
+    }
+}
+
+fn certificate_table(
+    certificates: &[Certificate],
+    query: &str,
+    requested: RwSignal<usize>,
+) -> AnyView {
+    let matching = filter_sorted(certificates, query, Certificate::search_fields, |_, _| {
+        Ordering::Equal
+    });
+    if matching.is_empty() {
+        return status("没有匹配的证书。").into_any();
+    }
+    let page = paginate(&matching, requested.get(), DEFAULT_PAGE_SIZE);
+    let (number, count) = (page.number, page.count);
+    let rows = page
+        .rows
+        .iter()
+        .map(|cert| {
+            let name = cert.label().to_owned();
+            let source = cert.source.label();
+            let domains = cert.domain_preview();
+            let date = expiry_date(&cert.not_after);
+            let expiry_status = cert.expiry_status();
+            let enabled = cert.enable;
+            view! {
+                <tr>
+                    <th scope="row">{name}</th>
+                    <td>{source}</td>
+                    <td>{domains}</td>
+                    <td>
+                        {if let Some(date) = date {
+                            let text = date.trim_end_matches(".000Z").replace('T', " ");
+                            view! { <time datetime=date>{text}</time> }.into_any()
+                        } else {
+                            "未提供".into_any()
+                        }}
+                        {expiry_status.map(|status| view! { <div class="help">{status}</div> })}
+                    </td>
+                    <td><span class="module-status" class:enabled=enabled>
+                        {if enabled { "已启用" } else { "已停用" }}
+                    </span></td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="configuration-table">
+            <table>
+                <thead><tr><th scope="col">"名称"</th><th scope="col">"来源"</th>
+                    <th scope="col">"证书域名或 IP"</th><th scope="col">"到期时间（UTC）"</th>
+                    <th scope="col">"配置状态"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+        {(count > 1).then(|| view! {
+            <nav aria-label="证书分页" class="list-pagination">
+                <button type="button" class="quiet" disabled={number <= 1}
+                    on:click=move |_| requested.set(number.saturating_sub(1))>"上一页"</button>
+                <span role="status">{format!("第 {number}/{count} 页")}</span>
+                <button type="button" class="quiet" disabled={number >= count}
+                    on:click=move |_| requested.set(number.saturating_add(1))>"下一页"</button>
+            </nav>
+        })}
+    }
+    .into_any()
+}
+
+fn status(message: &'static str) -> impl IntoView {
+    view! { <p class="configuration-message" role="status">{message}</p> }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn certificate_list_projects_public_metadata() {
+        let response: CertList = serde_json::from_str(
+            r#"{"certs":[
+                {"key":"source-cert","remark":"","source":"fnOS","enable":false,
+                 "notAfter":"","daysRemaining":null,"needsRenewal":false,"domains":[],
+                 "keyFile":"ignored-path","keyPem":"[masked]","acme":{"email":"ignored"}},
+                {"key":"old-cert","remark":"expired","source":"upload","enable":true,
+                 "notAfter":"1700000000","daysRemaining":null,"needsRenewal":false,
+                 "domains":["certificate.test","192.0.2.8"]},
+                {"key":"same-day","remark":"same-day","source":"acme","enable":true,
+                 "notAfter":"1800000000","daysRemaining":0,"needsRenewal":true,"domains":[]}
+            ]}"#,
+        )
+        .unwrap();
+        let [file, expired, same_day] = &response.certs[..] else {
+            panic!("expected three certificate entries");
+        };
+        assert_eq!(file.label(), "source-cert");
+        assert_eq!(file.source.label(), "飞牛系统");
+        assert_eq!(file.domain_preview(), "未提供");
+        assert_eq!(file.expiry_status(), None);
+        assert_eq!(expired.domain_preview(), "certificate.test、192.0.2.8");
+        assert_eq!(expired.expiry_status(), Some("已过期"));
+        assert_eq!(same_day.expiry_status(), Some("需续签"));
+    }
+}
