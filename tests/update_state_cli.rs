@@ -22,22 +22,35 @@ const STATE: &str = "/api/system/update/state";
 
 #[tokio::test]
 async fn cached_update_state_is_scoped_available_in_demo_and_safe_to_display() -> Result<()> {
-    cached_state_case(true).await
+    cached_state_case(true, false, true).await
 }
 
 #[tokio::test]
 async fn manual_release_check_is_mounted_and_respects_outbound_policy() -> Result<()> {
-    cached_state_case(false).await
+    cached_state_case(false, true, true).await
 }
 
-async fn cached_state_case(demo: bool) -> Result<()> {
+#[tokio::test]
+async fn automatic_release_checks_require_deployment_opt_in() -> Result<()> {
+    cached_state_case(false, false, false).await?;
+    cached_state_case(false, false, true).await
+}
+
+async fn cached_state_case(demo: bool, restricted: bool, opt_in: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;
-    if !demo {
+    if restricted {
         store.save("ferrumgate", &json!({"restrictOutbound":true}))?;
     }
+    // Keep the automatic timer away from its due time in the real process;
+    // fake fetchers exercise an actual request in the scheduler tests.
+    let checked_at = if !demo && !restricted {
+        OffsetDateTime::now_utc()
+    } else {
+        OffsetDateTime::UNIX_EPOCH
+    };
     let cache = UpdateCache {
-        checked_at: Some(OffsetDateTime::UNIX_EPOCH),
+        checked_at: Some(checked_at),
         failed_at: Some(OffsetDateTime::UNIX_EPOCH + time::Duration::minutes(1)),
         error: Some("fixture-proxy-secret".into()),
         latest: Some(ReleaseBrief {
@@ -89,18 +102,27 @@ async fn cached_state_case(demo: bool) -> Result<()> {
     let other = create("ssl:read")?;
     drop(tokens);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+    command
         .args(["run", "--config-dir"])
         .arg(dir.path())
         .args(["--admin-listen", "127.0.0.1:0"])
         .env_remove("FERRUMGATE_APPLY_DIR")
         .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_AUTO_UPDATE_CHECK")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
         .env("FERRUMGATE_INITIAL_PASSWORD", "Fixture-update$123")
         .env("FERRUMGATE_DEMO", if demo { "1" } else { "0" })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    if opt_in {
+        command.env("FERRUMGATE_AUTO_UPDATE_CHECK", "1");
+    }
+    let mut child = command.spawn()?;
     let mut logs = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
     let deadline = std::time::Duration::from_secs(10);
     let address = timeout(deadline, async {
@@ -151,13 +173,16 @@ async fn cached_state_case(demo: bool) -> Result<()> {
             view["url"],
             "https://github.com/houseme/ferrumgate/releases/tag/v9.8.7"
         );
-        assert_eq!(view["checkedAt"], "1970-01-01T00:00:00Z");
+        assert_eq!(
+            view["checkedAt"],
+            checked_at.format(&time::format_description::well_known::Rfc3339)?
+        );
         assert_eq!(view["failedAt"], "1970-01-01T00:01:00Z");
         assert_eq!(view["hasUpdate"], true);
         assert_eq!(view["comparable"], true);
         assert_eq!(view["security"], true);
         assert_eq!(view["advisories"][0]["ghsaId"], "GHSA-aaaa-bbbb-cccc");
-        assert_eq!(view["autoCheck"], false);
+        assert_eq!(view["autoCheck"], !demo && !restricted && opt_in);
         assert_eq!(view["selfUpgrade"]["supported"], false);
 
         let response = sender
@@ -178,17 +203,13 @@ async fn cached_state_case(demo: bool) -> Result<()> {
                 "status:write"
             );
         }
-        for (token, status) in [
-            (&reader, StatusCode::FORBIDDEN),
-            (
-                &writer,
-                if demo {
-                    StatusCode::FORBIDDEN
-                } else {
-                    StatusCode::SERVICE_UNAVAILABLE
-                },
-            ),
-        ] {
+        let mut checks = vec![(&reader, StatusCode::FORBIDDEN)];
+        if demo {
+            checks.push((&writer, StatusCode::FORBIDDEN));
+        } else if restricted {
+            checks.push((&writer, StatusCode::SERVICE_UNAVAILABLE));
+        }
+        for (token, status) in checks {
             let mut request = request(manual, Some(token))?;
             *request.method_mut() = hyper::Method::POST;
             let response = sender.send_request(request).await?;

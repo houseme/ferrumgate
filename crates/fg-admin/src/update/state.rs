@@ -21,7 +21,7 @@ pub fn mount_cached_state(
     cache: UpdateCache,
     current_version: &'static str,
 ) -> ApiRouter {
-    let view = Arc::new(cached_view(cache, current_version));
+    let view = Arc::new(cached_view(cache, current_version, false));
     router.modeled_route(
         Method::GET,
         "/api/system/update/state",
@@ -69,7 +69,11 @@ pub fn mount_manual_check(
         )
 }
 
-pub(super) fn cached_view(mut cache: UpdateCache, current_version: &str) -> UpdateView {
+pub(super) fn cached_view(
+    mut cache: UpdateCache,
+    current_version: &str,
+    auto_check: bool,
+) -> UpdateView {
     cache.latest = cache.latest.and_then(release_summary);
     cache.security_releases = cache
         .security_releases
@@ -86,7 +90,7 @@ pub(super) fn cached_view(mut cache: UpdateCache, current_version: &str) -> Upda
     let mut view = compute_view(
         &cache,
         current_version,
-        false,
+        auto_check,
         UpgradeSupport {
             supported: false,
             reason: None,

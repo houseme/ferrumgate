@@ -1487,6 +1487,117 @@ fn auth_from_header(headers: &HeaderMap) -> Option<Principal> {
 }
 
 #[tokio::test]
+async fn scheduled_update_checks_obey_live_policy_share_work_and_drain() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let blocked = UpdateSettingsSnapshot {
+        restrict_outbound: true,
+        ..UpdateSettingsSnapshot::default()
+    };
+    let (policy, changes) = watch::channel(blocked);
+    let live = changes.clone();
+    let (drain, signal) = watch::channel(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(Notify::new());
+    let count = calls.clone();
+    let began = started.clone();
+    let fetch: FetchFn = Arc::new(move |request| {
+        assert!(!request.restrict_outbound);
+        assert!(request.proxy.is_none());
+        count.fetch_add(1, AtomicOrdering::Relaxed);
+        began.notify_one();
+        Box::pin(std::future::pending())
+    });
+    let mut config = UpdateCheckerConfig::new(
+        dir.path().to_owned(),
+        "v1.0.0",
+        fetch,
+        Arc::new(deploy_upgrade_support),
+    );
+    config.settings = Arc::new(move || live.borrow().clone());
+    let initial = OffsetDateTime::UNIX_EPOCH - time::Duration::hours(13);
+    config.now_fn = Some(Arc::new(|| OffsetDateTime::UNIX_EPOCH));
+    let checker = UpdateChecker::with_cache(
+        config,
+        UpdateCache {
+            checked_at: Some(initial),
+            ..UpdateCache::default()
+        },
+    );
+    let scheduler = tokio::spawn(checker.clone().run_scheduler(changes, signal));
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+    for blocked in [
+        UpdateSettingsSnapshot {
+            disable_update_check: true,
+            ..UpdateSettingsSnapshot::default()
+        },
+        UpdateSettingsSnapshot {
+            update_proxy: "http://proxy.test:8080".to_owned(),
+            ..UpdateSettingsSnapshot::default()
+        },
+    ] {
+        policy.send(blocked)?;
+        tokio::task::yield_now().await;
+        assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+    }
+    policy.send(UpdateSettingsSnapshot::default())?;
+    tokio::time::timeout(Duration::from_secs(2), started.notified()).await?;
+    let manual = checker.check_now(true);
+    tokio::pin!(manual);
+    tokio::select! {
+        biased;
+        _ = &mut manual => panic!("manual check did not join the active fetch"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+    drain.send(true)?;
+    tokio::time::timeout(Duration::from_secs(2), scheduler).await??;
+    let view = tokio::time::timeout(Duration::from_secs(2), manual).await?;
+    assert_eq!(calls.load(AtomicOrdering::Relaxed), 1);
+    assert_eq!(view.checked_at, Some(initial));
+    assert!(view.failed_at.is_none());
+    assert!(!dir.path().join(CACHE_FILE).exists());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn automatic_timer_skips_a_cache_refreshed_by_manual_check() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_settings, changes) = watch::channel(());
+    let (drain, signal) = watch::channel(false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    let fetch: FetchFn = Arc::new(move |_| {
+        count.fetch_add(1, AtomicOrdering::Relaxed);
+        Box::pin(async {
+            Ok(FetchResponse {
+                status: 200,
+                body: b"[]".to_vec(),
+            })
+        })
+    });
+    let mut config = UpdateCheckerConfig::new(
+        dir.path().to_owned(),
+        "v1.0.0",
+        fetch,
+        Arc::new(deploy_upgrade_support),
+    );
+    config.now_fn = Some(Arc::new(|| OffsetDateTime::UNIX_EPOCH));
+    let checker = UpdateChecker::with_cache(config, UpdateCache::default());
+    let scheduler = tokio::spawn(checker.clone().run_scheduler(changes, signal));
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(AtomicOrdering::Relaxed), 0);
+    let result = checker.check_now(true).await;
+    assert_eq!(result.checked_at, Some(OffsetDateTime::UNIX_EPOCH));
+    tokio::time::advance(CHECK_DELAY).await;
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(AtomicOrdering::Relaxed), 2);
+    drain.send(true)?;
+    scheduler.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn manual_release_check_requires_write_and_preserves_safe_status() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let now = Arc::new(Mutex::new(OffsetDateTime::UNIX_EPOCH));

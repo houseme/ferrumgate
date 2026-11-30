@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use anyhow::{Context, ensure};
 use fg_admin::{
@@ -23,37 +23,49 @@ pub(super) fn mount(
     store: &ConfigStore,
     settings: &SettingsState,
     drain: watch::Receiver<bool>,
-) -> ApiRouter {
+) -> (ApiRouter, impl Future<Output = ()> + use<>) {
     let current_version = env!("CARGO_PKG_VERSION");
-    if fg_admin::demo::enabled() {
-        return mount_cached_state(router, cache, current_version);
-    }
-    // This transport is direct only. Never bypass a configured deployment proxy.
-    let environment_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-        .iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-    let live = settings.subscribe();
-    let mut config = UpdateCheckerConfig::new(
-        store.dir().to_owned(),
-        current_version,
-        fetcher(live.clone(), environment_proxy),
-        Arc::new(|| UpgradeSupport {
-            supported: false,
-            reason: None,
-            executable: None,
-            custom: option_env!("FERRUMGATE_CUSTOM_BUILD")
-                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
-        }),
-    );
-    config.settings = Arc::new(move || {
-        let current = live.borrow();
-        UpdateSettingsSnapshot {
-            disable_update_check: true,
-            restrict_outbound: outbound_restricted(&current, environment_proxy),
-            ..UpdateSettingsSnapshot::default()
+    let (router, scheduler) = if fg_admin::demo::enabled() {
+        (mount_cached_state(router, cache, current_version), None)
+    } else {
+        let auto_check = std::env::var_os("FERRUMGATE_AUTO_UPDATE_CHECK").is_some_and(|v| v == "1");
+        // This transport is direct only. Never bypass a configured deployment proxy.
+        let environment_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        let live = settings.subscribe();
+        let mut config = UpdateCheckerConfig::new(
+            store.dir().to_owned(),
+            current_version,
+            fetcher(live.clone(), environment_proxy),
+            Arc::new(|| UpgradeSupport {
+                supported: false,
+                reason: None,
+                executable: None,
+                custom: option_env!("FERRUMGATE_CUSTOM_BUILD")
+                    .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+            }),
+        );
+        let setting_events = live.clone();
+        config.settings = Arc::new(move || {
+            let current = live.borrow();
+            UpdateSettingsSnapshot {
+                disable_update_check: !auto_check || current.disable_update_check,
+                restrict_outbound: outbound_restricted(&current, environment_proxy),
+                ..UpdateSettingsSnapshot::default()
+            }
+        });
+        let checker = UpdateChecker::with_cache(config, cache);
+        (
+            mount_manual_check(router, checker.clone(), drain.clone()),
+            auto_check.then_some((checker, setting_events)),
+        )
+    };
+    (router, async move {
+        if let Some((checker, settings)) = scheduler {
+            checker.run_scheduler(settings, drain).await;
         }
-    });
-    mount_manual_check(router, UpdateChecker::with_cache(config, cache), drain)
+    })
 }
 
 fn outbound_restricted(settings: &Settings, environment_proxy: bool) -> bool {

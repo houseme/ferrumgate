@@ -77,6 +77,12 @@ pub struct UpdateSettingsSnapshot {
     pub restrict_outbound: bool,
 }
 
+impl UpdateSettingsSnapshot {
+    fn auto_check_allowed(&self) -> bool {
+        !self.disable_update_check && !self.restrict_outbound && self.update_proxy.trim().is_empty()
+    }
+}
+
 /// Configuration and dependencies for [`UpdateChecker`].
 pub struct UpdateCheckerConfig {
     pub config_dir: PathBuf,
@@ -185,13 +191,17 @@ impl UpdateChecker {
     }
 
     pub(super) fn display_view(&self) -> Arc<UpdateView> {
+        let auto_check = self.settings().auto_check_allowed();
         let mut cache = self.cache.lock().expect("update cache lock poisoned");
-        if let Some(view) = &cache.display {
+        if let Some(view) = &cache.display
+            && view.auto_check == auto_check
+        {
             return Arc::clone(view);
         }
         let view = Arc::new(super::state::cached_view(
             cache.data.clone(),
             &self.config.current_version,
+            auto_check,
         ));
         cache.display = Some(Arc::clone(&view));
         view
@@ -261,60 +271,66 @@ impl UpdateChecker {
         self.execute_check(cancel).await
     }
 
-    /// Background scheduler loop. Sleeps according to [`next_check`], pauses
-    /// when `disableUpdateCheck` is set, and wakes whenever `settings_changed`
-    /// fires. Exits promptly when `drain` becomes `true`.
-    pub async fn run_scheduler(
+    /// Schedules shared release checks according to [`next_check`] while the
+    /// live outbound policy permits them. Stops when draining or when either
+    /// watch closes.
+    pub async fn run_scheduler<T: Send + Sync>(
         self: Arc<Self>,
-        mut settings_changed: watch::Receiver<bool>,
+        mut settings_changed: watch::Receiver<T>,
         mut drain: watch::Receiver<bool>,
     ) {
         loop {
-            if *drain.borrow() {
+            if *drain.borrow()
+                || drain.has_changed().is_err()
+                || settings_changed.has_changed().is_err()
+            {
                 return;
             }
-            let settings = (self.config.settings)();
-            if settings.disable_update_check {
+            let allowed = self.settings().auto_check_allowed();
+            let (delay, attempted_at) = {
+                let cache = self.cache.lock().expect("update cache lock poisoned");
+                (
+                    next_check(&cache.data, self.now()),
+                    (cache.data.checked_at, cache.data.failed_at),
+                )
+            };
+            let timer = tokio::time::sleep(delay);
+            tokio::pin!(timer);
+            loop {
                 tokio::select! {
                     biased;
-                    _ = drain.changed() => {
-                        if *drain.borrow() {
+                    result = drain.changed() => {
+                        if result.is_err() || *drain.borrow() {
                             return;
                         }
                     }
-                    res = settings_changed.changed() => {
-                        if res.is_err() {
+                    result = settings_changed.changed() => {
+                        if result.is_err() {
                             return;
                         }
+                        if allowed != self.settings().auto_check_allowed() {
+                            break;
+                        }
+                    }
+                    _ = &mut timer, if allowed => {
+                        let attempt_unchanged = {
+                            let cache = self.cache.lock().expect("update cache lock poisoned");
+                            (cache.data.checked_at, cache.data.failed_at) == attempted_at
+                        };
+                        if attempt_unchanged && self.settings().auto_check_allowed() {
+                            // Join an active manual attempt. The throttle also
+                            // covers a manual attempt finishing after the cache check.
+                            let check_drain = drain.clone();
+                            tokio::select! {
+                                biased;
+                                _ = drain.wait_for(|&draining| draining) => return,
+                                _ = self.check_now_with_cancel(true, check_drain) => {}
+                            }
+                        }
+                        break;
                     }
                 }
-                continue;
             }
-
-            let delay = {
-                let cache = self.cache.lock().expect("update cache lock poisoned");
-                next_check(&cache.data, self.now())
-            };
-            tokio::select! {
-                biased;
-                _ = drain.changed() => {
-                    if *drain.borrow() {
-                        return;
-                    }
-                }
-                res = settings_changed.changed() => {
-                    if res.is_err() {
-                        return;
-                    }
-                    continue;
-                }
-                _ = tokio::time::sleep(delay) => {}
-            }
-
-            if *drain.borrow() || (self.config.settings)().disable_update_check {
-                continue;
-            }
-            let _ = self.execute_check(drain.clone()).await;
         }
     }
 
@@ -461,7 +477,7 @@ impl UpdateChecker {
         }
 
         let self_upgrade = (self.config.self_upgrade)();
-        let auto_check = !(self.config.settings)().disable_update_check;
+        let auto_check = !self.settings().disable_update_check;
 
         let (view, pending, snapshot_to_save) = {
             let mut state = self.cache.lock().expect("update cache lock poisoned");

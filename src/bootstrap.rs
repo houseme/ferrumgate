@@ -591,7 +591,8 @@ impl ManagementService {
             router
         };
         let router = modules.mount(router);
-        let router = update::mount(router, update_cache, &store, &settings, ready.drain.clone());
+        let (router, update_scheduler) =
+            update::mount(router, update_cache, &store, &settings, ready.drain.clone());
         let router = match ready.web_observations {
             Some(observations) => {
                 let metrics = observations.clone();
@@ -861,7 +862,11 @@ impl ManagementService {
                 () = third_login.run(), if !fg_admin::demo::enabled() => server.await.context("serve management after OAuth settings watcher closed"),
             }
         };
-        let served = tokio::try_join!(serve, run_modules).map(|((), ())| ());
+        let run_updates = async {
+            update_scheduler.await;
+            Ok(())
+        };
+        let served = tokio::try_join!(serve, run_modules, run_updates).map(|((), (), ())| ());
         if let Some(task) = gateway_task {
             task.abort();
         }
