@@ -1,5 +1,7 @@
 #[path = "perf_history.rs"]
 mod perf_history;
+#[path = "proc_view.rs"]
+mod proc_view;
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -124,6 +126,7 @@ pub fn PerfView() -> impl IntoView {
                     {move || history_loaded.get().then(|| view! { <perf_history::PerfHistory/> })}
                 </div>
             </div>
+            <proc_view::ProcView/>
         </section>
     }
 }
