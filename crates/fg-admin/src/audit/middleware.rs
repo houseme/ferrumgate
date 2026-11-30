@@ -47,7 +47,7 @@ pub(crate) async fn observe(
     response
 }
 
-pub(super) fn source_of(extensions: &Extensions) -> Option<(IpAddr, Option<SocketAddr>)> {
+pub(crate) fn source_of(extensions: &Extensions) -> Option<(IpAddr, Option<SocketAddr>)> {
     if let Some(source) = extensions
         .get::<ClientAddr>()
         .filter(|source| source.verified)

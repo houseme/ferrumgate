@@ -1,10 +1,10 @@
-use std::{collections::BTreeSet, io::Write, net::SocketAddr, path::Path, sync::Arc};
+use std::{collections::BTreeSet, io::Write, path::Path, sync::Arc};
 
 use anyhow::Result;
 use axum::{
     Router,
     body::{Bytes, HttpBody},
-    extract::{ConnectInfo, Request, State},
+    extract::{Request, State},
     handler::Handler,
     http::{HeaderMap, Method, StatusCode, header},
     middleware::{self, Next},
@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     AdminAssets, ApiError, Localizer, RouteModels, Translation,
-    audit::AuditLog,
+    audit::{AuditLog, middleware::source_of},
     http::{Presentation, RenderPolicy, boundary},
     login::{self, COOKIE_NAME, SessionCookies, bearer_token, password_fix_allowed, session_token},
     response::MAX_TRANSFORMS,
@@ -580,9 +580,9 @@ async fn authorize(State(policy): State<Policy>, mut request: Request, next: Nex
     };
     let token = policy.tokens.as_ref().and_then(|tokens| {
         let raw = bearer_token(request.headers())?;
-        let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
+        let source = source_of(request.extensions()).map(|(ip, _)| ip);
         tokens
-            .authenticate(raw, OffsetDateTime::now_utc(), peer.map(|peer| peer.ip()))
+            .authenticate(raw, OffsetDateTime::now_utc(), source)
             .ok()
     });
     let Some(principal) = token

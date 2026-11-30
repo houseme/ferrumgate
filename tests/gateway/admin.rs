@@ -370,6 +370,23 @@ async fn management_bootstrap_login_change_logout_and_online_reset() -> Result<(
     ] {
         assert_eq!(send(&mut client, bearer(path, raw)).await?.status(), status);
     }
+    let mut current = request(Method::GET, "/api/tokens", "localhost", full(""));
+    current
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse()?);
+    let response = send(&mut client, current).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let current: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let collector = current
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry["id"] == created["token"]["id"])
+        })
+        .context("collector usage from direct transport")?;
+    assert_eq!(collector["lastUsedIP"], "127.0.0.1");
+
     let mut session = bearer("/api/session", token);
     session
         .headers_mut()
@@ -499,7 +516,7 @@ async fn management_bootstrap_login_change_logout_and_online_reset() -> Result<(
         .find(|entry| entry.name == "collector")
         .context("collector restored after shutdown")?;
     assert!(collector.last_used_at.is_some());
-    assert_eq!(collector.last_used_ip, "127.0.0.1");
+    assert_eq!(collector.last_used_ip, "192.0.2.8");
     assert_eq!(
         tokens
             .authenticate(legacy, time::OffsetDateTime::now_utc(), None)?
