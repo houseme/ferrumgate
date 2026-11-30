@@ -13,6 +13,7 @@
 //! | POST | `/api/cron/tasks` | `Task` | created `TaskView` |
 //! | POST | `/api/cron/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, inserted after the source) |
 //! | PUT | `/api/cron/tasks/{key}` | `Task` | replaced `TaskView` |
+//! | PUT | `/api/cron/tasks/{key}/remark` | `{"remark":"…"}` | `{"ok":true}` |
 //! | DELETE | `/api/cron/tasks/{key}` | — | `{"removed":1}` |
 //! | PUT | `/api/cron/tasks/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
 //! | PUT | `/api/cron/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
@@ -25,9 +26,9 @@
 //! There is no settings endpoint and no standalone history endpoint: the
 //! run history is a read-only `history` field on each listed task
 //! (`started` in UTC RFC 3339, `durationMs`, `success`, `manual`,
-//! `skipped`, `output`). Every mutation runs normalize → validate → apply
-//! → persist → on_change; validation problems are returned as `400` with
-//! the collected list (`{"error":…,"problems":[{"field":…,"reason":…}]}`).
+//! `skipped`, `output`). Mutations validate and persist before publishing
+//! the new snapshot. Changes to remarks preserve armed timers. Validation
+//! problems return `400` with `{"error":…,"problems":[{"field":…,"reason":…}]}`.
 //! Batch bodies carry at most 500 keys and all must exist before anything
 //! is saved. Task keys follow the fg-admin collection convention: 12
 //! lowercase hex characters generated on create/copy; a client-supplied
@@ -137,6 +138,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
     let (list, create) = (state.clone(), state.clone());
     let (replace, remove) = (state.clone(), state.clone());
     let (copy, enable) = (state.clone(), state.clone());
+    let remark = state.clone();
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
     let batch_delete = state;
@@ -176,6 +178,14 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             ),
         )
         .route(
+            "/api/cron/tasks/{key}/remark",
+            put(
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    tasks_remark(remark, path, body)
+                },
+            ),
+        )
+        .route(
             "/api/cron/tasks/{key}/run",
             post(
                 move |path: Result<Path<String>, PathRejection>| async move {
@@ -207,6 +217,7 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let (list, create) = (state.clone(), state.clone());
     let (replace, remove) = (state.clone(), state.clone());
     let (copy, enable) = (state.clone(), state.clone());
+    let remark = state.clone();
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
     router
@@ -250,6 +261,14 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
             "Enable or disable a scheduled task",
             move |path: Result<Path<String>, PathRejection>, body: Bytes| {
                 tasks_enable(enable, path, body)
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/cron/tasks/{key}/remark",
+            "Update a scheduled task remark without rearming its timer",
+            move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                tasks_remark(remark, path, body)
             },
         )
         .route(
@@ -326,8 +345,7 @@ impl IntoResponse for Failure {
 
 type Change<T> = Result<(T, bool), Failure>;
 
-/// Serializes writers, applies the change to a candidate, persists the
-/// normalized candidate before publishing it, and notifies afterwards.
+/// Serializes writers and persists the candidate before publishing it.
 ///
 /// Mirrors the fg-admin `Collection::change` commit order: the file is
 /// written first and the in-memory snapshot only advances once the persist
@@ -337,25 +355,38 @@ async fn mutate<T>(
     state: &RoutesState,
     change: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
 ) -> Result<T, Response> {
-    let mut guard = state.config.write().await;
+    persist_change(state, Some(&state.on_change), change).await
+}
+
+#[allow(clippy::result_large_err)]
+async fn persist_change<T>(
+    state: &RoutesState,
+    on_saved: Option<&Arc<dyn Fn() + Send + Sync>>,
+    change: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
+) -> Result<T, Response> {
+    let mut guard = Arc::clone(&state.config).write_owned().await;
     let mut candidate = guard.clone();
     let (value, changed) = change(&mut candidate).map_err(Response::from)?;
     if changed {
         let persist = state.persist.clone();
-        let saved = candidate.clone();
-        tokio::task::spawn_blocking(move || persist(&saved))
-            .await
-            .map_err(|_| internal())?
-            .map_err(|error| {
-                tracing::warn!(%error, "persisting cron.json failed");
-                internal()
-            })?;
-        *guard = candidate;
-        drop(guard);
-        (state.on_change)();
-        return Ok(value);
+        let notify = on_saved.cloned();
+        // Keep the transaction serialized through publication even if the request disconnects.
+        tokio::task::spawn_blocking(move || {
+            persist(&candidate)?;
+            *guard = candidate;
+            drop(guard);
+            if let Some(notify) = notify {
+                notify();
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| internal())?
+        .map_err(|error| {
+            tracing::warn!(%error, "persisting cron.json failed");
+            internal()
+        })?;
     }
-    drop(guard);
     Ok(value)
 }
 
@@ -565,6 +596,45 @@ async fn tasks_update(
     .await
     {
         Ok(replaced) => replaced.into_response(),
+        Err(response) => response,
+    }
+}
+
+async fn tasks_remark(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Response {
+    let Ok(Remark { remark }) = serde_json::from_slice::<Remark>(&body) else {
+        return decode_error();
+    };
+    let Ok(key) = item_key(path) else {
+        return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key".into()).into();
+    };
+    let remark = remark.trim();
+    if remark.chars().count() > limits::REMARK_MAX_CHARS {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "remark must have at most {} characters",
+                limits::REMARK_MAX_CHARS
+            ),
+        )
+        .into();
+    }
+    let remark = remark.to_owned();
+    let result = persist_change(&state, None, move |config| {
+        let index = locate(&config.tasks, &key)?;
+        let field = &mut config.tasks[index].remark;
+        if *field == remark {
+            return Ok(((), false));
+        }
+        *field = remark;
+        Ok(((), true))
+    })
+    .await;
+    match result {
+        Ok(_) => Json(json!({"ok": true})).into_response(),
         Err(response) => response,
     }
 }
@@ -836,6 +906,12 @@ struct Group {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Remark {
+    remark: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ParseRequest {
     spec: String,
 }
@@ -857,6 +933,7 @@ mod tests {
     struct Harness {
         addr: std::net::SocketAddr,
         persists: Arc<AtomicUsize>,
+        notifications: Arc<AtomicUsize>,
         last_saved: Arc<Mutex<Option<FileConfig>>>,
     }
 
@@ -872,10 +949,15 @@ mod tests {
             count_persist.fetch_add(1, Ordering::SeqCst);
             Ok(())
         });
-        let on_change = scheduler.on_change_handle();
+        let notifications = Arc::new(AtomicUsize::new(0));
+        let count_notify = notifications.clone();
+        let notify = scheduler.on_change_handle();
         let state = Arc::new(RoutesState {
             config,
-            on_change,
+            on_change: Arc::new(move || {
+                count_notify.fetch_add(1, Ordering::SeqCst);
+                notify();
+            }),
             persist,
             scheduler,
         });
@@ -890,6 +972,7 @@ mod tests {
         Harness {
             addr,
             persists,
+            notifications,
             last_saved,
         }
     }
@@ -987,6 +1070,41 @@ mod tests {
             && key
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    }
+
+    #[tokio::test]
+    async fn remark_updates_only_metadata_without_notifying_the_scheduler() {
+        let app = harness().await;
+        app.create(base_http_task("web")).await;
+        let original = app.last_saved.lock().unwrap().clone().unwrap();
+        let route = "/api/cron/tasks/web/remark";
+        let request = json!({"remark": "  Primary callback  "});
+        let (status, response) = app.send("PUT", route, Some(request.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let (status, response) = app.send("PUT", route, Some(request)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(app.persists.load(Ordering::SeqCst), 2);
+        assert_eq!(app.notifications.load(Ordering::SeqCst), 1);
+        let mut expected = original;
+        expected.tasks[0].remark = "Primary callback".into();
+        assert_eq!(app.last_saved.lock().unwrap().as_ref(), Some(&expected));
+        let (status, _) = app
+            .send(
+                "PUT",
+                route,
+                Some(json!({"remark": "超".repeat(limits::REMARK_MAX_CHARS + 1)})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = app
+            .send(
+                "PUT",
+                route,
+                Some(json!({"remark": "valid", "enable": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(app.persists.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

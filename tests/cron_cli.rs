@@ -234,6 +234,74 @@ async fn demo_does_not_start_configured_cron_commands() -> Result<()> {
 }
 
 #[tokio::test]
+async fn cron_remark_write_preserves_the_armed_timer_and_request() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "cron",
+        &json!({"tasks": [{
+            "key": TASK,
+            "name": "fixture callback",
+            "group": "operators",
+            "enable": true,
+            "spec": "@every 1h",
+            "type": "http",
+            "http": {"method": "GET", "url": "http://127.0.0.1:1/fixture"},
+            "remark": "before"
+        }]}),
+    )?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+    let path = format!("/api/cron/tasks/{TASK}/remark");
+    let body = Bytes::from_static(br#"{"remark":"  after  "}"#);
+    let (status, _) =
+        request_with_body(admin, Method::PUT, &path, Some(&read), body.clone()).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut before = timeout(DEADLINE, async {
+        loop {
+            let (status, tasks) =
+                request(admin, Method::GET, "/api/cron/tasks", Some(&write)).await?;
+            assert_eq!(status, StatusCode::OK, "{tasks}");
+            if tasks[0]["nextRun"].is_string() {
+                return Ok::<_, anyhow::Error>(tasks[0].clone());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("the cron task must be armed before editing its remark")??;
+    let (status, response) =
+        request_with_body(admin, Method::PUT, &path, Some(&write), body).await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response, json!({"ok": true}));
+    before["remark"] = json!("after");
+    let (status, tasks) = request(admin, Method::GET, "/api/cron/tasks", Some(&write)).await?;
+    assert_eq!(status, StatusCode::OK, "{tasks}");
+    assert_eq!(tasks, json!([before]));
+    let saved =
+        serde_json::from_slice::<Value>(&std::fs::read(directory.path().join("cron.json"))?)?;
+    assert_eq!(saved["tasks"][0]["remark"], "after");
+    assert_eq!(saved["tasks"][0]["enable"], true);
+    assert_eq!(
+        saved["tasks"][0]["http"]["url"],
+        "http://127.0.0.1:1/fixture"
+    );
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
