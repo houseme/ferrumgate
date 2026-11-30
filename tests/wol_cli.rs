@@ -27,6 +27,7 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 const DEVICES: &str = "/api/wol/devices";
 const GROUP: &str = "/api/wol/devices-group";
+const NAME: &str = "/api/wol/devices/012345abcdef/name";
 const WAKE: &str = "/api/wol/devices/012345abcdef/wake";
 const SETTINGS: &str = "/api/system/settings";
 
@@ -235,10 +236,91 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     let actual: fg_wol::model::FileConfig = serde_json::from_slice(&new_bytes)?;
     assert_eq!(actual, expected);
 
+    let version_count = store.versions("wol")?.len();
+    let name = "值班设备";
+    let proposal = json!({ "name": format!("  {name}  ") });
+    for (access, path, payload, expected_status) in [
+        (None, NAME, proposal.clone(), StatusCode::UNAUTHORIZED),
+        (read.clone(), NAME, proposal.clone(), StatusCode::FORBIDDEN),
+        (
+            write.clone(),
+            "/api/wol/devices/missing/name",
+            proposal.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            write.clone(),
+            NAME,
+            json!({"name": "  "}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            write.clone(),
+            NAME,
+            json!({"name": "line\nbreak"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            write.clone(),
+            NAME,
+            json!({"name": "甲".repeat(129)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            write.clone(),
+            NAME,
+            json!({"name":name,"enable":false}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            write.clone(),
+            NAME,
+            json!({"name":"x".repeat(1024)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let (status, body, activation) = call(
+            admin,
+            Method::PUT,
+            path,
+            access,
+            Bytes::from(payload.to_string()),
+        )
+        .await?;
+        assert_eq!(status, expected_status, "{body}");
+        assert!(activation.is_none());
+    }
+    assert_eq!(
+        store.load_raw("wol")?.as_deref(),
+        Some(new_bytes.as_slice())
+    );
+    assert_eq!(store.versions("wol")?.len(), version_count);
+
+    let payload = Bytes::from(proposal.to_string());
+    for expected_activation in [Some("restart"), None] {
+        let (status, body, activation) =
+            call(admin, Method::PUT, NAME, write.clone(), payload.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, json!({"ok": true}));
+        assert_eq!(
+            activation.as_ref().and_then(|value| value.to_str().ok()),
+            expected_activation
+        );
+    }
+    expected.devices[0].name = name.to_owned();
+    let staged = store.load_raw("wol")?.context("renamed fixture device")?;
+    assert_eq!(
+        serde_json::from_slice::<fg_wol::model::FileConfig>(&staged)?,
+        expected
+    );
+    let versions = store.versions("wol")?;
+    assert_eq!(versions.len(), version_count + 1);
+    assert_eq!(store.read_version("wol", &versions[0].id)?, new_bytes);
+
     let (_, active, _) = call(admin, Method::GET, DEVICES, read.clone(), Bytes::new()).await?;
     assert_eq!(
         active, views,
-        "group edit must leave the running inventory and wake plans unchanged"
+        "display edits must leave the running inventory and wake plans unchanged"
     );
 
     for credentials in [read, write.clone()] {

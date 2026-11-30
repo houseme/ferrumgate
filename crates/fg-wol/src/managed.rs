@@ -138,6 +138,20 @@ impl ManagedWol {
         keys: Vec<String>,
         group: String,
     ) -> Result<GroupChange, ApiError> {
+        self.stage_edit(move |store, raw| group_and_save(store, raw, &keys, &group))
+            .await
+    }
+
+    /// Stages a display name without changing the running device inventory.
+    pub async fn rename_device(&self, key: String, name: String) -> Result<bool, ApiError> {
+        self.stage_edit(move |store, raw| rename_and_save(store, raw, &key, &name))
+            .await
+    }
+
+    async fn stage_edit<T: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&ConfigStore, &[u8]) -> Result<T, ApiError> + Send + 'static,
+    ) -> Result<T, ApiError> {
         let permit = self
             .0
             .config_write
@@ -153,7 +167,7 @@ impl ManagedWol {
                 .load_raw(CONFIG_NAME)
                 .map_err(|_| ApiError::internal("could not read WoL configuration"))?
                 .ok_or_else(|| ApiError::not_found("WoL configuration is missing"))?;
-            group_and_save(&store, &raw, &keys, &group)
+            edit(&store, &raw)
         })
         .await
         .map_err(|_| ApiError::internal("could not save WoL configuration"))?
@@ -249,28 +263,61 @@ fn group_and_save(
         }
     }
     if changed {
-        let json = serde_json::to_vec_pretty(&config)
-            .map_err(|_| ApiError::internal("could not serialize WoL configuration"))?;
-        if json.len() >= MAX_CONFIG_BYTES {
-            return Err(ApiError::bad_request(
-                "updated WoL configuration exceeds 1 MiB",
-            ));
-        }
-        if store
-            .save_if_unchanged(CONFIG_NAME, Some(raw), &config)
-            .map_err(|_| ApiError::internal("could not save WoL configuration"))?
-            .is_none()
-        {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "WoL configuration changed; read it and retry",
-            ));
-        }
+        save_config(store, raw, &config)?;
     }
     Ok(GroupChange {
         updated: targets.len(),
         changed,
     })
+}
+
+fn rename_and_save(
+    store: &ConfigStore,
+    raw: &[u8],
+    key: &str,
+    name: &str,
+) -> Result<bool, ApiError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("invalid WoL device name"));
+    }
+    if !usable_key(key) {
+        return Err(ApiError::bad_request("invalid WoL device key"));
+    }
+    let mut config =
+        parse_config(raw).map_err(|_| ApiError::internal("invalid saved WoL configuration"))?;
+    let device = config
+        .devices
+        .iter_mut()
+        .find(|device| device.key.trim() == key)
+        .ok_or_else(|| ApiError::not_found("WoL device not found"))?;
+    if device.name == name {
+        return Ok(false);
+    }
+    device.name = name.to_owned();
+    save_config(store, raw, &config)?;
+    Ok(true)
+}
+
+fn save_config(store: &ConfigStore, raw: &[u8], config: &FileConfig) -> Result<(), ApiError> {
+    let json = serde_json::to_vec_pretty(config)
+        .map_err(|_| ApiError::internal("could not serialize WoL configuration"))?;
+    if json.len() >= MAX_CONFIG_BYTES {
+        return Err(ApiError::bad_request(
+            "updated WoL configuration exceeds 1 MiB",
+        ));
+    }
+    if store
+        .save_if_unchanged(CONFIG_NAME, Some(raw), config)
+        .map_err(|_| ApiError::internal("could not save WoL configuration"))?
+        .is_none()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "WoL configuration changed; read it and retry",
+        ));
+    }
+    Ok(())
 }
 
 impl WakePlan {
@@ -389,6 +436,38 @@ mod tests {
         let saved = store.load_raw(CONFIG_NAME).unwrap().unwrap();
         config.devices[0].group = "staged".to_owned();
         assert_eq!(parse_config(&saved).unwrap(), config);
+    }
+
+    #[test]
+    fn staged_name_rejects_stale_and_duplicate_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::open(directory.path()).unwrap();
+        let key = "012345abcdef";
+        let mut config = FileConfig {
+            devices: vec![Device {
+                key: format!(" {key} "),
+                name: "before".into(),
+                ..Device::default()
+            }],
+            ..FileConfig::default()
+        };
+        store.save(CONFIG_NAME, &config).unwrap();
+        let stale = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+        config.devices[0].remark = "external edit".into();
+        store.save(CONFIG_NAME, &config).unwrap();
+        let current = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+        let error = rename_and_save(&store, &stale, key, "staged").unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(CONFIG_NAME).unwrap().unwrap(), current);
+
+        let mut duplicate = config.devices[0].clone();
+        duplicate.key = key.to_owned();
+        config.devices.push(duplicate);
+        store.save(CONFIG_NAME, &config).unwrap();
+        let invalid = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+        let error = rename_and_save(&store, &invalid, key, "staged").unwrap_err();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(store.load_raw(CONFIG_NAME).unwrap().unwrap(), invalid);
     }
 
     #[test]

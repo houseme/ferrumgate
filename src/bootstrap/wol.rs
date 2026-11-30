@@ -20,6 +20,12 @@ struct GroupRequest {
     group: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameRequest {
+    name: String,
+}
+
 pub(super) fn prepare(
     store: &Arc<ConfigStore>,
     settings: &SettingsState,
@@ -42,6 +48,7 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
     let settings = module.clone();
     let wake = module.clone();
     let edit = module.clone();
+    let rename = module.clone();
     router
         .route(
             Method::GET,
@@ -70,6 +77,23 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
                 let restart = result.changed;
                 let mut response = Json(result).into_response();
                 if restart {
+                    response.headers_mut().insert(
+                        "x-ferrumgate-activation",
+                        HeaderValue::from_static("restart"),
+                    );
+                }
+                Ok::<_, fg_wol::routes::ApiError>(response)
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/wol/devices/{key}/name",
+            "Stage a Wake-on-LAN device display name",
+            1024,
+            move |Path(key): Path<String>, ApiJson(request): ApiJson<RenameRequest>| async move {
+                let changed = rename.rename_device(key, request.name).await?;
+                let mut response = Json(json!({"ok": true})).into_response();
+                if changed {
                     response.headers_mut().insert(
                         "x-ferrumgate-activation",
                         HeaderValue::from_static("restart"),
