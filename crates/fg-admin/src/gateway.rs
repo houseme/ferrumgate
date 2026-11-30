@@ -552,7 +552,7 @@ pub async fn origin_guard(
         }
         OriginCheck::UntrustedPresent => {
             if needs_guard && !login_exception {
-                if let Some(authority) = browser_account_authority(&request) {
+                if let Some(authority) = browser_write_authority(&request, &guard.accounts) {
                     let mut request = request;
                     request.headers_mut().insert(header::HOST, authority);
                     return next.run(request).await;
@@ -571,14 +571,30 @@ pub async fn origin_guard(
     }
 }
 
-// A first visit has no established origin. Browser-reported same-origin
-// account actions can use the matching authority for this request, leaving
-// authentication and credential validation to the regular API handlers.
-fn browser_account_authority(request: &Request) -> Option<HeaderValue> {
-    if !matches!(
-        (request.method(), request.uri().path()),
+// Allow a matching authority for these browser writes without persisting
+// origin trust. The regular API authorization still runs after this guard.
+fn browser_write_authority(
+    request: &Request,
+    accounts: &fg_auth::AccountManager,
+) -> Option<HeaderValue> {
+    let path = request.uri().path();
+    let account_action = matches!(
+        (request.method(), path),
         (&Method::POST, "/api/login" | "/api/logout") | (&Method::PUT, "/api/account")
-    ) {
+    );
+    let cron_remark = *request.method() == Method::PUT
+        && path
+            .strip_prefix("/api/cron/tasks/")
+            .and_then(|rest| rest.strip_suffix("/remark"))
+            .is_some_and(|key| {
+                !key.is_empty()
+                    && key != "batch-delete"
+                    && key.len() <= 64
+                    && key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            });
+    if !account_action && !cron_remark {
         return None;
     }
     let field = |name| crate::http::single_header(request.headers(), name).flatten();
@@ -605,6 +621,16 @@ fn browser_account_authority(request: &Request) -> Option<HeaderValue> {
         || host
             .port_u16()
             .is_some_and(|port| port != authority.port_u16().unwrap_or(default_port))
+    {
+        return None;
+    }
+    if cron_remark
+        && (request.headers().contains_key(header::AUTHORIZATION)
+            || !crate::login::session_token(request.headers())
+                .and_then(|token| accounts.identify(token))
+                .is_some_and(|identity| {
+                    identity.role == fg_auth::Role::Admin && !identity.must_change_password
+                }))
     {
         return None;
     }
@@ -1642,6 +1668,100 @@ mod tests {
                 hyper::StatusCode::FORBIDDEN,
                 "{method} {path} {host}"
             );
+        }
+        assert!(ConfirmedOrigins::load(&state.store).list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_cron_remarks_require_same_origin_and_an_admin_cookie() {
+        let (state, _dir) = guard_state();
+        state
+            .accounts
+            .change_credentials(
+                "test-password-123",
+                "operator",
+                "Fixture-Cron-Authority-42!",
+            )
+            .expect("set fixture credentials");
+        let session = state
+            .accounts
+            .login("operator", "Fixture-Cron-Authority-42!")
+            .expect("login")
+            .expect("session");
+        let cookie = format!("gately_token={}", session.token);
+        let addr = serve(guard_app(state.clone())).await;
+        let cases = [
+            (
+                "PUT",
+                "/api/cron/tasks/fixture/remark",
+                "same-origin",
+                Some(cookie.as_str()),
+                false,
+                hyper::StatusCode::OK,
+            ),
+            (
+                "PUT",
+                "/api/cron/tasks/fixture/remark",
+                "same-origin",
+                None,
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/cron/tasks/fixture/remark",
+                "same-origin",
+                Some("gately_token=invalid"),
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/cron/tasks/fixture/remark",
+                "same-origin",
+                Some(cookie.as_str()),
+                true,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/cron/tasks/fixture/remark",
+                "same-site",
+                Some(cookie.as_str()),
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/cron/tasks/nested/fixture/remark",
+                "same-origin",
+                Some(cookie.as_str()),
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/cron/tasks/fixture/run",
+                "same-origin",
+                Some(cookie.as_str()),
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+        ];
+        for (method, path, site, cookie, authorization, expected) in cases {
+            let mut fields = vec![
+                ("host", "nas.local"),
+                ("origin", "https://nas.local:5666"),
+                ("sec-fetch-site", site),
+            ];
+            if let Some(cookie) = cookie {
+                fields.push(("cookie", cookie));
+            }
+            if authorization {
+                fields.push(("authorization", "Bearer unused"));
+            }
+            let (status, _, _) = send(addr, method, path, &fields).await;
+            assert_eq!(status, expected, "{method} {path} {site}");
         }
         assert!(ConfirmedOrigins::load(&state.store).list.is_empty());
     }

@@ -1,10 +1,14 @@
 use leptos::prelude::*;
 use serde::Deserialize;
+use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api::{self, Error},
     list::{DEFAULT_PAGE_SIZE, paginate},
 };
+
+const MAX_PREFLIGHT_ENTRIES: usize = 256;
+const PREFLIGHT_NAMES_PER_GROUP: usize = 12;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +40,59 @@ struct BackupEntry {
     encrypted: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestorePreflight {
+    entry_count: usize,
+    has_account: bool,
+    changes: RestoreChanges,
+}
+
+#[derive(Deserialize)]
+struct RestoreChanges {
+    added: Vec<String>,
+    replaced: Vec<String>,
+    unchanged: Vec<String>,
+    preserved: Vec<String>,
+}
+
+impl RestoreChanges {
+    fn groups(&self) -> [(&'static str, &[String]); 4] {
+        [
+            ("新增", &self.added),
+            ("替换", &self.replaced),
+            ("相同", &self.unchanged),
+            ("保留账户", &self.preserved),
+        ]
+    }
+}
+
+impl RestorePreflight {
+    fn validate(self) -> Result<Self, Error> {
+        let groups = self.changes.groups();
+        if self.entry_count == 0
+            || self.entry_count > MAX_PREFLIGHT_ENTRIES
+            || groups
+                .iter()
+                .map(|(_, entries)| entries.len())
+                .sum::<usize>()
+                != self.entry_count
+            || !groups
+                .iter()
+                .flat_map(|(_, entries)| *entries)
+                .all(|name| safe_configuration_name(name))
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
+
+struct ArchivePreflight {
+    name: String,
+    result: Option<Result<RestorePreflight, Error>>,
+}
+
 fn safe_archive_name(name: &str) -> bool {
     name.len() <= 128
         && !name.starts_with('.')
@@ -43,6 +100,36 @@ fn safe_archive_name(name: &str) -> bool {
         && !name.contains("..")
         && !name.chars().any(char::is_control)
         && (name.ends_with(".zip") || name.ends_with(".zip.enc"))
+}
+
+fn preflight_path(entry: &BackupEntry) -> Option<String> {
+    if entry.encrypted {
+        return None;
+    }
+    let timestamp = entry
+        .name
+        .strip_prefix("ferrumgate-backup-")?
+        .strip_suffix(".zip")?;
+    (timestamp.len() == 15
+        && timestamp.bytes().enumerate().all(|(index, byte)| {
+            if index == 8 {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit()
+            }
+        }))
+    .then(|| format!("api/backup/local/{}/preflight", entry.name))
+}
+
+fn safe_configuration_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    let is_alnum = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    let mut bytes = stem.bytes();
+    stem.len() <= 64
+        && bytes.next().is_some_and(is_alnum)
+        && bytes.all(|byte| is_alnum(byte) || matches!(byte, b'_' | b'-'))
 }
 
 fn read_notice(error: &Error) -> &'static str {
@@ -54,8 +141,41 @@ fn read_notice(error: &Error) -> &'static str {
     }
 }
 
+fn preflight_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(400) => "归档未通过预检。",
+        Error::Http(403) => "当前会话无预检权限，或无法读取此归档。",
+        Error::Http(404) => "归档不存在，或此实例未提供归档预检。",
+        Error::Http(409) => "备份服务繁忙，请稍后重试。",
+        Error::Http(413) => "归档超过预检大小限制。",
+        Error::Http(422) => "此归档需要解密。",
+        _ => read_notice(error),
+    }
+}
+
+fn load_preflight(
+    selection: RwSignal<Option<ArchivePreflight>>,
+    running: RwSignal<bool>,
+    name: String,
+    path: String,
+) {
+    running.set(true);
+    selection.set(Some(ArchivePreflight { name, result: None }));
+    spawn_local(async move {
+        let result = api::get::<RestorePreflight>(&path)
+            .await
+            .and_then(RestorePreflight::validate);
+        let _ = selection.try_update(|selection| {
+            if let Some(selection) = selection {
+                selection.result = Some(result);
+            }
+        });
+        let _ = running.try_set(false);
+    });
+}
+
 #[component]
-pub fn BackupView() -> impl IntoView {
+pub fn BackupView(administrator: bool) -> impl IntoView {
     let status =
         Action::new_local(|_: &()| async { api::get::<BackupStatus>("api/backup/status").await });
     let archives = Action::new_local(|_: &()| async {
@@ -64,6 +184,8 @@ pub fn BackupView() -> impl IntoView {
         Ok::<_, Error>(list)
     });
     let page = RwSignal::new(1_usize);
+    let selection = RwSignal::new(None);
+    let preflight_running = RwSignal::new(false);
     status.dispatch(());
     archives.dispatch(());
 
@@ -76,6 +198,7 @@ pub fn BackupView() -> impl IntoView {
                     on:click=move |_| {
                         if !status.pending().get_untracked() && !archives.pending().get_untracked() {
                             page.set(1);
+                            selection.set(None);
                             status.dispatch(());
                             archives.dispatch(());
                         }
@@ -101,9 +224,12 @@ pub fn BackupView() -> impl IntoView {
                     Some(Ok(list)) if list.backups.is_empty() => view! {
                         <p class="list-empty" role="status">"暂无本地归档。"</p>
                     }.into_any(),
-                    Some(Ok(list)) => archive_table(&list.backups, page).into_any(),
+                    Some(Ok(list)) => archive_table(
+                        &list.backups, page, administrator, selection, preflight_running, archives.pending(),
+                    ).into_any(),
                 })}
             </section>
+            {move || selection.with(|selection| selection.as_ref().map(preflight_panel))}
         </section>
     }
 }
@@ -140,7 +266,14 @@ fn status_details(status: &BackupStatus) -> impl IntoView + use<> {
     }
 }
 
-fn archive_table(entries: &[BackupEntry], page: RwSignal<usize>) -> impl IntoView + use<> {
+fn archive_table(
+    entries: &[BackupEntry],
+    page: RwSignal<usize>,
+    administrator: bool,
+    selection: RwSignal<Option<ArchivePreflight>>,
+    preflight_running: RwSignal<bool>,
+    archives_pending: Memo<bool>,
+) -> impl IntoView + use<> {
     let window = paginate(entries, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
     let count = window.count;
@@ -149,12 +282,28 @@ fn archive_table(entries: &[BackupEntry], page: RwSignal<usize>) -> impl IntoVie
         .rows
         .iter()
         .map(|entry| {
+            let action = administrator.then(|| {
+                preflight_path(entry).map(|path| {
+                    let name = entry.name.clone();
+                    let label = format!("预检归档 · {name}");
+                    view! {
+                        <button class="quiet" type="button" aria-label=label
+                            disabled=move || preflight_running.get() || archives_pending.get()
+                            on:click=move |_| {
+                                if !preflight_running.get_untracked() && !archives_pending.get_untracked() {
+                                    load_preflight(selection, preflight_running, name.clone(), path.clone());
+                                }
+                            }>"预检归档"</button>
+                    }
+                })
+            });
             view! {
                 <tr>
                     <th scope="row">{entry.name.clone()}</th>
                     <td>{entry.created_at.clone()}</td>
                     <td>{entry.size}</td>
                     <td>{if entry.encrypted { "已加密" } else { "未加密" }}</td>
+                    {action.map(|button| view! { <td>{button}</td> })}
                 </tr>
             }
         })
@@ -165,6 +314,7 @@ fn archive_table(entries: &[BackupEntry], page: RwSignal<usize>) -> impl IntoVie
                 <thead><tr>
                     <th scope="col">"归档名称"</th><th scope="col">"创建时间"</th>
                     <th scope="col">"大小（字节）"</th><th scope="col">"加密状态"</th>
+                    {administrator.then(|| view! { <th scope="col">"恢复预检"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -176,6 +326,56 @@ fn archive_table(entries: &[BackupEntry], page: RwSignal<usize>) -> impl IntoVie
             <button class="quiet" type="button" disabled={current >= count}
                 on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
         </div>
+    }
+}
+
+fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
+    let name = selection.name.clone();
+    let pending = selection.result.is_none();
+    let result = match &selection.result {
+        None => view! { <p class="help" role="status">"正在比较归档与当前配置…"</p> }.into_any(),
+        Some(Err(error)) => view! {
+            <p class="help" role="status">{preflight_notice(error)}</p>
+        }
+        .into_any(),
+        Some(Ok(preview)) => {
+            let entry_count = preview.entry_count;
+            let has_account = if preview.has_account { "有" } else { "无" };
+            let groups = preview
+                .changes
+                .groups()
+                .into_iter()
+                .map(|(label, entries)| {
+                    let count = entries.len();
+                    let names = entries[..count.min(PREFLIGHT_NAMES_PER_GROUP)].join("、");
+                    let more = count.saturating_sub(PREFLIGHT_NAMES_PER_GROUP);
+                    view! {
+                        <div>
+                            <dt>{label}</dt>
+                            <dd>{count}" 项"</dd>
+                            {(!names.is_empty()).then(|| view! {
+                                <dd>{names}{(more > 0).then(|| format!("，另有 {more} 项"))}</dd>
+                            })}
+                        </div>
+                    }
+                })
+                .collect_view();
+            view! {
+                <dl class="metrics">
+                    <div><dt>"归档配置条目"</dt><dd>{entry_count}</dd></div>
+                    <div><dt>"归档含账户配置"</dt><dd>{has_account}</dd></div>
+                    {groups}
+                </dl>
+            }
+            .into_any()
+        }
+    };
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="backup-preflight-heading"
+            aria-busy=if pending { "true" } else { "false" } aria-live="polite">
+            <h2 id="backup-preflight-heading">"恢复预检 · "{name}</h2>
+            {result}
+        </section>
     }
 }
 
@@ -198,5 +398,52 @@ mod tests {
         assert_eq!(list.backups[0].name, "归档.zip.enc");
         assert!(list.backups[0].encrypted);
         assert!(!safe_archive_name("x\ny.zip"));
+    }
+
+    #[test]
+    fn preflight_only_targets_listed_plain_archives_with_canonical_names() {
+        let mut entry = BackupEntry {
+            name: "ferrumgate-backup-20261201-000000.zip".into(),
+            size: 32,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            encrypted: false,
+        };
+        assert_eq!(
+            preflight_path(&entry).as_deref(),
+            Some("api/backup/local/ferrumgate-backup-20261201-000000.zip/preflight")
+        );
+        entry.encrypted = true;
+        assert!(preflight_path(&entry).is_none());
+        entry.encrypted = false;
+        for name in [
+            "ferrumgate-backup-20261201-000000.zip.enc",
+            "ferrumgate-backup-20261201-000000.zip?extra.zip",
+            "ferrumgate-backup-20261201-00%2F0.zip",
+            "ferrumgate-backup-20261201/000000.zip",
+            "归档.zip",
+        ] {
+            entry.name = name.into();
+            assert!(preflight_path(&entry).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn preflight_requires_bounded_classification_with_safe_configuration_names() {
+        let response = r#"{"entryCount":4,"hasAccount":true,"changes":{
+            "added":["new.json"],"replaced":["changed.json"],"unchanged":["same.json"],
+            "preserved":["account.json"]},"extra":"ignored"}"#;
+        let parse = |body: &str| serde_json::from_str::<RestorePreflight>(body).unwrap();
+        let preview = parse(response).validate().unwrap();
+        assert!(preview.has_account);
+        assert_eq!(preview.changes.replaced, ["changed.json"]);
+
+        for body in [
+            response.replace("new.json", "../new.json"),
+            response.replace("new.json", &format!("{}.json", "a".repeat(65))),
+            response.replace("\"entryCount\":4", "\"entryCount\":257"),
+            response.replace("\"entryCount\":4", "\"entryCount\":3"),
+        ] {
+            assert!(matches!(parse(&body).validate(), Err(Error::BadResponse)));
+        }
     }
 }

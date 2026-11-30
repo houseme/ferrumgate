@@ -1,7 +1,10 @@
 mod api;
 mod audit_view;
 mod backup_view;
+mod confirm_view;
+mod cron_view;
 mod docker_view;
+mod forward_view;
 mod list;
 mod perf_view;
 mod system_view;
@@ -18,19 +21,23 @@ enum Route {
     #[default]
     Overview,
     Web,
+    Forward,
     Performance,
     Docker,
+    Cron,
     System,
     Backup,
     Audit,
 }
 
 impl Route {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::Overview,
         Self::Web,
+        Self::Forward,
         Self::Performance,
         Self::Docker,
+        Self::Cron,
         Self::System,
         Self::Backup,
         Self::Audit,
@@ -40,8 +47,10 @@ impl Route {
         match self {
             Self::Overview => "#/overview",
             Self::Web => "#/web",
+            Self::Forward => "#/forward",
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
+            Self::Cron => "#/cron",
             Self::System => "#/system",
             Self::Backup => "#/backup",
             Self::Audit => "#/audit",
@@ -52,8 +61,10 @@ impl Route {
         match self {
             Self::Overview => "总览",
             Self::Web => "Web 服务",
+            Self::Forward => "端口转发",
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
+            Self::Cron => "计划任务",
             Self::System => "系统",
             Self::Backup => "备份",
             Self::Audit => "操作审计",
@@ -442,10 +453,12 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Audit if administrator => view! { <audit_view::AuditView/> }.into_any(),
             Route::Overview | Route::Audit => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
+            Route::Forward => view! { <forward_view::ForwardView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
-            Route::System => view! { <system_view::SystemView/> }.into_any(),
-            Route::Backup => view! { <backup_view::BackupView/> }.into_any(),
+            Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
+            Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
+            Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
         }}
     }
 }

@@ -557,7 +557,8 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
                         path: &'static str,
                         cookie: &str,
                         origin: Option<&str>,
-                        bearer: Option<&str>| {
+                        bearer: Option<&str>,
+                        if_match: Option<&str>| {
         let mut request = Request::builder()
             .method(method)
             .uri(path)
@@ -568,6 +569,9 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         }
         if let Some(bearer) = bearer {
             request = request.header(header::AUTHORIZATION, bearer);
+        }
+        if let Some(if_match) = if_match {
+            request = request.header(header::IF_MATCH, if_match);
         }
         let request = request.body(Full::new(Bytes::new()));
         async move {
@@ -659,6 +663,7 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
             cookie,
             origin,
             bearer,
+            None,
         )
         .await?;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -667,7 +672,46 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
             Some(guarded.clone())
         );
     }
-    for result in ["rolledBack", "none"] {
+    let (status, body) = confirm_http(
+        address,
+        hyper::Method::GET,
+        "/api/system/confirm",
+        &admin_cookie,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let confirmation: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(confirmation["status"], "waitRestart");
+    assert_eq!(confirmation["id"], guarded.id);
+    assert_eq!(confirmation["rollbackOrigin"], origin);
+    let version = format!("\"{}\"", guarded.id);
+    for (if_match, expected) in [
+        ("\"0000000000000000\"".to_owned(), StatusCode::CONFLICT),
+        (format!("W/{version}"), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            confirm_http(
+                address,
+                hyper::Method::POST,
+                ROLLBACK,
+                &admin_cookie,
+                Some(&origin),
+                None,
+                Some(&if_match),
+            )
+            .await?
+            .0,
+            expected
+        );
+        assert_eq!(
+            fg_config::confirm::read_state(directory.path()).as_ref(),
+            Some(&guarded)
+        );
+    }
+    for (if_match, result) in [(Some(version.as_str()), "rolledBack"), (None, "none")] {
         let (status, body) = confirm_http(
             address,
             hyper::Method::POST,
@@ -675,6 +719,7 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
             &admin_cookie,
             Some(&origin),
             None,
+            if_match,
         )
         .await?;
         assert_eq!(status, StatusCode::OK);
@@ -693,6 +738,7 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         hyper::Method::GET,
         "/api/system/settings",
         &admin_cookie,
+        None,
         None,
         None,
     )
@@ -749,6 +795,7 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
             ROLLBACK,
             &admin_cookie,
             Some(&format!("http://{next_address}")),
+            None,
             None,
         )
         .await?

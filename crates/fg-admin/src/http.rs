@@ -287,32 +287,62 @@ pub(super) fn confirmation_origin_matches(
     uri: &Uri,
     listener: std::net::SocketAddr,
 ) -> bool {
-    if !listener.ip().is_loopback() || listener.port() == 0 {
-        return false;
+    confirmation_authority(headers, uri, listener)
+        .is_some_and(|authority| confirmation_origin(headers, &authority))
+}
+
+/// The browser's cleartext origin for an otherwise eligible direct GET.
+/// Same-origin browser GETs may omit Origin.
+pub(super) fn confirmation_page_origin(
+    headers: &HeaderMap,
+    uri: &Uri,
+    listener: std::net::SocketAddr,
+) -> Option<String> {
+    let authority = confirmation_authority(headers, uri, listener)?;
+    if headers.contains_key(header::ORIGIN) && !confirmation_origin(headers, &authority) {
+        return None;
     }
-    // A browser may omit the default cleartext port from Host and Origin.
+    let canonical = authority.strip_suffix(":80").unwrap_or(&authority);
+    Some(format!("http://{canonical}"))
+}
+
+fn confirmation_authority(
+    headers: &HeaderMap,
+    uri: &Uri,
+    listener: std::net::SocketAddr,
+) -> Option<String> {
+    if !listener.ip().is_loopback() || listener.port() == 0 {
+        return None;
+    }
     let explicit = listener.to_string();
-    let default_port = explicit.strip_suffix(":80");
-    let matches_listener = |value: &str| value == explicit || default_port == Some(value);
     let host = single_header(headers, header::HOST)
         .unwrap_or_else(|| uri.authority().map(|value| value.as_str()));
-    let origin = single_header(headers, header::ORIGIN)
-        .flatten()
-        .and_then(|value| value.parse::<Uri>().ok());
-    host.is_some_and(matches_listener)
+    (host.is_some_and(|host| matches_confirmation_authority(host, &explicit))
         && uri
             .authority()
-            .is_none_or(|value| matches_listener(value.as_str()))
-        && origin.is_some_and(|origin| {
+            .is_none_or(|value| matches_confirmation_authority(value.as_str(), &explicit))
+        && single_header(headers, header::HeaderName::from_static("sec-fetch-site"))
+            .is_none_or(|site| site == Some("same-origin")))
+    .then_some(explicit)
+}
+
+fn confirmation_origin(headers: &HeaderMap, authority: &str) -> bool {
+    single_header(headers, header::ORIGIN)
+        .flatten()
+        .and_then(|value| value.parse::<Uri>().ok())
+        .is_some_and(|origin| {
             origin.scheme_str() == Some("http")
                 && origin.path() == "/"
                 && origin.query().is_none()
                 && origin
                     .authority()
-                    .is_some_and(|value| matches_listener(value.as_str()))
+                    .is_some_and(|value| matches_confirmation_authority(value.as_str(), authority))
         })
-        && single_header(headers, header::HeaderName::from_static("sec-fetch-site"))
-            .is_none_or(|site| site == Some("same-origin"))
+}
+
+fn matches_confirmation_authority(value: &str, explicit: &str) -> bool {
+    // A browser may omit the default cleartext port from Host and Origin.
+    value == explicit || explicit.strip_suffix(":80") == Some(value)
 }
 
 // The outer option distinguishes absence from a duplicate or malformed value.
@@ -366,6 +396,24 @@ mod tests {
                 "{listener} {host} {origin}"
             );
         }
+    }
+
+    #[test]
+    fn browser_status_checks_the_direct_authority_when_origin_is_omitted() {
+        let listener = "[::1]:80".parse().unwrap();
+        let path = Uri::from_static("/api/system/confirm");
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "[::1]:80".parse().unwrap());
+        assert_eq!(
+            confirmation_page_origin(&headers, &path, listener).as_deref(),
+            Some("http://[::1]")
+        );
+        assert!(!confirmation_origin_matches(&headers, &path, listener));
+        headers.insert(header::ORIGIN, "https://[::1]".parse().unwrap());
+        assert_eq!(confirmation_page_origin(&headers, &path, listener), None);
+        headers.remove(header::ORIGIN);
+        headers.append(header::HOST, "[::1]".parse().unwrap());
+        assert_eq!(confirmation_page_origin(&headers, &path, listener), None);
     }
 
     struct Drip {

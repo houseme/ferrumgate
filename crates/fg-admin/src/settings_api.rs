@@ -7,7 +7,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use fg_auth::{AccountManager, MAX_SESSION_HOURS, third_login::ThirdLoginConfig};
-use fg_config::{ConfigStore, Loaded, confirm::GuardedRollback};
+use fg_config::{
+    ConfigStore, Loaded,
+    confirm::{GuardedRollback, valid_guarded_id},
+};
 use fg_core::{
     registry::{CATALOG, Registry},
     settings::{Effect, Settings, ThirdLoginSettings},
@@ -21,7 +24,7 @@ use crate::{
     ApiError, ApiRouter, RouteModels, SECRET_MASK,
     access::listener::TcpAcceptedAt,
     confirm::{CONFIRM_HEADER, forwarded_request, writable_session},
-    http::{JsonBody, confirmation_origin_matches, invalid_json, run_blocking},
+    http::{JsonBody, confirmation_origin_matches, invalid_json, run_blocking, single_header},
     item_json, keep_secret,
     login::{COOKIE_NAME, cookie},
 };
@@ -183,10 +186,13 @@ impl SettingsState {
                 .is_some_and(|session| writable_session(accounts, session))
     }
 
-    fn rollback_guarded_settings(&self) -> Result<Json<serde_json::Value>, ApiError> {
+    fn rollback_guarded_settings(
+        &self,
+        expected_id: Option<&str>,
+    ) -> Result<Json<serde_json::Value>, ApiError> {
         let outcome = self
             .store
-            .rollback_settings_wait_restart(|original| {
+            .rollback_settings_wait_restart(expected_id, |original| {
                 // A guarded save changes only disabledModules. Preserve all
                 // other live settings, including in-memory migration defaults.
                 let mut restored: Settings = match original {
@@ -489,7 +495,21 @@ impl ApiRouter {
                                 "direct administrator session required for save cancellation",
                             ));
                         }
-                        rollback.rollback_guarded_settings()
+                        let expected_id = single_header(&headers, header::IF_MATCH)
+                            .map(|header| {
+                                header
+                                    .and_then(|tag| tag.strip_prefix('"'))
+                                    .and_then(|tag| tag.strip_suffix('"'))
+                                    .filter(|id| valid_guarded_id(id))
+                                    .ok_or_else(|| {
+                                        ApiError::new(
+                                            StatusCode::BAD_REQUEST,
+                                            "invalid save cancellation version",
+                                        )
+                                    })
+                            })
+                            .transpose()?;
+                        rollback.rollback_guarded_settings(expected_id)
                     },
                 )
                 .await?
