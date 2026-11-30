@@ -507,6 +507,10 @@ impl ManagementService {
             process_start,
         } = self;
         let started = settings.snapshot();
+        #[cfg(feature = "mod-webdav")]
+        if shared_config_dir && let Some(certificates) = ready.directory_certificates {
+            modules.attach_webdav_tls(move |name| certificates.select(name));
+        }
         let updates = settings.subscribe();
         let directory = settings.directory().to_owned();
         let audit = AuditLog::open(&directory).context("open the audit log")?;

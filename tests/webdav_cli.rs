@@ -4,6 +4,7 @@ use std::{
     net::SocketAddr,
     path::Path,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -13,6 +14,8 @@ use fg_config::ConfigStore;
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
+use rcgen::{CertificateParams, KeyPair};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
@@ -21,6 +24,7 @@ use tokio::{
     process::{Child, Command},
     time::timeout,
 };
+use tokio_rustls::TlsConnector;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -131,6 +135,159 @@ async fn wait_for_listener(admin: SocketAddr, target: SocketAddr, bearer: &str) 
         }
     })
     .await?
+}
+
+#[tokio::test]
+async fn webdav_directory_tls_uses_live_gateway_sni_certificates() -> Result<()> {
+    const NAME: &str = "webdav.fixture.test";
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let store = ConfigStore::open(&directory)?;
+    std::fs::write(temporary.path().join("visible.txt"), "fixture TLS file")?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let address = reserved.local_addr()?;
+    store.save(
+        "webdav",
+        &json!({
+            "enable": true, "tls": true, "port": address.port(),
+            "users": [{"name": "shared", "root": temporary.path(), "readOnly": true,
+                "password": bcrypt::hash("Fixture-WebDAV-credential", 4)?}]
+        }),
+    )?;
+    let key = KeyPair::generate()?;
+    let certificate =
+        CertificateParams::new(vec![NAME.into(), "127.0.0.1".into()])?.self_signed(&key)?;
+    let publish = |certificate: &rcgen::Certificate, key: &KeyPair| -> Result<()> {
+        store.save(
+            "ssl",
+            &json!({"settings": {"enable": false}, "certs":[{
+            "key": "fixture", "remark": "fixture", "source": "upload", "enable": true,
+                "certPem": certificate.pem(), "keyPem": key.serialize_pem()
+            }]}),
+        )?;
+        Ok(())
+    };
+    publish(&certificate, &key)?;
+    let next_key = KeyPair::generate()?;
+    let next_cert = CertificateParams::new(vec![NAME.into()])?.self_signed(&next_key)?;
+    let tokens = TokenManager::open(store.clone(), ["webdav".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "webdav-tls-checker".into(),
+            scopes: vec!["webdav:read".into(), "webdav:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+    drop(reserved);
+    let (mut fgate, admin) = start(&directory).await?;
+    let bearer = format!("Bearer {token}");
+    wait_for_listener(admin, address, &bearer).await?;
+
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.der().clone())?;
+    roots.add(next_cert.der().clone())?;
+    let mut client = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client.resumption = rustls::client::Resumption::disabled();
+    let connector = TlsConnector::from(Arc::new(client));
+    let connect = async |name: &'static str| -> Result<_> {
+        timeout(DEADLINE, async {
+            let socket = TcpStream::connect(address).await?;
+            Ok(connector
+                .connect(ServerName::try_from(name)?, socket)
+                .await?)
+        })
+        .await?
+    };
+    assert!(
+        call(address, Method::GET, "/visible.txt", None)
+            .await
+            .is_err()
+    );
+    assert!(connect("127.0.0.1").await.is_err());
+    assert!(connect("unknown.fixture.test").await.is_err());
+
+    let credentials = "Basic c2hhcmVkOkZpeHR1cmUtV2ViREFWLWNyZWRlbnRpYWw=";
+    for (authorization, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(credentials), StatusCode::OK),
+    ] {
+        let stream = connect(NAME).await?;
+        assert_eq!(
+            stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first()),
+            Some(certificate.der())
+        );
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        let mut request = Request::get("/visible.txt")
+            .header(header::HOST, NAME)
+            .header(header::CONNECTION, "close");
+        if let Some(value) = authorization {
+            request = request.header(header::AUTHORIZATION, value);
+        }
+        let response = timeout(
+            DEADLINE,
+            sender.send_request(request.body(Full::new(Bytes::new()))?),
+        )
+        .await??;
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(
+                response.into_body().collect().await?.to_bytes(),
+                "fixture TLS file"
+            );
+        }
+    }
+    let (status, _, body) = request(
+        admin,
+        Method::POST,
+        "/api/webdav/settings/check",
+        Some(&bearer),
+        Some(&json!({"tls":true,"port":address.port(),"serverName":NAME})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"valid":true,"issues":[]})
+    );
+
+    publish(&next_cert, &next_key)?;
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &fgate.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, async {
+        loop {
+            let stream = connect(NAME).await?;
+            if stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                == Some(next_cert.der())
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    stop(&mut fgate).await
 }
 
 #[tokio::test]

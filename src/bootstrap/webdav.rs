@@ -33,7 +33,7 @@ pub(super) fn prepare(
     {
         return Ok(None);
     }
-    Module::configured(store, events)
+    Module::configured_for_gateway(store, events)
 }
 
 pub(super) fn prepare_fileusers(
@@ -69,6 +69,7 @@ pub(super) fn mount(
 fn mount_webdav(router: ApiRouter, module: &Module, workers: Arc<Semaphore>) -> ApiRouter {
     let settings = module.routes_state();
     let status = settings.clone();
+    let runtime = module.runtime();
     router
         .route(Method::GET, SETTINGS_PATH, "Get masked WebDAV settings", {
             let state = settings.clone();
@@ -105,8 +106,13 @@ fn mount_webdav(router: ApiRouter, module: &Module, workers: Arc<Semaphore>) -> 
             Method::POST,
             "/api/webdav/settings/check",
             "Preview managed WebDAV listener metadata",
-            |ApiJson(proposal): ApiJson<fg_webdav::validate::ListenerProposal>| async move {
-                Json(fg_webdav::validate::preview_managed_listener(&proposal))
+            move |ApiJson(proposal): ApiJson<fg_webdav::validate::ListenerProposal>| async move {
+                Json(
+                    fg_webdav::validate::preview_managed_listener_with_certificate(
+                        &proposal,
+                        |name| runtime.covers_server_name(name),
+                    ),
+                )
             },
         )
         .route(

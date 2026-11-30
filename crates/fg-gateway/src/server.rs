@@ -66,6 +66,31 @@ pub struct ManagementReady {
     pub enabled: Enabled,
     pub drain: watch::Receiver<bool>,
     pub web_observations: Option<WebObservations>,
+    pub directory_certificates: Option<DirectoryCertificates>,
+}
+
+/// DNS certificate lookup in the current directory configuration generation.
+pub struct DirectoryCertificates(Arc<ArcSwap<Generation>>);
+
+impl DirectoryCertificates {
+    pub fn select(&self, name: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        use crate::certs::provider::CertificateSource as _;
+
+        let now = std::time::SystemTime::now();
+        self.0
+            .load()
+            .certs
+            .provider()
+            .select(Some(name), None)
+            .filter(|certificate| {
+                certificate
+                    .info
+                    .not_before
+                    .is_some_and(|start| start <= now)
+                    && certificate.not_after.is_some_and(|end| now < end)
+            })
+            .map(|certificate| certificate.tls.clone())
+    }
 }
 
 /// Read access to opt-in site statistics for the currently serving generation.
@@ -150,6 +175,7 @@ pub async fn serve_management_only(ready: oneshot::Sender<ManagementReady>) -> R
             enabled: REGISTRY.resolve_enabled(&disabled, false),
             drain: drain_rx,
             web_observations: None,
+            directory_certificates: None,
         })
         .is_err()
     {
@@ -193,7 +219,8 @@ async fn serve_gateway(
     let managed = Arc::new(Managed::default());
     // WP-39: the path is either the legacy TOML file or the new
     // configuration directory (ferrumgate.json + webservice.json + …).
-    let config = if path.is_dir() {
+    let directory_config = path.is_dir();
+    let config = if directory_config {
         crate::dir_config::load(&path, managed.clone(), None).await?
     } else {
         config::load(&path, managed.clone()).await?
@@ -311,12 +338,15 @@ async fn serve_gateway(
         start(l4, drain_rx, &mut modules);
     }
     if let Some(ready) = ready {
+        let directory_certificates = (directory_config && enabled.contains(Certificates::ID))
+            .then(|| DirectoryCertificates(state.clone()));
         let _ = ready.send(ManagementReady {
             registry: REGISTRY,
             enabled,
             drain: management_drain,
             web_observations: (http_addr.is_some() && state.load().proxy.observations().is_some())
                 .then(|| WebObservations(state.clone())),
+            directory_certificates,
         });
     }
 

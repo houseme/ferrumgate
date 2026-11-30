@@ -20,8 +20,8 @@ pub struct Problem {
     pub reason: String,
 }
 
-/// Listener metadata for a readiness preview. The reference name is only
-/// checked for syntax; it is never used to locate certificate files.
+/// Listener metadata for a readiness preview. The reference name is never
+/// used to locate certificate files.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListenerProposal {
@@ -62,8 +62,12 @@ impl ListenerIssue {
     }
 }
 
-fn managed_transport_issues(settings: &Settings) -> impl Iterator<Item = ListenerIssue> {
-    let tls = (settings.enable && settings.tls).then_some(ListenerIssue::TlsProviderUnavailable);
+fn managed_transport_issues(
+    settings: &Settings,
+    has_certificate_source: bool,
+) -> impl Iterator<Item = ListenerIssue> {
+    let tls = (settings.enable && settings.tls && !has_certificate_source)
+        .then_some(ListenerIssue::TlsProviderUnavailable);
     let address = (settings.enable
         && !settings
             .managed_listen_ip()
@@ -75,6 +79,14 @@ fn managed_transport_issues(settings: &Settings) -> impl Iterator<Item = Listene
 /// Reports metadata blockers for an enabled managed listener. This check
 /// never binds, loads certificates, or validates account directories.
 pub fn preview_managed_listener(proposal: &ListenerProposal) -> ListenerPreview {
+    preview_managed_listener_with_certificate(proposal, |_| false)
+}
+
+/// Checks the proposal against an already-loaded DNS certificate index.
+pub fn preview_managed_listener_with_certificate(
+    proposal: &ListenerProposal,
+    has_certificate: impl FnOnce(&str) -> bool,
+) -> ListenerPreview {
     let settings = Settings {
         enable: true,
         listen_ip: proposal.listen_ip,
@@ -82,16 +94,27 @@ pub fn preview_managed_listener(proposal: &ListenerProposal) -> ListenerPreview 
         tls: proposal.tls,
         ..Settings::default()
     };
-    let mut issues: Vec<_> = managed_transport_issues(&settings).collect();
+    let valid_name = |name: &str| {
+        name.len() <= 253
+            && matches!(
+                rustls::pki_types::ServerName::try_from(name),
+                Ok(rustls::pki_types::ServerName::DnsName(_))
+            )
+    };
+    let certificate_available = settings.tls
+        && proposal
+            .server_name
+            .as_deref()
+            .filter(|name| valid_name(name))
+            .is_some_and(has_certificate);
+    let mut issues: Vec<_> = managed_transport_issues(&settings, certificate_available).collect();
     if settings.port == 0 {
         issues.push(ListenerIssue::InvalidPort);
     }
     if let Some(name) = &proposal.server_name {
         if !settings.tls {
             issues.push(ListenerIssue::ServerNameRequiresTls);
-        } else if name.len() > 253
-            || rustls::pki_types::ServerName::try_from(name.as_str()).is_err()
-        {
+        } else if !valid_name(name) {
             issues.push(ListenerIssue::InvalidServerName);
         }
     }
@@ -102,8 +125,12 @@ pub fn preview_managed_listener(proposal: &ListenerProposal) -> ListenerPreview 
 }
 
 /// Checks the directory-mode runtime contract without binding a listener.
-pub fn validate_managed_settings(settings: &Settings, users: &FileUsersStore) -> Result<()> {
-    if let Some(issue) = managed_transport_issues(settings).next() {
+pub fn validate_managed_settings(
+    settings: &Settings,
+    users: &FileUsersStore,
+    has_certificate_source: bool,
+) -> Result<()> {
+    if let Some(issue) = managed_transport_issues(settings, has_certificate_source).next() {
         anyhow::bail!(issue.message());
     }
     let problems = validate_settings(settings, users.usable_user_count(), true);

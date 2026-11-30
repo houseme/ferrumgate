@@ -158,6 +158,16 @@ pub(super) struct ManagementModules {
 }
 
 impl ManagementModules {
+    #[cfg(feature = "mod-webdav")]
+    pub(super) fn attach_webdav_tls(
+        &self,
+        lookup: impl Fn(&str) -> Option<Arc<rustls::sign::CertifiedKey>> + Send + Sync + 'static,
+    ) {
+        if let Some(module) = &self.webdav {
+            module.runtime().set_directory_certificate_lookup(lookup);
+        }
+    }
+
     pub(super) fn prepare(
         store: &Arc<ConfigStore>,
         settings: &SettingsState,

@@ -7,7 +7,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -28,7 +28,10 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rustls::server::ResolvesServerCert;
+use rustls::{
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+};
 use serde::Serialize;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -110,12 +113,31 @@ struct BindKey {
     tls: bool,
 }
 
+type CertificateLookup = Arc<dyn Fn(&str) -> Option<Arc<CertifiedKey>> + Send + Sync>;
+
+struct DirectoryResolver(CertificateLookup);
+
+impl std::fmt::Debug for DirectoryResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DirectoryResolver")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResolvesServerCert for DirectoryResolver {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        (self.0)(hello.server_name()?)
+    }
+}
+
 /// Manages the live WebDAV TCP/TLS listener and hot-reloadable configuration.
 pub struct WebDavRuntime {
     snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
     handler: Arc<WebDavHandler>,
     timeouts: RuntimeTimeouts,
     certs: Option<Arc<dyn ResolvesServerCert>>,
+    directory_certs: OnceLock<CertificateLookup>,
     open_ports: Option<Arc<OpenPorts>>,
     active_conns: Arc<AtomicUsize>,
     listener: AsyncMutex<Option<ActiveListener>>,
@@ -145,6 +167,7 @@ impl WebDavRuntime {
             handler,
             timeouts,
             certs,
+            directory_certs: OnceLock::new(),
             open_ports,
             active_conns: Arc::new(AtomicUsize::new(0)),
             listener: AsyncMutex::new(None),
@@ -152,6 +175,25 @@ impl WebDavRuntime {
             bound_addr: Mutex::new(None),
             running: AtomicBool::new(false),
         })
+    }
+
+    /// Supplies the directory certificate lookup after the gateway is ready.
+    pub fn set_directory_certificate_lookup(
+        &self,
+        lookup: impl Fn(&str) -> Option<Arc<CertifiedKey>> + Send + Sync + 'static,
+    ) {
+        self.directory_certs.get_or_init(|| Arc::new(lookup));
+    }
+
+    pub(crate) fn has_certificate_source(&self) -> bool {
+        self.certs.is_some() || self.directory_certs.get().is_some()
+    }
+
+    /// Reports whether a managed DNS name has a certificate in the current gateway generation.
+    pub fn covers_server_name(&self, name: &str) -> bool {
+        self.directory_certs
+            .get()
+            .is_some_and(|lookup| lookup(name).is_some())
     }
 
     /// Returns the currently bound socket address if listening.
@@ -231,7 +273,12 @@ impl WebDavRuntime {
 
     async fn start_locked(&self, guard: &mut Option<ActiveListener>, key: BindKey) -> Result<()> {
         let tls_acceptor = if key.tls {
-            match build_tls_acceptor(self.certs.clone()) {
+            let resolver = self.certs.clone().or_else(|| {
+                self.directory_certs.get().map(|lookup| {
+                    Arc::new(DirectoryResolver(lookup.clone())) as Arc<dyn ResolvesServerCert>
+                })
+            });
+            match build_tls_acceptor(resolver, self.certs.is_none()) {
                 Ok(acc) => Some(acc),
                 Err(err) => {
                     *self.last_error.lock().expect("last_error lock poisoned") =
@@ -311,7 +358,10 @@ impl WebDavRuntime {
     }
 }
 
-fn build_tls_acceptor(certs: Option<Arc<dyn ResolvesServerCert>>) -> Result<TlsAcceptor> {
+fn build_tls_acceptor(
+    certs: Option<Arc<dyn ResolvesServerCert>>,
+    require_fresh_certificate: bool,
+) -> Result<TlsAcceptor> {
     let resolver =
         certs.ok_or_else(|| anyhow!("TLS enabled but no certificate provider configured"))?;
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -321,6 +371,12 @@ fn build_tls_acceptor(certs: Option<Arc<dyn ResolvesServerCert>>) -> Result<TlsA
     .context("configure rustls protocol versions")?
     .with_no_client_auth()
     .with_cert_resolver(resolver);
+    if require_fresh_certificate {
+        // Check the live SNI lookup on each handshake, even after a certificate
+        // was removed while this listener remained running.
+        cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        cfg.send_tls13_tickets = 0;
+    }
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(cfg)))
 }

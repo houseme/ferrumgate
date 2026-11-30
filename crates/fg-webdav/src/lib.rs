@@ -70,6 +70,23 @@ impl Module {
     /// Prepares the directory-mode WebDAV listener when its config file exists.
     /// Direct HTTP Basic authentication is restricted to loopback service.
     pub fn configured(store: Arc<ConfigStore>, events: EventBus) -> Result<Option<Self>> {
+        Self::configured_directory(store, events, false)
+    }
+
+    /// Prepares a loopback listener whose DNS certificate lookup is supplied after
+    /// gateway startup. An enabled TLS listener cannot start without that lookup.
+    pub fn configured_for_gateway(
+        store: Arc<ConfigStore>,
+        events: EventBus,
+    ) -> Result<Option<Self>> {
+        Self::configured_directory(store, events, true)
+    }
+
+    fn configured_directory(
+        store: Arc<ConfigStore>,
+        events: EventBus,
+        expects_certificate_source: bool,
+    ) -> Result<Option<Self>> {
         let Loaded::Found(mut settings) = store.load::<Settings>(CONFIG_NAME)? else {
             return Ok(None);
         };
@@ -81,7 +98,7 @@ impl Module {
             Arc::new(SystemTime::now),
         )
         .unwrap_or_else(|error| error.store);
-        validate::validate_managed_settings(&settings, &users)?;
+        validate::validate_managed_settings(&settings, &users, expects_certificate_source)?;
         settings.listen_ip = settings.managed_listen_ip();
         Ok(Some(Self::from_config(store, Deps::new(users), settings)))
     }

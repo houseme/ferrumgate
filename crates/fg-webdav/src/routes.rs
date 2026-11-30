@@ -33,11 +33,16 @@ pub struct RoutesState {
 impl RoutesState {
     /// Checks the desired settings against the shared users available on restart.
     pub fn validate_staged_settings(&self, settings: &Settings) -> anyhow::Result<()> {
+        let has_certificate_source = self.runtime.has_certificate_source();
         if settings.shared_users {
             let users = FileUsersStore::open(self.store.clone());
-            validate::validate_managed_settings(settings, &users)
+            validate::validate_managed_settings(settings, &users, has_certificate_source)
         } else {
-            validate::validate_managed_settings(settings, &self.shared_users)
+            validate::validate_managed_settings(
+                settings,
+                &self.shared_users,
+                has_certificate_source,
+            )
         }
     }
 }
