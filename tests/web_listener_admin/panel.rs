@@ -323,6 +323,7 @@ async fn panel_inventory_hides_destinations_and_activation_preserves_references(
 #[tokio::test]
 async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() -> Result<()> {
     const PANELS: &str = "/api/webservice/panels";
+    const DRAFT_LINKS: &str = "/api/webservice/panels/draft/links";
     const HOST: &str = "draft.test";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
@@ -339,7 +340,9 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
                            "sites":[{"key":"site","domains":[HOST],"siteType":"panel","panel":"draft"}]}],
             "panels":[{"key":"saved","name":"Saved","group":"Original","links":[
                 {"name":"Private","url":"https://private.invalid/?token=panel-fixture","authOnly":true}
-            ]},{"key":"second","name":"Second","enable":false}]
+            ]},{"key":"second","name":"Second","enable":false,"links":[
+                {"name":"Restricted","url":"https://restricted.invalid/","authOnly":true}
+            ]}]
         }),
     )?;
     let initial = store
@@ -362,6 +365,10 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     .await?;
     assert_eq!(
         manifest["paths"][PANELS]["post"]["x-required-scope"],
+        "webservice:write"
+    );
+    assert_eq!(
+        manifest["paths"]["/api/webservice/panels/{key}/links"]["put"]["x-required-scope"],
         "webservice:write"
     );
 
@@ -455,8 +462,8 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     }
     let versions = store.versions("webservice")?;
     assert_eq!(store.read_version("webservice", &versions[0].id)?, initial);
-    let saved: fg_gateway::web::FileConfig =
-        serde_json::from_slice(&store.load_raw("webservice")?.context("saved draft")?)?;
+    let draft = store.load_raw("webservice")?.context("saved draft")?;
+    let saved: fg_gateway::web::FileConfig = serde_json::from_slice(&draft)?;
     assert_eq!(saved.settings, original.settings);
     assert_eq!(saved.listeners, original.listeners);
     assert_eq!(&saved.panels[..2], &original.panels);
@@ -467,6 +474,108 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     assert_eq!(panels[2], summary);
     assert!(!panels.to_string().contains(".invalid"));
     assert!(!panels.to_string().contains("panel-fixture"));
+
+    let replacement = json!({"links":[
+        {"name":"  Guide  ","url":"  https://guide.invalid/intro  "},
+        {"name":"Help","url":"http://help.invalid/"}
+    ]});
+    for (target, auth, body, expected) in [
+        (
+            DRAFT_LINKS,
+            None,
+            replacement.clone(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            DRAFT_LINKS,
+            Some(read.as_str()),
+            replacement.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/webservice/panels/missing/links",
+            Some(write.as_str()),
+            replacement.clone(),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/webservice/panels/saved/links",
+            Some(write.as_str()),
+            replacement.clone(),
+            StatusCode::CONFLICT,
+        ),
+        (
+            "/api/webservice/panels/second/links",
+            Some(write.as_str()),
+            replacement.clone(),
+            StatusCode::CONFLICT,
+        ),
+        (
+            DRAFT_LINKS,
+            Some(write.as_str()),
+            json!({"links":[],"name":"Changed"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            DRAFT_LINKS,
+            Some(write.as_str()),
+            json!({"links":[{"name":"Guide","url":"https://guide.invalid/?secret=panel-fixture"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            DRAFT_LINKS,
+            Some(write.as_str()),
+            json!({"links":[{"name":"Guide","url":"https://guide.invalid/","authOnly":true}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            DRAFT_LINKS,
+            Some(write.as_str()),
+            json!({"links":vec![json!({"name":"Guide","url":"https://guide.invalid/"}); 501]}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let mut request_client = http_client(connect(address).await?).await?;
+        let (status, activation, response) =
+            api(&mut request_client, Method::PUT, target, auth, body).await?;
+        assert_eq!(status, expected, "{target}: {response}");
+        assert!(!activation);
+        assert!(!response.to_string().contains("panel-fixture"));
+    }
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(draft.as_slice())
+    );
+    assert_eq!(store.versions("webservice")?.len(), 1);
+
+    for activation in [true, false] {
+        let (status, activated, body) = api(
+            &mut admin,
+            Method::PUT,
+            DRAFT_LINKS,
+            Some(&write),
+            replacement.clone(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(activated, activation);
+        assert_eq!(body, summary);
+        assert_eq!(store.versions("webservice")?.len(), 2);
+    }
+    let versions = store.versions("webservice")?;
+    let archived = versions
+        .iter()
+        .map(|version| store.read_version("webservice", &version.id))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(archived.contains(&draft));
+    let mut expected = saved;
+    expected.panels[2].links = serde_json::from_value(json!([
+        {"name":"Guide","url":"https://guide.invalid/intro"},
+        {"name":"Help","url":"http://help.invalid/"}
+    ]))?;
+    let edited: fg_gateway::web::FileConfig =
+        serde_json::from_slice(&store.load_raw("webservice")?.context("edited draft")?)?;
+    assert_eq!(edited, expected);
 
     reload_panel(&pid, &mut lines).await?;
     assert_eq!(get(&mut web, HOST, "/").await?.0, 503);
@@ -483,8 +592,16 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     reload_panel(&pid, &mut lines).await?;
     let (status, page) = get(&mut web, HOST, "/").await?;
     assert_eq!(status, 200);
-    assert!(std::str::from_utf8(&page)?.contains("https://docs.invalid/guides"));
-    assert!(!std::str::from_utf8(&page)?.contains("panel-fixture"));
+    let html = std::str::from_utf8(&page)?;
+    let first = html
+        .find("https://guide.invalid/intro")
+        .context("first edited link")?;
+    let second = html
+        .find("http://help.invalid/")
+        .context("second edited link")?;
+    assert!(first < second);
+    assert!(!html.contains("https://docs.invalid/guides"));
+    assert!(!html.contains("panel-fixture"));
 
     let (status, activation, generated) = api(
         &mut admin,

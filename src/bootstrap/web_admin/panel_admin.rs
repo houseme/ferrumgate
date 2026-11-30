@@ -56,14 +56,20 @@ struct PanelCreate {
     #[serde(default)]
     remark: String,
     #[serde(default)]
-    links: Vec<PanelCreateLink>,
+    links: Vec<PlainLink>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PanelCreateLink {
+struct PlainLink {
     name: String,
     url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanelLinks {
+    links: Vec<PlainLink>,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +83,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let list = state.clone();
     let create = state.clone();
     let metadata = state.clone();
+    let links = state.clone();
     let order = state.clone();
     router
         .route(
@@ -121,6 +128,16 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
         )
         .route(
             Method::PUT,
+            "/api/webservice/panels/{key}/links",
+            "Replace plain links on a disabled navigation panel",
+            move |Path(key): Path<String>, ApiJson(PanelLinks { links: replacement })| {
+                edit_config(links, move |file| {
+                    replace_plain_links(file, &key, replacement)
+                })
+            },
+        )
+        .route(
+            Method::PUT,
             "/api/webservice/panels/{key}/enable",
             "Enable or disable a navigation panel",
             move |Path(key): Path<String>, ApiJson(Enable { enable }): ApiJson<Enable>| {
@@ -141,38 +158,15 @@ fn create_panel(
     } else {
         new_key(&file.panels)?
     };
-    if request.links.len() > MAX_LINKS_PER_PANEL {
-        return Err(Failure::Api(
-            StatusCode::BAD_REQUEST,
-            "too many panel links",
-        ));
-    }
-    let links = request
-        .links
-        .into_iter()
-        .map(|link| {
-            if !is_plain_link_url(link.url.trim()) {
-                return Err(Failure::Api(
-                    StatusCode::BAD_REQUEST,
-                    "panel links require an absolute HTTP or HTTPS URL without credentials, queries or fragments",
-                ));
-            }
-            Ok(PanelLink {
-                name: link.name,
-                url: link.url,
-                ..PanelLink::default()
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    let panel = normalize_panel(Panel {
+    let mut panel = normalize_panel(Panel {
         key,
         name: request.name,
         group: request.group,
         remark: request.remark,
-        links,
         enable: false,
         ..Panel::default()
     });
+    panel.links = plain_links(request.links)?;
 
     let mut matches = file.panels.iter().filter(|saved| saved.key == panel.key);
     if let Some(saved) = matches.next() {
@@ -192,6 +186,69 @@ fn create_panel(
     let summary = Summary::from(&panel);
     file.panels.push(panel);
     Ok((Json(summary), ConfigChange::Runtime))
+}
+
+fn replace_plain_links(
+    file: &mut FileConfig,
+    key: &str,
+    inputs: Vec<PlainLink>,
+) -> Result<(Json<Summary>, ConfigChange), Failure> {
+    let panel = panel_by_key_mut(file, key)?;
+    if panel.enable {
+        return Err(Failure::Api(
+            StatusCode::CONFLICT,
+            "disable the panel before replacing its links",
+        ));
+    }
+    if !panel.groups.is_empty()
+        || panel.links.iter().any(|link| {
+            !is_plain_link_url(&link.url)
+                || *link
+                    != (PanelLink {
+                        name: link.name.clone(),
+                        url: link.url.clone(),
+                        ..PanelLink::default()
+                    })
+        })
+    {
+        return Err(Failure::Api(
+            StatusCode::CONFLICT,
+            "panel contains links outside the plain draft format",
+        ));
+    }
+    let links = plain_links(inputs)?;
+    let summary = Json(Summary::from(&*panel));
+    if panel.links == links {
+        return Ok((summary, ConfigChange::Unchanged));
+    }
+    panel.links = links;
+    Ok((summary, ConfigChange::Runtime))
+}
+
+fn plain_links(inputs: Vec<PlainLink>) -> Result<Vec<PanelLink>, Failure> {
+    if inputs.len() > MAX_LINKS_PER_PANEL {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "too many panel links",
+        ));
+    }
+    inputs
+        .into_iter()
+        .map(|link| {
+            let url = link.url.trim();
+            if !is_plain_link_url(url) {
+                return Err(Failure::Api(
+                    StatusCode::BAD_REQUEST,
+                    "panel links require an absolute HTTP or HTTPS URL without credentials, queries or fragments",
+                ));
+            }
+            Ok(PanelLink {
+                name: link.name.trim().to_owned(),
+                url: url.to_owned(),
+                ..PanelLink::default()
+            })
+        })
+        .collect()
 }
 
 fn is_plain_link_url(url: &str) -> bool {

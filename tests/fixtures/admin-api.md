@@ -49,6 +49,7 @@
 | GET | `/api/webservice/panels/icons` | List built-in navigation panel icons | webservice:read |
 | PUT | `/api/webservice/panels-order` | Reorder navigation panels | webservice:write |
 | PUT | `/api/webservice/panels/{key}` | Update a navigation panel name or remark | webservice:write |
+| PUT | `/api/webservice/panels/{key}/links` | Replace plain links on a disabled navigation panel | webservice:write |
 | PUT | `/api/webservice/panels/{key}/enable` | Enable or disable a navigation panel | webservice:write |
 | POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
 | GET | `/api/webservice/listeners` | List configured Web listeners | webservice:read |
