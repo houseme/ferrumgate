@@ -13,6 +13,20 @@ use serde_json::json;
 
 const SETTINGS_PATH: &str = "/api/backup/settings";
 
+#[cfg(unix)]
+const PREFLIGHT_PATH: &str = "/api/backup/local/{name}/preflight";
+
+#[cfg(unix)]
+const RETENTION_PATH: &str = "/api/backup/retention-preview";
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EncryptedPreflight {
+    #[serde(default)]
+    password: String,
+}
+
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
     settings: &SettingsState,
@@ -35,6 +49,63 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
     #[cfg(unix)]
     let router = {
         let manager = module.manager();
+        let preview = manager.clone();
+        let propose = manager.clone();
+        let router = router
+            .route(
+                Method::GET,
+                RETENTION_PATH,
+                "Preview local backup retention",
+                move || async move {
+                    preview
+                        .local_retention_preview()
+                        .await
+                        .map(Json)
+                        .map_err(retention_error)
+                },
+            )
+            .upload_route(
+                Method::POST,
+                RETENTION_PATH,
+                "Preview proposed local backup retention without saving it",
+                1024,
+                move |ApiJson(policy): ApiJson<fg_backup::RetentionPolicy>| async move {
+                    propose
+                        .proposed_local_retention_preview(policy)
+                        .await
+                        .map(Json)
+                        .map_err(retention_error)
+                },
+            );
+        let preflight = manager.clone();
+        let encrypted_preflight = manager.clone();
+        let router = router
+            .route(
+                Method::GET,
+                PREFLIGHT_PATH,
+                "Check a local backup archive without restoring it",
+                move |axum::extract::Path(name): axum::extract::Path<String>| async move {
+                    preflight
+                        .local_restore_preflight(name)
+                        .await
+                        .map(Json)
+                        .map_err(preflight_error)
+                },
+            )
+            .upload_route(
+                Method::POST,
+                PREFLIGHT_PATH,
+                "Check an encrypted local backup without restoring it",
+                4 * 1024,
+                move |axum::extract::Path(name): axum::extract::Path<String>,
+                      ApiJson(body): ApiJson<EncryptedPreflight>| async move {
+                    encrypted_preflight
+                        .local_encrypted_restore_preflight(name, body.password)
+                        .await
+                        .map(Json)
+                        .map_err(preflight_error)
+                },
+            );
         router.stream_route(
             Method::GET,
             "/api/backup/local/{name}",
@@ -124,6 +195,43 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             "Create a local configuration backup",
             move || async move { run.run_backup_now().await.map(Json).map_err(api_error) },
         )
+}
+
+#[cfg(unix)]
+fn retention_error(error: ManagerError) -> ApiError {
+    match error {
+        ManagerError::BadRequest(_) => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "backup directory exceeds scan limit",
+        ),
+        ManagerError::Forbidden(_) | ManagerError::NotFound(_) => {
+            ApiError::new(StatusCode::FORBIDDEN, "backup directory not accessible")
+        }
+        error @ ManagerError::Validation(_) => settings_error(error),
+        other => api_error(other),
+    }
+}
+
+#[cfg(unix)]
+fn preflight_error(error: ManagerError) -> ApiError {
+    use fg_backup::RestoreError;
+
+    let (status, message) = match error {
+        ManagerError::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid backup archive request"),
+        ManagerError::NotFound(_) => (StatusCode::NOT_FOUND, "backup not found"),
+        ManagerError::Forbidden(_) => (StatusCode::FORBIDDEN, "backup not accessible"),
+        ManagerError::Restore(RestoreError::PayloadTooLarge { .. }) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "backup exceeds preflight size limit",
+        ),
+        ManagerError::Restore(RestoreError::PasswordRequired) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "encrypted backup preflight requires decryption",
+        ),
+        ManagerError::Restore(_) => (StatusCode::BAD_REQUEST, "invalid backup archive"),
+        other => return api_error(other),
+    };
+    ApiError::new(status, message)
 }
 
 fn settings_error(error: ManagerError) -> ApiError {

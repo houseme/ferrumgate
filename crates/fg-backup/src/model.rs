@@ -167,6 +167,17 @@ pub struct BackupEntry {
     pub target: BackupTarget,
 }
 
+/// Names that the active local retention policy would prune from the current directory.
+#[cfg(unix)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionPreview {
+    pub evaluated_at: String,
+    pub keep_count: u32,
+    pub keep_days: u32,
+    pub candidates: Vec<String>,
+}
+
 /// Options controlling how a backup archive is restored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

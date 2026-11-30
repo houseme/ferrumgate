@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::Path,
     pin::Pin,
@@ -9,7 +9,7 @@ use std::{
 };
 
 use rustix::{
-    fs::{Mode, OFlags, open, openat},
+    fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat},
     io::Errno,
 };
 use tokio::{
@@ -17,7 +17,12 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
 };
 
-use crate::{model::limits, retention::parse_backup_timestamp, runtime::ManagerError};
+use crate::{
+    model::limits,
+    restore::{self, RestoreError, RestorePreflight},
+    retention::{RetentionCandidate, parse_backup_timestamp},
+    runtime::ManagerError,
+};
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
@@ -25,6 +30,7 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW);
 const MAX_DOWNLOADS: usize = 2;
 
+#[derive(Clone)]
 pub(crate) struct LocalDownloads {
     config_dir: Arc<File>,
     slots: Arc<Semaphore>,
@@ -67,24 +73,95 @@ impl LocalDownloads {
             size,
         ))
     }
+
+    /// Preflights a pinned local archive without opening any live settings.
+    pub(crate) fn preflight_archive(
+        &self,
+        name: &str,
+        password: Option<&str>,
+    ) -> Result<RestorePreflight, ManagerError> {
+        if parse_backup_timestamp(name).is_none() {
+            return Err(ManagerError::BadRequest("invalid backup filename".into()));
+        }
+        let (file, size) = open_archive(&self.config_dir, name)?;
+        let limit = limits::MAX_UPLOAD_BYTES;
+        if size > limit as u64 {
+            return Err(RestoreError::PayloadTooLarge { max: limit }.into());
+        }
+        let mut data = Vec::with_capacity(size as usize);
+        file.take(limit as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| ManagerError::Io("backup preflight failed".into()))?;
+        restore::preflight_from_bytes(data, password).map_err(Into::into)
+    }
+
+    /// Reads directory entries and metadata without opening archive files.
+    pub(crate) fn retention_candidates(&self) -> Result<Vec<RetentionCandidate>, ManagerError> {
+        let owner = self.config_dir.metadata().map_err(io_error)?.uid();
+        let Some(directory) = open_local_directory(&self.config_dir, owner)? else {
+            return Ok(Vec::new());
+        };
+        let entries = Dir::read_from(&directory).map_err(open_error)?;
+        let mut candidates = Vec::new();
+        let mut scanned = 0;
+        for entry in entries {
+            let entry = entry.map_err(open_error)?;
+            let name = entry.file_name();
+            if matches!(name.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            scanned += 1;
+            if scanned > limits::MAX_LOCAL_DIRECTORY_ENTRIES {
+                return Err(ManagerError::BadRequest(
+                    "backup directory has too many entries".into(),
+                ));
+            }
+            let Ok(basename) = name.to_str() else {
+                continue;
+            };
+            let Some(created_at) = parse_backup_timestamp(basename) else {
+                continue;
+            };
+            let stat = match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(open_error(error)),
+            };
+            if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
+                candidates.push(RetentionCandidate {
+                    name: basename.into(),
+                    created_at,
+                });
+            }
+        }
+        Ok(candidates)
+    }
 }
 
-fn open_archive(config_dir: &File, name: &str) -> Result<(File, u64), ManagerError> {
-    let owner = config_dir.metadata().map_err(io_error)?.uid();
-    let directory = openat(
+fn open_local_directory(config_dir: &File, owner: u32) -> Result<Option<File>, ManagerError> {
+    let directory = match openat(
         config_dir,
         limits::LOCAL_BACKUP_DIR,
         DIRECTORY_FLAGS,
         Mode::empty(),
-    )
-    .map(File::from)
-    .map_err(open_error)?;
+    ) {
+        Ok(directory) => File::from(directory),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(open_error(error)),
+    };
     let dir_meta = directory.metadata().map_err(io_error)?;
     if dir_meta.uid() != owner || dir_meta.mode() & 0o077 != 0 {
         return Err(ManagerError::Forbidden(
             "backup directory is not private".into(),
         ));
     }
+    Ok(Some(directory))
+}
+
+fn open_archive(config_dir: &File, name: &str) -> Result<(File, u64), ManagerError> {
+    let owner = config_dir.metadata().map_err(io_error)?.uid();
+    let directory = open_local_directory(config_dir, owner)?
+        .ok_or_else(|| ManagerError::NotFound("backup not found".into()))?;
 
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let file = openat(&directory, name, flags, Mode::empty())
@@ -214,6 +291,91 @@ mod tests {
         assert!(matches!(
             downloads.open_archive(NAME).await,
             Err(ManagerError::NotFound(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn retention_inspects_metadata_and_refuses_a_partial_scan() -> anyhow::Result<()> {
+        let config = tempfile::tempdir()?;
+        let directory = config.path().join(limits::LOCAL_BACKUP_DIR);
+        let downloads = LocalDownloads::open(config.path())?;
+        assert!(downloads.retention_candidates()?.is_empty());
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        let archive = directory.join(NAME);
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o000)
+            .open(&archive)?;
+        let candidates = downloads.retention_candidates()?;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].name, NAME);
+
+        for index in 0..limits::MAX_LOCAL_DIRECTORY_ENTRIES {
+            File::create(directory.join(format!("foreign-{index}")))?;
+        }
+        assert!(matches!(
+            downloads.retention_candidates(),
+            Err(ManagerError::BadRequest(_))
+        ));
+        assert!(archive.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_checks_plain_archive_and_restore_limits() -> anyhow::Result<()> {
+        use crate::{
+            archive::{ArchiveEntry, pack_entries},
+            crypto,
+        };
+
+        let config = tempfile::tempdir()?;
+        let directory = config.path().join(limits::LOCAL_BACKUP_DIR);
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        let downloads = LocalDownloads::open(config.path())?;
+        let bytes = pack_entries(
+            &[ArchiveEntry {
+                name: "fixture.json".into(),
+                data: br#"{"setting":true}"#.to_vec(),
+            }],
+            time::OffsetDateTime::UNIX_EPOCH,
+        )?;
+        let archive = directory.join(NAME);
+        write_private(&archive, &bytes)?;
+        assert_eq!(
+            downloads.preflight_archive(NAME, None)?,
+            RestorePreflight {
+                entry_count: 1,
+                has_account: false,
+            }
+        );
+        assert_eq!(fs::read(archive)?, bytes);
+
+        let invalid = "ferrumgate-backup-20261129-000001.zip";
+        write_private(&directory.join(invalid), b"not a zip")?;
+        assert!(matches!(
+            downloads.preflight_archive(invalid, None),
+            Err(ManagerError::Restore(RestoreError::Archive(_)))
+        ));
+
+        let encrypted = "ferrumgate-backup-20261129-000002.zip.enc";
+        write_private(&directory.join(encrypted), crypto::MAGIC)?;
+        assert!(matches!(
+            downloads.preflight_archive(encrypted, None),
+            Err(ManagerError::Restore(RestoreError::PasswordRequired))
+        ));
+
+        let large = "ferrumgate-backup-20261129-000003.zip";
+        OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(directory.join(large))?
+            .set_len(limits::MAX_UPLOAD_BYTES as u64 + 1)?;
+        assert!(matches!(
+            downloads.preflight_archive(large, None),
+            Err(ManagerError::Restore(RestoreError::PayloadTooLarge { .. }))
         ));
         Ok(())
     }

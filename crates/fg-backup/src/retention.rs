@@ -8,6 +8,8 @@ use crate::{archive, model::limits};
 
 /// Retention limits evaluated against backups matching [`limits::BACKUP_PREFIX`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(unix, derive(serde::Deserialize))]
+#[cfg_attr(unix, serde(rename_all = "camelCase", deny_unknown_fields))]
 pub struct RetentionPolicy {
     /// Keep at most the newest `keep_count` backups (`0` disables count pruning).
     pub keep_count: u32,

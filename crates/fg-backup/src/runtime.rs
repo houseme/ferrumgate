@@ -686,6 +686,121 @@ impl BackupManager {
         .map_err(ManagerError::Io)
     }
 
+    /// Checks a local archive against the restore parser without changing live settings.
+    #[cfg(unix)]
+    pub async fn local_restore_preflight(
+        &self,
+        name: String,
+    ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
+        self.check_local_archive(name, None).await
+    }
+
+    /// Checks a local encrypted archive using the supplied password without applying it.
+    #[cfg(unix)]
+    pub async fn local_encrypted_restore_preflight(
+        &self,
+        name: String,
+        password: String,
+    ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
+        if password.is_empty() {
+            return Err(RestoreError::PasswordRequired.into());
+        }
+        if password.len() > limits::MAX_PASSWORD_LEN {
+            return Err(ManagerError::BadRequest(
+                "backup password exceeds preflight size limit".into(),
+            ));
+        }
+        self.check_local_archive(name, Some(password)).await
+    }
+
+    #[cfg(unix)]
+    async fn check_local_archive(
+        &self,
+        name: String,
+        password: Option<String>,
+    ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
+        let lock = self
+            .run_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
+        let downloads = self.downloads.clone();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            downloads.preflight_archive(&name, password.as_deref())
+        })
+        .await
+        .map_err(|_| ManagerError::Io("backup preflight failed".into()))?
+    }
+
+    /// Previews the active local retention policy without reading or removing archives.
+    #[cfg(unix)]
+    pub async fn local_retention_preview(
+        &self,
+    ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
+        self.preview_retention(None).await
+    }
+
+    /// Applies a proposed retention policy to existing local archive metadata without saving it.
+    #[cfg(unix)]
+    pub async fn proposed_local_retention_preview(
+        &self,
+        mut policy: RetentionPolicy,
+    ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
+        if policy.keep_count == 0 {
+            policy.keep_count = limits::DEFAULT_KEEP_COUNT;
+        }
+        let mut problems = Vec::new();
+        validate::validate_retention(policy.keep_count, policy.keep_days, &mut problems);
+        if !problems.is_empty() {
+            return Err(ManagerError::Validation(problems));
+        }
+        self.preview_retention(Some(policy)).await
+    }
+
+    #[cfg(unix)]
+    async fn preview_retention(
+        &self,
+        proposed: Option<RetentionPolicy>,
+    ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
+        let settings = self.settings();
+        if settings.target != BackupTarget::Local {
+            return Err(ManagerError::Forbidden(
+                "retention preview requires local backups".into(),
+            ));
+        }
+        let policy = proposed.unwrap_or(RetentionPolicy {
+            keep_count: settings.keep_count,
+            keep_days: settings.keep_days,
+        });
+        let permit = self
+            .metadata_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ManagerError::Conflict("backup metadata readers are busy".into()))?;
+        let lock = self
+            .run_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
+        let clock = self.clock.clone();
+        let downloads = self.downloads.clone();
+        tokio::task::spawn_blocking(move || {
+            let (_permit, _lock) = (permit, lock);
+            let now = (clock)();
+            let existing = downloads.retention_candidates()?;
+            let candidates = retention::select_to_prune(&existing, policy, now);
+            Ok(crate::model::RetentionPreview {
+                evaluated_at: format_rfc3339(now),
+                keep_count: policy.keep_count,
+                keep_days: policy.keep_days,
+                candidates,
+            })
+        })
+        .await
+        .map_err(|_| ManagerError::Io("backup retention preview failed".into()))?
+    }
+
     /// Reads raw bytes of a named backup from the active target.
     pub async fn read_backup(&self, name: &str) -> std::result::Result<Vec<u8>, ManagerError> {
         if !validate::is_valid_backup_filename(name) {

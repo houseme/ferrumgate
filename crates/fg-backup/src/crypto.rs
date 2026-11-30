@@ -200,11 +200,28 @@ pub fn encrypt_with_params(
 /// ciphertext returns [`CryptoError::DecryptionFailed`] (or [`CryptoError::InvalidFormat`]
 /// when the envelope header itself cannot be parsed).
 pub fn decrypt(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
+    decrypt_with_budget(data, password, None)
+}
+
+/// Preflight accepts the default scrypt work and memory costs or lower.
+/// Legacy envelopes always use the default parameters.
+#[cfg(unix)]
+pub(crate) fn decrypt_for_preflight(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
+    const MAX_WORK: u64 =
+        (1_u64 << DEFAULT_SCRYPT_LOG_N) * DEFAULT_SCRYPT_R as u64 * DEFAULT_SCRYPT_P as u64;
+    decrypt_with_budget(data, password, Some(MAX_WORK))
+}
+
+fn decrypt_with_budget(
+    data: &[u8],
+    password: &str,
+    max_work: Option<u64>,
+) -> Result<Vec<u8>, CryptoError> {
     if password.is_empty() {
         return Err(CryptoError::EmptyPassword);
     }
     if data.starts_with(MAGIC) {
-        decrypt_fgbk(data, password)
+        decrypt_fgbk(data, password, max_work)
     } else if data.starts_with(LEGACY_GATELY_MAGIC) {
         decrypt_legacy_gately(data, password)
     } else {
@@ -214,7 +231,17 @@ pub fn decrypt(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
     }
 }
 
-fn decrypt_fgbk(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
+fn within_scrypt_budget(log_n: u8, r: u32, p: u32, limit: u64) -> bool {
+    1_u64
+        .checked_shl(log_n.into())
+        .is_some_and(|n| n.saturating_mul(r.into()).saturating_mul(p.max(1).into()) <= limit)
+}
+
+fn decrypt_fgbk(
+    data: &[u8],
+    password: &str,
+    max_work: Option<u64>,
+) -> Result<Vec<u8>, CryptoError> {
     // Fixed prefix: magic(5) + log_n(1) + r(4) + p(4) + salt_len(1) = 15 bytes.
     const FIXED_PREFIX_LEN: usize = MAGIC.len() + 1 + 4 + 4 + 1;
     if data.len() < FIXED_PREFIX_LEN {
@@ -234,6 +261,11 @@ fn decrypt_fgbk(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
     let ciphertext_start = nonce_start + NONCE_LEN;
     if data.len() < ciphertext_start + TAG_LEN {
         return Err(CryptoError::DecryptionFailed);
+    }
+    if max_work.is_some_and(|limit| !within_scrypt_budget(log_n, r, p, limit)) {
+        return Err(CryptoError::InvalidParams(
+            "backup exceeds preflight scrypt budget".into(),
+        ));
     }
 
     let salt = &data[salt_start..nonce_start];
@@ -302,6 +334,32 @@ mod tests {
             p: 1,
             salt_len: 16,
         }
+    }
+
+    #[test]
+    fn preflight_budget_covers_only_default_or_lower_scrypt_cost() {
+        let work = (1_u64 << DEFAULT_SCRYPT_LOG_N)
+            * u64::from(DEFAULT_SCRYPT_R)
+            * u64::from(DEFAULT_SCRYPT_P);
+        assert!(within_scrypt_budget(
+            DEFAULT_SCRYPT_LOG_N,
+            DEFAULT_SCRYPT_R,
+            DEFAULT_SCRYPT_P,
+            work
+        ));
+        assert!(!within_scrypt_budget(
+            DEFAULT_SCRYPT_LOG_N + 1,
+            DEFAULT_SCRYPT_R,
+            DEFAULT_SCRYPT_P,
+            work
+        ));
+        assert!(!within_scrypt_budget(
+            DEFAULT_SCRYPT_LOG_N,
+            DEFAULT_SCRYPT_R,
+            DEFAULT_SCRYPT_P + 1,
+            work
+        ));
+        assert!(!within_scrypt_budget(u8::MAX, u32::MAX, u32::MAX, work));
     }
 
     #[test]

@@ -99,24 +99,7 @@ pub fn validate_settings(settings: &Settings) -> Vec<Problem> {
         problems.push(Problem::new("schedule", err.0));
     }
 
-    if settings.keep_count < limits::MIN_KEEP_COUNT || settings.keep_count > limits::MAX_KEEP_COUNT
-    {
-        problems.push(Problem::new(
-            "keepCount",
-            format!(
-                "must be between {} and {}",
-                limits::MIN_KEEP_COUNT,
-                limits::MAX_KEEP_COUNT
-            ),
-        ));
-    }
-
-    if settings.keep_days > limits::MAX_KEEP_DAYS {
-        problems.push(Problem::new(
-            "keepDays",
-            format!("must be at most {}", limits::MAX_KEEP_DAYS),
-        ));
-    }
+    validate_retention(settings.keep_count, settings.keep_days, &mut problems);
 
     if settings.password.len() > limits::MAX_PASSWORD_LEN {
         problems.push(Problem::new(
@@ -164,6 +147,25 @@ pub fn validate_settings(settings: &Settings) -> Vec<Problem> {
     }
 
     problems
+}
+
+pub(crate) fn validate_retention(keep_count: u32, keep_days: u32, problems: &mut Vec<Problem>) {
+    if !(limits::MIN_KEEP_COUNT..=limits::MAX_KEEP_COUNT).contains(&keep_count) {
+        problems.push(Problem::new(
+            "keepCount",
+            format!(
+                "must be between {} and {}",
+                limits::MIN_KEEP_COUNT,
+                limits::MAX_KEEP_COUNT
+            ),
+        ));
+    }
+    if keep_days > limits::MAX_KEEP_DAYS {
+        problems.push(Problem::new(
+            "keepDays",
+            format!("must be at most {}", limits::MAX_KEEP_DAYS),
+        ));
+    }
 }
 
 /// Validates a single backup filename passed via API path/body (prevents path traversal).

@@ -82,6 +82,50 @@ impl From<CryptoError> for RestoreError {
 /// Callback invoked before writing restored files to discard any WP-04 pending confirmation.
 pub type DiscardPendingFn = dyn Fn() + Send + Sync;
 
+/// The result of validating the backup's archive and JSON without applying it.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestorePreflight {
+    pub entry_count: usize,
+    pub has_account: bool,
+}
+
+#[cfg(unix)]
+pub(crate) fn preflight_from_bytes(
+    raw_bytes: Vec<u8>,
+    password: Option<&str>,
+) -> Result<RestorePreflight, RestoreError> {
+    check_payload_size(&raw_bytes)?;
+    let zip = match password {
+        Some(password) => {
+            let zip = crypto::decrypt_for_preflight(&raw_bytes, password)?;
+            drop(raw_bytes);
+            zip
+        }
+        None if crypto::is_encrypted(&raw_bytes) => return Err(RestoreError::PasswordRequired),
+        None => raw_bytes,
+    };
+    let mut result = RestorePreflight {
+        entry_count: 0,
+        has_account: false,
+    };
+    archive::visit_validated_entries(&zip, |entry| {
+        result.entry_count += 1;
+        result.has_account |= entry.name == "account.json";
+    })?;
+    Ok(result)
+}
+
+fn check_payload_size(raw_bytes: &[u8]) -> Result<(), RestoreError> {
+    if raw_bytes.len() > limits::MAX_UPLOAD_BYTES {
+        return Err(RestoreError::PayloadTooLarge {
+            max: limits::MAX_UPLOAD_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Performs an atomic, validated restore of `raw_bytes` (plain `.zip` or encrypted `.zip.enc`)
 /// into `store`.
 pub fn restore_from_bytes(
@@ -91,11 +135,7 @@ pub fn restore_from_bytes(
     now: OffsetDateTime,
     on_discard_pending: Option<&DiscardPendingFn>,
 ) -> Result<RestoreReport, RestoreError> {
-    if raw_bytes.len() > limits::MAX_UPLOAD_BYTES {
-        return Err(RestoreError::PayloadTooLarge {
-            max: limits::MAX_UPLOAD_BYTES,
-        });
-    }
+    check_payload_size(raw_bytes)?;
 
     // 1. Decrypt (if encrypted) and fully validate every archive entry in memory first.
     let decrypted_owned: Vec<u8>;

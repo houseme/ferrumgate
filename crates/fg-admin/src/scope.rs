@@ -208,6 +208,7 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
             &Method::PUT,
             "/api/easytier/settings" | "/api/tailscale/settings" | "/api/netbird/settings"
         ) | (&Method::GET, "/api/backup/secrets")
+            | (&Method::POST, "/api/backup/retention-preview")
             | (&Method::POST, "/api/system/public-ip")
     ) {
         return Access::SessionOnly;

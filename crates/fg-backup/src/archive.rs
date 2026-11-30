@@ -385,6 +385,16 @@ pub fn pack_entries(
 /// - Enforces entry count, per-file size, and total uncompressed size caps (zip-bomb defense).
 /// - Validates every accepted top-level `*.json` entry as well-formed JSON.
 pub fn unpack_and_validate(zip_bytes: &[u8]) -> Result<ExtractedArchive, ArchiveError> {
+    let mut entries = Vec::new();
+    let manifest = visit_validated_entries(zip_bytes, |entry| entries.push(entry))?;
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(ExtractedArchive { entries, manifest })
+}
+
+pub(crate) fn visit_validated_entries(
+    zip_bytes: &[u8],
+    mut visit: impl FnMut(ArchiveEntry),
+) -> Result<Option<ArchiveManifest>, ArchiveError> {
     let cursor = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|err| ArchiveError::Zip(err.to_string()))?;
 
@@ -395,7 +405,6 @@ pub fn unpack_and_validate(zip_bytes: &[u8]) -> Result<ExtractedArchive, Archive
         });
     }
 
-    let mut entries = Vec::new();
     let mut seen = HashSet::new();
     let mut manifest: Option<ArchiveManifest> = None;
     let mut total_bytes: usize = 0;
@@ -443,7 +452,7 @@ pub fn unpack_and_validate(zip_bytes: &[u8]) -> Result<ExtractedArchive, Archive
             return Err(ArchiveError::DuplicateEntry(raw_name));
         }
 
-        if entries.len() >= limits::MAX_ARCHIVE_ENTRIES {
+        if seen.len() > limits::MAX_ARCHIVE_ENTRIES {
             return Err(ArchiveError::EntryCountExceeded {
                 max: limits::MAX_ARCHIVE_ENTRIES,
             });
@@ -485,18 +494,17 @@ pub fn unpack_and_validate(zip_bytes: &[u8]) -> Result<ExtractedArchive, Archive
             }
         })?;
 
-        entries.push(ArchiveEntry {
+        visit(ArchiveEntry {
             name: raw_name,
             data,
         });
     }
 
-    if entries.is_empty() {
+    if seen.is_empty() {
         return Err(ArchiveError::EmptyArchive);
     }
 
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(ExtractedArchive { entries, manifest })
+    Ok(manifest)
 }
 
 fn validate_zip_entry_path(raw: &str) -> Result<(), ArchiveError> {
