@@ -37,6 +37,44 @@ fn generates_checksums_in_order_and_preserves_existing_output() {
     assert_eq!(fs::read_to_string(&checksums).unwrap(), manifest);
 }
 
+#[test]
+fn checksum_generation_rejects_unsafe_names_and_case_aliases_before_opening() -> anyhow::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let checksums = directory.path().join("checksums.txt");
+    let run = |filenames: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "checksums", "--output"])
+            .arg(&checksums)
+            .args(
+                filenames
+                    .iter()
+                    .map(|filename| directory.path().join(filename)),
+            )
+            .output()
+    };
+
+    for (filenames, message) in [
+        (vec!["fgate.fpk:stream"], "portable ASCII basename"),
+        (vec!["NUL.tar.gz"], "reserved device"),
+        (vec!["fgate.tar.gz", "FGATE.tar.gz"], "duplicate artifact"),
+    ] {
+        let output = run(&filenames)?;
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains(message), "{error}");
+        assert!(!checksums.exists());
+    }
+    let artifact = "fgate_v1.2.3+build_linux_amd64.tar.gz";
+    fs::write(directory.path().join(artifact), b"release fixture")?;
+    assert!(run(&[artifact])?.status.success());
+    assert_eq!(
+        fs::read_to_string(&checksums)?,
+        format!("{}  {artifact}\n", sha256_bytes(b"release fixture"))
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn signs_with_private_files_and_rejects_existing_or_invalid_output() {
@@ -283,5 +321,20 @@ fn verifies_exact_set_of_signed_artifacts_without_partial_success() -> anyhow::R
     assert!(
         String::from_utf8(invalid_signature.stderr)?.contains("verify release checksum signature")
     );
+
+    let unsafe_manifest = format!("{}  AUX.fpk\n", sha256_bytes(b"input"));
+    fs::write(&checksums, &unsafe_manifest)?;
+    fs::write(
+        &signature,
+        key.sign(
+            unsafe_manifest.as_bytes(),
+            "fixture signature",
+            "fixture release",
+        )?,
+    )?;
+    let unsafe_name = run(&[&first])?;
+    assert!(!unsafe_name.status.success());
+    assert!(unsafe_name.stdout.is_empty());
+    assert!(String::from_utf8(unsafe_name.stderr)?.contains("reserved device"));
     Ok(())
 }

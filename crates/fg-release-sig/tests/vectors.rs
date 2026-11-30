@@ -618,6 +618,41 @@ fn checksums_format_rejects_self_and_spaces() {
 }
 
 #[test]
+fn checksums_require_portable_unique_artifact_names() {
+    let hash = "a".repeat(64);
+    let artifact = "fgate_v1.2.3-rc.1+build_linux_amd64.tar.gz";
+    let valid = verify_checksums_file(&format!("{hash}  {artifact}\n")).unwrap();
+    assert_eq!(valid[0].filename, artifact);
+
+    for invalid in [
+        ".",
+        "artifact.tar.gz.",
+        "C:artifact.tar.gz",
+        "artifact.tar.gz:stream",
+        "artifact\0.tar.gz",
+        "artifact\x1b.tar.gz",
+        "artifact?.tar.gz",
+        "cön.tar.gz",
+        "CON.tar.gz",
+        "lpt9.fpk",
+        "Com1.exe",
+        "AUX.ipk",
+        &"a".repeat(256),
+    ] {
+        let manifest = format!("{hash}  {invalid}\n");
+        assert!(verify_checksums_file(&manifest).is_err(), "{invalid:?}");
+    }
+
+    let collision = format!("{hash}  fgate.tar.gz\n{hash}  FGATE.tar.gz\n");
+    assert!(
+        verify_checksums_file(&collision)
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate entry")
+    );
+}
+
+#[test]
 fn parse_public_key_errors() {
     assert!(parse_public_key("").is_err());
     assert!(parse_public_key("not-base64!!!").is_err());

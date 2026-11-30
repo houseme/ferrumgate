@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::minisign::{ALG_PREHASHED, parse_public_key, parse_signature};
 
@@ -93,8 +93,47 @@ pub fn verify(keys: &[&str], checksums: &[u8], sig_bytes: &[u8]) -> Result<Strin
 pub struct ChecksumEntry {
     /// 64-character lowercase hexadecimal SHA-256 digest.
     pub sha256: String,
-    /// Release artifact filename (basename without whitespace or path separators).
+    /// Portable release artifact basename in its original case.
     pub filename: String,
+}
+
+/// Validates a portable artifact basename and returns its case-insensitive
+/// duplicate-detection key. Use the original filename when opening a file.
+pub fn artifact_name_key(filename: &str) -> Result<String> {
+    ensure!(
+        !filename.is_empty()
+            && filename.len() <= 255
+            && filename.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+')
+            })
+            && !filename.ends_with('.')
+            && !filename.contains(".."),
+        "artifact name must be a portable ASCII basename"
+    );
+
+    let name = filename.to_ascii_lowercase();
+    let stem = name.split('.').next().expect("nonempty artifact name");
+    let numbered_device = |prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|suffix| matches!(suffix.as_bytes(), [b'1'..=b'9']))
+    };
+    ensure!(
+        !matches!(stem, "con" | "prn" | "aux" | "nul")
+            && !numbered_device("com")
+            && !numbered_device("lpt"),
+        "artifact name uses a reserved device name"
+    );
+    ensure!(
+        name != "checksums.txt",
+        "checksums.txt must not list itself"
+    );
+    ensure!(
+        ![".minisig", ".sigstore.json", ".sig", ".asc"]
+            .into_iter()
+            .any(|suffix| name.ends_with(suffix)),
+        "checksums.txt must not list signature files"
+    );
+    Ok(name)
 }
 
 /// Validates a `checksums.txt` file formatted by `sha256sum` (`<64-hex>  <filename>`).
@@ -103,9 +142,9 @@ pub struct ChecksumEntry {
 /// - Empty files or blank lines
 /// - CRLF (`\r`) line endings
 /// - Malformed hashes or separators other than two ASCII spaces (`"  "`)
-/// - Whitespace, newlines, or path separators in filenames
+/// - Nonportable basenames, including path separators, device names and trailing periods
 /// - Self-referential `checksums.txt` entries or signature files (`.minisig`, `.sigstore.json`, `.sig`, `.asc`)
-/// - Duplicate filenames
+/// - Duplicate names after ASCII case folding
 pub fn verify_checksums_file(content: &str) -> Result<Vec<ChecksumEntry>> {
     if content.contains('\r') {
         bail!("checksums.txt must use LF line endings (found CR)");
@@ -133,31 +172,9 @@ pub fn verify_checksums_file(content: &str) -> Result<Vec<ChecksumEntry>> {
             bail!("checksums.txt line {line_no} has invalid SHA-256 digest");
         }
 
-        if filename.is_empty() {
-            bail!("checksums.txt line {line_no} has empty filename");
-        }
-
-        if filename.chars().any(char::is_whitespace) {
-            bail!("checksums.txt line {line_no} filename must not contain whitespace");
-        }
-
-        if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
-            bail!("checksums.txt line {line_no} filename must be a bare basename");
-        }
-
-        let lower = filename.to_ascii_lowercase();
-        if lower == "checksums.txt" {
-            bail!("checksums.txt must not list itself");
-        }
-        if lower.ends_with(".minisig")
-            || lower.ends_with(".sigstore.json")
-            || lower.ends_with(".sig")
-            || lower.ends_with(".asc")
-        {
-            bail!("checksums.txt must not list signature file '{filename}'");
-        }
-
-        if !seen.insert(filename.to_owned()) {
+        let name = artifact_name_key(filename)
+            .with_context(|| format!("checksums.txt line {line_no} has invalid artifact name"))?;
+        if !seen.insert(name) {
             bail!("checksums.txt contains duplicate entry for '{filename}'");
         }
 

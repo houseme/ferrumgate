@@ -14,7 +14,7 @@ pub use minisign::{
     Signature, TRUSTED_COMMENT_PREFIX, UNTRUSTED_COMMENT_PREFIX, parse_public_key, parse_signature,
 };
 pub use releasesig::{
-    ChecksumEntry, SIGNATURE_FILE, parse_trusted_keys_env, trusted_keys, verify,
+    ChecksumEntry, SIGNATURE_FILE, artifact_name_key, parse_trusted_keys_env, trusted_keys, verify,
     verify_checksums_file,
 };
 pub use secret_key::{

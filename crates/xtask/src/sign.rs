@@ -1,12 +1,12 @@
 //! Local release checksum, signing, and verification commands.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use fg_release_sig::{ChecksumEntry, SecretKey};
+use fg_release_sig::{ChecksumEntry, SecretKey, artifact_name_key};
 
 use crate::package::tools::{sha256_file, verify_file_sha256};
 
@@ -92,15 +92,27 @@ fn checksums(args: &[String]) -> Result<()> {
     );
     let output = Path::new(output);
     require_new_file(output)?;
+    let mut seen = HashSet::new();
+    let mut manifest_bytes = 0;
     let mut paths: Vec<_> = artifacts
         .iter()
         .map(|argument| {
             let path = Path::new(argument);
-            Ok((artifact_filename(path)?, path))
+            let filename = artifact_filename(path)?;
+            ensure!(
+                seen.insert(artifact_name_key(filename)?),
+                "duplicate artifact `{filename}`"
+            );
+            manifest_bytes += 64 + 2 + filename.len() as u64 + 1;
+            ensure!(
+                manifest_bytes <= MAX_CHECKSUMS,
+                "checksum file exceeds {MAX_CHECKSUMS} bytes"
+            );
+            Ok((filename, path))
         })
         .collect::<Result<_>>()?;
     paths.sort_unstable_by_key(|(filename, _)| *filename);
-    let mut candidate = String::new();
+    let mut candidate = String::with_capacity(manifest_bytes as usize);
     for (filename, path) in paths {
         ensure!(
             fs::metadata(path)?.is_file(),
@@ -109,12 +121,7 @@ fn checksums(args: &[String]) -> Result<()> {
         let hash = sha256_file(path)?;
         use std::fmt::Write as _;
         writeln!(candidate, "{hash}  {filename}")?;
-        ensure!(
-            candidate.len() as u64 <= MAX_CHECKSUMS,
-            "checksum file exceeds {MAX_CHECKSUMS} bytes"
-        );
     }
-    fg_release_sig::verify_checksums_file(&candidate)?;
     write_new_file(output, candidate.as_bytes())
 }
 
