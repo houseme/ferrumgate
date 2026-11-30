@@ -458,7 +458,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
-            Route::Backup => view! { <backup_view::BackupView/> }.into_any(),
+            Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
         }}
     }
 }
