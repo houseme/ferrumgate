@@ -1113,7 +1113,13 @@ async fn stop_management(child: &mut Child) -> Result<()> {
 
 #[cfg(any(
     all(unix, feature = "mod-notify"),
-    all(feature = "mod-perf", any(target_os = "linux", target_os = "macos"))
+    all(feature = "mod-perf", any(target_os = "linux", target_os = "macos")),
+    all(
+        unix,
+        feature = "mod-ddns",
+        feature = "mod-docker",
+        feature = "mod-storage"
+    )
 ))]
 async fn start_optional_module_fixture(
     directory: &std::path::Path,
@@ -1125,6 +1131,7 @@ async fn start_optional_module_fixture(
         .env_remove("FERRUMGATE_APPLY_DIR")
         .env_remove("FERRUMGATE_LOG_LEVEL")
         .env_remove("FERRUMGATE_DEMO")
+        .env_remove("FERRUMGATE_AUTO_UPDATE_CHECK")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1132,6 +1139,86 @@ async fn start_optional_module_fixture(
     let mut lines = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
     let address = wait_listener(&mut lines, "management ready").await?;
     Ok((child, lines, address))
+}
+
+#[cfg(all(
+    unix,
+    feature = "mod-ddns",
+    feature = "mod-docker",
+    feature = "mod-storage"
+))]
+#[tokio::test]
+async fn live_openapi_follows_optional_module_configuration() -> Result<()> {
+    use fg_auth::token::{TokenInput, TokenManager};
+
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    fg_auth::AccountManager::open(store.clone(), Some("Optional-catalog-fixture$123"))?;
+    let tokens = TokenManager::open(store.clone(), ["status".into()], std::time::Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "Catalog reader".into(),
+            scopes: vec!["status:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+
+    for (active, state) in [(false, "absent"), (true, "configured"), (false, "disabled")] {
+        if active {
+            store.save("ddns", &json!({"tasks": []}))?;
+            store.save("storage", &json!({"mounts": []}))?;
+            // Generating documentation must not contact a Docker Engine.
+            store.save(
+                "docker",
+                &json!({"host": "unix:///nonexistent-catalog-fixture.sock"}),
+            )?;
+        }
+        if state == "disabled" {
+            store.save(
+                "ferrumgate",
+                &json!({"restrictOutbound": true, "disabledModules": ["backup", "ddns", "docker", "storage"]}),
+            )?;
+        }
+        let (mut child, _lines, address) = start_optional_module_fixture(directory.path())
+            .await
+            .with_context(|| format!("start optional module fixture when {state}"))?;
+        let mut client = http_client(connect(address).await?).await?;
+        let mut catalog = request(Method::GET, "/api/openapi.json", "localhost", full(""));
+        catalog
+            .headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        let response = send(&mut client, catalog).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await?.to_bytes();
+        let spec: Value = serde_json::from_slice(&body)?;
+        let paths = spec["paths"].as_object().context("OpenAPI paths")?;
+        assert_eq!(
+            paths["/api/status"]["get"]["x-required-scope"],
+            "status:read"
+        );
+        for (method, path, scope) in [
+            ("get", "/api/ddns/tasks/{key}/records", "ddns:read"),
+            ("get", "/api/docker/images", "docker:read"),
+            ("get", "/api/storage/mounts", "storage:read"),
+            ("put", "/api/storage/mounts/{key}/remark", "storage:write"),
+        ] {
+            if active {
+                assert_eq!(paths[path][method]["x-required-scope"], scope, "{path}");
+                assert_eq!(paths[path][method]["x-token-allowed"], true, "{path}");
+            } else {
+                assert!(!paths.contains_key(path), "{path} advertised when {state}");
+            }
+        }
+        assert!(!String::from_utf8_lossy(&body).contains("nonexistent-catalog-fixture.sock"));
+        drop(client);
+        stop_management(&mut child).await?;
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "mod-perf", any(target_os = "linux", target_os = "macos")))]
