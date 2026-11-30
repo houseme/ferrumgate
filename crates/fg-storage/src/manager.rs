@@ -238,6 +238,77 @@ impl StorageManager {
     }
 
     #[cfg(unix)]
+    pub(crate) fn stage_local_mount(&self, mut mount: Mount) -> Result<String, fg_admin::ApiError> {
+        use axum::http::StatusCode;
+        use fg_admin::ApiError;
+        use serde_json::Value;
+
+        let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid storage configuration");
+        let store = self.store.as_deref().ok_or_else(invalid)?;
+        let raw = store
+            .load_raw(CONFIG_NAME)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not read storage configuration",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "storage configuration is missing")
+            })?;
+        let mut document: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+        let mut candidate = FileConfig::deserialize(&document).map_err(|_| invalid())?;
+        validate::normalize_config(&mut candidate);
+        validate::normalize_mount(&mut mount);
+        if candidate
+            .mounts
+            .iter()
+            .any(|current| current.key == mount.key)
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "mount key is already configured",
+            ));
+        }
+        let key = mount.key.clone();
+        validate::validate_local_path(&mount.path, true).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "local mount path is unavailable or protected",
+            )
+        })?;
+        let entry = serde_json::to_value(&mount).map_err(|_| invalid())?;
+        candidate.mounts.push(mount);
+        if !validate::validate_config(&candidate, false).is_empty() {
+            return Err(invalid());
+        }
+        document
+            .as_object_mut()
+            .ok_or_else(invalid)?
+            .entry("mounts")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(invalid)?
+            .push(entry);
+        if store
+            .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not save storage configuration",
+                )
+            })?
+            .is_none()
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "storage configuration changed",
+            ));
+        }
+        Ok(key)
+    }
+
+    #[cfg(unix)]
     pub(crate) fn create_local_directory(&self, key: &str, path: &str) -> Result<(), FsError> {
         use crate::fs::local::map_dir_error;
 

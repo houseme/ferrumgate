@@ -68,6 +68,10 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
     let list_budget = budget.clone();
     #[cfg(unix)]
     let router = {
+        use fg_admin::ApiJson;
+
+        let stage = manager.clone();
+        let stage_budget = Arc::new(Semaphore::new(1));
         let metadata = manager.clone();
         let stat_budget = budget.clone();
         let mount_test = manager.clone();
@@ -75,6 +79,15 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let create = manager.clone();
         let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_MKDIRS));
         router
+            .upload_route(
+                Method::POST,
+                "/api/storage/mounts",
+                "Stage a disabled local storage mount",
+                8192,
+                move |ApiJson(request): ApiJson<LocalMountDraft>| async move {
+                    managed_stage_local_mount(stage, stage_budget, request).await
+                },
+            )
             .route(
                 Method::POST,
                 "/api/storage/mounts/{key}/test",
@@ -154,6 +167,73 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 managed_read(file_download(manager, path, parse_path_query(&uri), headers, Some(permit))).await
             },
         )
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalMountDraft {
+    #[serde(default)]
+    key: String,
+    name: String,
+    path: std::path::PathBuf,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    remark: String,
+    read_only: Option<bool>,
+}
+
+#[cfg(unix)]
+async fn managed_stage_local_mount(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    request: LocalMountDraft,
+) -> Result<Response, fg_admin::ApiError> {
+    use fg_admin::ApiError;
+
+    if request.path.as_os_str().len() > 4096
+        || [&request.key, &request.name, &request.group, &request.remark]
+            .iter()
+            .any(|field| field.chars().any(char::is_control))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid local mount fields",
+        ));
+    }
+    let mount = Mount {
+        key: request.key,
+        name: request.name,
+        path: request.path,
+        group: request.group,
+        remark: request.remark,
+        read_only: request.read_only.unwrap_or(true),
+        ..Mount::default()
+    };
+    let permit = budget.try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage configuration is busy",
+        )
+    })?;
+    let key = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        manager.stage_local_mount(mount)
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not stage local mount",
+        )
+    })??;
+    let mut response = (StatusCode::CREATED, Json(json!({"key": key}))).into_response();
+    response.headers_mut().insert(
+        "x-ferrumgate-activation",
+        HeaderValue::from_static("restart"),
+    );
+    Ok(response)
 }
 
 #[cfg(unix)]

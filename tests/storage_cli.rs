@@ -466,6 +466,107 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         std::fs::read(fixture.path().join("visible.txt"))?,
         b"0123456789"
     );
+
+    let store = ConfigStore::open(&directory)?;
+    let before = store
+        .load_raw("storage")?
+        .context("storage configuration")?;
+    let previous: Value = serde_json::from_slice(&before)?;
+    let versions = store.versions("storage")?.len();
+    let draft = json!({
+        "key": "draft",
+        "name": "  Local draft  ",
+        "group": "  New  ",
+        "remark": "  Staged  ",
+        "path": many,
+    });
+    let body = draft.to_string();
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(create(MOUNTS, token, Some(&body)).await?.0, expected);
+    }
+    for (body, expected) in [
+        (
+            json!({"name":"Protected", "path":directory}).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"name":"Relative", "path":"many"}).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"name":"Enabled", "path":many, "enable":true}).to_string(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"key":"local", "name":"Conflict", "path":many}).to_string(),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"name":"a".repeat(8192), "path":many}).to_string(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::POST,
+                MOUNTS,
+                Some(&writer),
+                None,
+                Some(&body)
+            )
+            .await?
+            .0,
+            expected
+        );
+    }
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(before.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions);
+
+    let (status, headers, response) = create(MOUNTS, Some(&writer), Some(&body)).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response)?,
+        json!({"key":"draft"})
+    );
+    let saved = store.load_raw("storage")?.context("saved draft")?;
+    let document: Value = serde_json::from_slice(&saved)?;
+    let mounts = document["mounts"].as_array().context("saved mounts")?;
+    let existing = previous["mounts"].as_array().context("previous mounts")?;
+    assert_eq!(mounts.len(), existing.len() + 1);
+    assert_eq!(&mounts[..existing.len()], existing.as_slice());
+    assert_eq!(document["maxListEntries"], previous["maxListEntries"]);
+    assert_eq!(store.versions("storage")?.len(), versions + 1);
+    assert_eq!(
+        create(MOUNTS, Some(&writer), Some(&body)).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(saved.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 1);
+    let (_, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&data)?, inventory);
+
     fgate.kill().await?;
+    let reloaded = fg_storage::Module::configured(store)?.context("reloaded storage module")?;
+    let draft = reloaded
+        .manager()
+        .get_mount("draft")
+        .context("reloaded draft")?;
+    assert_eq!(draft.name, "Local draft");
+    assert_eq!(draft.group, "New");
+    assert_eq!(draft.remark, "Staged");
+    assert_eq!(draft.path, many);
+    assert!(!draft.enable);
+    assert!(draft.read_only);
     Ok(())
 }
