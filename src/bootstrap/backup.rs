@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+#[cfg(unix)]
+use axum::extract::{Query, rejection::QueryRejection};
 use axum::{
     Json,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
@@ -28,6 +30,14 @@ const RETENTION_PATH: &str = "/api/backup/retention-preview";
 struct EncryptedPreflight {
     #[serde(default)]
     password: String,
+}
+
+#[cfg(unix)]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadPreflightQuery {
+    #[serde(default)]
+    compare: bool,
 }
 
 pub(super) fn prepare(
@@ -127,9 +137,13 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                 UPLOAD_PREFLIGHT_PATH,
                 "Check a plain backup upload without restoring it",
                 fg_backup::model::limits::MAX_UPLOAD_BYTES as u64,
-                move |body: axum::body::Body| async move {
+                move |query: Result<Query<UploadPreflightQuery>, QueryRejection>,
+                      body: axum::body::Body| async move {
+                    let Query(query) = query.map_err(|_| {
+                        ApiError::new(StatusCode::BAD_REQUEST, "invalid backup preflight query")
+                    })?;
                     upload_preflight
-                        .uploaded_restore_preflight(body)
+                        .uploaded_restore_preflight(body, query.compare)
                         .await
                         .map(Json)
                         .map_err(preflight_error)

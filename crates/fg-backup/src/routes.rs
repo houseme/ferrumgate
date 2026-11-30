@@ -467,9 +467,10 @@ mod tests {
         let manager = BackupManager::load(store, crate::Deps::default())?;
         {
             let (reader, _writer) = tokio::io::duplex(64);
-            let upload = manager.uploaded_restore_preflight(Body::from_stream(
-                tokio_util::io::ReaderStream::new(reader),
-            ));
+            let upload = manager.uploaded_restore_preflight(
+                Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
+                true,
+            );
             tokio::pin!(upload);
             tokio::select! {
                 biased;
@@ -477,7 +478,9 @@ mod tests {
                 () = std::future::ready(()) => {},
             }
             assert!(matches!(
-                manager.uploaded_restore_preflight(Body::empty()).await,
+                manager
+                    .uploaded_restore_preflight(Body::empty(), false)
+                    .await,
                 Err(ManagerError::Conflict(_))
             ));
             assert!(
@@ -489,7 +492,9 @@ mod tests {
             );
         }
         assert!(matches!(
-            manager.uploaded_restore_preflight(Body::empty()).await,
+            manager
+                .uploaded_restore_preflight(Body::empty(), false)
+                .await,
             Err(ManagerError::Restore(_))
         ));
         Ok(())

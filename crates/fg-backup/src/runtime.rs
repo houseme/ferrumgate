@@ -772,6 +772,7 @@ impl BackupManager {
     pub async fn uploaded_restore_preflight(
         &self,
         body: axum::body::Body,
+        compare: bool,
     ) -> std::result::Result<restore::UploadedRestorePreflight, ManagerError> {
         let permit = self
             .upload_preflight_slot
@@ -798,10 +799,19 @@ impl BackupManager {
             .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
         let cancel = self.cancel.child_token();
         let _cancel = cancel.clone().drop_guard();
+        let downloads = compare.then(|| self.downloads.clone());
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _lock = lock;
             let zip = restore::preflight_zip(bytes, None)?;
+            if let Some(downloads) = downloads {
+                let compared = downloads.compare_restore_archive(&zip, &cancel)?;
+                return Ok(restore::UploadedRestorePreflight {
+                    entry_count: compared.entry_count,
+                    has_account: compared.has_account,
+                    changes: Some(compared.changes),
+                });
+            }
             let mut result = restore::UploadedRestorePreflight::default();
             archive::visit_validated_entries(&zip, |entry| {
                 if cancel.is_cancelled() {

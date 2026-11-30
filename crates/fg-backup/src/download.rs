@@ -149,15 +149,7 @@ impl LocalDownloads {
         password: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<RestorePreflight, ManagerError> {
-        let ensure_running = || {
-            if cancel.is_cancelled() {
-                return Err(ManagerError::Conflict(
-                    "backup preflight was canceled".into(),
-                ));
-            }
-            Ok(())
-        };
-        ensure_running()?;
+        ensure_preflight_running(cancel)?;
         if parse_backup_timestamp(name).is_none() {
             return Err(ManagerError::BadRequest("invalid backup filename".into()));
         }
@@ -170,13 +162,21 @@ impl LocalDownloads {
         file.take(limit as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|_| ManagerError::Io("backup preflight failed".into()))?;
-        ensure_running()?;
+        ensure_preflight_running(cancel)?;
         let zip = restore::preflight_zip(data.into(), password)?;
-        ensure_running()?;
+        self.compare_restore_archive(&zip, cancel)
+    }
+
+    pub(crate) fn compare_restore_archive(
+        &self,
+        zip: &[u8],
+        cancel: &CancellationToken,
+    ) -> Result<RestorePreflight, ManagerError> {
+        ensure_preflight_running(cancel)?;
         let owner = self.config_dir.metadata().map_err(io_error)?.uid();
         let mut result = RestorePreflight::default();
-        archive::visit_validated_entries(&zip, |entry| {
-            ensure_running()?;
+        archive::visit_validated_entries(zip, |entry| {
+            ensure_preflight_running(cancel)?;
             result.entry_count += 1;
             result.has_account |= entry.name == "account.json";
             let changes = &mut result.changes;
@@ -192,7 +192,7 @@ impl LocalDownloads {
             bucket.push(entry.name);
             Ok::<_, ManagerError>(())
         })?;
-        ensure_running()?;
+        ensure_preflight_running(cancel)?;
         let changes = &mut result.changes;
         changes.added.sort_unstable();
         changes.replaced.sort_unstable();
@@ -242,6 +242,15 @@ impl LocalDownloads {
         }
         Ok(candidates)
     }
+}
+
+fn ensure_preflight_running(cancel: &CancellationToken) -> Result<(), ManagerError> {
+    if cancel.is_cancelled() {
+        return Err(ManagerError::Conflict(
+            "backup preflight was canceled".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn compare_current(

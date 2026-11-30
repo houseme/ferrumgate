@@ -577,6 +577,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let (parts, _) = send_once(address, get).await?;
         assert_eq!(parts.status, StatusCode::UNPROCESSABLE_ENTITY);
 
+        let mut saved_changes = None;
         for (token, cookie, body, expected) in [
             (
                 None,
@@ -644,41 +645,82 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                     preview["changes"]["preserved"],
                     json!(["account.json", "tokens.json"])
                 );
+                saved_changes = Some(preview["changes"].clone());
             }
         }
 
         let plain = Bytes::from(std::fs::read(&archive)?);
-        for (token, cookie, bytes, expected) in [
-            (None, None, plain.clone(), StatusCode::UNAUTHORIZED),
+        let compare_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=true");
+        let summary_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=false");
+        let invalid_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=maybe");
+        for (path, token, cookie, bytes, expected) in [
             (
+                UPLOAD_PREFLIGHT_PATH,
+                None,
+                None,
+                plain.clone(),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                compare_path.as_str(),
                 Some(writer.as_str()),
                 None,
                 plain.clone(),
                 StatusCode::FORBIDDEN,
             ),
             (
+                compare_path.as_str(),
                 None,
                 Some(viewer_cookie.as_str()),
                 plain.clone(),
                 StatusCode::FORBIDDEN,
             ),
             (
+                UPLOAD_PREFLIGHT_PATH,
                 None,
                 Some(admin_cookie.as_str()),
                 Bytes::from_static(b"fixture-invalid-upload"),
                 StatusCode::BAD_REQUEST,
             ),
             (
+                compare_path.as_str(),
                 None,
                 Some(admin_cookie.as_str()),
                 Bytes::copy_from_slice(&encrypted),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
-            (None, Some(admin_cookie.as_str()), plain, StatusCode::OK),
+            (
+                invalid_path.as_str(),
+                None,
+                Some(admin_cookie.as_str()),
+                plain.clone(),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                UPLOAD_PREFLIGHT_PATH,
+                None,
+                Some(admin_cookie.as_str()),
+                plain.clone(),
+                StatusCode::OK,
+            ),
+            (
+                summary_path.as_str(),
+                None,
+                Some(admin_cookie.as_str()),
+                plain.clone(),
+                StatusCode::OK,
+            ),
+            (
+                compare_path.as_str(),
+                None,
+                Some(admin_cookie.as_str()),
+                plain,
+                StatusCode::OK,
+            ),
         ] {
             let mut builder = Request::builder()
                 .method(Method::POST)
-                .uri(UPLOAD_PREFLIGHT_PATH)
+                .uri(path)
                 .header(header::HOST, address.to_string())
                 .header(header::CONTENT_TYPE, "application/zip");
             if let Some(token) = token {
@@ -692,10 +734,13 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
             assert!(!std::str::from_utf8(&response)?.contains("fixture-"));
             if expected == StatusCode::OK {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&response)?,
-                    json!({"entryCount": contents.entries.len(), "hasAccount": true})
-                );
+                let mut expected =
+                    json!({"entryCount": contents.entries.len(), "hasAccount": true});
+                if path == compare_path {
+                    expected["changes"] =
+                        saved_changes.clone().context("saved archive comparison")?;
+                }
+                assert_eq!(serde_json::from_slice::<Value>(&response)?, expected);
             }
         }
         let mut oversized = TcpStream::connect(address).await?;

@@ -102,13 +102,15 @@ pub struct RestoreChanges {
     pub preserved: Vec<String>,
 }
 
-/// Summary for a supplied archive without comparing the live configuration.
+/// Summary for a supplied archive, with differences when requested.
 #[cfg(unix)]
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadedRestorePreflight {
     pub entry_count: usize,
     pub has_account: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<RestoreChanges>,
 }
 
 #[cfg(unix)]
