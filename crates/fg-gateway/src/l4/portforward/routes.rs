@@ -182,12 +182,82 @@ pub type Change<T> = Result<(T, bool), Failure>;
 
 /// Checks the routes against the TCP/UDP compiler used at process startup.
 pub fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
+    checked_candidate(config).map(|_| ())
+}
+
+/// Checks a saved replacement and reports whether its staged delta only
+/// changes source policy. The reload itself still checks the live startup
+/// configuration, which can differ from the previous saved file.
+pub fn check_rule_replacement(
+    previous: FileConfig,
+    candidate: &FileConfig,
+) -> Result<bool, Failure> {
+    let (tcp, udp) = checked_candidate(candidate)?;
+    #[cfg(unix)]
+    {
+        let previous = normalize(previous);
+        if previous.settings != candidate.settings
+            || !previous.settings.enable
+            || previous.rules.len() != candidate.rules.len()
+        {
+            return Ok(false);
+        }
+        let mut source_changed = false;
+        for (before, after) in previous.rules.iter().zip(&candidate.rules) {
+            if before == after {
+                continue;
+            }
+            if !before.enable
+                || before.access == after.access
+                || *before
+                    != (Rule {
+                        access: before.access.clone(),
+                        ..after.clone()
+                    })
+            {
+                return Ok(false);
+            }
+            source_changed = true;
+        }
+        if !source_changed {
+            return Ok(false);
+        }
+        let Ok((previous_tcp, previous_udp)) = checked_candidate(&previous) else {
+            return Ok(false);
+        };
+        Ok(previous_tcp.len() == tcp.len()
+            && previous_udp.len() == udp.len()
+            && tcp
+                .iter()
+                .zip(&previous_tcp)
+                .all(|(new, old)| new.same_startup(old))
+            && udp
+                .iter()
+                .zip(&previous_udp)
+                .all(|(new, old)| new.same_startup(old)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (previous, tcp, udp);
+        Ok(false)
+    }
+}
+
+fn checked_candidate(
+    config: &FileConfig,
+) -> Result<
+    (
+        Vec<crate::tcp_forward::TcpForward>,
+        Vec<crate::udp_forward::UdpForward>,
+    ),
+    Failure,
+> {
     let problems = validate(config);
     if !problems.is_empty() {
         return Err(Failure::Problems(problems));
     }
     if !config.settings.enable {
-        return Ok(());
+        return Ok((Vec::new(), Vec::new()));
     }
     let max = crate::forward_ports::MAX_LISTENERS;
     let mut tcp_count = 0;
@@ -217,12 +287,12 @@ pub fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
     })?;
     let mut listens = HashSet::with_capacity(tcp.len().max(udp.len()));
     let duplicate = tcp
-        .into_iter()
+        .iter()
         .any(|rule| rule.listen.port() != 0 && !listens.insert(rule.listen));
     listens.clear();
     if duplicate
         || udp
-            .into_iter()
+            .iter()
             .any(|rule| rule.listen.port() != 0 && !listens.insert(rule.listen))
     {
         return Err(Failure::Api(
@@ -230,7 +300,7 @@ pub fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
             "duplicate port forwarding listener",
         ));
     }
-    Ok(())
+    Ok((tcp, udp))
 }
 
 /// Serializes writers, applies the change to a candidate, persists the
@@ -698,6 +768,31 @@ mod tests {
     use http_body_util::BodyExt;
     use hyper::header::CONTENT_TYPE;
     use hyper_util::rt::TokioIo;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_source_policy_replacement_is_eligible_for_live_reload() -> anyhow::Result<()> {
+        let mut rule = base_rule("edge");
+        rule["enable"] = true.into();
+        rule["protocols"] = json!(["tcp", "udp"]);
+        let original: FileConfig = serde_json::from_value(json!({"rules": [rule]}))?;
+        let mut candidate = normalize(original.clone());
+        candidate.rules[0].access.deny = vec!["127.0.0.1".into()];
+        assert!(matches!(
+            check_rule_replacement(original.clone(), &candidate),
+            Ok(true)
+        ));
+
+        candidate.rules[0].listen_ports = "18181".into();
+        assert!(matches!(
+            check_rule_replacement(original.clone(), &candidate),
+            Ok(false)
+        ));
+        candidate.rules[0].listen_ports = original.rules[0].listen_ports.clone();
+        candidate.rules[0].access.deny = vec!["invalid".into()];
+        assert!(check_rule_replacement(original, &candidate).is_err());
+        Ok(())
+    }
 
     /// A mounted router over a temp file, counting persist/on_change calls.
     struct Harness {

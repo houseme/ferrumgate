@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     process::Command,
     time::timeout,
 };
@@ -112,8 +112,10 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     drop(tokens);
 
     let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let udp_backend = UdpSocket::bind(backend.local_addr()?).await?;
     let reserved = TcpListener::bind("127.0.0.1:0").await?;
     let forwarding = reserved.local_addr()?;
+    let reserved_udp = UdpSocket::bind(forwarding).await?;
     store.save(
         "portforward",
         &json!({
@@ -122,7 +124,7 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
                 "key": "edge",
                 "name": "loopback edge",
                 "enable": true,
-                "protocols": ["tcp"],
+                "protocols": ["tcp", "udp"],
                 "listen_address": "127.0.0.1",
                 "listen_ports": forwarding.port().to_string(),
                 "target_addresses": [backend.local_addr()?.to_string()],
@@ -130,6 +132,7 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         }),
     )?;
     drop(reserved);
+    drop(reserved_udp);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["run", "--config-dir"])
@@ -199,6 +202,14 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     let mut buffer = [0; 6];
     timeout(DEADLINE, upstream.read_exact(&mut buffer)).await??;
     assert_eq!(&buffer, b"before");
+    let udp_client = UdpSocket::bind("127.0.0.1:0").await?;
+    udp_client.connect(forwarding).await?;
+    udp_client.send(b"before").await?;
+    let (bytes, peer) = timeout(DEADLINE, udp_backend.recv_from(&mut buffer)).await??;
+    assert_eq!(&buffer[..bytes], b"before");
+    udp_backend.send_to(b"before", peer).await?;
+    let bytes = timeout(DEADLINE, udp_client.recv(&mut buffer)).await??;
+    assert_eq!(&buffer[..bytes], b"before");
 
     let group = json!({"keys": ["edge"], "group": "  Ops  "});
     let original = store.load_raw("portforward")?;
@@ -228,6 +239,69 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     expected[0]["group"] = json!("Ops");
     assert_eq!(after, expected);
     assert_eq!(store.versions("portforward")?.len(), 1);
+
+    #[cfg(unix)]
+    {
+        let mut replacement = after[0].clone();
+        replacement["deny"] = json!(["127.0.0.1"]);
+        let path = "/api/portforward/rules/edge";
+        let (status, saved, activation) = call_with_activation(
+            admin,
+            Method::PUT,
+            path,
+            Some(&write),
+            Some(replacement.clone()),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved, replacement);
+        assert_eq!(activation.as_deref(), Some("reload-or-restart"));
+        assert_eq!(store.versions("portforward")?.len(), 2);
+        assert_eq!(
+            call_with_activation(admin, Method::PUT, path, Some(&write), Some(replacement)).await?,
+            (StatusCode::OK, saved, None)
+        );
+        assert_eq!(store.versions("portforward")?.len(), 2);
+
+        let pid = child.id().context("fgate pid")?;
+        let sent = Command::new("kill")
+            .args(["-HUP", &pid.to_string()])
+            .status()
+            .await?;
+        assert!(sent.success());
+        timeout(DEADLINE, async {
+            while let Some(line) = lines.next_line().await? {
+                if line.contains("configuration reloaded") {
+                    return Ok(());
+                }
+                if line.contains("configuration reload rejected") {
+                    anyhow::bail!("forwarding source policy reload rejected");
+                }
+            }
+            anyhow::bail!("fgate exited before forwarding source policy reload")
+        })
+        .await??;
+
+        forwarded.write_all(b"stayed").await?;
+        timeout(DEADLINE, upstream.read_exact(&mut buffer)).await??;
+        assert_eq!(&buffer, b"stayed");
+        let mut denied = timeout(DEADLINE, TcpStream::connect(forwarding)).await??;
+        let result = timeout(DEADLINE, denied.read(&mut buffer)).await?;
+        match result {
+            Ok(bytes) => assert_eq!(bytes, 0),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        udp_client.send(b"denied").await?;
+        assert!(
+            timeout(
+                Duration::from_millis(250),
+                udp_backend.recv_from(&mut buffer)
+            )
+            .await
+            .is_err()
+        );
+    }
+
     let mut draft = after[0].clone();
     draft["key"] = json!("draft");
     let original = store.load_raw("portforward")?;

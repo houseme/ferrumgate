@@ -25,6 +25,13 @@ struct PortforwardAdmin {
     workers: Arc<Semaphore>,
 }
 
+#[derive(Clone, Copy)]
+enum ChangeKind {
+    Metadata,
+    Restart,
+    RuleReplacement,
+}
+
 pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
     let admin = Arc::new(PortforwardAdmin {
         store,
@@ -52,7 +59,9 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             {
                 let admin = admin.clone();
                 move |ApiJson(rule): ApiJson<Rule>| {
-                    admin.change(true, move |config| routes::create_rule(config, rule))
+                    admin.change(ChangeKind::Restart, move |config| {
+                        routes::create_rule(config, rule)
+                    })
                 }
             },
         )
@@ -63,7 +72,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             {
                 let admin = admin.clone();
                 move |key: Result<Path<String>, PathRejection>, ApiJson(rule): ApiJson<Rule>| {
-                    admin.change(true, move |config| {
+                    admin.change(ChangeKind::Restart, move |config| {
                         routes::copy_rule(config, item_key(key)?, rule)
                     })
                 }
@@ -76,7 +85,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             {
                 let admin = admin.clone();
                 move |key: Result<Path<String>, PathRejection>, ApiJson(rule): ApiJson<Rule>| {
-                    admin.change(true, move |config| {
+                    admin.change(ChangeKind::RuleReplacement, move |config| {
                         routes::replace_rule(config, item_key(key)?, rule)
                     })
                 }
@@ -89,7 +98,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             {
                 let admin = admin.clone();
                 move |key: Result<Path<String>, PathRejection>| {
-                    admin.change(true, move |config| {
+                    admin.change(ChangeKind::Restart, move |config| {
                         routes::delete_rule(config, item_key(key)?)
                     })
                 }
@@ -103,7 +112,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 let admin = admin.clone();
                 move |key: Result<Path<String>, PathRejection>,
                       ApiJson(Enable { enable }): ApiJson<Enable>| {
-                    admin.change(true, move |config| {
+                    admin.change(ChangeKind::Restart, move |config| {
                         routes::enable_rule(config, item_key(key)?, enable)
                     })
                 }
@@ -116,7 +125,9 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             {
                 let admin = admin.clone();
                 move |ApiJson(Keys { keys }): ApiJson<Keys>| {
-                    admin.change(false, move |config| routes::order_rules(config, keys))
+                    admin.change(ChangeKind::Metadata, move |config| {
+                        routes::order_rules(config, keys)
+                    })
                 }
             },
         )
@@ -127,7 +138,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             {
                 let admin = admin.clone();
                 move |ApiJson(BatchEnable { keys, enable }): ApiJson<BatchEnable>| {
-                    admin.change(true, move |config| {
+                    admin.change(ChangeKind::Restart, move |config| {
                         routes::enable_rules(config, keys, enable)
                     })
                 }
@@ -140,7 +151,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             {
                 let admin = admin.clone();
                 move |ApiJson(Group { keys, group }): ApiJson<Group>| {
-                    admin.change(false, move |config| {
+                    admin.change(ChangeKind::Metadata, move |config| {
                         let changed = routes::group_rules(config, keys, group)?;
                         Ok((Json(json!({"ok": true})), changed))
                     })
@@ -154,7 +165,9 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             {
                 let admin = admin.clone();
                 move |ApiJson(Keys { keys }): ApiJson<Keys>| {
-                    admin.change(true, move |config| routes::delete_rules(config, keys))
+                    admin.change(ChangeKind::Restart, move |config| {
+                        routes::delete_rules(config, keys)
+                    })
                 }
             },
         )
@@ -163,7 +176,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             "/api/portforward/settings",
             "Replace port forwarding settings",
             move |ApiJson(settings): ApiJson<Settings>| {
-                admin.change(true, move |config| {
+                admin.change(ChangeKind::Restart, move |config| {
                     routes::replace_settings(config, settings)
                 })
             },
@@ -173,14 +186,15 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
 impl PortforwardAdmin {
     async fn change<T: IntoResponse + Send + 'static>(
         self: Arc<Self>,
-        restart: bool,
+        kind: ChangeKind,
         apply: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
     ) -> Result<Response, Failure> {
-        let (value, changed) = self
+        let (value, activation) = self
             .with_config(move |store, raw, mut config| {
+                let previous = matches!(kind, ChangeKind::RuleReplacement).then(|| config.clone());
                 let (value, changed) = apply(&mut config)?;
                 if !changed {
-                    return Ok((value, false));
+                    return Ok((value, None));
                 }
                 let size = serde_json::to_vec_pretty(&config)
                     .map(|bytes| bytes.len())
@@ -191,9 +205,20 @@ impl PortforwardAdmin {
                         "port forwarding configuration would exceed 1 MiB",
                     ));
                 }
-                if restart {
-                    routes::check_candidate(&config)?;
-                }
+                let activation = match (kind, previous) {
+                    (ChangeKind::Metadata, _) => None,
+                    (ChangeKind::RuleReplacement, Some(previous)) => {
+                        Some(if routes::check_rule_replacement(previous, &config)? {
+                            "reload-or-restart"
+                        } else {
+                            "restart"
+                        })
+                    }
+                    _ => {
+                        routes::check_candidate(&config)?;
+                        Some("restart")
+                    }
+                };
                 if store
                     .save_if_unchanged(CONFIG, raw, &config)
                     .map_err(|_| internal("could not save port forwarding configuration"))?
@@ -204,14 +229,14 @@ impl PortforwardAdmin {
                         "port forwarding configuration changed; read it and retry",
                     ));
                 }
-                Ok((value, true))
+                Ok((value, activation))
             })
             .await?;
         let mut response = value.into_response();
-        if changed && restart {
+        if let Some(activation) = activation {
             response.headers_mut().insert(
                 "x-ferrumgate-activation",
-                HeaderValue::from_static("restart"),
+                HeaderValue::from_static(activation),
             );
         }
         Ok(response)
