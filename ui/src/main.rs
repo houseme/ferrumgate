@@ -12,6 +12,7 @@ mod forward_view;
 mod list;
 mod openapi_view;
 mod perf_view;
+mod protocol_view;
 mod storage_view;
 mod system_view;
 mod web_view;
@@ -30,6 +31,7 @@ enum Route {
     Web,
     Certificates,
     Forward,
+    Protocol,
     Performance,
     Docker,
     Cron,
@@ -40,12 +42,13 @@ enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
         Self::Certificates,
         Self::Forward,
+        Self::Protocol,
         Self::Performance,
         Self::Docker,
         Self::Cron,
@@ -62,6 +65,7 @@ impl Route {
             Self::Web => "#/web",
             Self::Certificates => "#/certificates",
             Self::Forward => "#/forward",
+            Self::Protocol => "#/protocol-routing",
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
             Self::Cron => "#/cron",
@@ -79,6 +83,7 @@ impl Route {
             Self::Web => "Web 服务",
             Self::Certificates => "SSL 证书",
             Self::Forward => "端口转发",
+            Self::Protocol => "协议分流",
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
             Self::Cron => "计划任务",
@@ -474,6 +479,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Web => view! { <web_view::WebView/> }.into_any(),
             Route::Certificates => view! { <cert_view::CertView/> }.into_any(),
             Route::Forward => view! { <forward_view::ForwardView/> }.into_any(),
+            Route::Protocol => view! { <protocol_view::ProtocolView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
