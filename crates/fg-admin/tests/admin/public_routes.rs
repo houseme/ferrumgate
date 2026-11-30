@@ -112,13 +112,23 @@ async fn public_routes_share_the_request_boundary_and_own_their_credentials() ->
             status
         );
     }
-    let oversized = Bytes::from(vec![b' '; (4 << 20) + 1]);
+    // Keep the body unsent to verify rejection from the declared length alone.
+    let status_line = timeout(Duration::from_secs(5), async {
+        let mut stream = TcpStream::connect(server.listen).await?;
+        let length = (4 << 20) + 1;
+        let headers = format!(
+            "POST /api/login HTTP/1.1\r\nHost: admin.test\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n\r\n"
+        );
+        stream.write_all(headers.as_bytes()).await?;
+        let mut status = String::new();
+        BufReader::new(stream).read_line(&mut status).await?;
+        Ok::<_, std::io::Error>(status)
+    })
+    .await??;
     assert_eq!(
-        server
-            .call("POST", "/api/login", &[content_type], oversized)
-            .await?
-            .0,
-        StatusCode::PAYLOAD_TOO_LARGE
+        status_line.split_whitespace().nth(1),
+        Some(StatusCode::PAYLOAD_TOO_LARGE.as_str()),
+        "{status_line}"
     );
     for id in [None, Some("admin"), Some("writer")] {
         let headers: Vec<_> = id.into_iter().map(|id| ("x-test-id", id)).collect();
