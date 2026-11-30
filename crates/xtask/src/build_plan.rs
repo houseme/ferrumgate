@@ -3,6 +3,7 @@
 use std::{io::Read, path::Path};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use fg_release_sig::artifact_name_key;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -14,7 +15,7 @@ use crate::{
         resolve::{ResolveOptions, Resolved, resolve, version_ok},
     },
     package::{
-        targets::{Target, parse_targets},
+        targets::{Kind, Target, local_asset_name, parse_targets},
         tools::sha256_bytes,
     },
 };
@@ -52,6 +53,15 @@ struct BuildPlan {
     /// Identity of an artifact request, including its release and target set.
     #[serde(rename = "artifactKey", skip_serializing_if = "Option::is_none")]
     artifact_key: Option<String>,
+    /// Predicted filenames produced by the local tar packaging path.
+    #[serde(rename = "tarArchives", skip_serializing_if = "Option::is_none")]
+    tar_archives: Option<Vec<TarArchive>>,
+}
+
+#[derive(Serialize)]
+struct TarArchive {
+    target: &'static str,
+    filename: String,
 }
 
 impl BuildRequest {
@@ -116,7 +126,19 @@ impl BuildRequest {
             .context("resolved language is not in the manifest")?
             .locales
             .clone();
-        let artifact_key = self.version.map(|version| {
+        let (artifact_key, tar_archives) = if let Some(version) = self.version {
+            let tar_archives = targets
+                .iter()
+                .filter(|target| target.kind == Kind::Tar)
+                .map(|target| {
+                    let filename = local_asset_name(&version, &selection.profile, target.id);
+                    artifact_name_key(&filename).context("invalid release archive name")?;
+                    Ok(TarArchive {
+                        target: target.id,
+                        filename,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
             let mut modules: Vec<_> = selection.included.iter().map(String::as_str).collect();
             let mut target_ids: Vec<_> = targets.iter().map(|target| target.id).collect();
             modules.sort_unstable();
@@ -127,13 +149,16 @@ impl BuildRequest {
                 modules.join(","),
                 target_ids.join(",")
             );
-            sha256_bytes(material.as_bytes())
-        });
+            (Some(sha256_bytes(material.as_bytes())), Some(tar_archives))
+        } else {
+            (None, None)
+        };
         Ok(BuildPlan {
             selection,
             locales,
             targets,
             artifact_key,
+            tar_archives,
         })
     }
 }
@@ -166,7 +191,7 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
             "Usage: cargo xtask build-plan < request.json\n",
             "       cargo xtask build-plan --options\n\n",
             "Request fields: modules (ID array) or preset (ID), lang (ID), targets (ID array).\n",
-            "Set version (release tag, e.g. v1.2.3) to include artifactKey."
+            "Set version (release tag, e.g. v1.2.3) to include artifactKey and planned tarArchives."
         ));
         return Ok(());
     }

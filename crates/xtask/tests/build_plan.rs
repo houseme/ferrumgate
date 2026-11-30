@@ -96,6 +96,7 @@ fn matches_module_resolution_and_adds_ordered_packaging_metadata() {
     assert_eq!(plan["targets"][1]["kind"], "fpk");
     assert_eq!(plan["targets"].as_array().unwrap().len(), 2);
     assert!(plan.get("artifactKey").is_none());
+    assert!(plan.get("tarArchives").is_none());
 }
 
 #[test]
@@ -144,6 +145,28 @@ fn artifact_identity_covers_the_release_and_effective_selection() {
 }
 
 #[test]
+fn versioned_preview_names_only_the_selected_tar_archives() {
+    let plan = preview(
+        br#"{"version":"v2.3.4","preset":"minimal","targets":["darwin-arm64","fnos-arm","docker","linux-arm64","openwrt-amd64","linux-arm64"]}"#,
+    );
+    assert!(plan.status.success(), "{plan:?}");
+    let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+    let profile = plan["profile"].as_str().unwrap();
+    assert_eq!(
+        plan["tarArchives"],
+        json!([
+            {"target":"linux-arm64", "filename":format!("fgate_v2.3.4_{profile}_linux-arm64.tar.gz")},
+            {"target":"darwin-arm64", "filename":format!("fgate_v2.3.4_{profile}_darwin-arm64.tar.gz")}
+        ])
+    );
+
+    let non_tar = preview(br#"{"version":"v2.3.4","targets":["docker","fnos-arm"]}"#);
+    assert!(non_tar.status.success(), "{non_tar:?}");
+    let non_tar: Value = serde_json::from_slice(&non_tar.stdout).unwrap();
+    assert_eq!(non_tar["tarArchives"], json!([]));
+}
+
+#[test]
 fn preview_rejects_unknown_values_extra_fields_and_oversized_requests() {
     for request in [
         json!({"cargoArgs": ["--release"]}),
@@ -160,6 +183,7 @@ fn preview_rejects_unknown_values_extra_fields_and_oversized_requests() {
         json!({"version": null}),
         json!({"version": "v1.2.3-dev"}),
         json!({"version": "v1.2/3"}),
+        json!({"version": format!("v1.{}", "2".repeat(240)), "targets": ["linux-arm64"]}),
         json!({"modules": vec!["backup"; 25]}),
         json!({"targets": vec!["linux-arm64"; 20]}),
     ] {
