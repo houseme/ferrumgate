@@ -1365,12 +1365,21 @@ fn auth_reply(outcome: AuthPathReply) -> Reply {
             let Ok(status) = StatusCode::from_u16(status) else {
                 return reply(StatusCode::BAD_GATEWAY);
             };
-            let mut response =
-                Response::new(Either::Right(Either::Left(Full::new(Bytes::from(body)))));
-            *response.status_mut() = status;
-            response
-                .headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            let mut response = if content_type == auth::login_page::HTML {
+                fg_page::html_bytes(
+                    status,
+                    Bytes::from(body),
+                    false,
+                    Some(HeaderValue::from_static(auth::login_page::CSP)),
+                )
+            } else {
+                let mut response = Response::new(Bytes::from(body));
+                *response.status_mut() = status;
+                response
+                    .headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                response
+            };
             if !location.is_empty()
                 && let Ok(value) = HeaderValue::from_str(&location)
             {
@@ -1390,7 +1399,7 @@ fn auth_reply(outcome: AuthPathReply) -> Reply {
                     response.headers_mut().append(SET_COOKIE, cookie);
                 }
             }
-            response
+            response.map(|body| Either::Right(Either::Left(Full::new(body))))
         }
     }
 }

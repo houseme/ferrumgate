@@ -392,6 +392,7 @@ async fn web_auth_login_flow() -> Result<()> {
     let backend = echo_backend().await?;
     let site = auth_site("a.test", "alpha", backend.addr, |site| {
         site.web_auth = true;
+        site.login_style = "split".to_owned();
         site.users = vec!["alice:pw".to_owned()];
     });
     let gateway = spawn_auth_gateway(vec![site], b"web-secret", vec![]).await?;
@@ -406,7 +407,7 @@ async fn web_auth_login_flow() -> Result<()> {
     );
 
     // 登录页：200 + 表单（next 作为隐藏字段带回）。
-    let (status, _, body) = send(
+    let (status, fields, body) = send(
         gateway,
         "GET",
         &format!("{AUTH_PATH}?next=/html"),
@@ -416,6 +417,16 @@ async fn web_auth_login_flow() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(r#"<body class="fg-login-body skin-split">"#));
+    assert!(body.contains(r#"<aside class="fg-login-showcase"><h2>a.test</h2>"#));
+    assert!(body.contains("body.skin-split .fg-login-frame"));
+    assert!(!body.contains("<script"));
+    assert_eq!(fields["cache-control"], "no-store");
+    assert_eq!(fields["x-content-type-options"], "nosniff");
+    assert_eq!(
+        fields["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'self'"
+    );
     assert!(
         body.contains("<form") && body.contains("用户名") && body.contains("密码"),
         "the login page renders the form: {body}"
@@ -472,6 +483,8 @@ async fn web_auth_login_flow() -> Result<()> {
         body.contains("跨站提交被拒绝"),
         "the refusal is rendered: {body}"
     );
+    assert!(body.contains(r#"role="alert">跨站提交被拒绝"#));
+    assert!(body.contains(r#"<body class="fg-login-body skin-split">"#));
     assert!(
         set_cookie(&fields, "gately_site_").is_none(),
         "a refused login never sets a session cookie"
@@ -590,6 +603,7 @@ async fn shared_user_totp_step() -> Result<()> {
     const TOTP_SEED: &str = "JBSWY3DPEHPK3PXP";
     let site = auth_site("s.test", "totp", backend.addr, |site| {
         site.web_auth = true;
+        site.login_style = "pixel".to_owned();
         site.shared_users = true;
     });
     let gateway = spawn_auth_gateway(
@@ -609,6 +623,8 @@ async fn shared_user_totp_step() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "the password step needs the code");
+    assert!(body.contains(r#"<body class="fg-login-body skin-terminal">"#));
+    assert!(body.contains(r#"class="fg-input fg-input-totp" name="code""#));
     assert!(
         body.contains(r#"name="code""#),
         "the page shows the code input: {body}"
