@@ -698,9 +698,10 @@ async fn netbird_kernel_mode_conflict_reported_on_enable() {
 #[tokio::test]
 async fn netbird_blocked_instance_reports_reason_and_stays_stopped() {
     let harness = harness().await;
-    let created = harness.create(instance_json("main", json!({}))).await;
-    let key = created["key"].as_str().expect("key").to_owned();
-    // Remove the binaries: the next apply reports the missing program.
+    let key = create_running(&harness, "main").await;
+    wait_until(|| harness.starts(&key) > 0).await;
+    // Remove the fixture only after the daemon has started. The next apply
+    // must resolve the missing executable while replacing a running instance.
     let bin = harness.store.dir().join("bin");
     std::fs::remove_file(bin.join("netbird")).expect("remove");
     let mut update = instance_json("main", json!({}));
