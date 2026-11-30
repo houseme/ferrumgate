@@ -98,6 +98,13 @@ impl From<RestoreError> for ManagerError {
     }
 }
 
+#[cfg(unix)]
+impl From<archive::ArchiveError> for ManagerError {
+    fn from(value: archive::ArchiveError) -> Self {
+        Self::Restore(value.into())
+    }
+}
+
 /// Manages backup configuration (`ArcSwap<Settings>`), execution, retention, listing, and restore.
 pub struct BackupManager {
     store: Arc<ConfigStore>,
@@ -782,9 +789,11 @@ impl BackupManager {
             .try_lock_owned()
             .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
         let downloads = self.downloads.clone();
+        let cancel = self.cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
-            downloads.preflight_archive(&name, password.as_deref())
+            downloads.preflight_archive(&name, password.as_deref(), &cancel)
         })
         .await
         .map_err(|_| ManagerError::Io("backup preflight failed".into()))?

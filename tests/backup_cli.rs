@@ -316,12 +316,21 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let preview: Value =
             serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
         assert_eq!(
-            preview,
-            json!({
-                "entryCount": unpack_and_validate(&bytes)?.entries.len(),
-                "hasAccount": true,
-            })
+            preview["entryCount"],
+            unpack_and_validate(&bytes)?.entries.len()
         );
+        assert_eq!(preview["hasAccount"], true);
+        assert_eq!(preview["changes"]["added"], json!([]));
+        assert!(
+            preview["changes"]["unchanged"]
+                .as_array()
+                .is_some_and(|names| names.contains(&json!("fixture.json")))
+        );
+        assert_eq!(
+            preview["changes"]["preserved"],
+            json!(["account.json", "tokens.json"])
+        );
+        assert!(!preview.to_string().contains("fixture-archive-secret"));
         assert_eq!(store.load_raw("fixture")?, current);
         assert_eq!(
             store.load_raw("backup")?.as_deref(),
@@ -616,9 +625,16 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             if expected == StatusCode::OK {
                 assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
                 let preview: Value = serde_json::from_slice(&response)?;
+                assert_eq!(preview["entryCount"], contents.entries.len());
+                assert_eq!(preview["hasAccount"], true);
+                assert!(
+                    preview["changes"]["unchanged"]
+                        .as_array()
+                        .is_some_and(|names| names.contains(&json!("fixture.json")))
+                );
                 assert_eq!(
-                    preview,
-                    json!({"entryCount": contents.entries.len(), "hasAccount": true})
+                    preview["changes"]["preserved"],
+                    json!(["account.json", "tokens.json"])
                 );
             }
         }

@@ -84,37 +84,35 @@ pub type DiscardPendingFn = dyn Fn() + Send + Sync;
 
 /// The result of validating the backup's archive and JSON without applying it.
 #[cfg(unix)]
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestorePreflight {
     pub entry_count: usize,
     pub has_account: bool,
+    pub changes: RestoreChanges,
+}
+
+/// Observed file changes for a restore that preserves the current accounts.
+#[cfg(unix)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RestoreChanges {
+    pub added: Vec<String>,
+    pub replaced: Vec<String>,
+    pub unchanged: Vec<String>,
+    pub preserved: Vec<String>,
 }
 
 #[cfg(unix)]
-pub(crate) fn preflight_from_bytes(
+pub(crate) fn preflight_zip(
     raw_bytes: Vec<u8>,
     password: Option<&str>,
-) -> Result<RestorePreflight, RestoreError> {
+) -> Result<Vec<u8>, RestoreError> {
     check_payload_size(&raw_bytes)?;
-    let zip = match password {
-        Some(password) => {
-            let zip = crypto::decrypt_for_preflight(&raw_bytes, password)?;
-            drop(raw_bytes);
-            zip
-        }
-        None if crypto::is_encrypted(&raw_bytes) => return Err(RestoreError::PasswordRequired),
-        None => raw_bytes,
-    };
-    let mut result = RestorePreflight {
-        entry_count: 0,
-        has_account: false,
-    };
-    archive::visit_validated_entries(&zip, |entry| {
-        result.entry_count += 1;
-        result.has_account |= entry.name == "account.json";
-    })?;
-    Ok(result)
+    match password {
+        Some(password) => Ok(crypto::decrypt_for_preflight(&raw_bytes, password)?),
+        None if crypto::is_encrypted(&raw_bytes) => Err(RestoreError::PasswordRequired),
+        None => Ok(raw_bytes),
+    }
 }
 
 fn check_payload_size(raw_bytes: &[u8]) -> Result<(), RestoreError> {

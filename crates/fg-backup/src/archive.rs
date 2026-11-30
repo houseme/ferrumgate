@@ -386,15 +386,18 @@ pub fn pack_entries(
 /// - Validates every accepted top-level `*.json` entry as well-formed JSON.
 pub fn unpack_and_validate(zip_bytes: &[u8]) -> Result<ExtractedArchive, ArchiveError> {
     let mut entries = Vec::new();
-    let manifest = visit_validated_entries(zip_bytes, |entry| entries.push(entry))?;
+    let manifest = visit_validated_entries(zip_bytes, |entry| {
+        entries.push(entry);
+        Ok::<_, ArchiveError>(())
+    })?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(ExtractedArchive { entries, manifest })
 }
 
-pub(crate) fn visit_validated_entries(
+pub(crate) fn visit_validated_entries<E: From<ArchiveError>>(
     zip_bytes: &[u8],
-    mut visit: impl FnMut(ArchiveEntry),
-) -> Result<Option<ArchiveManifest>, ArchiveError> {
+    mut visit: impl FnMut(ArchiveEntry) -> Result<(), E>,
+) -> Result<Option<ArchiveManifest>, E> {
     let cursor = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|err| ArchiveError::Zip(err.to_string()))?;
 
@@ -402,7 +405,8 @@ pub(crate) fn visit_validated_entries(
     if archive.len() > limits::MAX_ARCHIVE_ENTRIES + 1 {
         return Err(ArchiveError::EntryCountExceeded {
             max: limits::MAX_ARCHIVE_ENTRIES,
-        });
+        }
+        .into());
     }
 
     let mut seen = HashSet::new();
@@ -421,7 +425,7 @@ pub(crate) fn visit_validated_entries(
         // 1. Validate path safety on every entry (never silently ignore traversal or symlinks).
         validate_zip_entry_path(&raw_name)?;
         if is_zip_symlink(&file) {
-            return Err(ArchiveError::SymlinkEntry(raw_name));
+            return Err(ArchiveError::SymlinkEntry(raw_name).into());
         }
         if file.is_dir() {
             continue;
@@ -445,24 +449,26 @@ pub(crate) fn visit_validated_entries(
         }
 
         if !is_valid_config_filename(&raw_name) {
-            return Err(ArchiveError::InvalidConfigName(raw_name));
+            return Err(ArchiveError::InvalidConfigName(raw_name).into());
         }
 
         if !seen.insert(raw_name.clone()) {
-            return Err(ArchiveError::DuplicateEntry(raw_name));
+            return Err(ArchiveError::DuplicateEntry(raw_name).into());
         }
 
         if seen.len() > limits::MAX_ARCHIVE_ENTRIES {
             return Err(ArchiveError::EntryCountExceeded {
                 max: limits::MAX_ARCHIVE_ENTRIES,
-            });
+            }
+            .into());
         }
 
         if file.size() > limits::MAX_SINGLE_FILE_BYTES as u64 {
             return Err(ArchiveError::SingleFileTooLarge {
                 name: raw_name,
                 max: limits::MAX_SINGLE_FILE_BYTES,
-            });
+            }
+            .into());
         }
 
         let remaining = limits::MAX_ARCHIVE_BYTES.saturating_sub(total_bytes);
@@ -483,7 +489,8 @@ pub(crate) fn visit_validated_entries(
         if total_bytes > limits::MAX_ARCHIVE_BYTES {
             return Err(ArchiveError::TotalSizeTooLarge {
                 max: limits::MAX_ARCHIVE_BYTES,
-            });
+            }
+            .into());
         }
 
         // 4. Validate JSON syntax strictly before allowing restore.
@@ -497,11 +504,11 @@ pub(crate) fn visit_validated_entries(
         visit(ArchiveEntry {
             name: raw_name,
             data,
-        });
+        })?;
     }
 
     if seen.is_empty() {
-        return Err(ArchiveError::EmptyArchive);
+        return Err(ArchiveError::EmptyArchive.into());
     }
 
     Ok(manifest)

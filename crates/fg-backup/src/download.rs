@@ -17,11 +17,12 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf, Take},
     sync::{OwnedSemaphorePermit, Semaphore},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     archive::{self, ArchiveEntry},
     model::limits,
-    restore::{self, RestoreError, RestorePreflight},
+    restore::{self, ACCOUNT_FILES, RestoreError, RestorePreflight},
     retention::{RetentionCandidate, parse_backup_timestamp},
     runtime::ManagerError,
 };
@@ -141,12 +142,22 @@ impl LocalDownloads {
         Ok(archive)
     }
 
-    /// Preflights a pinned local archive without opening any live settings.
+    /// Validates a pinned archive and compares the restore targets with the observed bytes.
     pub(crate) fn preflight_archive(
         &self,
         name: &str,
         password: Option<&str>,
+        cancel: &CancellationToken,
     ) -> Result<RestorePreflight, ManagerError> {
+        let ensure_running = || {
+            if cancel.is_cancelled() {
+                return Err(ManagerError::Conflict(
+                    "backup preflight was canceled".into(),
+                ));
+            }
+            Ok(())
+        };
+        ensure_running()?;
         if parse_backup_timestamp(name).is_none() {
             return Err(ManagerError::BadRequest("invalid backup filename".into()));
         }
@@ -159,7 +170,35 @@ impl LocalDownloads {
         file.take(limit as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|_| ManagerError::Io("backup preflight failed".into()))?;
-        restore::preflight_from_bytes(data, password).map_err(Into::into)
+        ensure_running()?;
+        let zip = restore::preflight_zip(data, password)?;
+        ensure_running()?;
+        let owner = self.config_dir.metadata().map_err(io_error)?.uid();
+        let mut result = RestorePreflight::default();
+        archive::visit_validated_entries(&zip, |entry| {
+            ensure_running()?;
+            result.entry_count += 1;
+            result.has_account |= entry.name == "account.json";
+            let changes = &mut result.changes;
+            let bucket = if ACCOUNT_FILES.contains(&entry.name.as_str()) {
+                &mut changes.preserved
+            } else {
+                match compare_current(&self.config_dir, owner, &entry)? {
+                    None => &mut changes.added,
+                    Some(true) => &mut changes.unchanged,
+                    Some(false) => &mut changes.replaced,
+                }
+            };
+            bucket.push(entry.name);
+            Ok::<_, ManagerError>(())
+        })?;
+        ensure_running()?;
+        let changes = &mut result.changes;
+        changes.added.sort_unstable();
+        changes.replaced.sort_unstable();
+        changes.unchanged.sort_unstable();
+        changes.preserved.sort_unstable();
+        Ok(result)
     }
 
     /// Reads directory entries and metadata without opening archive files.
@@ -203,6 +242,44 @@ impl LocalDownloads {
         }
         Ok(candidates)
     }
+}
+
+fn compare_current(
+    directory: &File,
+    owner: u32,
+    entry: &ArchiveEntry,
+) -> Result<Option<bool>, ManagerError> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let mut file = match openat(directory, entry.name.as_str(), flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::ACCESS | Errno::PERM | Errno::LOOP) => {
+            return Err(ManagerError::Forbidden(
+                "restore target is not a private configuration file".into(),
+            ));
+        }
+        Err(error) => return Err(io_error(error.into())),
+    };
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner || meta.mode() & 0o077 != 0 {
+        return Err(ManagerError::Forbidden(
+            "restore target is not a private configuration file".into(),
+        ));
+    }
+    if meta.len() != entry.data.len() as u64 {
+        return Ok(Some(false));
+    }
+    let mut buffer = [0u8; 8192];
+    for expected in entry.data.chunks(buffer.len()) {
+        let actual = &mut buffer[..expected.len()];
+        match file.read_exact(actual) {
+            Ok(()) if actual == expected => {}
+            Ok(()) => return Ok(Some(false)),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Some(false)),
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+    Ok(Some(file.read(&mut buffer[..1]).map_err(io_error)? == 0))
 }
 
 fn open_local_directory(config_dir: &File, owner: u32) -> Result<Option<File>, ManagerError> {
@@ -402,6 +479,7 @@ mod tests {
         };
 
         let config = tempfile::tempdir()?;
+        let cancel = CancellationToken::new();
         let directory = config.path().join(limits::LOCAL_BACKUP_DIR);
         DirBuilder::new().mode(0o700).create(&directory)?;
         let downloads = LocalDownloads::open(config.path())?;
@@ -415,25 +493,25 @@ mod tests {
         let archive = directory.join(NAME);
         write_private(&archive, &bytes)?;
         assert_eq!(
-            downloads.preflight_archive(NAME, None)?,
-            RestorePreflight {
-                entry_count: 1,
-                has_account: false,
-            }
+            downloads
+                .preflight_archive(NAME, None, &cancel)?
+                .changes
+                .added,
+            ["fixture.json"]
         );
         assert_eq!(fs::read(archive)?, bytes);
 
         let invalid = "ferrumgate-backup-20261129-000001.zip";
         write_private(&directory.join(invalid), b"not a zip")?;
         assert!(matches!(
-            downloads.preflight_archive(invalid, None),
+            downloads.preflight_archive(invalid, None, &cancel),
             Err(ManagerError::Restore(RestoreError::Archive(_)))
         ));
 
         let encrypted = "ferrumgate-backup-20261129-000002.zip.enc";
         write_private(&directory.join(encrypted), crypto::MAGIC)?;
         assert!(matches!(
-            downloads.preflight_archive(encrypted, None),
+            downloads.preflight_archive(encrypted, None, &cancel),
             Err(ManagerError::Restore(RestoreError::PasswordRequired))
         ));
 
@@ -445,8 +523,61 @@ mod tests {
             .open(directory.join(large))?
             .set_len(limits::MAX_UPLOAD_BYTES as u64 + 1)?;
         assert!(matches!(
-            downloads.preflight_archive(large, None),
+            downloads.preflight_archive(large, None, &cancel),
             Err(ManagerError::Restore(RestoreError::PayloadTooLarge { .. }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preflight_compares_private_targets_without_following_links() -> anyhow::Result<()> {
+        let config = tempfile::tempdir()?;
+        let directory = config.path().join(limits::LOCAL_BACKUP_DIR);
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        let downloads = LocalDownloads::open(config.path())?;
+        let targets = [
+            "added.json",
+            "account.json",
+            "unchanged.json",
+            "replaced.json",
+        ];
+        let entries: Vec<_> = targets
+            .iter()
+            .map(|name| ArchiveEntry {
+                name: (*name).into(),
+                data: br#"{"value":1}"#.to_vec(),
+            })
+            .collect();
+        let bytes = archive::pack_entries(&entries, OffsetDateTime::UNIX_EPOCH)?;
+        let archived = directory.join(NAME);
+        write_private(&archived, &bytes)?;
+        write_private(&config.path().join("unchanged.json"), &entries[2].data)?;
+        let replaced = config.path().join("replaced.json");
+        let current = br#"{"value":2}"#;
+        write_private(&replaced, current)?;
+
+        let cancel = CancellationToken::new();
+        let preview = downloads.preflight_archive(NAME, None, &cancel)?;
+        assert_eq!(preview.entry_count, targets.len());
+        assert!(preview.has_account);
+        assert_eq!(preview.changes.added, ["added.json"]);
+        assert_eq!(preview.changes.replaced, ["replaced.json"]);
+        assert_eq!(preview.changes.unchanged, ["unchanged.json"]);
+        assert_eq!(preview.changes.preserved, ["account.json"]);
+        assert!(!config.path().join("added.json").exists());
+        assert!(!config.path().join("account.json").exists());
+        assert_eq!(fs::read(&replaced)?, current);
+        assert_eq!(fs::read(archived)?, bytes);
+
+        symlink(&replaced, config.path().join("added.json"))?;
+        assert!(matches!(
+            downloads.preflight_archive(NAME, None, &cancel),
+            Err(ManagerError::Forbidden(_))
+        ));
+        cancel.cancel();
+        assert!(matches!(
+            downloads.preflight_archive(NAME, None, &cancel),
+            Err(ManagerError::Conflict(_))
         ));
         Ok(())
     }
