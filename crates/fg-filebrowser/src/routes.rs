@@ -288,6 +288,7 @@ pub(crate) fn mount_admin(
     };
     let worker = Arc::new(Semaphore::new(1));
     let (enable_store, enable_worker) = (store.clone(), worker.clone());
+    let (name_store, name_worker) = (store.clone(), worker.clone());
     let (group_store, group_worker) = (store.clone(), worker.clone());
     let (order_store, order_worker) = (store.clone(), worker.clone());
     router
@@ -302,6 +303,31 @@ pub(crate) fn mount_admin(
                     key,
                     InstanceChange::Enable(enable),
                 )
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/filebrowser/instances/{key}/name",
+            "Save a File Browser instance name for the next restart",
+            4 * 1024,
+            move |Path(key): Path<String>, ApiJson(Rename { name }): ApiJson<Rename>| async move {
+                let name = name.trim();
+                if name.is_empty()
+                    || name.chars().count() > limits::NAME_MAX_CHARS
+                    || name.chars().any(char::is_control)
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid File Browser instance name",
+                    ));
+                }
+                save_instance_change(
+                    name_store,
+                    name_worker,
+                    key,
+                    InstanceChange::Name(name.to_owned()),
+                )
+                .await
             },
         )
         .route(
@@ -373,6 +399,7 @@ pub(crate) fn mount_admin(
 
 enum InstanceChange {
     Enable(bool),
+    Name(String),
     Remark(String),
 }
 
@@ -430,6 +457,18 @@ fn stage_instance_change(
         .iter()
         .position(|instance| instance.key == key)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
+    if let InstanceChange::Name(name) = &change
+        && candidate.instances[index].name != *name
+        && candidate
+            .instances
+            .iter()
+            .any(|instance| instance.key != key && instance.name.trim().eq_ignore_ascii_case(name))
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "File Browser instance name already in use",
+        ));
+    }
     let instance = &mut candidate.instances[index];
     let validate_program = matches!(change, InstanceChange::Enable(true));
     let (field, previous, value) = match change {
@@ -437,6 +476,11 @@ fn stage_instance_change(
             "enable",
             json!(std::mem::replace(&mut instance.enable, enable)),
             json!(enable),
+        ),
+        InstanceChange::Name(name) => (
+            "name",
+            json!(std::mem::replace(&mut instance.name, name.clone())),
+            json!(name),
         ),
         InstanceChange::Remark(remark) => (
             "remark",
@@ -1299,6 +1343,12 @@ struct Keys {
 #[serde(deny_unknown_fields)]
 struct Enable {
     enable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rename {
+    name: String,
 }
 
 #[derive(Deserialize)]
