@@ -27,9 +27,20 @@ pub struct Usage {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct FilesystemUsage {
+    pub total_bytes: u64,
+    /// Bytes available without using reserved blocks.
+    pub available_bytes: u64,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct StorageUsage {
     pub total_bytes: u64,
     pub categories: Vec<Usage>,
+    /// Capacity of the filesystem holding the configuration directory, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<FilesystemUsage>,
     /// The log directory when it lives outside the configuration directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_dir: Option<Usage>,
@@ -156,7 +167,31 @@ fn scan_usage(
     Some(StorageUsage {
         total_bytes: total,
         categories,
+        #[cfg(unix)]
+        filesystem: filesystem_usage(dir),
+        #[cfg(not(unix))]
+        filesystem: None,
         log_dir,
+    })
+}
+
+#[cfg(unix)]
+fn filesystem_usage(dir: &Path) -> Option<FilesystemUsage> {
+    use rustix::fs::{Mode, OFlags, fstatvfs, open};
+
+    let fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let stats = fstatvfs(fd).ok()?;
+    if stats.f_frsize == 0 || stats.f_bavail > stats.f_blocks {
+        return None;
+    }
+    Some(FilesystemUsage {
+        total_bytes: stats.f_frsize.checked_mul(stats.f_blocks)?,
+        available_bytes: stats.f_frsize.checked_mul(stats.f_bavail)?,
     })
 }
 
@@ -198,6 +233,17 @@ fn entry_len(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn filesystem_capacity_skips_a_symlinked_config_directory() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link = dir.path().join("config");
+        std::os::unix::fs::symlink(dir.path(), &link)?;
+
+        assert!(filesystem_usage(&link).is_none());
+        Ok(())
+    }
 
     #[test]
     fn usage_categorizes_and_skips_symlinks() {

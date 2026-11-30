@@ -143,6 +143,16 @@ async fn storage_usage_reads_the_configured_root_and_external_logs() -> Result<(
     assert_eq!(status, StatusCode::OK);
     assert_eq!(usage["totalBytes"], 13);
     assert_eq!(usage["logDir"]["bytes"], 4);
+    #[cfg(unix)]
+    {
+        let stats = rustix::fs::statvfs(config.path())?;
+        let filesystem = &usage["filesystem"];
+        let total = stats.f_frsize.checked_mul(stats.f_blocks).unwrap();
+        assert_eq!(filesystem["totalBytes"], total);
+        assert!(filesystem["availableBytes"].as_u64().unwrap() <= total);
+    }
+    #[cfg(not(unix))]
+    assert!(usage.get("filesystem").is_none());
     assert!(!usage.to_string().contains("marker.json"));
     let mut deep = config.path().to_owned();
     for _ in 0..65 {
