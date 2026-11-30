@@ -44,6 +44,18 @@ pub struct MountTestResult {
     pub entry_count: usize,
 }
 
+#[cfg(unix)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedLocalMountMetadata {
+    key: String,
+    name: String,
+    group: String,
+    remark: String,
+    enable: bool,
+    read_only: bool,
+}
+
 /// Errors returned by configuration mutations on [`StorageManager`].
 #[derive(Clone, Debug)]
 pub enum ManagerError {
@@ -244,6 +256,29 @@ impl StorageManager {
     }
 
     #[cfg(unix)]
+    pub(crate) fn saved_local_mount(&self, key: &str) -> Result<SavedLocalMountMetadata, ApiError> {
+        let (_, raw) = self.saved_config_bytes()?;
+        let mut candidate: FileConfig =
+            serde_json::from_slice(&raw).map_err(|_| invalid_saved_config())?;
+        if candidate.mounts.len() > crate::limits::MAX_MOUNTS {
+            return Err(invalid_saved_config());
+        }
+        let (_, mount) = local_saved_mount(&mut candidate.mounts, key)?;
+        validate::normalize_mount(mount);
+        if !validate::validate_mount(mount, "", false).is_empty() {
+            return Err(invalid_saved_config());
+        }
+        Ok(SavedLocalMountMetadata {
+            key: mount.key.clone(),
+            name: mount.name.clone(),
+            group: mount.group.clone(),
+            remark: mount.remark.clone(),
+            enable: mount.enable,
+            read_only: mount.read_only,
+        })
+    }
+
+    #[cfg(unix)]
     pub(crate) fn stage_local_mount(&self, mut mount: Mount) -> Result<String, ApiError> {
         self.edit_saved_mounts(|entries, candidate| {
             validate::normalize_mount(&mut mount);
@@ -383,18 +418,7 @@ impl StorageManager {
         &self,
         edit: impl FnOnce(&mut Vec<Value>, &mut FileConfig) -> Result<(T, bool), ApiError>,
     ) -> Result<T, ApiError> {
-        let store = self.store.as_deref().ok_or_else(invalid_saved_config)?;
-        let raw = store
-            .load_raw(CONFIG_NAME)
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "could not read storage configuration",
-                )
-            })?
-            .ok_or_else(|| {
-                ApiError::new(StatusCode::NOT_FOUND, "storage configuration is missing")
-            })?;
+        let (store, raw) = self.saved_config_bytes()?;
         let mut document: Value =
             serde_json::from_slice(&raw).map_err(|_| invalid_saved_config())?;
         let mut candidate =
@@ -430,6 +454,23 @@ impl StorageManager {
             ));
         }
         Ok(value)
+    }
+
+    #[cfg(unix)]
+    fn saved_config_bytes(&self) -> Result<(&ConfigStore, Vec<u8>), ApiError> {
+        let store = self.store.as_deref().ok_or_else(invalid_saved_config)?;
+        let raw = store
+            .load_raw(CONFIG_NAME)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "could not read storage configuration",
+                )
+            })?
+            .ok_or_else(|| {
+                ApiError::new(StatusCode::NOT_FOUND, "storage configuration is missing")
+            })?;
+        Ok((store, raw))
     }
 
     #[cfg(unix)]
@@ -631,7 +672,7 @@ fn local_saved_mount<'a>(
     let mut matches = mounts
         .iter_mut()
         .enumerate()
-        .filter(|(_, mount)| mount.key == key);
+        .filter(|(_, mount)| mount.key.trim() == key);
     let (index, mount) = matches
         .next()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "storage mount not found"))?;

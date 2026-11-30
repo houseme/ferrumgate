@@ -72,6 +72,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
 
         let stage = manager.clone();
         let stage_budget = Arc::new(Semaphore::new(1));
+        let saved = manager.clone();
+        let saved_budget = stage_budget.clone();
         let enable = manager.clone();
         let enable_budget = stage_budget.clone();
         let remark = manager.clone();
@@ -87,6 +89,14 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let create = manager.clone();
         let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_MKDIRS));
         router
+            .route(
+                Method::GET,
+                "/api/storage/mounts/{key}/saved",
+                "Read saved metadata of a local storage mount",
+                move |path: Result<Path<String>, PathRejection>| async move {
+                    managed_saved_local_mount(saved, saved_budget, path).await
+                },
+            )
             .upload_route(
                 Method::POST,
                 "/api/storage/mounts",
@@ -350,6 +360,35 @@ async fn managed_edit_local_mount(
         );
     }
     Ok(response)
+}
+
+#[cfg(unix)]
+async fn managed_saved_local_mount(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let Ok(permit) = budget.try_acquire_owned() else {
+        return managed_busy();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        manager.saved_local_mount(&key)
+    })
+    .await
+    {
+        Ok(Ok(mount)) => Json(json!({"mount": mount})).into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => fg_admin::ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read saved storage mount",
+        )
+        .into_response(),
+    }
 }
 
 #[cfg(unix)]

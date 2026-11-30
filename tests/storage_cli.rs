@@ -980,6 +980,54 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let (_, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
     assert_eq!(serde_json::from_slice::<Value>(&data)?, inventory);
 
+    const SAVED_LOCAL: &str = "/api/storage/mounts/local/saved";
+    let before_saved_reads = store.load_raw("storage")?.context("saved mount settings")?;
+    assert_eq!(
+        get(admin, SAVED_LOCAL, None, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for (path, expected_status) in [
+        ("/api/storage/mounts/dav/saved", StatusCode::NOT_IMPLEMENTED),
+        ("/api/storage/mounts/missing/saved", StatusCode::NOT_FOUND),
+        ("/api/storage/mounts/%21/saved", StatusCode::BAD_REQUEST),
+    ] {
+        let (status, _, body) = get(admin, path, Some(&reader), None).await?;
+        assert_eq!(status, expected_status);
+        assert!(!String::from_utf8_lossy(&body).contains("remote-"));
+    }
+    let (status, _, body) = get(admin, SAVED_LOCAL, Some(&reader), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"mount":{
+            "key":"local", "name":"Local backups", "group":"", "remark":"Backup clients",
+            "enable":true, "readOnly":false
+        }})
+    );
+    // A saved view neither requires an active mount nor opens its directory.
+    std::fs::rename(&many, &relocated)?;
+    let (status, _, body) = get(
+        admin,
+        "/api/storage/mounts/draft/saved",
+        Some(&reader),
+        None,
+    )
+    .await?;
+    std::fs::rename(&relocated, &many)?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"mount":{
+            "key":"draft", "name":"Local draft", "group":"New", "remark":"",
+            "enable":true, "readOnly":true
+        }})
+    );
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(before_saved_reads.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 8);
+
     fgate.kill().await?;
     let reloaded = fg_storage::Module::configured(store)?.context("reloaded storage module")?;
     let draft = reloaded
