@@ -1,4 +1,6 @@
 mod api;
+mod audit_view;
+mod backup_view;
 mod docker_view;
 mod list;
 mod perf_view;
@@ -9,7 +11,7 @@ use leptos::{html, prelude::*};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
-use api::{Credentials, Error, ModuleStatus, NewCredentials, Session, Status};
+use api::{Credentials, Error, ModuleStatus, NewCredentials, Role, Session, Status};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Route {
@@ -19,15 +21,19 @@ enum Route {
     Performance,
     Docker,
     System,
+    Backup,
+    Audit,
 }
 
 impl Route {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::Overview,
         Self::Web,
         Self::Performance,
         Self::Docker,
         Self::System,
+        Self::Backup,
+        Self::Audit,
     ];
 
     fn path(self) -> &'static str {
@@ -37,6 +43,8 @@ impl Route {
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
             Self::System => "#/system",
+            Self::Backup => "#/backup",
+            Self::Audit => "#/audit",
         }
     }
 
@@ -47,7 +55,13 @@ impl Route {
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
             Self::System => "系统",
+            Self::Backup => "备份",
+            Self::Audit => "操作审计",
         }
+    }
+
+    fn requires_admin(self) -> bool {
+        matches!(self, Self::Audit)
     }
 
     fn parse(hash: &str) -> Option<Self> {
@@ -65,6 +79,16 @@ enum Screen {
 }
 
 impl Screen {
+    fn allowed_page(&self, page: Route) -> Route {
+        if let Self::Overview(session, _) = self
+            && page.requires_admin()
+            && session.role != Role::Admin
+        {
+            return Route::Overview;
+        }
+        page
+    }
+
     fn route(&self, page: Route) -> &'static str {
         match self {
             Self::SignIn => "#/login",
@@ -86,21 +110,24 @@ struct AppState {
 
 impl AppState {
     fn transition(self, screen: Screen) {
-        replace_hash(screen.route(self.route.get_untracked()));
+        let previous = self.route.get_untracked();
+        let page = screen.allowed_page(previous);
+        if page != previous {
+            self.route.set(page);
+        }
+        replace_hash(screen.route(page));
         self.screen.set(screen);
     }
 
     fn location_changed(self) {
         let selected = Route::parse(&location_hash());
-        if let Some(route) = selected
-            && self.route.get_untracked() != route
-        {
-            self.route.set(route);
-        }
         self.screen.with_untracked(|screen| {
-            if !matches!(screen, Screen::Overview(..)) || selected.is_none() {
-                replace_hash(screen.route(self.route.get_untracked()));
+            let previous = self.route.get_untracked();
+            let page = screen.allowed_page(selected.unwrap_or(previous));
+            if previous != page {
+                self.route.set(page);
             }
+            replace_hash(screen.route(page));
         });
     }
 
@@ -222,7 +249,9 @@ fn App() -> impl IntoView {
                 Screen::ChangePassword(session) => view! {
                     <ChangePassword app username=session.username/>
                 }.into_any(),
-                Screen::Overview(_, status) => view! { <Workspace app status/> }.into_any(),
+                Screen::Overview(session, status) => {
+                    view! { <Workspace app status administrator={session.role == Role::Admin}/> }.into_any()
+                },
                 Screen::Unavailable => view! {
                     <section class="auth-panel">
                         <h1>"管理服务暂不可用"</h1>
@@ -383,24 +412,30 @@ fn ChangePassword(app: AppState, username: String) -> impl IntoView {
 }
 
 #[component]
-fn Workspace(app: AppState, status: Status) -> impl IntoView {
+fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoView {
     let status = StoredValue::new(status);
-    let links = Route::ALL.map(|route| {
-        view! {
-            <a href=url_with_hash(route.path()).unwrap_or_else(|| route.path().to_owned())
-                aria-current=move || (app.route.get() == route).then_some("page")>
-                {route.label()}
-            </a>
-        }
-    });
+    let links = Route::ALL
+        .into_iter()
+        .filter(|route| administrator || !route.requires_admin())
+        .map(|route| {
+            view! {
+                <a href=url_with_hash(route.path()).unwrap_or_else(|| route.path().to_owned())
+                    aria-current=move || (app.route.get() == route).then_some("page")>
+                    {route.label()}
+                </a>
+            }
+        })
+        .collect_view();
     view! {
         <nav class="workspace-nav" aria-label="管理页面">{links}</nav>
         {move || match app.route.get() {
-            Route::Overview => view! { <Overview app status=status.get_value()/> }.into_any(),
+            Route::Audit if administrator => view! { <audit_view::AuditView/> }.into_any(),
+            Route::Overview | Route::Audit => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::System => view! { <system_view::SystemView/> }.into_any(),
+            Route::Backup => view! { <backup_view::BackupView/> }.into_any(),
         }}
     }
 }
