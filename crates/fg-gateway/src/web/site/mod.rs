@@ -26,7 +26,7 @@ use crate::web::model::Site;
 pub mod static_site {
     /// Compiled configuration of a static site.
     ///
-    /// Carries what the serving engine ([`crate::static_files::StaticFiles`])
+    /// Carries what the serving engine (`crate::static_files::StaticFiles`)
     /// needs. Opening the root touches the filesystem, so the actual
     /// compilation into `StaticFiles` stays async and is performed by the
     /// bridge when the site loads; this type is the pure-data handle the

@@ -1,7 +1,7 @@
 //! Built-in rule templates (WP-68 §3.3): the six presets the management UI
 //! offers for one-click rules — severe failures, certificate expiry,
 //! address changes, logins, config changes and program updates. Names are
-//! simplified-Chinese source keys for [`fg_i18n::tr`]; the event sets and
+//! simplified-Chinese source keys for [`fg_i18n::tr!`]; the event sets and
 //! levels follow the fg-core event kinds.
 
 use fg_core::events::Level;

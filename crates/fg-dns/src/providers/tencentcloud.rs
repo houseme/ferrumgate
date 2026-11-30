@@ -6,7 +6,7 @@
 //! X-TC-Version: 2021-03-23、X-TC-Timestamp、Authorization）：
 //!
 //! - 动作：`DescribeRecordList`（Domain/Subdomain/RecordType）、
-//!   `CreateRecord`（Domain/SubDomain/RecordType/RecordLine/Value[/TTL][/Remark]）、
+//!   `CreateRecord`（`Domain/SubDomain/RecordType/RecordLine/Value[/TTL][/Remark]`）、
 //!   `ModifyRecord`（同上 + RecordId）、`ModifyRecordRemark`（Domain/Remark/RecordId）、
 //!   `DeleteRecord`（Domain/RecordId）。
 //! - 无记录时 DescribeRecordList 返回业务错误 ResourceNotFound.NoDataOfRecord，

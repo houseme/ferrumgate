@@ -29,7 +29,7 @@
 //! Every mutation runs normalize → validate → apply → persist → publish →
 //! on_change; validation problems are returned as `400` with the collected
 //! list (`{"error":…,"problems":[{"field":…,"reason":…}]}`), matching the
-//! [`Problem`](super::validate::Problem) collector. A no-op mutation skips
+//! [`Problem`] collector. A no-op mutation skips
 //! persist and the on_change notification (batch enable reports the number
 //! of changed listeners as `{"changed":N}`). Listener keys follow the
 //! fg-admin collection convention: 12 lowercase hex characters generated on

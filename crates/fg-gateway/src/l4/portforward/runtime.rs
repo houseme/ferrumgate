@@ -4,7 +4,7 @@
 //!
 //! TODO(WP-34 runtime): the data plane is deferred to the TOML migration
 //! (WP-39 batch). Binding listeners, accept loops, admission through
-//! [`AccessFilter`] + [`fg_net::quota`] (per-port and per-source), the
+//! [`fg_net::source_rule::AccessFilter`] + [`fg_net::quota`] (per-port and per-source), the
 //! UDP session table over [`UdpBudget`], and the TCP path of
 //! `l4::shared` (`failover::dial_targets`, PROXY `write_header`,
 //! `pipe::relay_counted`) land there. This increment delivers the compile

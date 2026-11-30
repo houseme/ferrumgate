@@ -4,7 +4,7 @@
 //! WP-53 extends the registry with the startup timing the detectors need
 //! (pure additions, existing API untouched):
 //!
-//! - [`OpenPorts::begin_startup`] / [`end_startup`] / [`ready`]: the
+//! - [`OpenPorts::begin_startup`] / [`OpenPorts::end_startup`] / [`OpenPorts::ready`]: the
 //!   barrier that keeps decoy ports disabled while modules are still
 //!   starting (a decoy computed from an incomplete registry could grab a
 //!   port a module is about to bind, or ban a client that merely

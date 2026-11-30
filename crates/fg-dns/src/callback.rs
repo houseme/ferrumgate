@@ -260,7 +260,7 @@ fn json_content(headers: &[String]) -> bool {
     true
 }
 
-/// 把 s 中的 {name}（或 #{name}）替换为 vars[name]；未知变量保持原样。
+/// 把 s 中的 {name}（或 #{name}）替换为 `vars[name]`；未知变量保持原样。
 /// escape 不为 None 时对替换值做编码（回调地址使用 URL 编码）。
 pub fn render(
     s: &str,

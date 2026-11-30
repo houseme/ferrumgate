@@ -230,7 +230,7 @@ pub(crate) fn extra_sample_value(sample: &Sample, metric: ExtraMetric) -> Option
 
 /// The metric value of a single sample. Site counters sum across sites,
 /// ratio/latency metrics average the per-site observations — the same
-/// semantics as [`Mode`].
+/// semantics as `Mode`.
 pub(crate) fn sample_value(sample: &Sample, metric: Metric) -> Option<f64> {
     match metric {
         Metric::HostCpu => sample.values.host_cpu,

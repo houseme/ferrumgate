@@ -1,7 +1,7 @@
 //! Certificate sources (WP-31 step 4): acme and upload load the entry's
 //! stored PEM; file reads `certFile`/`keyFile` (re-read periodically);
 //! fnos follows the system certificate registry. Every loader yields a
-//! [`provider::LoadedCert`] or a per-entry error string.
+//! [`super::provider::LoadedCert`] or a per-entry error string.
 #![allow(dead_code)]
 
 use std::path::Path;

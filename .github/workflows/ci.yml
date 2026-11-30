@@ -124,6 +124,8 @@ jobs:
       # Run after the workspace tests to reuse their default-feature build and cache.
       - name: Check offline API catalog
         run: cargo run --locked -p xtask -- ci api-docs
+      - name: Check workspace rustdoc links
+        run: cargo run --locked -p xtask -- ci docs
 
   # WP-90：features.toml ↔ 生成物 ↔ 模块 crate 的一致性检查进 CI
   # （改特性不改生成物、清单与 crate 脱节都会在这里失败）。

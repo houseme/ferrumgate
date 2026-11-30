@@ -78,7 +78,7 @@ pub fn validate_change(
 }
 
 /// Per-account cooldown: after a successful change the same account
-/// cannot change again for [`COOLDOWN`] (60 s). Timestamps are injected
+/// cannot change again for `COOLDOWN` (60 s). Timestamps are injected
 /// so tests do not sleep. Entries never expire (the map is bounded by
 /// the number of accounts that change their password).
 pub struct Cooldown {

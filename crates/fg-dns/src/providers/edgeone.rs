@@ -7,13 +7,13 @@
 //! 2022-09-01）：
 //!
 //! - 站点定位：`DescribeZones`（Offset/Limit≤100/Filters[{Name:zone-name,
-//!   Values:[name],Fuzzy:false}]），分页遍历后按名称不区分大小写匹配 ZoneId。
-//! - 记录定位：`DescribeDnsRecords`（ZoneId/Offset/Limit≤1000/Filters[name,type]），
+//!   `Values:[name]`,Fuzzy:false}]），分页遍历后按名称不区分大小写匹配 ZoneId。
+//! - 记录定位：`DescribeDnsRecords`（ZoneId/Offset/Limit≤1000/`Filters[name,type]`），
 //!   名称过滤可能模糊，本地再按名称与类型精确过滤。
 //! - 创建：`CreateDnsRecord`（ZoneId/Name/Type/Content/TTL[/Location]）；
 //!   默认线路不传 Location（避免套餐不支持线路时报错）。
 //! - 更新：`ModifyDnsRecords`（ZoneId/DnsRecords[{RecordId,Name,Type,Content,
-//!   Location[,TTL]}]）；删除：`DeleteDnsRecords`（ZoneId/RecordIds[]）。
+//!   `Location[,TTL]`}]）；删除：`DeleteDnsRecords`（ZoneId/RecordIds[]）。
 //! - 线路（LINE）：Location，空对应 Default；未指定线路时优先取已启用
 //!   （Status=enable）的记录。
 //! - TTL：限制在 60~86400；未指定时新建用 600，更新沿用记录现有值。

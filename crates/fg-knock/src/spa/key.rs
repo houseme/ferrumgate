@@ -258,7 +258,7 @@ pub(crate) fn aes_cbc_decrypt(key: &[u8; 32], iv: &[u8; 16], ct: &[u8]) -> Optio
 }
 
 /// Encrypts with AES-256-CBC and applies PKCS#7 padding (used by
-/// [`super::encode`]).
+/// [`super::encode()`]).
 pub(crate) fn aes_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
     let pad = (16 - plain.len() % 16) as u8;
     let mut padded = plain.to_vec();

@@ -1,5 +1,5 @@
 //! 下载（WP-43 §3.3）：流式写入暂存目录，上限 512 MiB，带进度。下载
-//! 通道由装配层注入（[`HttpGetter`]，约定 §3.4：需要访问外部的模块经
+//! 通道由装配层注入（[`super::HttpGetter`]，约定 §3.4：需要访问外部的模块经
 //! `Deps` 取得出站 HTTP 能力，本 crate 不直接依赖 fg-net）。
 
 use std::{io::Write, path::Path};

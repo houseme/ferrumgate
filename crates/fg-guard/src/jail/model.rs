@@ -62,7 +62,7 @@ pub const EVENT_TARGETS: [&str; 4] = [
 ];
 
 /// One detection rule of the intrusion protection module. Defaults are
-/// applied by [`crate::jail::validate::normalize`]; a hand-written config
+/// applied by [`crate::jail::validate::normalize_jail`]; a hand-written config
 /// never runs with zero values.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]

@@ -95,7 +95,7 @@ impl Default for ForwardAuth {
     }
 }
 
-/// `Remote-*` or one of [`KNOWN_IDENTITY_HEADERS`]; a [`HeaderName`] is
+/// `Remote-*` or one of `KNOWN_IDENTITY_HEADERS`; a [`HeaderName`] is
 /// always lowercase, so plain string checks suffice.
 fn is_known_identity_header(name: &HeaderName) -> bool {
     name.as_str().starts_with("remote-") || KNOWN_IDENTITY_HEADERS.contains(&name.as_str())
@@ -121,7 +121,7 @@ impl ForwardAuth {
     /// Configuration problems (WP-25 §3.3/§3.4): `url` must be an
     /// absolute http(s) address; `login_url` and `login_from_location`
     /// are mutually exclusive; every `copy_headers` entry must be an
-    /// identity header (`Remote-*` or [`KNOWN_IDENTITY_HEADERS`]). One
+    /// identity header (`Remote-*` or `KNOWN_IDENTITY_HEADERS`). One
     /// Chinese problem per finding; every finding is reported.
     pub fn validate(&self) -> Vec<String> {
         let mut problems = Vec::new();

@@ -296,7 +296,7 @@ fn normalize_target(upstream: &str) -> String {
 
 /// Converts the server section and every route into the webservice
 /// document. Route order is preserved; each `[[routes]]` entry becomes
-/// its own site (domains = [host]).
+/// its own site (`domains = [host]`).
 pub fn convert(config: &RawConfig, report: &mut MigrateReport) -> Result<FileConfig, String> {
     let mut file = FileConfig::default();
     file.settings.enable = config.server.http_enabled;

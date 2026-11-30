@@ -22,7 +22,7 @@ const ENDPOINT: &str = "https://oapi.dingtalk.com/robot/send";
 const SIGN_ENCODE: &AsciiSet = NON_ALPHANUMERIC;
 
 /// DingTalk signature: base64(HMAC-SHA256(key = secret, data =
-/// "<timestamp_ms>\n<secret>")), URL-encoded.
+/// `"<timestamp_ms>\n<secret>"`)), URL-encoded.
 pub fn sign(secret: &str, timestamp_ms: u64) -> String {
     use base64::Engine as _;
     let string_to_sign = format!("{timestamp_ms}\n{secret}");

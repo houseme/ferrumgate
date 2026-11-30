@@ -1,7 +1,7 @@
 //! TLS ClientHello parsing (upstream `tls.go`): the hello may arrive
 //! fragmented across several handshake records (up to
 //! [`crate::model::limits::CLIENT_HELLO_MAX`]); SNI and ALPN are extracted
-//! for routing. Truncated or inconsistent input is [`Step::Malformed`],
+//! for routing. Truncated or inconsistent input is `Step::Malformed`,
 //! which the runner treats like "no matching route" (default target).
 //!
 //! Nothing here terminates TLS: the sniffed bytes are forwarded verbatim

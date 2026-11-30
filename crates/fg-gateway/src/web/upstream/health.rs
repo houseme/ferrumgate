@@ -174,7 +174,7 @@ pub async fn probe_once(target: &Target, check: &ActiveCheck) -> bool {
 }
 
 /// Probes every backend in the pool once, at most
-/// [`MAX_CONCURRENT_PROBES`] in flight, and feeds [`Pool::mark_probe`].
+/// `MAX_CONCURRENT_PROBES` in flight, and feeds [`Pool::mark_probe`].
 /// A returned transition is logged and published as `upstream.down` /
 /// `upstream.up`, carrying the site key and the backend display address.
 pub async fn run_probes_once(pool: &Arc<Pool>, events: &EventBus, site: &str) {

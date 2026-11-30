@@ -278,7 +278,7 @@ impl SessionInner {
         })
     }
 
-    /// The replay snapshot with sequence numbers (for [`attach`]).
+    /// The replay snapshot with sequence numbers (for `attach`).
     fn replay_snapshot(&self) -> Vec<(u64, Arc<[u8]>)> {
         self.replay.lock().expect("replay lock").snapshot()
     }

@@ -117,11 +117,11 @@ fn dedupe_domains(domains: &[String]) -> Vec<String> {
 /// known `siteType` with its type-specific field filled in, group names
 /// within 64 characters, and compileable source access lists
 /// ([`compile_networks`]). Proxy sites (WP-23) additionally validate every
-/// `targets` line ([`check_target_line`]), the `lbPolicy`, timeout
+/// `targets` line (`check_target_line`), the `lbPolicy`, timeout
 /// ranges, and compile checks for rewrites, header edits, identity
 /// headers, CORS origins and per-user routes; PROXY protocol and
 /// visitor-SNI verification are mutually exclusive
-/// ([`validate_proxy_fields`]). The same domain in multiple sites of one
+/// (`validate_proxy_fields`). The same domain in multiple sites of one
 /// listener is not an error (first wins — plan §3.3 匹配).
 pub fn validate(config: &FileConfig) -> Vec<Problem> {
     let mut problems = super::panel::validate_panels(&config.panels);
@@ -192,7 +192,7 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
 
 /// Per-site rules: domains, `siteType` requirements, the group cap, the
 /// source access lists and — for proxy sites — the WP-23 proxy fields
-/// ([`validate_proxy_fields`]).
+/// (`validate_proxy_fields`).
 fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
     let field = |name: &str| format!("{path}.{name}");
 

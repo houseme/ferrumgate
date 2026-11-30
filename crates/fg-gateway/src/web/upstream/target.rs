@@ -145,7 +145,7 @@ pub fn parse_targets(lines: &[String]) -> Result<Vec<Target>, TargetError> {
     lines.iter().map(|line| parse_target(line)).collect()
 }
 
-/// Display address: scheme://host[:port] — userinfo, query and fragment
+/// Display address: `scheme://host[:port]` — userinfo, query and fragment
 /// stripped (default ports 80/443 dropped). Used for logs, events and
 /// Prometheus labels (query strings often carry tokens and Prometheus
 /// text is never redacted).

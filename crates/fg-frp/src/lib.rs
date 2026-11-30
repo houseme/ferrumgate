@@ -97,7 +97,7 @@ impl Module {
     /// Loads `frp.json`, normalizes it (problems are logged, not fatal)
     /// and prepares the runtime plus the route state. Does not start any
     /// process — that happens on the first reconcile pass inside
-    /// [`Module::run`] (which provides the tokio runtime context the
+    /// [`fg_core::module::Module::run`] (which provides the tokio runtime context the
     /// loopback login gate needs).
     pub fn new(store: Arc<ConfigStore>, deps: Deps) -> Result<Self> {
         let config = match store.load::<FileConfig>(CONFIG_NAME)? {

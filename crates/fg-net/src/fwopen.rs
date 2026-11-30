@@ -383,7 +383,7 @@ impl fmt::Display for FwError {
 impl std::error::Error for FwError {}
 
 /// Firewall read/write access. Implementations must be callable from any
-/// thread; [`CmdBackend`] is the production implementation, and
+/// thread; `CmdBackend` is the production implementation, and
 /// [`UnsupportedBackend`] stands in for unsupported platforms.
 pub trait Backend: Send + Sync {
     /// Probes which firewall commands are available.
