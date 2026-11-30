@@ -1004,8 +1004,115 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
             "enable":true, "readOnly":false
         }})
     );
-    // A saved view neither requires an active mount nor opens its directory.
+    const LOCAL_GROUP: &str = "/api/storage/mounts/local/group";
+    const GROUP: &str = r#"{"group":"  备份节点  "}"#;
+    let oversized = json!({"group":"界".repeat(22)}).to_string();
+    for (path, token, payload, status) in [
+        (LOCAL_GROUP, None, GROUP, StatusCode::UNAUTHORIZED),
+        (
+            LOCAL_GROUP,
+            Some(reader.as_str()),
+            GROUP,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/storage/mounts/dav/group",
+            Some(writer.as_str()),
+            GROUP,
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            "/api/storage/mounts/missing/group",
+            Some(writer.as_str()),
+            GROUP,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            LOCAL_GROUP,
+            Some(writer.as_str()),
+            r#"{"group":"new\tgroup"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            LOCAL_GROUP,
+            Some(writer.as_str()),
+            oversized.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            LOCAL_GROUP,
+            Some(writer.as_str()),
+            r#"{"group":"Other","readOnly":true}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            request(admin, Method::PUT, path, token, None, Some(payload))
+                .await?
+                .0,
+            status
+        );
+    }
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(before_saved_reads.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 8);
+
+    let (status, headers, body) = request(
+        admin,
+        Method::PUT,
+        LOCAL_GROUP,
+        Some(&writer),
+        None,
+        Some(GROUP),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    expected["mounts"][0]["group"] = json!("备份节点");
+    let grouped = store.load_raw("storage")?.context("staged mount group")?;
+    assert_eq!(serde_json::from_slice::<Value>(&grouped)?, expected);
+    let (status, headers, _) = request(
+        admin,
+        Method::PUT,
+        LOCAL_GROUP,
+        Some(&writer),
+        None,
+        Some(GROUP),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        store.load_raw("storage")?.as_deref(),
+        Some(grouped.as_slice())
+    );
+    assert_eq!(store.versions("storage")?.len(), versions + 9);
+    let (status, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&data)?, inventory);
+
+    // Staged grouping and the saved view do not require the draft's directory.
     std::fs::rename(&many, &relocated)?;
+    let (status, headers, _) = request(
+        admin,
+        Method::PUT,
+        "/api/storage/mounts/draft/group",
+        Some(&writer),
+        None,
+        Some(r#"{"group":"  "}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    expected["mounts"][existing.len()]["group"] = json!("");
+    let before_saved_reads = store.load_raw("storage")?.context("cleared mount group")?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&before_saved_reads)?,
+        expected
+    );
     let (status, _, body) = get(
         admin,
         "/api/storage/mounts/draft/saved",
@@ -1018,7 +1125,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(
         serde_json::from_slice::<Value>(&body)?,
         json!({"mount":{
-            "key":"draft", "name":"Local draft", "group":"New", "remark":"",
+            "key":"draft", "name":"Local draft", "group":"", "remark":"",
             "enable":true, "readOnly":true
         }})
     );
@@ -1026,7 +1133,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         store.load_raw("storage")?.as_deref(),
         Some(before_saved_reads.as_slice())
     );
-    assert_eq!(store.versions("storage")?.len(), versions + 8);
+    assert_eq!(store.versions("storage")?.len(), versions + 10);
 
     fgate.kill().await?;
     let reloaded = fg_storage::Module::configured(store)?.context("reloaded storage module")?;
@@ -1035,7 +1142,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         .get_mount("draft")
         .context("reloaded draft")?;
     assert_eq!(draft.name, "Local draft");
-    assert_eq!(draft.group, "New");
+    assert!(draft.group.is_empty());
     assert!(draft.remark.is_empty());
     assert_eq!(draft.path, many);
     assert!(draft.enable);
@@ -1051,6 +1158,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         .get_mount("local")
         .context("reloaded local mount")?;
     assert_eq!(local.name, "Local backups");
+    assert_eq!(local.group, "备份节点");
     assert_eq!(local.remark, "Backup clients");
     assert!(!local.read_only);
     Ok(())

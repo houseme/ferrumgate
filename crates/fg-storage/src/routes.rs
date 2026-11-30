@@ -80,6 +80,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let remark_budget = stage_budget.clone();
         let name = manager.clone();
         let name_budget = stage_budget.clone();
+        let group = manager.clone();
+        let group_budget = stage_budget.clone();
         let read_only = manager.clone();
         let read_only_budget = stage_budget.clone();
         let metadata = manager.clone();
@@ -138,6 +140,18 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 move |Path(key): Path<String>, ApiJson(request): ApiJson<LocalMountName>| async move {
                     managed_edit_local_mount(name, name_budget, key, move |manager, key| {
                         manager.stage_local_mount_name(key, &request.name)
+                    })
+                    .await
+                },
+            )
+            .upload_route(
+                Method::PUT,
+                "/api/storage/mounts/{key}/group",
+                "Stage the group of a local storage mount",
+                1024,
+                move |Path(key): Path<String>, ApiJson(request): ApiJson<LocalMountGroup>| async move {
+                    managed_edit_local_mount(group, group_budget, key, move |manager, key| {
+                        manager.stage_local_mount_group(key, &request.group)
                     })
                     .await
                 },
@@ -262,6 +276,13 @@ struct LocalMountRemark {
 #[serde(deny_unknown_fields)]
 struct LocalMountName {
     name: String,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalMountGroup {
+    group: String,
 }
 
 #[cfg(unix)]

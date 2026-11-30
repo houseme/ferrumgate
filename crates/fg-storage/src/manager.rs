@@ -390,6 +390,19 @@ impl StorageManager {
     }
 
     #[cfg(unix)]
+    pub(crate) fn stage_local_mount_group(&self, key: &str, group: &str) -> Result<bool, ApiError> {
+        let trimmed = group.trim();
+        if trimmed.len() > crate::limits::MAX_GROUP_LEN || group.chars().any(char::is_control) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid mount group",
+            ));
+        }
+
+        self.stage_local_mount_text(key, "group", trimmed, |mount| &mut mount.group)
+    }
+
+    #[cfg(unix)]
     fn stage_local_mount_text(
         &self,
         key: &str,
