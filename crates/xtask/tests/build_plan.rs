@@ -97,6 +97,7 @@ fn matches_module_resolution_and_adds_ordered_packaging_metadata() {
     assert_eq!(plan["targets"].as_array().unwrap().len(), 2);
     assert!(plan.get("artifactKey").is_none());
     assert!(plan.get("tarArchives").is_none());
+    assert!(plan.get("installers").is_none());
 }
 
 #[test]
@@ -145,7 +146,7 @@ fn artifact_identity_covers_the_release_and_effective_selection() {
 }
 
 #[test]
-fn versioned_preview_names_only_the_selected_tar_archives() {
+fn versioned_preview_names_only_the_selected_local_artifacts() {
     let plan = preview(
         br#"{"version":"v2.3.4","preset":"minimal","targets":["darwin-arm64","fnos-arm","docker","linux-arm64","openwrt-amd64","linux-arm64"]}"#,
     );
@@ -159,11 +160,30 @@ fn versioned_preview_names_only_the_selected_tar_archives() {
             {"target":"darwin-arm64", "filename":format!("fgate_v2.3.4_{profile}_darwin-arm64.tar.gz")}
         ])
     );
+    assert_eq!(
+        plan["installers"],
+        json!([
+            {"target":"fnos-arm", "filename":"fgate_v2.3.4_fnos-arm.fpk"},
+            {"target":"openwrt-amd64", "filename":"ferrumgate_2.3.4-r1_amd64.ipk"},
+            {"target":"openwrt-amd64", "filename":"ferrumgate-2.3.4-r1-amd64.apk"}
+        ])
+    );
 
-    let non_tar = preview(br#"{"version":"v2.3.4","targets":["docker","fnos-arm"]}"#);
-    assert!(non_tar.status.success(), "{non_tar:?}");
-    let non_tar: Value = serde_json::from_slice(&non_tar.stdout).unwrap();
-    assert_eq!(non_tar["tarArchives"], json!([]));
+    let docker = preview(br#"{"version":"v2.3.4","targets":["docker"]}"#);
+    assert!(docker.status.success(), "{docker:?}");
+    let docker: Value = serde_json::from_slice(&docker.stdout).unwrap();
+    assert_eq!(docker["tarArchives"], json!([]));
+    assert_eq!(docker["installers"], json!([]));
+
+    let oversized = json!({
+        "version": format!("v{}.2", "1".repeat(241)),
+        "targets": ["fnos-arm", "openwrt-amd64"]
+    });
+    let oversized = preview(&serde_json::to_vec(&oversized).unwrap());
+    assert!(oversized.status.success(), "{oversized:?}");
+    let oversized: Value = serde_json::from_slice(&oversized.stdout).unwrap();
+    assert_eq!(oversized["artifactKey"].as_str().unwrap().len(), 64);
+    assert_eq!(oversized["installers"], json!([]));
 }
 
 #[test]

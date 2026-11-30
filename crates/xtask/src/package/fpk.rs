@@ -56,6 +56,11 @@ impl FpkPlatform {
     }
 }
 
+/// Filename published by `xtask package fpk`.
+pub fn fpk_filename(version: &str, platform: FpkPlatform) -> String {
+    format!("fgate_{version}_{}.fpk", platform.target_id())
+}
+
 /// Normalizes a release tag like `v0.5.4` into the fnOS manifest version (`0.5.4`).
 pub fn normalize_fpk_version(version: &str) -> Result<String> {
     let trimmed = version.trim();

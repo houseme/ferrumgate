@@ -27,7 +27,7 @@ use crate::package::build::{BuildSpec, build_binary, choose_driver, detect_host_
 use crate::package::docker::{
     DockerBuildArgs, DockerBuildSpec, docker_buildx_args, run_docker_buildx,
 };
-use crate::package::fpk::{FpkPlatform, build_fpk, stage_fpk_project};
+use crate::package::fpk::{FpkPlatform, build_fpk, fpk_filename, stage_fpk_project};
 use crate::package::luci::stage_luci_tree;
 use crate::package::openwrt::{build_openwrt_packages, find_openwrt_arch, stage_openwrt_tree};
 use crate::package::tar::build_tar_gz;
@@ -273,7 +273,7 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
     }
 
     let fnpack = fnpack_bin.unwrap_or_else(|| PathBuf::from("fnpack"));
-    let output_fpk = out_dir.join(format!("fgate_{version}_{}.fpk", platform.target_id()));
+    let output_fpk = out_dir.join(fpk_filename(&version, platform));
     build_fpk(&fnpack, &stage_dir, &output_fpk)?;
     println!("package fpk: wrote {}", output_fpk.display());
     Ok(())

@@ -15,6 +15,8 @@ use crate::{
         resolve::{ResolveOptions, Resolved, resolve, version_ok},
     },
     package::{
+        fpk::{FpkPlatform, fpk_filename},
+        openwrt::{convert_version, find_openwrt_arch, package_filenames},
         targets::{Kind, Target, local_asset_name, parse_targets},
         tools::sha256_bytes,
     },
@@ -55,11 +57,14 @@ struct BuildPlan {
     artifact_key: Option<String>,
     /// Predicted filenames produced by the local tar packaging path.
     #[serde(rename = "tarArchives", skip_serializing_if = "Option::is_none")]
-    tar_archives: Option<Vec<TarArchive>>,
+    tar_archives: Option<Vec<PlannedArtifact>>,
+    /// Predicted filenames for selected local fnOS and OpenWrt installers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installers: Option<Vec<PlannedArtifact>>,
 }
 
 #[derive(Serialize)]
-struct TarArchive {
+struct PlannedArtifact {
     target: &'static str,
     filename: String,
 }
@@ -126,19 +131,51 @@ impl BuildRequest {
             .context("resolved language is not in the manifest")?
             .locales
             .clone();
-        let (artifact_key, tar_archives) = if let Some(version) = self.version {
-            let tar_archives = targets
-                .iter()
-                .filter(|target| target.kind == Kind::Tar)
-                .map(|target| {
-                    let filename = local_asset_name(&version, &selection.profile, target.id);
-                    artifact_name_key(&filename).context("invalid release archive name")?;
-                    Ok(TarArchive {
+        let (artifact_key, tar_archives, installers) = if let Some(version) = self.version {
+            let mut tar_archives = Vec::new();
+            let mut installers = Vec::new();
+            for target in &targets {
+                let (filenames, artifacts) = match target.kind {
+                    Kind::Tar => (
+                        [
+                            Some(local_asset_name(&version, &selection.profile, target.id)),
+                            None,
+                        ],
+                        &mut tar_archives,
+                    ),
+                    Kind::Fpk => (
+                        [
+                            Some(fpk_filename(
+                                &version,
+                                FpkPlatform::from_target_id(target.id)?,
+                            )),
+                            None,
+                        ],
+                        &mut installers,
+                    ),
+                    Kind::Openwrt => {
+                        let arch =
+                            find_openwrt_arch(target.id).context("unknown OpenWrt target")?;
+                        let files = package_filenames(&convert_version(&version)?, arch);
+                        ([Some(files.ipk), Some(files.apk)], &mut installers)
+                    }
+                    Kind::Docker => continue,
+                };
+                for filename in filenames.into_iter().flatten() {
+                    let portable = artifact_name_key(&filename);
+                    if target.kind == Kind::Tar {
+                        portable.context("invalid release archive name")?;
+                    } else if portable.is_err() {
+                        // Installer previews are additive. Keep existing plan and key
+                        // output when the selected version cannot name an installer.
+                        continue;
+                    }
+                    artifacts.push(PlannedArtifact {
                         target: target.id,
                         filename,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
+                    });
+                }
+            }
             let mut modules: Vec<_> = selection.included.iter().map(String::as_str).collect();
             let mut target_ids: Vec<_> = targets.iter().map(|target| target.id).collect();
             modules.sort_unstable();
@@ -149,9 +186,13 @@ impl BuildRequest {
                 modules.join(","),
                 target_ids.join(",")
             );
-            (Some(sha256_bytes(material.as_bytes())), Some(tar_archives))
+            (
+                Some(sha256_bytes(material.as_bytes())),
+                Some(tar_archives),
+                Some(installers),
+            )
         } else {
-            (None, None)
+            (None, None, None)
         };
         Ok(BuildPlan {
             selection,
@@ -159,6 +200,7 @@ impl BuildRequest {
             targets,
             artifact_key,
             tar_archives,
+            installers,
         })
     }
 }
@@ -191,7 +233,7 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
             "Usage: cargo xtask build-plan < request.json\n",
             "       cargo xtask build-plan --options\n\n",
             "Request fields: modules (ID array) or preset (ID), lang (ID), targets (ID array).\n",
-            "Set version (release tag, e.g. v1.2.3) to include artifactKey and planned tarArchives."
+            "Set version (release tag, e.g. v1.2.3) to include artifactKey, tarArchives and installers."
         ));
         return Ok(());
     }
