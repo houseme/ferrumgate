@@ -245,6 +245,8 @@ const COSMETIC_FIELDS: [&str; 6] = ["name", "group", "remark", "note", "order", 
 /// The forwarding-related fields a `siteMove` inspects.
 const LISTENER_FIELDS: [&str; 2] = ["listen", "listener"];
 
+const FORCE_HTTPS_FIELD: &str = "forceHTTPS";
+
 /// Checks a candidate change against the current path. `bind` tests a
 /// listen address for availability; `now` anchors timing.
 pub fn risks(
@@ -397,14 +399,14 @@ pub fn risks(
     }
     // Force HTTPS over plain HTTP.
     if change.path == "/api/system/settings"
-        && change.body.get("forceHttps") == Some(&serde_json::Value::Bool(true))
+        && change.body.get(FORCE_HTTPS_FIELD) == Some(&serde_json::Value::Bool(true))
         && !client_is_https
     {
         found.push(PathRisk {
             kind: RiskKind::ForceHttps,
             hop: 0,
             module: "settings".to_owned(),
-            fields: vec!["forceHttps".to_owned()],
+            fields: vec![FORCE_HTTPS_FIELD.to_owned()],
             addr: String::new(),
             error: String::new(),
         });
@@ -597,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn risk_lan_only_and_force_https_depend_on_client_origin() {
+    fn risk_lan_only_depends_on_client_origin() {
         let local = path(vec![hop("local", "", "127.0.0.1")]);
         let settings = change(
             "PUT",
@@ -608,15 +610,29 @@ mod tests {
         assert!(risks(&local, &settings, &saved(), true, true, &bind_ok).is_empty());
         let found = risks(&local, &settings, &saved(), false, true, &bind_ok);
         assert_eq!(found[0].kind, RiskKind::LanOnly);
+    }
 
+    #[test]
+    fn risk_force_https_uses_the_settings_wire_format() {
+        let local = path(vec![hop("local", "", "127.0.0.1")]);
+        let saved = saved();
+        let settings: crate::settings::Settings = serde_json::from_value(serde_json::json!({
+            "listen": saved.admin_listen.to_string(),
+            "httpsListen": "127.0.0.1:16681",
+            "forceHTTPS": true,
+        }))
+        .unwrap();
+        assert!(settings.force_https);
         let https = change(
             "PUT",
             "/api/system/settings",
-            serde_json::json!({"forceHttps": true}),
+            serde_json::to_value(settings).unwrap(),
         );
-        assert!(risks(&local, &https, &saved(), true, true, &bind_ok).is_empty());
-        let found = risks(&local, &https, &saved(), true, false, &bind_ok);
+        assert!(risks(&local, &https, &saved, true, true, &bind_ok).is_empty());
+        let found = risks(&local, &https, &saved, true, false, &bind_ok);
+        assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind, RiskKind::ForceHttps);
+        assert_eq!(found[0].fields, ["forceHTTPS"]);
     }
 
     #[test]
