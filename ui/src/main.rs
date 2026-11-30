@@ -18,6 +18,7 @@ mod protocol_view;
 mod storage_view;
 mod system_view;
 mod web_view;
+mod wol_view;
 
 use leptos::{html, prelude::*};
 use wasm_bindgen::JsCast;
@@ -38,6 +39,7 @@ enum Route {
     Docker,
     FileBrowser,
     Cron,
+    Wol,
     System,
     Backup,
     ApiDocs,
@@ -46,7 +48,7 @@ enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -57,6 +59,7 @@ impl Route {
         Self::Docker,
         Self::FileBrowser,
         Self::Cron,
+        Self::Wol,
         Self::System,
         Self::Backup,
         Self::ApiDocs,
@@ -76,6 +79,7 @@ impl Route {
             Self::Docker => "#/docker",
             Self::FileBrowser => "#/filebrowser",
             Self::Cron => "#/cron",
+            Self::Wol => "#/wol",
             Self::System => "#/system",
             Self::Backup => "#/backup",
             Self::ApiDocs => "#/api-docs",
@@ -96,6 +100,7 @@ impl Route {
             Self::Docker => "Docker",
             Self::FileBrowser => "File Browser",
             Self::Cron => "计划任务",
+            Self::Wol => "网络唤醒",
             Self::System => "系统",
             Self::Backup => "备份",
             Self::ApiDocs => "API 文档",
@@ -495,6 +500,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::FileBrowser => view! { <filebrowser_view::FileBrowserView/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
+            Route::Wol => view! { <wol_view::WolView/> }.into_any(),
             Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
             Route::ApiDocs => view! { <openapi_view::OpenApiView/> }.into_any(),
