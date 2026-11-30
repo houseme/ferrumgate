@@ -667,6 +667,118 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(store.load_raw("ddns")?.as_deref(), Some(enabled.as_slice()));
     assert_eq!(store.versions("ddns")?.len(), 7);
 
+    let draft = r#"{"key":"desk-draft","zone":" example.test. ","sub":" DesK ","typ":"AAAA","value":"2001:db8::17","ttl":60,"group":" racks "}"#;
+    let oversized_draft = " ".repeat(8 * 1024 + 1);
+    for (credential, payload, expected_status) in [
+        (None, draft, StatusCode::UNAUTHORIZED),
+        (Some(token.as_str()), draft, StatusCode::FORBIDDEN),
+        (
+            Some(writer.as_str()),
+            r#"{"zone":"example.test","enable":true}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            r#"{"zone":"example.test","sub":"bad/path"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            r#"{"zone":"example.test","key":"112345abcdef"}"#,
+            StatusCode::CONFLICT,
+        ),
+        (
+            Some(writer.as_str()),
+            oversized_draft.as_str(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let (status, headers, bytes) = request_with_body(
+            address,
+            Method::POST,
+            records_path,
+            credential,
+            Some(payload),
+        )
+        .await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(enabled.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 7);
+
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::POST,
+        records_path,
+        Some(&writer),
+        Some(draft),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"key":"desk-draft"})
+    );
+    expected["tasks"][1]["records"]
+        .as_array_mut()
+        .context("records")?
+        .push(json!({
+            "key":"desk-draft", "enable":false, "zone":"example.test", "sub":"desk", "typ":"AAAA",
+            "value":"2001:db8::17", "ttl":60, "line":"", "remark":"", "group":"racks"
+        }));
+    let drafted = store.load_raw("ddns")?.context("saved record draft")?;
+    assert_eq!(serde_json::from_slice::<Value>(&drafted)?, expected);
+    assert_eq!(store.versions("ddns")?.len(), 8);
+
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::POST,
+        records_path,
+        Some(&writer),
+        Some(draft),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"key":"desk-draft"})
+    );
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(drafted.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 8);
+    let (status, records) = request(address, Method::GET, records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
+
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::POST,
+        "/api/ddns/tasks/212345abcdef/records",
+        Some(&writer),
+        Some(r#"{"zone":"example.test"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    let response: Value = serde_json::from_slice(&bytes)?;
+    let key = response["key"].as_str().context("generated record key")?;
+    assert_eq!(key.len(), 12);
+    assert!(
+        key.bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    );
+    assert_eq!(response, json!({"key":key}));
+    expected["tasks"][0]["records"] = json!([{
+        "key":key, "enable":false, "zone":"example.test", "sub":"@", "typ":"A",
+        "value":"", "ttl":0, "line":"", "remark":"", "group":""
+    }]);
+    let saved = store.load_raw("ddns")?.context("generated-key draft")?;
+    assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
+    assert_eq!(store.versions("ddns")?.len(), 9);
+
     child.kill().await?;
     Ok(())
 }

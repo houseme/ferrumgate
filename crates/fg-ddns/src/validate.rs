@@ -108,7 +108,7 @@ fn normalize_source(source: &IpSource) -> IpSource {
     source
 }
 
-fn normalize_record(record: &Record) -> Record {
+pub(crate) fn normalize_record(record: &Record) -> Record {
     let mut record = record.clone();
     record.key = record.key.trim().to_owned();
     record.zone = record.zone.trim().trim_end_matches('.').to_owned();

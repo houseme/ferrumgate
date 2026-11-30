@@ -27,6 +27,7 @@
 //! | POST | `/api/ddns/tasks/{key}/remote-delete` | `{"records":[recKey…]}` | `{"deleted":N}` — provider records first, all-or-nothing; local config untouched |
 //! | PUT | `/api/ddns/tasks/{key}/records-layout` | `{"keys":[…]}` full record order, optional `{"groups":{recKey:group}}` | `{"ok":true}` |
 //! | GET | `/api/ddns/tasks/{key}/records` | — | redacted record inventory from the managed runtime snapshot |
+//! | POST | `/api/ddns/tasks/{key}/records` | record draft | `{"key":"…"}` — managed staging of a disabled record for the next restart |
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable` | `{"enable":bool}` | `{"ok":true}` — managed staging for the next restart |
 //! | POST | `/api/ddns/tasks/{key}/sync` | — | `{"ok":true,"changed":N,"results":[…]}` or `{"ok":true,"skipped":true}` while a round runs, or `500 {"error":…}` |
 //! | GET | `/api/ddns/tasks/{key}/secrets` | — | `{"credentials.id":…, "credentials.secret":…, "credentials.extra.<k>":…}` |
@@ -75,7 +76,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     ip_source::{self, Family, SourceFilter},
-    model::{FileConfig, IpSource, RecordType, Settings, Task, limits},
+    model::{FileConfig, IpSource, Record, RecordType, Settings, Task, limits},
     remote,
     runtime::{RoundOutcome, Scheduler, SyncNow, TaskStatus},
     validate::{self, Problem, merge_credentials},
@@ -135,6 +136,8 @@ pub(crate) fn mount_admin(
     let metadata_worker = worker.clone();
     let layout_store = store.clone();
     let layout_worker = worker.clone();
+    let draft_store = store.clone();
+    let draft_worker = worker.clone();
     let record_store = store.clone();
     let record_worker = worker.clone();
     let group_store = store.clone();
@@ -187,6 +190,23 @@ pub(crate) fn mount_admin(
             move |Path(key): Path<String>| async move {
                 let config = records_config.read().await;
                 managed_record_inventory(&config.tasks, &key).map(Json)
+            },
+        )
+        .upload_route(
+            Method::POST,
+            "/api/ddns/tasks/{key}/records",
+            "Stage a disabled DDNS record for the next restart",
+            8 * 1024,
+            move |Path(key): Path<String>, ApiJson(draft): ApiJson<ManagedRecordDraft>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(draft_store, draft_worker, move |store, raw, config| {
+                    let (record_key, changed) =
+                        stage_record_draft(store, raw, config, &key, draft)?;
+                    Ok((json!({"key": record_key}), changed))
+                })
+                .await
             },
         )
         .route(
@@ -353,6 +373,20 @@ struct ManagedRecord {
     sub: String,
     typ: RecordType,
     ttl: u32,
+    group: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ManagedRecordDraft {
+    key: Option<String>,
+    zone: String,
+    sub: String,
+    typ: RecordType,
+    value: String,
+    ttl: u32,
+    line: String,
+    remark: String,
     group: String,
 }
 
@@ -531,6 +565,93 @@ fn validate_staged_task(settings: Settings, task: Task) -> Result<(), ApiError> 
         ));
     }
     Ok(())
+}
+
+fn stage_record_draft(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    task_key: &str,
+    draft: ManagedRecordDraft,
+) -> Result<(String, bool), ApiError> {
+    let (task_index, mut task) = unique_managed_task(config.tasks, task_key)?;
+    let key = match draft.key {
+        Some(key) if valid_key(&key) => key,
+        Some(_) => return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid record key")),
+        None => (0..8)
+            .map(|_| crate::model::new_key())
+            .find(|key| {
+                task.records
+                    .iter()
+                    .all(|record| record.key.trim() != key.as_str())
+            })
+            .ok_or_else(config_error)?,
+    };
+    let record = validate::normalize_record(&Record {
+        key: key.clone(),
+        enable: false,
+        zone: draft.zone,
+        sub: draft.sub,
+        typ: draft.typ,
+        value: draft.value,
+        ttl: draft.ttl,
+        line: draft.line,
+        remark: draft.remark,
+        group: draft.group,
+    });
+    if record.zone.len() > 253
+        || record.sub.len() > 253
+        || record.group.chars().count() > limits::GROUP_MAX_CHARS
+        || record.remark.chars().count() > limits::REMARK_FIELD_MAX_CHARS
+        || [
+            &record.zone,
+            &record.sub,
+            &record.line,
+            &record.remark,
+            &record.group,
+        ]
+        .iter()
+        .any(|field| field.chars().any(char::is_control))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid DDNS record metadata",
+        ));
+    }
+
+    let mut matching = task
+        .records
+        .iter()
+        .filter(|entry| entry.key.trim() == key.as_str());
+    if let Some(existing) = matching.next() {
+        if matching.next().is_none() && validate::normalize_record(existing) == record {
+            return Ok((key, false));
+        }
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "DDNS record key already exists",
+        ));
+    }
+    if task.records.len() >= limits::RECORDS_MAX {
+        return Err(ApiError::new(StatusCode::CONFLICT, "too many DDNS records"));
+    }
+    let entry = serde_json::to_value(&record).map_err(|_| config_error())?;
+    task.records.push(record);
+    validate_staged_task(config.settings, task)?;
+    let changed = update_managed_document(store, raw, |document| {
+        let task = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(task_index))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(config_error)?;
+        task.entry("records")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(config_error)?
+            .push(entry);
+        Ok(())
+    })?;
+    Ok((key, changed))
 }
 
 fn stage_task_metadata(
@@ -2005,6 +2126,61 @@ mod tests {
             managed_record_inventory(&[task.clone(), task], "home"),
             Err(error) if error.status == StatusCode::CONFLICT
         ));
+    }
+
+    #[test]
+    fn managed_record_draft_rejects_stale_config_and_a_full_task() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(5, &[]);
+        let task = Task {
+            key: "home".into(),
+            name: "home".into(),
+            provider: "cloudflare".into(),
+            credentials: serde_json::from_value(
+                json!({"id":"fixture-id", "secret":"fixture-secret"}),
+            )?,
+            ..Task::default()
+        };
+        let mut config = FileConfig {
+            tasks: vec![task],
+            ..FileConfig::default()
+        };
+        store.save(crate::CONFIG_NAME, &config)?;
+        let raw = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("old configuration");
+        config.tasks[0].remark = "newer".into();
+        store.save(crate::CONFIG_NAME, &config)?;
+        let saved = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("new configuration");
+        let draft = || ManagedRecordDraft {
+            key: Some("draft".into()),
+            zone: "example.test".into(),
+            ..ManagedRecordDraft::default()
+        };
+        let conflict =
+            stage_record_draft(&store, &raw, serde_json::from_slice(&raw)?, "home", draft())
+                .expect_err("stale draft must not overwrite a newer configuration");
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(saved.as_slice())
+        );
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
+
+        config.tasks[0].records = vec![Record::default(); limits::RECORDS_MAX];
+        let full = stage_record_draft(&store, &saved, config, "home", draft())
+            .expect_err("draft must not exceed the record limit");
+        assert_eq!(full.status, StatusCode::CONFLICT);
+        assert_eq!(full.message, "too many DDNS records");
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(saved.as_slice())
+        );
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
+        Ok(())
     }
 
     #[test]
