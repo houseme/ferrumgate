@@ -8,6 +8,7 @@
 //! `filebrowser`).
 
 use std::{
+    collections::HashSet,
     path::{Path as FsPath, PathBuf},
     sync::Arc,
 };
@@ -23,13 +24,15 @@ use axum::{
 use fg_admin::{ApiError, ApiJson, ApiRouter};
 use fg_config::ConfigStore;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     model::{FileConfig, Instance, limits},
     validate,
 };
+
+const BATCH_KEYS_ERROR: &str = "expected between 1 and 500 valid keys";
 
 /// Writes the whole [`FileConfig`] to `filebrowser.json`.
 pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
@@ -284,72 +287,150 @@ pub(crate) fn mount_admin(
         return router;
     };
     let worker = Arc::new(Semaphore::new(1));
-    router.route(
-        Method::PUT,
-        "/api/filebrowser/instances/{key}/enable",
-        "Save File Browser instance activation for the next restart",
-        move |Path(key): Path<String>, ApiJson(Enable { enable }): ApiJson<Enable>| async move {
-            if !validate::safe_key(&key) {
-                return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
-            }
-            let permit = worker.try_acquire_owned().map_err(|_| {
-                ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "File Browser configuration is busy",
+    let (enable_store, enable_worker) = (store.clone(), worker.clone());
+    let (group_store, group_worker) = (store.clone(), worker.clone());
+    router
+        .route(
+            Method::PUT,
+            "/api/filebrowser/instances/{key}/enable",
+            "Save File Browser instance activation for the next restart",
+            move |Path(key): Path<String>, ApiJson(Enable { enable }): ApiJson<Enable>| {
+                save_instance_change(
+                    enable_store,
+                    enable_worker,
+                    key,
+                    InstanceChange::Enable(enable),
                 )
-            })?;
-            let changed = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                stage_enable(&store, &key, enable)
-            })
-            .await
-            .map_err(|_| config_error())??;
-            let mut response = Json(json!({ "ok": true, "enable": enable })).into_response();
-            if changed {
-                response.headers_mut().insert(
-                    "x-ferrumgate-activation",
-                    HeaderValue::from_static("restart"),
-                );
-            }
-            Ok(response)
-        },
-    )
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/filebrowser/instances/{key}/remark",
+            "Save a File Browser instance remark for the next restart",
+            move |Path(key): Path<String>, ApiJson(Remark { remark }): ApiJson<Remark>| async move {
+                let remark = remark.trim();
+                if remark.chars().count() > limits::REMARK_MAX_CHARS
+                    || remark.chars().any(char::is_control)
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid File Browser remark",
+                    ));
+                }
+                save_instance_change(
+                    store,
+                    worker,
+                    key,
+                    InstanceChange::Remark(remark.to_owned()),
+                )
+                .await
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/filebrowser/instances-group",
+            "Save File Browser instance groups for the next restart",
+            move |ApiJson(Groups { keys, group }): ApiJson<Groups>| async move {
+                let keys = batch_keys(keys)
+                    .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, BATCH_KEYS_ERROR))?;
+                let group = group.trim();
+                if group.chars().count() > limits::GROUP_MAX_CHARS
+                    || group.chars().any(char::is_control)
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid File Browser group name",
+                    ));
+                }
+                let group = group.to_owned();
+                save_staged_change(group_store, group_worker, move |store| {
+                    stage_instance_groups(store, keys, group)
+                })
+                .await
+            },
+        )
 }
 
-fn stage_enable(store: &ConfigStore, key: &str, enable: bool) -> Result<bool, ApiError> {
-    let conflict = || {
+enum InstanceChange {
+    Enable(bool),
+    Remark(String),
+}
+
+async fn save_instance_change(
+    store: Arc<ConfigStore>,
+    worker: Arc<Semaphore>,
+    key: String,
+    change: InstanceChange,
+) -> Result<Response, ApiError> {
+    if !validate::safe_key(&key) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    save_staged_change(store, worker, move |store| {
+        stage_instance_change(store, &key, change)
+    })
+    .await
+}
+
+async fn save_staged_change(
+    store: Arc<ConfigStore>,
+    worker: Arc<Semaphore>,
+    change: impl FnOnce(&ConfigStore) -> Result<(Value, bool), ApiError> + Send + 'static,
+) -> Result<Response, ApiError> {
+    let permit = worker.try_acquire_owned().map_err(|_| {
         ApiError::new(
-            StatusCode::CONFLICT,
-            "File Browser configuration changed; read it and retry",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "File Browser configuration is busy",
         )
-    };
-    let raw = store
-        .load_raw(crate::CONFIG_NAME)
-        .map_err(|_| config_error())?
-        .ok_or_else(conflict)?;
+    })?;
+    let (payload, changed) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        change(&store)
+    })
+    .await
+    .map_err(|_| config_error())??;
+    let mut response = Json(payload).into_response();
+    if changed {
+        response.headers_mut().insert(
+            "x-ferrumgate-activation",
+            HeaderValue::from_static("restart"),
+        );
+    }
+    Ok(response)
+}
+
+fn stage_instance_change(
+    store: &ConfigStore,
+    key: &str,
+    change: InstanceChange,
+) -> Result<(Value, bool), ApiError> {
+    let raw = load_managed_config(store)?;
     let mut candidate: FileConfig = serde_json::from_slice(&raw).map_err(|_| config_error())?;
     let index = candidate
         .instances
         .iter()
         .position(|instance| instance.key == key)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
-    if candidate.instances[index].enable == enable {
-        return Ok(false);
-    }
-    candidate.instances[index].enable = enable;
-
-    // Validate the startup representation without normalizing other fields on disk.
-    let invalid = || {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid File Browser configuration",
-        )
+    let instance = &mut candidate.instances[index];
+    let validate_program = matches!(change, InstanceChange::Enable(true));
+    let (field, previous, value) = match change {
+        InstanceChange::Enable(enable) => (
+            "enable",
+            json!(std::mem::replace(&mut instance.enable, enable)),
+            json!(enable),
+        ),
+        InstanceChange::Remark(remark) => (
+            "remark",
+            json!(std::mem::replace(&mut instance.remark, remark.clone())),
+            json!(remark),
+        ),
     };
-    validate::normalize_managed(&mut candidate).map_err(|_| invalid())?;
-    if !validate::validate_overlaps(&candidate, store.dir()).is_empty() {
-        return Err(invalid());
+    let payload = json!({ "ok": true, (field): value });
+    if previous == value {
+        return Ok((payload, false));
     }
-    if enable {
+
+    validate_staged_config(store, &mut candidate)?;
+    if validate_program {
         crate::instance::trusted_program(
             Some(FsPath::new(&candidate.settings.program_path)),
             store.dir(),
@@ -362,18 +443,88 @@ fn stage_enable(store: &ConfigStore, key: &str, enable: bool) -> Result<bool, Ap
         })?;
     }
 
-    let mut disk: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| config_error())?;
-    let entry = disk
-        .get_mut("instances")
-        .and_then(|instances| instances.get_mut(index))
-        .and_then(serde_json::Value::as_object_mut)
-        .ok_or_else(config_error)?;
-    entry.insert("enable".into(), enable.into());
+    let mut disk: Value = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    disk_instance(&mut disk, index)?.insert(field.into(), value);
+    let changed = save_managed_config(store, &raw, &disk)?;
+    Ok((payload, changed))
+}
+
+fn stage_instance_groups(
+    store: &ConfigStore,
+    keys: Vec<String>,
+    group: String,
+) -> Result<(Value, bool), ApiError> {
+    let raw = load_managed_config(store)?;
+    let mut candidate: FileConfig = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    let mut keys: HashSet<_> = keys.iter().map(String::as_str).collect();
+    let mut changed = Vec::new();
+    for (index, instance) in candidate.instances.iter_mut().enumerate() {
+        if keys.remove(instance.key.as_str()) && instance.group != group {
+            instance.group.clone_from(&group);
+            changed.push(index);
+        }
+    }
+    if !keys.is_empty() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "item not found"));
+    }
+    if changed.is_empty() {
+        return Ok((json!({ "changed": 0 }), false));
+    }
+
+    validate_staged_config(store, &mut candidate)?;
+    let mut disk: Value = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    for &index in &changed {
+        disk_instance(&mut disk, index)?.insert("group".into(), json!(group));
+    }
+    let saved = save_managed_config(store, &raw, &disk)?;
+    Ok((json!({ "changed": changed.len() }), saved))
+}
+
+fn load_managed_config(store: &ConfigStore) -> Result<Vec<u8>, ApiError> {
     store
-        .save_if_unchanged(crate::CONFIG_NAME, Some(&raw), &disk)
+        .load_raw(crate::CONFIG_NAME)
+        .map_err(|_| config_error())?
+        .ok_or_else(config_conflict)
+}
+
+fn validate_staged_config(store: &ConfigStore, candidate: &mut FileConfig) -> Result<(), ApiError> {
+    // Validate the startup representation without normalizing other fields on disk.
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid File Browser configuration",
+        )
+    };
+    validate::normalize_managed(candidate).map_err(|_| invalid())?;
+    if !validate::validate_overlaps(candidate, store.dir()).is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn disk_instance(
+    disk: &mut Value,
+    index: usize,
+) -> Result<&mut serde_json::Map<String, Value>, ApiError> {
+    disk.get_mut("instances")
+        .and_then(|instances| instances.get_mut(index))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(config_error)
+}
+
+fn save_managed_config(store: &ConfigStore, raw: &[u8], disk: &Value) -> Result<bool, ApiError> {
+    store
+        .save_if_unchanged(crate::CONFIG_NAME, Some(raw), disk)
         .map_err(|_| config_error())?
         .map(|saved| saved.changed)
-        .ok_or_else(conflict)
+        .ok_or_else(config_conflict)
+}
+
+fn config_conflict() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "File Browser configuration changed; read it and retry",
+    )
 }
 
 fn config_error() -> ApiError {
@@ -1063,9 +1214,7 @@ fn valid_key(key: &str) -> bool {
 
 fn batch_keys(keys: Vec<String>) -> Result<Vec<String>, Failure> {
     if keys.is_empty() || keys.len() > 500 || !keys.iter().all(|key| valid_key(key)) {
-        return Err(Failure::bad_request(
-            "expected between 1 and 500 valid keys",
-        ));
+        return Err(Failure::bad_request(BATCH_KEYS_ERROR));
     }
     Ok(keys)
 }
@@ -1084,6 +1233,12 @@ struct Keys {
 #[serde(deny_unknown_fields)]
 struct Enable {
     enable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Remark {
+    remark: String,
 }
 
 #[derive(Deserialize)]

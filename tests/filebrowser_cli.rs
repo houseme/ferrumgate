@@ -142,7 +142,11 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
                 &json!({
                     "settings": {"binPath": bin_path},
                     "install": {"proxy": "http://fixture:proxy-secret@localhost:9"},
-                    "instances": [instance.clone()]
+                    "instances": [instance.clone(), {
+                        "key":"archive",
+                        "name":"archive test",
+                        "adminPassword":"fixture-archive-secret"
+                    }]
                 }),
             )?;
         }
@@ -192,6 +196,18 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
         assert_eq!(view["listenIp"], "127.0.0.1");
         assert_eq!(view["adminPassword"], "********");
         assert_eq!(view["effectiveUrl"], "https://files.example.test");
+        assert_eq!(
+            view["remark"],
+            if already_staged { "Shift handover" } else { "" }
+        );
+        assert_eq!(
+            view["group"],
+            if already_staged { "Operations" } else { "" }
+        );
+        if already_staged {
+            let (_, live) = read(address, path, Some(&credential)).await?;
+            assert_eq!(live["instances"][1]["group"], "Operations");
+        }
         let (status, settings) =
             read(address, "/api/filebrowser/settings", Some(&credential)).await?;
         assert_eq!(status, StatusCode::OK);
@@ -208,6 +224,144 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
                 std::fs::read_to_string(store.dir().join("filebrowser/localfiles/config.json"))?;
             assert!(rendered.contains("${FILEBROWSER_ADMIN_PASSWORD}"));
             assert!(!rendered.contains("fixture-filebrowser-secret"));
+
+            let remark = "/api/filebrowser/instances/localfiles/remark";
+            let payload = json!({ "remark": "  Shift handover  " });
+            let before = store.load_raw("filebrowser")?.context("saved config")?;
+            let version_count = store.versions("filebrowser")?.len();
+            for (access, body, expected) in [
+                (None, payload.clone(), StatusCode::UNAUTHORIZED),
+                (
+                    Some(credential.as_str()),
+                    payload.clone(),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    Some(writer.as_str()),
+                    json!({"remark":"x","adminPassword":"ignored"}),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    Some(writer.as_str()),
+                    json!({"remark": "x".repeat(513)}),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    Some(writer.as_str()),
+                    json!({"remark":"line\nbreak"}),
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                let (status, restart, _) =
+                    request(address, Method::PUT, remark, access, Some(body)).await?;
+                assert_eq!(status, expected);
+                assert!(!restart);
+            }
+            assert_eq!(
+                request(
+                    address,
+                    Method::PUT,
+                    "/api/filebrowser/instances/missing/remark",
+                    Some(&writer),
+                    Some(payload.clone()),
+                )
+                .await?
+                .0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(store.load_raw("filebrowser")?.as_deref(), Some(&before[..]));
+            assert_eq!(store.versions("filebrowser")?.len(), version_count);
+
+            for expected_restart in [true, false] {
+                let (status, restart, body) = request(
+                    address,
+                    Method::PUT,
+                    remark,
+                    Some(&writer),
+                    Some(payload.clone()),
+                )
+                .await?;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(restart, expected_restart);
+                assert_eq!(body, json!({"ok":true,"remark":"Shift handover"}));
+            }
+            let mut expected: Value = serde_json::from_slice(&before)?;
+            expected["instances"][0]["remark"] = json!("Shift handover");
+            let raw = store.load_raw("filebrowser")?.context("staged remark")?;
+            assert_eq!(serde_json::from_slice::<Value>(&raw)?, expected);
+            let versions = store.versions("filebrowser")?;
+            assert_eq!(versions.len(), version_count + 1);
+            assert_eq!(store.read_version("filebrowser", &versions[0].id)?, before);
+            let (_, live) = read(address, path, Some(&credential)).await?;
+            assert_eq!(live["instances"][0]["remark"], "");
+            assert_eq!(live["instances"][0]["running"], true);
+
+            let group = "/api/filebrowser/instances-group";
+            let payload = json!({ "keys": ["archive", "localfiles"], "group": "  Operations  " });
+            let version_count = versions.len();
+            for (access, body, expected) in [
+                (None, payload.clone(), StatusCode::UNAUTHORIZED),
+                (
+                    Some(credential.as_str()),
+                    payload.clone(),
+                    StatusCode::FORBIDDEN,
+                ),
+                (
+                    Some(writer.as_str()),
+                    json!({ "keys": ["localfiles", "missing"], "group":"Other" }),
+                    StatusCode::NOT_FOUND,
+                ),
+                (
+                    Some(writer.as_str()),
+                    json!({ "keys": ["localfiles"], "group": "x".repeat(65) }),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    Some(writer.as_str()),
+                    json!({ "keys": ["localfiles"], "group": "a\nb" }),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    Some(writer.as_str()),
+                    json!({ "keys": vec!["localfiles"; 501], "group": "Other" }),
+                    StatusCode::BAD_REQUEST,
+                ),
+            ] {
+                let (status, restart, body) =
+                    request(address, Method::PUT, group, access, Some(body)).await?;
+                assert_eq!(status, expected, "{body}");
+                assert!(!restart);
+            }
+            assert_eq!(
+                store.load_raw("filebrowser")?.as_deref(),
+                Some(raw.as_slice())
+            );
+            assert_eq!(store.versions("filebrowser")?.len(), version_count);
+
+            for changed in [2, 0] {
+                let (status, restart, body) = request(
+                    address,
+                    Method::PUT,
+                    group,
+                    Some(&writer),
+                    Some(payload.clone()),
+                )
+                .await?;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(restart, changed > 0);
+                assert_eq!(body, json!({"changed": changed}));
+            }
+            expected["instances"][0]["group"] = json!("Operations");
+            expected["instances"][1]["group"] = json!("Operations");
+            let grouped = store.load_raw("filebrowser")?.context("staged group")?;
+            assert_eq!(serde_json::from_slice::<Value>(&grouped)?, expected);
+            let versions = store.versions("filebrowser")?;
+            assert_eq!(versions.len(), version_count + 1);
+            assert_eq!(store.read_version("filebrowser", &versions[0].id)?, raw);
+            let (_, live) = read(address, path, Some(&credential)).await?;
+            assert_eq!(live["instances"][0]["group"], "");
+            assert_eq!(live["instances"][1]["group"], "");
+            assert_eq!(live["instances"][0]["running"], true);
         } else {
             if !configured {
                 assert!(
