@@ -1,5 +1,6 @@
 mod api;
 mod list;
+mod perf_view;
 mod web_view;
 
 use leptos::{html, prelude::*};
@@ -13,15 +14,17 @@ enum Route {
     #[default]
     Overview,
     Web,
+    Performance,
 }
 
 impl Route {
-    const ALL: [Self; 2] = [Self::Overview, Self::Web];
+    const ALL: [Self; 3] = [Self::Overview, Self::Web, Self::Performance];
 
     fn path(self) -> &'static str {
         match self {
             Self::Overview => "#/overview",
             Self::Web => "#/web",
+            Self::Performance => "#/performance",
         }
     }
 
@@ -29,6 +32,7 @@ impl Route {
         match self {
             Self::Overview => "总览",
             Self::Web => "Web 服务",
+            Self::Performance => "站点性能",
         }
     }
 
@@ -380,6 +384,7 @@ fn Workspace(app: AppState, status: Status) -> impl IntoView {
         {move || match app.route.get() {
             Route::Overview => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
+            Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
         }}
     }
 }

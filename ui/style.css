@@ -228,9 +228,14 @@ tbody th { font-family: ui-monospace, monospace; font-size: .92rem; overflow-wra
 .table-scroll, .configuration-table { overflow-x: auto; }
 .configuration-panel { margin-top: 1rem; }
 .configuration-panel td { overflow-wrap: anywhere; }
+.perf-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }
+.perf-card-body { padding: 0 1.25rem 1.15rem; }
+.perf-meter { width: 100%; accent-color: var(--accent); }
+.perf-readings { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .5rem; }
 
 @media (max-width: 550px) {
     .metrics { grid-template-columns: 1fr; }
+    .perf-cards { grid-template-columns: 1fr; }
     .metrics > div { padding: .75rem; }
     th, td { padding: .45rem .6rem; }
 }
