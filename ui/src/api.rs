@@ -138,6 +138,13 @@ pub(crate) async fn post_if_match<T: DeserializeOwned>(path: &str, id: &str) -> 
     json(&checked("POST", path, None, Some(id)).await?).await
 }
 
+pub(crate) async fn put<T: DeserializeOwned>(
+    path: &str,
+    data: &impl Serialize,
+) -> Result<T, Error> {
+    json(&checked("PUT", path, Some(encode(data)?), None).await?).await
+}
+
 pub async fn log_in(credentials: &Credentials<'_>) -> Result<(), Error> {
     let response = fetch("POST", "api/login", Some(encode(credentials)?), None).await?;
     match response.status() {
