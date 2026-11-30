@@ -718,8 +718,12 @@ async fn confirmation_status_is_bounded_read_only_and_admin_session_only() -> Re
 
 #[tokio::test]
 async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Result<()> {
+    use std::time::{Duration, SystemTime};
+
+    const DISCARD: &str = "/api/system/changeset/discard";
     let dir = tempfile::tempdir()?;
     let store = fg_config::ConfigStore::open(dir.path())?;
+    let hold = Arc::new(fg_core::apply_hold::ApplyHold::new());
     let registry = Registry::new(&["webservice"]);
     let enabled = registry.resolve_enabled(&[], false);
     let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
@@ -731,7 +735,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
         onboarding_store: store.clone(),
-        hold: std::sync::Arc::new(fg_core::apply_hold::ApplyHold::new()),
+        hold: hold.clone(),
         admin_listen: "127.0.0.1:16680".parse().unwrap(),
         external_admin_origin: false,
         hops: std::sync::Arc::new(fg_core::access_path::HopRegistry::default()),
@@ -752,5 +756,76 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         admin.document()["paths"]["/api/system/access-path/check"]["post"]["x-required-scope"],
         "!denied"
     );
+
+    // An opt-in settings save may coexist with an empty batch. Discard must
+    // leave its exact persisted confirmation and settings versions unchanged.
+    let state_path = dir.path().join("pending-confirm.state");
+    let settings = br#"{"disabledModules":["ddns"]}"#;
+    assert!(
+        store
+            .save_settings_wait_restart(None, settings, Duration::from_secs(90))?
+            .is_some()
+    );
+    let guarded = std::fs::read(&state_path)?;
+    hold.begin();
+    assert!(hold.defer_action(
+        "webservice",
+        "site",
+        Box::new(|| panic!("discarded action"))
+    ));
+    let (status, body) = post_json(&admin, DISCARD, "").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, serde_json::json!({"active": false, "pending": []}));
+    assert!(!hold.is_active());
+    assert!(hold.pending().is_empty());
+    assert_eq!(std::fs::read(&state_path)?, guarded);
+    assert_eq!(
+        store.load_raw("ferrumgate")?.as_deref(),
+        Some(settings.as_slice())
+    );
+
+    fg_config::confirm::discard(dir.path());
+    let mut batch = fg_config::confirm::begin(
+        dir.path(),
+        [("webservice".to_owned(), None)].into_iter().collect(),
+        Duration::from_secs(90),
+        SystemTime::now(),
+    )?;
+    let ordinary = std::fs::read(&state_path)?;
+    assert_eq!(post_json(&admin, DISCARD, "").await?.0, StatusCode::OK);
+    assert_eq!(std::fs::read(&state_path)?, ordinary);
+
+    batch.hold = true;
+    fg_config::confirm::write_state(dir.path(), &batch)?;
+    assert_eq!(post_json(&admin, DISCARD, "").await?.0, StatusCode::OK);
+    batch.rollback = true;
+    assert_eq!(
+        fg_config::confirm::read_state(dir.path()),
+        Some(batch.clone())
+    );
+
+    batch.errors.push("fixture listener failure".to_owned());
+    fg_config::confirm::write_state(dir.path(), &batch)?;
+    let already_marked = std::fs::read(&state_path)?;
+    assert_eq!(post_json(&admin, DISCARD, "").await?.0, StatusCode::OK);
+    assert_eq!(std::fs::read(&state_path)?, already_marked);
+
+    // If the pending state cannot be inspected, keep queued actions so the
+    // caller can retry after repairing the state.
+    hold.begin();
+    assert!(hold.defer_action("webservice", "retained", Box::new(|| {})));
+    std::fs::write(&state_path, b"not a pending state")?;
+    let (status, body) = post_json(&admin, DISCARD, "").await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        serde_json::json!({"error": "batch rollback state unavailable"})
+    );
+    assert!(hold.is_active());
+    assert_eq!(
+        hold.pending(),
+        vec![("webservice".to_owned(), "retained".to_owned())]
+    );
+    assert_eq!(std::fs::read(&state_path)?, b"not a pending state");
     Ok(())
 }

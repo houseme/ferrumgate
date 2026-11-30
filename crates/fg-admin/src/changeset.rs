@@ -5,17 +5,24 @@
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-use axum::{Json, http::Method};
+use axum::{
+    Json,
+    http::{Method, StatusCode},
+};
 use fg_core::access_path::{self, AccessPath, Change, Hop, HopRegistry, PathRisk, SavedConfig};
 use fg_core::apply_hold::ApplyHold;
 use schemars::JsonSchema;
 use serde::Serialize;
+use tokio::sync::Semaphore;
 
 use crate::{ApiError, ApiJson, ApiRouter, RouteModels, confirm::ConfirmState};
 
 /// How long apply waits before running the queued actions, so the response
 /// leaves first.
 pub const APPLY_DELAY: Duration = Duration::from_millis(300);
+
+const CHANGESET_BUSY: ApiError =
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "batch change in progress");
 
 pub struct ChangesetState {
     pub hold: Arc<ApplyHold>,
@@ -82,6 +89,9 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
     let discard = state.clone();
     let path_view = state.clone();
     let path_check = state;
+    let operations = Arc::new(Semaphore::new(1));
+    let begin_gate = operations.clone();
+    let apply_gate = operations.clone();
     router
         .modeled_route(
             Method::POST,
@@ -90,7 +100,9 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             RouteModels::default().response::<HoldView>(),
             move || {
                 let state = begin.clone();
+                let gate = begin_gate.clone();
                 async move {
+                    let _operation = gate.try_acquire().map_err(|_| CHANGESET_BUSY)?;
                     let pending = state.hold.begin();
                     Ok::<_, ApiError>(Json(HoldView {
                         active: true,
@@ -127,17 +139,26 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             RouteModels::default().response::<ApplyView>(),
             move || {
                 let state = apply.clone();
+                let gate = apply_gate.clone();
                 async move {
-                    let confirm =
-                        fg_config::confirm::read_state(state.confirm.store.dir()).is_some();
+                    let operation = gate.try_acquire_owned().map_err(|_| CHANGESET_BUSY)?;
+                    let store = state.confirm.store.clone();
+                    let (operation, confirm) = tokio::task::spawn_blocking(move || {
+                        let confirm = fg_config::confirm::read_state(store.dir()).is_some();
+                        (operation, confirm)
+                    })
+                    .await
+                    .map_err(|_| ApiError::internal())?;
                     let timeout = confirm_timeout(&state.settings);
                     let applied = state.hold.pending().len();
-                    // The response leaves first; actions run after the delay
-                    // while WP-04's serial window covers the transition.
+                    // Leave time for the response to reach the client. Keep
+                    // the permit through the delayed release so a discard or
+                    // another apply cannot overtake it.
                     let release = state.hold.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(APPLY_DELAY).await;
                         release.release();
+                        drop(operation);
                     });
                     Ok::<_, ApiError>(Json(ApplyView {
                         applied,
@@ -154,12 +175,23 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             RouteModels::default().response::<HoldView>(),
             move || {
                 let state = discard.clone();
+                let gate = operations.clone();
                 async move {
-                    state.hold.drop_all();
-                    // The configuration on disk is the batch's; restoring it
-                    // is a restart-time rollback via WP-04's flag.
-                    let _ =
-                        fg_config::confirm::request_rollback(state.confirm.store.dir(), Vec::new());
+                    let operation = gate.try_acquire_owned().map_err(|_| CHANGESET_BUSY)?;
+                    tokio::task::spawn_blocking(move || {
+                        let _operation = operation;
+                        fg_config::confirm::request_hold_rollback(state.confirm.store.dir())
+                            .map_err(|_| {
+                                ApiError::new(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    "batch rollback state unavailable",
+                                )
+                            })?;
+                        state.hold.drop_all();
+                        Ok::<_, ApiError>(())
+                    })
+                    .await
+                    .map_err(|_| ApiError::internal())??;
                     Ok::<_, ApiError>(Json(HoldView {
                         active: false,
                         pending: Vec::new(),
