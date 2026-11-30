@@ -2,6 +2,7 @@
 //! public address lookup.
 
 mod diagnostics;
+mod history;
 mod info;
 pub mod metrics;
 pub mod onboarding;
@@ -75,6 +76,7 @@ impl SystemRoutes {
         let router = onboarding::mount(router, onboarding_store.clone(), self.accounts.clone());
         let router = metrics::mount(router, self.started_at);
         let router = diagnostics::mount(router, source.clone());
+        let router = history::mount(router, onboarding_store.clone());
         let confirm = crate::confirm::ConfirmState {
             store: onboarding_store.clone(),
             accounts: self.accounts,

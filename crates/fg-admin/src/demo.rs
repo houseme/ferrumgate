@@ -21,7 +21,8 @@ const ALLOWED_WRITES: [(&Method, &str); 7] = [
 
 /// Reads always refused: file and storage contents, exports, outbound
 /// update checks, terminals and Docker.
-const BLOCKED_READ_PREFIXES: [&str; 8] = [
+const BLOCKED_READ_PREFIXES: [&str; 9] = [
+    "/api/history/",
     "/api/system/update",
     "/api/backup/local",
     "/api/system/backup",
@@ -112,6 +113,8 @@ mod tests {
         for path in [
             "/api/system/backup",
             "/api/system/diagnostics",
+            "/api/history",
+            "/api/history/versions",
             "/api/backup/local/2026.zip",
             "/api/system/update",
             "/api/webterminal/ws",

@@ -10,6 +10,7 @@ mod diagnostics_view;
 mod docker_view;
 mod filebrowser_view;
 mod forward_view;
+mod history_view;
 mod list;
 mod openapi_view;
 mod perf_view;
@@ -40,11 +41,12 @@ enum Route {
     System,
     Backup,
     ApiDocs,
+    History,
     Audit,
 }
 
 impl Route {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -58,6 +60,7 @@ impl Route {
         Self::System,
         Self::Backup,
         Self::ApiDocs,
+        Self::History,
         Self::Audit,
     ];
 
@@ -76,6 +79,7 @@ impl Route {
             Self::System => "#/system",
             Self::Backup => "#/backup",
             Self::ApiDocs => "#/api-docs",
+            Self::History => "#/history",
             Self::Audit => "#/audit",
         }
     }
@@ -95,12 +99,13 @@ impl Route {
             Self::System => "系统",
             Self::Backup => "备份",
             Self::ApiDocs => "API 文档",
+            Self::History => "配置历史",
             Self::Audit => "操作审计",
         }
     }
 
     fn requires_admin(self) -> bool {
-        matches!(self, Self::Audit)
+        matches!(self, Self::Audit | Self::History)
     }
 
     fn parse(hash: &str) -> Option<Self> {
@@ -479,7 +484,8 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
         <nav class="workspace-nav" aria-label="管理页面">{links}</nav>
         {move || match app.route.get() {
             Route::Audit if administrator => view! { <audit_view::AuditView/> }.into_any(),
-            Route::Overview | Route::Audit => view! { <Overview app status=status.get_value()/> }.into_any(),
+            Route::History if administrator => view! { <history_view::HistoryView/> }.into_any(),
+            Route::Overview | Route::Audit | Route::History => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Ddns => view! { <ddns_view::DdnsView/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
             Route::Certificates => view! { <cert_view::CertView/> }.into_any(),

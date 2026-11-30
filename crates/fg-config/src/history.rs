@@ -19,6 +19,8 @@ use crate::{
 };
 
 pub const DEFAULT_HISTORY_KEEP: usize = 30;
+const MAX_METADATA_ENTRIES: usize = 4_096;
+const MAX_CATALOG_CONFIGS: usize = 256;
 const SKIP: &[&str] = &[
     "account",
     "account-reset",
@@ -161,6 +163,58 @@ impl ConfigStore {
             .collect()
     }
 
+    /// Lists configuration names with history within the management read budget.
+    pub fn history_catalog(&self) -> Result<Vec<String>> {
+        let history = self.lock.lock().expect("config store lock poisoned");
+        let root = self.dir.join("history");
+        let mut remaining = MAX_METADATA_ENTRIES;
+        let mut names = Vec::new();
+        if !check_dir(&root)? {
+            return Ok(names);
+        }
+        for entry in fs::read_dir(root).context("list configuration history metadata")? {
+            spend_metadata_entry(&mut remaining)?;
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Ok(name) = entry.file_name().into_string()
+                && validate_history_name(&name).is_ok()
+                && !history.skip.contains(&name)
+                && history_file_metadata(&entry.path(), &mut remaining)?
+                    .next()
+                    .transpose()?
+                    .is_some()
+            {
+                ensure!(
+                    names.len() < MAX_CATALOG_CONFIGS,
+                    "configuration history catalog exceeds its limit"
+                );
+                names.push(name);
+            }
+        }
+        names.sort_unstable();
+        Ok(names)
+    }
+
+    /// Returns up to thirty newest records and whether older records exist.
+    /// This reads directory entries and file sizes, without opening snapshots.
+    pub fn recent_history_versions(&self, name: &str) -> Result<(Vec<Version>, bool)> {
+        validate_name(name)?;
+        let history = self.lock.lock().expect("config store lock poisoned");
+        if SKIP.contains(&name)
+            || history.skip.contains(name)
+            || !check_dir(&self.dir.join("history"))?
+        {
+            return Ok((Vec::new(), false));
+        }
+        let mut remaining = MAX_METADATA_ENTRIES;
+        let mut versions = history_file_metadata(&self.version_dir(name), &mut remaining)?
+            .collect::<Result<Vec<_>>>()?;
+        versions.sort_unstable_by(|left, right| right.id.cmp(&left.id));
+        let truncated = versions.len() > DEFAULT_HISTORY_KEEP;
+        versions.truncate(DEFAULT_HISTORY_KEEP);
+        Ok((versions, truncated))
+    }
+
     pub fn read_version(&self, name: &str, id: &VersionId) -> Result<Vec<u8>> {
         let _history = self.lock.lock().expect("config store lock poisoned");
         self.read_version_locked(name, id)
@@ -289,6 +343,47 @@ fn validate_history_name(name: &str) -> Result<()> {
         "history is unavailable for this configuration"
     );
     Ok(())
+}
+
+fn spend_metadata_entry(remaining: &mut usize) -> Result<()> {
+    *remaining = remaining
+        .checked_sub(1)
+        .context("configuration history metadata exceeds its scan budget")?;
+    Ok(())
+}
+
+fn history_file_metadata(
+    dir: &Path,
+    remaining: &mut usize,
+) -> Result<impl Iterator<Item = Result<Version>>> {
+    let entries = check_dir(dir)?
+        .then(|| fs::read_dir(dir))
+        .transpose()
+        .context("list history version metadata")?;
+    Ok(entries.into_iter().flatten().filter_map(move |entry| {
+        let inspect = || -> Result<Option<Version>> {
+            spend_metadata_entry(remaining)?;
+            let entry = entry?;
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|file| file.strip_suffix(".json"))
+                .and_then(|id| id.parse::<VersionId>().ok())
+            else {
+                return Ok(None);
+            };
+            let metadata = entry.metadata()?;
+            if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+                return Ok(None);
+            }
+            Ok(Some(Version {
+                time: id.timestamp()?,
+                id,
+                size: metadata.len(),
+            }))
+        };
+        inspect().transpose()
+    }))
 }
 
 fn version_ids(dir: &Path) -> Result<Vec<VersionId>> {
