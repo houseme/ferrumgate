@@ -213,7 +213,9 @@ pub struct PendingGeneration {
 
 impl ConfigStore {
     /// Archives the exact old settings before publishing an opt-in, restart-only
-    /// candidate. Conflicting versions or a pending change return `None`.
+    /// candidate. Conflicting versions or a current pending change return `None`.
+    /// An ordinary save can supersede a guarded candidate before another
+    /// guarded save archives the new current settings.
     pub fn save_settings_wait_restart(
         &self,
         expected: Option<&[u8]>,
@@ -225,7 +227,18 @@ impl ConfigStore {
         // latter is the same lock used by normal settings writers.
         let _transaction = lock_state(self.dir(), true)?;
         let mut history = self.lock.lock().expect("config store lock poisoned");
-        if read_state_checked(self.dir())?.is_some() || !matches_settings(self.dir(), expected)? {
+        if !matches_settings(self.dir(), expected)? {
+            return Ok(None);
+        }
+        // Retain rollback intents for retries. Other guarded intents can
+        // be compared with the exact persisted bytes checked above.
+        if let Some(previous) = read_state_checked(self.dir())?
+            && (previous.pending.rollback
+                || previous
+                    .guarded_settings
+                    .as_deref()
+                    .is_none_or(|candidate| expected == Some(candidate.as_bytes())))
+        {
             return Ok(None);
         }
         if expected == Some(replacement) {
@@ -900,6 +913,12 @@ mod tests {
             store.load_raw(SETTINGS)?.as_deref(),
             Some(original.as_slice())
         );
+        assert!(
+            store
+                .save_settings_wait_restart(Some(original), newer, DEFAULT_TIMEOUT)?
+                .is_none(),
+            "the rollback must remain available for publication retry"
+        );
         assert_eq!(
             store.rollback_settings_wait_restart(|contents| {
                 assert_eq!(contents.map(str::as_bytes), Some(original.as_slice()));
@@ -944,6 +963,50 @@ mod tests {
             Some(replacement.as_slice())
         );
         assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_settings_can_register_after_being_superseded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let proposal = b"{\"disabledModules\":[\"ddns\"]}\n";
+        let replacement = b"{ \"language\":\"zh\" }\n";
+        let next_proposal = b"{\"language\":\"zh\",\"disabledModules\":[\"ddns\"]}\n";
+        store.save_settings_wait_restart(None, proposal, DEFAULT_TIMEOUT)?;
+        store.write_raw(SETTINGS, replacement)?;
+
+        let state_path = dir.path().join(STATE_FILE);
+        let superseded = fs::read(&state_path)?;
+        assert!(
+            store
+                .save_settings_wait_restart(Some(proposal), next_proposal, DEFAULT_TIMEOUT)?
+                .is_none()
+        );
+        assert_eq!(fs::read(&state_path)?, superseded);
+
+        assert!(
+            store
+                .save_settings_wait_restart(Some(replacement), next_proposal, DEFAULT_TIMEOUT)?
+                .is_some_and(|save| save.changed)
+        );
+        let armed = read_state(dir.path()).expect("new registration");
+        assert!(armed.wait_restart);
+        assert_eq!(
+            armed.files[SETTINGS].as_deref().map(str::as_bytes),
+            Some(replacement.as_slice())
+        );
+        let running = recover(dir.path(), armed.created)?
+            .resume
+            .expect("armed after restart");
+        assert_eq!(
+            recover(dir.path(), running.deadline)?.rolled_back,
+            [SETTINGS]
+        );
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(replacement.as_slice())
+        );
         Ok(())
     }
 
