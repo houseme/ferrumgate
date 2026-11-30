@@ -2532,6 +2532,52 @@ Unix 管理员会话可用 `POST /api/backup/local/{name}/verify` 发送最多 1
 
 ### WP-91 管理界面构建门禁
 
-独立 Ubuntu 作业预取 UI 锁文件的全部依赖，供 Trunk 读取未按目标筛选的 Cargo 元数据，并校验 Trunk 0.22.2 和 wasm-bindgen 0.2.130 的发布资产。`xtask ci ui` 离线运行 UI 格式检查、宿主单测与现有 Trunk release 构建。CI 复用独立 UI 目标缓存，首次远端运行待验。[Trunk 发布](https://github.com/trunk-rs/trunk/releases/tag/v0.22.2) · [wasm-bindgen 发布](https://github.com/wasm-bindgen/wasm-bindgen/releases/tag/0.2.130)
+独立 Ubuntu 作业预取 UI 锁文件的全部依赖，供 Trunk 读取未按目标筛选的 Cargo 元数据，并校验 Trunk 0.22.2 和 wasm-bindgen 0.2.130 的发布资产。`xtask ci ui` 离线运行 UI 格式检查、宿主单测与现有 Trunk release 构建。CI 复用独立 UI 目标缓存，首次远端运行在 `f8d2360` 通过。[管理界面作业](https://github.com/houseme/ferrumgate/actions/runs/46479516985/job/142063672189) · [Trunk 发布](https://github.com/trunk-rs/trunk/releases/tag/v0.22.2) · [wasm-bindgen 发布](https://github.com/wasm-bindgen/wasm-bindgen/releases/tag/0.2.130)
 
 `c57cc40` 的 CI 在托管程序安装探测用例失败，其后的 API 目录、Rustdoc 和 Pebble 因而跳过。该次日志未记录具体系统错误。供应链任务报告 `RUSTSEC-2023-0071`。[测试作业](https://github.com/houseme/ferrumgate/actions/runs/46469782105/job/142028203341) · [供应链作业](https://github.com/houseme/ferrumgate/actions/runs/46469782105/job/142028203857)
+
+### 2026-12-01 管理读写与打包预览
+
+从 `f8d2360` 复核 90 份 Markdown 文档、79 个工作包及 27 个模块 ID。架构表、特性清单、生成目录及管理注册表的模块一致。P0 至 P6 分别有 18、20、7、7、13、7、7 项。主计划和本地细化索引一致，状态为 6 项完成、60 项部分实现、6 项有本地回环验收、7 项有组件验收。
+
+工作包目录表直接列出 119 条去重依赖。展开 WP-84 的两段编号范围后共有 131 条边，两种口径都能解析且无环。各细化文档另列相应切片的接口和联调条件。
+
+`f8d2360` 的 GitHub 常规测试及独立管理界面作业通过，供应链作业仍报告 `RUSTSEC-2023-0071`。[工作区测试](https://github.com/houseme/ferrumgate/actions/runs/46479516985/job/142063671848) · [管理界面](https://github.com/houseme/ferrumgate/actions/runs/46479516985/job/142063672189) · [供应链](https://github.com/houseme/ferrumgate/actions/runs/46479516985/job/142063672037)
+
+管理台通过 12 项宿主测试及锁定依赖的离线 Trunk 发布构建。Chrome 通过真实管理服务和合成 Unix Engine socket 验证 55 条镜像的两页展示、筛选、清单刷新及请求次数。进入 Docker 页不请求镜像，首次读取和手动刷新各发送一次，翻页和筛选在浏览器内完成。Web 列表另用实际 Wasm 和合成 API 验证，站点从 125 减至 75 时由第 3 页收拢至第 2 页，数据恢复后留在第 2 页。还验证了监听器改名时保留筛选、删除时清理选择。
+
+macOS arm64、Rust stable 1.100.1 的首轮工作区测试有两个 EasyTier 用例等待超时。在浏览器退出后，以每个测试程序最多六个测试线程重跑锁定依赖的离线工作区，通过 3,026 项，失败 0 项，默认忽略 22 项。此前超时的两个用例均通过。9 项 Pebble 回环单独通过。严格 Clippy、Rustdoc、格式、核心 API 快照、模块清单、`actionlint` 和差异检查均通过。
+
+以 `f8d2360` 为基线，使用 Cargo 工作区测试构建在同机进行 HTTP/1.1 代理 ABBA 对照。8 条长连接读取固定 1 KiB 响应，每轮 80,000 次均返回 HTTP 200。首轮基线首尾漂移 5.21%，超出 5% 阈值。重测 A1/B1/B2/A2 分别为 38,012 / 39,420 / 41,661 / 39,869 请求每秒，p95 为 273 / 267 / 246 / 261 微秒。候选平均吞吐高 4.11%，低于 4.89% 的基线漂移。该本机负载下未测到可区分的吞吐变化。
+
+### WP-17 配置分区容量
+
+`GET /api/system/storage` 在 Unix 上以现有单个工作名额打开配置目录，返回可选的 `filesystem.totalBytes` 与 `filesystem.availableBytes`。可用字节使用文件系统对普通用户可用的块数。无法取得容量时省略该字段，各分类用量仍独立计算。
+
+### WP-29 面板外观只读
+
+`GET /api/webservice/panels/{key}/appearance` 需要 `webservice:read`。从已保存配置返回标题、副标题、描述和桌面及移动端列数。非法键在配置读取前拒绝，重复键返回冲突。响应字段的 UTF-8 字节数受现有文本限额约束。
+
+### WP-40 DDNS 任务元数据单字段暂存
+
+`PUT /api/ddns/tasks/{key}/metadata` 支持分别提交名称或备注，也继续接受同时提交两项。提供空字符串可清除备注，必须提供至少一个字段，JSON `null` 会被拒绝。保存按原文做版本比对并记录历史，省略字段保留原值。
+
+### WP-67 本地挂载备注暂存
+
+Unix `PUT /api/storage/mounts/{key}/remark` 需要 `storage:write`。请求上限 4 KiB，备注修剪后最多 512 个 UTF-8 字节，空字符串可清除。启停和备注共用暂存名额、版本比对和历史，变更随下次启动生效。
+
+### WP-70 描述符锚定的归档清单
+
+Unix `GET /api/backup/list` 从启动时固定的配置目录描述符打开私有备份目录，复用保留预览的有界扫描。清单跳过目录和符号链接，继续识别合法的旧归档名称；缺少文件名时间时使用修改时间。读取只使用元数据。
+
+### WP-81 与 WP-82 Web 列表刷新
+
+刷新监听器会保留仍存在的选择和站点列表，改名后更新显示，监听器消失后清理对应站点。刷新同一监听器的站点保留查询及页码。切换监听器或编辑查询会返回首页，结果减少时保存收拢后的页码。
+
+### WP-84 Docker 按需镜像清单
+
+运维页在点击读取或刷新镜像时调用 `GET /api/docker/images`。镜像查询与容器各自独立，使用共用列表筛选和分页，每页最多 50 行。每行最多显示三个标签，并展示镜像大小、关联容器数和悬空状态。
+
+### WP-96 本地安装包名称预览
+
+含发布版本的 `build-plan` 输出新增 `installers`。按所选目标返回可移植的 fnOS FPK、OpenWrt IPK 和 APK 文件名，复用 `xtask package fpk` 与 `xtask package openwrt` 的命名。只选 Docker 时文件列表为空。版本过长时省略受影响的安装包文件名，仍返回原有计划和产物键。省略版本时保持原响应。
