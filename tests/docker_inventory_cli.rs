@@ -32,6 +32,7 @@ const DETAIL: &str = "/api/docker/containers/0123456789ab";
 const STATS: &str = "/api/docker/containers/0123456789ab/stats";
 const IMAGES: &str = "/api/docker/images";
 const VOLUMES: &str = "/api/docker/volumes";
+const NETWORKS: &str = "/api/docker/networks";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn stats_fixture() -> Value {
@@ -201,6 +202,26 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     }"#)),
                                 }
                             }
+                            "/networks" => {
+                                assert!(req.uri().query().is_none());
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+                                    3 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&vec![
+                                        json!({"Name":"bridge","Driver":"bridge","Scope":"local","Internal":false}); 1001
+                                    ]).unwrap())),
+                                    4 => (StatusCode::OK, Bytes::from_static(br#"[{"Name":"bad","Driver":1,"Scope":"local","Internal":false}]"#)),
+                                    5 => (StatusCode::OK, Bytes::from_static(b"[]")),
+                                    _ => (StatusCode::OK, Bytes::from_static(br#"[
+                                        {"Name":"bridge","Driver":"bridge","Scope":"local","Internal":false,"Id":"private-network-id"},
+                                        {"Name":"overlay","Driver":"overlay","Scope":"swarm","Internal":true,
+                                         "IPAM":{"Config":[{"Subnet":"192.0.2.0/24","Gateway":"192.0.2.1"}]},
+                                         "Containers":{"private-container":{"IPv4Address":"192.0.2.2/24"}},
+                                         "Peers":[{"Name":"private-peer","IP":"192.0.2.3"}],
+                                         "Options":{"example":"private-option"},"Labels":{"example":"private-label"}}
+                                    ]"#)),
+                                }
+                            }
                             path => panic!("unexpected Docker fixture path {path}"),
                         };
                         async move {
@@ -330,7 +351,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         .0,
         StatusCode::BAD_REQUEST
     );
-    for path in [IMAGES, VOLUMES] {
+    for path in [IMAGES, VOLUMES, NETWORKS] {
         for (credential, expected) in [
             (None, StatusCode::UNAUTHORIZED),
             (Some(wrong_scope.as_str()), StatusCode::FORBIDDEN),
@@ -364,7 +385,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         document["paths"]["/api/docker/containers/{id}/stats"]["get"]["x-required-scope"],
         "docker:read"
     );
-    for path in [IMAGES, VOLUMES] {
+    for path in [IMAGES, VOLUMES, NETWORKS] {
         assert_eq!(
             document["paths"][path]["get"]["x-required-scope"],
             "docker:read"
@@ -528,6 +549,35 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     }
     container_mode.store(5, Ordering::Relaxed);
     let (status, body) = call(address, Method::GET, VOLUMES, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
+
+    container_mode.store(0, Ordering::Relaxed);
+    for credential in [&reader, &writer] {
+        let (status, body) = call(
+            address,
+            Method::GET,
+            "/api/docker/networks?filters=ignored",
+            Some(credential),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!([
+                {"name":"bridge","driver":"bridge","scope":"local","internal":false},
+                {"name":"overlay","driver":"overlay","scope":"swarm","internal":true},
+            ]),
+        );
+    }
+    for mode in 1..=4 {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, NETWORKS, Some(&reader)).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+    }
+    container_mode.store(5, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, NETWORKS, Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
     child.kill().await?;

@@ -29,10 +29,8 @@ const MAX_ACTIVE_READS: usize = 4;
 const READ_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_INFO_BYTES: usize = 256 * 1024;
 const MAX_CONTAINER_BYTES: usize = 4 * 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
-const MAX_IMAGES: usize = 1_000;
-const MAX_VOLUME_BYTES: usize = 4 * 1024 * 1024;
-const MAX_VOLUMES: usize = 1_000;
+const MAX_RESOURCE_LIST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RESOURCE_LIST_ITEMS: usize = 1_000;
 
 /// The request-driven Docker inventory does not run Docker workers.
 #[derive(Clone)]
@@ -64,6 +62,15 @@ struct VolumeList {
 struct InventoryVolume {
     name: String,
     driver: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase"))]
+struct InventoryNetwork {
+    name: String,
+    driver: String,
+    scope: String,
+    internal: bool,
 }
 
 // Deserialize only fields allowed in the management response. Engine details
@@ -184,7 +191,7 @@ impl Inventory {
         }))
     }
 
-    /// Registers read-only Engine, container, image and volume metadata under `docker:read`.
+    /// Registers read-only Engine and resource metadata under `docker:read`.
     pub fn mount_admin(&self, router: ApiRouter) -> ApiRouter {
         let info = self.clone();
         let containers = self.clone();
@@ -192,6 +199,7 @@ impl Inventory {
         let stats = self.clone();
         let images = self.clone();
         let volumes = self.clone();
+        let networks = self.clone();
         router
             .route(
                 Method::GET,
@@ -230,6 +238,12 @@ impl Inventory {
                 "/api/docker/volumes",
                 "List bounded Docker volume names and drivers from the local Engine",
                 move || async move { volumes.volumes().await.map(Json) },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/networks",
+                "List bounded Docker network summaries from the local Engine",
+                move || async move { networks.networks().await.map(Json) },
             )
     }
 
@@ -336,9 +350,9 @@ impl Inventory {
         self.read(async {
             let mut images: Vec<ImageSummary> = self
                 .client
-                .inventory_json("/images/json?all=false", MAX_IMAGE_BYTES)
+                .inventory_json("/images/json?all=false", MAX_RESOURCE_LIST_BYTES)
                 .await?;
-            if images.len() > MAX_IMAGES {
+            if images.len() > MAX_RESOURCE_LIST_ITEMS {
                 return Err(DockerError::Protocol("Too many Docker images".into()));
             }
             for image in &mut images {
@@ -353,13 +367,27 @@ impl Inventory {
         self.read(async {
             let response: VolumeList = self
                 .client
-                .inventory_json("/volumes", MAX_VOLUME_BYTES)
+                .inventory_json("/volumes", MAX_RESOURCE_LIST_BYTES)
                 .await?;
             let volumes = response.volumes.unwrap_or_default();
-            if volumes.len() > MAX_VOLUMES {
+            if volumes.len() > MAX_RESOURCE_LIST_ITEMS {
                 return Err(DockerError::Protocol("Too many Docker volumes".into()));
             }
             Ok(volumes)
+        })
+        .await
+    }
+
+    async fn networks(&self) -> Result<Vec<InventoryNetwork>, ApiError> {
+        self.read(async {
+            let networks: Vec<InventoryNetwork> = self
+                .client
+                .inventory_json("/networks", MAX_RESOURCE_LIST_BYTES)
+                .await?;
+            if networks.len() > MAX_RESOURCE_LIST_ITEMS {
+                return Err(DockerError::Protocol("Too many Docker networks".into()));
+            }
+            Ok(networks)
         })
         .await
     }
