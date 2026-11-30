@@ -24,7 +24,7 @@
 //! | PUT | `/api/ddns/tasks-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` |
 //! | PUT | `/api/ddns/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
 //! | POST | `/api/ddns/tasks-delete` | `{"keys":[…]}` | `{"removed":N}` |
-//! | DELETE | `/api/ddns/tasks/{key}/records/{rec}` | — | `{"removed":1}` |
+//! | DELETE | `/api/ddns/tasks/{key}/records/{rec}` | — | `{"removed":1}` — managed staging only supports disabled records |
 //! | POST | `/api/ddns/tasks/{key}/remote-delete` | `{"records":[recKey…]}` | `{"deleted":N}` — provider records first, all-or-nothing; local config untouched |
 //! | PUT | `/api/ddns/tasks/{key}/records-layout` | `{"keys":[…]}` full record order, optional `{"groups":{recKey:group}}` | `{"ok":true}` |
 //! | GET | `/api/ddns/tasks/{key}/records` | — | redacted record inventory from the managed runtime snapshot |
@@ -141,6 +141,9 @@ pub(crate) fn mount_admin(
     let draft_worker = worker.clone();
     let record_store = store.clone();
     let record_worker = worker.clone();
+    let delete_store = store.clone();
+    let delete_worker = worker.clone();
+    let delete_config = tasks.config.clone();
     let group_store = store.clone();
     let group_worker = worker.clone();
     let order_store = store.clone();
@@ -300,6 +303,22 @@ pub(crate) fn mount_admin(
                 with_managed_config(record_store, record_worker, move |store, raw, config| {
                     let changed = stage_record_enable(store, raw, config, &key, &record, enable)?;
                     Ok((json!({"ok": true}), changed))
+                })
+                .await
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/ddns/tasks/{key}/records/{record}",
+            "Remove a disabled DDNS record locally for the next restart",
+            move |Path((key, record)): Path<(String, String)>| async move {
+                if !valid_key(&key) || !valid_key(&record) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(delete_store, delete_worker, move |store, raw, config| {
+                    let changed =
+                        stage_record_delete(store, raw, config, &key, &record, &delete_config)?;
+                    Ok((json!({"removed": 1}), changed))
                 })
                 .await
             },
@@ -520,20 +539,8 @@ fn stage_record_enable(
     enable: bool,
 ) -> Result<bool, ApiError> {
     let (task_index, mut task) = unique_managed_task(config.tasks, key)?;
-    let mut matching = task
-        .records
-        .iter_mut()
-        .enumerate()
-        .filter(|(_, record)| record.key.trim() == record_key);
-    let (record_index, record) = matching
-        .next()
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "record not found"))?;
-    if matching.next().is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "ambiguous DDNS record key",
-        ));
-    }
+    let record_index = unique_managed_record_index(&task.records, record_key)?;
+    let record = &mut task.records[record_index];
     if record.enable == enable {
         return Ok(false);
     }
@@ -552,6 +559,60 @@ fn stage_record_enable(
         entry.insert("enable".to_owned(), Value::from(enable));
         Ok(())
     })
+}
+
+fn stage_record_delete(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    key: &str,
+    record_key: &str,
+    live: &RwLock<FileConfig>,
+) -> Result<bool, ApiError> {
+    let (task_index, task) = unique_managed_task(config.tasks, key)?;
+    let record_index = unique_managed_record_index(&task.records, record_key)?;
+    if task.records[record_index].enable
+        || live
+            .blocking_read()
+            .tasks
+            .iter()
+            .filter(|task| task.key.trim() == key)
+            .flat_map(|task| &task.records)
+            .any(|record| record.key.trim() == record_key && record.enable)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "DDNS record must be disabled in saved and active configuration",
+        ));
+    }
+    update_managed_document(store, raw, |document| {
+        let records = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(task_index))
+            .and_then(|task| task.get_mut("records"))
+            .and_then(Value::as_array_mut)
+            .filter(|records| record_index < records.len())
+            .ok_or_else(config_error)?;
+        records.remove(record_index);
+        Ok(())
+    })
+}
+
+fn unique_managed_record_index(records: &[Record], key: &str) -> Result<usize, ApiError> {
+    let mut matching = records
+        .iter()
+        .enumerate()
+        .filter(|(_, record)| record.key.trim() == key);
+    let (index, _) = matching
+        .next()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "record not found"))?;
+    if matching.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "ambiguous DDNS record key",
+        ));
+    }
+    Ok(index)
 }
 
 fn validate_staged_task(settings: Settings, task: Task) -> Result<(), ApiError> {
@@ -2200,6 +2261,55 @@ mod tests {
             store.load_raw(crate::CONFIG_NAME)?.as_deref(),
             Some(saved.as_slice())
         );
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_record_delete_rejects_active_or_stale_drafts() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(5, &[]);
+        let original = json!({"tasks": [{
+            "key":" home ","records":[{"key":" draft ","enable":false}]
+        }]});
+        store.save(crate::CONFIG_NAME, &original)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let mut active: FileConfig = serde_json::from_slice(&raw)?;
+        active.tasks[0].records[0].enable = true;
+        let mut live = RwLock::new(active);
+        let error = stage_record_delete(
+            &store,
+            &raw,
+            serde_json::from_slice(&raw)?,
+            "home",
+            "draft",
+            &live,
+        )
+        .expect_err("an active record remains protected even after staging a disable");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(raw.as_slice())
+        );
+        assert!(store.versions(crate::CONFIG_NAME)?.is_empty());
+
+        live.get_mut().tasks[0].records[0].enable = false;
+        let mut newer = original;
+        newer["tasks"][0]["records"][0]["enable"] = json!(true);
+        store.save(crate::CONFIG_NAME, &newer)?;
+        let saved = store.load_raw(crate::CONFIG_NAME)?;
+        let error = stage_record_delete(
+            &store,
+            &raw,
+            serde_json::from_slice(&raw)?,
+            "home",
+            "draft",
+            &live,
+        )
+        .expect_err("deleting a draft must not overwrite a newer enable");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(crate::CONFIG_NAME)?, saved);
         assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
         Ok(())
     }

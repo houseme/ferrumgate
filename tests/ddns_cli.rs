@@ -853,6 +853,67 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(active_lab["name"], "lab");
     assert_eq!(active_lab["enable"], false);
 
+    let draft_path = format!("{records_path}/desk-draft");
+    let enabled_path = format!("{records_path}/112345abcdef");
+    let missing_path = format!("{records_path}/missing");
+    for (path, credential, expected_status) in [
+        (draft_path.as_str(), None, StatusCode::UNAUTHORIZED),
+        (
+            draft_path.as_str(),
+            Some(token.as_str()),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            enabled_path.as_str(),
+            Some(writer.as_str()),
+            StatusCode::CONFLICT,
+        ),
+        (
+            missing_path.as_str(),
+            Some(writer.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, headers, bytes) =
+            request_with_body(address, Method::DELETE, path, credential, None).await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(previous.as_slice())
+    );
+    assert_eq!(store.versions("ddns")?.len(), 12);
+
+    let (status, headers, bytes) =
+        request_with_body(address, Method::DELETE, &draft_path, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"removed":1})
+    );
+    expected["tasks"][1]["records"]
+        .as_array_mut()
+        .context("saved records")?
+        .retain(|record| record["key"] != "desk-draft");
+    let removed = store.load_raw("ddns")?.context("saved record deletion")?;
+    assert_eq!(serde_json::from_slice::<Value>(&removed)?, expected);
+    let revisions = store.versions("ddns")?;
+    assert_eq!(revisions.len(), 13);
+    assert_eq!(store.read_version("ddns", &revisions[0].id)?, previous);
+
+    let (status, headers, _) =
+        request_with_body(address, Method::DELETE, &draft_path, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(removed.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 13);
+    let (status, records) = request(address, Method::GET, records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
+
     child.kill().await?;
     Ok(())
 }
