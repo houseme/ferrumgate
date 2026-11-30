@@ -62,10 +62,10 @@ impl AdminAssets {
         let normal = render_index(prefix)?;
         let gateway_index = gateway_prefix.map(render_index).transpose()?;
         let mut remaining = MAX_BUNDLE
-            - normal.identity.len()
+            - normal.identity.bytes.len()
             - gateway_index
                 .as_ref()
-                .map_or(0, |index| index.identity.len());
+                .map_or(0, |index| index.identity.bytes.len());
         let mut representations = HashMap::new();
         let mut companions = Vec::new();
         for entry in Dir::read_from(&root)? {
@@ -105,8 +105,8 @@ impl AdminAssets {
             let representation = representations
                 .get_mut(path.as_ref())
                 .context("management gzip companion requires an identity asset")?;
-            validate_companion(&representation.identity, &gzip)?;
-            representation.gzip = Some(gzip);
+            validate_companion(&representation.identity.bytes, &gzip)?;
+            representation.gzip = Some(AssetBytes::new(gzip, "gzip"));
         }
         Ok(Self(Arc::new(Bundle {
             index: normal,
@@ -193,7 +193,7 @@ fn load_asset(
                 path.into_boxed_str(),
                 Representation {
                     content_type: HeaderValue::from_static(content_type),
-                    identity: bytes,
+                    identity: AssetBytes::new(bytes, "identity"),
                     gzip: None,
                     // The operator's filenames need not be content-addressed.
                     cache: HeaderValue::from_static("no-cache"),

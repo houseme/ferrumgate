@@ -98,9 +98,10 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     })
     .await??;
 
-    let (status, _, index) =
+    let (status, headers, index) =
         request(TcpStream::connect(admin).await?, Method::GET, "/", &[]).await?;
     assert_eq!(status, StatusCode::OK);
+    let direct_etag = headers[header::ETAG].to_str()?;
     let index = std::str::from_utf8(&index)?;
     assert!(index.contains("<base href=\"/\">"));
     assert!(index.contains("name=\"gately-base\" content=\"\""));
@@ -113,6 +114,8 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
+    let gateway_etag = headers[header::ETAG].to_str()?;
+    assert_ne!(gateway_etag, direct_etag);
     let expected_length = via_gateway.len();
     let via_gateway = std::str::from_utf8(&via_gateway)?;
     assert!(via_gateway.contains("<base href=\"/ui/\">"));
@@ -136,6 +139,19 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     assert_eq!(headers[header::CONTENT_LENGTH], expected_length.to_string());
     assert!(body.is_empty());
 
+    let (status, headers, body) = request(
+        UnixStream::connect(&socket).await?,
+        Method::HEAD,
+        "/ui/",
+        &[("if-none-match", gateway_etag)],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(headers[header::ETAG], gateway_etag);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+    assert_eq!(headers[header::CONTENT_LENGTH], expected_length.to_string());
+    assert!(body.is_empty());
+
     std::fs::remove_file(css)?;
     std::fs::remove_file(gzip)?;
     let (status, headers, body) = request(
@@ -150,32 +166,85 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     assert_eq!(headers[header::VARY], "Accept-Encoding");
     assert!(!headers.contains_key(header::CONTENT_ENCODING));
     assert_eq!(body.as_ref(), b"body{}");
+    let identity_etag = headers[header::ETAG].to_str()?;
 
     for (method, expected) in [(Method::GET, CSS_GZIP), (Method::HEAD, &[][..])] {
         let (status, headers, body) = request(
             UnixStream::connect(&socket).await?,
-            method,
+            method.clone(),
             "/ui/assets/main.css",
-            &[("accept-encoding", "gzip")],
+            &[
+                ("accept-encoding", "gzip"),
+                ("if-none-match", identity_etag),
+            ],
         )
         .await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
         assert_eq!(headers[header::CONTENT_LENGTH], CSS_GZIP.len().to_string());
         assert_eq!(body.as_ref(), expected);
+        let gzip_etag = headers[header::ETAG].to_str()?;
+        assert_ne!(gzip_etag, identity_etag);
+        let weak_list = format!("\"different,opaque\", W/{gzip_etag}");
+        let (status, headers, body) = request(
+            UnixStream::connect(&socket).await?,
+            method.clone(),
+            "/ui/assets/main.css",
+            &[("accept-encoding", "gzip"), ("if-none-match", &weak_list)],
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(headers[header::ETAG], gzip_etag);
+        assert_eq!(headers[header::VARY], "Accept-Encoding");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        if method == Method::HEAD {
+            assert_eq!(headers[header::CONTENT_LENGTH], CSS_GZIP.len().to_string());
+        } else {
+            assert!(!headers.contains_key(header::CONTENT_LENGTH));
+        }
+        assert!(body.is_empty());
     }
 
     let (status, headers, body) = request(
         TcpStream::connect(admin).await?,
         Method::GET,
         "/assets/main.css",
-        &[("accept-encoding", "gzip"), ("range", "bytes=0-3")],
+        &[
+            ("accept-encoding", "gzip"),
+            ("range", "bytes=0-3"),
+            ("if-range", identity_etag),
+        ],
     )
     .await?;
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(headers[header::CONTENT_RANGE], "bytes 0-3/6");
+    assert_eq!(headers[header::ETAG], identity_etag);
     assert!(!headers.contains_key(header::CONTENT_ENCODING));
     assert_eq!(body.as_ref(), b"body");
+
+    let weak_if_range = format!("W/{identity_etag}");
+    let (status, headers, body) = request(
+        TcpStream::connect(admin).await?,
+        Method::GET,
+        "/assets/main.css",
+        &[("range", "bytes=0-3"), ("if-range", &weak_if_range)],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key(header::CONTENT_RANGE));
+    assert_eq!(body.as_ref(), b"body{}");
+
+    let (status, headers, body) = request(
+        TcpStream::connect(admin).await?,
+        Method::GET,
+        "/assets/main.css",
+        &[("range", "bytes=0-3"), ("if-none-match", "*")],
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(!headers.contains_key(header::CONTENT_RANGE));
+    assert!(!headers.contains_key(header::CONTENT_LENGTH));
+    assert!(body.is_empty());
 
     let (status, _, _) = request(
         TcpStream::connect(admin).await?,
