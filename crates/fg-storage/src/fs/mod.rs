@@ -157,6 +157,20 @@ pub trait StorageFs: Send + Sync {
         range: Option<ByteRange>,
     ) -> BoxFuture<'a, Result<ReadStream, FsError>>;
 
+    /// Streams up to `length` bytes from EOF. Backends with stable handles may
+    /// resolve the suffix using metadata on the same handle used for reads.
+    fn read_suffix_stream<'a>(
+        &'a self,
+        rel: &'a str,
+        length: u64,
+    ) -> BoxFuture<'a, Result<ReadStream, FsError>> {
+        Box::pin(async move {
+            let total = self.stat(rel).await?.size;
+            self.read_stream(rel, Some(suffix_range(total, length)?))
+                .await
+        })
+    }
+
     /// Streams bytes from `reader` into file `rel` without buffering the full payload in memory.
     ///
     /// Enforces `max_bytes` if provided, returning [`FsError::TooLarge`] when exceeded.
@@ -179,6 +193,16 @@ pub trait StorageFs: Send + Sync {
     ///
     /// When `recursive` is `false`, removing a non-empty directory fails.
     fn remove<'a>(&'a self, rel: &'a str, recursive: bool) -> BoxFuture<'a, Result<(), FsError>>;
+}
+
+fn suffix_range(total_size: u64, length: u64) -> Result<ByteRange, FsError> {
+    if total_size == 0 || length == 0 {
+        return Err(FsError::RangeNotSatisfiable { total_size });
+    }
+    Ok(ByteRange {
+        start: total_size.saturating_sub(length),
+        end: Some(total_size - 1),
+    })
 }
 
 /// Validates and normalizes a caller-supplied path relative to a mount root.

@@ -199,10 +199,9 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(bytes, "2345");
     assert_eq!(headers[header::CONTENT_RANGE], "bytes 2-5/10");
-    assert!(
-        headers[header::CONTENT_DISPOSITION]
-            .to_str()?
-            .starts_with("attachment")
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"visible.txt\""
     );
     assert_eq!(
         get(
@@ -215,6 +214,63 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         .0,
         StatusCode::NOT_FOUND
     );
+
+    for (range, content_range, expected) in [
+        ("bytes=-3", "bytes 7-9/10", "789"),
+        ("bytes=-20", "bytes 0-9/10", "0123456789"),
+    ] {
+        let (status, headers, bytes) = get(
+            admin,
+            &format!("{LOCAL_FILES}/download?path=visible.txt"),
+            Some(&writer),
+            Some(range),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+        assert_eq!(headers[header::CONTENT_RANGE], content_range);
+        assert_eq!(bytes, expected);
+    }
+
+    let unicode_filename = "报告 100%\".txt";
+    std::fs::write(fixture.path().join(unicode_filename), "example")?;
+    let (status, headers, bytes) = get(
+        admin,
+        &format!("{LOCAL_FILES}/download?path=%E6%8A%A5%E5%91%8A+100%25%22.txt"),
+        Some(&writer),
+        Some("bytes=-2"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(headers[header::CONTENT_RANGE], "bytes 5-6/7");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION],
+        "attachment; filename=\"__ 100__.txt\"; filename*=UTF-8''%E6%8A%A5%E5%91%8A%20100%25%22.txt"
+    );
+    assert_eq!(bytes, "le");
+
+    std::fs::write(fixture.path().join("empty.txt"), b"")?;
+    for (filename, range, content_range) in [
+        ("visible.txt", "bytes=-0", "bytes */10"),
+        ("empty.txt", "bytes=-3", "bytes */0"),
+    ] {
+        let (status, headers, _) = get(
+            admin,
+            &format!("{LOCAL_FILES}/download?path={filename}"),
+            Some(&writer),
+            Some(range),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(headers[header::CONTENT_RANGE], content_range);
+    }
+    let (status, _, _) = get(
+        admin,
+        &format!("{LOCAL_FILES}/download?path=many"),
+        Some(&writer),
+        Some("bytes=-3"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     let create = |endpoint, token, body| request(admin, Method::POST, endpoint, token, None, body);
     const CREATE: &str = r#"{"path":"many/new"}"#;

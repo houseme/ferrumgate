@@ -45,6 +45,7 @@ use axum::{
 };
 use fg_admin::{ApiRouter, StreamPolicy};
 use hyper::body::{Body as HttpBody, Frame};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{
@@ -818,25 +819,10 @@ async fn file_download(
         Err(err) => return fs_error_response(err),
     };
 
-    let parsed_range = if let Some(raw_range) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
+    let stream = if let Some(raw_range) = headers.get(RANGE).and_then(|v| v.to_str().ok()) {
         match parse_range_header(raw_range) {
-            Ok(ParsedRange::FromStart(r)) => Some(r),
-            Ok(ParsedRange::Suffix(suffix_len)) => {
-                let info = match fs.stat(&clean).await {
-                    Ok(info) => info,
-                    Err(err) => return fs_error_response(err),
-                };
-                if info.size == 0 || suffix_len == 0 {
-                    return fs_error_response(FsError::RangeNotSatisfiable {
-                        total_size: info.size,
-                    });
-                }
-                let start = info.size.saturating_sub(suffix_len);
-                Some(ByteRange {
-                    start,
-                    end: Some(info.size - 1),
-                })
-            }
+            Ok(ParsedRange::FromStart(range)) => fs.read_stream(&clean, Some(range)).await,
+            Ok(ParsedRange::Suffix(length)) => fs.read_suffix_stream(&clean, length).await,
             Err(()) => {
                 return (
                     StatusCode::RANGE_NOT_SATISFIABLE,
@@ -846,10 +832,10 @@ async fn file_download(
             }
         }
     } else {
-        None
+        fs.read_stream(&clean, None).await
     };
 
-    let stream = match fs.read_stream(&clean, parsed_range).await {
+    let stream = match stream {
         Ok(s) => s,
         Err(err) => return fs_error_response(err),
     };
@@ -890,8 +876,21 @@ async fn file_download(
             h.insert(CONTENT_RANGE, val);
         }
     }
-    let safe_name = filename.replace(['"', '\\', '\r', '\n'], "_");
-    let attachment = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\""))
+    let safe_name: String = filename
+        .chars()
+        .map(|c| match c {
+            ' '..='~' if !matches!(c, '"' | '\\' | '%') => c,
+            _ => '_',
+        })
+        .collect();
+    let mut disposition = format!("attachment; filename=\"{safe_name}\"");
+    if safe_name != filename {
+        // RFC 8187 permits percent-encoding any character outside attr-char.
+        const FILENAME_ESCAPE: &AsciiSet = &NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_');
+        disposition.push_str("; filename*=UTF-8''");
+        disposition.extend(utf8_percent_encode(&filename, FILENAME_ESCAPE));
+    }
+    let attachment = HeaderValue::from_str(&disposition)
         .unwrap_or_else(|_| HeaderValue::from_static("attachment"));
     h.insert(CONTENT_DISPOSITION, attachment);
     resp
