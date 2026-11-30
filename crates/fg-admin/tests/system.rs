@@ -536,6 +536,159 @@ async fn post_json(
 }
 
 #[tokio::test]
+async fn confirmation_status_is_bounded_read_only_and_admin_session_only() -> Result<()> {
+    use std::{
+        sync::atomic::{AtomicU8, Ordering},
+        time::{Duration, SystemTime},
+    };
+
+    const ROUTE: &str = "/api/system/confirm";
+    let dir = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(dir.path())?;
+    let registry = Registry::new(&["webservice"]);
+    let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let principal = Arc::new(AtomicU8::new(0));
+    let principal_for_requests = principal.clone();
+    let admin = SystemRoutes {
+        config_dir: dir.path().to_owned(),
+        modules: Arc::new((registry, registry.resolve_enabled(&[], false))),
+        started_at: SystemTime::now(),
+        settings: Arc::new(Settings::default()),
+        public_ip: unreachable_lookup(),
+        probe_head: unreachable_head(),
+        onboarding_store: store,
+        hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
+        admin_listen: "127.0.0.1:16680".parse()?,
+        hops: Arc::new(fg_core::access_path::HopRegistry::default()),
+        signing_key: Arc::new(vec![0u8; 32]),
+        accounts: Arc::new(accounts),
+    }
+    .register(ApiRouter::new(move |_| {
+        match principal_for_requests.load(Ordering::Relaxed) {
+            0 => Some(Principal::Session { read_only: false }),
+            1 => Some(Principal::Session { read_only: true }),
+            2 => Some(Principal::Token {
+                scopes: vec!["*".into()],
+            }),
+            _ => None,
+        }
+    }))
+    .finish();
+    let paths = &admin.document()["paths"];
+    assert_eq!(paths[ROUTE]["get"]["x-token-allowed"], false);
+    assert!(paths.get("/api/system/confirm/connect").is_none());
+    assert!(paths.get("/api/system/confirm/rollback").is_none());
+
+    let (status, body) = get(&admin, ROUTE).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["active"], false);
+    assert_eq!(body["status"], "none");
+
+    let mut pending = fg_config::confirm::begin(
+        dir.path(),
+        [
+            ("webservice".into(), Some("archive-payload-fixture".into())),
+            ("ferrumgate".into(), None),
+            (
+                "unknown-config-fixture".into(),
+                Some("unlisted-data".into()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        Duration::from_secs(120),
+        SystemTime::now(),
+    )?;
+    pending.id = "private-id-fixture".into();
+    pending.errors.push("private-error-fixture".into());
+    fg_config::confirm::write_state(dir.path(), &pending)?;
+
+    let (status, headers, bytes) = get_raw(&admin, ROUTE).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(body["active"], true);
+    assert_eq!(body["status"], "applying");
+    assert_eq!(body["id"], "");
+    assert!(body.get("errors").is_none());
+    assert_eq!(
+        body["modules"],
+        serde_json::json!(["ferrumgate", "webservice"])
+    );
+    assert!(
+        body["secondsLeft"]
+            .as_u64()
+            .is_some_and(|left| left > 0 && left <= 120)
+    );
+    let expected_deadline = time::OffsetDateTime::from(pending.deadline)
+        .format(&time::format_description::well_known::Rfc3339)?;
+    assert_eq!(body["deadline"], expected_deadline);
+    assert!(!std::str::from_utf8(&bytes)?.contains("fixture"));
+    assert_eq!(
+        fg_config::confirm::read_state(dir.path()),
+        Some(pending.clone())
+    );
+
+    pending.deadline = SystemTime::UNIX_EPOCH;
+    for (rollback, hold, wait_restart, expected) in [
+        (false, false, true, "waitRestart"),
+        (false, true, false, "hold"),
+        (true, false, false, "rollingBack"),
+        (false, false, false, "expired"),
+    ] {
+        pending.rollback = rollback;
+        pending.hold = hold;
+        pending.wait_restart = wait_restart;
+        fg_config::confirm::write_state(dir.path(), &pending)?;
+        let (status, body) = get(&admin, ROUTE).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["active"], true);
+        assert_eq!(body["status"], expected);
+        assert_eq!(body["secondsLeft"], 0);
+        if expected == "expired" {
+            assert_eq!(body["deadline"], "1970-01-01T00:00:00Z");
+        } else {
+            assert_eq!(body["deadline"], "");
+        }
+        assert_eq!(
+            fg_config::confirm::read_state(dir.path()),
+            Some(pending.clone())
+        );
+    }
+
+    for (identity, expected) in [
+        (1, StatusCode::FORBIDDEN),
+        (2, StatusCode::FORBIDDEN),
+        (3, StatusCode::UNAUTHORIZED),
+    ] {
+        principal.store(identity, Ordering::Relaxed);
+        let (status, body) = get(&admin, ROUTE).await?;
+        assert_eq!(status, expected);
+        assert!(body.get("active").is_none());
+    }
+    principal.store(0, Ordering::Relaxed);
+
+    let path = dir.path().join("pending-confirm.state");
+    std::fs::File::create(&path)?.set_len((64 << 20) + 1)?;
+    let (status, body) = get(&admin, ROUTE).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        body,
+        serde_json::json!({"error": "confirmation status unavailable"})
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = tempfile::NamedTempFile::new()?;
+        std::fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(outside.path(), path)?;
+        assert_eq!(get(&admin, ROUTE).await?.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = fg_config::ConfigStore::open(dir.path())?;

@@ -3,7 +3,11 @@
 //! never reaches the HTTP service. `Drop` holds the socket silently within
 //! bounded resources; `Close` drops it immediately.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use tokio::{net::TcpStream, sync::Semaphore};
 
@@ -16,6 +20,22 @@ pub const HOLD_TIMEOUT: Duration = Duration::from_secs(120);
 pub const MAX_HELD: usize = 256;
 /// Held connections read and discard at most this much before release.
 pub const MAX_DISCARD: usize = 64 * 1024;
+
+/// Server-recorded accept time shared by every request on a management TCP
+/// connection. Unix gateway requests have no TCP accept timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpAcceptedAt(SystemTime);
+
+impl TcpAcceptedAt {
+    /// Capture this immediately after accepting the socket.
+    pub fn now() -> Self {
+        Self(SystemTime::now())
+    }
+
+    pub fn system_time(self) -> SystemTime {
+        self.0
+    }
+}
 
 /// What to do with a freshly accepted connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -6,23 +6,33 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
-    path::Path,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, Read, Write},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
+
+use crate::{
+    ConfigStore, MAX_BYTES, check_size, read_limited, same_contents, stage, sync_directory,
+    validate_name,
+};
 
 /// The status file; it has no `.json` suffix so backups, history and the
 /// declarative directory never pick it up.
 pub(super) const STATE_FILE: &str = "pending-confirm.state";
+/// Persistent lock identity must not change when a state file is replaced or removed.
+const LOCK_FILE: &str = ".pending-confirm.lock";
 /// Confirmation window when the caller passes zero.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Minimum remaining window after a restart.
 pub const BOOT_GRACE: Duration = Duration::from_secs(45);
 /// Registrations that survived this many boots roll back unconditionally.
 pub const MAX_BOOTS: u32 = 3;
+/// A fresh management connection has at most this long to submit confirmation.
+pub const CONFIRM_WINDOW: Duration = Duration::from_secs(10);
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -63,12 +73,9 @@ pub struct PendingConfirm {
 }
 
 impl PendingConfirm {
-    /// The deadline a restart should use: at most `BOOT_GRACE` away, or the
-    /// re-derived original window when that leaves more room.
+    /// Keep an active window with at least `BOOT_GRACE` remaining.
     pub fn resumed_deadline(&self, now: SystemTime) -> SystemTime {
-        let grace = now + BOOT_GRACE;
-        let timeout = now + Duration::from_secs(self.timeout);
-        grace.min(timeout)
+        self.deadline.max(now + BOOT_GRACE)
     }
 
     /// Whether the deadline has passed.
@@ -86,6 +93,8 @@ pub enum ConfirmResult {
     RollingBack,
     Hold,
     Applying,
+    Expired,
+    Stale,
 }
 
 impl ConfirmResult {
@@ -97,6 +106,8 @@ impl ConfirmResult {
             Self::RollingBack => "rollingBack",
             Self::Hold => "hold",
             Self::Applying => "applying",
+            Self::Expired => "expired",
+            Self::Stale => "stale",
         }
     }
 }
@@ -136,14 +147,235 @@ pub fn read_state(dir: &Path) -> Option<PendingConfirm> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The exact pending state observed when a confirmation connection begins.
+/// Archived configuration is kept private to the store.
+pub struct PendingGeneration {
+    directory: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl ConfigStore {
+    /// Captures the present generation from a bounded, regular state file.
+    pub fn pending_generation(&self) -> Result<Option<PendingGeneration>> {
+        open_state(self.dir())?
+            .map(|file| {
+                read_limited(file, MAX_BYTES).map(|bytes| PendingGeneration {
+                    directory: self.dir().to_owned(),
+                    bytes,
+                })
+            })
+            .transpose()
+            .context("read pending confirmation generation")
+    }
+
+    /// Confirms only the captured generation using the server's socket accept time.
+    pub fn confirm_pending(
+        &self,
+        expected: &PendingGeneration,
+        accepted_at: SystemTime,
+    ) -> Result<ConfirmResult> {
+        self.confirm_pending_at(expected, accepted_at, SystemTime::now)
+    }
+
+    fn confirm_pending_at(
+        &self,
+        expected: &PendingGeneration,
+        accepted_at: SystemTime,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<ConfirmResult> {
+        if expected.directory != self.dir() {
+            return Ok(ConfirmResult::Stale);
+        }
+        // Confirmation never creates a lock or state file, even for a
+        // legacy pending state left by a writer that did not use locking.
+        let Some(_transaction) = lock_state(self.dir(), false)? else {
+            return Ok(ConfirmResult::Stale);
+        };
+        let Some(mut file) = open_state(self.dir())? else {
+            return Ok(ConfirmResult::None);
+        };
+        if file.metadata()?.len() != expected.bytes.len() as u64
+            || !same_contents(&mut file, &expected.bytes)?
+        {
+            return Ok(ConfirmResult::Stale);
+        }
+        let pending: PendingConfirm =
+            serde_json::from_slice(&expected.bytes).context("decode pending confirmation")?;
+        if pending.rollback {
+            return Ok(ConfirmResult::RollingBack);
+        }
+        if pending.hold {
+            return Ok(ConfirmResult::Hold);
+        }
+        if pending.wait_restart {
+            return Ok(ConfirmResult::WaitRestart);
+        }
+        // Sample the clock after comparison, even if a concurrent writer or
+        // blocking worker delayed this attempt.
+        let now = now();
+        if pending.expired(now) {
+            return Ok(ConfirmResult::Expired);
+        }
+        if pending.applied == SystemTime::UNIX_EPOCH
+            || pending.applied < pending.created
+            || accepted_at <= pending.applied
+            || now
+                .duration_since(accepted_at)
+                .map_or(true, |age| age >= CONFIRM_WINDOW)
+        {
+            return Ok(ConfirmResult::Applying);
+        }
+        drop(file);
+        fs::remove_file(self.dir().join(STATE_FILE)).context("remove confirmed state")?;
+        sync_directory(self.dir()).context("sync confirmed state removal")?;
+        Ok(ConfirmResult::Confirmed)
+    }
+}
+
+/// Only the lifecycle fields needed by the management status response.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingStatus {
+    pub deadline: SystemTime,
+    #[serde(default)]
+    pub wait_restart: bool,
+    #[serde(default)]
+    pub rollback: bool,
+    #[serde(default)]
+    pub hold: bool,
+    files: StatusFiles,
+}
+
+impl PendingStatus {
+    pub fn modules(&self) -> impl Iterator<Item = &'static str> {
+        [
+            ("ferrumgate", self.files.ferrumgate),
+            ("portforward", self.files.portforward),
+            ("protoroute", self.files.protoroute),
+            ("webservice", self.files.webservice),
+        ]
+        .into_iter()
+        .filter_map(|(name, present)| present.then_some(name))
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StatusFiles {
+    #[serde(deserialize_with = "present")]
+    ferrumgate: bool,
+    #[serde(deserialize_with = "present")]
+    portforward: bool,
+    #[serde(deserialize_with = "present")]
+    protoroute: bool,
+    #[serde(deserialize_with = "present")]
+    webservice: bool,
+}
+
+fn present<'de, D: Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(value)?;
+    Ok(true)
+}
+
+/// Reads only bounded, regular pending-state files and skips archived
+/// configuration contents during decoding.
+pub fn read_status(dir: &Path) -> Result<Option<PendingStatus>> {
+    let Some(file) = open_state(dir)? else {
+        return Ok(None);
+    };
+    let mut reader = BufReader::new(file.take(MAX_BYTES as u64 + 1));
+    let status = serde_json::from_reader(&mut reader)?;
+    if reader.get_ref().limit() == 0 {
+        bail!("pending state exceeds the status size limit");
+    }
+    Ok(Some(status))
+}
+
+fn open_state(dir: &Path) -> Result<Option<File>> {
+    let path = dir.join(STATE_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => bail!("expected a regular pending state file"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_BYTES as u64 {
+        bail!("invalid pending state file");
+    }
+    Ok(Some(file))
+}
+
+fn lock_state(dir: &Path, create: bool) -> Result<Option<File>> {
+    let path = dir.join(LOCK_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => bail!("expected a regular pending-state lock file"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let lock = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = lock.metadata()?;
+    anyhow::ensure!(metadata.is_file(), "invalid pending-state lock file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            metadata.nlink() == 1 && metadata.mode() & 0o077 == 0,
+            "pending-state lock must be a private regular file"
+        );
+    }
+    lock.try_lock().context("pending-state transaction busy")?;
+    Ok(Some(lock))
+}
+
 /// Writes the state atomically through the same directory as the store's
 /// saves, keeping the file out of `.json` globbing.
 pub fn write_state(dir: &Path, state: &PendingConfirm) -> Result<()> {
+    let _transaction = lock_state(dir, true)?;
+    write_state_locked(dir, state)
+}
+
+fn write_state_locked(dir: &Path, state: &PendingConfirm) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state)?;
     let path = dir.join(STATE_FILE);
-    let temp = dir.join(format!("{STATE_FILE}.tmp"));
-    fs::write(&temp, bytes).with_context(|| format!("write {}", temp.display()))?;
-    fs::rename(&temp, &path).with_context(|| format!("publish {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_BYTES,
+        "pending state exceeds the size limit"
+    );
+    let temp = stage(dir, "pending-confirm", |file| file.write_all(&bytes))?;
+    temp.persist(path).context("publish pending state")?;
+    sync_directory(dir)?;
     Ok(())
 }
 
@@ -152,9 +384,10 @@ fn remove_state(dir: &Path) {
 }
 
 /// Runs at startup before any configuration is loaded. `rollback` set, an
-/// expired deadline, or `boots` reaching the cap each restore the archived
-/// contents; otherwise the state resumes with a fresh boot counted.
+/// expired active deadline, or `boots` reaching the cap each restore the
+/// archived contents. A deferred window starts on this boot.
 pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
+    let _transaction = lock_state(dir, true)?;
     let Some(mut pending) = read_state(dir) else {
         return Ok(Recovery {
             restore: BTreeMap::new(),
@@ -164,17 +397,30 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
             resume: None,
         });
     };
-    let reason = if pending.rollback || pending.expired(now) {
+    let deferred = pending.wait_restart || pending.hold;
+    let reason = if pending.rollback || (!deferred && pending.expired(now)) {
         Some(RollbackReason::Timeout)
-    } else if pending.boots + 1 >= MAX_BOOTS {
+    } else if pending.boots >= MAX_BOOTS - 1 {
         Some(RollbackReason::Boots)
     } else {
         None
     };
     let Some(reason) = reason else {
         pending.boots += 1;
-        pending.deadline = pending.resumed_deadline(now);
-        write_state(dir, &pending)?;
+        if deferred {
+            pending.wait_restart = false;
+            pending.hold = false;
+            pending.applied = now;
+            if pending.timeout == 0 {
+                pending.timeout = DEFAULT_TIMEOUT.as_secs();
+            }
+            pending.deadline = now
+                .checked_add(Duration::from_secs(pending.timeout))
+                .context("pending confirmation timeout exceeds supported time range")?;
+        } else {
+            pending.deadline = pending.resumed_deadline(now);
+        }
+        write_state_locked(dir, &pending)?;
         return Ok(Recovery {
             restore: BTreeMap::new(),
             rolled_back: Vec::new(),
@@ -183,40 +429,39 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
             resume: Some(pending),
         });
     };
-    let restore = pending.files.clone();
-    let mut rolled_back = Vec::new();
-    for (name, contents) in &restore {
+    for name in pending.files.keys() {
+        validate_name(name).context("validate pending rollback configuration name")?;
+    }
+    for (name, contents) in &pending.files {
+        let path = dir.join(format!("{name}.json"));
         match contents {
             Some(contents) => {
-                fs::write(dir.join(format!("{name}.json")), contents)
+                check_size(name, contents.len())?;
+                let staged = stage(dir, name, |file| file.write_all(contents.as_bytes()))
+                    .with_context(|| format!("stage rollback configuration {name}"))?;
+                staged
+                    .persist(&path)
                     .with_context(|| format!("restore configuration {name}"))?;
             }
             None => {
-                let _ = fs::remove_file(dir.join(format!("{name}.json")));
+                if let Err(error) = fs::remove_file(&path)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(error).with_context(|| format!("remove configuration {name}"));
+                }
             }
         }
-        rolled_back.push(name.clone());
     }
-    if rolled_back.len() != restore.len() {
-        // Leave the state file in place so the next boot retries; the
-        // caller reports startup failure with the partial list.
-        bail!(
-            "回滚部分完成：已恢复 [{}]，未恢复 [{}]",
-            rolled_back.join(", "),
-            restore
-                .keys()
-                .filter(|name| !rolled_back.contains(name))
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    remove_state(dir);
+    // Keep the rollback state until all per-file replacements and deletions
+    // are durable. A failed recovery can safely repeat them on the next boot.
+    sync_directory(dir).context("sync recovered configuration files")?;
+    fs::remove_file(dir.join(STATE_FILE)).context("remove recovered pending state")?;
+    sync_directory(dir).context("sync recovered pending state removal")?;
     Ok(Recovery {
         restore: BTreeMap::new(),
-        rolled_back,
+        rolled_back: pending.files.into_keys().collect(),
         reason: Some(reason),
-        errors: pending.errors.clone(),
+        errors: pending.errors,
         resume: None,
     })
 }
@@ -224,28 +469,21 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
 /// Discards the pending change: the caller restored configuration from a
 /// backup or history version, which is an explicit user choice.
 pub fn discard(dir: &Path) {
-    remove_state(dir);
-}
-
-/// Removes the state file, used after a successful confirmation.
-pub fn confirm(dir: &Path) -> ConfirmResult {
-    if read_state(dir).is_some() {
+    if let Ok(Some(_transaction)) = lock_state(dir, true) {
         remove_state(dir);
-        ConfirmResult::Confirmed
-    } else {
-        ConfirmResult::None
     }
 }
 
 /// Marks the state for rollback on the next start; `errors` records what
 /// went wrong while the change was live.
 pub fn request_rollback(dir: &Path, errors: Vec<String>) -> Result<()> {
+    let _transaction = lock_state(dir, true)?;
     let Some(mut pending) = read_state(dir) else {
         bail!("没有待确认的变更");
     };
     pending.rollback = true;
     pending.errors = errors;
-    write_state(dir, &pending)
+    write_state_locked(dir, &pending)
 }
 
 /// Registers a new pending change or merges into the running one; merging
@@ -256,6 +494,7 @@ pub fn begin(
     timeout: Duration,
     now: SystemTime,
 ) -> Result<PendingConfirm> {
+    let _transaction = lock_state(dir, true)?;
     let timeout = if timeout.is_zero() {
         DEFAULT_TIMEOUT
     } else {
@@ -292,7 +531,7 @@ pub fn begin(
             files,
         },
     };
-    write_state(dir, &pending)?;
+    write_state_locked(dir, &pending)?;
     Ok(pending)
 }
 
@@ -326,20 +565,6 @@ pub fn begin_wait_restart(
         files,
     };
     write_state(dir, &pending)
-}
-
-/// Starts the window for a `wait_restart` registration at boot.
-pub fn start_wait_restart(dir: &Path, now: SystemTime) -> Option<PendingConfirm> {
-    let mut pending = read_state(dir)?;
-    if !pending.wait_restart || pending.rollback {
-        return None;
-    }
-    pending.wait_restart = false;
-    pending.applied = now;
-    pending.deadline = pending.resumed_deadline(now);
-    pending.boots += 1;
-    write_state(dir, &pending).ok()?;
-    Some(pending)
 }
 
 #[cfg(test)]
@@ -445,6 +670,8 @@ mod tests {
     fn recover_keeps_the_boot_grace_floor() {
         let dir = tempfile::tempdir().unwrap();
         let mut pending = begin(dir.path(), files(), DEFAULT_TIMEOUT, now()).unwrap();
+        let resumed = recover(dir.path(), now()).unwrap().resume.unwrap();
+        assert_eq!(resumed.deadline, pending.deadline);
         // Nearly expired: a restart must not resume an already-dead timer.
         pending.deadline = now() + Duration::from_secs(10);
         write_state(dir.path(), &pending).unwrap();
@@ -454,25 +681,212 @@ mod tests {
     }
 
     #[test]
-    fn wait_restart_starts_on_the_next_boot() {
-        let dir = tempfile::tempdir().unwrap();
-        begin_wait_restart(dir.path(), files(), DEFAULT_TIMEOUT, now()).unwrap();
-        let at_boot = now() + Duration::from_secs(120);
-        let started = start_wait_restart(dir.path(), at_boot).unwrap();
-        assert_eq!(started.applied, at_boot);
-        assert!(!started.wait_restart);
-        // A plain boot without the flag resumes nothing extra.
-        assert!(start_wait_restart(dir.path(), at_boot).is_none());
+    fn deferred_states_start_once_on_the_next_boot() {
+        for hold in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("ddns.json"), "{\"live\":1}").unwrap();
+            begin_wait_restart(dir.path(), files(), DEFAULT_TIMEOUT, now()).unwrap();
+            if hold {
+                let mut pending = read_state(dir.path()).unwrap();
+                pending.wait_restart = false;
+                pending.hold = true;
+                write_state(dir.path(), &pending).unwrap();
+            }
+            let at_boot = now() + Duration::from_secs(120);
+            let recovery = recover(dir.path(), at_boot).unwrap();
+            assert!(recovery.rolled_back.is_empty());
+            let started = recovery.resume.unwrap();
+            assert_eq!(started.applied, at_boot);
+            assert_eq!(started.deadline, at_boot + DEFAULT_TIMEOUT);
+            assert!(!started.wait_restart && !started.hold);
+            assert_eq!(started.boots, 1);
+            assert_eq!(read_state(dir.path()), Some(started.clone()));
+
+            let recovery = recover(dir.path(), started.deadline).unwrap();
+            assert_eq!(recovery.reason, Some(RollbackReason::Timeout));
+            assert_eq!(recovery.rolled_back, ["ddns"]);
+            assert!(read_state(dir.path()).is_none());
+        }
+    }
+
+    #[test]
+    fn deferred_states_still_honor_rollback_and_boot_cap() {
+        for (rollback, boots, reason) in [
+            (true, 0, RollbackReason::Timeout),
+            (false, MAX_BOOTS - 1, RollbackReason::Boots),
+            (false, u32::MAX, RollbackReason::Boots),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            begin_wait_restart(dir.path(), files(), DEFAULT_TIMEOUT, now()).unwrap();
+            let mut pending = read_state(dir.path()).unwrap();
+            pending.rollback = rollback;
+            pending.boots = boots;
+            write_state(dir.path(), &pending).unwrap();
+            let recovery = recover(dir.path(), now()).unwrap();
+            assert_eq!(recovery.reason, Some(reason));
+            assert_eq!(recovery.rolled_back, ["ddns"]);
+            assert!(read_state(dir.path()).is_none());
+        }
     }
 
     #[test]
     fn discard_removes_the_state() {
         let dir = tempfile::tempdir().unwrap();
+        let store = ConfigStore::open(dir.path()).unwrap();
         begin(dir.path(), files(), DEFAULT_TIMEOUT, now()).unwrap();
+        let pending = store.pending_generation().unwrap().unwrap();
         discard(dir.path());
         assert!(read_state(dir.path()).is_none());
         // Confirming after discard reports none.
-        assert_eq!(confirm(dir.path()), ConfirmResult::None);
+        assert_eq!(
+            store.confirm_pending_at(&pending, now(), now).unwrap(),
+            ConfirmResult::None
+        );
+    }
+
+    #[test]
+    fn exact_snapshot_detects_changes_with_unchanged_lifecycle_fields() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let mut state = begin(dir.path(), files(), DEFAULT_TIMEOUT, now())?;
+        let expected = store.pending_generation()?.unwrap();
+        // Even identical IDs, clocks, and byte lengths cannot hide a change
+        // to the archived files.
+        state
+            .files
+            .insert("ddns".into(), Some("{\"previous\":null}\n".into()));
+        write_state(dir.path(), &state)?;
+        let saved = fs::read(dir.path().join(STATE_FILE))?;
+        let accepted = now() + Duration::from_secs(1);
+        assert_eq!(
+            store.confirm_pending_at(&expected, accepted, || accepted)?,
+            ConfirmResult::Stale
+        );
+        assert_eq!(fs::read(dir.path().join(STATE_FILE))?, saved);
+
+        let other = tempfile::tempdir()?;
+        let other_store = ConfigStore::open(other.path())?;
+        write_state(other.path(), &state)?;
+        let generation = store.pending_generation()?.unwrap();
+        assert_eq!(
+            other_store.confirm_pending_at(&generation, accepted, || accepted)?,
+            ConfirmResult::Stale
+        );
+        assert_eq!(fs::read(other.path().join(STATE_FILE))?, saved);
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_rejects_inactive_expired_and_invalid_accept_times_without_writing() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let base = begin(dir.path(), files(), DEFAULT_TIMEOUT, now())?;
+        let accepted = now() + Duration::from_secs(1);
+        for (rollback, hold, wait_restart, expected) in [
+            (true, true, true, ConfirmResult::RollingBack),
+            (false, true, true, ConfirmResult::Hold),
+            (false, false, true, ConfirmResult::WaitRestart),
+        ] {
+            let state = PendingConfirm {
+                rollback,
+                hold,
+                wait_restart,
+                ..base.clone()
+            };
+            write_state(dir.path(), &state)?;
+            let generation = store.pending_generation()?.unwrap();
+            let before = fs::read(dir.path().join(STATE_FILE))?;
+            assert_eq!(
+                store.confirm_pending_at(&generation, accepted, || base.deadline)?,
+                expected
+            );
+            assert_eq!(fs::read(dir.path().join(STATE_FILE))?, before);
+        }
+        write_state(dir.path(), &base)?;
+        let generation = store.pending_generation()?.unwrap();
+        let before = fs::read(dir.path().join(STATE_FILE))?;
+        for (arrived, commit, expected) in [
+            (accepted, base.deadline, ConfirmResult::Expired),
+            (now(), accepted, ConfirmResult::Applying),
+            (accepted, now(), ConfirmResult::Applying),
+            (accepted, accepted + CONFIRM_WINDOW, ConfirmResult::Applying),
+        ] {
+            assert_eq!(
+                store.confirm_pending_at(&generation, arrived, || commit)?,
+                expected
+            );
+            assert_eq!(fs::read(dir.path().join(STATE_FILE))?, before);
+        }
+        write_state(
+            dir.path(),
+            &PendingConfirm {
+                applied: SystemTime::UNIX_EPOCH,
+                ..base
+            },
+        )?;
+        let generation = store.pending_generation()?.unwrap();
+        let before = fs::read(dir.path().join(STATE_FILE))?;
+        assert_eq!(
+            store.confirm_pending_at(&generation, accepted, || accepted)?,
+            ConfirmResult::Applying
+        );
+        assert_eq!(fs::read(dir.path().join(STATE_FILE))?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_confirmation_removes_the_captured_state_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let second = ConfigStore::open(dir.path())?;
+        begin(dir.path(), files(), DEFAULT_TIMEOUT, now())?;
+        let generation = store.pending_generation()?.unwrap();
+        let accepted = now() + Duration::from_secs(1);
+        let contenders = std::sync::Barrier::new(2);
+        let [first, second] = std::thread::scope(|scope| {
+            [store, second]
+                .map(|store| {
+                    let contenders = &contenders;
+                    let generation = &generation;
+                    scope.spawn(move || {
+                        contenders.wait();
+                        store.confirm_pending_at(generation, accepted, || accepted)
+                    })
+                })
+                .map(|handle| handle.join().unwrap())
+        });
+        let (winner, loser) = if matches!(first, Ok(ConfirmResult::Confirmed)) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!(winner?, ConfirmResult::Confirmed);
+        match loser {
+            Ok(result) => assert_eq!(result, ConfirmResult::None),
+            Err(error) => assert_eq!(error.to_string(), "pending-state transaction busy"),
+        }
+        assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn confirmation_does_not_prepare_a_legacy_state_for_writing() -> Result<()> {
+        let previous = tempfile::tempdir()?;
+        begin(previous.path(), files(), DEFAULT_TIMEOUT, now())?;
+        let bytes = fs::read(previous.path().join(STATE_FILE))?;
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        fs::write(dir.path().join(STATE_FILE), &bytes)?;
+        let generation = store.pending_generation()?.unwrap();
+        let accepted = now() + Duration::from_secs(1);
+        assert_eq!(
+            store.confirm_pending_at(&generation, accepted, || accepted)?,
+            ConfirmResult::Stale
+        );
+        assert!(!dir.path().join(LOCK_FILE).exists());
+        assert_eq!(fs::read(dir.path().join(STATE_FILE))?, bytes);
+        Ok(())
     }
 
     #[test]
@@ -488,16 +902,36 @@ mod tests {
 
     #[test]
     fn failed_partial_rollback_keeps_the_state_for_retry() {
+        for archived in [Some("old".to_owned()), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut files = files();
+            files.insert("locked".to_owned(), archived);
+            begin(dir.path(), files, DEFAULT_TIMEOUT, now()).unwrap();
+            request_rollback(dir.path(), Vec::new()).unwrap();
+            let state = fs::read(dir.path().join(STATE_FILE)).unwrap();
+            // The second file cannot be replaced or removed while it is a directory.
+            fs::create_dir(dir.path().join("locked.json")).unwrap();
+            assert!(recover(dir.path(), now()).is_err());
+            assert_eq!(fs::read(dir.path().join(STATE_FILE)).unwrap(), state);
+
+            fs::remove_dir(dir.path().join("locked.json")).unwrap();
+            let recovery = recover(dir.path(), now()).unwrap();
+            assert_eq!(recovery.rolled_back, ["ddns", "locked"]);
+            assert!(read_state(dir.path()).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_archived_name_blocks_recovery_before_any_config_is_written() {
         let dir = tempfile::tempdir().unwrap();
         let mut files = files();
-        files.insert("locked".to_owned(), Some("old".to_owned()));
+        files.insert("invalid.name".to_owned(), None);
         begin(dir.path(), files, DEFAULT_TIMEOUT, now()).unwrap();
-        let mut pending = read_state(dir.path()).unwrap();
-        pending.rollback = true;
-        write_state(dir.path(), &pending).unwrap();
-        // Make the second restore fail: the target path is a directory.
-        std::fs::create_dir(dir.path().join("locked.json")).unwrap();
+        request_rollback(dir.path(), Vec::new()).unwrap();
+        let path = dir.path().join("ddns.json");
+        fs::write(&path, "{\"live\":1}").unwrap();
         assert!(recover(dir.path(), now()).is_err());
-        assert!(read_state(dir.path()).is_some(), "state survives for retry");
+        assert_eq!(fs::read_to_string(path).unwrap(), "{\"live\":1}");
+        assert!(read_state(dir.path()).is_some());
     }
 }

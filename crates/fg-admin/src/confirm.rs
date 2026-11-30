@@ -2,22 +2,29 @@
 //! rollback, all admin-session only. The state machine lives in
 //! `fg_config::confirm`; this module wires it to HTTP.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use axum::{
-    Json,
-    extract::WebSocketUpgrade,
+    Extension, Json,
+    extract::{WebSocketUpgrade, ws::Message},
     http::{HeaderMap, Method, StatusCode},
 };
 use schemars::JsonSchema;
 use serde::Serialize;
 use time::OffsetDateTime;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     ApiError, ApiRouter, RouteModels,
-    login::{COOKIE_NAME, cookie},
+    access::listener::TcpAcceptedAt,
+    http::run_blocking,
+    login::{COOKIE_NAME, cookie, session_token},
 };
-use fg_auth::AccountManager;
+use fg_auth::{AccountManager, Role};
 use fg_config::{ConfigStore, confirm as confirm_state};
 
 /// Configuration names whose saves participate in confirmation.
@@ -36,42 +43,94 @@ pub struct ConfirmView {
     /// Whether a pending change exists.
     pub active: bool,
     pub id: String,
+    /// The waiting deadline, or an empty string when no timer is running.
     pub deadline: String,
+    /// Whole seconds left before the waiting deadline.
     pub seconds_left: u64,
+    /// Expired snapshots remain active until the pending state is resolved.
     pub status: &'static str,
     pub modules: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Vec<String>>,
 }
 
-/// Wires the three confirmation endpoints. Mounted by the management
-/// assembly once the store and accounts exist.
+/// Mounts the read-only lifecycle view. Authentication and authorization
+/// follow the management router's existing administrator-session policy.
+pub(super) fn mount_status(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
+    let workers = Arc::new(Semaphore::new(1));
+    router.modeled_route(
+        Method::GET,
+        "/api/system/confirm",
+        "Get the pending save confirmation",
+        RouteModels::default().response::<ConfirmView>(),
+        move || async move {
+            run_blocking(
+                &workers,
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation status busy"),
+                move || {
+                    let pending = confirm_state::read_status(store.dir()).map_err(|_| {
+                        ApiError::new(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "confirmation status unavailable",
+                        )
+                    })?;
+                    Ok::<_, ApiError>(Json(match pending {
+                        Some(pending) => status_view(
+                            pending.deadline,
+                            SystemTime::now(),
+                            pending.rollback,
+                            pending.hold,
+                            pending.wait_restart,
+                            pending.modules().map(str::to_owned).collect(),
+                        ),
+                        None => inactive_view(),
+                    }))
+                },
+            )
+            .await?
+        },
+    )
+}
+
+/// Prototype for the confirmation workflow. Production only mounts
+/// `mount_status` until registration and rollback share its guarantees.
 #[allow(dead_code)]
 pub(super) fn mount(router: ApiRouter, state: ConfirmState) -> ApiRouter {
-    let status_state = state.clone();
     let socket_state = state.clone();
+    let socket_workers = Arc::new(Semaphore::new(1));
+    let store = state.store.clone();
     let rollback_state = state;
-    router
-        .modeled_route(
-            Method::GET,
-            "/api/system/confirm",
-            "Get the pending save confirmation",
-            RouteModels::default().response::<ConfirmView>(),
-            move || {
-                let state = status_state.clone();
-                async move { Json(status(&state)) }
-            },
-        )
+    mount_status(router, store)
         .route(
             Method::GET,
             "/api/system/confirm/connect",
             "Confirm the pending change over a fresh connection",
             {
                 let state = socket_state.clone();
-                move |_headers: HeaderMap, upgrade: WebSocketUpgrade| async move {
-                    upgrade.on_upgrade(move |socket| async move {
-                        handle_socket(state, socket).await;
-                    })
+                move |accepted: Option<Extension<TcpAcceptedAt>>,
+                      headers: HeaderMap,
+                      upgrade: WebSocketUpgrade| async move {
+                    let accepted =
+                        accepted
+                            .map(|Extension(accepted)| accepted)
+                            .ok_or_else(|| {
+                                ApiError::new(
+                                    StatusCode::FORBIDDEN,
+                                    "fresh management TCP connection required",
+                                )
+                            })?;
+                    let session = session_token(&headers)
+                        .filter(|token| writable_session(&state.accounts, token))
+                        .ok_or_else(|| {
+                            ApiError::new(StatusCode::FORBIDDEN, "administrator session required")
+                        })?
+                        .to_owned();
+                    let permit = socket_workers.try_acquire_owned().map_err(|_| {
+                        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation busy")
+                    })?;
+                    Ok::<_, ApiError>(upgrade.max_message_size(32).max_frame_size(32).on_upgrade(
+                        move |socket| handle_socket(state, socket, accepted, session, permit),
+                    ))
                 }
             },
         )
@@ -100,93 +159,135 @@ pub(super) fn mount(router: ApiRouter, state: ConfirmState) -> ApiRouter {
 }
 
 fn status(state: &ConfirmState) -> ConfirmView {
-    let pending = confirm_state::read_state(state.store.dir());
-    match pending {
-        Some(pending) => {
-            let now = std::time::SystemTime::now();
-            let seconds_left = pending
-                .deadline
-                .duration_since(now)
-                .map(|left| left.as_secs())
-                .unwrap_or(0);
-            let status = if pending.rollback {
-                "rollingBack"
-            } else if pending.hold {
-                "hold"
-            } else if pending.wait_restart {
-                "waitRestart"
-            } else {
-                "applying"
-            };
-            ConfirmView {
-                active: true,
-                id: pending.id,
-                deadline: OffsetDateTime::from(pending.deadline)
-                    .format(&time::format_description::well_known::Rfc3339)
-                    .unwrap_or_default(),
-                seconds_left,
-                status,
-                modules: pending.files.keys().cloned().collect(),
-                errors: (!pending.errors.is_empty()).then(|| pending.errors.clone()),
-            }
-        }
-        None => ConfirmView {
-            active: false,
-            id: String::new(),
-            deadline: String::new(),
-            seconds_left: 0,
-            status: "none",
-            modules: Vec::new(),
-            errors: None,
-        },
+    confirm_state::read_state(state.store.dir()).map_or_else(inactive_view, |pending| {
+        let mut view = status_view(
+            pending.deadline,
+            SystemTime::now(),
+            pending.rollback,
+            pending.hold,
+            pending.wait_restart,
+            pending.files.into_keys().collect(),
+        );
+        view.id = pending.id;
+        view.errors = (!pending.errors.is_empty()).then_some(pending.errors);
+        view
+    })
+}
+
+fn status_view(
+    deadline: SystemTime,
+    now: SystemTime,
+    rollback: bool,
+    hold: bool,
+    wait_restart: bool,
+    modules: Vec<String>,
+) -> ConfirmView {
+    let (status, deadline) = if rollback {
+        ("rollingBack", None)
+    } else if hold {
+        ("hold", None)
+    } else if wait_restart {
+        ("waitRestart", None)
+    } else if now >= deadline {
+        ("expired", Some(deadline))
+    } else {
+        ("applying", Some(deadline))
+    };
+    let seconds_left = deadline
+        .and_then(|deadline| deadline.duration_since(now).ok())
+        .map_or(0, |left| left.as_secs());
+    let deadline = deadline
+        .and_then(|deadline| deadline.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|duration| {
+            OffsetDateTime::from_unix_timestamp_nanos(duration.as_nanos() as i128).ok()
+        })
+        .and_then(|deadline| {
+            deadline
+                .format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default();
+    let seconds_left = if deadline.is_empty() { 0 } else { seconds_left };
+    ConfirmView {
+        active: true,
+        id: String::new(),
+        deadline,
+        seconds_left,
+        status,
+        modules,
+        errors: None,
     }
 }
 
-async fn handle_socket(state: ConfirmState, mut socket: axum::extract::ws::WebSocket) {
-    // Any message on this fresh connection confirms; the browser always
-    // opens a new TCP connection for WebSocket, which is the whole point:
-    // keep-alive paths cannot replay it. The whole exchange is bounded.
-    let outcome = match tokio::time::timeout(Duration::from_secs(10), socket.recv()).await {
-        Err(_) | Ok(None) => Err(ApiError::new(StatusCode::REQUEST_TIMEOUT, "确认连接超时")),
-        Ok(Some(_)) => Ok(()),
+fn inactive_view() -> ConfirmView {
+    ConfirmView {
+        active: false,
+        id: String::new(),
+        deadline: String::new(),
+        seconds_left: 0,
+        status: "none",
+        modules: Vec::new(),
+        errors: None,
+    }
+}
+
+fn writable_session(accounts: &AccountManager, session: &str) -> bool {
+    accounts.identify(session).is_some_and(|identity| {
+        identity.role == Role::Admin && identity.password_issue().is_empty()
+    })
+}
+
+async fn handle_socket(
+    state: ConfirmState,
+    mut socket: axum::extract::ws::WebSocket,
+    accepted: TcpAcceptedAt,
+    session: String,
+    permit: OwnedSemaphorePermit,
+) {
+    let accepted_at = accepted.system_time();
+    let Some(remaining) = SystemTime::now()
+        .duration_since(accepted_at)
+        .ok()
+        .and_then(|age| confirm_state::CONFIRM_WINDOW.checked_sub(age))
+    else {
+        return;
     };
-    let payload = match outcome {
-        Err(_) => {
-            // Dropping the socket closes it; the client surfaces the timeout.
+    let _ = tokio::time::timeout(remaining, async move {
+        let store = state.store.clone();
+        let Ok(Ok((generation, permit))) = tokio::task::spawn_blocking(move || {
+            store
+                .pending_generation()
+                .map(|generation| (generation, permit))
+        })
+        .await
+        else {
+            return;
+        };
+        let Some(Ok(Message::Text(proof))) = socket.recv().await else {
+            return;
+        };
+        if proof.as_str() != "confirm" {
             return;
         }
-        Ok(()) => confirm_now(&state),
-    };
-    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-    let _ = socket.send(axum::extract::ws::Message::text(text)).await;
-    // Dropping the socket closes the connection.
-}
-
-fn confirm_now(state: &ConfirmState) -> serde_json::Value {
-    let pending = confirm_state::read_state(state.store.dir());
-    let Some(pending) = pending else {
-        return serde_json::json!({"result": "none"});
-    };
-    if pending.rollback {
-        return serde_json::json!({"result": "rollingBack"});
-    }
-    if pending.hold {
-        return serde_json::json!({"result": "hold"});
-    }
-    if pending.wait_restart {
-        return serde_json::json!({"result": "waitRestart"});
-    }
-    // The confirmation must arrive after the change took effect; a
-    // connection established before `applied` may have travelled the old
-    // path, so it cannot confirm.
-    let arrived = std::time::SystemTime::now();
-    if arrived < pending.applied {
-        return serde_json::json!({"result": "applying"});
-    }
-    match confirm_state::confirm(state.store.dir()) {
-        confirm_state::ConfirmResult::Confirmed => serde_json::json!({"result": "confirmed"}),
-        _ => serde_json::json!({"result": "none"}),
-    }
+        let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            anyhow::ensure!(
+                writable_session(&state.accounts, &session),
+                "administrator session required"
+            );
+            match generation {
+                Some(expected) => state.store.confirm_pending(&expected, accepted_at),
+                None => Ok(confirm_state::ConfirmResult::None),
+            }
+        })
+        .await
+        else {
+            return;
+        };
+        let payload = serde_json::json!({"result": result.as_str()});
+        let _ = socket.send(Message::text(payload.to_string())).await;
+    })
+    .await;
 }
 
 /// Registers a save through the confirm workflow: reads the involved
@@ -233,4 +334,43 @@ pub fn register_after(
 /// confirm endpoints do not depend on login module plumbing.
 pub fn has_admin_session(headers: &HeaderMap) -> bool {
     cookie(headers, COOKIE_NAME).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_boundary_expires_without_overriding_nonwaiting_phases() {
+        let deadline = SystemTime::UNIX_EPOCH + Duration::from_secs(120);
+        let waiting = status_view(
+            deadline,
+            deadline - Duration::from_secs(1),
+            false,
+            false,
+            false,
+            Vec::new(),
+        );
+        assert_eq!((waiting.status, waiting.seconds_left), ("applying", 1));
+        let expired = status_view(deadline, deadline, false, false, false, Vec::new());
+        assert_eq!((expired.status, expired.seconds_left), ("expired", 0));
+        assert!(!expired.deadline.is_empty());
+
+        for (rollback, hold, wait_restart, expected) in [
+            (false, false, true, "waitRestart"),
+            (false, true, true, "hold"),
+            (true, true, true, "rollingBack"),
+        ] {
+            let view = status_view(
+                deadline,
+                deadline + Duration::from_secs(1),
+                rollback,
+                hold,
+                wait_restart,
+                Vec::new(),
+            );
+            assert_eq!((view.status, view.seconds_left), (expected, 0));
+            assert!(view.deadline.is_empty());
+        }
+    }
 }

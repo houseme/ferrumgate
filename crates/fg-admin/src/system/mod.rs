@@ -73,6 +73,7 @@ impl SystemRoutes {
         let router = onboarding::mount(router, onboarding_store.clone(), self.accounts.clone());
         let router = metrics::mount(router, self.started_at);
         let router = diagnostics::mount(router, source.clone());
+        let router = crate::confirm::mount_status(router, onboarding_store.clone());
         let router = crate::changeset::mount(
             router,
             Arc::new(crate::changeset::ChangesetState {

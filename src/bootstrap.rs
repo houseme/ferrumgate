@@ -208,6 +208,12 @@ pub async fn serve(
                         errors = ?recovery.errors,
                         "unconfirmed save rolled back on startup"
                     );
+                } else if let Some(pending) = recovery.resume {
+                    tracing::info!(
+                        target: "fgate::bootstrap",
+                        deadline = ?pending.deadline,
+                        "pending confirmation resumed on startup"
+                    );
                 }
             }
             // A partial rollback retries on the next boot; refuse a half-
@@ -231,17 +237,6 @@ pub async fn serve(
             );
         }
         fg_admin::mark_fresh_install(&store).context("initialize first-run onboarding")?;
-        // A restart-required registration begins its confirmation window
-        // now that the process is starting with the new settings.
-        if let Some(pending) =
-            fg_config::confirm::start_wait_restart(store.dir(), std::time::SystemTime::now())
-        {
-            tracing::info!(
-                target: "fgate::bootstrap",
-                deadline = ?pending.deadline,
-                "restart-required confirmation window started"
-            );
-        }
         let initial = std::env::var("FERRUMGATE_INITIAL_PASSWORD");
         let initial = match &initial {
             Ok(password) => Some(password.as_str()),

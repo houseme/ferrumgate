@@ -1,8 +1,8 @@
 //! Custom TCP accept loop for the management listener: hostile peers are
 //! refused at accept time (`Close` drops the socket, `Drop` holds it
 //! silently within bounded slots) before any HTTP parsing happens, and
-//! every served connection gets its peer address as the
-//! `ConnectInfo<SocketAddr>` extension the routes expect.
+//! every served connection gets its peer address and accept time as
+//! request extensions.
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
@@ -17,7 +17,7 @@ use axum::{
 };
 use fg_admin::access::{
     AccessConfig, DenyMode,
-    listener::{AcceptAction, HoldSlots, accept_action},
+    listener::{AcceptAction, HoldSlots, TcpAcceptedAt, accept_action},
 };
 use fg_net::ClientAddr;
 use hyper::{body::Incoming, service::Service as HyperService};
@@ -67,6 +67,7 @@ pub async fn serve_tcp(
             _ = drain.wait_for(|&draining| draining) => break,
             accepted = listener.accept() => {
                 let (stream, peer) = accepted.context("accept management connection")?;
+                let accepted_at = TcpAcceptedAt::now();
                 // Reap finished tasks so the vectors stay bounded.
                 connections.retain(|handle| !handle.is_finished());
                 holds.retain(|handle| !handle.is_finished());
@@ -89,7 +90,7 @@ pub async fn serve_tcp(
                         }));
                     }
                     AcceptAction::Serve => {
-                        let service = RouterService::new(with_peer(&router, peer));
+                        let service = RouterService::new(with_connection(&router, peer, accepted_at));
                         let builder = builder.clone();
                         connections.push(tokio::spawn(async move {
                             // Upgrades: management pages speak WebSocket.
@@ -119,14 +120,13 @@ pub async fn serve_tcp(
 }
 
 /// Clones the router and wraps it with a per-connection layer that
-/// publishes the accepted peer as `ConnectInfo<SocketAddr>` on every
-/// request (axum injects that extension through the make service, which a
-/// raw connection loop bypasses). Router clones are cheap; layering per
-/// connection keeps the shared router untouched.
-fn with_peer(router: &Router, peer: SocketAddr) -> Router {
+/// supplies transport metadata on every request of the accepted connection.
+/// The raw accept loop bypasses axum's make-service metadata insertion.
+fn with_connection(router: &Router, peer: SocketAddr, accepted_at: TcpAcceptedAt) -> Router {
     router.clone().layer(middleware::from_fn(
         move |mut request: Request, next: Next| async move {
             request.extensions_mut().insert(ConnectInfo(peer));
+            request.extensions_mut().insert(accepted_at);
             next.run(request).await
         },
     ))
@@ -154,5 +154,103 @@ impl HyperService<HttpRequest<Incoming>> for RouterService {
 
     fn call(&self, request: HttpRequest<Incoming>) -> Self::Future {
         self.0.call(request.map(Body::new))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use axum::{Extension, routing::get};
+    use http_body_util::{BodyExt, Empty};
+    use hyper::{StatusCode, body::Bytes, client::conn::http1};
+    use tokio::{net::TcpStream, sync::mpsc, time::timeout};
+
+    use super::*;
+
+    type Client = http1::SendRequest<Empty<Bytes>>;
+
+    async fn connect(address: SocketAddr) -> Result<Client> {
+        let stream = TcpStream::connect(address).await?;
+        let (sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        Ok(sender)
+    }
+
+    async fn request(client: &mut Client, claimed_time: &str) -> Result<()> {
+        let response = client
+            .send_request(
+                HttpRequest::builder()
+                    .uri("/")
+                    .header("host", "localhost")
+                    .header("x-ferrumgate-tcp-accepted-at", claimed_time)
+                    .body(Empty::new())?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        response.into_body().collect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tcp_accept_time_is_shared_only_by_requests_on_the_same_connection() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (observed, mut arrivals) = mpsc::channel(3);
+        let router = Router::new().route(
+            "/",
+            get(
+                move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                      Extension(accepted_at): Extension<TcpAcceptedAt>| {
+                    let observed = observed.clone();
+                    async move {
+                        observed.send((peer, accepted_at)).await.unwrap();
+                        StatusCode::NO_CONTENT
+                    }
+                },
+            ),
+        );
+        let (drain, stopped) = watch::channel(false);
+        let server = tokio::spawn(serve_tcp(
+            listener,
+            router,
+            ServeOptions {
+                lan_only: false,
+                deny_mode: DenyMode::Default,
+            },
+            stopped,
+        ));
+
+        let result = timeout(Duration::from_secs(5), async {
+            let before = SystemTime::now();
+            let mut first = connect(address).await?;
+            request(&mut first, "1970-01-01T00:00:00Z").await?;
+            let original = arrivals.recv().await.context("initial request")?;
+            assert!(original.1.system_time() >= before);
+
+            request(&mut first, "2099-12-31T23:59:59Z").await?;
+            assert_eq!(
+                arrivals.recv().await.context("reused HTTP connection")?,
+                original
+            );
+
+            // Some systems have a coarse wall clock. Open the second socket
+            // only after the clock can express a strictly later timestamp.
+            while SystemTime::now() <= original.1.system_time() {
+                tokio::task::yield_now().await;
+            }
+            let mut second = connect(address).await?;
+            request(&mut second, "1970-01-01T00:00:00Z").await?;
+            let fresh = arrivals.recv().await.context("fresh HTTP connection")?;
+            assert_ne!(original.0, fresh.0);
+            assert!(fresh.1.system_time() > original.1.system_time());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+
+        let _ = drain.send(true);
+        timeout(Duration::from_secs(5), server).await???;
+        result??;
+        Ok(())
     }
 }

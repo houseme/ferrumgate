@@ -198,6 +198,15 @@ async fn nix_kill(_id: u32) -> Result<()> {
 
 #[tokio::test]
 async fn unconfirmed_save_restores_on_next_start() -> Result<()> {
+    check_pending_save_on_start(false).await
+}
+
+#[tokio::test]
+async fn restart_required_save_starts_full_window_on_first_start() -> Result<()> {
+    check_pending_save_on_start(true).await
+}
+
+async fn check_pending_save_on_start(wait_restart: bool) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let accounts = directory.path().join("accounts");
     let config_path = directory.path().join("gateway.toml");
@@ -221,25 +230,18 @@ async fn unconfirmed_save_restores_on_next_start() -> Result<()> {
         store.enable_history(20, &[]);
         store.save("ferrumgate", &json!({"language":"en"}))?;
     }
-    // Forge a pending-confirm state whose deadline already passed, as if a
-    // save went unconfirmed and the process died before rolling back.
-    let expired = fg_config::confirm::PendingConfirm {
-        id: "fixture000000000001".to_owned(),
-        created: time::OffsetDateTime::now_utc().into(),
-        deadline: std::time::SystemTime::now() - std::time::Duration::from_secs(5),
-        timeout: 90,
-        wait_restart: false,
-        rollback: false,
-        hold: false,
-        applied: std::time::SystemTime::now(),
-        errors: Vec::new(),
-        boots: 0,
-        files: std::collections::BTreeMap::from([(
-            "ferrumgate".to_owned(),
-            Some("{\"language\":\"zh\"}\n".to_owned()),
-        )]),
-    };
-    fg_config::confirm::write_state(&accounts, &expired)?;
+    let saved_at = std::time::SystemTime::now() - Duration::from_secs(120);
+    let timeout = fg_config::confirm::DEFAULT_TIMEOUT;
+    let archived = std::collections::BTreeMap::from([(
+        "ferrumgate".to_owned(),
+        Some("{\"language\":\"zh\"}\n".to_owned()),
+    )]);
+    if wait_restart {
+        fg_config::confirm::begin_wait_restart(&accounts, archived, timeout, saved_at)?;
+    } else {
+        fg_config::confirm::begin(&accounts, archived, timeout, saved_at)?;
+    }
+    let before_boot = std::time::SystemTime::now();
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["serve", "--config"])
         .arg(&config_path)
@@ -249,6 +251,7 @@ async fn unconfirmed_save_restores_on_next_start() -> Result<()> {
         .env_remove("FERRUMGATE_INITIAL_PASSWORD")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
     let mut stderr = child.stderr.take().expect("management output");
     tokio::time::timeout(DEADLINE, async {
@@ -262,15 +265,23 @@ async fn unconfirmed_save_restores_on_next_start() -> Result<()> {
         anyhow::bail!("management listener did not start")
     })
     .await??;
-    // The rollback already happened before the listener came up.
     let store = fg_config::ConfigStore::open(&accounts)?;
-    let raw = store.load_raw("ferrumgate")?.expect("restored settings");
+    let raw = store.load_raw("ferrumgate")?.expect("settings");
     let value: serde_json::Value = serde_json::from_slice(&raw)?;
-    assert_eq!(value["language"], "zh", "the pre-save content won");
-    assert!(
-        !accounts.join("pending-confirm.state").exists(),
-        "state removed after rollback"
-    );
+    if wait_restart {
+        assert_eq!(value["language"], "en", "restart loads the saved settings");
+        let pending = fg_config::confirm::read_state(&accounts).expect("live confirmation window");
+        assert!(!pending.wait_restart);
+        assert_eq!(pending.boots, 1);
+        assert!(pending.applied >= before_boot);
+        assert_eq!(pending.deadline, pending.applied + timeout);
+    } else {
+        assert_eq!(value["language"], "zh", "the pre-save content won");
+        assert!(
+            !accounts.join("pending-confirm.state").exists(),
+            "state removed after rollback"
+        );
+    }
     let id = child.id().expect("gateway PID");
     nix_kill(id).await?;
     let _ = tokio::time::timeout(DEADLINE, child.wait()).await?;
