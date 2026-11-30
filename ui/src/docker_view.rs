@@ -153,6 +153,15 @@ fn load_inventory<T: DeserializeOwned + Send + Sync + 'static>(
     });
 }
 
+fn remember_inventory_page(filtered: Option<&[usize]>, requested_page: RwSignal<usize>) {
+    let Some(filtered) = filtered else { return };
+    let requested = requested_page.get_untracked();
+    let page = paginate(filtered, requested, DEFAULT_PAGE_SIZE).number;
+    if page != requested {
+        requested_page.set(page);
+    }
+}
+
 fn load_stats(
     selected: RwSignal<Option<Selection>>,
     busy: RwSignal<bool>,
@@ -282,11 +291,13 @@ fn ImageInventory() -> impl IntoView {
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
-        let query = query.get();
         images.with(|result| match result {
-            Some(Load::Ready(rows)) => matching_images(rows, &query),
-            _ => Vec::new(),
+            Some(Load::Ready(rows)) => Some(query.with(|query| matching_images(rows, query))),
+            _ => None,
         })
+    });
+    Effect::new(move |_| {
+        matching.with(|filtered| remember_inventory_page(filtered.as_deref(), requested_page));
     });
     let busy = move || images.with(|result| matches!(result, Some(Load::Pending)));
 
@@ -298,21 +309,21 @@ fn ImageInventory() -> impl IntoView {
                     on:click=move |_| load_inventory(images, IMAGES_PATH, "此实例未提供镜像清单接口。")>
                     {move || if images.with(Option::is_none) { "读取镜像" } else { "刷新镜像" }}
                 </button>
-                <Show when=move || images.with(|result| matches!(result, Some(Load::Ready(_))))>
+                <Show when=move || images.with(Option::is_some)>
                     <label for="docker-image-filter">"筛选镜像"</label>
                     <input id="docker-image-filter" type="search" maxlength="128"
                         prop:value=move || query.get()
-                        on:input=move |event| {
+                        on:input=move |event| batch(|| {
                             query.set(event_target_value(&event));
                             requested_page.set(1);
-                        }/>
+                        })/>
                 </Show>
             </div>
             {move || matching.with(|filtered| images.with(|result| match result {
                 None => ().into_any(),
                 Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取镜像…"</p> }.into_any(),
                 Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
-                Some(Load::Ready(rows)) => image_table(rows, filtered, requested_page),
+                Some(Load::Ready(rows)) => image_table(rows, filtered.as_deref().unwrap_or_default(), requested_page),
             }))}
         </section>
     }
@@ -399,11 +410,13 @@ fn VolumeInventory() -> impl IntoView {
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
-        let query = query.get();
         volumes.with(|result| match result {
-            Some(Load::Ready(rows)) => matching_volumes(rows, &query),
-            _ => Vec::new(),
+            Some(Load::Ready(rows)) => Some(query.with(|query| matching_volumes(rows, query))),
+            _ => None,
         })
+    });
+    Effect::new(move |_| {
+        matching.with(|filtered| remember_inventory_page(filtered.as_deref(), requested_page));
     });
 
     view! {
@@ -415,21 +428,21 @@ fn VolumeInventory() -> impl IntoView {
                     on:click=move |_| load_inventory(volumes, VOLUMES_PATH, "此实例未提供卷清单接口。")>
                     {move || if volumes.with(Option::is_none) { "读取卷" } else { "刷新卷" }}
                 </button>
-                <Show when=move || volumes.with(|result| matches!(result, Some(Load::Ready(_))))>
+                <Show when=move || volumes.with(Option::is_some)>
                     <label for="docker-volume-filter">"筛选卷"</label>
                     <input id="docker-volume-filter" type="search" maxlength="128"
                         prop:value=move || query.get()
-                        on:input=move |event| {
+                        on:input=move |event| batch(|| {
                             query.set(event_target_value(&event));
                             requested_page.set(1);
-                        }/>
+                        })/>
                 </Show>
             </div>
             {move || matching.with(|filtered| volumes.with(|result| match result {
                 None => ().into_any(),
                 Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取卷…"</p> }.into_any(),
                 Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
-                Some(Load::Ready(rows)) => volume_table(rows, filtered, requested_page),
+                Some(Load::Ready(rows)) => volume_table(rows, filtered.as_deref().unwrap_or_default(), requested_page),
             }))}
         </section>
     }
@@ -606,6 +619,23 @@ fn stats_view(stats: &Stats) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inventory_retains_the_clamped_page_across_failures_and_growth() {
+        Owner::new().with(|| {
+            let requested_page = RwSignal::new(3);
+            let matches = (0..125).collect::<Vec<_>>();
+
+            remember_inventory_page(None, requested_page);
+            assert_eq!(requested_page.get_untracked(), 3);
+            remember_inventory_page(Some(&matches[..75]), requested_page);
+            assert_eq!(requested_page.get_untracked(), 2);
+            remember_inventory_page(Some(&matches), requested_page);
+            assert_eq!(requested_page.get_untracked(), 2);
+            remember_inventory_page(Some(&[]), requested_page);
+            assert_eq!(requested_page.get_untracked(), 1);
+        });
+    }
 
     #[test]
     fn stats_requests_only_use_hexadecimal_container_ids() {
