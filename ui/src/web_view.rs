@@ -93,6 +93,55 @@ pub fn WebView() -> impl IntoView {
     let site_query = RwSignal::new(String::new());
     let listener_page = RwSignal::new(1_usize);
     let site_page = RwSignal::new(1_usize);
+
+    Effect::new(move |_| {
+        let previous = selected.get_untracked();
+        let requested = listener_page.get_untracked();
+        let updated = listeners.with(|result| {
+            let Load::Ready(rows) = result else {
+                return None;
+            };
+            let next = previous.as_ref().and_then(|(key, _)| {
+                rows.iter()
+                    .find(|listener| listener.key == *key)
+                    .map(|listener| (listener.key.clone(), listener.label().to_owned()))
+            });
+            let page = if requested > 1 {
+                listener_query.with_untracked(|query| {
+                    paginate(&filter_listeners(rows, query), requested, DEFAULT_PAGE_SIZE).number
+                })
+            } else {
+                1
+            };
+            Some((next, page))
+        });
+        let Some((next, page)) = updated else { return };
+        batch(move || {
+            if page != requested {
+                listener_page.set(page);
+            }
+            if next != previous {
+                if next.is_none() {
+                    sites.set(Load::Pending);
+                    site_query.set(String::new());
+                    site_page.set(1);
+                }
+                selected.set(next);
+            }
+        });
+    });
+    Effect::new(move |_| {
+        let requested = site_page.get_untracked();
+        let page = sites.with(|result| match result {
+            Load::Ready(rows) if requested > 1 => site_query.with_untracked(|query| {
+                paginate(&filter_sites(rows, query), requested, DEFAULT_PAGE_SIZE).number
+            }),
+            _ => requested,
+        });
+        if page != requested {
+            site_page.set(page);
+        }
+    });
     load_rows(listeners, busy, LISTENERS_PATH.to_owned());
 
     view! {
@@ -102,7 +151,6 @@ pub fn WebView() -> impl IntoView {
                 <button class="quiet" type="button" disabled=move || busy.get()
                     on:click=move |_| {
                         if !busy.get_untracked() {
-                            selected.set(None);
                             load_rows(listeners, busy, LISTENERS_PATH.to_owned());
                         }
                     }>"刷新监听器"</button>
@@ -114,8 +162,10 @@ pub fn WebView() -> impl IntoView {
                     <input id="listener-filter" type="search" maxlength="128"
                         prop:value=move || listener_query.get()
                         on:input=move |event| {
-                            listener_query.set(event_target_value(&event));
-                            listener_page.set(1);
+                            batch(move || {
+                                listener_query.set(event_target_value(&event));
+                                listener_page.set(1);
+                            });
                         }/>
                 </div>
                 {move || listeners.with(|result| match result {
@@ -123,12 +173,7 @@ pub fn WebView() -> impl IntoView {
                     Load::Failed(reason) => status(reason).into_any(),
                     Load::Ready(rows) if rows.is_empty() => status("暂无监听器。").into_any(),
                     Load::Ready(rows) => {
-                        let filtered = filter_sorted(
-                            rows,
-                            &listener_query.get(),
-                            |listener| [listener.label(), &listener.key, &listener.listen_ip],
-                            |left, right| left.label().cmp(right.label()).then(left.key.cmp(&right.key)),
-                        );
+                        let filtered = filter_listeners(rows, &listener_query.get());
                         let page = paginate(&filtered, listener_page.get(), DEFAULT_PAGE_SIZE);
                         if page.rows.is_empty() {
                             return status("没有匹配的监听器。").into_any();
@@ -152,10 +197,16 @@ pub fn WebView() -> impl IntoView {
                                             }).to_string()
                                             on:click=move |_| {
                                                 if !busy.get_untracked() && let Some(path) = &path {
-                                                    load_rows(sites, busy, path.clone());
-                                                    selected.set(Some((key.clone(), name.clone())));
-                                                    site_query.set(String::new());
-                                                    site_page.set(1);
+                                                    batch(|| {
+                                                        if !selected.with_untracked(|current| {
+                                                            current.as_ref().is_some_and(|(current_key, _)| current_key == &key)
+                                                        }) {
+                                                            selected.set(Some((key.clone(), name.clone())));
+                                                            site_query.set(String::new());
+                                                            site_page.set(1);
+                                                        }
+                                                        load_rows(sites, busy, path.clone());
+                                                    });
                                                 }
                                             }>{text}</button>
                                         {(!valid).then(|| view! { <div class="help">"站点无法读取"</div> })}
@@ -200,8 +251,10 @@ pub fn WebView() -> impl IntoView {
                             <input id="site-filter" type="search" maxlength="128"
                                 prop:value=move || site_query.get()
                                 on:input=move |event| {
-                                    site_query.set(event_target_value(&event));
-                                    site_page.set(1);
+                                    batch(move || {
+                                        site_query.set(event_target_value(&event));
+                                        site_page.set(1);
+                                    });
                                 }/>
                         </div>
                         {move || sites.with(|result| sites_table(result, &site_query.get(), site_page))}
@@ -212,14 +265,21 @@ pub fn WebView() -> impl IntoView {
     }
 }
 
-fn sites_table(result: &Load<Vec<Site>>, query: &str, requested: RwSignal<usize>) -> AnyView {
-    let rows = match result {
-        Load::Pending => return status("正在读取站点…").into_any(),
-        Load::Failed(reason) => return status(reason).into_any(),
-        Load::Ready(rows) if rows.is_empty() => return status("当前监听器暂无站点。").into_any(),
-        Load::Ready(rows) => rows,
-    };
-    let filtered = filter_sorted(
+fn filter_listeners<'a>(rows: &'a [Listener], query: &str) -> Vec<&'a Listener> {
+    filter_sorted(
+        rows,
+        query,
+        |listener| [listener.label(), &listener.key, &listener.listen_ip],
+        |left, right| {
+            left.label()
+                .cmp(right.label())
+                .then(left.key.cmp(&right.key))
+        },
+    )
+}
+
+fn filter_sites<'a>(rows: &'a [Site], query: &str) -> Vec<&'a Site> {
+    filter_sorted(
         rows,
         query,
         |site| {
@@ -235,7 +295,17 @@ fn sites_table(result: &Load<Vec<Site>>, query: &str, requested: RwSignal<usize>
                 .cmp(label(&right.name, &right.key))
                 .then(left.key.cmp(&right.key))
         },
-    );
+    )
+}
+
+fn sites_table(result: &Load<Vec<Site>>, query: &str, requested: RwSignal<usize>) -> AnyView {
+    let rows = match result {
+        Load::Pending => return status("正在读取站点…").into_any(),
+        Load::Failed(reason) => return status(reason).into_any(),
+        Load::Ready(rows) if rows.is_empty() => return status("当前监听器暂无站点。").into_any(),
+        Load::Ready(rows) => rows,
+    };
+    let filtered = filter_sites(rows, query);
     let page = paginate(&filtered, requested.get(), DEFAULT_PAGE_SIZE);
     if page.rows.is_empty() {
         return status("没有匹配的站点。").into_any();
