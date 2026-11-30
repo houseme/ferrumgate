@@ -227,7 +227,9 @@ tbody th { font-family: ui-monospace, monospace; font-size: .92rem; overflow-wra
 .list-empty, .configuration-message { padding: 0 1.2rem 1rem; color: var(--muted); }
 .table-scroll, .configuration-table { overflow-x: auto; }
 .configuration-panel { margin-top: 1rem; }
-.configuration-panel td { overflow-wrap: anywhere; }
+.configuration-panel td, .system-details, .system-log-table td { overflow-wrap: anywhere; }
+.system-page > .module-panel { margin-top: 1rem; }
+.system-log-heading { padding-right: 1rem; }
 .perf-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; }
 .perf-card-body { padding: 0 1.25rem 1.15rem; }
 .perf-meter { width: 100%; accent-color: var(--accent); }
