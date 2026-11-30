@@ -8,18 +8,22 @@ mod cron_view;
 mod ddns_view;
 mod diagnostics_view;
 mod docker_view;
+mod file_services_view;
 mod filebrowser_view;
 mod forward_view;
 mod history_view;
 mod list;
+mod log_sources_view;
 mod mounts_view;
 mod notify_view;
+mod onboarding_view;
 mod openapi_view;
 mod perf_view;
 mod protocol_view;
 mod runtime_settings_view;
 mod storage_view;
 mod system_view;
+mod tokens_view;
 mod update_state_view;
 mod web_view;
 mod wol_view;
@@ -42,6 +46,7 @@ enum Route {
     Performance,
     Docker,
     FileBrowser,
+    FileServices,
     Mounts,
     Cron,
     Notify,
@@ -49,12 +54,13 @@ enum Route {
     System,
     Backup,
     ApiDocs,
+    ApiTokens,
     History,
     Audit,
 }
 
 impl Route {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 20] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -64,6 +70,7 @@ impl Route {
         Self::Performance,
         Self::Docker,
         Self::FileBrowser,
+        Self::FileServices,
         Self::Mounts,
         Self::Cron,
         Self::Notify,
@@ -71,6 +78,7 @@ impl Route {
         Self::System,
         Self::Backup,
         Self::ApiDocs,
+        Self::ApiTokens,
         Self::History,
         Self::Audit,
     ];
@@ -86,6 +94,7 @@ impl Route {
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
             Self::FileBrowser => "#/filebrowser",
+            Self::FileServices => "#/file-services",
             Self::Mounts => "#/mounts",
             Self::Cron => "#/cron",
             Self::Notify => "#/notify",
@@ -93,6 +102,7 @@ impl Route {
             Self::System => "#/system",
             Self::Backup => "#/backup",
             Self::ApiDocs => "#/api-docs",
+            Self::ApiTokens => "#/api-tokens",
             Self::History => "#/history",
             Self::Audit => "#/audit",
         }
@@ -109,6 +119,7 @@ impl Route {
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
             Self::FileBrowser => "File Browser",
+            Self::FileServices => "文件服务",
             Self::Mounts => "存储挂载",
             Self::Cron => "计划任务",
             Self::Notify => "通知历史",
@@ -116,13 +127,14 @@ impl Route {
             Self::System => "系统",
             Self::Backup => "备份",
             Self::ApiDocs => "API 文档",
+            Self::ApiTokens => "API 令牌",
             Self::History => "配置历史",
             Self::Audit => "操作审计",
         }
     }
 
     fn requires_admin(self) -> bool {
-        matches!(self, Self::Audit | Self::History)
+        matches!(self, Self::Audit | Self::History | Self::ApiTokens)
     }
 
     fn parse(hash: &str) -> Option<Self> {
@@ -502,7 +514,8 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
         {move || match app.route.get() {
             Route::Audit if administrator => view! { <audit_view::AuditView/> }.into_any(),
             Route::History if administrator => view! { <history_view::HistoryView/> }.into_any(),
-            Route::Overview | Route::Audit | Route::History => view! { <Overview app status=status.get_value()/> }.into_any(),
+            Route::ApiTokens if administrator => view! { <tokens_view::TokensView/> }.into_any(),
+            Route::Overview | Route::Audit | Route::History | Route::ApiTokens => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Ddns => view! { <ddns_view::DdnsView/> }.into_any(),
             Route::Web => view! { <web_view::WebView administrator/> }.into_any(),
             Route::Certificates => view! { <cert_view::CertView/> }.into_any(),
@@ -511,6 +524,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::FileBrowser => view! { <filebrowser_view::FileBrowserView/> }.into_any(),
+            Route::FileServices => view! { <file_services_view::FileServicesView/> }.into_any(),
             Route::Mounts => view! { <mounts_view::MountsView/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::Notify => view! { <notify_view::NotifyView/> }.into_any(),

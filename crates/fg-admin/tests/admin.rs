@@ -1064,18 +1064,49 @@ async fn documentation_and_enforcement_share_the_registered_operations() -> Resu
             .0,
         StatusCode::UNAUTHORIZED
     );
-    assert_eq!(
-        server
-            .call(
+    let expected = serde_json::to_vec(&spec)?;
+    for (identity, accept_encoding, compressed) in [
+        ("admin", "identity", false),
+        ("viewer", "gzip", true),
+        ("token", "gzip", true),
+        ("token", "gzip;q=0, *;q=1", false),
+    ] {
+        let (status, headers, body) = server
+            .call_raw(
                 "GET",
                 "/api/openapi.json",
-                &[("x-test-id", "token")],
-                Body::empty()
+                &[
+                    ("x-test-id", identity),
+                    ("accept-encoding", accept_encoding),
+                ],
+                Body::empty(),
             )
-            .await?
-            .2,
-        spec
-    );
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["content-type"], "application/json; charset=utf-8");
+        assert_eq!(headers["vary"], "Accept-Encoding");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["x-frame-options"], "DENY");
+        assert_eq!(
+            headers["content-security-policy"],
+            "default-src 'none'; frame-ancestors 'none'"
+        );
+        assert!(!headers.contains_key("etag"));
+        assert_eq!(
+            headers["content-length"].to_str()?.parse::<usize>()?,
+            body.len()
+        );
+        if compressed {
+            assert_eq!(headers["content-encoding"], "gzip");
+            let mut decoded = Vec::new();
+            flate2::read::GzDecoder::new(body.as_ref()).read_to_end(&mut decoded)?;
+            assert_eq!(decoded, expected);
+        } else {
+            assert!(!headers.contains_key("content-encoding"));
+            assert_eq!(body.as_ref(), expected.as_slice());
+        }
+    }
     assert_eq!(
         server
             .call("POST", "/api/portforward/other", &EDIT, Body::empty())

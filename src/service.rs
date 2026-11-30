@@ -21,7 +21,7 @@ enum ServiceAction {
         #[arg(short = 'c', long)]
         config_dir: Option<PathBuf>,
         /// Override the loopback management listener.
-        #[arg(long = "listen", value_parser = parse_listen)]
+        #[arg(long = "listen", value_parser = fg_core::settings::management_bind_address)]
         listen: Option<SocketAddr>,
         /// Register automatic startup without starting immediately.
         #[arg(long)]
@@ -40,13 +40,6 @@ enum ServiceAction {
     Restart,
     /// Show the service status.
     Status,
-}
-
-fn parse_listen(raw: &str) -> Result<SocketAddr, std::net::AddrParseError> {
-    if raw.starts_with(':') {
-        return format!("127.0.0.1{raw}").parse();
-    }
-    raw.parse()
 }
 
 pub(crate) fn run(args: ServiceArgs) -> Result<()> {

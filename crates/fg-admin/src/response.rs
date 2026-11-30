@@ -14,6 +14,19 @@ pub(super) const MAX_TRANSFORMS: usize = 4;
 const MAX_RESPONSE: usize = 8 << 20;
 const GZIP_MINIMUM: usize = 1024;
 
+/// A gzip variant of a fixed JSON body generated from immutable route metadata.
+#[derive(Clone)]
+pub(super) struct PreparedGzip(Bytes);
+
+impl PreparedGzip {
+    pub(super) fn new(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_RESPONSE {
+            return None;
+        }
+        compress_gzip(bytes).map(Self)
+    }
+}
+
 pub(super) async fn transform(
     response: Response,
     restricted: bool,
@@ -87,6 +100,14 @@ pub(super) async fn transform(
             Response::from_parts(parts, body)
         };
     };
+    if gzip
+        && !restricted
+        && !translate
+        && let Some(PreparedGzip(bytes)) = parts.extensions.remove::<PreparedGzip>()
+    {
+        replace_body_headers(headers, bytes.len(), true);
+        return Response::from_parts(parts, Body::from(bytes));
+    }
     let Ok(Ok(bytes)) =
         tokio::time::timeout(Duration::from_secs(15), to_bytes(body, MAX_RESPONSE)).await
     else {
@@ -122,14 +143,8 @@ pub(super) async fn transform(
                 Err(_) => {}
             }
         }
-        if gzip && bytes.len() >= GZIP_MINIMUM {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-            if encoder.write_all(&bytes).is_ok()
-                && let Ok(compressed) = encoder.finish()
-                && compressed.len() < bytes.len()
-            {
-                return Some((Bytes::from(compressed), true, language));
-            }
+        if gzip && let Some(compressed) = compress_gzip(&bytes) {
+            return Some((compressed, true, language));
         }
         Some((bytes, false, language))
     });
@@ -137,17 +152,31 @@ pub(super) async fn transform(
         return unsafe_response();
     };
     if restricted || compressed || language.is_some() {
-        invalidate_body_headers(headers);
-        headers.remove(header::CONTENT_ENCODING);
-        headers.insert(header::CONTENT_LENGTH, HeaderValue::from(bytes.len()));
-    }
-    if compressed {
-        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        replace_body_headers(headers, bytes.len(), compressed);
     }
     if let Some(language) = language {
         headers.insert(header::CONTENT_LANGUAGE, language);
     }
     Response::from_parts(parts, Body::from(bytes))
+}
+
+fn compress_gzip(bytes: &[u8]) -> Option<Bytes> {
+    if bytes.len() < GZIP_MINIMUM {
+        return None;
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(bytes).ok()?;
+    let compressed = encoder.finish().ok()?;
+    (compressed.len() < bytes.len()).then(|| Bytes::from(compressed))
+}
+
+fn replace_body_headers(headers: &mut HeaderMap, size: usize, compressed: bool) {
+    invalidate_body_headers(headers);
+    headers.remove(header::CONTENT_ENCODING);
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    if compressed {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
 }
 
 fn unsafe_response() -> Response {
@@ -232,8 +261,58 @@ pub(super) fn accepts_gzip(headers: &HeaderMap) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
     use axum::Json;
+
+    #[tokio::test]
+    async fn prepared_gzip_reuses_the_buffer_and_keeps_transform_policy() {
+        let identity = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "padding": "x".repeat(2048), "password": "fixture-secret"
+            }))
+            .unwrap(),
+        );
+        let prepared_gzip = PreparedGzip::new(&identity).unwrap();
+        let response = || {
+            let mut response = (
+                [(header::CONTENT_TYPE, "application/json")],
+                identity.clone(),
+            )
+                .into_response();
+            response.extensions_mut().insert(prepared_gzip.clone());
+            response
+        };
+
+        let compressed =
+            transform(response(), false, true, Arc::new(Semaphore::new(1)), None).await;
+        assert_eq!(compressed.headers()[header::CONTENT_ENCODING], "gzip");
+        let bytes = to_bytes(compressed.into_body(), MAX_RESPONSE)
+            .await
+            .unwrap();
+        assert_eq!(bytes, prepared_gzip.0);
+        assert_eq!(bytes.as_ptr(), prepared_gzip.0.as_ptr());
+
+        let fallback = transform(response(), false, true, Arc::new(Semaphore::new(0)), None).await;
+        assert!(!fallback.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(fallback.headers()[header::VARY], "Accept-Encoding");
+        let bytes = to_bytes(fallback.into_body(), MAX_RESPONSE).await.unwrap();
+        assert_eq!(bytes, identity);
+        assert_eq!(bytes.as_ptr(), identity.as_ptr());
+
+        let restricted = transform(response(), true, true, Arc::new(Semaphore::new(1)), None).await;
+        assert_eq!(restricted.headers()[header::CONTENT_ENCODING], "gzip");
+        let bytes = to_bytes(restricted.into_body(), MAX_RESPONSE)
+            .await
+            .unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_ref())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        let redacted = serde_json::from_slice::<serde_json::Value>(&decoded).unwrap();
+        assert_eq!(redacted["password"], crate::SECRET_MASK);
+    }
 
     #[tokio::test]
     async fn saturation_rejects_unredacted_data_and_allows_identity_compression_fallback() {
