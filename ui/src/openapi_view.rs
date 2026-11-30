@@ -301,9 +301,9 @@ fn catalogue_table(
         </div>
         <nav aria-label="API 文档分页" class="list-pagination">
             <span role="status">{summary}</span>
-            <button type="button" class="quiet" disabled=number <= 1
+            <button type="button" class="quiet" disabled={number <= 1}
                 on:click=move |_| requested.set(number.saturating_sub(1))>"上一页"</button>
-            <button type="button" class="quiet" disabled=number >= count
+            <button type="button" class="quiet" disabled={number >= count}
                 on:click=move |_| requested.set(number.saturating_add(1))>"下一页"</button>
         </nav>
     }
