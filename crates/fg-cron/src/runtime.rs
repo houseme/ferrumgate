@@ -430,13 +430,19 @@ async fn load_time_zone(name: &str) -> TimeZone {
             .await
             .unwrap_or(TimeZone::UTC);
     }
-    match jiff_tzdb::get(name).and_then(|(name, data)| TimeZone::tzif(name, data).ok()) {
+    match embedded_time_zone(name) {
         Some(zone) => zone,
         None => {
             tracing::warn!(target: "fg_core::cron", "invalid cron time zone; using UTC");
             TimeZone::UTC
         }
     }
+}
+
+/// Resolves a recognized zone from the embedded database without reading the host timezone.
+pub(crate) fn embedded_time_zone(name: &str) -> Option<TimeZone> {
+    let (name, data) = jiff_tzdb::get(name)?;
+    TimeZone::tzif(name, data).ok()
 }
 
 /// The per-task loop: wait for the next trigger, then fire unless the

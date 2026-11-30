@@ -146,6 +146,7 @@ async fn calendar_task_uses_configured_time_zone_in_fgate() -> Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
 
     let before_preview = std::fs::read(directory.path().join("cron.json"))?;
+    let before_settings = std::fs::read(directory.path().join("ferrumgate.json"))?;
     let response = timeout(DEADLINE, async {
         loop {
             let (status, response) =
@@ -167,6 +168,29 @@ async fn calendar_task_uses_configured_time_zone_in_fgate() -> Result<()> {
             "2026-01-02T18:15:00Z",
             "2026-01-03T18:15:00Z",
         ])
+    );
+
+    let (status, response) = request_with_body(
+        admin,
+        Method::POST,
+        path,
+        Some(&write),
+        serde_json::to_vec(&json!({
+            "spec": "@daily", "after": "2026-01-01T12:00:00+05:45", "count": 2,
+            "timeZone": "America/New_York",
+        }))?
+        .into(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["nextRun"], "2026-01-02T05:00:00Z");
+    assert_eq!(
+        response["nextRuns"],
+        json!(["2026-01-02T05:00:00Z", "2026-01-03T05:00:00Z"])
+    );
+    assert_eq!(
+        std::fs::read(directory.path().join("ferrumgate.json"))?,
+        before_settings
     );
 
     let (status, _) = request_with_body(

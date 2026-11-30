@@ -21,7 +21,7 @@
 //! | PUT | `/api/cron/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
 //! | POST | `/api/cron/tasks-delete` | `{"keys":[…]}` | `{"removed":N}` |
 //! | POST | `/api/cron/tasks/{key}/run` | — | run `RecordView`, or `{"ok":true,"skipped":true}` when the previous run is still going, or `500 {"error":…}` on failure |
-//! | POST | `/api/cron/parse` | `{"spec":"…","after"?:"…","count"?:1..=5}` | `{"ok":true,"description":"…"}` plus `nextRun` (UTC RFC 3339 or null) when `after` is supplied, and `nextRuns` with up to `count` timestamps when both are supplied |
+//! | POST | `/api/cron/parse` | `{"spec":"…","after"?:"…","count"?:1..=5,"timeZone"?:"…"}` | `{"ok":true,"description":"…"}` plus `nextRun` (UTC RFC 3339 or null) when `after` is supplied, and `nextRuns` with up to `count` timestamps when both are supplied. An explicit IANA `timeZone` applies only to this preview and requires `after`. |
 //!
 //! There is no settings endpoint and no standalone history endpoint: the
 //! run history is a read-only `history` field on each listed task
@@ -56,7 +56,7 @@ use tokio::sync::RwLock;
 use crate::{
     history::RunRecord,
     model::{FileConfig, Task, limits},
-    runtime::{RunNow, Scheduler},
+    runtime::{RunNow, Scheduler, embedded_time_zone},
     schedule,
     validate::{normalize, validate},
 };
@@ -875,7 +875,12 @@ async fn tasks_group(state: Arc<RoutesState>, body: Bytes) -> Response {
 }
 
 fn parse_spec(scheduler: &Scheduler, body: Bytes) -> Response {
-    let Ok(ParseRequest { spec, after, count }) = serde_json::from_slice::<ParseRequest>(&body)
+    let Ok(ParseRequest {
+        spec,
+        after,
+        count,
+        time_zone,
+    }) = serde_json::from_slice::<ParseRequest>(&body)
     else {
         return decode_error();
     };
@@ -895,6 +900,10 @@ fn parse_spec(scheduler: &Scheduler, body: Bytes) -> Response {
             return Failure::Api(StatusCode::BAD_REQUEST, "count requires after".into())
                 .into_response();
         }
+        if time_zone.is_some() {
+            return Failure::Api(StatusCode::BAD_REQUEST, "timeZone requires after".into())
+                .into_response();
+        }
         return Json(json!({ "ok": true, "description": parsed.describe() })).into_response();
     };
     let Some(after) = OffsetDateTime::parse(&after, &Rfc3339)
@@ -907,12 +916,20 @@ fn parse_spec(scheduler: &Scheduler, body: Bytes) -> Response {
         )
         .into_response();
     };
-    let Some(zone) = scheduler.effective_zone() else {
-        return Failure::Api(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "cron time zone is not ready".into(),
-        )
-        .into_response();
+    let zone = match time_zone {
+        Some(name) => embedded_time_zone(&name).ok_or_else(|| {
+            Failure::Api(StatusCode::BAD_REQUEST, "unrecognized IANA timeZone".into())
+        }),
+        None => scheduler.effective_zone().ok_or_else(|| {
+            Failure::Api(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "cron time zone is not ready".into(),
+            )
+        }),
+    };
+    let zone = match zone {
+        Ok(zone) => zone,
+        Err(error) => return error.into_response(),
     };
     let mut cursor = after;
     let mut occurrences = std::iter::from_fn(|| {
@@ -971,11 +988,12 @@ struct Remark {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ParseRequest {
     spec: String,
     after: Option<String>,
     count: Option<u8>,
+    time_zone: Option<String>,
 }
 
 #[cfg(test)]
@@ -1464,6 +1482,48 @@ mod tests {
         ] {
             let (status, body) = app.send("POST", "/api/cron/parse", Some(body)).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn parse_endpoint_accepts_an_explicit_calendar_zone() {
+        let app = harness().await;
+        let path = "/api/cron/parse";
+        let after = "2026-03-28T22:00:00Z";
+        let (status, body) = app
+            .send(
+                "POST",
+                path,
+                Some(json!({
+                    "spec": "30 2 * * *", "after": after, "count": 2, "timeZone": "Europe/Berlin",
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The first matching local time falls in the spring-forward gap.
+        assert_eq!(body["nextRun"], "2026-03-30T00:30:00Z");
+        assert_eq!(
+            body["nextRuns"],
+            json!(["2026-03-30T00:30:00Z", "2026-03-31T00:30:00Z"])
+        );
+
+        for (request, message) in [
+            (
+                json!({ "spec": "@daily", "timeZone": "Europe/Berlin" }),
+                "timeZone requires after",
+            ),
+            (
+                json!({ "spec": "@daily", "after": after, "timeZone": "Mars/Olympus" }),
+                "unrecognized IANA timeZone",
+            ),
+            (
+                json!({ "spec": "@daily", "after": after, "timeZone": "" }),
+                "unrecognized IANA timeZone",
+            ),
+        ] {
+            let (status, body) = app.send("POST", path, Some(request)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["error"], message);
         }
     }
 
