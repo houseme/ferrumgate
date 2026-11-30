@@ -49,12 +49,11 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
     } = options;
     ensure_config_directory(&config_dir)?;
     let store = ConfigStore::open(&config_dir)?;
-    let candidates = candidates(&store)?;
     if list {
-        list_candidates(&candidates);
+        list_candidates(&candidates(&store)?);
         return Ok(0);
     }
-    let Some(candidate) = select(&store, &candidates, pending, last, config, version)? else {
+    let Some(candidate) = select(&store, pending, last, config, version)? else {
         return Ok(0);
     };
     let name = if candidate.request.pending {
@@ -115,7 +114,8 @@ fn ensure_config_directory(dir: &Path) -> Result<()> {
 /// Collects the newest archived version of every top-level configuration,
 /// ordered by name for stable display and selection.
 fn candidates(store: &ConfigStore) -> Result<Vec<Candidate>> {
-    let mut names: Vec<String> = Vec::new();
+    let mut candidates = Vec::new();
+    let created = time::OffsetDateTime::now_utc();
     for entry in std::fs::read_dir(store.dir()).context("list the configuration directory")? {
         let entry = entry.context("list the configuration directory")?;
         let path = entry.path();
@@ -129,21 +129,8 @@ fn candidates(store: &ConfigStore) -> Result<Vec<Candidate>> {
         else {
             continue;
         };
-        if store.versions(&name)?.is_empty() {
-            continue;
-        }
-        names.push(name);
-    }
-    names.sort();
-    let created = time::OffsetDateTime::now_utc();
-    names
-        .into_iter()
-        .map(|name| {
-            let newest = store
-                .versions(&name)?
-                .pop()
-                .context("a configuration with history")?;
-            Ok(Candidate {
+        if let Some(newest) = store.versions(&name)?.into_iter().next() {
+            candidates.push(Candidate {
                 request: RollbackRequest {
                     config: name.clone(),
                     version: Some(newest.id),
@@ -152,9 +139,11 @@ fn candidates(store: &ConfigStore) -> Result<Vec<Candidate>> {
                     created_at: created,
                 },
                 name,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    candidates.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    Ok(candidates)
 }
 
 fn list_candidates(candidates: &[Candidate]) {
@@ -185,7 +174,6 @@ fn list_candidates(candidates: &[Candidate]) {
 
 fn select(
     store: &ConfigStore,
-    candidates: &[Candidate],
     pending: bool,
     last: bool,
     config: Option<String>,
@@ -206,11 +194,11 @@ fn select(
     if last {
         // Version ids are timestamp strings, so lexicographic order is time
         // order across configurations as well.
-        let newest = candidates
-            .iter()
+        let newest = candidates(store)?
+            .into_iter()
             .max_by(|a, b| a.request.version.cmp(&b.request.version))
             .context("没有可回滚的配置历史")?;
-        return Ok(Some(newest.clone()));
+        return Ok(Some(newest));
     }
     match (config, version) {
         (Some(name), Some(version)) => {
@@ -236,11 +224,12 @@ fn select(
             }))
         }
         (None, None) => {
+            let candidates = candidates(store)?;
             if candidates.is_empty() {
                 println!("没有可回滚的配置历史");
                 return Ok(None);
             }
-            list_candidates(candidates);
+            list_candidates(&candidates);
             print!("输入序号回滚（回车取消）：");
             std::io::stdout().flush()?;
             let mut line = String::new();
