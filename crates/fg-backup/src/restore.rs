@@ -7,8 +7,8 @@
 //!    `<config_dir>/backup-YYYYMMDD-HHMMSS/` (`0700` dir, `0600` files) before writing.
 //! 3. `keep_account = true` (default) preserves `account.json` and `tokens.json`;
 //!    `keep_account = false` restores them from the archive (requiring `account.json` to exist).
-//! 4. Pending save-confirmation state (`pending-confirm.state`, WP-04) is discarded before
-//!    restored configs are written via [`ConfigStore::write_raw`].
+//! 4. The pending confirmation lock is held across the snapshot and restore writes.
+//!    The state is discarded after all writes via [`ConfigStore::write_raw`] succeed.
 
 use std::{fmt, fs, path::Path};
 
@@ -79,7 +79,7 @@ impl From<CryptoError> for RestoreError {
     }
 }
 
-/// Callback invoked before writing restored files to discard any WP-04 pending confirmation.
+/// Callback invoked after restored files have been written and the pending state discarded.
 pub type DiscardPendingFn = dyn Fn() + Send + Sync;
 
 /// The result of validating the backup's archive and JSON without applying it.
@@ -155,18 +155,12 @@ pub fn restore_from_bytes(
         return Err(RestoreError::MissingAccountConfig);
     }
 
-    // 2. Snapshot current live top-level `*.json` configs into `<config_dir>/backup-<ts>/`.
+    // 2. Lock pending confirmation before any writes, including the fallback snapshot.
+    let confirmation = fg_config::confirm::lock_for_restore(store.dir())
+        .map_err(|error| RestoreError::ApplyFailed(format!("pending confirmation: {error:#}")))?;
     let snapshot_dir = create_pre_restore_snapshot(store.dir(), now)?;
 
-    // 3. Discard any pending save-confirmation state (WP-04) so restart will not revert restore.
-    let had_pending = fg_config::confirm::read_state(store.dir()).is_some();
-    fg_config::confirm::discard(store.dir());
-    if let Some(callback) = on_discard_pending {
-        callback();
-    }
-    let pending_confirm_discarded = had_pending || on_discard_pending.is_some();
-
-    // 4. Atomically write restored configs via ConfigStore::write_raw.
+    // 3. Atomically replace each restored file, retaining the pending state on apply errors.
     let mut restored_files = Vec::new();
     let mut preserved_files = Vec::new();
     let mut account_restored = false;
@@ -200,12 +194,20 @@ pub fn restore_from_bytes(
         preserved_files.sort();
     }
 
+    // 4. Commit the restore's choice to replace the prior pending configuration.
+    let had_pending = confirmation
+        .discard()
+        .map_err(|error| RestoreError::ApplyFailed(format!("pending confirmation: {error:#}")))?;
+    if let Some(callback) = on_discard_pending {
+        callback();
+    }
+
     Ok(RestoreReport {
         snapshot_dir,
         restored_files,
         preserved_files,
         account_restored,
-        pending_confirm_discarded,
+        pending_confirm_discarded: had_pending || on_discard_pending.is_some(),
     })
 }
 
@@ -321,5 +323,87 @@ mod tests {
         };
         let err = restore_from_bytes(&store, &zip, opts, ts(), None).unwrap_err();
         assert_eq!(err, RestoreError::MissingAccountConfig);
+    }
+
+    #[test]
+    fn restore_preserves_pending_state_until_all_files_are_written() -> anyhow::Result<()> {
+        use std::{
+            collections::BTreeMap,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::{Duration, SystemTime},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let previous = br#"{"port":8080}"#;
+        store.write_raw("ferrumgate", previous)?;
+        fg_config::confirm::begin(
+            store.dir(),
+            BTreeMap::from([("ferrumgate".to_owned(), Some("{}".to_owned()))]),
+            Duration::from_secs(90),
+            SystemTime::now(),
+        )?;
+        let pending_path = store.dir().join("pending-confirm.state");
+        let pending = fs::read(&pending_path)?;
+        let zip = archive::pack_entries(
+            &[
+                ArchiveEntry {
+                    name: "ferrumgate.json".into(),
+                    data: br#"{"port":9090}"#.to_vec(),
+                },
+                ArchiveEntry {
+                    name: "zz-blocked.json".into(),
+                    data: br#"{}"#.to_vec(),
+                },
+            ],
+            ts(),
+        )?;
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let discarded = {
+            let callbacks = Arc::clone(&callbacks);
+            move || {
+                callbacks.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        let restore = || {
+            restore_from_bytes(
+                &store,
+                &zip,
+                RestoreOptions::default(),
+                ts(),
+                Some(&discarded),
+            )
+        };
+
+        let held = fg_config::confirm::lock_for_restore(store.dir())?;
+        let blocked = restore().unwrap_err();
+        assert!(
+            blocked
+                .to_string()
+                .contains("pending-state transaction busy")
+        );
+        assert!(!store.dir().join("backup-20261129-100000").exists());
+        assert_eq!(
+            store.load_raw("ferrumgate")?.as_deref(),
+            Some(&previous[..])
+        );
+        assert_eq!(fs::read(&pending_path)?, pending);
+        drop(held);
+
+        let obstacle = store.dir().join("zz-blocked.json");
+        fs::create_dir(&obstacle)?;
+        assert!(restore().is_err());
+        assert_eq!(fs::read(&pending_path)?, pending);
+        assert_eq!(callbacks.load(Ordering::SeqCst), 0);
+
+        fs::remove_dir(obstacle)?;
+        let report = restore()?;
+        assert!(report.pending_confirm_discarded);
+        assert!(!pending_path.exists());
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 }

@@ -483,8 +483,15 @@ fn write_state_locked(dir: &Path, state: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn remove_state(dir: &Path) {
-    let _ = fs::remove_file(dir.join(STATE_FILE));
+fn remove_state(dir: &Path) -> Result<bool> {
+    match fs::remove_file(dir.join(STATE_FILE)) {
+        Ok(()) => {
+            sync_directory(dir).context("sync discarded pending state")?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).context("remove discarded pending state"),
+    }
 }
 
 /// Runs at startup before any configuration is loaded. `rollback` set, an
@@ -590,7 +597,32 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
 /// backup or history version, which is an explicit user choice.
 pub fn discard(dir: &Path) {
     if let Ok(Some(_transaction)) = lock_state(dir, true) {
-        remove_state(dir);
+        let _ = remove_state(dir);
+    }
+}
+
+/// Serializes an explicit restore with pending state updates. Keep the guard
+/// during the restore and discard the old state only after the writes succeed.
+pub struct RestoreGuard<'a> {
+    dir: &'a Path,
+    _transaction: File,
+}
+
+/// Acquires the pending-state transaction before creating a restore snapshot.
+/// Checks the file envelope without parsing or allocating its archived content.
+pub fn lock_for_restore(dir: &Path) -> Result<RestoreGuard<'_>> {
+    let transaction = lock_state(dir, true)?.context("missing pending-state transaction")?;
+    open_state(dir).context("inspect pending state before restore")?;
+    Ok(RestoreGuard {
+        dir,
+        _transaction: transaction,
+    })
+}
+
+impl RestoreGuard<'_> {
+    /// Durably removes the previous pending state before releasing the lock.
+    pub fn discard(self) -> Result<bool> {
+        remove_state(self.dir)
     }
 }
 
