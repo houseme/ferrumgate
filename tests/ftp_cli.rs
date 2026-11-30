@@ -221,6 +221,7 @@ async fn directory_ftp_serves_a_shared_user_over_passive_loopback_and_drains() -
 #[tokio::test]
 async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
     const SETTINGS: &str = "/api/ftp/settings";
+    const PREVIEW: &str = "/api/ftp/settings/preview";
 
     let temporary = tempfile::tempdir()?;
     let directory = temporary.path().join("private");
@@ -271,6 +272,13 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
         StatusCode::BAD_REQUEST,
         "unsupported FTPS config cannot be enabled"
     );
+    assert_eq!(
+        http(admin, Method::POST, PREVIEW, Some(&write), Some(&enable))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST,
+        "preview must apply the same FTPS restriction"
+    );
 
     store.save("ftp", &json!({"users": users}))?;
     let original = store.load_raw("ftp")?.context("initial FTP config")?;
@@ -295,7 +303,6 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
     let ftp = reserved.local_addr()?;
     let passive = TcpListener::bind("127.0.0.1:0").await?;
     let passive_port = passive.local_addr()?.port();
-    drop(reserved);
     let update = json!({
         "enable": true,
         "listenIp": "127.0.0.1",
@@ -305,6 +312,48 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
         "idleTimeout": 60,
         "connectionTimeout": 5
     });
+    let before_preview = store.versions("ftp")?.len();
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(read.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            http(admin, Method::POST, PREVIEW, token, Some(&update))
+                .await?
+                .0,
+            expected
+        );
+    }
+    for (input, expected) in [
+        (json!({"listenIp":"192.0.2.1"}), StatusCode::BAD_REQUEST),
+        (json!({"passiveStart":2000}), StatusCode::BAD_REQUEST),
+        (json!({"users":[]}), StatusCode::BAD_REQUEST),
+        (
+            json!({"listenIp":"x".repeat(4096)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        assert_eq!(
+            http(admin, Method::POST, PREVIEW, Some(&write), Some(&input))
+                .await?
+                .0,
+            expected
+        );
+    }
+    let mut preview = update.clone();
+    preview["idleTimeout"] = json!(0);
+    preview["connectionTimeout"] = json!(0);
+    let (status, headers, bytes) =
+        http(admin, Method::POST, PREVIEW, Some(&write), Some(&preview)).await?;
+    assert_eq!(status, StatusCode::OK, "preview of reserved ports");
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    preview["idleTimeout"] = json!(900);
+    preview["connectionTimeout"] = json!(30);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, preview);
+    assert_eq!(store.load_raw("ftp")?.as_deref(), Some(original.as_slice()));
+    assert_eq!(store.versions("ftp")?.len(), before_preview);
+    drop(reserved);
+
     let (status, headers, _) =
         http(admin, Method::PUT, SETTINGS, Some(&write), Some(&update)).await?;
     assert_eq!(status, StatusCode::OK);

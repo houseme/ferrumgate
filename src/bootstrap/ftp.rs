@@ -4,6 +4,7 @@ use anyhow::Result;
 use axum::{
     Json,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
@@ -43,15 +44,28 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             {
                 let state = state.clone();
                 let workers = workers.clone();
-                move || settings_view(state, workers, None)
+                move || settings_view(state, workers, SettingsOperation::Read)
             },
         )
         .route(Method::PUT, SETTINGS_PATH, "Stage FTP listener settings", {
             let state = state.clone();
+            let workers = workers.clone();
             move |ApiJson(update): ApiJson<SettingsUpdate>| {
-                settings_view(state, workers, Some(update))
+                settings_view(state, workers, SettingsOperation::Stage(update))
             }
         })
+        .upload_route(
+            Method::POST,
+            "/api/ftp/settings/preview",
+            "Validate FTP listener settings without applying them",
+            4096,
+            {
+                let state = state.clone();
+                move |ApiJson(update): ApiJson<SettingsUpdate>| {
+                    settings_view(state, workers, SettingsOperation::Preview(update))
+                }
+            },
+        )
         .route(
             Method::GET,
             "/api/ftp/status",
@@ -72,6 +86,24 @@ struct SettingsUpdate {
     connection_timeout: Option<u32>,
 }
 
+enum SettingsOperation {
+    Read,
+    Stage(SettingsUpdate),
+    Preview(SettingsUpdate),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListenerPreview {
+    enable: bool,
+    listen_ip: Option<IpAddr>,
+    port: u16,
+    passive_start: u16,
+    passive_end: u16,
+    idle_timeout: u32,
+    connection_timeout: u32,
+}
+
 #[derive(Serialize)]
 struct SettingsView {
     #[serde(flatten)]
@@ -82,8 +114,8 @@ struct SettingsView {
 async fn settings_view(
     state: Arc<RoutesState>,
     workers: Arc<Semaphore>,
-    update: Option<SettingsUpdate>,
-) -> Result<(HeaderMap, Json<SettingsView>), ApiError> {
+    operation: SettingsOperation,
+) -> Result<Response, ApiError> {
     let permit = workers.try_acquire_owned().map_err(|_| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -104,10 +136,24 @@ async fn settings_view(
             .map_err(|_| read_error())?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "FTP configuration is missing"))?;
         let config = serde_json::from_slice(&raw).map_err(|_| read_error())?;
-        let (config, changed) = if let Some(update) = update {
-            stage_settings(&state, &raw, config, update)?
-        } else {
-            (config, false)
+        let (config, changed) = match operation {
+            SettingsOperation::Read => (config, false),
+            SettingsOperation::Stage(update) => stage_settings(&state, &raw, config, update)?,
+            SettingsOperation::Preview(update) => {
+                let (mut candidate, _) = apply_settings_update(config, update)?;
+                validate_candidate(&state, &candidate)?;
+                validate::normalize_settings(&mut candidate);
+                return Ok(Json(ListenerPreview {
+                    enable: candidate.enable,
+                    listen_ip: candidate.managed_listen_ip(),
+                    port: candidate.port,
+                    passive_start: candidate.passive_start,
+                    passive_end: candidate.passive_end,
+                    idle_timeout: candidate.idle_timeout,
+                    connection_timeout: candidate.connection_timeout,
+                })
+                .into_response());
+            }
         };
         let mut config = validate::mask_settings(&config);
         validate::normalize_settings(&mut config);
@@ -128,7 +174,8 @@ async fn settings_view(
                 config,
                 status: state.runtime.status(),
             }),
-        ))
+        )
+            .into_response())
     })
     .await
     .map_err(|_| {
@@ -142,6 +189,39 @@ async fn settings_view(
 fn stage_settings(
     state: &RoutesState,
     raw: &[u8],
+    config: Settings,
+    update: SettingsUpdate,
+) -> Result<(Settings, bool), ApiError> {
+    let (config, changed) = apply_settings_update(config, update)?;
+    if !changed {
+        return Ok((config, false));
+    }
+    validate_candidate(state, &config)?;
+    let saved = state
+        .store
+        .save_if_unchanged(CONFIG_NAME, Some(raw), &config)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not save FTP configuration",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "FTP configuration changed; read it and retry",
+            )
+        })?;
+    Ok((config, saved.changed))
+}
+
+fn validate_candidate(state: &RoutesState, config: &Settings) -> Result<(), ApiError> {
+    state
+        .validate_staged_settings(config)
+        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid staged FTP settings"))
+}
+
+fn apply_settings_update(
     mut config: Settings,
     update: SettingsUpdate,
 ) -> Result<(Settings, bool), ApiError> {
@@ -193,25 +273,7 @@ fn stage_settings(
     config.passive_end = passive_end;
     config.idle_timeout = idle_timeout;
     config.connection_timeout = connection_timeout;
-    state
-        .validate_staged_settings(&config)
-        .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid staged FTP settings"))?;
-    let saved = state
-        .store
-        .save_if_unchanged(CONFIG_NAME, Some(raw), &config)
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not save FTP configuration",
-            )
-        })?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::CONFLICT,
-                "FTP configuration changed; read it and retry",
-            )
-        })?;
-    Ok((config, saved.changed))
+    Ok((config, true))
 }
 
 #[cfg(test)]
