@@ -476,6 +476,23 @@ impl History {
         self.records.iter().cloned().collect()
     }
 
+    pub(crate) fn snapshot_matching(
+        &self,
+        limit: usize,
+        matches: impl Fn(&DeliveryRecord) -> bool,
+    ) -> Vec<DeliveryRecord> {
+        let mut records: Vec<_> = self
+            .records
+            .iter()
+            .rev()
+            .filter(|record| matches(record))
+            .take(limit)
+            .cloned()
+            .collect();
+        records.reverse();
+        records
+    }
+
     pub fn len(&self) -> usize {
         self.records.len()
     }

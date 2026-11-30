@@ -36,7 +36,7 @@
 //! | PUT | `/api/notify/rules/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
 //! | POST | `/api/notify/rules/{key}/preview` (managed API) | `{"event":string,"level"?:string}` | `{"event","level","matched"}` without delivery |
 //! | GET | `/api/notify/event-types` | — | `[{"name","defaultLevel","titleKey"}]` (fg-core kinds) |
-//! | GET | `/api/notify/history` | — | `[{"at","event","channel","outcome","attempts","error"}]` |
+//! | GET | `/api/notify/history` | optional `event`, `outcome`, `limit` (1–200) | `[{"at","event","channel","outcome","attempts","error"}]` with fixed failure text |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
 //! | DELETE | `/api/notify/pending` | — | `{"ok":true,"cleared":N}` |
 //! | GET | `/api/notify/settings` | — | normalized `Settings` (custom proxy masked) |
@@ -61,8 +61,8 @@ use std::sync::Arc;
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, rejection::PathRejection},
-    http::{Method, StatusCode},
+    extract::{Path, Query, rejection::PathRejection},
+    http::{Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -251,7 +251,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
         .route("/api/notify/event-types", get(event_types_view))
         .route(
             "/api/notify/history",
-            get(move || async move { history_view(history).await }),
+            get(move |uri: Uri| history_view(history, uri)),
         )
         .route(
             "/api/notify/pending",
@@ -450,7 +450,7 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
             Method::GET,
             "/api/notify/history",
             "List recent notification deliveries",
-            move || history_view(history),
+            move |uri: Uri| history_view(history, uri),
         )
         .route(
             Method::GET,
@@ -1338,20 +1338,75 @@ async fn rule_preview(
     .into_response()
 }
 
-/// The bounded recent-deliveries list.
-async fn history_view(state: Arc<RoutesState>) -> Response {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryQuery {
+    event: Option<String>,
+    outcome: Option<String>,
+    limit: Option<usize>,
+}
+
+fn public_history_event(event: &str) -> &str {
+    if event == "notify.test" || fg_core::events::KINDS.iter().any(|kind| kind.name == event) {
+        event
+    } else {
+        "unknown"
+    }
+}
+
+fn public_history_channel(key: &str) -> &str {
+    if !matches!(key, "" | "." | ".." | "batch-delete")
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        key
+    } else {
+        "unknown"
+    }
+}
+
+/// Returns the latest matching records in their original order.
+async fn history_view(state: Arc<RoutesState>, uri: Uri) -> Response {
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid notification history query",
+        )
+        .into_response()
+    };
+    if uri.query().is_some_and(|query| query.len() > 256) {
+        return invalid();
+    }
+    let Ok(Query(query)) = Query::<HistoryQuery>::try_from_uri(&uri) else {
+        return invalid();
+    };
+    let event = query.event.as_deref();
+    let outcome = query.outcome.as_deref();
+    let limit = query.limit.unwrap_or(limits::DELIVERIES_MAX);
+    if event.is_some_and(|event| public_history_event(event) != event)
+        || outcome.is_some_and(|outcome| !matches!(outcome, "sent" | "pending" | "dropped"))
+        || !(1..=limits::DELIVERIES_MAX).contains(&limit)
+    {
+        return invalid();
+    }
+
     let records: Vec<serde_json::Value> = state
         .dispatcher
-        .history()
+        .history_matching(limit, |record| {
+            event.is_none_or(|event| event == public_history_event(&record.event))
+                && outcome.is_none_or(|outcome| outcome == record.outcome.as_str())
+        })
         .into_iter()
         .map(|record| {
             json!({
                 "at": rfc3339(record.at),
-                "event": record.event,
-                "channel": record.channel,
+                "event": public_history_event(&record.event),
+                "channel": public_history_channel(&record.channel),
                 "outcome": record.outcome.as_str(),
                 "attempts": record.attempts,
-                "error": record.error,
+                "error": record.error.as_ref().map(|_| "notification delivery failed"),
             })
         })
         .collect();
@@ -1733,6 +1788,121 @@ mod tests {
         addr: std::net::SocketAddr,
         persists: Arc<AtomicUsize>,
         dispatcher: Arc<Dispatcher>,
+    }
+
+    #[tokio::test]
+    async fn managed_history_limits_matching_metadata_without_disclosing_details()
+    -> anyhow::Result<()> {
+        use std::time::SystemTime;
+
+        use fg_admin::Principal;
+
+        const PATH: &str = "/api/notify/history";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let module = crate::Module::new(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?;
+        for (attempts, event, channel, outcome, error) in [
+            (1, "auth.failed", "first", crate::Outcome::Sent, None),
+            (
+                2,
+                "auth.failed",
+                "ops.eu",
+                crate::Outcome::Dropped(2),
+                Some("provider fixture-secret"),
+            ),
+            (3, "backup.done", "second", crate::Outcome::Sent, None),
+            (4, "auth.failed", "third", crate::Outcome::Dropped(4), None),
+            (
+                5,
+                "fixture-secret",
+                "https://fixture-secret",
+                crate::Outcome::Pending,
+                None,
+            ),
+        ] {
+            module
+                .dispatcher
+                .lock()
+                .history
+                .push(crate::DeliveryRecord {
+                    at: SystemTime::UNIX_EPOCH,
+                    event: event.into(),
+                    channel: channel.into(),
+                    outcome,
+                    attempts,
+                    error: error.map(str::to_owned),
+                });
+        }
+        let before = module.dispatcher.history();
+        let router = module
+            .mount_admin(ApiRouter::new(|headers| {
+                let scope = match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => "notify:read",
+                    "other" => "status:read",
+                    _ => return None,
+                };
+                Some(Principal::Token {
+                    scopes: vec![scope.into()],
+                })
+            }))
+            .finish()
+            .router;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+
+        for (identity, expected) in [
+            ("", StatusCode::UNAUTHORIZED),
+            ("other", StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                send_request(addr, "GET", PATH, identity, None).await.0,
+                expected
+            );
+        }
+        let (status, all) = send_request(addr, "GET", PATH, "reader", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(all.as_array().expect("history array").len(), 5);
+        assert_eq!(all[1]["error"], "notification delivery failed");
+        assert_eq!(all[1]["channel"], "ops.eu");
+        assert_eq!(all[4]["event"], "unknown");
+        assert_eq!(all[4]["channel"], "unknown");
+        assert!(!all.to_string().contains("fixture-secret"));
+
+        for (query, expected) in [
+            ("event=auth.failed&outcome=dropped", json!([all[1], all[3]])),
+            ("event=auth.failed&outcome=dropped&limit=1", json!([all[3]])),
+            ("event=unknown&outcome=pending", json!([all[4]])),
+            ("limit=2", json!([all[3], all[4]])),
+        ] {
+            let path = format!("{PATH}?{query}");
+            assert_eq!(
+                send_request(addr, "GET", &path, "reader", None).await,
+                (StatusCode::OK, expected)
+            );
+        }
+        for query in [
+            "event=fixture-secret",
+            "outcome=failed",
+            "limit=0",
+            "limit=201",
+            "limit=1&limit=2",
+            "other=1",
+            &format!("event={}", "x".repeat(256)),
+        ] {
+            let path = format!("{PATH}?{query}");
+            let (status, body) = send_request(addr, "GET", &path, "reader", None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(body, json!({"error":"invalid notification history query"}));
+        }
+        assert_eq!(module.dispatcher.history(), before);
+        assert!(store.load_raw(crate::CONFIG_NAME)?.is_none());
+        server.abort();
+        Ok(())
     }
 
     async fn harness() -> Harness {

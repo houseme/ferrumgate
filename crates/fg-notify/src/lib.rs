@@ -614,6 +614,14 @@ impl Dispatcher {
         self.lock().history.snapshot()
     }
 
+    pub(crate) fn history_matching(
+        &self,
+        limit: usize,
+        matches: impl Fn(&DeliveryRecord) -> bool,
+    ) -> Vec<DeliveryRecord> {
+        self.lock().history.snapshot_matching(limit, matches)
+    }
+
     /// A JSON view of the pending queue (message bodies stay in the
     /// 0600 file; the API shows titles only).
     pub fn pending_view(&self) -> serde_json::Value {
