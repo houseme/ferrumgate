@@ -56,6 +56,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/tokens", "get"),
         ("/api/history", "get"),
         ("/api/history/versions", "get"),
+        ("/api/history/compare", "get"),
         ("/api/system/settings", "put"),
         ("/api/system/restart", "post"),
         ("/api/system/confirm", "get"),

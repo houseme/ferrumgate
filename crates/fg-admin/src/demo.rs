@@ -115,6 +115,7 @@ mod tests {
             "/api/system/diagnostics",
             "/api/history",
             "/api/history/versions",
+            "/api/history/compare",
             "/api/backup/local/2026.zip",
             "/api/system/update",
             "/api/webterminal/ws",
