@@ -679,6 +679,95 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
         StatusCode::OK
     );
 
+    let password_path = "/api/fileusers/SHARED/password";
+    let new_password = "Fixture-WebDAV-rotated-123!";
+    let rotation = json!({"password":new_password});
+    let before_rotation = store.load_raw("fileusers")?.context("shared users")?;
+    for (credential, denied) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(bearer.as_str()), StatusCode::FORBIDDEN),
+        (Some(writer.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::PUT,
+                password_path,
+                credential,
+                Some(&rotation)
+            )
+            .await?
+            .0,
+            denied,
+        );
+    }
+    for invalid in [
+        json!({"password":"********"}),
+        json!({"password":"é".repeat(37)}),
+        json!({"password":new_password,"root":"/"}),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::PUT,
+                password_path,
+                Some(&fileuser_writer),
+                Some(&invalid)
+            )
+            .await?
+            .0,
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(before_rotation.as_slice())
+    );
+    let (status, headers, body) = request(
+        admin,
+        Method::PUT,
+        password_path,
+        Some(&fileuser_writer),
+        Some(&rotation),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    let mut staged: Value = serde_json::from_slice(
+        &store
+            .load_raw("fileusers")?
+            .context("rotated shared users")?,
+    )?;
+    let staged_hash = staged["users"][0]["password"]
+        .as_str()
+        .context("staged hash")?;
+    assert!(bcrypt::verify(new_password, staged_hash)?);
+    assert!(!bcrypt::verify(password, staged_hash)?);
+    staged["users"][0]["password"] = expected["users"][0]["password"].clone();
+    assert_eq!(staged, expected);
+    let history = store.versions("fileusers")?;
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().any(|version| {
+        store
+            .read_version("fileusers", &version.id)
+            .is_ok_and(|bytes| bytes == before_rotation)
+    }));
+
+    // The live store keeps its previous snapshot until the next startup.
+    let new_credentials = "Basic c2hhcmVkOkZpeHR1cmUtV2ViREFWLXJvdGF0ZWQtMTIzIQ==";
+    assert_eq!(
+        call(dav, Method::GET, "/visible.txt", Some(new_credentials))
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        call(dav, Method::GET, "/visible.txt", Some(credentials))
+            .await?
+            .0,
+        StatusCode::OK,
+    );
     stop(&mut fgate).await?;
     assert!(TcpStream::connect(dav).await.is_err());
     drop(reserved_next);
@@ -693,7 +782,13 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
         call(next, Method::GET, "/visible.txt", Some(credentials))
             .await?
             .0,
-        StatusCode::OK
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(next, Method::GET, "/visible.txt", Some(new_credentials))
+            .await?
+            .0,
+        StatusCode::OK,
     );
     stop(&mut restarted).await?;
     Ok(())

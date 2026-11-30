@@ -18,7 +18,10 @@ use fg_net::openports::OpenPorts;
 use rustls::server::ResolvesServerCert;
 use tokio::sync::{RwLock, watch};
 
-pub use fg_files::{FileUsersStore, users::StageRemarkError};
+pub use fg_files::{
+    FileUsersStore,
+    users::{StagePasswordError, StageRemarkError},
+};
 pub use model::{LocalUser, RuntimeTimeouts, Settings, limits};
 pub use routes::{PersistFn, RoutesState, mount, mount_fileusers};
 pub use runtime::{RuntimeSnapshot, RuntimeStatus, WebDavRuntime};

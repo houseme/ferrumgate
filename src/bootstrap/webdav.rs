@@ -11,7 +11,7 @@ use fg_config::ConfigStore;
 use fg_core::events::EventBus;
 use fg_webdav::{
     CONFIG_NAME, FileUsersStore, LocalUser, Module, RoutesState, RuntimeStatus, Settings,
-    StageRemarkError, routes,
+    StagePasswordError, StageRemarkError, routes,
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tokio::sync::Semaphore;
@@ -130,6 +130,8 @@ fn mount_fileusers(
     hide_paths: bool,
 ) -> ApiRouter {
     let view = users.clone();
+    let remarks = users.clone();
+    let remark_workers = workers.clone();
     router
         .route(
             Method::GET,
@@ -148,24 +150,12 @@ fn mount_fileusers(
             "/api/fileusers/{name}/remark",
             "Stage a shared file user remark",
             move |Path(name): Path<String>, ApiJson(update): ApiJson<RemarkUpdate>| async move {
-                let permit = workers.try_acquire_owned().map_err(|_| {
-                    ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "WebDAV configuration workers are busy",
-                    )
-                })?;
-                let (remark, changed) = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    users.stage_remark(&name, &update.remark)
+                let (remark, changed) = edit_fileuser(remark_workers, move || {
+                    remarks
+                        .stage_remark(&name, &update.remark)
+                        .map_err(remark_error)
                 })
-                .await
-                .map_err(|_| {
-                    ApiError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "shared file user update failed",
-                    )
-                })?
-                .map_err(remark_error)?;
+                .await?;
                 let mut headers = HeaderMap::new();
                 if changed {
                     headers.insert(
@@ -176,12 +166,83 @@ fn mount_fileusers(
                 Ok::<_, ApiError>((headers, Json(serde_json::json!({ "remark": remark }))))
             },
         )
+        .route(
+            Method::PUT,
+            "/api/fileusers/{name}/password",
+            "Stage a password for a shared file user with a bcrypt password",
+            move |Path(name): Path<String>, ApiJson(update): ApiJson<PasswordUpdate>| async move {
+                edit_fileuser(workers, move || {
+                    users
+                        .stage_password(&name, &update.password)
+                        .map_err(password_error)
+                })
+                .await?;
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "x-ferrumgate-activation",
+                    HeaderValue::from_static("restart"),
+                );
+                Ok::<_, ApiError>((headers, Json(serde_json::json!({ "ok": true }))))
+            },
+        )
+}
+
+async fn edit_fileuser<T: Send + 'static>(
+    workers: Arc<Semaphore>,
+    edit: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let permit = workers.try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WebDAV configuration workers are busy",
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        edit()
+    })
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "shared file user update failed",
+        )
+    })?
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemarkUpdate {
     remark: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordUpdate {
+    password: String,
+}
+
+fn password_error(error: StagePasswordError) -> ApiError {
+    match error {
+        StagePasswordError::InvalidPassword => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid shared file user password")
+        }
+        StagePasswordError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "shared file user not found")
+        }
+        StagePasswordError::UnsupportedPasswordScheme => ApiError::new(
+            StatusCode::CONFLICT,
+            "only users with an existing bcrypt password can use this rotation endpoint",
+        ),
+        StagePasswordError::Conflict => ApiError::new(
+            StatusCode::CONFLICT,
+            "shared file user configuration changed; read it and retry",
+        ),
+        StagePasswordError::Unavailable => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared file user configuration unavailable",
+        ),
+    }
 }
 
 fn remark_error(error: StageRemarkError) -> ApiError {

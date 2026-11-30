@@ -166,6 +166,15 @@ pub enum StageRemarkError {
     Unavailable,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum StagePasswordError {
+    InvalidPassword,
+    NotFound,
+    UnsupportedPasswordScheme,
+    Conflict,
+    Unavailable,
+}
+
 impl fmt::Display for SaveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -757,6 +766,45 @@ impl FileUsersStore {
         Ok((remark.to_owned(), saved.changed))
     }
 
+    /// Stages a password for an existing bcrypt account. Plaintext accounts
+    /// stay unchanged because SMB may use them to derive its NT hashes.
+    pub fn stage_password(&self, name: &str, password: &str) -> Result<(), StagePasswordError> {
+        // bcrypt truncates long inputs, so reject them before hashing.
+        if password.len() > 72
+            || password.chars().count() < SELF_SERVICE_MIN_LEN
+            || password == PASSWORD_MASK
+            || password.chars().any(char::is_control)
+        {
+            return Err(StagePasswordError::InvalidPassword);
+        }
+        let raw = self
+            .store
+            .load_raw(CONFIG_NAME)
+            .map_err(|_| StagePasswordError::Unavailable)?
+            .ok_or(StagePasswordError::NotFound)?;
+        let mut config: FileUsers =
+            serde_json::from_slice(&raw).map_err(|_| StagePasswordError::Unavailable)?;
+        if !validate_users(&config.users, false).is_empty() {
+            return Err(StagePasswordError::Unavailable);
+        }
+        let name = name.to_lowercase();
+        let user = config
+            .users
+            .iter_mut()
+            .find(|user| user.name.to_lowercase() == name)
+            .ok_or(StagePasswordError::NotFound)?;
+        if !is_bcrypt_hash(&user.password) {
+            return Err(StagePasswordError::UnsupportedPasswordScheme);
+        }
+        user.password = hash_password(password, self.bcrypt_cost)
+            .map_err(|_| StagePasswordError::Unavailable)?;
+        self.store
+            .save_if_unchanged(CONFIG_NAME, Some(&raw), &config)
+            .map_err(|_| StagePasswordError::Unavailable)?
+            .ok_or(StagePasswordError::Conflict)?;
+        Ok(())
+    }
+
     /// Returns the masked view for `GET /api/fileusers`.
     pub fn view(&self) -> FileUsersView {
         let state = self.state.read().expect("fileusers state poisoned");
@@ -1217,6 +1265,67 @@ mod tests {
             store.check("alice", "wrong").unwrap_err(),
             AuthError::InvalidCredentials
         );
+    }
+
+    #[test]
+    fn shared_password_rotation_keeps_plaintext_accounts_and_active_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = test_store(&temp.path().join("config"));
+        let share = temp.path().join("share");
+        let mut expected = FileUsers {
+            users: vec![
+                sample_user(
+                    "Alice",
+                    &hash_password("previous-secret", 4).unwrap(),
+                    &share,
+                ),
+                sample_user("Bob", "legacy-smb-secret", &share),
+            ],
+            self_service_password: true,
+        };
+        expected.users[0].remark = "keep this metadata".to_owned();
+        cfg.save(CONFIG_NAME, &expected).unwrap();
+        let active = FileUsersStore::load_with_options(
+            cfg.clone(),
+            Arc::new(Throttle::new()),
+            Arc::new(FailureReporter::default()),
+            4,
+            Arc::new(SystemTime::now),
+        )
+        .unwrap();
+        let before = cfg.load_raw(CONFIG_NAME).unwrap().unwrap();
+        assert_eq!(
+            active.stage_password("BOB", "replacement-secret"),
+            Err(StagePasswordError::UnsupportedPasswordScheme),
+        );
+        for rejected in ["********".to_owned(), "é".repeat(37)] {
+            assert_eq!(
+                active.stage_password("ALICE", &rejected),
+                Err(StagePasswordError::InvalidPassword),
+            );
+        }
+        assert_eq!(cfg.load_raw(CONFIG_NAME).unwrap(), Some(before));
+
+        active
+            .stage_password("ALICE", "replacement-secret")
+            .unwrap();
+        assert_eq!(active.snapshot(), expected);
+        let Loaded::Found(mut staged) = cfg.load::<FileUsers>(CONFIG_NAME).unwrap() else {
+            panic!("missing staged shared users");
+        };
+        assert!(is_bcrypt_hash(&staged.users[0].password));
+        assert!(verify_password(
+            "replacement-secret",
+            &staged.users[0].password
+        ));
+        assert!(!verify_password(
+            "previous-secret",
+            &staged.users[0].password
+        ));
+        staged.users[0]
+            .password
+            .clone_from(&expected.users[0].password);
+        assert_eq!(staged, expected);
     }
 
     #[test]
