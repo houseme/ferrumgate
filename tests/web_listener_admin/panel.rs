@@ -23,6 +23,94 @@ async fn reload_panel(
 }
 
 #[tokio::test]
+async fn panel_preview_only_renders_an_unsaved_plain_draft() -> Result<()> {
+    const PREVIEW: &str = "/api/webservice/panels-preview";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    store.save(
+        "webservice",
+        &json!({
+            "settings":{"enable":true},
+            "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1","port":port,
+                          "sites":[{"key":"fixture","domains":["preview.test"],"siteType":"text",
+                                    "textBody":"panel preview fixture"}]}],
+            "panels":[{"key":"saved","name":"Saved", "links":[
+                {"name":"Private","url":"https://private.invalid/","authOnly":true}
+            ]}],
+        }),
+    )?;
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    let before = store.load_raw("webservice")?;
+    let history_len = store.versions("webservice")?.len();
+    let draft = json!({
+        "name":"Draft <script>&",
+        "links":[{"name":"<b>Open</b>","url":"https://draft.invalid/docs"}],
+    });
+
+    for (auth, body, expected) in [
+        (None, draft.clone(), StatusCode::UNAUTHORIZED),
+        (Some(read.as_str()), draft.clone(), StatusCode::FORBIDDEN),
+        (
+            Some(write.as_str()),
+            json!({"name":" "}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","customCss":"p {}"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","links":[{"name":"Link","url":"https://draft.invalid/","authOnly":true}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"Draft","links":[{"name":"Link","url":"https://draft.invalid/?token=fixture"}]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(write.as_str()),
+            json!({"name":"x".repeat(128 * 1024)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut admin = http_client(connect(address).await?).await?;
+        let (status, activation, _) = api(&mut admin, Method::POST, PREVIEW, auth, body).await?;
+        assert_eq!(status, expected);
+        assert!(!activation);
+    }
+
+    let mut admin = http_client(connect(address).await?).await?;
+    let (status, activation, response) =
+        api(&mut admin, Method::POST, PREVIEW, Some(&write), draft).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activation);
+    let html = response["html"]
+        .as_str()
+        .context("panel preview document")?;
+    assert!(html.contains(concat!(
+        "<head>\n<meta http-equiv=\"Content-Security-Policy\" content=\"",
+        "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+    )));
+    assert!(html.contains("<title>Draft &lt;script&gt;&amp;</title>"));
+    assert!(html.contains("&lt;b&gt;Open&lt;/b&gt;"));
+    assert!(html.contains("href=\"https://draft.invalid/docs\""));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("private.invalid"));
+    assert_eq!(store.load_raw("webservice")?, before);
+    assert_eq!(store.versions("webservice")?.len(), history_len);
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn panel_inventory_hides_destinations_and_activation_preserves_references() -> Result<()> {
     const PANELS: &str = "/api/webservice/panels";
     const ICONS: &str = "/api/webservice/panels/icons";

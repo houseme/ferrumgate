@@ -48,6 +48,7 @@
 | GET | `/api/webservice/panels` | List navigation panel metadata | webservice:read |
 | POST | `/api/webservice/panels` | Create a disabled navigation panel with plain links | webservice:write |
 | GET | `/api/webservice/panels/icons` | List built-in navigation panel icons | webservice:read |
+| POST | `/api/webservice/panels-preview` | Preview a navigation panel with plain links without saving | webservice:write |
 | PUT | `/api/webservice/panels-order` | Reorder navigation panels | webservice:write |
 | PUT | `/api/webservice/panels/{key}` | Update a navigation panel name or remark | webservice:write |
 | PUT | `/api/webservice/panels/{key}/links` | Replace plain links on a disabled navigation panel | webservice:write |

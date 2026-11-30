@@ -7,23 +7,29 @@ use axum::{
     Json,
     extract::Path,
     http::{Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter};
 use fg_gateway::web::{
     FileConfig,
+    identity::Visitor,
     panel::{
         BUILTIN_ICONS, Panel, PanelLink, is_valid_key,
         limits::{MAX_LINKS_PER_PANEL, MAX_PANELS, MAX_URL_BYTES},
-        normalize_panel, validate_panel, validate_panels,
+        normalize_panel,
+        render::{RenderCtx, render_html},
+        validate_panel, validate_panels,
     },
     routes::{Change, Enable, Failure, Keys},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{ConfigChange, WebAdmin, change_config, edit_config, read_config};
+use super::{ConfigChange, WebAdmin, busy, change_config, edit_config, internal, read_config};
 
 const PANELS: &str = "/api/webservice/panels";
+const PANEL_PREVIEW_LIMIT: u64 = 128 * 1024;
+const PANEL_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n";
 
 /// Inventory deliberately contains only panel metadata. In particular, a
 /// reader must not get LAN destinations, hidden links or auth-only links.
@@ -74,6 +80,19 @@ struct PanelLinks {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct PanelPreview {
+    name: String,
+    #[serde(default)]
+    links: Vec<PlainLink>,
+}
+
+#[derive(Serialize)]
+struct PanelPreviewDocument {
+    html: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PanelMetadata {
     name: Option<String>,
     remark: Option<String>,
@@ -84,6 +103,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let create = state.clone();
     let metadata = state.clone();
     let links = state.clone();
+    let preview = state.clone();
     let order = state.clone();
     router
         .route(
@@ -109,6 +129,13 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
             "/api/webservice/panels/icons",
             "List built-in navigation panel icons",
             || async { Json(BUILTIN_ICONS) },
+        )
+        .upload_route(
+            Method::POST,
+            "/api/webservice/panels-preview",
+            "Preview a navigation panel with plain links without saving",
+            PANEL_PREVIEW_LIMIT,
+            move |ApiJson(request): ApiJson<PanelPreview>| preview_panel(preview, request),
         )
         .route(
             Method::PUT,
@@ -144,6 +171,40 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
                 change_config(state, move |file| set_enabled(file, &key, enable))
             },
         )
+}
+
+async fn preview_panel(state: Arc<WebAdmin>, request: PanelPreview) -> Response {
+    let Ok(permit) = state.workers.clone().try_acquire_owned() else {
+        return busy().into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let panel = normalize_panel(Panel {
+            name: request.name,
+            links: plain_links(request.links)?,
+            ..Panel::default()
+        });
+        let problems = validate_panel(&panel);
+        if !problems.is_empty() {
+            return Err(Failure::Problems(problems));
+        }
+        let visitor = Visitor::default();
+        let mut html = render_html(&RenderCtx::simple(&panel, false, false, &visitor, "en"));
+        // The policy must travel with the HTML when it is inserted into srcdoc.
+        let head = "<head>\n";
+        let start = html.find(head).ok_or(Failure::Api(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "panel preview rendering failed",
+        ))?;
+        html.insert_str(start + head.len(), PANEL_PREVIEW_POLICY);
+        Ok(Json(PanelPreviewDocument { html }))
+    })
+    .await
+    {
+        Ok(Ok(document)) => document.into_response(),
+        Ok(Err(error)) => error.into(),
+        Err(_) => internal().into_response(),
+    }
 }
 
 fn create_panel(
