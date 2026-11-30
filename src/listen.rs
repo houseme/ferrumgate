@@ -49,6 +49,9 @@ pub async fn serve_tcp(
     options: ServeOptions,
     mut drain: watch::Receiver<bool>,
 ) -> Result<()> {
+    let listening_address = listener
+        .local_addr()
+        .context("management listener address")?;
     let slots = HoldSlots::new();
     let mut builder = Builder::new(TokioExecutor::new());
     // CONNECT protocol, so HTTP/2 WebSockets keep working (parity with
@@ -67,7 +70,7 @@ pub async fn serve_tcp(
             _ = drain.wait_for(|&draining| draining) => break,
             accepted = listener.accept() => {
                 let (stream, peer) = accepted.context("accept management connection")?;
-                let accepted_at = TcpAcceptedAt::now();
+                let accepted_at = TcpAcceptedAt::now(listening_address);
                 // Reap finished tasks so the vectors stay bounded.
                 connections.retain(|handle| !handle.is_finished());
                 holds.retain(|handle| !handle.is_finished());

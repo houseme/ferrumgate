@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, fs::DirBuilder, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
-    Json,
-    http::{Method, StatusCode},
+    Extension, Json,
+    http::{HeaderMap, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use fg_auth::{AccountManager, MAX_SESSION_HOURS, third_login::ThirdLoginConfig};
@@ -19,8 +19,11 @@ use url::Url;
 
 use crate::{
     ApiError, ApiRouter, RouteModels, SECRET_MASK,
-    http::{JsonBody, invalid_json, run_blocking},
+    access::listener::TcpAcceptedAt,
+    confirm::{CONFIRM_HEADER, forwarded_request, writable_session},
+    http::{JsonBody, confirmation_origin_matches, invalid_json, run_blocking},
     item_json, keep_secret,
+    login::{COOKIE_NAME, cookie},
 };
 
 const FILE: &str = "ferrumgate";
@@ -162,7 +165,13 @@ impl SettingsState {
         }
     }
 
-    fn save(&self, mut next: Settings, session_hours: u64, accounts: &AccountManager) -> Response {
+    fn save(
+        &self,
+        mut next: Settings,
+        session_hours: u64,
+        accounts: &AccountManager,
+        guarded: bool,
+    ) -> Response {
         if session_hours > MAX_SESSION_HOURS && session_hours != accounts.session_hours() {
             return ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -210,6 +219,28 @@ impl SettingsState {
             )
             .into_response();
         }
+        let guarded_timeout = if guarded {
+            let mut comparable = old.as_ref().clone();
+            comparable
+                .disabled_modules
+                .clone_from(&next.disabled_modules);
+            if comparable != next
+                || (session_hours != 0 && session_hours != accounts.session_hours())
+            {
+                return ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "save confirmation only supports changes to disabledModules",
+                )
+                .into_response();
+            }
+            let Some(timeout) = old.confirm_timeout() else {
+                return ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled")
+                    .into_response();
+            };
+            Some(timeout)
+        } else {
+            None
+        };
         if !next.disable_log_persist
             && !next.log_dir.is_empty()
             && (next.log_dir != old.log_dir || old.disable_log_persist)
@@ -227,7 +258,32 @@ impl SettingsState {
                 return ApiError::internal().into_response();
             };
             bytes.push(b'\n');
-            let saved = self.store.write_raw(FILE, &bytes);
+            let saved = if let Some(timeout) = guarded_timeout {
+                let Ok(expected) = self.store.load_raw(FILE) else {
+                    return ApiError::internal().into_response();
+                };
+                let mut persisted: Settings = match expected.as_deref() {
+                    Some(raw) => match serde_json::from_slice(raw) {
+                        Ok(value) => value,
+                        Err(_) => return settings_conflict(),
+                    },
+                    None => Settings::default(),
+                };
+                persisted.normalize();
+                if persisted != *old {
+                    return settings_conflict();
+                }
+                match self
+                    .store
+                    .save_settings_wait_restart(expected.as_deref(), &bytes, timeout)
+                {
+                    Ok(Some(saved)) => Ok(saved),
+                    Ok(None) => return settings_conflict(),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.store.write_raw(FILE, &bytes)
+            };
             let next = Arc::new(next);
             // A directory sync error can occur after the new file becomes visible.
             if saved.is_ok() || self.store.load_raw(FILE).ok().flatten().as_deref() == Some(&bytes)
@@ -259,6 +315,14 @@ impl SettingsState {
         }
         Json(self.view(&next, accounts)).into_response()
     }
+}
+
+fn settings_conflict() -> Response {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "settings changed or confirmation is already pending",
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -301,7 +365,11 @@ impl ApiRouter {
                 .request::<Settings>()
                 .ignored_request_fields(VIEW_ONLY)
                 .response::<SettingsView>(),
-            move |JsonBody(bytes): JsonBody| async move {
+            move |accepted: Option<Extension<TcpAcceptedAt>>,
+                  source: Option<Extension<fg_net::ClientAddr>>,
+                  uri: Uri,
+                  headers: HeaderMap,
+                  JsonBody(bytes): JsonBody| async move {
                 let writer = put.writer.clone();
                 run_blocking(
                     &writer,
@@ -310,13 +378,45 @@ impl ApiRouter {
                         "global settings writes are busy",
                     ),
                     move || {
+                        let mut flags = headers.get_all(CONFIRM_HEADER).iter();
+                        let guarded = match (flags.next(), flags.next()) {
+                            (None, None) => false,
+                            (Some(flag), None) if flag == "0" => false,
+                            (Some(flag), None) if flag == "1" => true,
+                            _ => {
+                                return ApiError::new(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid save confirmation header",
+                                )
+                                .into_response();
+                            }
+                        };
+                        if guarded
+                            && (put.origin.is_some()
+                                || !accepted.is_some_and(|Extension(accepted)| {
+                                    confirmation_origin_matches(&headers, &uri, accepted.listener())
+                                })
+                                || forwarded_request(
+                                    &headers,
+                                    source.map(|Extension(source)| source),
+                                )
+                                || headers.contains_key(header::AUTHORIZATION)
+                                || !cookie(&headers, COOKIE_NAME)
+                                    .is_some_and(|session| writable_session(&accounts, session)))
+                        {
+                            return ApiError::new(
+                                StatusCode::FORBIDDEN,
+                                "direct administrator session required for save confirmation",
+                            )
+                            .into_response();
+                        }
                         let Ok(input) = item_json::decode(&bytes, VIEW_ONLY) else {
                             return invalid_json().into_response();
                         };
                         let Ok(session) = serde_json::from_slice::<SessionUpdate>(&bytes) else {
                             return invalid_json().into_response();
                         };
-                        put.save(input, session.session_hours, &accounts)
+                        put.save(input, session.session_hours, &accounts, guarded)
                     },
                 )
                 .await

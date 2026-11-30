@@ -121,18 +121,8 @@ pub(super) fn mount(
                         "fresh management TCP connection required",
                     )
                 })?;
-            let forwarded = [
-                "forwarded",
-                "x-forwarded-for",
-                "x-forwarded-host",
-                "x-forwarded-port",
-                "x-forwarded-prefix",
-                "x-forwarded-proto",
-                "x-real-ip",
-            ];
             if external_admin_origin
-                || source.is_some_and(|Extension(source)| source.verified)
-                || forwarded.iter().any(|name| headers.contains_key(*name))
+                || forwarded_request(&headers, source.map(|Extension(source)| source))
                 || !confirmation_origin_matches(&headers, &uri, listener)
             {
                 return Err(ApiError::new(
@@ -221,7 +211,22 @@ fn inactive_view() -> ConfirmView {
     }
 }
 
-fn writable_session(accounts: &AccountManager, session: &str) -> bool {
+pub(super) fn forwarded_request(headers: &HeaderMap, source: Option<fg_net::ClientAddr>) -> bool {
+    source.is_some_and(|source| source.verified)
+        || [
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-port",
+            "x-forwarded-prefix",
+            "x-forwarded-proto",
+            "x-real-ip",
+        ]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+pub(super) fn writable_session(accounts: &AccountManager, session: &str) -> bool {
     accounts.identify(session).is_some_and(|identity| {
         identity.role == Role::Admin && identity.password_issue().is_empty()
     })

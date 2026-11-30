@@ -302,7 +302,9 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         token::{TokenInput, TokenManager},
     };
     use futures_util::{SinkExt, StreamExt};
-    use hyper::{StatusCode, header};
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, StatusCode, body::Bytes, client::conn::http1, header};
+    use hyper_util::rt::TokioIo;
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::{TcpStream, UnixStream},
@@ -522,6 +524,166 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         Ok::<_, anyhow::Error>(())
     })
     .await??;
+
+    let put = |address: SocketAddr,
+               cookie: &str,
+               bearer: Option<&str>,
+               guard: bool,
+               body: serde_json::Value| {
+        let mut request = Request::put("/api/system/settings")
+            .header(header::HOST, address.to_string())
+            .header(header::ORIGIN, format!("http://{address}"))
+            .header(header::COOKIE, cookie)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header(header::AUTHORIZATION, bearer);
+        }
+        if guard {
+            request = request.header("x-gately-confirm", "1");
+        }
+        let request = request.body(Full::new(Bytes::from(body.to_string())));
+        async move {
+            let (mut sender, connection) =
+                http1::handshake(TokioIo::new(TcpStream::connect(address).await?)).await?;
+            tokio::spawn(connection);
+            let response = timeout(DEADLINE, sender.send_request(request?)).await??;
+            let status = response.status();
+            let body = response.into_body().collect().await?.to_bytes();
+            Ok::<_, anyhow::Error>((status, serde_json::from_slice::<serde_json::Value>(&body)?))
+        }
+    };
+    let proposal = json!({"language":"en","disabledModules":["ddns"]});
+    let originals = std::fs::read(directory.path().join("ferrumgate.json"))?;
+    for (cookie, bearer, body, expected) in [
+        (
+            readonly_cookie.as_str(),
+            None,
+            proposal.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            admin_cookie.as_str(),
+            Some(session_bearer.as_str()),
+            proposal.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            admin_cookie.as_str(),
+            None,
+            json!({"language":"zh","disabledModules":["ddns"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            admin_cookie.as_str(),
+            None,
+            json!({"language":"en"}),
+            StatusCode::OK,
+        ),
+    ] {
+        assert_eq!(put(address, cookie, bearer, true, body).await?.0, expected);
+        assert!(fg_config::confirm::read_state(directory.path()).is_none());
+        assert_eq!(
+            std::fs::read(directory.path().join("ferrumgate.json"))?,
+            originals
+        );
+    }
+    let (status, response) = put(address, &admin_cookie, None, true, proposal).await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["restartRequired"], true);
+    let guarded = fg_config::confirm::read_state(directory.path()).context("guarded state")?;
+    assert!(guarded.wait_restart);
+    assert_eq!(
+        guarded.files["ferrumgate"].as_deref().map(str::as_bytes),
+        Some(originals.as_slice())
+    );
+    assert_eq!(
+        put(
+            address,
+            &admin_cookie,
+            None,
+            true,
+            json!({"language":"en","disabledModules":["ddns","nettools"]})
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fg_config::confirm::read_state(directory.path()),
+        Some(guarded)
+    );
+
     child.kill().await?;
+    let mut restarted = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(directory.path())
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
+        .env("FERRUMGATE_LOG_LEVEL", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut log = BufReader::new(
+        restarted
+            .stderr
+            .take()
+            .context("restarted management log")?,
+    )
+    .lines();
+    let next_address = timeout(DEADLINE, async {
+        while let Some(line) = log.next_line().await? {
+            if line.contains("management ready") {
+                return Ok::<_, anyhow::Error>(
+                    line.split_whitespace()
+                        .find_map(|word| word.strip_prefix("listen="))
+                        .context("restarted management endpoint")?
+                        .parse::<SocketAddr>()?,
+                );
+            }
+        }
+        anyhow::bail!("restarted management did not listen")
+    })
+    .await??;
+    let resumed = fg_config::confirm::read_state(directory.path()).context("resumed state")?;
+    assert!(!resumed.wait_restart);
+    let mut fresh =
+        format!("ws://{next_address}/api/system/confirm/connect").into_client_request()?;
+    fresh
+        .headers_mut()
+        .insert(header::ORIGIN, format!("http://{next_address}").parse()?);
+    fresh
+        .headers_mut()
+        .insert(header::COOKIE, admin_cookie.parse()?);
+    timeout(DEADLINE, async {
+        let (mut socket, _) = client_async(fresh, TcpStream::connect(next_address).await?).await?;
+        socket.send(Message::text("confirm")).await?;
+        let frame = socket
+            .next()
+            .await
+            .context("guarded confirmation result")??;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(frame.to_text()?)?,
+            json!({"result":"confirmed"})
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    assert_eq!(
+        put(
+            next_address,
+            &admin_cookie,
+            None,
+            false,
+            json!({"language":"en"})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    restarted.kill().await?;
     Ok(())
 }

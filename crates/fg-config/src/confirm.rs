@@ -16,8 +16,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 
 use crate::{
-    ConfigStore, MAX_BYTES, check_size, read_limited, same_contents, stage, sync_directory,
-    validate_name,
+    ConfigStore, MAX_BYTES, Saved, check_size, open_config, read_limited, same_contents, stage,
+    sync_directory, validate_name,
 };
 
 /// The status file; it has no `.json` suffix so backups, history and the
@@ -25,6 +25,7 @@ use crate::{
 pub(super) const STATE_FILE: &str = "pending-confirm.state";
 /// Persistent lock identity must not change when a state file is replaced or removed.
 const LOCK_FILE: &str = ".pending-confirm.lock";
+const SETTINGS: &str = "ferrumgate";
 /// Confirmation window when the caller passes zero.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Minimum remaining window after a restart.
@@ -143,10 +144,24 @@ pub struct Recovery {
 /// Reads a bounded, regular pending state file. A missing or unreadable
 /// file is no pending change for callers of this best-effort reader.
 pub fn read_state(dir: &Path) -> Option<PendingConfirm> {
-    read_state_checked(dir).ok().flatten()
+    read_state_checked(dir)
+        .ok()
+        .flatten()
+        .map(|state| state.pending)
 }
 
-fn read_state_checked(dir: &Path) -> Result<Option<PendingConfirm>> {
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredConfirm {
+    #[serde(flatten)]
+    pending: PendingConfirm,
+    /// Exact bytes of a guarded save. A different on-disk value means
+    /// the candidate was never published or has since been superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guarded_settings: Option<String>,
+}
+
+fn read_state_checked(dir: &Path) -> Result<Option<StoredConfirm>> {
     let Some(file) = open_state(dir).context("open pending confirmation state")? else {
         return Ok(None);
     };
@@ -154,14 +169,31 @@ fn read_state_checked(dir: &Path) -> Result<Option<PendingConfirm>> {
     parse_pending(&bytes).map(Some)
 }
 
-fn parse_pending(bytes: &[u8]) -> Result<PendingConfirm> {
-    serde_json::from_slice(bytes).map_err(|error| {
+fn parse_pending(bytes: &[u8]) -> Result<StoredConfirm> {
+    let stored: StoredConfirm = serde_json::from_slice(bytes).map_err(|error| {
         anyhow::anyhow!(
             "parse pending confirmation state at line {}, column {}",
             error.line(),
             error.column()
         )
-    })
+    })?;
+    anyhow::ensure!(
+        stored.guarded_settings.is_none()
+            || (stored.pending.files.len() == 1 && stored.pending.files.contains_key(SETTINGS)),
+        "invalid guarded settings registration"
+    );
+    Ok(stored)
+}
+
+fn matches_settings(dir: &Path, expected: Option<&[u8]>) -> Result<bool> {
+    match (open_config(&dir.join("ferrumgate.json"))?, expected) {
+        (Some(mut current), Some(bytes)) => {
+            Ok(current.metadata()?.len() == bytes.len() as u64
+                && same_contents(&mut current, bytes)?)
+        }
+        (None, None) => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 /// The exact pending state observed when a confirmation connection begins.
@@ -172,6 +204,52 @@ pub struct PendingGeneration {
 }
 
 impl ConfigStore {
+    /// Archives the exact old settings before publishing an opt-in, restart-only
+    /// candidate. Conflicting versions or a pending change return `None`.
+    pub fn save_settings_wait_restart(
+        &self,
+        expected: Option<&[u8]>,
+        replacement: &[u8],
+        timeout: Duration,
+    ) -> Result<Option<Saved>> {
+        check_size(SETTINGS, replacement.len())?;
+        // Always take the pending-state lock before the store lock. The
+        // latter is the same lock used by normal settings writers.
+        let _transaction = lock_state(self.dir(), true)?;
+        let mut history = self.lock.lock().expect("config store lock poisoned");
+        if read_state_checked(self.dir())?.is_some() || !matches_settings(self.dir(), expected)? {
+            return Ok(None);
+        }
+        if expected == Some(replacement) {
+            return Ok(Some(Saved { changed: false }));
+        }
+        let candidate = std::str::from_utf8(replacement).context("invalid settings encoding")?;
+        let original = expected
+            .map(std::str::from_utf8)
+            .transpose()
+            .context("invalid previous settings encoding")?;
+        let pending = new_pending(
+            BTreeMap::from([(SETTINGS.to_owned(), original.map(str::to_owned))]),
+            timeout,
+            SystemTime::now(),
+            true,
+            None,
+        )?;
+        let state = StoredConfirm {
+            pending,
+            guarded_settings: Some(candidate.to_owned()),
+        };
+        write_state_locked(self.dir(), &state)?;
+        let result = self.write_locked(SETTINGS, &self.path(SETTINGS)?, replacement, &mut history);
+        // A sync/prune error can happen after rename. Keep that registration
+        // (or an indeterminate one) for the next startup to reconcile.
+        if result.is_err() && matches_settings(self.dir(), expected).is_ok_and(|matches| matches) {
+            fs::remove_file(self.dir().join(STATE_FILE)).context("discard unpublished settings")?;
+            sync_directory(self.dir())?;
+        }
+        result.map(Some)
+    }
+
     /// Captures the present generation from a bounded, regular state file.
     pub fn pending_generation(&self) -> Result<Option<PendingGeneration>> {
         open_state(self.dir())?
@@ -216,7 +294,17 @@ impl ConfigStore {
         {
             return Ok(ConfirmResult::Stale);
         }
-        let pending = parse_pending(&expected.bytes)?;
+        let stored = parse_pending(&expected.bytes)?;
+        let _settings = if let Some(candidate) = stored.guarded_settings.as_deref() {
+            let lock = self.lock.lock().expect("config store lock poisoned");
+            if !matches_settings(self.dir(), Some(candidate.as_bytes()))? {
+                return Ok(ConfirmResult::Stale);
+            }
+            Some(lock)
+        } else {
+            None
+        };
+        let pending = stored.pending;
         if pending.rollback {
             return Ok(ConfirmResult::RollingBack);
         }
@@ -382,7 +470,7 @@ pub fn write_state(dir: &Path, state: &PendingConfirm) -> Result<()> {
     write_state_locked(dir, state)
 }
 
-fn write_state_locked(dir: &Path, state: &PendingConfirm) -> Result<()> {
+fn write_state_locked(dir: &Path, state: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state)?;
     let path = dir.join(STATE_FILE);
     anyhow::ensure!(
@@ -404,15 +492,24 @@ fn remove_state(dir: &Path) {
 /// archived contents. A deferred window starts on this boot.
 pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
     let _transaction = lock_state(dir, true)?;
-    let Some(mut pending) = read_state_checked(dir)? else {
-        return Ok(Recovery {
-            restore: BTreeMap::new(),
-            rolled_back: Vec::new(),
-            reason: None,
-            errors: Vec::new(),
-            resume: None,
-        });
+    let empty = || Recovery {
+        restore: BTreeMap::new(),
+        rolled_back: Vec::new(),
+        reason: None,
+        errors: Vec::new(),
+        resume: None,
     };
+    let Some(mut stored) = read_state_checked(dir)? else {
+        return Ok(empty());
+    };
+    if let Some(candidate) = stored.guarded_settings.as_deref()
+        && !matches_settings(dir, Some(candidate.as_bytes()))?
+    {
+        fs::remove_file(dir.join(STATE_FILE)).context("discard superseded guarded settings")?;
+        sync_directory(dir)?;
+        return Ok(empty());
+    }
+    let pending = &mut stored.pending;
     let deferred = pending.wait_restart || pending.hold;
     let reason = if pending.rollback || (!deferred && pending.expired(now)) {
         Some(RollbackReason::Timeout)
@@ -436,13 +533,13 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         } else {
             pending.deadline = pending.resumed_deadline(now);
         }
-        write_state_locked(dir, &pending)?;
+        write_state_locked(dir, &stored)?;
         return Ok(Recovery {
             restore: BTreeMap::new(),
             rolled_back: Vec::new(),
             reason: None,
             errors: Vec::new(),
-            resume: Some(pending),
+            resume: Some(stored.pending),
         });
     };
     for name in pending.files.keys() {
@@ -452,8 +549,9 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         // An expired deadline depends on wall time. Latch the decision before
         // touching any config so a backwards clock cannot resume a partial rollback.
         pending.rollback = true;
-        write_state_locked(dir, &pending).context("persist expired confirmation rollback")?;
+        write_state_locked(dir, &stored).context("persist expired confirmation rollback")?;
     }
+    let pending = stored.pending;
     for (name, contents) in &pending.files {
         let path = dir.join(format!("{name}.json"));
         match contents {
@@ -500,12 +598,12 @@ pub fn discard(dir: &Path) {
 /// went wrong while the change was live.
 pub fn request_rollback(dir: &Path, errors: Vec<String>) -> Result<()> {
     let _transaction = lock_state(dir, true)?;
-    let Some(mut pending) = read_state_checked(dir)? else {
+    let Some(mut stored) = read_state_checked(dir)? else {
         bail!("没有待确认的变更");
     };
-    pending.rollback = true;
-    pending.errors = errors;
-    write_state_locked(dir, &pending)
+    stored.pending.rollback = true;
+    stored.pending.errors = errors;
+    write_state_locked(dir, &stored)
 }
 
 /// Registers a new pending change or merges into the running one; merging
@@ -541,6 +639,30 @@ fn register(
     let _transaction = lock_state(dir, true)?;
     let previous = read_state_checked(dir)?;
     anyhow::ensure!(
+        !previous
+            .as_ref()
+            .is_some_and(|state| state.guarded_settings.is_some()),
+        "guarded settings confirmation already pending"
+    );
+    let pending = new_pending(
+        files,
+        timeout,
+        now,
+        wait_restart,
+        previous.map(|state| state.pending),
+    )?;
+    write_state_locked(dir, &pending)?;
+    Ok(pending)
+}
+
+fn new_pending(
+    files: BTreeMap<String, Option<String>>,
+    timeout: Duration,
+    now: SystemTime,
+    wait_restart: bool,
+    previous: Option<PendingConfirm>,
+) -> Result<PendingConfirm> {
+    anyhow::ensure!(
         !previous.as_ref().is_some_and(|state| state.rollback),
         "pending confirmation rollback in progress"
     );
@@ -559,7 +681,7 @@ fn register(
             now,
         )
     };
-    let pending = match previous {
+    Ok(match previous {
         Some(mut previous) => {
             // Retain the original archived contents, even across a reboot.
             for (name, contents) in files {
@@ -590,9 +712,7 @@ fn register(
             boots: 0,
             files,
         },
-    };
-    write_state_locked(dir, &pending)?;
-    Ok(pending)
+    })
 }
 
 #[cfg(test)]
@@ -605,6 +725,110 @@ mod tests {
 
     fn files() -> BTreeMap<String, Option<String>> {
         BTreeMap::from([("ddns".to_owned(), Some("{\"previous\":true}\n".to_owned()))])
+    }
+
+    #[test]
+    fn guarded_settings_register_exact_bytes_and_rollback_after_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let original = b"{ \"disabledModules\" : [] }\n";
+        let proposal = b"{\"disabledModules\":[\"ddns\"]}\n";
+        store.write_raw(SETTINGS, original)?;
+        assert!(
+            store
+                .save_settings_wait_restart(None, proposal, DEFAULT_TIMEOUT)?
+                .is_none()
+        );
+        assert!(read_state(dir.path()).is_none());
+        assert!(
+            store
+                .save_settings_wait_restart(Some(original), proposal, DEFAULT_TIMEOUT)?
+                .is_some_and(|save| save.changed)
+        );
+        assert!(
+            store
+                .save_settings_wait_restart(Some(proposal), original, DEFAULT_TIMEOUT)?
+                .is_none()
+        );
+        let armed = read_state(dir.path()).expect("guarded registration");
+        assert!(armed.wait_restart);
+        assert_eq!(
+            armed.files[SETTINGS].as_deref().map(str::as_bytes),
+            Some(original.as_slice())
+        );
+        let running = recover(dir.path(), armed.created)?
+            .resume
+            .expect("armed after restart");
+        assert!(!running.wait_restart);
+        let rolled_back = recover(dir.path(), running.deadline)?;
+        assert_eq!(rolled_back.rolled_back, [SETTINGS]);
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(original.as_slice())
+        );
+        assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_settings_never_restore_over_superseding_writes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let proposal = b"{\"disabledModules\":[\"ddns\"]}\n";
+        store.save_settings_wait_restart(None, proposal, DEFAULT_TIMEOUT)?;
+        let armed = read_state(dir.path()).expect("guarded registration");
+        let running = recover(dir.path(), armed.created)?
+            .resume
+            .expect("armed after restart");
+        let captured = store.pending_generation()?.expect("captured generation");
+        // An ordinary save is deliberately allowed to supersede a guarded save.
+        let replacement = b"{\"language\":\"zh\"}\n";
+        store.write_raw(SETTINGS, replacement)?;
+        let fresh = running.applied + Duration::from_secs(1);
+        assert_eq!(
+            store.confirm_pending_at(&captured, fresh, || fresh)?,
+            ConfirmResult::Stale
+        );
+        assert!(
+            recover(dir.path(), running.deadline)?
+                .rolled_back
+                .is_empty()
+        );
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(replacement.as_slice())
+        );
+        assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_settings_drops_intent_when_no_candidate_was_published() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let original = b"{}\n";
+        store.write_raw(SETTINGS, original)?;
+        let pending = new_pending(
+            BTreeMap::from([(SETTINGS.to_owned(), Some("{}\n".to_owned()))]),
+            DEFAULT_TIMEOUT,
+            now(),
+            true,
+            None,
+        )?;
+        write_state_locked(
+            dir.path(),
+            &StoredConfirm {
+                pending,
+                guarded_settings: Some("{\"disabledModules\":[\"ddns\"]}\n".to_owned()),
+            },
+        )?;
+        assert!(recover(dir.path(), now())?.resume.is_none());
+        assert!(read_state(dir.path()).is_none());
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(original.as_slice())
+        );
+        Ok(())
     }
 
     #[test]

@@ -24,16 +24,26 @@ pub const MAX_DISCARD: usize = 64 * 1024;
 /// Server-recorded accept time shared by every request on a management TCP
 /// connection. Unix gateway requests have no TCP accept timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TcpAcceptedAt(SystemTime);
+pub struct TcpAcceptedAt {
+    at: SystemTime,
+    listener: SocketAddr,
+}
 
 impl TcpAcceptedAt {
     /// Capture this immediately after accepting the socket.
-    pub fn now() -> Self {
-        Self(SystemTime::now())
+    pub fn now(listener: SocketAddr) -> Self {
+        Self {
+            at: SystemTime::now(),
+            listener,
+        }
     }
 
     pub fn system_time(self) -> SystemTime {
-        self.0
+        self.at
+    }
+
+    pub fn listener(self) -> SocketAddr {
+        self.listener
     }
 }
 
