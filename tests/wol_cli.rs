@@ -28,6 +28,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const DEVICES: &str = "/api/wol/devices";
 const GROUP: &str = "/api/wol/devices-group";
 const NAME: &str = "/api/wol/devices/012345abcdef/name";
+const REMARK: &str = "/api/wol/devices/012345abcdef/remark";
 const WAKE: &str = "/api/wol/devices/012345abcdef/wake";
 const SETTINGS: &str = "/api/system/settings";
 
@@ -95,7 +96,7 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
             "settings": { "bemfa": { "enable": true, "uid": "fixture-private-bemfa-uid" } },
             "devices": [
                 {
-                    "key": "012345abcdef", "name": "loopback fixture",
+                    "key": "012345abcdef", "name": "loopback fixture", "remark": "shift A",
                     "macs": ["02:01:02:03:04:05"],
                     "broadcastIps": [peer.local_addr()?.to_string()],
                     "repeat": 2,
@@ -178,6 +179,7 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     let (status, views, _) = call(admin, Method::GET, DEVICES, read.clone(), Bytes::new()).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(views[0]["wakeAvailable"], true);
+    assert_eq!(views[0]["remark"], "shift A");
     assert_eq!(views[1]["wakeAvailable"], false);
     assert_eq!(views[2]["enable"], false);
     assert_eq!(views[2]["wakeAvailable"], false);
@@ -316,6 +318,64 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     let versions = store.versions("wol")?;
     assert_eq!(versions.len(), version_count + 1);
     assert_eq!(store.read_version("wol", &versions[0].id)?, new_bytes);
+
+    let remark = "检查电源";
+    let remark_payload = json!({"remark":format!("  {remark}  ")});
+    for (access, payload, expected_status) in [
+        (None, remark_payload.clone(), StatusCode::UNAUTHORIZED),
+        (read.clone(), remark_payload.clone(), StatusCode::FORBIDDEN),
+        (
+            write.clone(),
+            json!({"remark":"a\tb"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            write.clone(),
+            json!({"remark":"甲".repeat(513)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            write.clone(),
+            json!({"remark":remark,"enable":false}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            write.clone(),
+            json!({"remark":"x".repeat(4096)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let (status, body, activation) = call(
+            admin,
+            Method::PUT,
+            REMARK,
+            access,
+            Bytes::from(payload.to_string()),
+        )
+        .await?;
+        assert_eq!(status, expected_status, "{body}");
+        assert!(activation.is_none());
+    }
+    assert_eq!(store.load_raw("wol")?.as_deref(), Some(staged.as_slice()));
+    assert_eq!(store.versions("wol")?.len(), versions.len());
+
+    let payload = Bytes::from(remark_payload.to_string());
+    for expected_activation in [Some("restart"), None] {
+        let (status, body, activation) =
+            call(admin, Method::PUT, REMARK, write.clone(), payload.clone()).await?;
+        assert_eq!((status, body), (StatusCode::OK, json!({"ok": true})));
+        assert_eq!(
+            activation.as_ref().and_then(|value| value.to_str().ok()),
+            expected_activation
+        );
+    }
+    let saved = store.load_raw("wol")?.context("updated device remark")?;
+    let mut expected_json: Value = serde_json::from_slice(&staged)?;
+    expected_json["devices"][0]["remark"] = remark.into();
+    assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected_json);
+    let remark_versions = store.versions("wol")?;
+    assert_eq!(remark_versions.len(), versions.len() + 1);
+    assert_eq!(store.read_version("wol", &remark_versions[0].id)?, staged);
 
     let (_, active, _) = call(admin, Method::GET, DEVICES, read.clone(), Bytes::new()).await?;
     assert_eq!(

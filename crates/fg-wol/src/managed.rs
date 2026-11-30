@@ -12,6 +12,7 @@ use axum::http::StatusCode;
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
 use serde::Serialize;
+use serde_json::Value;
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
@@ -24,6 +25,7 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_DEVICES: usize = 500;
 const MAX_MACS: usize = 4;
 const MAX_TARGETS: usize = 4;
+const REMARK_MAX_CHARS: usize = 512;
 const WAKE_DEADLINE: Duration = Duration::from_secs(2);
 
 /// WoL management limited to static metadata and explicit unicast wake requests.
@@ -46,6 +48,8 @@ pub struct ManagedDevice {
     key: String,
     name: String,
     group: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    remark: String,
     enable: bool,
     wake_available: bool,
     #[serde(skip)]
@@ -106,8 +110,9 @@ impl ManagedWol {
                 } else {
                     String::new()
                 },
-                name: label(&device.name),
-                group: label(&device.group),
+                name: label(&device.name, 128),
+                group: label(&device.group, 128),
+                remark: label(&device.remark, REMARK_MAX_CHARS),
                 enable: device.enable,
                 wake_available: plan.is_some(),
                 plan,
@@ -145,6 +150,12 @@ impl ManagedWol {
     /// Stages a display name without changing the running device inventory.
     pub async fn rename_device(&self, key: String, name: String) -> Result<bool, ApiError> {
         self.stage_edit(move |store, raw| rename_and_save(store, raw, &key, &name))
+            .await
+    }
+
+    /// Stages a display remark without changing the running device inventory.
+    pub async fn remark_device(&self, key: String, remark: String) -> Result<bool, ApiError> {
+        self.stage_edit(move |store, raw| remark_and_save(store, raw, &key, &remark))
             .await
     }
 
@@ -299,7 +310,44 @@ fn rename_and_save(
     Ok(true)
 }
 
-fn save_config(store: &ConfigStore, raw: &[u8], config: &FileConfig) -> Result<(), ApiError> {
+fn remark_and_save(
+    store: &ConfigStore,
+    raw: &[u8],
+    key: &str,
+    remark: &str,
+) -> Result<bool, ApiError> {
+    let remark = remark.trim();
+    if remark.chars().count() > REMARK_MAX_CHARS || remark.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("invalid WoL device remark"));
+    }
+    if !usable_key(key) {
+        return Err(ApiError::bad_request("invalid WoL device key"));
+    }
+    let invalid = || ApiError::internal("invalid saved WoL configuration");
+    let config = parse_config(raw).map_err(|_| invalid())?;
+    let (index, device) = config
+        .devices
+        .iter()
+        .enumerate()
+        .find(|(_, device)| device.key.trim() == key)
+        .ok_or_else(|| ApiError::not_found("WoL device not found"))?;
+    if device.remark == remark {
+        return Ok(false);
+    }
+
+    // Preserve omitted settings and all unrelated values in the saved document.
+    let mut document: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
+    let entry = document
+        .get_mut("devices")
+        .and_then(|devices| devices.get_mut(index))
+        .and_then(Value::as_object_mut)
+        .ok_or_else(invalid)?;
+    entry.insert("remark".into(), Value::String(remark.into()));
+    save_config(store, raw, &document)?;
+    Ok(true)
+}
+
+fn save_config(store: &ConfigStore, raw: &[u8], config: &impl Serialize) -> Result<(), ApiError> {
     let json = serde_json::to_vec_pretty(config)
         .map_err(|_| ApiError::internal("could not serialize WoL configuration"))?;
     if json.len() >= MAX_CONFIG_BYTES {
@@ -364,12 +412,12 @@ impl WakePlan {
     }
 }
 
-fn label(value: &str) -> String {
+fn label(value: &str, max_chars: usize) -> String {
     value
         .trim()
         .chars()
         .filter(|ch| !ch.is_control())
-        .take(128)
+        .take(max_chars)
         .collect()
 }
 
@@ -468,6 +516,37 @@ mod tests {
         let error = rename_and_save(&store, &invalid, key, "staged").unwrap_err();
         assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(store.load_raw(CONFIG_NAME).unwrap().unwrap(), invalid);
+    }
+
+    #[test]
+    fn staged_remark_preserves_sparse_configuration_and_rejects_stale_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::open(directory.path()).unwrap();
+        let key = "012345abcdef";
+        let mut expected = serde_json::json!({
+            "devices": [{
+                "key": format!(" {key} "),
+                "name": "display name",
+                "agentToken": "fixture-only-token",
+            }],
+        });
+        store.save(CONFIG_NAME, &expected).unwrap();
+        let prior = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+        assert!(!remark_and_save(&store, &prior, key, " ").unwrap());
+        assert_eq!(store.load_raw(CONFIG_NAME).unwrap().unwrap(), prior);
+
+        assert!(remark_and_save(&store, &prior, key, "  故障观察  ").unwrap());
+        expected["devices"][0]["remark"] = "故障观察".into();
+        let saved = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&saved).unwrap(), expected);
+        let error = remark_and_save(&store, &prior, key, "another remark").unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(CONFIG_NAME).unwrap().unwrap(), saved);
+
+        assert!(remark_and_save(&store, &saved, key, " ").unwrap());
+        expected["devices"][0]["remark"] = "".into();
+        let cleared = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&cleared).unwrap(), expected);
     }
 
     #[test]

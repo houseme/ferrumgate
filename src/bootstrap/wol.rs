@@ -5,7 +5,7 @@ use axum::{
     Json,
     extract::Path,
     http::{HeaderValue, Method, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
@@ -24,6 +24,12 @@ struct GroupRequest {
 #[serde(deny_unknown_fields)]
 struct RenameRequest {
     name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemarkRequest {
+    remark: String,
 }
 
 pub(super) fn prepare(
@@ -49,6 +55,7 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
     let wake = module.clone();
     let edit = module.clone();
     let rename = module.clone();
+    let remark = module.clone();
     router
         .route(
             Method::GET,
@@ -92,14 +99,17 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
             1024,
             move |Path(key): Path<String>, ApiJson(request): ApiJson<RenameRequest>| async move {
                 let changed = rename.rename_device(key, request.name).await?;
-                let mut response = Json(json!({"ok": true})).into_response();
-                if changed {
-                    response.headers_mut().insert(
-                        "x-ferrumgate-activation",
-                        HeaderValue::from_static("restart"),
-                    );
-                }
-                Ok::<_, fg_wol::routes::ApiError>(response)
+                Ok::<_, fg_wol::routes::ApiError>(staged_edit_response(changed))
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/wol/devices/{key}/remark",
+            "Stage a Wake-on-LAN device display remark",
+            4096,
+            move |Path(key): Path<String>, ApiJson(request): ApiJson<RemarkRequest>| async move {
+                let changed = remark.remark_device(key, request.remark).await?;
+                Ok::<_, fg_wol::routes::ApiError>(staged_edit_response(changed))
             },
         )
         .route(
@@ -110,6 +120,17 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
                 wake.wake(&key).await.map(Json).map_err(wake_error)
             },
         )
+}
+
+fn staged_edit_response(changed: bool) -> Response {
+    let mut response = Json(json!({"ok": true})).into_response();
+    if changed {
+        response.headers_mut().insert(
+            "x-ferrumgate-activation",
+            HeaderValue::from_static("restart"),
+        );
+    }
+    response
 }
 
 fn wake_error(error: ManagedWakeError) -> ApiError {
