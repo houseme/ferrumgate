@@ -283,6 +283,19 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
         assert_eq!(list["backups"][0]["name"], name);
         assert_eq!(list["backups"][0]["sha256"], "");
+        let backups_dir = dir.path().join("backups");
+        use std::os::unix::fs::PermissionsExt as _;
+        let private_mode = std::fs::metadata(&backups_dir)?.permissions();
+        std::fs::set_permissions(&backups_dir, std::fs::Permissions::from_mode(0o755))?;
+        let denied = send_once(
+            address,
+            request(Method::GET, "/api/backup/list", Some(&reader))?,
+        )
+        .await;
+        std::fs::set_permissions(&backups_dir, private_mode)?;
+        let (response, body) = denied?;
+        assert_eq!(response.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!std::str::from_utf8(&body)?.contains(&name));
 
         let archive_path = format!("/api/backup/local/{name}");
         let preflight_path = format!("{archive_path}/preflight");

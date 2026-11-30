@@ -10,7 +10,7 @@ use std::{
 };
 
 use rustix::{
-    fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat},
+    fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat, open, openat, statat},
     io::Errno,
 };
 use sha2::{Digest, Sha256};
@@ -23,10 +23,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     archive::{self, ArchiveEntry},
-    model::limits,
+    model::{BackupEntry, BackupTarget, limits},
     restore::{self, ACCOUNT_FILES, RestoreError, RestorePreflight},
     retention::{RetentionCandidate, parse_backup_timestamp},
-    runtime::ManagerError,
+    runtime::{ManagerError, format_rfc3339},
+    validate,
 };
 
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
@@ -261,14 +262,59 @@ impl LocalDownloads {
         Ok(result)
     }
 
+    /// Lists archive metadata from the pinned directory without opening archive files.
+    pub(crate) fn local_metadata(&self) -> Result<Vec<BackupEntry>, ManagerError> {
+        let mut entries = self.scan_local_archives(
+            |name| validate::is_valid_backup_filename(name).then(|| parse_backup_timestamp(name)),
+            |name, timestamp, stat| {
+                let created_at = timestamp
+                    .or_else(|| {
+                        OffsetDateTime::from_unix_timestamp_nanos(
+                            i128::from(stat.st_mtime) * 1_000_000_000
+                                + i128::from(stat.st_mtime_nsec),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_else(OffsetDateTime::now_utc);
+                BackupEntry {
+                    name: name.into(),
+                    size: u64::try_from(stat.st_size).unwrap_or_default(),
+                    created_at: format_rfc3339(created_at),
+                    encrypted: name.ends_with(".enc"),
+                    sha256: String::new(),
+                    target: BackupTarget::Local,
+                }
+            },
+        )?;
+        entries.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.name.cmp(&a.name))
+        });
+        Ok(entries)
+    }
+
     /// Reads directory entries and metadata without opening archive files.
     pub(crate) fn retention_candidates(&self) -> Result<Vec<RetentionCandidate>, ManagerError> {
+        self.scan_local_archives(parse_backup_timestamp, |name, created_at, _| {
+            RetentionCandidate {
+                name: name.into(),
+                created_at,
+            }
+        })
+    }
+
+    fn scan_local_archives<K, T>(
+        &self,
+        select: impl Fn(&str) -> Option<K>,
+        project: impl Fn(&str, K, Stat) -> T,
+    ) -> Result<Vec<T>, ManagerError> {
         let owner = self.config_dir.metadata().map_err(io_error)?.uid();
         let Some(directory) = open_local_directory(&self.config_dir, owner)? else {
             return Ok(Vec::new());
         };
         let entries = Dir::read_from(&directory).map_err(open_error)?;
-        let mut candidates = Vec::new();
+        let mut archives = Vec::new();
         let mut scanned = 0;
         for entry in entries {
             let entry = entry.map_err(open_error)?;
@@ -285,7 +331,7 @@ impl LocalDownloads {
             let Ok(basename) = name.to_str() else {
                 continue;
             };
-            let Some(created_at) = parse_backup_timestamp(basename) else {
+            let Some(key) = select(basename) else {
                 continue;
             };
             let stat = match statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -294,13 +340,10 @@ impl LocalDownloads {
                 Err(error) => return Err(open_error(error)),
             };
             if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile {
-                candidates.push(RetentionCandidate {
-                    name: basename.into(),
-                    created_at,
-                });
+                archives.push(project(basename, key, stat));
             }
         }
-        Ok(candidates)
+        Ok(archives)
     }
 }
 
@@ -581,6 +624,39 @@ mod tests {
             Err(ManagerError::BadRequest(_))
         ));
         assert!(archive.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_stays_bound_to_the_configuration_directory() -> anyhow::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("config");
+        let backups = root.join(limits::LOCAL_BACKUP_DIR);
+        fs::create_dir(&root)?;
+        DirBuilder::new().mode(0o700).create(&backups)?;
+        write_private(&backups.join(NAME), b"backup")?;
+        let legacy = backups.join("legacy.zip.enc");
+        write_private(&legacy, b"encrypted")?;
+        let modified = std::time::UNIX_EPOCH + Duration::from_secs(900);
+        File::open(&legacy)?.set_modified(modified)?;
+        let downloads = LocalDownloads::open(&root)?;
+
+        fs::rename(&root, parent.path().join("original"))?;
+        fs::create_dir(&root)?;
+        DirBuilder::new().mode(0o700).create(&backups)?;
+        write_private(&backups.join("other.zip"), b"unrelated")?;
+
+        let metadata = downloads.local_metadata()?;
+        assert_eq!(metadata.len(), 2);
+        assert_eq!(metadata[0].name, NAME);
+        assert_eq!(metadata[1].name, "legacy.zip.enc");
+        assert_eq!(metadata[1].size, 9);
+        assert_eq!(metadata[1].created_at, "1970-01-01T00:15:00Z");
+        assert!(metadata[1].encrypted);
+        assert!(metadata[1].sha256.is_empty());
+        let retention = downloads.retention_candidates()?;
+        assert_eq!(retention.len(), 1);
+        assert_eq!(retention[0].name, NAME);
         Ok(())
     }
 

@@ -746,14 +746,23 @@ impl BackupManager {
             .clone()
             .try_acquire_owned()
             .map_err(|_| ManagerError::Conflict("backup metadata readers are busy".to_string()))?;
+        #[cfg(unix)]
+        let downloads = self.downloads.clone();
+        #[cfg(not(unix))]
         let dir = self.local_backup_dir();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            list_local_backups(&dir, false)
+            #[cfg(unix)]
+            {
+                downloads.local_metadata()
+            }
+            #[cfg(not(unix))]
+            {
+                list_local_backups(&dir, false).map_err(ManagerError::Io)
+            }
         })
         .await
         .map_err(|err| ManagerError::Io(format!("list backup metadata task failed: {err}")))?
-        .map_err(ManagerError::Io)
     }
 
     /// Checks a local archive against the restore parser without changing live settings.
@@ -1202,7 +1211,7 @@ fn apply_local_settings(
     Ok(())
 }
 
-fn format_rfc3339(dt: OffsetDateTime) -> String {
+pub(crate) fn format_rfc3339(dt: OffsetDateTime) -> String {
     dt.to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
