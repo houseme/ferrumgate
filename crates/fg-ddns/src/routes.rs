@@ -26,6 +26,7 @@
 //! | DELETE | `/api/ddns/tasks/{key}/records/{rec}` | — | `{"removed":1}` |
 //! | POST | `/api/ddns/tasks/{key}/remote-delete` | `{"records":[recKey…]}` | `{"deleted":N}` — provider records first, all-or-nothing; local config untouched |
 //! | PUT | `/api/ddns/tasks/{key}/records-layout` | `{"keys":[…]}` full record order, optional `{"groups":{recKey:group}}` | `{"ok":true}` |
+//! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable` | `{"enable":bool}` | `{"ok":true}` — managed staging for the next restart |
 //! | POST | `/api/ddns/tasks/{key}/sync` | — | `{"ok":true,"changed":N,"results":[…]}` or `{"ok":true,"skipped":true}` while a round runs, or `500 {"error":…}` |
 //! | GET | `/api/ddns/tasks/{key}/secrets` | — | `{"credentials.id":…, "credentials.secret":…, "credentials.extra.<k>":…}` |
 //! | GET | `/api/ddns/settings` | — | normalized `Settings` |
@@ -133,6 +134,8 @@ pub(crate) fn mount_admin(
     let metadata_worker = worker.clone();
     let layout_store = store.clone();
     let layout_worker = worker.clone();
+    let record_store = store.clone();
+    let record_worker = worker.clone();
     let group_store = store.clone();
     let group_worker = worker.clone();
     let order_store = store.clone();
@@ -247,6 +250,23 @@ pub(crate) fn mount_admin(
                 }
                 with_managed_config(layout_store, layout_worker, move |store, raw, config| {
                     let changed = stage_records_layout(store, raw, config, &key, layout)?;
+                    Ok((json!({"ok": true}), changed))
+                })
+                .await
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/records/{record}/enable",
+            "Save DDNS record activation for the next restart",
+            1024,
+            move |Path((key, record)): Path<(String, String)>,
+                  ApiJson(Enable { enable }): ApiJson<Enable>| async move {
+                if !valid_key(&key) || !valid_key(&record) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(record_store, record_worker, move |store, raw, config| {
+                    let changed = stage_record_enable(store, raw, config, &key, &record, enable)?;
                     Ok((json!({"ok": true}), changed))
                 })
                 .await
@@ -369,16 +389,7 @@ fn stage_task_enable(
     }
     if enable {
         task.enable = true;
-        let candidate = validate::normalize(FileConfig {
-            settings: config.settings,
-            tasks: vec![task],
-        });
-        if !validate::validate(&candidate).is_empty() {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid DDNS task configuration",
-            ));
-        }
+        validate_staged_task(config.settings, task)?;
     }
 
     update_managed_document(store, raw, |document| {
@@ -390,6 +401,63 @@ fn stage_task_enable(
         entry.insert("enable".to_owned(), Value::from(enable));
         Ok(())
     })
+}
+
+fn stage_record_enable(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    key: &str,
+    record_key: &str,
+    enable: bool,
+) -> Result<bool, ApiError> {
+    let (task_index, mut task) = unique_managed_task(config.tasks, key)?;
+    let mut matching = task
+        .records
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, record)| record.key.trim() == record_key);
+    let (record_index, record) = matching
+        .next()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "record not found"))?;
+    if matching.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "ambiguous DDNS record key",
+        ));
+    }
+    if record.enable == enable {
+        return Ok(false);
+    }
+    if enable {
+        record.enable = true;
+        validate_staged_task(config.settings, task)?;
+    }
+    update_managed_document(store, raw, |document| {
+        let entry = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(task_index))
+            .and_then(|task| task.get_mut("records"))
+            .and_then(|records| records.get_mut(record_index))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(config_error)?;
+        entry.insert("enable".to_owned(), Value::from(enable));
+        Ok(())
+    })
+}
+
+fn validate_staged_task(settings: Settings, task: Task) -> Result<(), ApiError> {
+    let candidate = validate::normalize(FileConfig {
+        settings,
+        tasks: vec![task],
+    });
+    if !validate::validate(&candidate).is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid DDNS task configuration",
+        ));
+    }
+    Ok(())
 }
 
 fn stage_task_metadata(
@@ -1828,6 +1896,104 @@ mod tests {
             store.load_raw(crate::CONFIG_NAME)?.as_deref(),
             Some(raw.as_slice())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_record_activation_uses_saved_keys_and_versions() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(5, &[]);
+        let original = json!({"tasks": [{
+            "key": " home ", "name": "home", "provider": "cloudflare",
+            "credentials": {"id": "fixture-id", "secret": "fixture-secret"},
+            "records": [{"key": " addr ", "zone": "example.test", "value": "192.0.2.17"}]
+        }]});
+        store.save(crate::CONFIG_NAME, &original)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let config = serde_json::from_slice(&raw)?;
+        assert!(
+            stage_record_enable(&store, &raw, config, "home", "addr", true)
+                .expect("stage selected record")
+        );
+
+        let saved = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("saved configuration");
+        let mut expected = original;
+        expected["tasks"][0]["records"][0]["enable"] = json!(true);
+        assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
+        let error = stage_record_enable(
+            &store,
+            &raw,
+            serde_json::from_slice(&raw)?,
+            "home",
+            "addr",
+            true,
+        )
+        .expect_err("stale activation must not overwrite a newer version");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(saved.as_slice())
+        );
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
+        assert!(
+            stage_record_enable(
+                &store,
+                &saved,
+                serde_json::from_slice(&saved)?,
+                "home",
+                "addr",
+                false
+            )
+            .expect("stage record disable")
+        );
+        expected["tasks"][0]["records"][0]["enable"] = json!(false);
+        let disabled = store.load_raw(crate::CONFIG_NAME)?.expect("saved disable");
+        assert_eq!(serde_json::from_slice::<Value>(&disabled)?, expected);
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_record_activation_checks_key_ambiguity_and_candidate_validity() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        for (records, expected) in [
+            (json!([{"key":"addr", "zone":" "}]), StatusCode::BAD_REQUEST),
+            (
+                json!([{"key":"addr", "zone":"example.test"}, {"key":" addr ", "zone":"example.test"}]),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            store.save(
+                crate::CONFIG_NAME,
+                &json!({"tasks": [{
+                    "key":"home", "name":"home", "provider":"cloudflare",
+                    "credentials":{"id":"fixture-id", "secret":"fixture-secret"},
+                    "records":records
+                }]}),
+            )?;
+            let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+            let versions = store.versions(crate::CONFIG_NAME)?.len();
+            let error = stage_record_enable(
+                &store,
+                &raw,
+                serde_json::from_slice(&raw)?,
+                "home",
+                "addr",
+                true,
+            )
+            .expect_err("invalid candidate must not be staged");
+            assert_eq!(error.status, expected);
+            assert_eq!(
+                store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+                Some(raw.as_slice())
+            );
+            assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), versions);
+        }
         Ok(())
     }
 

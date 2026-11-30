@@ -554,6 +554,77 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         store.load_raw("ddns")?.as_deref(),
         Some(layout_saved.as_slice())
     );
+
+    let record_path = "/api/ddns/tasks/012345abcdef/records/112345abcdef/enable";
+    let record_enable = Some(r#"{"enable":true}"#);
+    let oversized_body = " ".repeat(1025);
+    for (path, credential, payload, expected_status) in [
+        (record_path, None, record_enable, StatusCode::UNAUTHORIZED),
+        (
+            record_path,
+            Some(token.as_str()),
+            record_enable,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            record_path,
+            Some(writer.as_str()),
+            Some(r#"{"enable":true,"value":"new"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            record_path,
+            Some(writer.as_str()),
+            Some(oversized_body.as_str()),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            "/api/ddns/tasks/012345abcdef/records/missing/enable",
+            Some(writer.as_str()),
+            record_enable,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, headers, body) =
+            request_with_body(address, Method::PUT, path, credential, payload).await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&body)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(layout_saved.as_slice())
+    );
+    assert_eq!(store.versions("ddns")?.len(), 6);
+
+    let (status, headers, body) = request_with_body(
+        address,
+        Method::PUT,
+        record_path,
+        Some(&writer),
+        record_enable,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    expected["tasks"][1]["records"][1]["enable"] = true.into();
+    let enabled = store.load_raw("ddns")?.context("saved record activation")?;
+    assert_eq!(serde_json::from_slice::<Value>(&enabled)?, expected);
+
+    let (status, headers, _) = request_with_body(
+        address,
+        Method::PUT,
+        record_path,
+        Some(&writer),
+        record_enable,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(enabled.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 7);
+
     child.kill().await?;
     Ok(())
 }
