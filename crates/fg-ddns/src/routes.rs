@@ -14,7 +14,7 @@
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
 //! | GET | `/api/ddns/tasks` | — | `[TaskView]` (normalized, masked `credentials.secret`, read-only `status`) |
-//! | POST | `/api/ddns/tasks` | `Task` | created `TaskView` |
+//! | POST | `/api/ddns/tasks` | task draft in production, `Task` in the component router | staged `{"key":"…"}` in production, created `TaskView` in the component router |
 //! | POST | `/api/ddns/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, secrets filled from the source) |
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
 //! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` |
@@ -133,6 +133,8 @@ pub(crate) fn mount_admin(
     let read_worker = worker.clone();
     let settings_store = store.clone();
     let settings_worker = worker.clone();
+    let task_draft_store = store.clone();
+    let task_draft_worker = worker.clone();
     let metadata_store = store.clone();
     let metadata_worker = worker.clone();
     let layout_store = store.clone();
@@ -185,6 +187,22 @@ pub(crate) fn mount_admin(
                     })
                     .collect::<Vec<_>>();
                 Json(tasks)
+            },
+        )
+        .upload_route(
+            Method::POST,
+            "/api/ddns/tasks",
+            "Stage a disabled DDNS task for the next restart",
+            8 * 1024,
+            move |ApiJson(draft): ApiJson<ManagedTaskDraft>| {
+                with_managed_config(
+                    task_draft_store,
+                    task_draft_worker,
+                    move |store, raw, config| {
+                        let (key, changed) = stage_task_draft(store, raw, config, draft)?;
+                        Ok((json!({"key": key}), changed))
+                    },
+                )
             },
         )
         .route(
@@ -396,6 +414,18 @@ struct ManagedRecord {
     group: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedTaskDraft {
+    key: Option<String>,
+    name: String,
+    provider: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    remark: String,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ManagedRecordDraft {
@@ -501,6 +531,86 @@ fn stage_settings(store: &ConfigStore, raw: &[u8], settings: &Settings) -> Resul
         document.insert("settings".to_owned(), json!(settings));
         Ok(())
     })
+}
+
+fn stage_task_draft(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    draft: ManagedTaskDraft,
+) -> Result<(String, bool), ApiError> {
+    let name = draft.name.trim();
+    let provider = draft.provider.trim();
+    let group = draft.group.trim();
+    let remark = draft.remark.trim();
+    if !valid_task_name(name)
+        || !valid_task_remark(remark)
+        || group.chars().count() > limits::GROUP_MAX_CHARS
+        || group.chars().any(char::is_control)
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid DDNS task draft metadata",
+        ));
+    }
+    if !fg_dns::ALL_NAMES.contains(&provider) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown DDNS provider",
+        ));
+    }
+    let key = match draft.key {
+        Some(key) if valid_key(&key) => key,
+        Some(_) => return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key")),
+        None => (0..8)
+            .map(|_| crate::model::new_key())
+            .find(|key| {
+                config
+                    .tasks
+                    .iter()
+                    .all(|task| task.key.trim() != key.as_str())
+            })
+            .ok_or_else(config_error)?,
+    };
+    let entry = json!({
+        "key": key, "enable": false, "name": name, "provider": provider,
+        "group": group, "remark": remark,
+    });
+    let mut matching = config
+        .tasks
+        .iter()
+        .filter(|task| task.key.trim() == key.as_str());
+    if let Some(existing) = matching.next() {
+        let requested: Task = serde_json::from_value(entry).map_err(|_| config_error())?;
+        if matching.next().is_none() && *existing == requested {
+            return Ok((key, false));
+        }
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "DDNS task key already exists",
+        ));
+    }
+    let changed = update_managed_document(store, raw, |document| {
+        document
+            .entry("tasks")
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()
+            .ok_or_else(config_error)?
+            .push(entry);
+        Ok(())
+    })?;
+    Ok((key, changed))
+}
+
+fn valid_task_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= limits::NAME_MAX_CHARS
+        && !name.chars().any(char::is_control)
+}
+
+fn valid_task_remark(remark: &str) -> bool {
+    remark.chars().count() <= limits::REMARK_FIELD_MAX_CHARS
+        && !remark.chars().any(char::is_control)
 }
 
 fn stage_task_enable(
@@ -731,14 +841,9 @@ fn stage_task_metadata(
             "expected a DDNS task name or remark",
         ));
     }
-    if name.is_some_and(|name| {
-        name.is_empty()
-            || name.chars().count() > limits::NAME_MAX_CHARS
-            || name.chars().any(char::is_control)
-    }) || remark.is_some_and(|remark| {
-        remark.chars().count() > limits::REMARK_FIELD_MAX_CHARS
-            || remark.chars().any(char::is_control)
-    }) {
+    if name.is_some_and(|name| !valid_task_name(name))
+        || remark.is_some_and(|remark| !valid_task_remark(remark))
+    {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid DDNS task name or remark",
@@ -2409,6 +2514,52 @@ mod tests {
             );
             assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), versions);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_task_draft_rejects_stale_config_and_appends_to_a_settings_only_file()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(5, &[]);
+        store.save(crate::CONFIG_NAME, &json!({"settings":{"enable":false}}))?;
+        let raw = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("old configuration");
+        let mut expected = json!({"settings":{"enable":false,"deleteRemote":true}});
+        store.save(crate::CONFIG_NAME, &expected)?;
+        let saved = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("new configuration");
+        let draft = || ManagedTaskDraft {
+            key: None,
+            name: "draft".into(),
+            provider: "cloudflare".into(),
+            group: String::new(),
+            remark: String::new(),
+        };
+        let conflict = stage_task_draft(&store, &raw, serde_json::from_slice(&raw)?, draft())
+            .expect_err("stale task creation must preserve the newer settings");
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(saved.as_slice())
+        );
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
+
+        let (key, changed) =
+            stage_task_draft(&store, &saved, serde_json::from_slice(&saved)?, draft())
+                .expect("stage task with a generated key");
+        assert!(changed);
+        assert!(is_generated_key(&key));
+        expected["tasks"] = json!([{
+            "key":key,"name":"draft","provider":"cloudflare","enable":false,
+            "group":"","remark":""
+        }]);
+        let created = store.load_raw(crate::CONFIG_NAME)?.expect("saved draft");
+        assert_eq!(serde_json::from_slice::<Value>(&created)?, expected);
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 2);
         Ok(())
     }
 

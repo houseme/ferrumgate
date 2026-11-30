@@ -218,10 +218,16 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert!(store.versions("ddns")?.is_empty());
 
     assert_eq!(
-        request(address, Method::POST, "/api/ddns/tasks", Some(&token))
-            .await?
-            .0,
-        StatusCode::METHOD_NOT_ALLOWED
+        request_with_body(
+            address,
+            Method::POST,
+            "/api/ddns/tasks",
+            Some(&token),
+            Some(r#"{"name":"Reader draft","provider":"cloudflare"}"#),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
     );
     let (status, providers) =
         request(address, Method::GET, "/api/ddns/providers", Some(&token)).await?;
@@ -913,6 +919,117 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let (status, records) = request(address, Method::GET, records_path, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
+
+    let tasks_path = "/api/ddns/tasks";
+    let task_draft = r#"{"key":"spare","name":" Backup DNS ","provider":" cloudflare ","group":" Lab ","remark":" Awaiting configuration "}"#;
+    let oversized_task = " ".repeat(8 * 1024 + 1);
+    for (credential, body, expected_status) in [
+        (None, task_draft, StatusCode::UNAUTHORIZED),
+        (Some(token.as_str()), task_draft, StatusCode::FORBIDDEN),
+        (
+            Some(writer.as_str()),
+            r#"{"name":"DNS","provider":"cloudflare","enable":true}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            r#"{"name":"DNS","provider":"cloudflare","credentials":{"secret":"fixture-extra-secret"}}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            r#"{"name":"DNS","provider":"cloudflare","ipv4":{"command":"fixture-command"}}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            r#"{"name":"DNS","provider":"cloudflare","webhook":{"url":"https://fixture.test"}}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            r#"{"name":"DNS","provider":"unknown"}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            r#"{"key":"012345abcdef","name":"DNS","provider":"cloudflare"}"#,
+            StatusCode::CONFLICT,
+        ),
+        (
+            Some(writer.as_str()),
+            oversized_task.as_str(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let (status, headers, bytes) =
+            request_with_body(address, Method::POST, tasks_path, credential, Some(body)).await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-"));
+    }
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(removed.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 13);
+
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::POST,
+        tasks_path,
+        Some(&writer),
+        Some(task_draft),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"key":"spare"})
+    );
+    expected["tasks"]
+        .as_array_mut()
+        .context("saved tasks")?
+        .push(json!({
+            "key":"spare", "enable":false, "provider":"cloudflare",
+            "name":"Backup DNS", "group":"Lab", "remark":"Awaiting configuration",
+        }));
+    let drafted = store.load_raw("ddns")?.context("saved task draft")?;
+    assert_eq!(serde_json::from_slice::<Value>(&drafted)?, expected);
+    let revisions = store.versions("ddns")?;
+    assert_eq!(revisions.len(), 14);
+    assert_eq!(store.read_version("ddns", &revisions[0].id)?, removed);
+
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::POST,
+        tasks_path,
+        Some(&writer),
+        Some(task_draft),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"key":"spare"})
+    );
+    assert_eq!(
+        request_with_body(
+            address,
+            Method::PUT,
+            "/api/ddns/tasks/spare/enable",
+            Some(&writer),
+            Some(r#"{"enable":true}"#)
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(drafted.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 14);
+    let (status, bytes) = request(address, Method::GET, tasks_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let active: Vec<Value> = serde_json::from_slice(&bytes)?;
+    assert!(active.iter().all(|task| task["key"] != "spare"));
 
     child.kill().await?;
     Ok(())
