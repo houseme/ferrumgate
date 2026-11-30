@@ -139,9 +139,9 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
     let directory = temporary.path().join("private");
     let store = ConfigStore::open(&directory)?;
     let password = "Fixture-WebDAV-credential";
-    let users = json!({"users": [{
+    let users = json!({"selfServicePassword": true, "users": [{
         "name": "shared", "password": bcrypt::hash(password, 4)?,
-        "root": temporary.path(), "readOnly": true
+        "root": temporary.path(), "readOnly": true, "remark": "before"
     }]});
     store.save("fileusers", &users)?;
     store.save(
@@ -191,12 +191,23 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
         },
         OffsetDateTime::now_utc(),
     )?;
+    let (_, fileuser_writer) = tokens.create(
+        TokenInput {
+            name: "fileuser-remark-writer".into(),
+            scopes: vec!["fileusers:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
     drop(tokens);
     drop(reserved);
 
     let (mut fgate, admin) = start(&directory).await?;
     let bearer = format!("Bearer {token}");
     let writer = format!("Bearer {writer}");
+    let fileuser_writer = format!("Bearer {fileuser_writer}");
     let status_path = "/api/webdav/status";
     assert_eq!(
         call(admin, Method::GET, status_path, None).await?.0,
@@ -209,6 +220,98 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
     assert_eq!(view["users"][0]["name"], "shared");
     assert_eq!(view["users"][0]["password"], "********");
     assert_eq!(view["users"][0]["services"], json!(["webdav"]));
+    assert_eq!(view["users"][0]["remark"], "before");
+
+    let remark_path = "/api/fileusers/SHARED/remark";
+    let before_users = store.load_raw("fileusers")?.context("shared users")?;
+    let update = json!({"remark":"  after  "});
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(bearer.as_str()), StatusCode::FORBIDDEN),
+        (Some(writer.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(admin, Method::PUT, remark_path, credential, Some(&update))
+                .await?
+                .0,
+            expected,
+        );
+    }
+    for invalid in [
+        json!({"remark":"after","password":"replacement"}),
+        json!({"remark":"x".repeat(513)}),
+        json!({"remark":"invalid\nremark"}),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::PUT,
+                remark_path,
+                Some(&fileuser_writer),
+                Some(&invalid)
+            )
+            .await?
+            .0,
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    assert_eq!(
+        request(
+            admin,
+            Method::PUT,
+            "/api/fileusers/missing/remark",
+            Some(&fileuser_writer),
+            Some(&update),
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND,
+    );
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(before_users.as_slice())
+    );
+    assert!(store.versions("fileusers")?.is_empty());
+    let (status, headers, body) = request(
+        admin,
+        Method::PUT,
+        remark_path,
+        Some(&fileuser_writer),
+        Some(&update),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"remark":"after"})
+    );
+    let mut expected = users;
+    expected["users"][0]["remark"] = "after".into();
+    let persisted = store.load_raw("fileusers")?.context("saved shared users")?;
+    assert_eq!(serde_json::from_slice::<Value>(&persisted)?, expected);
+    let versions = store.versions("fileusers")?;
+    assert_eq!(versions.len(), 1);
+    assert_eq!(
+        store.read_version("fileusers", &versions[0].id)?,
+        before_users
+    );
+    let (status, headers, _) = request(
+        admin,
+        Method::PUT,
+        remark_path,
+        Some(&fileuser_writer),
+        Some(&update),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.versions("fileusers")?.len(), 1);
+    let (_, body) = call(admin, Method::GET, "/api/fileusers", Some(&bearer)).await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?["users"][0]["remark"],
+        "before"
+    );
 
     assert_eq!(
         call(dav, Method::GET, "/visible.txt", None).await?.0,
@@ -240,6 +343,100 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
 
     let settings_path = "/api/webdav/settings";
     let before = store.load_raw("webdav")?.context("WebDAV settings")?;
+    let check_path = "/api/webdav/settings/check";
+    let check_plain = json!({"listenIp":"::1","port":next.port(),"tls":false});
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(bearer.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::POST,
+                check_path,
+                credential,
+                Some(&check_plain)
+            )
+            .await?
+            .0,
+            expected,
+        );
+    }
+    // The candidate port is still reserved. A metadata-only check
+    // neither starts a listener nor treats that reservation as an error.
+    let (status, _, body) = request(
+        admin,
+        Method::POST,
+        check_path,
+        Some(&writer),
+        Some(&check_plain),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"valid":true,"issues":[]})
+    );
+    for (proposal, issues) in [
+        (
+            json!({"listenIp":"127.0.0.1","port":next.port(),"tls":true,"serverName":"fixture-reference.example.test"}),
+            json!(["tlsProviderUnavailable"]),
+        ),
+        (
+            json!({"listenIp":"0.0.0.0","port":0,"tls":true,"serverName":"fixture-invalid/reference"}),
+            json!([
+                "tlsProviderUnavailable",
+                "nonLoopbackAddress",
+                "invalidPort",
+                "invalidServerName"
+            ]),
+        ),
+        (
+            json!({"port":next.port(),"tls":false,"serverName":"fixture-reference.example.test"}),
+            json!(["serverNameRequiresTls"]),
+        ),
+    ] {
+        let (status, headers, body) = request(
+            admin,
+            Method::POST,
+            check_path,
+            Some(&writer),
+            Some(&proposal),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"valid":false,"issues":issues})
+        );
+    }
+    assert_eq!(
+        request(
+            admin,
+            Method::POST,
+            check_path,
+            Some(&writer),
+            Some(&json!({
+                "port":next.port(), "tls":true, "certificateFile":"fixture-certificate-path"
+            }))
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        store.load_raw("webdav")?.as_deref(),
+        Some(before.as_slice())
+    );
+    assert!(store.versions("webdav")?.is_empty());
+    assert_eq!(
+        call(dav, Method::GET, "/visible.txt", Some(credentials))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+
     for (credential, status) in [
         (None, StatusCode::UNAUTHORIZED),
         (Some(bearer.as_str()), StatusCode::FORBIDDEN),
@@ -330,6 +527,11 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
     drop(reserved_next);
     let (mut restarted, admin) = start(&directory).await?;
     wait_for_listener(admin, next, &bearer).await?;
+    let (status, body) = call(admin, Method::GET, "/api/fileusers", Some(&bearer)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let view: Value = serde_json::from_slice(&body)?;
+    assert_eq!(view["users"][0]["remark"], "after");
+    assert_eq!(view["users"][0]["password"], "********");
     assert_eq!(
         call(next, Method::GET, "/visible.txt", Some(credentials))
             .await?
@@ -337,5 +539,113 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
         StatusCode::OK
     );
     stop(&mut restarted).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_shared_users_mount_metadata_without_webdav() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let store = ConfigStore::open(&directory)?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Admin-WebDAV-fixture$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-file-user-tests"
+        }),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["fileusers".into()], Instant::now())?;
+    let make_token = |scope: &str| -> Result<String> {
+        let (_, token) = tokens.create(
+            TokenInput {
+                name: scope.into(),
+                scopes: vec![scope.into()],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            OffsetDateTime::now_utc(),
+        )?;
+        Ok(format!("Bearer {token}"))
+    };
+    let reader = make_token("fileusers:read")?;
+    let writer = make_token("fileusers:write")?;
+    drop(tokens);
+
+    let (mut child, admin) = start(&directory).await?;
+    let (status, body) = call(admin, Method::GET, "/api/openapi.json", Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let paths = &serde_json::from_slice::<Value>(&body)?["paths"];
+    assert!(paths.get("/api/fileusers").is_none());
+    assert!(paths.get("/api/webdav/status").is_none());
+    stop(&mut child).await?;
+
+    let initial = json!({
+        "selfServicePassword": true,
+        "users": [
+            {
+                "name": "root-user",
+                "password": bcrypt::hash("fixture-root-password", 4)?,
+                "root": temporary.path().join("unmounted-root"),
+                "readOnly": true
+            },
+            {
+                "name": "mount-user",
+                "password": bcrypt::hash("fixture-mount-password", 4)?,
+                "mounts": [{"name":"test", "path":temporary.path().join("unmounted-mount"), "readOnly":true}],
+                "readOnly": false
+            }
+        ]
+    });
+    store.save("fileusers", &initial)?;
+    let (mut child, admin) = start(&directory).await?;
+    let (status, body) = call(admin, Method::GET, "/api/openapi.json", Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let paths = &serde_json::from_slice::<Value>(&body)?["paths"];
+    assert_eq!(
+        paths["/api/fileusers"]["get"]["x-required-scope"],
+        "fileusers:read"
+    );
+    assert_eq!(
+        paths["/api/fileusers/{name}/remark"]["put"]["x-required-scope"],
+        "fileusers:write"
+    );
+    assert!(paths.get("/api/webdav/status").is_none());
+    assert_eq!(
+        call(admin, Method::GET, "/api/fileusers", None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, body) = call(admin, Method::GET, "/api/fileusers", Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let view: Value = serde_json::from_slice(&body)?;
+    let users = view["users"].as_array().context("shared users")?;
+    assert_eq!(users.len(), 2);
+    for (user, name) in users.iter().zip(["root-user", "mount-user"]) {
+        assert_eq!(user["name"], name);
+        assert_eq!(user["password"], "********");
+        assert!(user.get("root").is_none());
+        assert!(user.get("mounts").is_none());
+        assert_eq!(user["services"], json!([]));
+    }
+    let path = "/api/fileusers/mount-user/remark";
+    let remark = json!({"remark":"preview"});
+    assert_eq!(
+        request(admin, Method::PUT, path, Some(&reader), Some(&remark))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, headers, body) =
+        request(admin, Method::PUT, path, Some(&writer), Some(&remark)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, remark);
+    let mut expected = initial;
+    expected["users"][1]["remark"] = "preview".into();
+    let raw = store.load_raw("fileusers")?.context("staged users")?;
+    assert_eq!(serde_json::from_slice::<Value>(&raw)?, expected);
+    assert_eq!(store.versions("fileusers")?.len(), 1);
+    stop(&mut child).await?;
     Ok(())
 }

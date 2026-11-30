@@ -115,6 +115,8 @@ pub(super) struct ManagementModules {
     ddns: Option<fg_ddns::Module>,
     #[cfg(feature = "mod-webdav")]
     webdav: Option<fg_webdav::Module>,
+    #[cfg(feature = "mod-webdav")]
+    fileusers: Option<Arc<fg_webdav::FileUsersStore>>,
     #[cfg(feature = "mod-filebrowser")]
     filebrowser: Option<fg_filebrowser::Module>,
     #[cfg(feature = "mod-protoroute")]
@@ -178,6 +180,9 @@ impl ManagementModules {
         } else {
             None
         };
+        #[cfg(feature = "mod-webdav")]
+        let webdav = webdav::prepare(store.clone(), settings, events.clone(), demo)
+            .context("prepare WebDAV")?;
         Ok(Self {
             #[cfg(feature = "mod-cron")]
             cron: if demo {
@@ -199,8 +204,9 @@ impl ManagementModules {
             ddns: ddns::prepare(store.clone(), events.clone(), settings)
                 .context("prepare dynamic DNS")?,
             #[cfg(feature = "mod-webdav")]
-            webdav: webdav::prepare(store.clone(), settings, events.clone(), demo)
-                .context("prepare WebDAV")?,
+            fileusers: webdav::prepare_fileusers(store.clone(), webdav.as_ref(), demo),
+            #[cfg(feature = "mod-webdav")]
+            webdav,
             #[cfg(feature = "mod-filebrowser")]
             filebrowser: if demo || disabled("filebrowser") {
                 None
@@ -354,10 +360,7 @@ impl ManagementModules {
             None => router,
         };
         #[cfg(feature = "mod-webdav")]
-        let router = match &self.webdav {
-            Some(module) => webdav::mount(router, module),
-            None => router,
-        };
+        let router = webdav::mount(router, self.webdav.as_ref(), self.fileusers.as_ref());
         #[cfg(feature = "mod-filebrowser")]
         let router = match &self.filebrowser {
             Some(module) => module.mount_admin(router),

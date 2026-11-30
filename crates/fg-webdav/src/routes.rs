@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
 };
 use fg_config::ConfigStore;
-use fg_files::{FileUsers, FileUsersStore, SaveError};
+use fg_files::{FileUsers, FileUsersStore, FileUsersView, SaveError};
 use serde_json::json;
 use tokio::sync::RwLock;
 
@@ -214,11 +214,25 @@ async fn restart(state: Arc<RoutesState>) -> Response {
 
 /// Returns shared user details with credentials and configuration errors filtered.
 pub async fn get_fileusers(store: Arc<FileUsersStore>) -> Response {
+    Json(fileusers_view(&store)).into_response()
+}
+
+/// Returns standalone shared-user metadata without filesystem locations.
+pub fn get_fileusers_metadata(store: &FileUsersStore) -> Response {
+    let mut view = fileusers_view(store);
+    for user in &mut view.users {
+        user.root.clear();
+        user.mounts.clear();
+    }
+    Json(view).into_response()
+}
+
+fn fileusers_view(store: &FileUsersStore) -> FileUsersView {
     let mut view = store.view();
     if view.load_error.is_some() {
         view.load_error = Some("invalid shared file users configuration".into());
     }
-    Json(view).into_response()
+    view
 }
 
 async fn get_fileusers_secrets(store: Arc<FileUsersStore>) -> Response {

@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt,
+    fmt, fs,
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
@@ -156,6 +156,14 @@ pub enum SaveError {
     Validation(Vec<ValidationProblem>),
     RequiredByService(Vec<ServiceKind>),
     Persist(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StageRemarkError {
+    InvalidRemark,
+    NotFound,
+    Conflict,
+    Unavailable,
 }
 
 impl fmt::Display for SaveError {
@@ -617,6 +625,13 @@ impl FileUsersStore {
         }
     }
 
+    /// Opens a standalone management snapshot only for an explicit regular file.
+    pub fn open_explicit(store: Arc<ConfigStore>) -> Option<Arc<Self>> {
+        fs::symlink_metadata(store.dir().join(format!("{CONFIG_NAME}.json")))
+            .is_ok_and(|metadata| metadata.is_file())
+            .then(|| Self::open(store))
+    }
+
     /// Loads `fileusers.json` with custom throttle, reporter, bcrypt cost, and clock.
     pub fn load_with_options(
         store: Arc<ConfigStore>,
@@ -701,6 +716,45 @@ impl FileUsersStore {
             .expect("fileusers state poisoned")
             .config
             .clone()
+    }
+
+    /// Stages one user's display remark for the next startup without changing
+    /// the active authentication snapshot or its verification cache.
+    pub fn stage_remark(
+        &self,
+        name: &str,
+        remark: &str,
+    ) -> Result<(String, bool), StageRemarkError> {
+        let remark = remark.trim();
+        if remark.chars().count() > 512 || remark.chars().any(char::is_control) {
+            return Err(StageRemarkError::InvalidRemark);
+        }
+        let raw = self
+            .store
+            .load_raw(CONFIG_NAME)
+            .map_err(|_| StageRemarkError::Unavailable)?
+            .ok_or(StageRemarkError::NotFound)?;
+        let mut config: FileUsers =
+            serde_json::from_slice(&raw).map_err(|_| StageRemarkError::Unavailable)?;
+        if !validate_users(&config.users, false).is_empty() {
+            return Err(StageRemarkError::Unavailable);
+        }
+        let name = name.to_lowercase();
+        let user = config
+            .users
+            .iter_mut()
+            .find(|user| user.name.to_lowercase() == name)
+            .ok_or(StageRemarkError::NotFound)?;
+        if user.remark == remark {
+            return Ok((remark.to_owned(), false));
+        }
+        user.remark = remark.to_owned();
+        let saved = self
+            .store
+            .save_if_unchanged(CONFIG_NAME, Some(&raw), &config)
+            .map_err(|_| StageRemarkError::Unavailable)?
+            .ok_or(StageRemarkError::Conflict)?;
+        Ok((remark.to_owned(), saved.changed))
     }
 
     /// Returns the masked view for `GET /api/fileusers`.

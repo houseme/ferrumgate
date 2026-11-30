@@ -13,11 +13,12 @@ use std::{collections::HashSet, sync::Arc, time::SystemTime};
 use anyhow::{Context, Result};
 use fg_config::{ConfigStore, Loaded};
 use fg_core::events::EventBus;
-use fg_files::{FailureReporter, FileUsersStore, ServiceKind, ServiceUsage, Throttle};
+use fg_files::{FailureReporter, ServiceKind, ServiceUsage, Throttle};
 use fg_net::openports::OpenPorts;
 use rustls::server::ResolvesServerCert;
 use tokio::sync::{RwLock, watch};
 
+pub use fg_files::{FileUsersStore, users::StageRemarkError};
 pub use model::{LocalUser, RuntimeTimeouts, Settings, limits};
 pub use routes::{PersistFn, RoutesState, mount, mount_fileusers};
 pub use runtime::{RuntimeSnapshot, RuntimeStatus, WebDavRuntime};

@@ -3,12 +3,16 @@ use std::{net::IpAddr, sync::Arc};
 use anyhow::Result;
 use axum::{
     Json,
+    extract::Path,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
-use fg_webdav::{CONFIG_NAME, LocalUser, Module, RoutesState, RuntimeStatus, Settings, routes};
+use fg_webdav::{
+    CONFIG_NAME, FileUsersStore, LocalUser, Module, RoutesState, RuntimeStatus, Settings,
+    StageRemarkError, routes,
+};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tokio::sync::Semaphore;
 
@@ -32,11 +36,39 @@ pub(super) fn prepare(
     Module::configured(store, events)
 }
 
-pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
+pub(super) fn prepare_fileusers(
+    store: Arc<ConfigStore>,
+    module: Option<&Module>,
+    demo: bool,
+) -> Option<Arc<FileUsersStore>> {
+    if demo {
+        return None;
+    }
+    if let Some(module) = module {
+        return Some(module.routes_state().shared_users.clone());
+    }
+    FileUsersStore::open_explicit(store)
+}
+
+pub(super) fn mount(
+    router: ApiRouter,
+    module: Option<&Module>,
+    fileusers: Option<&Arc<FileUsersStore>>,
+) -> ApiRouter {
+    let workers = Arc::new(Semaphore::new(2));
+    let router = match module {
+        Some(webdav) => mount_webdav(router, webdav, workers.clone()),
+        None => router,
+    };
+    match fileusers {
+        Some(users) => mount_fileusers(router, users.clone(), workers, module.is_none()),
+        None => router,
+    }
+}
+
+fn mount_webdav(router: ApiRouter, module: &Module, workers: Arc<Semaphore>) -> ApiRouter {
     let settings = module.routes_state();
     let status = settings.clone();
-    let users = settings.shared_users.clone();
-    let workers = Arc::new(Semaphore::new(2));
     router
         .route(Method::GET, SETTINGS_PATH, "Get masked WebDAV settings", {
             let state = settings.clone();
@@ -70,17 +102,99 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             },
         )
         .route(
+            Method::POST,
+            "/api/webdav/settings/check",
+            "Preview managed WebDAV listener metadata",
+            |ApiJson(proposal): ApiJson<fg_webdav::validate::ListenerProposal>| async move {
+                Json(fg_webdav::validate::preview_managed_listener(&proposal))
+            },
+        )
+        .route(
             Method::GET,
             "/api/webdav/status",
             "Get WebDAV listener status",
             move || routes::get_status(status),
         )
+}
+
+fn mount_fileusers(
+    router: ApiRouter,
+    users: Arc<FileUsersStore>,
+    workers: Arc<Semaphore>,
+    hide_paths: bool,
+) -> ApiRouter {
+    let view = users.clone();
+    router
         .route(
             Method::GET,
             "/api/fileusers",
             "List shared file service users",
-            move || routes::get_fileusers(users),
+            move || async move {
+                if hide_paths {
+                    routes::get_fileusers_metadata(&view)
+                } else {
+                    routes::get_fileusers(view).await
+                }
+            },
         )
+        .route(
+            Method::PUT,
+            "/api/fileusers/{name}/remark",
+            "Stage a shared file user remark",
+            move |Path(name): Path<String>, ApiJson(update): ApiJson<RemarkUpdate>| async move {
+                let permit = workers.try_acquire_owned().map_err(|_| {
+                    ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "WebDAV configuration workers are busy",
+                    )
+                })?;
+                let (remark, changed) = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    users.stage_remark(&name, &update.remark)
+                })
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "shared file user update failed",
+                    )
+                })?
+                .map_err(remark_error)?;
+                let mut headers = HeaderMap::new();
+                if changed {
+                    headers.insert(
+                        "x-ferrumgate-activation",
+                        HeaderValue::from_static("restart"),
+                    );
+                }
+                Ok::<_, ApiError>((headers, Json(serde_json::json!({ "remark": remark }))))
+            },
+        )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemarkUpdate {
+    remark: String,
+}
+
+fn remark_error(error: StageRemarkError) -> ApiError {
+    match error {
+        StageRemarkError::InvalidRemark => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid shared file user remark")
+        }
+        StageRemarkError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "shared file user not found")
+        }
+        StageRemarkError::Conflict => ApiError::new(
+            StatusCode::CONFLICT,
+            "shared file user configuration changed; read it and retry",
+        ),
+        StageRemarkError::Unavailable => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared file user configuration unavailable",
+        ),
+    }
 }
 
 #[derive(Deserialize)]

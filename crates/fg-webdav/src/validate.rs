@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use fg_files::{FileUsersStore, IpNet, hash_password, is_bcrypt_hash, is_exposable, mask_password};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{LocalUser, Settings, limits};
 
@@ -20,19 +20,91 @@ pub struct Problem {
     pub reason: String,
 }
 
+/// Listener metadata for a readiness preview. The reference name is only
+/// checked for syntax; it is never used to locate certificate files.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListenerProposal {
+    pub listen_ip: Option<IpAddr>,
+    pub port: u16,
+    pub tls: bool,
+    pub server_name: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListenerPreview {
+    pub valid: bool,
+    pub issues: Vec<ListenerIssue>,
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum ListenerIssue {
+    TlsProviderUnavailable,
+    NonLoopbackAddress,
+    InvalidPort,
+    InvalidServerName,
+    ServerNameRequiresTls,
+}
+
+impl ListenerIssue {
+    fn message(self) -> &'static str {
+        match self {
+            Self::TlsProviderUnavailable => {
+                "WebDAV TLS requires the live gateway certificate provider"
+            }
+            Self::NonLoopbackAddress => "WebDAV HTTP listener must bind to loopback",
+            Self::InvalidPort => "port must be between 1 and 65535",
+            Self::InvalidServerName => "invalid TLS server name",
+            Self::ServerNameRequiresTls => "server name requires TLS",
+        }
+    }
+}
+
+fn managed_transport_issues(settings: &Settings) -> impl Iterator<Item = ListenerIssue> {
+    let tls = (settings.enable && settings.tls).then_some(ListenerIssue::TlsProviderUnavailable);
+    let address = (settings.enable
+        && !settings
+            .managed_listen_ip()
+            .is_some_and(|address| address.is_loopback()))
+    .then_some(ListenerIssue::NonLoopbackAddress);
+    tls.into_iter().chain(address)
+}
+
+/// Reports metadata blockers for an enabled managed listener. This check
+/// never binds, loads certificates, or validates account directories.
+pub fn preview_managed_listener(proposal: &ListenerProposal) -> ListenerPreview {
+    let settings = Settings {
+        enable: true,
+        listen_ip: proposal.listen_ip,
+        port: proposal.port,
+        tls: proposal.tls,
+        ..Settings::default()
+    };
+    let mut issues: Vec<_> = managed_transport_issues(&settings).collect();
+    if settings.port == 0 {
+        issues.push(ListenerIssue::InvalidPort);
+    }
+    if let Some(name) = &proposal.server_name {
+        if !settings.tls {
+            issues.push(ListenerIssue::ServerNameRequiresTls);
+        } else if name.len() > 253
+            || rustls::pki_types::ServerName::try_from(name.as_str()).is_err()
+        {
+            issues.push(ListenerIssue::InvalidServerName);
+        }
+    }
+    ListenerPreview {
+        valid: issues.is_empty(),
+        issues,
+    }
+}
+
 /// Checks the directory-mode runtime contract without binding a listener.
 pub fn validate_managed_settings(settings: &Settings, users: &FileUsersStore) -> Result<()> {
-    if settings.enable {
-        ensure!(
-            !settings.tls,
-            "WebDAV TLS requires the live gateway certificate provider"
-        );
-        ensure!(
-            settings
-                .managed_listen_ip()
-                .is_some_and(|address| address.is_loopback()),
-            "WebDAV HTTP listener must bind to loopback"
-        );
+    if let Some(issue) = managed_transport_issues(settings).next() {
+        anyhow::bail!(issue.message());
     }
     let problems = validate_settings(settings, users.usable_user_count(), true);
     ensure!(
