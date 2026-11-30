@@ -1,6 +1,6 @@
 use std::{process::Stdio, time::Duration};
 
-use tokio::process::Command;
+use tokio::{io::AsyncWriteExt, process::Command};
 
 use anyhow::Result;
 use serde_json::json;
@@ -32,26 +32,74 @@ fn seed_history(
 }
 
 #[tokio::test]
-async fn rollback_offline_rewrites_files_and_keeps_history() -> Result<()> {
+async fn rollback_last_restores_the_newest_version_across_configurations() -> Result<()> {
     let directory = tempfile::tempdir()?;
     // A marker file proves this is a configuration directory.
     std::fs::write(directory.path().join("ferrumgate.json"), "{}\n")?;
     let store = seed_history(directory.path(), "ddns")?;
-    let output = rollback_command(directory.path(), &["--last", "--yes"])
+    store.save("cron", &json!({"step": 1}))?;
+    store.save("cron", &json!({"step": 2}))?;
+    store.save("ddns", &json!({"step": 3}))?;
+    let ddns_versions = store.versions("ddns")?;
+    let cron_versions = store.versions("cron")?;
+    let newest = &ddns_versions[0];
+    assert!(ddns_versions[1].id < cron_versions[0].id && cron_versions[0].id < newest.id);
+
+    let listed = rollback_command(directory.path(), &["--list"])
         .output()
-        .await
-        .expect("run fgate rollback");
+        .await?;
+    assert!(listed.status.success());
+    let listing = String::from_utf8(listed.stdout)?;
+    let expected_id = newest.id.to_string();
+    assert!(
+        listing.lines().any(|line| {
+            line.split_whitespace()
+                .eq(["2", "ddns", expected_id.as_str()])
+        }),
+        "{listing}"
+    );
+
+    let output = tokio::time::timeout(
+        DEADLINE,
+        rollback_command(directory.path(), &["--last", "--yes"]).output(),
+    )
+    .await??;
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("已直接改写配置文件"), "{stdout}");
-    let mut expected = serde_json::to_vec_pretty(&json!({"step": 1}))?;
-    expected.push(b'\n');
     assert_eq!(
-        store.load_raw("ddns")?.as_deref(),
-        Some(expected.as_slice())
+        store.load_raw("ddns")?.expect("restored configuration"),
+        store.read_version("ddns", &newest.id)?
     );
-    let versions = store.versions("ddns")?;
-    assert_eq!(versions.len(), 1, "the replaced content was archived");
+    let untouched = store.load_raw("cron")?.expect("other configuration");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&untouched)?,
+        json!({"step": 2})
+    );
+    assert_eq!(store.versions("ddns")?.len(), ddns_versions.len());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rollback_picker_restores_the_newest_version_of_the_selected_configuration() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    std::fs::write(directory.path().join("ferrumgate.json"), "{}\n")?;
+    let store = seed_history(directory.path(), "ddns")?;
+    store.save("ddns", &json!({"step": 3}))?;
+    let mut child = rollback_command(directory.path(), &["--yes"])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("interactive rollback input");
+    stdin.write_all(b"1\n").await?;
+    drop(stdin);
+    let output = tokio::time::timeout(DEADLINE, child.wait_with_output()).await??;
+    assert!(output.status.success());
+    let restored = store.load_raw("ddns")?.expect("restored configuration");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&restored)?,
+        json!({"step": 2})
+    );
     Ok(())
 }
 

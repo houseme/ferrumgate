@@ -10,7 +10,7 @@ use axum::{
     http::{Method, StatusCode},
 };
 use fg_core::access_path::{self, AccessPath, Change, Hop, HopRegistry, PathRisk, SavedConfig};
-use fg_core::apply_hold::ApplyHold;
+use fg_core::apply_hold::{AlreadyPending, ApplyHold};
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -43,6 +43,18 @@ pub struct ChangesetState {
 pub struct HoldView {
     pub active: bool,
     pub pending: Vec<String>,
+}
+
+impl HoldView {
+    fn new(active: bool, pending: AlreadyPending) -> Self {
+        Self {
+            active,
+            pending: pending
+                .into_iter()
+                .map(|(module, key)| format!("{module}/{key}"))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -104,13 +116,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                 async move {
                     let _operation = gate.try_acquire().map_err(|_| CHANGESET_BUSY)?;
                     let pending = state.hold.begin();
-                    Ok::<_, ApiError>(Json(HoldView {
-                        active: true,
-                        pending: pending
-                            .into_iter()
-                            .map(|(module, key)| format!("{module}/{key}"))
-                            .collect(),
-                    }))
+                    Ok::<_, ApiError>(Json(HoldView::new(true, pending)))
                 }
             },
         )
@@ -150,7 +156,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                     .await
                     .map_err(|_| ApiError::internal())?;
                     let timeout = confirm_timeout(&state.settings);
-                    let applied = state.hold.pending().len();
+                    let applied = state.hold.pending_count();
                     // Leave time for the response to reach the client. Keep
                     // the permit through the delayed release so a discard or
                     // another apply cannot overtake it.
@@ -207,15 +213,8 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             move || {
                 let state = path_view.clone();
                 async move {
-                    Ok::<_, ApiError>(Json(HoldView {
-                        active: state.hold.is_active(),
-                        pending: state
-                            .hold
-                            .pending()
-                            .into_iter()
-                            .map(|(module, key)| format!("{module}/{key}"))
-                            .collect(),
-                    }))
+                    let (active, pending) = state.hold.snapshot();
+                    Ok::<_, ApiError>(Json(HoldView::new(active, pending)))
                 }
             },
         )

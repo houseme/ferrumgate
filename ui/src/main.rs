@@ -8,13 +8,17 @@ mod cron_view;
 mod ddns_view;
 mod diagnostics_view;
 mod docker_view;
+mod filebrowser_view;
 mod forward_view;
+mod history_view;
 mod list;
 mod openapi_view;
 mod perf_view;
+mod protocol_view;
 mod storage_view;
 mod system_view;
 mod web_view;
+mod wol_view;
 
 use leptos::{html, prelude::*};
 use wasm_bindgen::JsCast;
@@ -30,28 +34,36 @@ enum Route {
     Web,
     Certificates,
     Forward,
+    Protocol,
     Performance,
     Docker,
+    FileBrowser,
     Cron,
+    Wol,
     System,
     Backup,
     ApiDocs,
+    History,
     Audit,
 }
 
 impl Route {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 16] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
         Self::Certificates,
         Self::Forward,
+        Self::Protocol,
         Self::Performance,
         Self::Docker,
+        Self::FileBrowser,
         Self::Cron,
+        Self::Wol,
         Self::System,
         Self::Backup,
         Self::ApiDocs,
+        Self::History,
         Self::Audit,
     ];
 
@@ -62,12 +74,16 @@ impl Route {
             Self::Web => "#/web",
             Self::Certificates => "#/certificates",
             Self::Forward => "#/forward",
+            Self::Protocol => "#/protocol-routing",
             Self::Performance => "#/performance",
             Self::Docker => "#/docker",
+            Self::FileBrowser => "#/filebrowser",
             Self::Cron => "#/cron",
+            Self::Wol => "#/wol",
             Self::System => "#/system",
             Self::Backup => "#/backup",
             Self::ApiDocs => "#/api-docs",
+            Self::History => "#/history",
             Self::Audit => "#/audit",
         }
     }
@@ -79,18 +95,22 @@ impl Route {
             Self::Web => "Web 服务",
             Self::Certificates => "SSL 证书",
             Self::Forward => "端口转发",
+            Self::Protocol => "协议分流",
             Self::Performance => "站点性能",
             Self::Docker => "Docker",
+            Self::FileBrowser => "File Browser",
             Self::Cron => "计划任务",
+            Self::Wol => "网络唤醒",
             Self::System => "系统",
             Self::Backup => "备份",
             Self::ApiDocs => "API 文档",
+            Self::History => "配置历史",
             Self::Audit => "操作审计",
         }
     }
 
     fn requires_admin(self) -> bool {
-        matches!(self, Self::Audit)
+        matches!(self, Self::Audit | Self::History)
     }
 
     fn parse(hash: &str) -> Option<Self> {
@@ -469,14 +489,18 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
         <nav class="workspace-nav" aria-label="管理页面">{links}</nav>
         {move || match app.route.get() {
             Route::Audit if administrator => view! { <audit_view::AuditView/> }.into_any(),
-            Route::Overview | Route::Audit => view! { <Overview app status=status.get_value()/> }.into_any(),
+            Route::History if administrator => view! { <history_view::HistoryView/> }.into_any(),
+            Route::Overview | Route::Audit | Route::History => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Ddns => view! { <ddns_view::DdnsView/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
             Route::Certificates => view! { <cert_view::CertView/> }.into_any(),
             Route::Forward => view! { <forward_view::ForwardView/> }.into_any(),
+            Route::Protocol => view! { <protocol_view::ProtocolView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
+            Route::FileBrowser => view! { <filebrowser_view::FileBrowserView/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
+            Route::Wol => view! { <wol_view::WolView/> }.into_any(),
             Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
             Route::ApiDocs => view! { <openapi_view::OpenApiView/> }.into_any(),

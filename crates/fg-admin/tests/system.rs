@@ -77,6 +77,14 @@ async fn get(admin: &Admin, path: &str) -> Result<(StatusCode, serde_json::Value
 }
 
 async fn get_raw(admin: &Admin, path: &str) -> Result<(StatusCode, HeaderMap, hyper::body::Bytes)> {
+    get_raw_with_headers(admin, path, &[]).await
+}
+
+async fn get_raw_with_headers(
+    admin: &Admin,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(StatusCode, HeaderMap, hyper::body::Bytes)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let service = axum::Router::new().merge(admin.router.clone());
@@ -93,15 +101,199 @@ async fn get_raw(admin: &Admin, path: &str) -> Result<(StatusCode, HeaderMap, hy
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    let request = hyper::Request::builder()
+    let mut request = hyper::Request::builder()
         .uri(path)
-        .header("host", address.to_string())
-        .body(http_body_util::Full::new(hyper::body::Bytes::new()))?;
+        .header("host", address.to_string());
+    for &(name, value) in headers {
+        request = request.header(name, value);
+    }
+    let request = request.body(http_body_util::Full::new(hyper::body::Bytes::new()))?;
     let response = sender.send_request(request).await?;
     let (parts, body) = response.into_parts();
     let bytes = http_body_util::BodyExt::collect(body).await?.to_bytes();
     server.abort();
     Ok((parts.status, parts.headers, bytes))
+}
+
+#[tokio::test]
+async fn configuration_history_reports_bounded_metadata_to_administrator_sessions() -> Result<()> {
+    use fg_auth::token::{TokenInput, TokenManager};
+    use fg_config::{ConfigStore, DEFAULT_HISTORY_KEEP};
+    use serde_json::{Value, json};
+    use std::time::{Instant, SystemTime};
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+    const CATALOG: &str = "/api/history";
+    const VERSIONS: &str = "/api/history/versions";
+    const WEB_VERSIONS: &str = "/api/history/versions?name=webservice";
+    const OLD_CONFIG: &[u8] = br#"{"previous":"history-content-fixture"}"#;
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    store.enable_history(DEFAULT_HISTORY_KEEP, &["custom-private"]);
+    store.write_raw("webservice", OLD_CONFIG)?;
+    store.write_raw("webservice", br#"{"current":"current-content-fixture"}"#)?;
+    let original = store.versions("webservice")?.remove(0);
+
+    // Add filesystem fixtures to exercise retained data from earlier policies.
+    let history = dir.path().join("history");
+    for name in ["account", "tokens", "custom-private", "empty-config"] {
+        std::fs::create_dir(history.join(name))?;
+        if name != "empty-config" {
+            std::fs::write(
+                history.join(name).join("20000101T000000.000000000Z.json"),
+                b"private-fixture",
+            )?;
+        }
+    }
+    for second in 0..DEFAULT_HISTORY_KEEP {
+        std::fs::write(
+            history
+                .join("webservice")
+                .join(format!("20000101T0000{second:02}.000000000Z.json")),
+            b"version-fixture",
+        )?;
+    }
+
+    let admin_password = "fixture-administrator-password";
+    let viewer_password = "fixture-viewer-password";
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash(admin_password, 4)?,
+            "sessionSecret": "fixture-session-key-for-tests-only",
+            "users": [{"username": "viewer", "passwordHash": bcrypt::hash(viewer_password, 4)?,
+                "role": "readonly"}]
+        }),
+    )?;
+    let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let accounts = Arc::new(accounts);
+    let admin_cookie = format!(
+        "gately_token={}",
+        accounts
+            .login("operator", admin_password)?
+            .expect("admin session")
+            .token
+    );
+    let viewer_cookie = format!(
+        "gately_token={}",
+        accounts
+            .login("viewer", viewer_password)?
+            .expect("viewer session")
+            .token
+    );
+    let tokens = Arc::new(TokenManager::open(store.clone(), [], Instant::now())?);
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "history fixture".into(),
+            scopes: vec!["*".into()],
+            expires_at: None,
+            disabled: false,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let bearer = format!("Bearer {token}");
+    let registry = Registry::new(&["webservice"]);
+    let enabled = registry.resolve_enabled(&[], false);
+    let router = ApiRouter::new(|_| None)
+        .with_token_authentication(tokens)
+        .with_accounts(accounts.clone(), "", false)?;
+    let admin = SystemRoutes {
+        config_dir: dir.path().into(),
+        modules: Arc::new((registry, enabled)),
+        started_at: SystemTime::now(),
+        settings: Arc::new(Settings::default()),
+        public_ip: unreachable_lookup(),
+        probe_head: unreachable_head(),
+        onboarding_store: store,
+        hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
+        admin_listen: "127.0.0.1:16680".parse()?,
+        external_admin_origin: false,
+        hops: Arc::new(fg_core::access_path::HopRegistry::default()),
+        signing_key: Arc::new(vec![0u8; 32]),
+        accounts,
+    }
+    .register(router)
+    .finish();
+
+    for path in [CATALOG, VERSIONS] {
+        let document = &admin.document()["paths"][path];
+        assert_eq!(document["get"]["x-required-scope"], "!denied");
+        assert_eq!(document["get"]["x-token-allowed"], false);
+        assert_eq!(document.as_object().unwrap().len(), 1);
+    }
+    for path in [CATALOG, WEB_VERSIONS] {
+        assert_eq!(get_raw(&admin, path).await?.0, StatusCode::UNAUTHORIZED);
+        for headers in [
+            [("cookie", viewer_cookie.as_str())],
+            [("authorization", bearer.as_str())],
+        ] {
+            assert_eq!(
+                get_raw_with_headers(&admin, path, &headers).await?.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+
+    let headers = [("cookie", admin_cookie.as_str())];
+    let (status, response_headers, body) = get_raw_with_headers(&admin, CATALOG, &headers).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response_headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"configs": [{"name":"webservice"}]})
+    );
+
+    let (status, response_headers, body) =
+        get_raw_with_headers(&admin, WEB_VERSIONS, &headers).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response_headers[header::CACHE_CONTROL], "no-store");
+    let response: Value = serde_json::from_slice(&body)?;
+    assert_eq!(response["truncated"], true);
+    let versions = response["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), DEFAULT_HISTORY_KEEP);
+    assert_eq!(
+        versions[0],
+        json!({
+            "id": original.id.to_string(),
+            "time": original.time.format(&Rfc3339)?,
+            "size": OLD_CONFIG.len(),
+        })
+    );
+    assert_eq!(versions.last().unwrap()["id"], "20000101T000001.000000000Z");
+    assert!(!String::from_utf8_lossy(&body).contains("content-fixture"));
+
+    for name in [
+        "account",
+        "tokens",
+        "custom-private",
+        "empty-config",
+        "missing-config",
+    ] {
+        let path = format!("{VERSIONS}?name={name}");
+        let (status, response_headers, body) =
+            get_raw_with_headers(&admin, &path, &headers).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response_headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"versions":[], "truncated":false})
+        );
+    }
+    for path in [
+        VERSIONS,
+        "/api/history/versions?name=.",
+        "/api/history/versions?name=a&name=b",
+    ] {
+        let (status, _, body) = get_raw_with_headers(&admin, path, &headers).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error":"invalid configuration history query"})
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]

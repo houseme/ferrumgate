@@ -72,6 +72,48 @@ fn history_skips_private_configurations_and_custom_exclusions() -> Result<()> {
 }
 
 #[test]
+fn management_history_is_bounded_and_applies_exclusions_to_retained_records() -> Result<()> {
+    let dir = TempConfigDir::new()?;
+    let store = ConfigStore::open(&dir.path())?;
+    store.enable_history(32, &[]);
+    for n in 0_u8..=32 {
+        store.write_raw("webservice", &[n])?;
+    }
+    let root = store.dir().join("history");
+    for name in ["tokens", "custom", "empty"] {
+        fs::create_dir(root.join(name))?;
+    }
+    for name in ["tokens", "custom"] {
+        fs::write(
+            root.join(name).join("20261201T000000.000000000Z.json"),
+            b"private",
+        )?;
+    }
+    fs::write(root.join("empty").join("invalid.json"), b"ignored")?;
+    store.enable_history(30, &["custom"]);
+
+    assert_eq!(store.history_catalog()?, ["webservice"]);
+    let all = store.versions("webservice")?;
+    let (recent, truncated) = store.recent_history_versions("webservice")?;
+    assert!(truncated);
+    assert_eq!(recent.len(), 30);
+    assert!(
+        recent
+            .iter()
+            .zip(&all)
+            .all(|(recent, all)| recent.id == all.id
+                && recent.time == all.time
+                && recent.size == all.size)
+    );
+    for name in ["tokens", "custom", "missing", "empty"] {
+        let (versions, truncated) = store.recent_history_versions(name)?;
+        assert!(versions.is_empty());
+        assert!(!truncated);
+    }
+    Ok(())
+}
+
+#[test]
 fn history_serializes_concurrent_writes_into_one_version_chain() -> Result<()> {
     let dir = TempConfigDir::new()?;
     let store = ConfigStore::open(&dir.path())?;
@@ -154,6 +196,8 @@ fn history_files_are_private_and_symlinks_are_unavailable() -> Result<()> {
     fs::remove_file(&version)?;
     symlink(store.dir().join("webservice.json"), &version)?;
     assert!(store.versions("webservice")?.is_empty());
+    assert!(store.history_catalog()?.is_empty());
+    assert!(store.recent_history_versions("webservice")?.0.is_empty());
     assert!(store.read_version("webservice", id).is_err());
     Ok(())
 }

@@ -30,6 +30,15 @@ impl Default for ApplyHold {
 /// What `begin` returns: items already queued when a second batch starts.
 pub type AlreadyPending = Vec<(String, String)>;
 
+impl Inner {
+    fn pending_keys(&self) -> AlreadyPending {
+        self.actions
+            .iter()
+            .map(|(module, key, _)| (module.clone(), key.clone()))
+            .collect()
+    }
+}
+
 impl ApplyHold {
     pub fn new() -> Self {
         Self::default()
@@ -43,11 +52,7 @@ impl ApplyHold {
     /// caller can merge them into this one.
     pub fn begin(&self) -> AlreadyPending {
         let mut inner = self.0.lock().expect("apply hold poisoned");
-        let pending = inner
-            .actions
-            .iter()
-            .map(|(module, key, _)| (module.clone(), key.clone()))
-            .collect();
+        let pending = inner.pending_keys();
         inner.active = true;
         pending
     }
@@ -74,13 +79,18 @@ impl ApplyHold {
 
     /// The queued items in registration order.
     pub fn pending(&self) -> Vec<(String, String)> {
-        self.0
-            .lock()
-            .expect("apply hold poisoned")
-            .actions
-            .iter()
-            .map(|(module, key, _)| (module.clone(), key.clone()))
-            .collect()
+        self.0.lock().expect("apply hold poisoned").pending_keys()
+    }
+
+    /// Reads the active flag and queued items from the same hold state.
+    pub fn snapshot(&self) -> (bool, AlreadyPending) {
+        let inner = self.0.lock().expect("apply hold poisoned");
+        (inner.active, inner.pending_keys())
+    }
+
+    /// Counts queued actions without copying their keys.
+    pub fn pending_count(&self) -> usize {
+        self.0.lock().expect("apply hold poisoned").actions.len()
     }
 
     /// Runs every action in registration order without holding the lock.
@@ -127,6 +137,8 @@ mod tests {
             hold.pending(),
             vec![("portforward".to_owned(), "a".to_owned())]
         );
+        assert_eq!(hold.pending_count(), 1);
+        assert_eq!(hold.snapshot(), (true, hold.pending()));
     }
 
     #[test]
@@ -161,9 +173,9 @@ mod tests {
             "reentrant",
             Box::new(move || {
                 // The hold stays active until confirm or discard, but the queue
-                // lock is gone while actions run: re-entering pending() here
+                // lock is gone while actions run: re-entering snapshot() here
                 // would deadlock if release kept the guard.
-                assert!(inner.pending().is_empty());
+                assert_eq!(inner.snapshot(), (true, Vec::new()));
             }),
         );
         assert_eq!(hold.release(), 1);
@@ -173,6 +185,7 @@ mod tests {
         );
         hold.drop_all();
         assert!(!hold.is_active());
+        assert_eq!(hold.snapshot(), (false, Vec::new()));
     }
 
     #[test]
