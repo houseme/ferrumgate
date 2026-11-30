@@ -1680,6 +1680,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hickory-resolver",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-rustls",
  "hyper-util",

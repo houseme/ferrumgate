@@ -5,6 +5,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -24,7 +25,8 @@ use hyper::{
     body::{Bytes, Frame},
     header::{
         ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, HeaderMap, HeaderValue, IF_RANGE, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
+        CONTENT_TYPE, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
+        LAST_MODIFIED, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
     },
 };
 use percent_encoding::percent_decode_str;
@@ -105,6 +107,14 @@ pub(crate) struct StaticFiles {
     clean_urls: bool,
     not_found: Option<PathBuf>,
     gzip: bool,
+}
+
+struct OpenStaticFile {
+    file: std::fs::File,
+    name: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+    status: StatusCode,
 }
 
 impl StaticFiles {
@@ -195,12 +205,29 @@ impl StaticFiles {
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
-        let (file, name, size, mut status) = result;
+        let OpenStaticFile {
+            file,
+            name,
+            size,
+            modified,
+            mut status,
+        } = result;
         let media = mime_guess::from_path(&name).first_or_octet_stream();
         let gzip_available = self.gzip
             && status == StatusCode::OK
             && size >= compress::MIN_COMPRESS_SIZE as u64
             && compress::compressible(media.as_ref());
+        let last_modified = modified.and_then(file_modification_date);
+        if let Some((date, value)) = &last_modified
+            && not_modified_since(headers, *date)
+        {
+            let mut reply = empty_reply(StatusCode::NOT_MODIFIED);
+            reply.headers_mut().insert(LAST_MODIFIED, value.clone());
+            if gzip_available {
+                reply.headers_mut().insert(VARY, compress::GZIP_VARY);
+            }
+            return Ok(reply);
+        }
         let mut range_header = None;
         let mut offset = 0;
         let mut length = size;
@@ -261,6 +288,9 @@ impl StaticFiles {
             HeaderValue::from_str(media.as_ref()).expect("valid MIME guess"),
         );
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        if let Some((_, value)) = last_modified {
+            headers.insert(LAST_MODIFIED, value);
+        }
         if gzip_available {
             headers.insert(VARY, compress::GZIP_VARY);
         }
@@ -360,7 +390,7 @@ fn lookup(
     directory_url: bool,
     clean_urls: bool,
     fallback: Option<&Path>,
-) -> Option<(std::fs::File, PathBuf, u64, StatusCode)> {
+) -> Option<OpenStaticFile> {
     if !directory_url && let Some(found) = open_file(root, path, StatusCode::OK) {
         return Some(found);
     }
@@ -375,11 +405,7 @@ fn lookup(
         .or_else(|| fallback.and_then(|path| open_file(root, path, StatusCode::NOT_FOUND)))
 }
 
-fn open_file(
-    root: &Dir,
-    path: &Path,
-    status: StatusCode,
-) -> Option<(std::fs::File, PathBuf, u64, StatusCode)> {
+fn open_file(root: &Dir, path: &Path, status: StatusCode) -> Option<OpenStaticFile> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -392,7 +418,50 @@ fn open_file(
     if !metadata.is_file() {
         return None;
     }
-    Some((file.into_std(), path.to_owned(), metadata.len(), status))
+    let modified = if status == StatusCode::OK {
+        metadata.modified().ok().map(|time| time.into_std())
+    } else {
+        None
+    };
+    Some(OpenStaticFile {
+        file: file.into_std(),
+        name: path.to_owned(),
+        size: metadata.len(),
+        modified,
+        status,
+    })
+}
+
+fn file_modification_date(modified: SystemTime) -> Option<(SystemTime, HeaderValue)> {
+    // HTTP dates use whole seconds. Clamp future file timestamps to the
+    // response time and omit timestamps outside the formatter's range.
+    let seconds = modified
+        .min(SystemTime::now())
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if seconds >= 253_402_300_800 {
+        return None;
+    }
+    let date = UNIX_EPOCH + Duration::from_secs(seconds);
+    let header = HeaderValue::try_from(httpdate::fmt_http_date(date)).ok()?;
+    Some((date, header))
+}
+
+fn not_modified_since(headers: &HeaderMap, modified: SystemTime) -> bool {
+    if headers.contains_key(IF_NONE_MATCH) {
+        return false;
+    }
+    let mut values = headers.get_all(IF_MODIFIED_SINCE).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    values.next().is_none()
+        && value
+            .to_str()
+            .ok()
+            .and_then(|value| httpdate::parse_http_date(value).ok())
+            .is_some_and(|since| modified <= since)
 }
 
 fn requested_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {

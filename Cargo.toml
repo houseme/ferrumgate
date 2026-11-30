@@ -121,6 +121,7 @@ hickory-resolver = { version = "0.26.4", default-features = false, features = ["
 if-addrs = "0.15"
 http-body = "1"
 http-body-util = "0.1"
+httpdate = "1.0.3"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }

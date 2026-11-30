@@ -2,7 +2,9 @@ use anyhow::Result;
 use http_body_util::BodyExt;
 use hyper::{
     Method,
-    header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION},
+    header::{
+        CONTENT_LENGTH, CONTENT_TYPE, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION,
+    },
 };
 
 use super::common::*;
@@ -590,7 +592,11 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     std::fs::write(root.path().join("index.html"), "home")?;
     std::fs::write(root.path().join("guide/index.html"), "guide")?;
     std::fs::write(root.path().join("about.html"), "about")?;
-    std::fs::write(root.path().join("hello world.txt"), "0123456789")?;
+    let asset = root.path().join("hello world.txt");
+    std::fs::write(&asset, "0123456789")?;
+    std::fs::File::open(&asset)?.set_modified(
+        std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_750),
+    )?;
     std::fs::write(root.path().join("404.html"), "custom missing")?;
     let gateway = Gateway::spawn(&config(&static_route(root.path()), "", "")).await?;
     let mut client = http_client(connect(gateway.addr).await?).await?;
@@ -613,7 +619,45 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     assert_eq!(head.status(), 200);
     assert_eq!(head.headers()[CONTENT_LENGTH], "10");
     assert_eq!(head.headers()[CONTENT_TYPE], "text/plain");
+    let last_modified = head.headers()[LAST_MODIFIED].clone();
+    assert_eq!(last_modified, "Tue, 14 Nov 2023 22:13:20 GMT");
     assert!(head.into_body().collect().await?.to_bytes().is_empty());
+
+    for method in [Method::GET, Method::HEAD] {
+        let mut req = request(method, path, "app.test", full(""));
+        req.headers_mut()
+            .insert(IF_MODIFIED_SINCE, last_modified.clone());
+        req.headers_mut().insert("range", "bytes=20-".parse()?);
+        let reply = send(&mut client, req).await?;
+        assert_eq!(reply.status(), 304);
+        assert_eq!(reply.headers()[LAST_MODIFIED], last_modified);
+        assert!(!reply.headers().contains_key("content-range"));
+        assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+    }
+    for dates in [
+        vec!["Mon, 13 Nov 2023 22:13:20 GMT"],
+        vec!["invalid date"],
+        vec![
+            "Tue, 14 Nov 2023 22:13:20 GMT",
+            "Tue, 14 Nov 2023 22:13:20 GMT",
+        ],
+    ] {
+        let mut req = request(Method::GET, path, "app.test", full(""));
+        for date in dates {
+            req.headers_mut().append(IF_MODIFIED_SINCE, date.parse()?);
+        }
+        let reply = send(&mut client, req).await?;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.into_body().collect().await?.to_bytes(), "0123456789");
+    }
+    let mut req = request(Method::GET, path, "app.test", full(""));
+    req.headers_mut()
+        .insert(IF_MODIFIED_SINCE, last_modified.clone());
+    req.headers_mut()
+        .insert(IF_NONE_MATCH, "\"other\"".parse()?);
+    let reply = send(&mut client, req).await?;
+    assert_eq!(reply.status(), 200);
+    assert_eq!(reply.into_body().collect().await?.to_bytes(), "0123456789");
 
     for (range, expected) in [
         ("bytes=2-5", "2345"),
@@ -624,6 +668,7 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
         req.headers_mut().insert("range", range.parse()?);
         let reply = send(&mut client, req).await?;
         assert_eq!(reply.status(), 206);
+        assert_eq!(reply.headers()[LAST_MODIFIED], last_modified);
         assert_eq!(reply.headers()["accept-ranges"], "bytes");
         let content_range = if expected == "2345" {
             "bytes 2-5/10"
@@ -642,10 +687,16 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     assert_eq!(reply.headers()["content-range"], "bytes */10");
     reply.into_body().collect().await?;
 
-    let (status, missing) = get(&mut client, "app.test", "/assets/missing").await?;
+    let mut missing = request(Method::GET, "/assets/missing", "app.test", full(""));
+    missing
+        .headers_mut()
+        .insert(IF_MODIFIED_SINCE, "Fri, 06 Nov 2099 00:00:00 GMT".parse()?);
+    let reply = send(&mut client, missing).await?;
+    assert_eq!(reply.status(), 404);
+    assert!(!reply.headers().contains_key(LAST_MODIFIED));
     assert_eq!(
-        (status, missing.as_ref()),
-        (404, b"custom missing".as_slice())
+        reply.into_body().collect().await?.to_bytes(),
+        "custom missing"
     );
     let post = send(
         &mut client,
