@@ -16,7 +16,10 @@ use tokio::{
 
 use crate::{
     acme::Managed,
-    certs::Certificates,
+    certs::{
+        Certificates,
+        provider::{CertificateSource, LoadedCert},
+    },
     config::{self, Config, milliseconds},
     l4::L4,
     proxy::Proxy,
@@ -73,36 +76,42 @@ pub struct ManagementReady {
 pub struct DirectoryCertificates(Arc<ArcSwap<Generation>>);
 
 impl DirectoryCertificates {
-    /// Reports whether the current generation has an unexpired DNS certificate.
+    /// Reports whether the current generation can select a time-valid DNS certificate.
     pub fn has_valid_dns_certificate(&self) -> bool {
-        self.0
-            .load()
+        let now = std::time::SystemTime::now();
+        let generation = self.0.load();
+        let provider = generation.certs.provider();
+        generation
             .certs
-            .valid_domain_names(std::time::SystemTime::now())
+            .valid_domain_names(now)
             .into_iter()
             .any(|name| {
-                !name.is_empty() && name != "*" && name.parse::<std::net::IpAddr>().is_err()
+                !name.is_empty()
+                    && name != "*"
+                    && name.parse::<std::net::IpAddr>().is_err()
+                    && select_valid_dns_certificate(provider.as_ref(), &name, now).is_some()
             })
     }
 
     pub fn select(&self, name: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        use crate::certs::provider::CertificateSource as _;
-
-        let now = std::time::SystemTime::now();
-        self.0
-            .load()
-            .certs
-            .provider()
-            .select(Some(name), None)
-            .filter(|certificate| {
-                certificate
-                    .info
-                    .not_before
-                    .is_some_and(|start| start <= now)
-                    && certificate.not_after.is_some_and(|end| now < end)
-            })
+        let provider = self.0.load().certs.provider();
+        select_valid_dns_certificate(provider.as_ref(), name, std::time::SystemTime::now())
             .map(|certificate| certificate.tls.clone())
     }
+}
+
+fn select_valid_dns_certificate(
+    provider: &impl CertificateSource,
+    name: &str,
+    now: std::time::SystemTime,
+) -> Option<Arc<LoadedCert>> {
+    provider.select(Some(name), None).filter(|certificate| {
+        certificate
+            .info
+            .not_before
+            .is_some_and(|start| start <= now)
+            && certificate.not_after.is_some_and(|end| now < end)
+    })
 }
 
 /// Read access to opt-in site statistics for the currently serving generation.

@@ -296,6 +296,74 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
 }
 
 #[tokio::test]
+async fn directory_ftps_does_not_bind_when_its_dns_winner_is_not_yet_valid() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let share = temporary.path().join("share");
+    std::fs::create_dir(&share)?;
+    let store = ConfigStore::open(&directory)?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let address = reserved.local_addr()?;
+    store.save(
+        "ftp",
+        &json!({"enable":true, "tlsMode":2, "port":address.port(), "users":[{
+            "name":"fixture", "password":bcrypt::hash("Fixture-FTPS-password", 4)?, "root":share
+        }]}),
+    )?;
+    let now = OffsetDateTime::now_utc();
+    let upload = |key_name, not_before, not_after| -> Result<Value> {
+        let mut params = CertificateParams::new(vec!["ftp.fixture.test".into()])?;
+        params.not_before = not_before;
+        params.not_after = not_after;
+        let key = KeyPair::generate()?;
+        Ok(
+            json!({"key":key_name, "remark":"fixture", "source":"upload", "enable":true,
+            "certPem":params.self_signed(&key)?.pem(), "keyPem":key.serialize_pem()}),
+        )
+    };
+    store.save(
+        "ssl",
+        &json!({"settings":{"enable":false}, "certs":[
+            upload("current", now - time::Duration::days(1), now + time::Duration::days(7))?,
+            // Later expiry dominates selection for the same name, but the
+            // chosen certificate cannot serve handshakes until it starts.
+            upload("future", now + time::Duration::days(1), now + time::Duration::days(30))?,
+        ]}),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["ftp".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "ftp-status-reader".into(),
+            scopes: vec!["ftp:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        now,
+    )?;
+    drop(tokens);
+    drop(reserved);
+    let (mut server, admin, _stderr) = start(&directory).await?;
+    timeout(DEADLINE, async {
+        loop {
+            let (status, body) = get(admin, "/api/ftp/status", Some(&token)).await?;
+            assert_eq!(status, StatusCode::OK);
+            let view: Value = serde_json::from_slice(&body)?;
+            assert_eq!(view["running"], false, "{view}");
+            if let Some(error) = view["lastError"].as_str() {
+                assert!(error.contains("certificate provider"), "{view}");
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(TcpStream::connect(address).await.is_err());
+    server.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_ftp_serves_a_shared_user_over_passive_loopback_and_drains() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let directory = temporary.path().join("private");
