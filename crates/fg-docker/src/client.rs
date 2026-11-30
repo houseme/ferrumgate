@@ -245,7 +245,7 @@ impl DockerClient {
     /// belong to this future, so dropping it closes the socket immediately.
     pub(crate) async fn inventory_json<T: DeserializeOwned>(
         &self,
-        path: &'static str,
+        path: &str,
         max_bytes: usize,
     ) -> Result<T, DockerError> {
         let io = self.transport.connect().await?;

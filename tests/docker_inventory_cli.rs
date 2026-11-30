@@ -28,6 +28,8 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(8);
 const CONTAINERS: &str = "/api/docker/containers";
+const DETAIL: &str = "/api/docker/containers/0123456789ab";
+const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 async fn call(
     address: SocketAddr,
@@ -86,6 +88,42 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     1 => (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
                                     2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
                                     _ => (StatusCode::OK, Bytes::from_static(br#"[{"Id":"one","Names":["/fixture"],"Image":"local/fixture","State":"running","Command":"serve --password=container-secret-fixture","Labels":{"secret":"label-secret-fixture"}},{"Id":"two","State":"exited"}]"#)),
+                                }
+                            }
+                            "/containers/0123456789ab/json" => {
+                                assert!(req.uri().query().is_none());
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::NOT_FOUND, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+                                    3 => (StatusCode::OK, Bytes::from_static(br#"{"Id":"9876543210abcdef9876543210abcdef9876543210abcdef9876543210abcdef","State":{"Status":"running"}}"#)),
+                                    _ => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!({
+                                        "Id": CONTAINER_ID,
+                                        "Name": "/fixture",
+                                        "Path": "/secret-fixture-executable",
+                                        "Args": ["secret-fixture-arg"],
+                                        "State": {
+                                            "Status": "running",
+                                            "Running": true,
+                                            "Pid": 987,
+                                            "Health": {"Status": "healthy", "FailingStreak": 0, "Log": [{"Output": "secret-fixture-health"}]},
+                                            "Error": "secret-fixture-state",
+                                        },
+                                        "RestartCount": 2,
+                                        "Config": {
+                                            "Env": ["TOKEN=secret-fixture-env"],
+                                            "Entrypoint": ["secret-fixture-entrypoint"],
+                                            "Cmd": ["secret-fixture-command"],
+                                            "Labels": {"private":"secret-fixture-label"},
+                                            "WorkingDir": "/secret-fixture-workdir",
+                                        },
+                                        "HostConfig": {
+                                            "Memory": 65536,
+                                            "NanoCpus": 2000000000i64,
+                                            "Binds": ["/secret-fixture-host:/tmp:ro"],
+                                        },
+                                        "Mounts": [{"Source": "/secret-fixture-mount"}],
+                                        "NetworkSettings": {"Networks": {"secret-fixture-network": {}}},
+                                    })).unwrap())),
                                 }
                             }
                             path => panic!("unexpected Docker fixture path {path}"),
@@ -169,6 +207,33 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
             .0
             .is_client_error()
     );
+    assert_eq!(
+        call(address, Method::GET, DETAIL, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(address, Method::GET, DETAIL, Some(&wrong_scope))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            address,
+            Method::GET,
+            "/api/docker/containers/not-an-id",
+            Some(&reader)
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        call(address, Method::POST, DETAIL, Some(&writer))
+            .await?
+            .0
+            .is_client_error()
+    );
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 
     let (status, document) = call(address, Method::GET, "/api/openapi.json", Some(&reader)).await?;
@@ -179,6 +244,9 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         "docker:read"
     );
     assert!(document["paths"][CONTAINERS]["post"].is_null());
+    let detail_path = &document["paths"]["/api/docker/containers/{id}"];
+    assert_eq!(detail_path["get"]["x-required-scope"], "docker:read");
+    assert!(detail_path["delete"].is_null());
 
     let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
@@ -202,6 +270,40 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         assert_eq!(result[0]["id"], "one");
         assert_eq!(result[0]["command"], "********");
         assert_eq!(result[0]["labels"], json!({}));
+    }
+
+    for credential in [&reader, &writer] {
+        let (status, body) = call(address, Method::GET, DETAIL, Some(credential)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!String::from_utf8_lossy(&body).contains("secret-fixture"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({
+                "id": CONTAINER_ID,
+                "name": "/fixture",
+                "state": {
+                    "status": "running",
+                    "running": true,
+                    "paused": false,
+                    "restarting": false,
+                    "oomKilled": false,
+                    "exitCode": 0,
+                    "health": {"status": "healthy", "failingStreak": 0},
+                },
+                "restartCount": 2,
+                "resources": {"memory": 65536, "nanoCpus": 2000000000i64},
+            }),
+        );
+    }
+    for (mode, expected) in [
+        (1, StatusCode::NOT_FOUND),
+        (2, StatusCode::BAD_GATEWAY),
+        (3, StatusCode::BAD_GATEWAY),
+    ] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, DETAIL, Some(&reader)).await?;
+        assert_eq!(status, expected);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
     }
 
     for mode in [1, 2] {

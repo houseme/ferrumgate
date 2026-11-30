@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use anyhow::{Result, anyhow, ensure};
 use axum::{
     Json,
-    extract::Query,
+    extract::{Path, Query},
     http::{Method, StatusCode},
 };
 use fg_admin::{ApiError, ApiRouter};
@@ -15,7 +15,7 @@ use tokio::{sync::Semaphore, time::timeout};
 
 use crate::{
     CONFIG_NAME,
-    client::DockerClient,
+    client::{DockerClient, DockerError},
     model::{ContainerFilter, ContainerSummary, DockerVersion, Settings, SystemInfo},
     redact::redact_container_summary,
     validate::validate_host,
@@ -45,6 +45,101 @@ struct ContainerQuery {
     status: ContainerFilter,
 }
 
+// Deserialize only fields allowed in the management response. Engine details
+// may include command lines, environment values and host filesystem paths.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerDetails {
+    #[serde(alias = "Id")]
+    id: String,
+    #[serde(default, alias = "Name", skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(alias = "State")]
+    state: InspectionState,
+    #[serde(default, alias = "RestartCount")]
+    restart_count: u64,
+    #[serde(default, alias = "HostConfig")]
+    resources: ResourceLimits,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectionState {
+    #[serde(alias = "Status")]
+    status: InspectionStatus,
+    #[serde(default, alias = "Running")]
+    running: bool,
+    #[serde(default, alias = "Paused")]
+    paused: bool,
+    #[serde(default, alias = "Restarting")]
+    restarting: bool,
+    #[serde(default, alias = "OOMKilled")]
+    oom_killed: bool,
+    #[serde(default, alias = "ExitCode")]
+    exit_code: i64,
+    #[serde(default, alias = "Health", skip_serializing_if = "Option::is_none")]
+    health: Option<InspectionHealth>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum InspectionStatus {
+    Created,
+    Restarting,
+    Running,
+    Removing,
+    Paused,
+    Exited,
+    Dead,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectionHealth {
+    #[serde(alias = "Status")]
+    status: HealthStatus,
+    #[serde(default, alias = "FailingStreak")]
+    failing_streak: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum HealthStatus {
+    None,
+    Starting,
+    Healthy,
+    Unhealthy,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceLimits {
+    #[serde(default, alias = "Memory")]
+    memory: Option<i64>,
+    #[serde(default, alias = "NanoCpus")]
+    nano_cpus: Option<i64>,
+}
+
+fn valid_container_id(id: &str) -> bool {
+    (12..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_container_name(name: &str) -> bool {
+    let name = name.strip_prefix('/').unwrap_or(name);
+    name.len() <= 255
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
 impl Inventory {
     /// Prepares read-only access when an enabled `docker.json` names a Unix socket.
     /// Startup does not connect to the Docker Engine.
@@ -68,10 +163,11 @@ impl Inventory {
         }))
     }
 
-    /// Registers only the engine summary and container collection under `docker:read`.
+    /// Registers read-only Engine and container metadata under `docker:read`.
     pub fn mount_admin(&self, router: ApiRouter) -> ApiRouter {
         let info = self.clone();
         let containers = self.clone();
+        let detail = self.clone();
         router
             .route(
                 Method::GET,
@@ -86,6 +182,12 @@ impl Inventory {
                 move |Query(query): Query<ContainerQuery>| async move {
                     containers.containers(query.status).await.map(Json)
                 },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/containers/{id}",
+                "Read redacted Docker container status and resource limits",
+                move |Path(id): Path<String>| async move { detail.container(&id).await.map(Json) },
             )
     }
 
@@ -120,9 +222,41 @@ impl Inventory {
         .await
     }
 
+    async fn container(&self, id: &str) -> Result<ContainerDetails, ApiError> {
+        if !valid_container_id(id) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Docker container ID must be 12 to 64 hex digits",
+            ));
+        }
+        let id = id.to_ascii_lowercase();
+        let path = format!("/containers/{id}/json");
+        let detail = self
+            .read(async {
+                let mut detail: ContainerDetails =
+                    match self.client.inventory_json(&path, MAX_CONTAINER_BYTES).await {
+                        Ok(detail) => detail,
+                        Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                if detail.id.len() != 64
+                    || !valid_container_id(&detail.id)
+                    || !detail.id.starts_with(&id)
+                {
+                    return Err(DockerError::Protocol(
+                        "Invalid Docker container identity".into(),
+                    ));
+                }
+                detail.name = detail.name.filter(|name| valid_container_name(name));
+                Ok(Some(detail))
+            })
+            .await?;
+        detail.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
+    }
+
     async fn read<T>(
         &self,
-        operation: impl Future<Output = Result<T, crate::client::DockerError>>,
+        operation: impl Future<Output = Result<T, DockerError>>,
     ) -> Result<T, ApiError> {
         let _permit = self.reads.try_acquire().map_err(|_| {
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Docker inventory is busy")
