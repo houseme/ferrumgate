@@ -26,6 +26,7 @@
 //! | DELETE | `/api/ddns/tasks/{key}/records/{rec}` | — | `{"removed":1}` |
 //! | POST | `/api/ddns/tasks/{key}/remote-delete` | `{"records":[recKey…]}` | `{"deleted":N}` — provider records first, all-or-nothing; local config untouched |
 //! | PUT | `/api/ddns/tasks/{key}/records-layout` | `{"keys":[…]}` full record order, optional `{"groups":{recKey:group}}` | `{"ok":true}` |
+//! | GET | `/api/ddns/tasks/{key}/records` | — | redacted record inventory from the managed runtime snapshot |
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable` | `{"enable":bool}` | `{"ok":true}` — managed staging for the next restart |
 //! | POST | `/api/ddns/tasks/{key}/sync` | — | `{"ok":true,"changed":N,"results":[…]}` or `{"ok":true,"skipped":true}` while a round runs, or `500 {"error":…}` |
 //! | GET | `/api/ddns/tasks/{key}/secrets` | — | `{"credentials.id":…, "credentials.secret":…, "credentials.extra.<k>":…}` |
@@ -74,7 +75,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     ip_source::{self, Family, SourceFilter},
-    model::{FileConfig, IpSource, Settings, Task, limits},
+    model::{FileConfig, IpSource, RecordType, Settings, Task, limits},
     remote,
     runtime::{RoundOutcome, Scheduler, SyncNow, TaskStatus},
     validate::{self, Problem, merge_credentials},
@@ -141,6 +142,7 @@ pub(crate) fn mount_admin(
     let order_store = store.clone();
     let order_worker = worker.clone();
     let live = tasks.config.clone();
+    let records_config = tasks.config.clone();
     router
         .route(
             Method::GET,
@@ -176,6 +178,15 @@ pub(crate) fn mount_admin(
                     })
                     .collect::<Vec<_>>();
                 Json(tasks)
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/tasks/{key}/records",
+            "List active DDNS record metadata without record values",
+            move |Path(key): Path<String>| async move {
+                let config = records_config.read().await;
+                managed_record_inventory(&config.tasks, &key).map(Json)
             },
         )
         .route(
@@ -332,6 +343,68 @@ pub(crate) fn mount_admin(
             "Get default DDNS options",
             defaults,
         )
+}
+
+#[derive(serde::Serialize)]
+struct ManagedRecord {
+    key: String,
+    enable: bool,
+    zone: String,
+    sub: String,
+    typ: RecordType,
+    ttl: u32,
+    group: String,
+}
+
+fn managed_record_inventory(tasks: &[Task], key: &str) -> Result<Vec<ManagedRecord>, ApiError> {
+    if !valid_key(key) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    let mut matching = tasks.iter().filter(|task| task.key == key);
+    let task = matching
+        .next()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
+    if matching.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "ambiguous DDNS task key",
+        ));
+    }
+    if task.records.len() > limits::RECORDS_MAX {
+        return Err(ApiError::new(StatusCode::CONFLICT, "too many DDNS records"));
+    }
+
+    let mut seen = HashSet::with_capacity(task.records.len());
+    let mut records = Vec::with_capacity(task.records.len());
+    for record in &task.records {
+        // Saved files may retain invalid records so the task can be inspected.
+        // Bound the inventory separately and only expose addressable keys.
+        if !valid_key(&record.key)
+            || !seen.insert(record.key.as_str())
+            || record.zone.len() > 253
+            || record.zone.chars().any(char::is_control)
+            || record.sub.len() > 253
+            || record.sub.chars().any(char::is_control)
+            || record.group.len() > 4 * limits::GROUP_MAX_CHARS
+            || record.group.chars().count() > limits::GROUP_MAX_CHARS
+            || record.group.chars().any(char::is_control)
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "invalid DDNS record metadata",
+            ));
+        }
+        records.push(ManagedRecord {
+            key: record.key.clone(),
+            enable: record.enable,
+            zone: record.zone.clone(),
+            sub: record.sub.clone(),
+            typ: record.typ,
+            ttl: record.ttl,
+            group: record.group.clone(),
+        });
+    }
+    Ok(records)
 }
 
 /// Runs a bounded configuration transaction returning its response and
@@ -1897,6 +1970,41 @@ mod tests {
             Some(raw.as_slice())
         );
         Ok(())
+    }
+
+    #[test]
+    fn managed_record_inventory_bounds_the_view_and_rejects_ambiguous_keys() {
+        let record = crate::model::Record {
+            key: "record1".into(),
+            zone: "example.test".into(),
+            ..crate::model::Record::default()
+        };
+        for records in [
+            vec![record.clone(), record.clone()],
+            vec![crate::model::Record {
+                zone: "x".repeat(254),
+                ..record.clone()
+            }],
+            vec![record; limits::RECORDS_MAX + 1],
+        ] {
+            let task = Task {
+                key: "home".into(),
+                records,
+                ..Task::default()
+            };
+            assert!(matches!(
+                managed_record_inventory(&[task], "home"),
+                Err(error) if error.status == StatusCode::CONFLICT
+            ));
+        }
+        let task = Task {
+            key: "home".into(),
+            ..Task::default()
+        };
+        assert!(matches!(
+            managed_record_inventory(&[task.clone(), task], "home"),
+            Err(error) if error.status == StatusCode::CONFLICT
+        ));
     }
 
     #[test]

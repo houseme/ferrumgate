@@ -88,7 +88,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         "ipv4":{"command":"fixture-ddns-command"},
         "webhook":{"url":"https://fixture.test/fixture-ddns-hook","proxy":"http://user:fixture-ddns-proxy@127.0.0.1:18080"},
         "records":[
-            {"key":" 112345abcdef ", "zone":"example.test", "value":"fixture-ddns-record", "group":"old"},
+            {"key":" 112345abcdef ", "zone":"example.test", "value":"fixture-ddns-record", "remark":"fixture-ddns-record-remark", "group":"old"},
             {"key":"312345abcdef", "zone":"example.test", "sub":"lab", "ttl":120, "group":"leave-me"},
         ],
     },{
@@ -180,6 +180,43 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let body: Value = serde_json::from_slice(&body)?;
     assert_eq!(body[0]["name"], "home");
     assert_eq!(body[0]["recordCount"], 2);
+
+    let records_path = "/api/ddns/tasks/012345abcdef/records";
+    assert_eq!(
+        request(address, Method::GET, records_path, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for (path, expected_status) in [
+        ("/api/ddns/tasks/missing/records", StatusCode::NOT_FOUND),
+        (
+            "/api/ddns/tasks/invalid.key/records",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            request(address, Method::GET, path, Some(&token)).await?.0,
+            expected_status
+        );
+    }
+    let (status, records) = request(address, Method::GET, records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!std::str::from_utf8(&records)?.contains("fixture-ddns-"));
+    let active_records = json!([
+        {"key":"112345abcdef","enable":false,"zone":"example.test","sub":"@","typ":"A","ttl":0,"group":"old"},
+        {"key":"312345abcdef","enable":false,"zone":"example.test","sub":"lab","typ":"A","ttl":120,"group":"leave-me"}
+    ]);
+    assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
+    let (status, empty_records) = request(
+        address,
+        Method::GET,
+        "/api/ddns/tasks/212345abcdef/records",
+        Some(&writer),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&empty_records)?, json!([]));
+    assert!(store.versions("ddns")?.is_empty());
+
     assert_eq!(
         request(address, Method::POST, "/api/ddns/tasks", Some(&token))
             .await?
@@ -622,6 +659,11 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(enabled.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 7);
+    let (status, records) = request(address, Method::GET, records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
     assert_eq!(store.load_raw("ddns")?.as_deref(), Some(enabled.as_slice()));
     assert_eq!(store.versions("ddns")?.len(), 7);
 
