@@ -2535,3 +2535,29 @@ Unix 管理员会话可用 `POST /api/backup/local/{name}/verify` 发送最多 1
 独立 Ubuntu 作业预取 UI 锁文件的全部依赖，供 Trunk 读取未按目标筛选的 Cargo 元数据，并校验 Trunk 0.22.2 和 wasm-bindgen 0.2.130 的发布资产。`xtask ci ui` 离线运行 UI 格式检查、宿主单测与现有 Trunk release 构建。CI 复用独立 UI 目标缓存，首次远端运行待验。[Trunk 发布](https://github.com/trunk-rs/trunk/releases/tag/v0.22.2) · [wasm-bindgen 发布](https://github.com/wasm-bindgen/wasm-bindgen/releases/tag/0.2.130)
 
 `c57cc40` 的 CI 在托管程序安装探测用例失败，其后的 API 目录、Rustdoc 和 Pebble 因而跳过。该次日志未记录具体系统错误。供应链任务报告 `RUSTSEC-2023-0071`。[测试作业](https://github.com/houseme/ferrumgate/actions/runs/46469782105/job/142028203341) · [供应链作业](https://github.com/houseme/ferrumgate/actions/runs/46469782105/job/142028203857)
+
+### 2026-12-01 条件撤销与运维页面验收
+
+从 `936ee13` 复核顶层文档、79 个工作包和细化索引，随后以上游 `f8d2360` 继续实施。131 条显式依赖均可解析且无环。分类为 6 项完成、60 项部分实现、6 项有回环验收、7 项有组件验收。最新主线的归档核验、镜像清单和 UI 构建门禁独立记录。
+
+### WP-04 待确认状态与条件撤销
+
+系统页的管理员面板通过 `GET /api/system/confirm` 读取待确认状态。实际回环管理 TCP 的可写会话对受保护待重启记录可收到 `rollbackOrigin` 与候选 `id`。页面二次确认后向原撤销接口提交强 `If-Match`。锁内拒绝旧版本和已经被替代的候选。没有 `If-Match` 的既有客户端保留原契约。页面进入与手动刷新读取状态，撤销需要明确操作。
+
+### WP-82 端口转发只读页
+
+`#/forward` 读取 `GET /api/portforward/rules`，展示已保存规则的协议、名称、配置启停和安全的监听地址。列表本地筛选和分页，每页最多 50 条。启停表示配置值，监听在线状态继续由相应运行入口记录。
+
+### WP-83 托管进程快照
+
+性能页面按需展开 `GET /api/perf/processes`，读取并显示最多 64 条经字段投影的托管进程记录。CPU 或 RSS 缺失与零值分别标记，最近退出行保持相应状态。关闭和重开时丢弃迟到响应。生产托管进程采样由 Linux 入口负责，其余平台可显示空状态。
+
+### WP-84 计划任务与备注
+
+`#/cron` 读取 `GET /api/cron/tasks`，每页最多 50 条。页面仅渲染排程、启停、下次触发、备注及安全执行摘要，不显示命令、请求设置或执行输出。管理员显式提交单一 `{remark}` 时沿用 `PUT /api/cron/tasks/{key}/remark`。网关要求实际同源和已验证的管理员 Cookie，并继续执行原 API 鉴权。更新通过已有写入入口保留任务与调度器状态。
+
+### WP-85 明文归档差异预检
+
+管理员从已读取的本地明文归档列表选择一个安全文件名，页面按需调用既有 `/api/backup/local/{name}/preflight`。显示四类差异总数和每类最多 12 个安全基名。只读会话、加密归档与不合规文件名没有该入口。预检全程只读，复用原有单任务和取消边界。
+
+在 `f8d2360` 实施快照上，锁定依赖的离线全工作区通过 3,026 项，忽略 22 项，失败 0 项。独立 UI Rust 测试 17 项，通过严格 WASM Clippy 和锁定构建。Chrome 直连 37 条、Unix 前缀 35 条预期同源 API 响应，零脚本异常。实测直连二次确认和 `If-Match` 撤销后原配置字节恢复，Unix 网关不发送撤销请求。Rust 回环覆盖旧版本 409 和无条件客户端兼容。Cron 备注在两个入口各只修改单一字段。明文 ZIP 预检只由管理员显式读取。macOS 的托管进程空快照按需读取，观察 5.5 秒无轮询。390 像素转发表的协议缩写完整显示，未发生页面横向溢出。该快照的 gzip WASM 为 429,079 字节。
