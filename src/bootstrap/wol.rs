@@ -1,17 +1,27 @@
+use std::sync::Arc;
+
 use anyhow::Result;
 use axum::{
     Json,
     extract::Path,
-    http::{Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode},
     response::IntoResponse,
 };
-use fg_admin::{ApiError, ApiRouter, SettingsState};
+use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
 use fg_wol::{ManagedWakeError, ManagedWol};
+use serde::Deserialize;
 use serde_json::json;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupRequest {
+    keys: Vec<String>,
+    group: String,
+}
+
 pub(super) fn prepare(
-    store: &ConfigStore,
+    store: &Arc<ConfigStore>,
     settings: &SettingsState,
     demo: bool,
 ) -> Result<Option<ManagedWol>> {
@@ -24,13 +34,14 @@ pub(super) fn prepare(
     {
         return Ok(None);
     }
-    ManagedWol::configured(store, settings.subscribe())
+    ManagedWol::configured(store.clone(), settings.subscribe())
 }
 
 pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
     let devices = module.clone();
     let settings = module.clone();
     let wake = module.clone();
+    let edit = module.clone();
     router
         .route(
             Method::GET,
@@ -48,6 +59,23 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
                     "manualWakeOnly": true,
                     "outboundRestricted": settings.outbound_restricted(),
                 }))
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/wol/devices-group",
+            "Stage Wake-on-LAN device groups",
+            move |ApiJson(request): ApiJson<GroupRequest>| async move {
+                let result = edit.group_devices(request.keys, request.group).await?;
+                let restart = result.changed;
+                let mut response = Json(result).into_response();
+                if restart {
+                    response.headers_mut().insert(
+                        "x-ferrumgate-activation",
+                        HeaderValue::from_static("restart"),
+                    );
+                }
+                Ok::<_, fg_wol::routes::ApiError>(response)
             },
         )
         .route(

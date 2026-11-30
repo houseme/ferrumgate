@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Result, anyhow, ensure};
+use axum::http::StatusCode;
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
 use serde::Serialize;
@@ -16,6 +17,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::{
     magic::{Mac, UdpBroadcastSender, WakeResult, parse_mac, wake_with_sender},
     model::{CONFIG_NAME, Device, FileConfig, limits},
+    routes::{ApiError, validate_batch_keys},
 };
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -29,6 +31,8 @@ const WAKE_DEADLINE: Duration = Duration::from_secs(2);
 pub struct ManagedWol(Arc<State>);
 
 struct State {
+    store: Arc<ConfigStore>,
+    config_write: Arc<Semaphore>,
     devices: Vec<ManagedDevice>,
     policy: watch::Receiver<Arc<Settings>>,
     sender: UdpBroadcastSender,
@@ -64,47 +68,33 @@ pub enum ManagedWakeError {
     SendFailed,
 }
 
+/// Result of staging presentation changes in the startup configuration.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupChange {
+    pub updated: usize,
+    #[serde(skip)]
+    pub changed: bool,
+}
+
 impl ManagedWol {
     /// Loads an explicitly enabled WoL configuration once at startup.
     pub fn configured(
-        store: &ConfigStore,
+        store: Arc<ConfigStore>,
         policy: watch::Receiver<Arc<Settings>>,
     ) -> Result<Option<Self>> {
         let Some(data) = store.load_raw(CONFIG_NAME)? else {
             return Ok(None);
         };
-        ensure!(
-            data.len() <= MAX_CONFIG_BYTES,
-            "wol.json exceeds the 1 MiB management limit"
-        );
-        let config: FileConfig = serde_json::from_slice(&data).map_err(|error| {
-            anyhow!(
-                "invalid wol.json at line {}, column {}",
-                error.line(),
-                error.column()
-            )
-        })?;
+        let config = parse_config(&data)?;
         if !config.settings.enable {
             return Ok(None);
         }
-        ensure!(
-            config.devices.len() <= MAX_DEVICES,
-            "wol.json exceeds the {MAX_DEVICES}-device limit"
-        );
 
-        let mut keys = HashSet::new();
         let mut devices = Vec::with_capacity(config.devices.len());
         for device in &config.devices {
             let key = device.key.trim();
-            ensure!(
-                key.is_empty() || keys.insert(key),
-                "wol.json contains duplicate device keys"
-            );
-            let key_usable = !key.is_empty()
-                && key.len() <= 128
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+            let key_usable = usable_key(key);
             let plan = if device.enable && key_usable {
                 WakePlan::from_device(device)
             } else {
@@ -125,6 +115,8 @@ impl ManagedWol {
         }
 
         Ok(Some(Self(Arc::new(State {
+            store,
+            config_write: Arc::new(Semaphore::new(1)),
             devices,
             policy,
             sender: UdpBroadcastSender::unicast(),
@@ -138,6 +130,33 @@ impl ManagedWol {
 
     pub fn outbound_restricted(&self) -> bool {
         self.0.policy.has_changed().is_err() || self.0.policy.borrow().restrict_outbound
+    }
+
+    /// Stages group changes for explicitly selected devices and leaves active wake plans intact.
+    pub async fn group_devices(
+        &self,
+        keys: Vec<String>,
+        group: String,
+    ) -> Result<GroupChange, ApiError> {
+        let permit = self
+            .0
+            .config_write
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "WoL configuration is busy")
+            })?;
+        let store = self.0.store.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let raw = store
+                .load_raw(CONFIG_NAME)
+                .map_err(|_| ApiError::internal("could not read WoL configuration"))?
+                .ok_or_else(|| ApiError::not_found("WoL configuration is missing"))?;
+            group_and_save(&store, &raw, &keys, &group)
+        })
+        .await
+        .map_err(|_| ApiError::internal("could not save WoL configuration"))?
     }
 
     /// Wakes the device using only the parameters resolved from its startup configuration.
@@ -168,6 +187,90 @@ impl ManagedWol {
             }
         }
     }
+}
+
+fn parse_config(data: &[u8]) -> Result<FileConfig> {
+    ensure!(
+        data.len() <= MAX_CONFIG_BYTES,
+        "wol.json exceeds the 1 MiB management limit"
+    );
+    let config: FileConfig = serde_json::from_slice(data).map_err(|error| {
+        anyhow!(
+            "invalid wol.json at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    ensure!(
+        config.devices.len() <= MAX_DEVICES,
+        "wol.json exceeds the {MAX_DEVICES}-device limit"
+    );
+    let mut keys = HashSet::new();
+    for device in &config.devices {
+        let key = device.key.trim();
+        ensure!(
+            key.is_empty() || keys.insert(key),
+            "wol.json contains duplicate device keys"
+        );
+    }
+    Ok(config)
+}
+
+fn usable_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn group_and_save(
+    store: &ConfigStore,
+    raw: &[u8],
+    keys: &[String],
+    group: &str,
+) -> Result<GroupChange, ApiError> {
+    let group = group.trim();
+    if group.chars().count() > 128 || group.chars().any(char::is_control) {
+        return Err(ApiError::bad_request("invalid WoL device group"));
+    }
+    if keys.iter().any(|key| !usable_key(key)) {
+        return Err(ApiError::bad_request("invalid WoL device key"));
+    }
+
+    let mut config =
+        parse_config(raw).map_err(|_| ApiError::internal("invalid saved WoL configuration"))?;
+    let targets = validate_batch_keys(keys, config.devices.iter().map(|device| device.key.trim()))?;
+    let mut changed = false;
+    for device in &mut config.devices {
+        if targets.contains(device.key.trim()) && device.group != group {
+            device.group = group.to_owned();
+            changed = true;
+        }
+    }
+    if changed {
+        let json = serde_json::to_vec_pretty(&config)
+            .map_err(|_| ApiError::internal("could not serialize WoL configuration"))?;
+        if json.len() >= MAX_CONFIG_BYTES {
+            return Err(ApiError::bad_request(
+                "updated WoL configuration exceeds 1 MiB",
+            ));
+        }
+        if store
+            .save_if_unchanged(CONFIG_NAME, Some(raw), &config)
+            .map_err(|_| ApiError::internal("could not save WoL configuration"))?
+            .is_none()
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "WoL configuration changed; read it and retry",
+            ));
+        }
+    }
+    Ok(GroupChange {
+        updated: targets.len(),
+        changed,
+    })
 }
 
 impl WakePlan {
@@ -248,6 +351,45 @@ fn unicast_target(raw: &str, port: u16) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_group_change_rejects_a_stale_configuration_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ConfigStore::open(directory.path()).unwrap();
+        let mut config = FileConfig {
+            devices: vec![Device {
+                key: " 012345abcdef ".into(),
+                group: "before".into(),
+                enable: false,
+                agent_token: "fixture-only-token".into(),
+                ..Device::default()
+            }],
+            ..FileConfig::default()
+        };
+        store.save(CONFIG_NAME, &config).unwrap();
+        let stale = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+        config.devices[0].group = "external".to_owned();
+        store.save(CONFIG_NAME, &config).unwrap();
+        let current = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+
+        let keys = ["012345abcdef".to_owned()];
+        let error = group_and_save(&store, &stale, &keys, "staged")
+            .err()
+            .unwrap();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(CONFIG_NAME).unwrap().unwrap(), current);
+
+        let change = group_and_save(&store, &current, &keys, "external").unwrap();
+        assert!(!change.changed);
+        assert_eq!(store.load_raw(CONFIG_NAME).unwrap().unwrap(), current);
+
+        let change = group_and_save(&store, &current, &keys, "  staged  ").unwrap();
+        assert!(change.changed);
+        assert_eq!(change.updated, 1);
+        let saved = store.load_raw(CONFIG_NAME).unwrap().unwrap();
+        config.devices[0].group = "staged".to_owned();
+        assert_eq!(parse_config(&saved).unwrap(), config);
+    }
 
     #[test]
     fn managed_targets_require_explicit_numeric_unicast() {

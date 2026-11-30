@@ -619,7 +619,10 @@ async fn enable_device(
     Ok(json_response(StatusCode::OK, &out))
 }
 
-fn validate_batch_keys(keys: &[String], devices: &[Device]) -> Result<HashSet<String>, ApiError> {
+pub(crate) fn validate_batch_keys<'a>(
+    keys: &[String],
+    device_keys: impl Iterator<Item = &'a str>,
+) -> Result<HashSet<String>, ApiError> {
     if keys.is_empty() {
         return Err(ApiError::bad_request("keys must not be empty"));
     }
@@ -629,7 +632,7 @@ fn validate_batch_keys(keys: &[String], devices: &[Device]) -> Result<HashSet<St
             limits::MAX_BATCH_KEYS
         )));
     }
-    let existing: HashSet<&str> = devices.iter().map(|d| d.key.as_str()).collect();
+    let existing: HashSet<&str> = device_keys.collect();
     let mut set = HashSet::with_capacity(keys.len());
     for k in keys {
         if !existing.contains(k.as_str()) {
@@ -655,7 +658,10 @@ async fn batch_delete_devices(
 
     let _guard = state.write_lock.lock().await;
     let mut cfg = (*state.snapshot()).clone();
-    let to_delete = validate_batch_keys(&req.keys, &cfg.devices)?;
+    let to_delete = validate_batch_keys(
+        &req.keys,
+        cfg.devices.iter().map(|device| device.key.as_str()),
+    )?;
     cfg.devices.retain(|d| !to_delete.contains(&d.key));
     state.save_config(cfg)?;
     for k in &to_delete {
@@ -684,7 +690,10 @@ async fn batch_enable_devices(
 
     let _guard = state.write_lock.lock().await;
     let mut cfg = (*state.snapshot()).clone();
-    let targets = validate_batch_keys(&req.keys, &cfg.devices)?;
+    let targets = validate_batch_keys(
+        &req.keys,
+        cfg.devices.iter().map(|device| device.key.as_str()),
+    )?;
     for dev in &mut cfg.devices {
         if targets.contains(&dev.key) {
             dev.enable = req.enable;
@@ -715,7 +724,10 @@ async fn batch_group_devices(
 
     let _guard = state.write_lock.lock().await;
     let mut cfg = (*state.snapshot()).clone();
-    let targets = validate_batch_keys(&req.keys, &cfg.devices)?;
+    let targets = validate_batch_keys(
+        &req.keys,
+        cfg.devices.iter().map(|device| device.key.as_str()),
+    )?;
     let group = req.group.trim().to_string();
     for dev in &mut cfg.devices {
         if targets.contains(&dev.key) {
@@ -746,7 +758,10 @@ async fn reorder_devices(
 
     let _guard = state.write_lock.lock().await;
     let mut cfg = (*state.snapshot()).clone();
-    let _valid = validate_batch_keys(&req.keys, &cfg.devices)?;
+    let _valid = validate_batch_keys(
+        &req.keys,
+        cfg.devices.iter().map(|device| device.key.as_str()),
+    )?;
 
     let mut by_key: HashMap<String, Device> =
         cfg.devices.drain(..).map(|d| (d.key.clone(), d)).collect();

@@ -26,6 +26,7 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const DEVICES: &str = "/api/wol/devices";
+const GROUP: &str = "/api/wol/devices-group";
 const WAKE: &str = "/api/wol/devices/012345abcdef/wake";
 const SETTINGS: &str = "/api/system/settings";
 
@@ -35,7 +36,7 @@ async fn call(
     path: &str,
     credentials: Option<(header::HeaderName, &str)>,
     body: Bytes,
-) -> Result<(StatusCode, Value)> {
+) -> Result<(StatusCode, Value, Option<header::HeaderValue>)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(admin).await?;
         let (mut sender, connection) =
@@ -54,6 +55,7 @@ async fn call(
         }
         let answer = sender.send_request(request.body(Full::new(body))?).await?;
         let status = answer.status();
+        let activation = answer.headers().get("x-ferrumgate-activation").cloned();
         let bytes = answer.into_body().collect().await?.to_bytes();
         let body = if bytes.is_empty() {
             Value::Null
@@ -61,13 +63,13 @@ async fn call(
             serde_json::from_slice(&bytes)
                 .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
         };
-        Ok((status, body))
+        Ok((status, body, activation))
     })
     .await?
 }
 
 async fn update_policy(admin: SocketAddr, cookie: &str, restricted: bool) -> Result<()> {
-    let (status, response) = call(
+    let (status, response, _) = call(
         admin,
         Method::PUT,
         SETTINGS,
@@ -119,7 +121,7 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
         .context("fixture admin session")?;
     let cookie = format!("gately_token={}", session.token);
     drop(accounts);
-    let manager = TokenManager::open(store, ["wol".into()], Instant::now())?;
+    let manager = TokenManager::open(store.clone(), ["wol".into()], Instant::now())?;
     let token_for = |scope: &str| -> Result<String> {
         let (_, token) = manager.create(
             TokenInput {
@@ -172,13 +174,13 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     );
     let read = Some((header::AUTHORIZATION, reader.as_str()));
     let write = Some((header::AUTHORIZATION, writer.as_str()));
-    let (status, views) = call(admin, Method::GET, DEVICES, read.clone(), Bytes::new()).await?;
+    let (status, views, _) = call(admin, Method::GET, DEVICES, read.clone(), Bytes::new()).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(views[0]["wakeAvailable"], true);
     assert_eq!(views[1]["wakeAvailable"], false);
     assert_eq!(views[2]["enable"], false);
     assert_eq!(views[2]["wakeAvailable"], false);
-    let (_, settings) = call(
+    let (_, settings, _) = call(
         admin,
         Method::GET,
         "/api/wol/settings",
@@ -190,6 +192,54 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
         assert!(!encoded.contains("fixture-private"), "{encoded}");
     }
     assert_eq!(settings["outboundRestricted"], true);
+
+    let prior = store.load_raw("wol")?.context("fixture wol.json")?;
+    let group = Bytes::from(
+        json!({
+            "keys": ["012345abcdef", "212345abcdef"], "group": "  staging  "
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        call(admin, Method::PUT, GROUP, read.clone(), group.clone())
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let invalid = Bytes::from(
+        json!({
+            "keys": ["012345abcdef", "absent"], "group": "must not save"
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        call(admin, Method::PUT, GROUP, write.clone(), invalid)
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(store.load_raw("wol")?.as_deref(), Some(prior.as_slice()));
+
+    let (status, update, activation) =
+        call(admin, Method::PUT, GROUP, write.clone(), group).await?;
+    assert_eq!(status, StatusCode::OK, "{update}");
+    assert_eq!(update, json!({"updated": 2}));
+    assert_eq!(
+        activation.as_ref().and_then(|value| value.to_str().ok()),
+        Some("restart")
+    );
+    let mut expected: fg_wol::model::FileConfig = serde_json::from_slice(&prior)?;
+    expected.devices[0].group = "staging".to_owned();
+    expected.devices[2].group = "staging".to_owned();
+    let new_bytes = store.load_raw("wol")?.context("updated fixture wol.json")?;
+    let actual: fg_wol::model::FileConfig = serde_json::from_slice(&new_bytes)?;
+    assert_eq!(actual, expected);
+
+    let (_, active, _) = call(admin, Method::GET, DEVICES, read.clone(), Bytes::new()).await?;
+    assert_eq!(
+        active, views,
+        "group edit must leave the running inventory and wake plans unchanged"
+    );
 
     for credentials in [read, write.clone()] {
         assert_eq!(
@@ -220,7 +270,7 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
             StatusCode::CONFLICT
         );
     }
-    let (status, wake) = call(admin, Method::POST, WAKE, write.clone(), Bytes::new()).await?;
+    let (status, wake, _) = call(admin, Method::POST, WAKE, write.clone(), Bytes::new()).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(wake["packetsSent"], 2);
     let expected = fg_wol::magic::magic_packet([2, 1, 2, 3, 4, 5]);
