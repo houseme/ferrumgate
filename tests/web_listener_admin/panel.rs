@@ -111,6 +111,172 @@ async fn panel_preview_only_renders_an_unsaved_plain_draft() -> Result<()> {
 }
 
 #[tokio::test]
+async fn panel_copy_stages_a_disabled_draft_with_independent_rich_fields() -> Result<()> {
+    use fg_gateway::web::{
+        FileConfig,
+        panel::{
+            Panel,
+            limits::{MAX_NAME_CHARS, MAX_PANELS},
+        },
+    };
+
+    const COPY: &str = "/api/webservice/panels/source/copy";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let read = token(&tokens, "read")?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+    let port = free_tcp_ports(1)?[0];
+    store.save(
+        "webservice",
+        &json!({
+            "settings":{"enable":true},
+            "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1","port":port,
+                "sites":[{"key":"site","domains":["copy.test"],"siteType":"panel","panel":"source"}]}],
+            "panels":[{
+                "key":"source","name":"工".repeat(MAX_NAME_CHARS),"enable":true,
+                "title":"Shared tools","group":"Operations","favicon":{"text":"A"},
+                "groups":[{"name":"Staff","authOnly":true,"items":[
+                    {"name":"Notebook","url":"https://private-copy.invalid/notebook"}
+                ]}],
+                "links":[{"name":"Guide","url":"https://docs.invalid/guide",
+                    "lanUrl":"http://127.0.0.1/guide","authOnly":true},
+                    {"name":"Example","url":"https://docs.invalid/example"}]
+            },{"key":"other","name":"Other","enable":false}]
+        }),
+    )?;
+    let before = store.load_raw("webservice")?.context("saved panels")?;
+    let mut expected: FileConfig = serde_json::from_slice(&before)?;
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    let versions_before = store.versions("webservice")?.len();
+
+    for (path, auth, body, expected_status) in [
+        (COPY, None, json!({}), StatusCode::UNAUTHORIZED),
+        (COPY, Some(read.as_str()), json!({}), StatusCode::FORBIDDEN),
+        (
+            "/api/webservice/panels/missing/copy",
+            Some(write.as_str()),
+            json!({}),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            COPY,
+            Some(write.as_str()),
+            json!({"enable":true}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            COPY,
+            Some(write.as_str()),
+            json!([]),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            COPY,
+            Some(write.as_str()),
+            Value::Null,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            COPY,
+            Some(write.as_str()),
+            json!({"name":"x".repeat(1024)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut client = http_client(connect(address).await?).await?;
+        let (status, activation, response) =
+            api(&mut client, Method::POST, path, auth, body).await?;
+        assert_eq!(status, expected_status, "{path}: {response}");
+        assert!(!activation);
+    }
+    assert_eq!(store.load_raw("webservice")?.as_deref(), Some(&before[..]));
+    assert_eq!(store.versions("webservice")?.len(), versions_before);
+
+    let mut admin = http_client(connect(address).await?).await?;
+    let mut request = request(Method::POST, COPY, "localhost", full(""));
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {write}").parse()?);
+    let response = send(&mut admin, request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[ACTIVATION], "reload-or-restart");
+    let summary: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let key = summary["key"].as_str().context("copied panel key")?;
+    assert_ne!(key, "source");
+    assert_ne!(key, "other");
+    assert_eq!(key.len(), 12);
+    assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let name = format!("{} (copy)", "工".repeat(MAX_NAME_CHARS - " (copy)".len()));
+    assert_eq!(
+        summary,
+        json!({"key":key,"name":name,"group":"Operations","enable":false})
+    );
+    expected.panels.insert(
+        1,
+        Panel {
+            key: key.to_owned(),
+            name,
+            enable: false,
+            favicon: None,
+            ..expected.panels[0].clone()
+        },
+    );
+    let saved = store
+        .load_raw("webservice")?
+        .context("copied configuration")?;
+    assert_eq!(serde_json::from_slice::<FileConfig>(&saved)?, expected);
+    let versions = store.versions("webservice")?;
+    assert_eq!(versions.len(), versions_before + 1);
+    assert!(versions.iter().any(|version| {
+        store
+            .read_version("webservice", &version.id)
+            .is_ok_and(|raw| raw == before)
+    }));
+
+    let (status, _, _) = api(
+        &mut admin,
+        Method::PUT,
+        &format!("/api/webservice/panels/{key}/appearance"),
+        Some(&write),
+        json!({"title":"Copy only"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    expected.panels[1].title = "Copy only".into();
+    let saved = store.load_raw("webservice")?.context("edited copy")?;
+    assert_eq!(serde_json::from_slice::<FileConfig>(&saved)?, expected);
+
+    while expected.panels.len() < MAX_PANELS {
+        let index = expected.panels.len();
+        expected.panels.push(Panel {
+            key: format!("extra-{index}"),
+            name: format!("Extra {index}"),
+            enable: false,
+            ..Panel::default()
+        });
+    }
+    store.save("webservice", &expected)?;
+    let full_config = store
+        .load_raw("webservice")?
+        .context("full panel library")?;
+    let full_history = store.versions("webservice")?.len();
+    let (status, activation, _) =
+        api(&mut admin, Method::POST, COPY, Some(&write), json!({})).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!activation);
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(&full_config[..])
+    );
+    assert_eq!(store.versions("webservice")?.len(), full_history);
+
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn panel_inventory_hides_destinations_and_activation_preserves_references() -> Result<()> {
     const PANELS: &str = "/api/webservice/panels";
     const ICONS: &str = "/api/webservice/panels/icons";

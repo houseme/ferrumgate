@@ -47,6 +47,7 @@
 | POST | `/api/webservice/import/npm` | Preview or save a Nginx Proxy Manager JSON import | webservice:write |
 | GET | `/api/webservice/panels` | List navigation panel metadata | webservice:read |
 | POST | `/api/webservice/panels` | Create a disabled navigation panel with plain links | webservice:write |
+| POST | `/api/webservice/panels/{key}/copy` | Copy a navigation panel as a disabled draft | webservice:write |
 | GET | `/api/webservice/panels/icons` | List built-in navigation panel icons | webservice:read |
 | POST | `/api/webservice/panels-preview` | Preview a navigation panel with plain links without saving | webservice:write |
 | PUT | `/api/webservice/panels-order` | Reorder navigation panels | webservice:write |

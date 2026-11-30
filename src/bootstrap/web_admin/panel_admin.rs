@@ -5,6 +5,7 @@ use std::{
 
 use axum::{
     Json,
+    body::Bytes,
     extract::Path,
     http::{Method, StatusCode, Uri},
     response::{IntoResponse, Response},
@@ -15,7 +16,10 @@ use fg_gateway::web::{
     identity::Visitor,
     panel::{
         BUILTIN_ICONS, Panel, PanelLink, is_valid_key,
-        limits::{MAX_LINKS_PER_PANEL, MAX_PANELS, MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_URL_BYTES},
+        limits::{
+            MAX_LINKS_PER_PANEL, MAX_NAME_CHARS, MAX_PANELS, MAX_TEXT_CHARS, MAX_TITLE_CHARS,
+            MAX_URL_BYTES,
+        },
         normalize_panel,
         render::{RenderCtx, render_html},
         validate_panel, validate_panels,
@@ -31,6 +35,7 @@ const PANELS: &str = "/api/webservice/panels";
 const APPEARANCE: &str = "/api/webservice/panels/{key}/appearance";
 const PANEL_PREVIEW_LIMIT: u64 = 128 * 1024;
 const PANEL_APPEARANCE_LIMIT: u64 = 8 * 1024;
+const PANEL_COPY_LIMIT: u64 = 1024;
 const PANEL_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n";
 
 /// Inventory deliberately contains only panel metadata. In particular, a
@@ -123,6 +128,7 @@ struct PanelAppearanceView<'a> {
 pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let list = state.clone();
     let create = state.clone();
+    let copy = state.clone();
     let metadata = state.clone();
     let links = state.clone();
     let preview = state.clone();
@@ -146,6 +152,30 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
             "Create a disabled navigation panel with plain links",
             move |ApiJson(request): ApiJson<PanelCreate>| {
                 edit_config(create, move |file| create_panel(file, request))
+            },
+        )
+        .upload_route(
+            Method::POST,
+            "/api/webservice/panels/{key}/copy",
+            "Copy a navigation panel as a disabled draft",
+            PANEL_COPY_LIMIT,
+            move |Path(key): Path<String>, body: Bytes| async move {
+                if let Err(error) = validate_panel_key(&key) {
+                    return error.into_response();
+                }
+                if !body.is_empty()
+                    && !matches!(
+                        serde_json::from_slice::<Value>(&body),
+                        Ok(Value::Object(fields)) if fields.is_empty()
+                    )
+                {
+                    return ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "panel copy accepts an empty body or JSON object",
+                    )
+                    .into_response();
+                }
+                change_config(copy, move |file| copy_panel(file, &key)).await
             },
         )
         .route(
@@ -314,6 +344,33 @@ fn create_panel(
     let summary = Summary::from(&panel);
     file.panels.push(panel);
     Ok((Json(summary), ConfigChange::Runtime))
+}
+
+fn copy_panel(file: &mut FileConfig, key: &str) -> Change<Json<Summary>> {
+    let index = panel_index(&file.panels, key)?;
+    if file.panels.len() >= MAX_PANELS {
+        return Err(Failure::Api(StatusCode::CONFLICT, "panel library is full"));
+    }
+
+    const SUFFIX: &str = " (copy)";
+    let source = &file.panels[index];
+    let mut name: String = source
+        .name
+        .trim()
+        .chars()
+        .take(MAX_NAME_CHARS - SUFFIX.len())
+        .collect();
+    name.push_str(SUFFIX);
+    let draft = Panel {
+        key: new_key(&file.panels)?,
+        name,
+        enable: false,
+        favicon: None,
+        ..source.clone()
+    };
+    let summary = Summary::from(&draft);
+    file.panels.insert(index + 1, draft);
+    Ok((Json(summary), true))
 }
 
 fn replace_plain_links(
