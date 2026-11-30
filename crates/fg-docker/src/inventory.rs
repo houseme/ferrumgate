@@ -18,7 +18,8 @@ use crate::{
     CONFIG_NAME,
     client::{DockerClient, DockerError, compute_container_stats},
     model::{
-        ContainerFilter, ContainerStats, ContainerSummary, DockerVersion, Settings, SystemInfo,
+        ContainerFilter, ContainerStats, ContainerSummary, DockerVersion, ImageSummary, Settings,
+        SystemInfo,
     },
     redact::redact_container_summary,
     validate::validate_host,
@@ -28,6 +29,8 @@ const MAX_ACTIVE_READS: usize = 4;
 const READ_DEADLINE: Duration = Duration::from_secs(3);
 const MAX_INFO_BYTES: usize = 256 * 1024;
 const MAX_CONTAINER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_IMAGES: usize = 1_000;
 
 /// The request-driven Docker inventory does not run Docker workers.
 #[derive(Clone)]
@@ -166,12 +169,13 @@ impl Inventory {
         }))
     }
 
-    /// Registers read-only Engine and container metadata under `docker:read`.
+    /// Registers read-only Engine, container and image metadata under `docker:read`.
     pub fn mount_admin(&self, router: ApiRouter) -> ApiRouter {
         let info = self.clone();
         let containers = self.clone();
         let detail = self.clone();
         let stats = self.clone();
+        let images = self.clone();
         router
             .route(
                 Method::GET,
@@ -198,6 +202,12 @@ impl Inventory {
                 "/api/docker/containers/{id}/stats",
                 "Read one Docker container resource usage snapshot",
                 move |Path(id): Path<String>| async move { stats.stats(&id).await.map(Json) },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/images",
+                "List bounded Docker image summaries from the local Engine",
+                move || async move { images.images().await.map(Json) },
             )
     }
 
@@ -298,6 +308,23 @@ impl Inventory {
         })
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
+    }
+
+    async fn images(&self) -> Result<Vec<ImageSummary>, ApiError> {
+        self.read(async {
+            let mut images: Vec<ImageSummary> = self
+                .client
+                .inventory_json("/images/json?all=false", MAX_IMAGE_BYTES)
+                .await?;
+            if images.len() > MAX_IMAGES {
+                return Err(DockerError::Protocol("Too many Docker images".into()));
+            }
+            for image in &mut images {
+                image.classify_dangling();
+            }
+            Ok(images)
+        })
+        .await
     }
 
     async fn read<T>(

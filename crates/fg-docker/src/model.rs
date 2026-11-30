@@ -607,6 +607,17 @@ pub struct ImageSummary {
     pub dangling: bool,
 }
 
+impl ImageSummary {
+    pub(crate) fn classify_dangling(&mut self) {
+        self.dangling = self
+            .repo_tags
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .all(|tag| tag == "<none>:<none>" || tag.trim().is_empty());
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageHistoryItem {

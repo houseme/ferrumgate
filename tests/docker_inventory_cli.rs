@@ -30,6 +30,7 @@ const DEADLINE: Duration = Duration::from_secs(8);
 const CONTAINERS: &str = "/api/docker/containers";
 const DETAIL: &str = "/api/docker/containers/0123456789ab";
 const STATS: &str = "/api/docker/containers/0123456789ab/stats";
+const IMAGES: &str = "/api/docker/images";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn stats_fixture() -> Value {
@@ -158,6 +159,26 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     3 => (StatusCode::OK, Bytes::from_static(br#"{"id":"9876543210abcdef9876543210abcdef9876543210abcdef9876543210abcdef"}"#)),
                                     4 => (StatusCode::OK, Bytes::from_static(br#"[1,2]"#)),
                                     _ => (StatusCode::OK, Bytes::from(serde_json::to_vec(&stats_fixture()).unwrap())),
+                                }
+                            }
+                            "/images/json" => {
+                                assert_eq!(req.uri().query(), Some("all=false"));
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+                                    3 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&vec![json!({}); 1001]).unwrap())),
+                                    _ => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!([
+                                        {
+                                            "Id":"image-one", "RepoTags":["local/fixture:latest"],
+                                            "RepoDigests":["local/fixture@sha256:abc"],
+                                            "Created":1_700_000_000, "Size":32_768, "Containers":2,
+                                            "Labels":{"private":"image-private-label"},
+                                            "Descriptor":{"annotations":{"private":"image-private-annotation"}},
+                                            "dangling":true,
+                                        },
+                                        {"Id":"image-two", "RepoTags":["<none>:<none>"], "Containers":-1},
+                                        {"Id":"image-three", "RepoTags":null, "RepoDigests":null},
+                                    ])).unwrap())),
                                 }
                             }
                             path => panic!("unexpected Docker fixture path {path}"),
@@ -289,6 +310,21 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         .0,
         StatusCode::BAD_REQUEST
     );
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(wrong_scope.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            call(address, Method::GET, IMAGES, credential).await?.0,
+            expected,
+        );
+    }
+    assert!(
+        call(address, Method::POST, IMAGES, Some(&writer))
+            .await?
+            .0
+            .is_client_error()
+    );
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 
     let (status, document) = call(address, Method::GET, "/api/openapi.json", Some(&reader)).await?;
@@ -306,6 +342,11 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         document["paths"]["/api/docker/containers/{id}/stats"]["get"]["x-required-scope"],
         "docker:read"
     );
+    assert_eq!(
+        document["paths"][IMAGES]["get"]["x-required-scope"],
+        "docker:read"
+    );
+    assert!(document["paths"][IMAGES]["post"].is_null());
 
     let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
@@ -397,6 +438,42 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     for mode in [1, 2] {
         container_mode.store(mode, Ordering::Relaxed);
         let (status, body) = call(address, Method::GET, CONTAINERS, Some(&reader)).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+    }
+
+    container_mode.store(0, Ordering::Relaxed);
+    for credential in [&reader, &writer] {
+        let (status, body) = call(
+            address,
+            Method::GET,
+            "/api/docker/images?all=true",
+            Some(credential),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!([
+                {
+                    "id":"image-one", "repoTags":["local/fixture:latest"],
+                    "repoDigests":["local/fixture@sha256:abc"],
+                    "created":1_700_000_000, "size":32_768, "containers":2, "dangling":false,
+                },
+                {
+                    "id":"image-two", "repoTags":["<none>:<none>"], "repoDigests":null,
+                    "created":0, "size":0, "containers":-1, "dangling":true,
+                },
+                {
+                    "id":"image-three", "repoTags":null, "repoDigests":null,
+                    "created":0, "size":0, "containers":0, "dangling":true,
+                },
+            ]),
+        );
+    }
+    for mode in [1, 2, 3] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, IMAGES, Some(&reader)).await?;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
     }

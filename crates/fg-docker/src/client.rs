@@ -1059,11 +1059,7 @@ impl DockerClient {
             .request_json(Method::GET, "/images/json?all=false", None, &[])
             .await?;
         for img in &mut images {
-            let tags = img.repo_tags.as_deref().unwrap_or(&[]);
-            img.dangling = tags.is_empty()
-                || tags
-                    .iter()
-                    .all(|t| t == "<none>:<none>" || t.trim().is_empty());
+            img.classify_dangling();
         }
         Ok(images)
     }
