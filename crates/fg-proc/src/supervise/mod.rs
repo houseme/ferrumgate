@@ -606,10 +606,21 @@ pub async fn probe(exe: &Path, args: &[std::ffi::OsString]) -> Result<String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(PROBE_TIMEOUT, command.output())
-        .await
-        .map_err(|_| anyhow!("版本探测超过 {} 秒", PROBE_TIMEOUT.as_secs()))?
-        .with_context(|| format!("运行 {} 失败（架构不符或缺少动态库）", exe.display()))?;
+    let output = tokio::time::timeout(PROBE_TIMEOUT, async {
+        let child = match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                // A concurrent fork can retain an executable's write descriptor
+                // until the child reaches exec, even after the installer closes it.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                command.spawn()?
+            }
+            result => result?,
+        };
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| anyhow!("版本探测超过 {} 秒", PROBE_TIMEOUT.as_secs()))?
+    .with_context(|| format!("运行 {} 失败（架构不符或缺少动态库）", exe.display()))?;
     if !output.status.success() {
         let signal = probe_signal(&output.status);
         bail!(

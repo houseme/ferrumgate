@@ -186,6 +186,35 @@ async fn version_probe_first_line() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn version_probe_retries_busy_executable() {
+    use std::{fs::OpenOptions, future::poll_fn, io::ErrorKind, task::Poll};
+
+    let directory = tempfile::tempdir().expect("create fixture directory");
+    let executable = directory.path().join("fixture");
+    std::fs::copy(fixture(), &executable).expect("copy executable fixture");
+    let writer = OpenOptions::new()
+        .write(true)
+        .open(&executable)
+        .expect("hold executable open for writing");
+    let args = [OsString::from("version")];
+    let error = std::process::Command::new(&executable)
+        .args(&args)
+        .output()
+        .expect_err("Linux rejects execution while the writer is open");
+    assert_eq!(error.kind(), ErrorKind::ExecutableFileBusy);
+
+    let mut probe = Box::pin(supervise::probe(&executable, &args));
+    let first = poll_fn(|cx| Poll::Ready(probe.as_mut().poll(cx))).await;
+    assert!(first.is_pending(), "expected a retry, got {first:?}");
+    drop(writer);
+    assert_eq!(
+        probe.await.expect("probe succeeds after close"),
+        "fakeprog 1.2.3"
+    );
+}
+
 #[tokio::test]
 async fn supervisor_logs_cleaned_and_masked_lines() {
     let (lines, logs) = capture_logs();
