@@ -15,7 +15,7 @@ use fg_gateway::web::{
     identity::Visitor,
     panel::{
         BUILTIN_ICONS, Panel, PanelLink, is_valid_key,
-        limits::{MAX_LINKS_PER_PANEL, MAX_PANELS, MAX_URL_BYTES},
+        limits::{MAX_LINKS_PER_PANEL, MAX_PANELS, MAX_TEXT_CHARS, MAX_TITLE_CHARS, MAX_URL_BYTES},
         normalize_panel,
         render::{RenderCtx, render_html},
         validate_panel, validate_panels,
@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use super::{ConfigChange, WebAdmin, busy, change_config, edit_config, internal, read_config};
 
 const PANELS: &str = "/api/webservice/panels";
+const APPEARANCE: &str = "/api/webservice/panels/{key}/appearance";
 const PANEL_PREVIEW_LIMIT: u64 = 128 * 1024;
 const PANEL_APPEARANCE_LIMIT: u64 = 8 * 1024;
 const PANEL_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n";
@@ -109,6 +110,16 @@ struct PanelAppearance {
     mobile_columns: Option<u8>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelAppearanceView<'a> {
+    title: &'a str,
+    subtitle: &'a str,
+    description: &'a str,
+    columns: u8,
+    mobile_columns: u8,
+}
+
 pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let list = state.clone();
     let create = state.clone();
@@ -116,6 +127,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let links = state.clone();
     let preview = state.clone();
     let order = state.clone();
+    let appearance_read = state.clone();
     let appearance = state.clone();
     router
         .route(
@@ -175,9 +187,15 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
                 })
             },
         )
+        .route(
+            Method::GET,
+            APPEARANCE,
+            "Read navigation panel appearance",
+            move |Path(key): Path<String>| read_appearance(appearance_read, key),
+        )
         .upload_route(
             Method::PUT,
-            "/api/webservice/panels/{key}/appearance",
+            APPEARANCE,
             "Stage the appearance of a disabled navigation panel",
             PANEL_APPEARANCE_LIMIT,
             move |Path(key): Path<String>, ApiJson(update): ApiJson<PanelAppearance>| {
@@ -192,6 +210,36 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
                 change_config(state, move |file| set_enabled(file, &key, enable))
             },
         )
+}
+
+async fn read_appearance(state: Arc<WebAdmin>, key: String) -> Response {
+    if let Err(error) = validate_panel_key(&key) {
+        return error.into_response();
+    }
+    let file = match read_config(state).await {
+        Ok(file) => file,
+        Err(error) => return error.into_response(),
+    };
+    let panel = match panel_index(&file.panels, &key) {
+        Ok(index) => &file.panels[index],
+        Err(error) => return error.into_response(),
+    };
+    // A file changed outside the API may not have passed candidate validation.
+    // Bound the projected text using the maximum UTF-8 size at each field limit.
+    if panel.title.len() > 4 * MAX_TITLE_CHARS
+        || panel.subtitle.len() > 4 * MAX_TEXT_CHARS
+        || panel.description.len() > 4 * MAX_TEXT_CHARS
+    {
+        return internal().into_response();
+    }
+    Json(PanelAppearanceView {
+        title: &panel.title,
+        subtitle: &panel.subtitle,
+        description: &panel.description,
+        columns: panel.columns,
+        mobile_columns: panel.mobile_columns,
+    })
+    .into_response()
 }
 
 async fn preview_panel(state: Arc<WebAdmin>, request: PanelPreview) -> Response {
@@ -233,9 +281,7 @@ fn create_panel(
     request: PanelCreate,
 ) -> Result<(Json<Summary>, ConfigChange), Failure> {
     let key = if let Some(key) = request.key {
-        if !is_valid_key(&key) {
-            return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid panel key"));
-        }
+        validate_panel_key(&key)?;
         key
     } else {
         new_key(&file.panels)?
@@ -514,15 +560,29 @@ fn set_metadata(
 }
 
 fn panel_by_key_mut<'a>(file: &'a mut FileConfig, key: &str) -> Result<&'a mut Panel, Failure> {
-    if !is_valid_key(key) {
-        return Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid panel key"));
+    validate_panel_key(key)?;
+    let index = panel_index(&file.panels, key)?;
+    Ok(&mut file.panels[index])
+}
+
+fn validate_panel_key(key: &str) -> Result<(), Failure> {
+    if is_valid_key(key) {
+        Ok(())
+    } else {
+        Err(Failure::Api(StatusCode::BAD_REQUEST, "invalid panel key"))
     }
-    let mut matches = file.panels.iter_mut().filter(|panel| panel.key == key);
-    let panel = matches
+}
+
+fn panel_index(panels: &[Panel], key: &str) -> Result<usize, Failure> {
+    let mut matches = panels
+        .iter()
+        .enumerate()
+        .filter(|(_, panel)| panel.key == key);
+    let (index, _) = matches
         .next()
         .ok_or(Failure::Api(StatusCode::NOT_FOUND, "panel not found"))?;
     if matches.next().is_some() {
         return Err(Failure::Api(StatusCode::CONFLICT, "ambiguous panel key"));
     }
-    Ok(panel)
+    Ok(index)
 }

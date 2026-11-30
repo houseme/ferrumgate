@@ -466,6 +466,10 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
         manifest["paths"]["/api/webservice/panels/{key}/appearance"]["put"]["x-required-scope"],
         "webservice:write"
     );
+    assert_eq!(
+        manifest["paths"]["/api/webservice/panels/{key}/appearance"]["get"]["x-required-scope"],
+        "webservice:read"
+    );
 
     for (auth, input, expected) in [
         (None, json!({"name":"Draft"}), StatusCode::UNAUTHORIZED),
@@ -679,6 +683,25 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     let before_appearance = store
         .load_raw("webservice")?
         .context("appearance baseline")?;
+    for (path, auth, expected) in [
+        (APPEARANCE, None, StatusCode::UNAUTHORIZED),
+        (
+            "/api/webservice/panels/icons/appearance",
+            Some(read.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/webservice/panels/missing/appearance",
+            Some(read.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let mut client = http_client(connect(address).await?).await?;
+        let (status, activation, body) =
+            api(&mut client, Method::GET, path, auth, Value::Null).await?;
+        assert_eq!(status, expected, "{path}: {body}");
+        assert!(!activation);
+    }
     for (path, auth, input, expected) in [
         (
             APPEARANCE,
@@ -785,6 +808,28 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
             .read_version("webservice", &version.id)
             .is_ok_and(|raw| raw == before_appearance)
     }));
+    let (status, activation, body) = api(
+        &mut admin,
+        Method::GET,
+        APPEARANCE,
+        Some(&read),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activation);
+    assert_eq!(
+        body,
+        json!({
+            "title":"Member tools", "subtitle":"Quick links",
+            "description":"Tools for the team", "columns":4, "mobileColumns":2
+        })
+    );
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(&after_appearance[..])
+    );
+    assert_eq!(store.versions("webservice")?.len(), versions.len());
 
     reload_panel(&pid, &mut lines).await?;
     assert_eq!(get(&mut web, HOST, "/").await?.0, 503);
@@ -826,5 +871,51 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     assert_eq!(key.len(), 12);
     assert!(key.bytes().all(|byte| byte.is_ascii_hexdigit()));
     assert_eq!(generated["enable"], false);
+
+    // A manual edit can bypass the candidate validator. The read projection
+    // must reject oversized stored appearance text and ambiguous keys.
+    let raw = store
+        .load_raw("webservice")?
+        .context("saved configuration")?;
+    let mut invalid: Value = serde_json::from_slice(&raw)?;
+    let panels = invalid["panels"].as_array_mut().context("saved panels")?;
+    let second = panels[1].clone();
+    panels[1]["title"] = json!("invalid-appearance-fixture".repeat(30));
+    store.save("webservice", &invalid)?;
+    let (status, _, body) = api(
+        &mut admin,
+        Method::GET,
+        APPEARANCE,
+        Some(&read),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!body.to_string().contains("invalid-appearance-fixture"));
+
+    let panels = invalid["panels"].as_array_mut().context("saved panels")?;
+    panels[1] = second.clone();
+    panels.push(second);
+    store.save("webservice", &invalid)?;
+    let (status, _, _) = api(
+        &mut admin,
+        Method::GET,
+        APPEARANCE,
+        Some(&read),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    std::fs::write(directory.path().join("webservice.json"), b"{")?;
+    let (status, _, _) = api(
+        &mut admin,
+        Method::GET,
+        "/api/webservice/panels/icons/appearance",
+        Some(&read),
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     Ok(())
 }
