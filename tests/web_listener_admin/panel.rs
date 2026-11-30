@@ -412,6 +412,7 @@ async fn panel_inventory_hides_destinations_and_activation_preserves_references(
 async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() -> Result<()> {
     const PANELS: &str = "/api/webservice/panels";
     const DRAFT_LINKS: &str = "/api/webservice/panels/draft/links";
+    const APPEARANCE: &str = "/api/webservice/panels/second/appearance";
     const HOST: &str = "draft.test";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
@@ -430,6 +431,8 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
                 {"name":"Private","url":"https://private.invalid/?token=panel-fixture","authOnly":true}
             ]},{"key":"second","name":"Second","enable":false,"links":[
                 {"name":"Restricted","url":"https://restricted.invalid/","authOnly":true}
+            ],"groups":[
+                {"name":"Members","authOnly":true,"items":[{"name":"Group link","url":"https://members.invalid/"}]}
             ]}]
         }),
     )?;
@@ -457,6 +460,10 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     );
     assert_eq!(
         manifest["paths"]["/api/webservice/panels/{key}/links"]["put"]["x-required-scope"],
+        "webservice:write"
+    );
+    assert_eq!(
+        manifest["paths"]["/api/webservice/panels/{key}/appearance"]["put"]["x-required-scope"],
         "webservice:write"
     );
 
@@ -664,6 +671,120 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     let edited: fg_gateway::web::FileConfig =
         serde_json::from_slice(&store.load_raw("webservice")?.context("edited draft")?)?;
     assert_eq!(edited, expected);
+
+    let appearance = json!({
+        "title":"  Member tools  ", "subtitle":"  Quick links  ",
+        "description":"  Tools for the team  ", "columns":4, "mobileColumns":2
+    });
+    let before_appearance = store
+        .load_raw("webservice")?
+        .context("appearance baseline")?;
+    for (path, auth, input, expected) in [
+        (
+            APPEARANCE,
+            None,
+            appearance.clone(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            APPEARANCE,
+            Some(read.as_str()),
+            appearance.clone(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/webservice/panels/saved/appearance",
+            Some(write.as_str()),
+            appearance.clone(),
+            StatusCode::CONFLICT,
+        ),
+        (
+            APPEARANCE,
+            Some(write.as_str()),
+            json!({}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            APPEARANCE,
+            Some(write.as_str()),
+            json!({"columns":13}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            APPEARANCE,
+            Some(write.as_str()),
+            json!({"mobileColumns":0}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            APPEARANCE,
+            Some(write.as_str()),
+            json!({"customCss":"invalid"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            APPEARANCE,
+            Some(write.as_str()),
+            json!({"title":"x".repeat(8192)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let mut client = http_client(connect(address).await?).await?;
+        let (status, activation, body) = api(&mut client, Method::PUT, path, auth, input).await?;
+        assert_eq!(status, expected, "{path}: {body}");
+        assert!(!activation);
+    }
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(&before_appearance[..])
+    );
+    assert_eq!(store.versions("webservice")?.len(), 2);
+
+    let (status, activation, body) = api(
+        &mut admin,
+        Method::PUT,
+        APPEARANCE,
+        Some(&write),
+        appearance.clone(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(activation);
+    assert_eq!(
+        body,
+        json!({"key":"second","name":"Second","group":"","enable":false})
+    );
+    let after_appearance = store.load_raw("webservice")?.context("saved appearance")?;
+    let saved_appearance: fg_gateway::web::FileConfig = serde_json::from_slice(&after_appearance)?;
+    let panel = &mut expected.panels[1];
+    panel.title = "Member tools".into();
+    panel.subtitle = "Quick links".into();
+    panel.description = "Tools for the team".into();
+    panel.columns = 4;
+    panel.mobile_columns = 2;
+    assert_eq!(saved_appearance, expected);
+
+    let (status, activation, _) = api(
+        &mut admin,
+        Method::PUT,
+        APPEARANCE,
+        Some(&write),
+        appearance,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activation);
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(&after_appearance[..])
+    );
+    let versions = store.versions("webservice")?;
+    assert_eq!(versions.len(), 3);
+    assert!(versions.iter().any(|version| {
+        store
+            .read_version("webservice", &version.id)
+            .is_ok_and(|raw| raw == before_appearance)
+    }));
 
     reload_panel(&pid, &mut lines).await?;
     assert_eq!(get(&mut web, HOST, "/").await?.0, 503);

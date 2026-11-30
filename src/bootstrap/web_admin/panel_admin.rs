@@ -29,6 +29,7 @@ use super::{ConfigChange, WebAdmin, busy, change_config, edit_config, internal, 
 
 const PANELS: &str = "/api/webservice/panels";
 const PANEL_PREVIEW_LIMIT: u64 = 128 * 1024;
+const PANEL_APPEARANCE_LIMIT: u64 = 8 * 1024;
 const PANEL_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">\n";
 
 /// Inventory deliberately contains only panel metadata. In particular, a
@@ -98,6 +99,16 @@ struct PanelMetadata {
     remark: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PanelAppearance {
+    title: Option<String>,
+    subtitle: Option<String>,
+    description: Option<String>,
+    columns: Option<u8>,
+    mobile_columns: Option<u8>,
+}
+
 pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let list = state.clone();
     let create = state.clone();
@@ -105,6 +116,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let links = state.clone();
     let preview = state.clone();
     let order = state.clone();
+    let appearance = state.clone();
     router
         .route(
             Method::GET,
@@ -161,6 +173,15 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
                 edit_config(links, move |file| {
                     replace_plain_links(file, &key, replacement)
                 })
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/webservice/panels/{key}/appearance",
+            "Stage the appearance of a disabled navigation panel",
+            PANEL_APPEARANCE_LIMIT,
+            move |Path(key): Path<String>, ApiJson(update): ApiJson<PanelAppearance>| {
+                change_config(appearance, move |file| set_appearance(file, &key, update))
             },
         )
         .route(
@@ -284,6 +305,59 @@ fn replace_plain_links(
     }
     panel.links = links;
     Ok((summary, ConfigChange::Runtime))
+}
+
+fn set_appearance(
+    file: &mut FileConfig,
+    key: &str,
+    update: PanelAppearance,
+) -> Change<Json<Summary>> {
+    let panel = panel_by_key_mut(file, key)?;
+    if panel.enable {
+        return Err(Failure::Api(
+            StatusCode::CONFLICT,
+            "disable the panel before editing its appearance",
+        ));
+    }
+    if update.title.is_none()
+        && update.subtitle.is_none()
+        && update.description.is_none()
+        && update.columns.is_none()
+        && update.mobile_columns.is_none()
+    {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "specify a panel appearance field",
+        ));
+    }
+
+    let mut changed = false;
+    for (value, field) in [
+        (update.title, &mut panel.title),
+        (update.subtitle, &mut panel.subtitle),
+        (update.description, &mut panel.description),
+    ] {
+        if let Some(value) = value.as_deref().map(str::trim)
+            && value != field.as_str()
+        {
+            field.clear();
+            field.push_str(value);
+            changed = true;
+        }
+    }
+    for (value, field) in [
+        (update.columns, &mut panel.columns),
+        (update.mobile_columns, &mut panel.mobile_columns),
+    ] {
+        if let Some(value) = value
+            && value != *field
+        {
+            *field = value;
+            changed = true;
+        }
+    }
+
+    Ok((Json(Summary::from(&*panel)), changed))
 }
 
 fn plain_links(inputs: Vec<PlainLink>) -> Result<Vec<PanelLink>, Failure> {
