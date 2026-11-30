@@ -1,6 +1,7 @@
-use leptos::prelude::*;
-use serde::Deserialize;
+use leptos::{html, prelude::*};
+use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
+use web_sys::SubmitEvent;
 
 use crate::{
     api::{self, Error},
@@ -93,6 +94,28 @@ struct ArchivePreflight {
     result: Option<Result<RestorePreflight, Error>>,
 }
 
+#[derive(Clone)]
+struct ArchiveToVerify {
+    name: String,
+    path: String,
+}
+
+#[derive(Clone, Copy)]
+struct VerificationState {
+    archive: RwSignal<Option<ArchiveToVerify>>,
+    running: RwSignal<bool>,
+}
+
+#[derive(Serialize)]
+struct VerificationRequest {
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct VerificationResult {
+    matches: bool,
+}
+
 fn safe_archive_name(name: &str) -> bool {
     name.len() <= 128
         && !name.starts_with('.')
@@ -102,23 +125,34 @@ fn safe_archive_name(name: &str) -> bool {
         && (name.ends_with(".zip") || name.ends_with(".zip.enc"))
 }
 
+fn canonical_plain_archive_name(name: &str) -> bool {
+    name.strip_prefix("ferrumgate-backup-")
+        .and_then(|name| name.strip_suffix(".zip"))
+        .is_some_and(|timestamp| {
+            timestamp.len() == 15
+                && timestamp.bytes().enumerate().all(|(index, byte)| {
+                    if index == 8 {
+                        byte == b'-'
+                    } else {
+                        byte.is_ascii_digit()
+                    }
+                })
+        })
+}
+
 fn preflight_path(entry: &BackupEntry) -> Option<String> {
-    if entry.encrypted {
-        return None;
-    }
-    let timestamp = entry
-        .name
-        .strip_prefix("ferrumgate-backup-")?
-        .strip_suffix(".zip")?;
-    (timestamp.len() == 15
-        && timestamp.bytes().enumerate().all(|(index, byte)| {
-            if index == 8 {
-                byte == b'-'
-            } else {
-                byte.is_ascii_digit()
-            }
-        }))
-    .then(|| format!("api/backup/local/{}/preflight", entry.name))
+    (!entry.encrypted && canonical_plain_archive_name(&entry.name))
+        .then(|| format!("api/backup/local/{}/preflight", entry.name))
+}
+
+fn verification_path(name: &str) -> Option<String> {
+    // Canonical archive names comprise only unreserved URL segment characters.
+    canonical_plain_archive_name(name.strip_suffix(".enc").unwrap_or(name))
+        .then(|| format!("api/backup/local/{name}/verify"))
+}
+
+fn valid_sha256(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn safe_configuration_name(name: &str) -> bool {
@@ -149,6 +183,17 @@ fn preflight_notice(error: &Error) -> &'static str {
         Error::Http(409) => "备份服务繁忙，请稍后重试。",
         Error::Http(413) => "归档超过预检大小限制。",
         Error::Http(422) => "此归档需要解密。",
+        _ => read_notice(error),
+    }
+}
+
+fn verification_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(400) => "核验参数无效。请检查归档名称和 SHA-256。",
+        Error::Http(403) => "当前会话无权核验此归档，或归档无法读取。",
+        Error::Http(404) => "归档不存在，或此实例未提供 SHA-256 核验。",
+        Error::Http(409) => "归档已变化或备份服务繁忙，请稍后重试。",
+        Error::Http(413) => "归档超过核验大小限制。",
         _ => read_notice(error),
     }
 }
@@ -186,6 +231,10 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
     let page = RwSignal::new(1_usize);
     let selection = RwSignal::new(None);
     let preflight_running = RwSignal::new(false);
+    let verification = VerificationState {
+        archive: RwSignal::new(None),
+        running: RwSignal::new(false),
+    };
     status.dispatch(());
     archives.dispatch(());
 
@@ -199,6 +248,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                         if !status.pending().get_untracked() && !archives.pending().get_untracked() {
                             page.set(1);
                             selection.set(None);
+                            verification.archive.set(None);
                             status.dispatch(());
                             archives.dispatch(());
                         }
@@ -226,10 +276,14 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                     }.into_any(),
                     Some(Ok(list)) => archive_table(
                         &list.backups, page, administrator, selection, preflight_running, archives.pending(),
+                        verification,
                     ).into_any(),
                 })}
             </section>
             {move || selection.with(|selection| selection.as_ref().map(preflight_panel))}
+            {move || verification.archive.get().map(|archive| view! {
+                <VerificationPanel archive verifying=verification.running/>
+            })}
         </section>
     }
 }
@@ -273,6 +327,7 @@ fn archive_table(
     selection: RwSignal<Option<ArchivePreflight>>,
     preflight_running: RwSignal<bool>,
     archives_pending: Memo<bool>,
+    verification: VerificationState,
 ) -> impl IntoView + use<> {
     let window = paginate(entries, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
@@ -282,7 +337,7 @@ fn archive_table(
         .rows
         .iter()
         .map(|entry| {
-            let action = administrator.then(|| {
+            let preflight_action = administrator.then(|| {
                 preflight_path(entry).map(|path| {
                     let name = entry.name.clone();
                     let label = format!("预检归档 · {name}");
@@ -296,14 +351,29 @@ fn archive_table(
                             }>"预检归档"</button>
                     }
                 })
-            });
+            }).flatten();
+            let verify_action = administrator.then(|| {
+                verification_path(&entry.name).map(|path| {
+                    let archive = ArchiveToVerify { name: entry.name.clone(), path };
+                    let label = format!("核验 SHA-256 · {}", archive.name);
+                    view! {
+                        <button class="quiet" type="button" aria-label=label
+                            disabled=move || verification.running.get() || archives_pending.get()
+                            on:click=move |_| {
+                                if !verification.running.get_untracked() && !archives_pending.get_untracked() {
+                                    verification.archive.set(Some(archive.clone()));
+                                }
+                            }>"核验 SHA-256"</button>
+                    }
+                })
+            }).flatten();
             view! {
                 <tr>
                     <th scope="row">{entry.name.clone()}</th>
                     <td>{entry.created_at.clone()}</td>
                     <td>{entry.size}</td>
                     <td>{if entry.encrypted { "已加密" } else { "未加密" }}</td>
-                    {action.map(|button| view! { <td>{button}</td> })}
+                    {administrator.then(|| view! { <td>{preflight_action}</td><td>{verify_action}</td> })}
                 </tr>
             }
         })
@@ -314,7 +384,7 @@ fn archive_table(
                 <thead><tr>
                     <th scope="col">"归档名称"</th><th scope="col">"创建时间"</th>
                     <th scope="col">"大小（字节）"</th><th scope="col">"加密状态"</th>
-                    {administrator.then(|| view! { <th scope="col">"恢复预检"</th> })}
+                    {administrator.then(|| view! { <th scope="col">"恢复预检"</th><th scope="col">"完整性核验"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -326,6 +396,63 @@ fn archive_table(
             <button class="quiet" type="button" disabled={current >= count}
                 on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
         </div>
+    }
+}
+
+#[component]
+fn VerificationPanel(archive: ArchiveToVerify, verifying: RwSignal<bool>) -> impl IntoView {
+    let digest = NodeRef::<html::Input>::new();
+    let result = RwSignal::new(None::<Result<VerificationResult, Error>>);
+    digest.on_load(|input| {
+        let _ = input.focus();
+    });
+
+    let submit = move |event: SubmitEvent| {
+        event.prevent_default();
+        if verifying.get_untracked() {
+            return;
+        }
+        let Some(input) = digest.get_untracked() else {
+            return;
+        };
+        let sha256 = input.value();
+        if !valid_sha256(&sha256) {
+            return;
+        }
+        verifying.set(true);
+        result.set(None);
+        let path = archive.path.clone();
+        spawn_local(async move {
+            let response = api::post(&path, &VerificationRequest { sha256 }).await;
+            batch(|| {
+                let _ = result.try_set(Some(response));
+                let _ = verifying.try_set(false);
+            });
+        });
+    };
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="backup-verification-heading">
+            <h2 id="backup-verification-heading">"SHA-256 核验 · "{archive.name}</h2>
+            <form class="configuration-toolbar" method="post" on:submit=submit>
+                <label for="backup-expected-sha256">"预期 SHA-256（64 个十六进制字符）"</label>
+                <input id="backup-expected-sha256" type="text" node_ref=digest required
+                    pattern="[0-9A-Fa-f]{64}" autocomplete="off" spellcheck="false"
+                    readonly=move || verifying.get() on:input=move |_| result.set(None)/>
+                <button type="submit" class="quiet" disabled=move || verifying.get()>"开始核验"</button>
+            </form>
+            {move || {
+                let message = if verifying.get() {
+                    Some("正在核验归档…")
+                } else {
+                    result.with(|result| result.as_ref().map(|result| match result {
+                        Ok(result) if result.matches => "SHA-256 匹配。",
+                        Ok(_) => "SHA-256 不匹配。",
+                        Err(error) => verification_notice(error),
+                    }))
+                };
+                message.map(|message| view! { <p class="help" role="status">{message}</p> })
+            }}
+        </section>
     }
 }
 
@@ -425,6 +552,38 @@ mod tests {
             entry.name = name.into();
             assert!(preflight_path(&entry).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn verification_accepts_both_local_archive_suffixes_as_safe_segments() {
+        for name in [
+            "ferrumgate-backup-20261201-000000.zip",
+            "ferrumgate-backup-20261201-000000.zip.enc",
+        ] {
+            assert_eq!(
+                verification_path(name).unwrap(),
+                format!("api/backup/local/{name}/verify")
+            );
+        }
+        for name in [
+            "../ferrumgate-backup-20261201-000000.zip",
+            "ferrumgate-backup-20261201-00000%2f.zip",
+            "ferrumgate-backup-20261201-000000.zip#fragment",
+            "ferrumgate-backup-20261201-000000.zip?query",
+            "归档.zip",
+        ] {
+            assert!(verification_path(name).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn verification_requires_exactly_64_ascii_hex_digits() {
+        assert!(valid_sha256(&"09aF".repeat(16)));
+        assert!(!valid_sha256(&"a".repeat(63)));
+        assert!(!valid_sha256(&"A".repeat(65)));
+        assert!(!valid_sha256(&"z".repeat(64)));
+        assert!(!valid_sha256(&"é".repeat(32)));
+        assert!(!valid_sha256(&format!("{} ", "a".repeat(63))));
     }
 
     #[test]
