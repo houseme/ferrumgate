@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::Context;
+use flate2::bufread::GzDecoder;
 use rustix::fs::{self, AtFlags, Dir, FileType, Mode, OFlags};
 
 use super::*;
@@ -17,7 +18,8 @@ const MAX_FILES: usize = 1024;
 
 impl AdminAssets {
     /// Loads a trusted operator's UI build into a bounded, immutable snapshot.
-    /// Accepts index.html and ordinary web assets at the root or in flat assets/.
+    /// Accepts index.html and ordinary web assets at the root or in flat assets/,
+    /// with optional gzip companions for the ordinary assets.
     pub fn from_directory(
         path: &Path,
         data_config: &Path,
@@ -65,6 +67,7 @@ impl AdminAssets {
                 .as_ref()
                 .map_or(0, |index| index.identity.len());
         let mut representations = HashMap::new();
+        let mut companions = Vec::new();
         for entry in Dir::read_from(&root)? {
             let entry = entry?;
             let name = entry.file_name().to_str()?;
@@ -84,11 +87,26 @@ impl AdminAssets {
                             name,
                             &mut remaining,
                             &mut representations,
+                            &mut companions,
                         )?;
                     }
                 }
-                name => load_asset(&root, "", name, &mut remaining, &mut representations)?,
+                name => load_asset(
+                    &root,
+                    "",
+                    name,
+                    &mut remaining,
+                    &mut representations,
+                    &mut companions,
+                )?,
             }
+        }
+        for (path, gzip) in companions {
+            let representation = representations
+                .get_mut(path.as_ref())
+                .context("management gzip companion requires an identity asset")?;
+            validate_companion(&representation.identity, &gzip)?;
+            representation.gzip = Some(gzip);
         }
         Ok(Self(Arc::new(Bundle {
             index: normal,
@@ -133,16 +151,20 @@ fn load_asset(
     name: &str,
     remaining: &mut usize,
     representations: &mut HashMap<Box<str>, Representation>,
+    companions: &mut Vec<(Box<str>, Bytes)>,
 ) -> Result<()> {
-    let path = format!("/{prefix}{name}");
+    let companion = name.strip_suffix(".gz");
+    let asset_name = companion.unwrap_or(name);
+    let path = format!("/{prefix}{asset_name}");
     ensure!(
-        name.as_bytes()
+        asset_name
+            .as_bytes()
             .first()
             .is_some_and(u8::is_ascii_alphanumeric)
             && valid_path(&path),
         "invalid management asset name"
     );
-    let content_type = match name.rsplit_once('.').map(|(_, extension)| extension) {
+    let content_type = match asset_name.rsplit_once('.').map(|(_, extension)| extension) {
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("wasm") => "application/wasm",
@@ -156,18 +178,22 @@ fn load_asset(
         _ => anyhow::bail!("unsupported management asset type"),
     };
     ensure!(
-        representations.len() < MAX_FILES,
-        "too many management assets"
+        representations.len() + companions.len() < MAX_FILES,
+        "too many management asset files"
     );
-    let identity = Bytes::from(read_asset(dir, name, (*remaining).min(MAX_ASSET))?);
-    *remaining -= identity.len();
+    let bytes = Bytes::from(read_asset(dir, name, (*remaining).min(MAX_ASSET))?);
+    *remaining -= bytes.len();
+    if companion.is_some() {
+        companions.push((path.into_boxed_str(), bytes));
+        return Ok(());
+    }
     ensure!(
         representations
             .insert(
                 path.into_boxed_str(),
                 Representation {
                     content_type: HeaderValue::from_static(content_type),
-                    identity,
+                    identity: bytes,
                     gzip: None,
                     // The operator's filenames need not be content-addressed.
                     cache: HeaderValue::from_static("no-cache"),
@@ -175,6 +201,31 @@ fn load_asset(
             )
             .is_none(),
         "duplicate management asset"
+    );
+    Ok(())
+}
+
+fn validate_companion(identity: &[u8], gzip: &[u8]) -> Result<()> {
+    let mut decoder = GzDecoder::new(gzip);
+    let mut buf = [0; 8 * 1024];
+    for chunk in identity.chunks(buf.len()) {
+        let decoded = &mut buf[..chunk.len()];
+        decoder
+            .read_exact(decoded)
+            .context("invalid management gzip companion")?;
+        ensure!(
+            decoded == chunk,
+            "management gzip companion does not match asset"
+        );
+    }
+    let mut extra = [0];
+    ensure!(
+        decoder
+            .read(&mut extra)
+            .context("invalid management gzip companion")?
+            == 0
+            && decoder.get_ref().is_empty(),
+        "management gzip companion has extra data"
     );
     Ok(())
 }
