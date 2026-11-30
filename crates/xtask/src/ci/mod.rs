@@ -234,6 +234,7 @@ mod tests {
             "test",
             "api-docs",
             "docs",
+            "pebble",
             "modules-check",
             "supply-chain",
             "matrix --json",

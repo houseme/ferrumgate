@@ -3,7 +3,7 @@
 # 原则（WP-91 §3.3 / §8）：工作流只负责「在哪个系统上、装什么工具、按什么顺序
 # 触发」；检查逻辑都在 `cargo xtask ci <job>`，本地用同一条命令即可复现 CI 的
 # 失败。默认特性由 workspace test 覆盖，其他构建组合由 xtask 生成。
-# cross、x86、ui、e2e、msrv、pebble、openwrt 随对应工作包
+# cross、x86、ui、e2e、msrv、openwrt 随对应工作包
 # （WP-32/65/80/92 等）逐步加入。
 #
 # 平台：全部 job 运行在 ubuntu（部署目标，WP-91 §3.3 job 表）；macOS arm64 是
@@ -126,6 +126,28 @@ jobs:
         run: cargo run --locked -p xtask -- ci api-docs
       - name: Check workspace rustdoc links
         run: cargo run --locked -p xtask -- ci docs
+      - name: Download verified Pebble v2.10.3 fixtures
+        shell: bash
+        run: |
+          fixture_dir=$(mktemp -d "$RUNNER_TEMP/pebble.XXXXXX")
+          release='https://github.com/letsencrypt/pebble/releases/download/v2.10.3'
+          while read -r program digest; do
+            archive="$fixture_dir/$program-linux-amd64.tar.gz"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+              --max-time 60 --retry-max-time 120 -o "$archive" "$release/${archive##*/}"
+            printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
+            member=$(tar -tzf "$archive" | awk -F/ -v program="$program" \
+              '$NF == program { print; count++ } END { if (count != 1) exit 1 }')
+            tar -xzOf "$archive" -- "$member" > "$fixture_dir/$program"
+            chmod 0755 "$fixture_dir/$program"
+          done <<'PEBBLE_ASSETS'
+          pebble 7e33cf3e426b67e9e647c44e8cc91683caa8ab331f7a99e5e27fcee291c4c7e2
+          pebble-challtestsrv 00b2c5ef525cd8ad56cda898a7cac6169a10b0fd3f2a7456fe0cec92e7b36cb6
+          PEBBLE_ASSETS
+          printf 'FGATE_PEBBLE=%s/pebble\nFGATE_PEBBLE_DNS=%s/pebble-challtestsrv\n' \
+            "$fixture_dir" "$fixture_dir" >> "$GITHUB_ENV"
+      - name: ACME loopback tests with Pebble
+        run: cargo run --locked -p xtask -- ci pebble
 
   # WP-90：features.toml ↔ 生成物 ↔ 模块 crate 的一致性检查进 CI
   # （改特性不改生成物、清单与 crate 脱节都会在这里失败）。

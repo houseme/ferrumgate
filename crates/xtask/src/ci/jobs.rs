@@ -43,12 +43,12 @@ const API_DOCS_ARGS: &[&str] = &[
     "--test",
     "admin_docs",
 ];
+// Match the workspace feature graph already built by the CI test step.
 const PEBBLE_ARGS: &[&str] = &[
     "test",
+    "--workspace",
     "--locked",
     "--offline",
-    "-p",
-    "ferrumgate",
     "--test",
     "gateway",
     "acme::pebble_",
@@ -473,10 +473,9 @@ mod tests {
             command.get_args().collect::<Vec<_>>(),
             [
                 "test",
+                "--workspace",
                 "--locked",
                 "--offline",
-                "-p",
-                "ferrumgate",
                 "--test",
                 "gateway",
                 "acme::pebble_",
