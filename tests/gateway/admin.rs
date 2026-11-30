@@ -1287,7 +1287,7 @@ async fn notification_module_protects_channels_and_delivers_to_a_loopback_receiv
             "proxy":"direct", "config":{"url":format!(" http://{}/fixture-disabled ", origin.addr)}
         }], "rules":[{
             "key":"fedcba543210", "name":"upstream health", "enable":false,
-            "events":["upstream.down"], "channels":["012345abcdef"]
+            "events":["upstream.*"], "minLevel":"warn", "channels":["012345abcdef"]
         }]}),
     )?;
     let (mut child, _lines, address) = start_optional_module_fixture(directory.path()).await?;
@@ -1317,6 +1317,25 @@ async fn notification_module_protects_channels_and_delivers_to_a_loopback_receiv
     );
     assert!(received.try_recv().is_err());
 
+    let preview_path = "/api/notify/rules/fedcba543210/preview";
+    let preview = |path: &str, token: &str, body: Value| {
+        let mut probe = request(Method::POST, path, "localhost", full(body.to_string()));
+        probe
+            .headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        probe
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse()?);
+        Ok::<_, anyhow::Error>(probe)
+    };
+    let event = json!({"event": "upstream.down"});
+    let response = send(&mut client, preview(preview_path, &writer, event.clone())?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response.into_body().collect().await?.to_bytes())?,
+        json!({"event":"upstream.down", "level":"error", "matched":false})
+    );
+
     let rule_path = "/api/notify/rules/fedcba543210/enable";
     for (token, expected) in [(&reader, StatusCode::FORBIDDEN), (&writer, StatusCode::OK)] {
         let mut enable = request(
@@ -1341,6 +1360,88 @@ async fn notification_module_protects_channels_and_delivers_to_a_loopback_receiv
         assert_eq!(persisted.rules[0].enable, expected == StatusCode::OK);
     }
     assert_eq!(store.versions("notify")?.len(), 1);
+    let before = store.load_raw("notify")?;
+    for (path, token, body, status, matched) in [
+        (
+            preview_path,
+            &reader,
+            event.clone(),
+            StatusCode::FORBIDDEN,
+            None,
+        ),
+        (
+            preview_path,
+            &writer,
+            event.clone(),
+            StatusCode::OK,
+            Some(true),
+        ),
+        (
+            preview_path,
+            &writer,
+            json!({"event":"upstream.down", "level":"info"}),
+            StatusCode::OK,
+            Some(false),
+        ),
+        (
+            preview_path,
+            &writer,
+            json!({"event":"audit.change", "level":"error"}),
+            StatusCode::OK,
+            Some(false),
+        ),
+        (
+            preview_path,
+            &writer,
+            json!({"event":"unknown"}),
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
+        (
+            preview_path,
+            &writer,
+            json!({"event":"upstream.down", "level":"urgent"}),
+            StatusCode::BAD_REQUEST,
+            None,
+        ),
+        (
+            preview_path,
+            &writer,
+            json!({"event":"x".repeat(1024)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            None,
+        ),
+        (
+            "/api/notify/rules/missing/preview",
+            &writer,
+            event,
+            StatusCode::NOT_FOUND,
+            None,
+        ),
+    ] {
+        // Upload rejection can close HTTP/1 before consuming the request body.
+        let mut preview_client = http_client(connect(address).await?).await?;
+        let response = send(&mut preview_client, preview(path, token, body.clone())?).await?;
+        assert_eq!(response.status(), status);
+        let bytes = response.into_body().collect().await?.to_bytes();
+        if let Some(matched) = matched {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes)?,
+                json!({
+                    "event":body["event"],
+                    "level":body["level"].as_str().unwrap_or("error"),
+                    "matched":matched,
+                })
+            );
+        }
+    }
+    assert_eq!(store.load_raw("notify")?, before);
+    assert_eq!(store.versions("notify")?.len(), 1);
+    assert!(
+        timeout(std::time::Duration::from_millis(100), received.recv())
+            .await
+            .is_err()
+    );
 
     let mut settings = request(
         Method::PUT,

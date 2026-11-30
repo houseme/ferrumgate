@@ -34,6 +34,7 @@
 //! | DELETE | `/api/notify/rules/{key}` | — | `{"removed":1}` |
 //! | POST | `/api/notify/rules/{key}/copy` | `Rule` | created `Rule` (fresh key, after the source) |
 //! | PUT | `/api/notify/rules/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
+//! | POST | `/api/notify/rules/{key}/preview` (managed API) | `{"event":string,"level"?:string}` | `{"event","level","matched"}` without delivery |
 //! | GET | `/api/notify/event-types` | — | `[{"name","defaultLevel","titleKey"}]` (fg-core kinds) |
 //! | GET | `/api/notify/history` | — | `[{"at","event","channel","outcome","attempts","error"}]` |
 //! | GET | `/api/notify/pending` | — | `{"channels":[{key,count,waitSeconds,nextAttempt,messages}],"total":N}` (read identities may view) |
@@ -65,7 +66,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use fg_admin::{ApiJson, ApiRouter};
+use fg_admin::{ApiError, ApiJson, ApiRouter};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{RwLock, Semaphore};
@@ -387,6 +388,19 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
                 let state = state.clone();
                 move |path: Result<Path<String>, PathRejection>, body: Bytes| {
                     collection_enable(state, path, body, Which::Rules)
+                }
+            },
+        )
+        .upload_route(
+            Method::POST,
+            "/api/notify/rules/{key}/preview",
+            "Check whether a notification rule matches an event without delivery",
+            1024,
+            {
+                let state = state.clone();
+                move |path: Result<Path<String>, PathRejection>,
+                      ApiJson(input): ApiJson<RulePreview>| {
+                    rule_preview(state, path, input)
                 }
             },
         )
@@ -1288,6 +1302,42 @@ async fn event_types_view() -> Response {
     Json(kinds).into_response()
 }
 
+async fn rule_preview(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    input: RulePreview,
+) -> Response {
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(error) => return error.into_response(),
+    };
+    let Some(kind) = fg_core::events::KINDS
+        .iter()
+        .find(|info| info.name == input.event.as_str())
+    else {
+        return ApiError::new(StatusCode::BAD_REQUEST, "unknown notification event")
+            .into_response();
+    };
+    let mut event = fg_core::events::Event::new(kind.kind, "notify");
+    if let Some(level) = &input.level {
+        let Some(level) = crate::model::level_json::parse(level) else {
+            return ApiError::new(StatusCode::BAD_REQUEST, "invalid notification event level")
+                .into_response();
+        };
+        event.level = level;
+    }
+    let config = state.config.read().await;
+    let Some(rule) = config.rules.iter().find(|rule| rule.key == key) else {
+        return missing_item().into_response();
+    };
+    Json(json!({
+        "event": kind.name,
+        "level": crate::model::level_json::label(event.level),
+        "matched": crate::rule_matches(rule, &event),
+    }))
+    .into_response()
+}
+
 /// The bounded recent-deliveries list.
 async fn history_view(state: Arc<RoutesState>) -> Response {
     let records: Vec<serde_json::Value> = state
@@ -1378,6 +1428,13 @@ struct Enable {
 struct ChannelMetadata {
     name: String,
     remark: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RulePreview {
+    event: String,
+    level: Option<String>,
 }
 
 #[derive(Deserialize)]
