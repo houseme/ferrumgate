@@ -26,7 +26,7 @@ use crate::{
     audit::{AuditLog, middleware::source_of},
     http::{Presentation, RenderPolicy, boundary},
     login::{self, COOKIE_NAME, SessionCookies, bearer_token, password_fix_allowed, session_token},
-    response::MAX_TRANSFORMS,
+    response::{MAX_TRANSFORMS, PreparedGzip},
     scope::{Access, bootstrap_route, module_of, required},
     upload,
 };
@@ -504,8 +504,13 @@ impl ApiRouter {
         );
         let document = document(self.operations.iter().chain(std::iter::once(&openapi)));
         let spec = Bytes::from(serde_json::to_vec(&document).expect("OpenAPI document serializes"));
+        let gzip = PreparedGzip::new(&spec);
         self.mount(openapi, move || async move {
-            ([(header::CONTENT_TYPE, "application/json")], spec).into_response()
+            let mut response = ([(header::CONTENT_TYPE, "application/json")], spec).into_response();
+            if let Some(gzip) = gzip {
+                response.extensions_mut().insert(gzip);
+            }
+            response
         });
         let modules = self.modules;
         let assets = self.assets;
