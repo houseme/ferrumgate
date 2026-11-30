@@ -14,7 +14,7 @@ use tokio::{
 };
 
 const WAIT: Duration = Duration::from_secs(10);
-const INDEX: &str = "<html><head><link rel=\"stylesheet\" href=\"./assets/main.css\"></head><body>local fixture</body></html>";
+const INDEX: &str = "<html><head><link rel=\"stylesheet\" href=\"./assets/styles/theme/dark/main.css\"></head><body>local fixture</body></html>";
 const CSS_GZIP: &[u8] = &[
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x4b, 0xca, 0x4f, 0xa9, 0xac, 0xae,
     0x05, 0x00, 0x59, 0x71, 0x87, 0xe2, 0x06, 0x00, 0x00, 0x00,
@@ -71,9 +71,9 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     let socket_dir = tempfile::tempdir()?;
     let socket = socket_dir.path().join("test.sock");
     std::fs::write(ui.path().join("index.html"), INDEX)?;
-    std::fs::create_dir(ui.path().join("assets"))?;
-    let css = ui.path().join("assets/main.css");
-    let gzip = ui.path().join("assets/main.css.gz");
+    std::fs::create_dir_all(ui.path().join("assets/styles/theme/dark"))?;
+    let css = ui.path().join("assets/styles/theme/dark/main.css");
+    let gzip = ui.path().join("assets/styles/theme/dark/main.css.gz");
     std::fs::write(&css, "body{}")?;
     std::fs::write(&gzip, CSS_GZIP)?;
     std::fs::write(ui.path().join("assets/app.wasm"), b"\0asm\x01\0\0\0")?;
@@ -157,7 +157,7 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     let (status, headers, body) = request(
         UnixStream::connect(&socket).await?,
         Method::GET,
-        "/ui/assets/main.css",
+        "/ui/assets/styles/theme/dark/main.css",
         &[],
     )
     .await?;
@@ -172,7 +172,7 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
         let (status, headers, body) = request(
             UnixStream::connect(&socket).await?,
             method.clone(),
-            "/ui/assets/main.css",
+            "/ui/assets/styles/theme/dark/main.css",
             &[
                 ("accept-encoding", "gzip"),
                 ("if-none-match", identity_etag),
@@ -189,7 +189,7 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
         let (status, headers, body) = request(
             UnixStream::connect(&socket).await?,
             method.clone(),
-            "/ui/assets/main.css",
+            "/ui/assets/styles/theme/dark/main.css",
             &[("accept-encoding", "gzip"), ("if-none-match", &weak_list)],
         )
         .await?;
@@ -208,7 +208,7 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     let (status, headers, body) = request(
         TcpStream::connect(admin).await?,
         Method::GET,
-        "/assets/main.css",
+        "/assets/styles/theme/dark/main.css",
         &[
             ("accept-encoding", "gzip"),
             ("range", "bytes=0-3"),
@@ -226,7 +226,7 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     let (status, headers, body) = request(
         TcpStream::connect(admin).await?,
         Method::GET,
-        "/assets/main.css",
+        "/assets/styles/theme/dark/main.css",
         &[("range", "bytes=0-3"), ("if-range", &weak_if_range)],
     )
     .await?;
@@ -237,7 +237,7 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     let (status, headers, body) = request(
         TcpStream::connect(admin).await?,
         Method::GET,
-        "/assets/main.css",
+        "/assets/styles/theme/dark/main.css",
         &[("range", "bytes=0-3"), ("if-none-match", "*")],
     )
     .await?;
@@ -249,7 +249,7 @@ async fn ui_directory_mount_keeps_tcp_and_gateway_prefixes_distinct() -> Result<
     let (status, _, _) = request(
         TcpStream::connect(admin).await?,
         Method::GET,
-        "/assets/main.css.gz",
+        "/assets/styles/theme/dark/main.css.gz",
         &[],
     )
     .await?;
@@ -331,5 +331,46 @@ async fn ui_directory_rejects_protected_overlap_and_asset_links() -> Result<()> 
         assert!(stderr.contains("load management UI assets"), "{stderr}");
         assert!(stderr.contains(expected), "{stderr}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ui_directory_bounds_nested_assets_and_rejects_directory_links() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let ui = tempfile::tempdir()?;
+    std::fs::write(ui.path().join("index.html"), INDEX)?;
+    let assets = ui.path().join("assets");
+    std::fs::create_dir_all(assets.join("themes"))?;
+    let link = assets.join("themes/linked.js");
+    std::os::unix::fs::symlink(config.path(), &link)?;
+    let output = timeout(WAIT, command(config.path(), ui.path()).output()).await??;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("must be regular files with one link"),
+        "{stderr}"
+    );
+    std::fs::remove_file(link)?;
+
+    std::fs::create_dir_all(assets.join("themes/dark/v1/icons"))?;
+    let output = timeout(WAIT, command(config.path(), ui.path()).output()).await??;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("directory nesting limit exceeded"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(assets.join("themes"))?;
+
+    for index in 0..128 {
+        std::fs::create_dir(assets.join(format!("theme-{index}")))?;
+    }
+    let output = timeout(WAIT, command(config.path(), ui.path()).output()).await??;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("too many management asset directories"),
+        "{stderr}"
+    );
     Ok(())
 }
