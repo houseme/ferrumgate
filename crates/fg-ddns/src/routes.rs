@@ -17,7 +17,7 @@
 //! | POST | `/api/ddns/tasks` | task draft in production, `Task` in the component router | staged `{"key":"…"}` in production, created `TaskView` in the component router |
 //! | POST | `/api/ddns/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, secrets filled from the source) |
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
-//! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` |
+//! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` — managed staging only supports unused, disabled task drafts |
 //! | PUT | `/api/ddns/tasks/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
 //! | PUT | `/api/ddns/tasks/{key}/metadata` | `{"name"?:string,"remark"?:string}` (at least one) | `{"ok":true}` — managed staging for the next restart |
 //! | PUT | `/api/ddns/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
@@ -135,6 +135,9 @@ pub(crate) fn mount_admin(
     let settings_worker = worker.clone();
     let task_draft_store = store.clone();
     let task_draft_worker = worker.clone();
+    let task_delete_store = store.clone();
+    let task_delete_worker = worker.clone();
+    let task_delete_config = tasks.config.clone();
     let metadata_store = store.clone();
     let metadata_worker = worker.clone();
     let layout_store = store.clone();
@@ -203,6 +206,26 @@ pub(crate) fn mount_admin(
                         Ok((json!({"key": key}), changed))
                     },
                 )
+            },
+        )
+        .route(
+            Method::DELETE,
+            "/api/ddns/tasks/{key}",
+            "Remove an unused DDNS task draft locally for the next restart",
+            move |Path(key): Path<String>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(
+                    task_delete_store,
+                    task_delete_worker,
+                    move |store, raw, config| {
+                        let changed =
+                            stage_task_delete(store, raw, config, &key, &task_delete_config)?;
+                        Ok((json!({"removed": 1}), changed))
+                    },
+                )
+                .await
             },
         )
         .route(
@@ -606,6 +629,74 @@ fn valid_task_name(name: &str) -> bool {
     !name.is_empty()
         && name.chars().count() <= limits::NAME_MAX_CHARS
         && !name.chars().any(char::is_control)
+}
+
+fn stage_task_delete(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    key: &str,
+    live: &RwLock<FileConfig>,
+) -> Result<bool, ApiError> {
+    let (index, saved) = unique_managed_task(config.tasks, key)?;
+    let unavailable = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "only unused disabled DDNS task drafts can be removed",
+        )
+    };
+    if saved.enable {
+        return Err(unavailable());
+    }
+    {
+        let active = live.blocking_read();
+        let mut matching = active.tasks.iter().filter(|task| task.key.trim() == key);
+        if let Some(task) = matching.next()
+            && (matching.next().is_some() || !active_task_is_draft(task))
+        {
+            return Err(unavailable());
+        }
+    }
+    update_managed_document(store, raw, |document| {
+        let tasks = document
+            .get_mut("tasks")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(config_error)?;
+        let task = tasks
+            .get(index)
+            .and_then(Value::as_object)
+            .ok_or_else(config_error)?;
+        // The managed create endpoint writes this sparse shape. The parsed
+        // model alone cannot distinguish omitted fields from explicit defaults.
+        if task.keys().any(|field| {
+            !matches!(
+                field.as_str(),
+                "key" | "name" | "provider" | "group" | "remark" | "enable"
+            )
+        }) {
+            return Err(unavailable());
+        }
+        tasks.remove(index);
+        Ok(())
+    })
+}
+
+fn active_task_is_draft(task: &Task) -> bool {
+    // Startup normalizes the sparse draft's timing defaults. Preserve the
+    // display fields while comparing every other field to a normalized draft.
+    let draft = Task {
+        key: task.key.clone(),
+        name: task.name.clone(),
+        provider: task.provider.clone(),
+        group: task.group.clone(),
+        remark: task.remark.clone(),
+        ..Task::default()
+    };
+    let normalized = validate::normalize(FileConfig {
+        tasks: vec![draft],
+        ..FileConfig::default()
+    });
+    normalized.tasks.first() == Some(task)
 }
 
 fn valid_task_remark(remark: &str) -> bool {
@@ -2514,6 +2605,67 @@ mod tests {
             );
             assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), versions);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_task_delete_rejects_business_state_and_stale_versions() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(5, &[]);
+        let draft = json!({"tasks":[{"key":"draft","enable":false,
+            "name":"Draft","provider":"cloudflare"}]});
+        store.save(crate::CONFIG_NAME, &draft)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("saved draft");
+        for active_task in [
+            json!({"key":"draft","enable":true}),
+            json!({"key":"draft","credentials":{"secret":"fixture-previous-secret"}}),
+            json!({"key":"draft","records":[{"key":"record","zone":"example.test"}]}),
+        ] {
+            let active =
+                validate::normalize(serde_json::from_value(json!({"tasks":[active_task]}))?);
+            let live = RwLock::new(active);
+            let error =
+                stage_task_delete(&store, &raw, serde_json::from_slice(&raw)?, "draft", &live)
+                    .expect_err("a sparse saved draft must not hide active business state");
+            assert_eq!(error.status, StatusCode::CONFLICT);
+        }
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(raw.as_slice())
+        );
+        assert!(store.versions(crate::CONFIG_NAME)?.is_empty());
+
+        let active = validate::normalize(serde_json::from_slice(&raw)?);
+        assert!(active_task_is_draft(&active.tasks[0]));
+        let live = RwLock::new(active);
+        let mut configured = draft;
+        configured["tasks"][0]["credentials"] = json!({});
+        store.save(crate::CONFIG_NAME, &configured)?;
+        let saved = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("new configuration");
+        let stale = stage_task_delete(&store, &raw, serde_json::from_slice(&raw)?, "draft", &live)
+            .expect_err("a stale draft must not overwrite a newer configuration");
+        assert_eq!(stale.status, StatusCode::CONFLICT);
+        assert_eq!(
+            stale.message,
+            "DDNS configuration changed; read it and retry"
+        );
+        let occupied = stage_task_delete(
+            &store,
+            &saved,
+            serde_json::from_slice(&saved)?,
+            "draft",
+            &live,
+        )
+        .expect_err("even empty credential fields must be preserved");
+        assert_eq!(occupied.status, StatusCode::CONFLICT);
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(saved.as_slice())
+        );
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
         Ok(())
     }
 
