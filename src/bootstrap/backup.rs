@@ -49,9 +49,27 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
     #[cfg(unix)]
     let router = {
         let manager = module.manager();
+        let export = manager.clone();
         let preview = manager.clone();
         let propose = manager.clone();
         let router = router
+            .stream_route(
+                Method::GET,
+                "/api/system/backup",
+                "Download the current configuration as a ZIP archive",
+                fg_admin::StreamPolicy::WritersOnly,
+                move || async move {
+                    fg_backup::routes::current_download(&export).await.map_err(
+                        |error| match error {
+                            ManagerError::Forbidden(_) => ApiError::new(
+                                StatusCode::FORBIDDEN,
+                                "configuration files are not accessible for export",
+                            ),
+                            other => api_error(other),
+                        },
+                    )
+                },
+            )
             .route(
                 Method::GET,
                 RETENTION_PATH,

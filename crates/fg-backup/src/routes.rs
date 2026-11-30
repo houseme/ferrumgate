@@ -43,18 +43,41 @@ pub async fn local_download(manager: &BackupManager, name: &str) -> Result<Respo
         "application/zip"
     };
     let stream = tokio_util::io::ReaderStream::with_capacity(reader, 64 * 1024);
-    Ok(Response::builder()
+    Ok(archive_response(
+        name,
+        content_type,
+        size,
+        Body::from_stream(stream),
+    ))
+}
+
+/// Builds an unencrypted ZIP of the current configuration for an administrator session.
+#[cfg(unix)]
+pub async fn current_download(manager: &BackupManager) -> Result<Response, ManagerError> {
+    let (name, archive) = manager.export_current().await?;
+    let bytes = Bytes::from_owner(archive);
+    Ok(archive_response(
+        &name,
+        "application/zip",
+        bytes.len() as u64,
+        Body::from(bytes),
+    ))
+}
+
+#[cfg(unix)]
+fn archive_response(name: &str, content_type: &'static str, size: u64, body: Body) -> Response {
+    Response::builder()
         .header(CACHE_CONTROL, "no-store")
         .header(CONTENT_TYPE, content_type)
         .header(CONTENT_LENGTH, size)
-        // open_archive only accepts a canonical ASCII backup filename.
+        // Callers validate or construct a canonical ASCII backup filename.
         .header(
             CONTENT_DISPOSITION,
             format!("attachment; filename=\"{name}\""),
         )
         .header("x-content-type-options", "nosniff")
-        .body(Body::from_stream(stream))
-        .expect("valid backup download headers"))
+        .body(body)
+        .expect("valid backup download headers")
 }
 
 /// Mounts all `/api/backup/*` management routes onto `router`.

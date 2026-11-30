@@ -103,6 +103,8 @@ pub struct BackupManager {
     store: Arc<ConfigStore>,
     #[cfg(unix)]
     pub(crate) downloads: crate::download::LocalDownloads,
+    #[cfg(unix)]
+    export_slot: Arc<Semaphore>,
     settings: Arc<ArcSwap<Settings>>,
     storage: Option<Arc<StorageManager>>,
     events: Option<EventBus>,
@@ -122,6 +124,20 @@ pub struct BackupManager {
 struct RunningGuard {
     running: Arc<AtomicBool>,
     _lock: OwnedMutexGuard<()>,
+}
+
+/// Holds the bounded export slot until the HTTP body is released.
+#[cfg(unix)]
+pub(crate) struct CurrentArchive {
+    bytes: Vec<u8>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(unix)]
+impl AsRef<[u8]> for CurrentArchive {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl Drop for RunningGuard {
@@ -178,6 +194,8 @@ impl BackupManager {
         Ok(Self {
             #[cfg(unix)]
             downloads: crate::download::LocalDownloads::open(store.dir())?,
+            #[cfg(unix)]
+            export_slot: Arc::new(Semaphore::new(1)),
             store,
             settings: Arc::new(ArcSwap::from_pointee(settings)),
             storage: deps.storage,
@@ -353,6 +371,43 @@ impl BackupManager {
     /// Triggers an immediate manual backup.
     pub async fn run_backup_now(&self) -> std::result::Result<BackupRunResult, ManagerError> {
         self.run_backup(BackupTrigger::Manual).await
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn export_current(
+        &self,
+    ) -> std::result::Result<(String, CurrentArchive), ManagerError> {
+        let permit =
+            self.export_slot.clone().try_acquire_owned().map_err(|_| {
+                ManagerError::Conflict("a configuration export is in progress".into())
+            })?;
+        let lock = self
+            .run_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ManagerError::Conflict("a backup is already in progress".into()))?;
+        let cancel = self.cancel.clone();
+        let downloads = self.downloads.clone();
+        let now = (self.clock)();
+        tokio::task::spawn_blocking(move || {
+            let _lock = lock;
+            if cancel.is_cancelled() {
+                return Err(ManagerError::Conflict("backup runtime is draining".into()));
+            }
+            let bytes = downloads.pack_current_config(now)?;
+            if cancel.is_cancelled() {
+                return Err(ManagerError::Conflict("backup runtime is draining".into()));
+            }
+            Ok((
+                archive::format_backup_filename(now, false),
+                CurrentArchive {
+                    bytes,
+                    _permit: permit,
+                },
+            ))
+        })
+        .await
+        .map_err(|_| ManagerError::Io("backup export worker failed".into()))?
     }
 
     /// Executes a backup run (packing, optional encryption, writing to target, pruning old backups,

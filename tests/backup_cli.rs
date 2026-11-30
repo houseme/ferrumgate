@@ -23,6 +23,7 @@ use tokio::{
 
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const SETTINGS_PATH: &str = "/api/backup/settings";
+const EXPORT_PATH: &str = "/api/system/backup";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-archive-password";
 
@@ -206,6 +207,47 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(initial_preview["keepCount"], 7);
         assert_eq!(initial_preview["keepDays"], 0);
         assert_eq!(initial_preview["candidates"], json!([]));
+        assert!(!dir.path().join("backups").exists());
+
+        for (token, cookie, expected) in [
+            (None, None, StatusCode::UNAUTHORIZED),
+            (Some(reader.as_str()), None, StatusCode::FORBIDDEN),
+            (Some(writer.as_str()), None, StatusCode::FORBIDDEN),
+            (None, Some(viewer_cookie.as_str()), StatusCode::FORBIDDEN),
+            (None, Some(admin_cookie.as_str()), StatusCode::OK),
+        ] {
+            let mut export = request(Method::GET, EXPORT_PATH, token)?;
+            if let Some(cookie) = cookie {
+                export.headers_mut().insert(header::COOKIE, cookie.parse()?);
+            }
+            let response = sender.send_request(export).await?;
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                assert_eq!(response.headers()[header::CONTENT_TYPE], "application/zip");
+                let attachment = response.headers()[header::CONTENT_DISPOSITION].to_str()?;
+                assert!(attachment.starts_with("attachment; filename=\"ferrumgate-backup-"));
+                assert!(attachment.ends_with(".zip\""));
+                let bytes = response.into_body().collect().await?.to_bytes();
+                let archive = unpack_and_validate(&bytes)?;
+                assert!(
+                    archive
+                        .entries
+                        .iter()
+                        .any(|entry| entry.name == "account.json")
+                );
+                let expected = store.load_raw("fixture")?.context("saved fixture")?;
+                assert!(
+                    archive
+                        .entries
+                        .iter()
+                        .any(|entry| { entry.name == "fixture.json" && entry.data == expected })
+                );
+            } else {
+                let bytes = response.into_body().collect().await?.to_bytes();
+                assert!(!std::str::from_utf8(&bytes)?.contains("fixture-"));
+            }
+        }
         assert!(!dir.path().join("backups").exists());
 
         let response = sender
@@ -433,6 +475,9 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             doc["paths"][RETENTION_PATH]["post"]["x-token-allowed"],
             false
         );
+        let export = &doc["paths"][EXPORT_PATH]["get"];
+        assert_eq!(export["x-token-allowed"], false);
+        assert_eq!(export["x-stream"], true);
         let operation = &doc["paths"]["/api/backup/local/{name}"]["get"];
         assert_eq!(operation["x-token-allowed"], false);
         assert_eq!(operation["x-stream"], true);
@@ -574,6 +619,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
     let audit = std::fs::read_to_string(dir.path().join("audit.log"))?;
     assert!(audit.contains(&format!("\"path\":\"/api/backup/local/{name}\"")));
     assert!(audit.contains("\"path\":\"/api/backup/settings\""));
+    assert!(audit.contains(&format!("\"path\":\"{EXPORT_PATH}\"")));
     assert!(!audit.contains("fixture-archive-secret"));
     assert!(!audit.contains("fixture-backup-secret"));
     assert!(!audit.contains("fixture-attempted-password"));
