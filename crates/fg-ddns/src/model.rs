@@ -116,7 +116,7 @@ pub struct Settings {
 
 /// One DDNS task: two IP sources (IPv4/IPv6), a provider and the records
 /// to keep in sync.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Task {
     pub key: String,
@@ -133,13 +133,34 @@ pub struct Task {
     pub records: Vec<Record>,
     /// Check period in seconds; 0 normalizes to 300, floor 30.
     pub interval: u32,
-    /// Forced sync period in seconds; 0 normalizes to 3600. At runtime a
-    /// zero value means "only sync when the address changed".
+    /// Forced sync period in seconds. Omitted values default to 3600.
+    /// Explicit zero means sync only when the record value changes.
     pub force_interval: u32,
     /// Outbound request timeout in seconds; 0 normalizes to 20.
     pub http_timeout: u32,
     pub webhook: WebhookConfig,
     pub remark: String,
+}
+
+impl Default for Task {
+    fn default() -> Self {
+        Self {
+            key: String::new(),
+            name: String::new(),
+            enable: false,
+            group: String::new(),
+            ipv4: IpSource::default(),
+            ipv6: IpSource::default(),
+            provider: String::new(),
+            credentials: Credentials::default(),
+            records: Vec::new(),
+            interval: 0,
+            force_interval: limits::FORCE_INTERVAL_DEFAULT,
+            http_timeout: 0,
+            webhook: WebhookConfig::default(),
+            remark: String::new(),
+        }
+    }
 }
 
 impl Task {
@@ -310,10 +331,10 @@ mod tests {
         )
         .expect("parse");
         let task = &file.tasks[0];
-        // All numeric defaults come from normalize; the raw parse keeps
-        // zeros, unknown fields are rejected.
+        // forceInterval uses a structural default so omitted and explicit
+        // zero values remain distinct. Other intervals normalize later.
         assert_eq!(task.interval, 0);
-        assert_eq!(task.force_interval, 0);
+        assert_eq!(task.force_interval, limits::FORCE_INTERVAL_DEFAULT);
         assert_eq!(task.http_timeout, 0);
         assert_eq!(task.records[0].sub, "Home");
         assert_eq!(task.records[0].typ, RecordType::A);
@@ -324,6 +345,18 @@ mod tests {
         assert!(status, "{body}");
         assert!(body.contains("\"deleteRemote\""), "{body}");
         assert!(body.contains("\"ipv4\""), "{body}");
+    }
+
+    #[test]
+    fn explicit_zero_force_interval_roundtrips() {
+        let task: Task = serde_json::from_str(r#"{"forceInterval":0}"#).expect("valid task");
+        assert_eq!(task.force_interval, 0);
+        let json = serde_json::to_value(&task).expect("serialize");
+        assert_eq!(json["forceInterval"], 0);
+        assert_eq!(
+            serde_json::from_value::<Task>(json).unwrap().force_interval,
+            0
+        );
     }
 
     #[test]

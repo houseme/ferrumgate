@@ -405,25 +405,27 @@ async fn module_disabled_never_checks() {
 async fn init_fills_missing_defaults_and_marks_invalid_tasks() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = ConfigStore::open(dir.path()).expect("store");
-    // Hand-edited file: zero intervals and one broken task.
+    // Hand-edited file: omitted defaults, explicit zero, and one broken task.
     store
         .write_raw(
             "ddns",
             br#"{"settings":{"enable":true},"tasks":[
                 {"key":"task00000001","name":"ok","provider":"fake","enable":true},
-                {"key":"task00000002","name":"broken","provider":"not-a-provider","enable":true}
+                {"key":"task00000002","name":"broken","provider":"not-a-provider","enable":true},
+                {"key":"task00000003","name":"on-change","provider":"fake","forceInterval":0}
             ]}"#,
         )
         .expect("write");
     let (provider_new, _calls) = fake_provider_new();
-    let module = fg_ddns::Module::new(
+    let module = fg_ddns::Module::configured(
         Arc::clone(&store),
         deps_with(provider_new, Duration::from_secs(10)),
     )
+    .expect("load managed configuration")
     .expect("module");
     let config_guard = module.config();
     let config = config_guard.read().await;
-    assert_eq!(config.tasks.len(), 2, "invalid tasks stay listed");
+    assert_eq!(config.tasks.len(), 3, "invalid tasks stay listed");
     assert_eq!(config.tasks[0].interval, 300, "0 normalizes to the default");
     assert_eq!(config.tasks[0].force_interval, 3600);
     assert_eq!(config.tasks[0].http_timeout, 20);
@@ -431,6 +433,7 @@ async fn init_fills_missing_defaults_and_marks_invalid_tasks() {
         config.tasks[1].interval, 300,
         "defaults apply to every task"
     );
+    assert_eq!(config.tasks[2].force_interval, 0);
     drop(config);
     let errors = module.scheduler().load_errors("task00000002");
     assert!(

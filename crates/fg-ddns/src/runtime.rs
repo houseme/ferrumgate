@@ -1328,10 +1328,25 @@ mod tests {
         );
 
         // forceInterval = 0: only on change, never forced.
-        let zero_force = base_task(300, 0);
+        let mut zero_force = crate::normalize(FileConfig {
+            tasks: vec![base_task(300, 0)],
+            ..FileConfig::default()
+        })
+        .tasks
+        .remove(0);
         *clock.lock().expect("clock") += time::Duration::hours(10);
         perform_round(&zero_force, &mut state, &env).await;
         assert_eq!(calls.lock().expect("calls").len(), 2);
+        assert_eq!(
+            state.next_check,
+            Some((*now_fn)() + time::Duration::seconds(300))
+        );
+
+        zero_force.ipv4.command = "echo 1.2.3.5".into();
+        let changed = perform_round(&zero_force, &mut state, &env).await;
+        assert!(changed.changed);
+        assert_eq!(calls.lock().expect("calls").len(), 3);
+        assert_eq!(state.records["rec000000001"].value, "1.2.3.5");
     }
 
     #[tokio::test]
@@ -1357,7 +1372,7 @@ mod tests {
         let (provider_new, calls) = fake_provider_new();
         let (now_fn, _) = fixed_clock(now_at());
         let env = env(&provider_new, &now_fn);
-        let mut task = base_task(300, 3600);
+        let mut task = base_task(300, 0);
         task.ipv4.command = "echo not-an-ip".into();
         let mut state = TaskState::default();
         let outcome = perform_round(&task, &mut state, &env).await;
@@ -1369,7 +1384,10 @@ mod tests {
                 .as_deref()
                 .is_some_and(|f| f.contains("ipv4"))
         );
-        assert!(state.next_check.is_some(), "the next check is scheduled");
+        assert_eq!(
+            state.next_check,
+            Some(now_at() + time::Duration::seconds(30))
+        );
     }
 
     #[tokio::test]

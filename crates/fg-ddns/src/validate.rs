@@ -59,7 +59,7 @@ pub fn merge_credentials(old: &Credentials, submitted: &mut Credentials) {
 }
 
 /// Applies defaults and canonicalizes: check period 300 s (floor 30 s),
-/// forced sync 3600 s, HTTP timeout 20 s (ceiling 600 s), webhook timeout
+/// HTTP timeout 20 s (ceiling 600 s), webhook timeout
 /// 10 s (ceiling 60 s), lowercased owner names, trimmed zones, retired IP
 /// query URLs replaced (logged), duplicates dropped.
 pub fn normalize(mut config: FileConfig) -> FileConfig {
@@ -73,11 +73,6 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
             limits::INTERVAL_DEFAULT
         } else {
             task.interval.max(limits::INTERVAL_MIN)
-        };
-        task.force_interval = if task.force_interval == 0 {
-            limits::FORCE_INTERVAL_DEFAULT
-        } else {
-            task.force_interval
         };
         task.http_timeout = if task.http_timeout == 0 {
             limits::HTTP_TIMEOUT_DEFAULT
@@ -476,7 +471,10 @@ mod tests {
         });
         let task = &config.tasks[0];
         assert_eq!(task.interval, 30, "below the floor becomes the floor");
-        assert_eq!(task.force_interval, 3600);
+        assert_eq!(
+            task.force_interval, 0,
+            "explicit zero keeps change-only sync"
+        );
         assert_eq!(task.http_timeout, 600);
         assert_eq!(task.webhook.url, "https://example.com/hook");
         assert_eq!(task.webhook.method, "POST");

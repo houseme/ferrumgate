@@ -4,7 +4,7 @@
 //! shapes, status codes, key handling) against
 //! [`crate::model::FileConfig`] like the fg-cron module does.
 //! The production management router uses [`mount_admin`] to expose the
-//! redacted reads and staged settings through fg-admin's permission checks.
+//! redacted reads and restricted writes through fg-admin's permission checks.
 //!
 //! Endpoints (permission domain `ddns`, 21 of the upstream 25 operations;
 //! the 4 generic log endpoints `GET|DELETE /api/ddns/logs`,
@@ -117,7 +117,7 @@ fn task_view(task: Task, scheduler: &Scheduler) -> TaskView {
     }
 }
 
-/// Registers the inventory, catalog, and restart-staged settings. Task
+/// Registers the inventory, catalog, and configuration controls. Task
 /// commands, credentials, record values, and raw provider errors stay private.
 pub(crate) fn mount_admin(
     router: ApiRouter,
@@ -127,6 +127,13 @@ pub(crate) fn mount_admin(
     let worker = Arc::new(Semaphore::new(1));
     let read_store = store.clone();
     let read_worker = worker.clone();
+    let settings_store = store.clone();
+    let settings_worker = worker.clone();
+    let group_store = store.clone();
+    let group_worker = worker.clone();
+    let order_store = store.clone();
+    let order_worker = worker.clone();
+    let live = tasks.config.clone();
     router
         .route(
             Method::GET,
@@ -168,14 +175,89 @@ pub(crate) fn mount_admin(
             Method::GET,
             "/api/ddns/settings",
             "Get DDNS settings",
-            move || managed_settings(read_store, read_worker, None),
+            move || {
+                with_managed_config(read_store, read_worker, |_, _, config| {
+                    Ok((config.settings, false))
+                })
+            },
         )
         .route(
             Method::PUT,
             "/api/ddns/settings",
             "Save DDNS settings for the next restart",
             move |ApiJson(settings): ApiJson<Settings>| {
-                managed_settings(store, worker, Some(settings))
+                with_managed_config(
+                    settings_store,
+                    settings_worker,
+                    move |store, raw, config| {
+                        let changed =
+                            config.settings != settings && stage_settings(store, raw, &settings)?;
+                        Ok((settings, changed))
+                    },
+                )
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/enable",
+            "Save DDNS task activation for the next restart",
+            move |Path(key): Path<String>, ApiJson(Enable { enable }): ApiJson<Enable>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(store, worker, move |store, raw, config| {
+                    let changed = stage_task_enable(store, raw, config, &key, enable)?;
+                    Ok((json!({"ok": true}), changed))
+                })
+                .await
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/ddns/tasks-order",
+            "Save DDNS task order for the next restart",
+            move |ApiJson(Keys { keys }): ApiJson<Keys>| {
+                with_managed_config(order_store, order_worker, move |store, raw, config| {
+                    let changed = stage_task_order(store, raw, config, &keys)?;
+                    Ok((json!({"ok": true}), changed))
+                })
+            },
+        )
+        .route(
+            Method::PUT,
+            "/api/ddns/tasks-group",
+            "Change DDNS task groups",
+            move |ApiJson(Group { keys, group }): ApiJson<Group>| async move {
+                let keys = batch_keys(keys).map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "expected between 1 and 500 valid keys",
+                    )
+                })?;
+                let group = group.trim();
+                if group.chars().count() > limits::GROUP_MAX_CHARS
+                    || group.chars().any(char::is_control)
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid DDNS group name",
+                    ));
+                }
+                let group = group.to_owned();
+                with_managed_config(group_store, group_worker, move |store, raw, config| {
+                    let keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
+                    if stage_task_groups(store, raw, config, &keys, &group)? {
+                        // Publish display metadata after the durable write, even if
+                        // the client disconnects. Never signal schedule reconciliation.
+                        for task in &mut live.blocking_write().tasks {
+                            if keys.contains(task.key.as_str()) {
+                                task.group.clone_from(&group);
+                            }
+                        }
+                    }
+                    Ok((json!({"ok": true}), false))
+                })
+                .await
             },
         )
         .route(
@@ -192,55 +274,187 @@ pub(crate) fn mount_admin(
         )
 }
 
-async fn managed_settings(
+/// Runs a bounded configuration transaction returning its response and
+/// whether a restart is needed.
+async fn with_managed_config<T: Send + 'static>(
     store: Arc<ConfigStore>,
     worker: Arc<Semaphore>,
-    update: Option<Settings>,
-) -> Result<(HeaderMap, Json<Settings>), ApiError> {
+    apply: impl FnOnce(&ConfigStore, &[u8], FileConfig) -> Result<(T, bool), ApiError> + Send + 'static,
+) -> Result<(HeaderMap, Json<T>), ApiError> {
     let permit = worker.try_acquire_owned().map_err(|_| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
-            "DDNS settings worker is busy",
+            "DDNS configuration worker is busy",
         )
     })?;
-    let (settings, changed) = tokio::task::spawn_blocking(move || {
+    let (value, restart) = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let raw = store
             .load_raw(crate::CONFIG_NAME)
-            .map_err(|_| settings_error())?
+            .map_err(|_| config_error())?
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "DDNS configuration is missing"))?;
-        let current = serde_json::from_slice::<FileConfig>(&raw)
-            .map_err(|_| settings_error())?
-            .settings;
-        if let Some(update) = update.filter(|update| *update != current) {
-            let changed = stage_settings(&store, &raw, &update)?;
-            Ok::<_, ApiError>((update, changed))
-        } else {
-            Ok((current, false))
-        }
+        let config = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+        apply(&store, &raw, config)
     })
     .await
-    .map_err(|_| settings_error())??;
+    .map_err(|_| config_error())??;
 
     let mut headers = HeaderMap::new();
-    if changed {
+    if restart {
         headers.insert(
             "x-ferrumgate-activation",
             HeaderValue::from_static("restart"),
         );
     }
-    Ok((headers, Json(settings)))
+    Ok((headers, Json(value)))
 }
 
 fn stage_settings(store: &ConfigStore, raw: &[u8], settings: &Settings) -> Result<bool, ApiError> {
-    // The typed read validates the startup representation. Keep the task
-    // JSON unchanged when serializing so omitted fields stay omitted.
+    update_managed_document(store, raw, |document| {
+        document.insert("settings".to_owned(), json!(settings));
+        Ok(())
+    })
+}
+
+fn stage_task_enable(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    key: &str,
+    enable: bool,
+) -> Result<bool, ApiError> {
+    // Match the key shown by the normalized runtime inventory.
+    let mut matching = config
+        .tasks
+        .into_iter()
+        .enumerate()
+        .filter(|(_, task)| task.key.trim() == key);
+    let (index, mut task) = matching
+        .next()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
+    if matching.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "ambiguous DDNS task key",
+        ));
+    }
+    drop(matching);
+    if task.enable == enable {
+        return Ok(false);
+    }
+    if enable {
+        task.enable = true;
+        let candidate = validate::normalize(FileConfig {
+            settings: config.settings,
+            tasks: vec![task],
+        });
+        if !validate::validate(&candidate).is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid DDNS task configuration",
+            ));
+        }
+    }
+
+    update_managed_document(store, raw, |document| {
+        let entry = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(index))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(config_error)?;
+        entry.insert("enable".to_owned(), Value::from(enable));
+        Ok(())
+    })
+}
+
+fn stage_task_groups(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    keys: &HashSet<&str>,
+    group: &str,
+) -> Result<bool, ApiError> {
+    let mut remaining = keys.clone();
+    let mut changed = Vec::new();
+    for (index, task) in config.tasks.into_iter().enumerate() {
+        let key = task.key.trim();
+        if keys.contains(key) {
+            if !remaining.remove(key) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "ambiguous DDNS task key",
+                ));
+            }
+            if task.group.trim() != group {
+                changed.push(index);
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(ApiError::new(StatusCode::NOT_FOUND, "item not found"));
+    }
+    if changed.is_empty() {
+        return Ok(false);
+    }
+    update_managed_document(store, raw, |document| {
+        let tasks = document
+            .get_mut("tasks")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(config_error)?;
+        for index in changed {
+            let task = tasks
+                .get_mut(index)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(config_error)?;
+            task.insert("group".to_owned(), Value::from(group));
+        }
+        Ok(())
+    })
+}
+
+fn stage_task_order(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    keys: &[String],
+) -> Result<bool, ApiError> {
+    if keys.len() != config.tasks.len() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "order must include every item once",
+        ));
+    }
+    let indices = find_indices(&config.tasks, keys).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "order contains an unknown or duplicate key",
+        )
+    })?;
+    if indices.iter().copied().eq(0..indices.len()) {
+        return Ok(false);
+    }
+    update_managed_document(store, raw, |document| {
+        let tasks = document
+            .get_mut("tasks")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(config_error)?;
+        reorder(tasks, indices);
+        Ok(())
+    })
+}
+
+fn update_managed_document(
+    store: &ConfigStore,
+    raw: &[u8],
+    update: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<(), ApiError>,
+) -> Result<bool, ApiError> {
+    // Keep unrelated task JSON fields unchanged when serializing.
     let mut document: serde_json::Map<String, Value> =
-        serde_json::from_slice(raw).map_err(|_| settings_error())?;
-    document.insert("settings".to_owned(), json!(settings));
+        serde_json::from_slice(raw).map_err(|_| config_error())?;
+    update(&mut document)?;
     store
         .save_if_unchanged(crate::CONFIG_NAME, Some(raw), &document)
-        .map_err(|_| settings_error())?
+        .map_err(|_| config_error())?
         .map(|saved| saved.changed)
         .ok_or_else(|| {
             ApiError::new(
@@ -250,10 +464,10 @@ fn stage_settings(store: &ConfigStore, raw: &[u8], settings: &Settings) -> Resul
         })
 }
 
-fn settings_error() -> ApiError {
+fn config_error() -> ApiError {
     ApiError::new(
         StatusCode::INTERNAL_SERVER_ERROR,
-        "DDNS settings operation failed",
+        "DDNS configuration operation failed",
     )
 }
 
@@ -524,7 +738,7 @@ fn find_indices(tasks: &[Task], keys: &[String]) -> Option<Vec<usize>> {
     }
     let mut indices = vec![0; keys.len()];
     for (index, task) in tasks.iter().enumerate() {
-        if let Some(slot) = slots.remove(task.key.as_str()) {
+        if let Some(slot) = slots.remove(task.key.trim()) {
             indices[slot] = index;
             if slots.is_empty() {
                 break;
@@ -532,6 +746,20 @@ fn find_indices(tasks: &[Task], keys: &[String]) -> Option<Vec<usize>> {
         }
     }
     slots.is_empty().then_some(indices)
+}
+
+fn reorder<T>(items: &mut [T], indices: Vec<usize>) {
+    let mut destination = vec![0; indices.len()];
+    for (new, old) in indices.into_iter().enumerate() {
+        destination[old] = new;
+    }
+    for index in 0..destination.len() {
+        while destination[index] != index {
+            let new = destination[index];
+            items.swap(index, new);
+            destination.swap(index, new);
+        }
+    }
 }
 
 /// A generated key, unique within the collection (fg-admin collection
@@ -709,21 +937,10 @@ async fn tasks_order(state: Arc<RoutesState>, body: Bytes) -> Response {
                 "order contains an unknown or duplicate key".into(),
             ));
         };
-        let unchanged = indices.iter().enumerate().all(|(index, &old)| index == old);
-        if unchanged {
+        if indices.iter().copied().eq(0..indices.len()) {
             return Ok((Json(json!({ "ok": true })), false));
         }
-        let mut destination = vec![0; indices.len()];
-        for (new, old) in indices.into_iter().enumerate() {
-            destination[old] = new;
-        }
-        for index in 0..destination.len() {
-            while destination[index] != index {
-                let new = destination[index];
-                config.tasks.swap(index, new);
-                destination.swap(index, new);
-            }
-        }
+        reorder(&mut config.tasks, indices);
         Ok((Json(json!({ "ok": true })), true))
     })
     .await
@@ -1348,10 +1565,14 @@ mod tests {
             enable: true,
             delete_remote: true,
         };
-        let (headers, Json(saved)) = managed_settings(
+        let requested = settings.clone();
+        let (headers, Json(saved)) = with_managed_config(
             store.clone(),
             Arc::new(Semaphore::new(1)),
-            Some(settings.clone()),
+            move |store, raw, _| {
+                let changed = stage_settings(store, raw, &requested)?;
+                Ok((requested, changed))
+            },
         )
         .await
         .expect("staged settings");
@@ -1387,6 +1608,137 @@ mod tests {
             StatusCode::CONFLICT
         );
         assert_eq!(store.load_raw(crate::CONFIG_NAME)?, current);
+        assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn managed_task_enable_preserves_raw_task_and_rejects_stale_bytes() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let original = json!({"tasks": [{
+            "key": " 012345abcdef ", "name": "home", "provider": "cloudflare",
+            "credentials": {"id": "fixture-id", "secret": "fixture-secret"}
+        }]});
+        store.save(crate::CONFIG_NAME, &original)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let config = serde_json::from_slice(&raw)?;
+        assert!(
+            stage_task_enable(&store, &raw, config, "012345abcdef", true)
+                .expect("stage the selected task")
+        );
+
+        let saved = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("saved configuration");
+        let mut expected = original;
+        expected["tasks"][0]["enable"] = json!(true);
+        assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
+        let module = crate::Module::configured(store.clone(), crate::Deps::default())?
+            .expect("staged configuration is still present");
+        assert!(module.config().try_read()?.tasks[0].enable);
+
+        let stale = serde_json::from_slice(&raw)?;
+        let error = stage_task_enable(&store, &raw, stale, "012345abcdef", true)
+            .expect_err("must not overwrite newer task edits");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(saved.as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_task_enable_refuses_invalid_configuration_without_leaking_values()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let original = json!({"tasks": [{
+            "key": "012345abcdef", "name": "home", "provider": "fixture-invalid-provider"
+        }]});
+        store.save(crate::CONFIG_NAME, &original)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let config = serde_json::from_slice(&raw)?;
+        let error = stage_task_enable(&store, &raw, config, "012345abcdef", true)
+            .expect_err("enable requires valid task configuration");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(!error.message.contains("fixture-invalid-provider"));
+        assert_eq!(
+            store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+            Some(raw.as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn managed_task_groups_reject_ambiguous_or_stale_configuration() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(5, &[]);
+        let keys = HashSet::from(["first", "second"]);
+        let original = json!({"tasks": [{"key": "first"}, {"key": "second"}]});
+        store.save(crate::CONFIG_NAME, &original)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let duplicate = json!({"tasks": [
+            {"key": "first"}, {"key": "second"}, {"key": " second "}
+        ]});
+        store.save(crate::CONFIG_NAME, &duplicate)?;
+        let current = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("newer configuration");
+        for snapshot in [&raw, &current] {
+            let error = stage_task_groups(
+                &store,
+                snapshot,
+                serde_json::from_slice(snapshot)?,
+                &keys,
+                "ops",
+            )
+            .expect_err("must not update any task");
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert_eq!(
+                store.load_raw(crate::CONFIG_NAME)?.as_deref(),
+                Some(current.as_slice())
+            );
+            assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_task_order_preserves_rows_and_rejects_stale_configuration() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(5, &[]);
+        let original = json!({"tasks": [
+            {"key": " first ", "credentials": {"secret": "fixture-secret"}},
+            {"key": "second", "remark": "sample"},
+            {"key": "third"},
+        ]});
+        store.save(crate::CONFIG_NAME, &original)?;
+        let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
+        let keys = ["third".into(), "first".into(), "second".into()];
+        assert!(
+            stage_task_order(&store, &raw, serde_json::from_slice(&raw)?, &keys)
+                .expect("stage task order")
+        );
+        let current = store
+            .load_raw(crate::CONFIG_NAME)?
+            .expect("ordered configuration");
+        let expected =
+            json!({"tasks": [original["tasks"][2], original["tasks"][0], original["tasks"][1]]});
+        assert_eq!(serde_json::from_slice::<Value>(&current)?, expected);
+        let reloaded = crate::Module::configured(store.clone(), crate::Deps::default())?
+            .expect("ordered configuration is still present");
+        let loaded_config = reloaded.config();
+        let live = loaded_config.try_read()?;
+        assert!(live.tasks.iter().map(|task| &task.key).eq(&keys));
+
+        let error = stage_task_order(&store, &raw, serde_json::from_slice(&raw)?, &keys)
+            .expect_err("stale snapshot must not replace current state");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(crate::CONFIG_NAME)?, Some(current));
         assert_eq!(store.versions(crate::CONFIG_NAME)?.len(), 1);
         Ok(())
     }
@@ -1571,7 +1923,6 @@ mod tests {
                 {"key": "rec000000001", "enable": true, "zone": "example.com", "sub": "Home", "typ": "A"}
             ],
             "interval": 0,
-            "forceInterval": 0,
             "httpTimeout": 0,
             "webhook": {"enable": false},
             "remark": ""
@@ -1607,8 +1958,11 @@ mod tests {
         assert_eq!(tasks[0]["ipv4"]["kind"], "command");
 
         // A valid unique client key is kept; a duplicate one is regenerated.
-        let kept = app.create(base_task("web")).await;
+        let mut zero_force = base_task("web");
+        zero_force["forceInterval"] = json!(0);
+        let kept = app.create(zero_force).await;
         assert_eq!(kept["key"], "web");
+        assert_eq!(kept["forceInterval"], 0);
         let clash = app.create(base_task("web")).await;
         assert!(is_generated_key(clash["key"].as_str().expect("key")));
         // The persist hook received the normalized candidate.
@@ -1621,6 +1975,7 @@ mod tests {
         assert_eq!(saved.tasks.len(), 3);
         assert_eq!(saved.tasks[0].interval, 300);
         assert_eq!(saved.tasks[0].credentials.secret, "token");
+        assert_eq!(saved.tasks[1].force_interval, 0);
     }
 
     #[tokio::test]

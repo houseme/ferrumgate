@@ -7,7 +7,7 @@
 //! `docs/plan/WP-40-ddns.md`。
 //!
 //! 根包使用 [`Module::configured`] 按配置启用模块，并通过
-//! [`Module::mount_admin`] 注册受保护的查询与暂存设置路由。
+//! [`Module::mount_admin`] 注册受保护的查询与配置路由。
 //!
 //! ```ignore
 //! let module = fg_ddns::Module::new(store, fg_ddns::Deps::default())?;
@@ -144,7 +144,7 @@ impl Module {
         }
     }
 
-    /// Registers redacted reads and settings staged for the next restart.
+    /// Registers redacted reads, staged controls and task grouping.
     pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
         routes::mount_admin(router, Arc::clone(&self.state), Arc::clone(&self.store))
     }

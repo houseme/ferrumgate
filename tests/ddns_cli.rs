@@ -71,7 +71,7 @@ async fn request_with_body(
 }
 
 #[tokio::test]
-async fn directory_ddns_redacts_tasks_and_stages_only_authorized_settings() -> Result<()> {
+async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
@@ -88,6 +88,9 @@ async fn directory_ddns_redacts_tasks_and_stages_only_authorized_settings() -> R
         "ipv4":{"command":"fixture-ddns-command"},
         "webhook":{"url":"https://fixture.test/fixture-ddns-hook","proxy":"http://user:fixture-ddns-proxy@127.0.0.1:18080"},
         "records":[{"key":"112345abcdef", "zone":"example.test", "value":"fixture-ddns-record"}],
+    },{
+        "key":"212345abcdef", "name":"lab", "provider":"cloudflare", "group":"old",
+        "credentials":{"id":"fixture-ddns-id-2","secret":"fixture-ddns-secret-2"},
     }]});
     store.save("ddns", &original)?;
     let manager = TokenManager::open(store.clone(), ["ddns".into()], Instant::now())?;
@@ -246,6 +249,154 @@ async fn directory_ddns_redacts_tasks_and_stages_only_authorized_settings() -> R
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("x-ferrumgate-activation"));
     assert_eq!(store.versions("ddns")?.len(), 1);
+
+    let task_path = "/api/ddns/tasks/012345abcdef/enable";
+    let enable = Some(r#"{"enable":true}"#);
+    let (status, _, _) =
+        request_with_body(address, Method::PUT, task_path, Some(&token), enable).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = request_with_body(
+        address,
+        Method::PUT,
+        "/api/ddns/tasks/missing/enable",
+        Some(&writer),
+        enable,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(store.versions("ddns")?.len(), 1);
+
+    let (status, headers, body) =
+        request_with_body(address, Method::PUT, task_path, Some(&writer), enable).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    let mut expected = config;
+    expected["tasks"][0]["enable"] = true.into();
+    let actual: Value = serde_json::from_slice(
+        &store
+            .load_raw("ddns")?
+            .context("staged task configuration")?,
+    )?;
+    assert_eq!(actual, expected);
+    let (status, tasks) = request(address, Method::GET, "/api/ddns/tasks", Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&tasks)?[0]["enable"], false);
+
+    let (status, headers, _) =
+        request_with_body(address, Method::PUT, task_path, Some(&writer), enable).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.versions("ddns")?.len(), 2);
+
+    let group_path = "/api/ddns/tasks-group";
+    let group = Some(r#"{"keys":["012345abcdef","212345abcdef"],"group":"  ops  "}"#);
+    let (status, _, _) =
+        request_with_body(address, Method::PUT, group_path, Some(&token), group).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = request_with_body(
+        address,
+        Method::PUT,
+        group_path,
+        Some(&writer),
+        Some(r#"{"keys":["012345abcdef","missing"],"group":"ops"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let oversized = json!({"keys":["012345abcdef"],"group":"组".repeat(65)}).to_string();
+    let (status, _, _) = request_with_body(
+        address,
+        Method::PUT,
+        group_path,
+        Some(&writer),
+        Some(&oversized),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(store.versions("ddns")?.len(), 2);
+    let untouched: Value =
+        serde_json::from_slice(&store.load_raw("ddns")?.context("unmodified task groups")?)?;
+    assert_eq!(untouched, expected);
+
+    let (status, headers, body) =
+        request_with_body(address, Method::PUT, group_path, Some(&writer), group).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    for task in expected["tasks"].as_array_mut().context("expected tasks")? {
+        task["group"] = "ops".into();
+    }
+    let grouped: Value =
+        serde_json::from_slice(&store.load_raw("ddns")?.context("saved task groups")?)?;
+    assert_eq!(grouped, expected);
+    let (status, tasks) = request(address, Method::GET, "/api/ddns/tasks", Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!std::str::from_utf8(&tasks)?.contains("fixture-ddns-"));
+    let tasks: Vec<Value> = serde_json::from_slice(&tasks)?;
+    assert_eq!(tasks.len(), 2);
+    assert!(
+        tasks
+            .iter()
+            .all(|task| task["group"] == "ops" && task["enable"] == false)
+    );
+
+    let (status, headers, _) =
+        request_with_body(address, Method::PUT, group_path, Some(&writer), group).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.versions("ddns")?.len(), 3);
+
+    let order_path = "/api/ddns/tasks-order";
+    let order = Some(r#"{"keys":["212345abcdef","012345abcdef"]}"#);
+    let raw = store.load_raw("ddns")?;
+    for (credential, payload, expected_status) in [
+        (None, order, StatusCode::UNAUTHORIZED),
+        (Some(token.as_str()), order, StatusCode::FORBIDDEN),
+        (
+            Some(writer.as_str()),
+            Some(r#"{"keys":["012345abcdef","012345abcdef"]}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Some(r#"{"keys":["012345abcdef","fixture-ddns-unknown"]}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Some(r#"{"keys":["012345abcdef"]}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, headers, body) =
+            request_with_body(address, Method::PUT, order_path, credential, payload).await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&body)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(store.load_raw("ddns")?, raw);
+    assert_eq!(store.versions("ddns")?.len(), 3);
+
+    let (status, headers, body) =
+        request_with_body(address, Method::PUT, order_path, Some(&writer), order).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
+    expected["tasks"] = json!([expected["tasks"][1], expected["tasks"][0]]);
+    let ordered: Value =
+        serde_json::from_slice(&store.load_raw("ddns")?.context("saved task order")?)?;
+    assert_eq!(ordered, expected);
+    let (status, tasks) = request(address, Method::GET, "/api/ddns/tasks", Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let tasks: Vec<Value> = serde_json::from_slice(&tasks)?;
+    assert_eq!(tasks[0]["key"], "012345abcdef");
+    assert_eq!(tasks[1]["key"], "212345abcdef");
+
+    let (status, headers, _) =
+        request_with_body(address, Method::PUT, order_path, Some(&writer), order).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(store.versions("ddns")?.len(), 4);
     child.kill().await?;
     Ok(())
 }
