@@ -8,6 +8,8 @@ use crate::{
 };
 
 const CONTAINERS_PATH: &str = "api/docker/containers";
+const IMAGES_PATH: &str = "api/docker/images";
+const VISIBLE_IMAGE_TAGS: usize = 3;
 
 #[derive(Deserialize)]
 struct Container {
@@ -52,6 +54,36 @@ struct Stats {
     blk_read_bytes: u64,
     blk_write_bytes: u64,
     pids: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Image {
+    id: String,
+    repo_tags: Option<Vec<String>>,
+    size: i64,
+    containers: i64,
+    dangling: bool,
+}
+
+impl Image {
+    fn tags(&self) -> impl Iterator<Item = &str> {
+        self.repo_tags
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|tag| tag.trim())
+            .filter(|tag| !tag.is_empty() && *tag != "<none>:<none>")
+    }
+
+    fn visible_tags(&self) -> [&str; VISIBLE_IMAGE_TAGS] {
+        let mut tags = self.tags();
+        std::array::from_fn(|_| tags.next().unwrap_or_default())
+    }
+
+    fn state_label(&self) -> &'static str {
+        if self.dangling { "悬空" } else { "带标签" }
+    }
 }
 
 enum Load<T> {
@@ -213,8 +245,145 @@ pub fn DockerView() -> impl IntoView {
                     }
                 })
             })}
+            <ImageInventory/>
         </section>
     }
+}
+
+#[component]
+fn ImageInventory() -> impl IntoView {
+    let images = RwSignal::new(None::<Load<Vec<Image>>>);
+    let query = RwSignal::new(String::new());
+    let requested_page = RwSignal::new(1_usize);
+    let matching = Memo::new(move |_| {
+        let query = query.get();
+        images.with(|result| match result {
+            Some(Load::Ready(rows)) => matching_images(rows, &query),
+            _ => Vec::new(),
+        })
+    });
+    let busy = move || images.with(|result| matches!(result, Some(Load::Pending)));
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="docker-images-heading">
+            <h2 id="docker-images-heading">"镜像"</h2>
+            <div class="list-toolbar">
+                <button type="button" class="quiet" disabled=busy
+                    on:click=move |_| {
+                        if images.with_untracked(|result| matches!(result, Some(Load::Pending))) {
+                            return;
+                        }
+                        images.set(Some(Load::Pending));
+                        spawn_local(async move {
+                            let result = match api::get(IMAGES_PATH).await {
+                                Ok(rows) => Load::Ready(rows),
+                                Err(error) => Load::Failed(notice(error, "此实例未提供镜像清单接口。")),
+                            };
+                            let _ = images.try_set(Some(result));
+                        });
+                    }>{move || if images.with(Option::is_none) { "读取镜像" } else { "刷新镜像" }}</button>
+                <Show when=move || images.with(|result| matches!(result, Some(Load::Ready(_))))>
+                    <label for="docker-image-filter">"筛选镜像"</label>
+                    <input id="docker-image-filter" type="search" maxlength="128"
+                        prop:value=move || query.get()
+                        on:input=move |event| {
+                            query.set(event_target_value(&event));
+                            requested_page.set(1);
+                        }/>
+                </Show>
+            </div>
+            {move || matching.with(|filtered| images.with(|result| match result {
+                None => ().into_any(),
+                Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取镜像…"</p> }.into_any(),
+                Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
+                Some(Load::Ready(rows)) => image_table(rows, filtered, requested_page),
+            }))}
+        </section>
+    }
+}
+
+fn matching_images(images: &[Image], query: &str) -> Vec<usize> {
+    let indexed = images.iter().enumerate().collect::<Vec<_>>();
+    filter_sorted(
+        &indexed,
+        query,
+        |(_, row)| {
+            let [first, second, third] = row.visible_tags();
+            [first, second, third, &row.id, row.state_label()]
+        },
+        |(_, left), (_, right)| {
+            left.dangling
+                .cmp(&right.dangling)
+                .then_with(|| left.tags().next().cmp(&right.tags().next()))
+                .then_with(|| left.id.cmp(&right.id))
+        },
+    )
+    .into_iter()
+    .map(|(index, _)| *index)
+    .collect()
+}
+
+fn image_table(rows: &[Image], filtered: &[usize], requested: RwSignal<usize>) -> AnyView {
+    if rows.is_empty() {
+        return view! { <p class="list-empty" role="status">"暂无镜像。"</p> }.into_any();
+    }
+    if filtered.is_empty() {
+        return view! { <p class="list-empty" role="status">"没有匹配的镜像。"</p> }.into_any();
+    }
+    let page = paginate(filtered, requested.get(), DEFAULT_PAGE_SIZE);
+    let current = page.number;
+    let count = page.count;
+    let summary = format!("第 {current} / {count} 页，共 {} 项", filtered.len());
+    let rendered = page
+        .rows
+        .iter()
+        .map(|&index| {
+            let row = &rows[index];
+            let id = row.id.chars().take(128).collect::<String>();
+            let tags = row
+                .visible_tags()
+                .into_iter()
+                .filter(|tag| !tag.is_empty())
+                .map(|tag| tag.chars().take(128).collect::<String>())
+                .collect::<Vec<_>>();
+            let tags = if tags.is_empty() {
+                "—".to_owned()
+            } else {
+                tags.join(", ")
+            };
+            let more = row.tags().nth(VISIBLE_IMAGE_TAGS).is_some();
+            let size = u64::try_from(row.size)
+                .map(bytes_label)
+                .unwrap_or_else(|_| "未知".to_owned());
+            let containers = u64::try_from(row.containers)
+                .map(|count| count.to_string())
+                .unwrap_or_else(|_| "未知".to_owned());
+            view! {
+                <tr>
+                    <th scope="row">{id}</th>
+                    <td>{tags}{more.then(|| view! { <small>"（另有标签）"</small> })}</td>
+                    <td>{size}</td><td>{containers}</td><td>{row.state_label()}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll configuration-panel">
+            <table>
+                <thead><tr><th scope="col">"镜像 ID"</th><th scope="col">"标签"</th>
+                    <th scope="col">"大小"</th><th scope="col">"容器数"</th><th scope="col">"状态"</th></tr></thead>
+                <tbody>{rendered}</tbody>
+            </table>
+        </div>
+        <div class="list-pagination" aria-label="镜像分页">
+            <span role="status">{summary}</span>
+            <button type="button" class="quiet" disabled={current <= 1}
+                on:click=move |_| requested.set(current.saturating_sub(1))>"上一页"</button>
+            <button type="button" class="quiet" disabled={current >= count}
+                on:click=move |_| requested.set(current.saturating_add(1))>"下一页"</button>
+        </div>
+    }
+    .into_any()
 }
 
 fn container_table(
@@ -349,5 +518,27 @@ mod tests {
             assert!(stats_path(bad).is_none());
         }
         assert!(stats_path(&"0".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn image_inventory_filters_only_visible_tags_and_safe_metadata() {
+        let rows: Vec<Image> = serde_json::from_str(
+            r#"[
+                {"id":"sha256:b","repoTags":["beta:latest"],"size":5,"containers":2,"dangling":false},
+                {"id":"sha256:a","repoTags":["<none>:<none>","alpha:stable","alpha:latest","alpha:backup","alpha:hidden"],"size":4,"containers":1,"dangling":false},
+                {"id":"sha256:c","repoTags":null,"size":3,"containers":-1,"dangling":true}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rows[1].visible_tags(),
+            ["alpha:stable", "alpha:latest", "alpha:backup"]
+        );
+        assert!(rows[1].tags().nth(VISIBLE_IMAGE_TAGS).is_some());
+        assert_eq!(matching_images(&rows, ""), [1, 0, 2]);
+        assert_eq!(matching_images(&rows, "LATEST"), [1, 0]);
+        assert_eq!(matching_images(&rows, "sha256:c"), [2]);
+        assert_eq!(matching_images(&rows, "悬空"), [2]);
+        assert!(matching_images(&rows, "hidden").is_empty());
     }
 }
