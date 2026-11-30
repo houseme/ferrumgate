@@ -11,6 +11,7 @@ use crate::{
 
 const TASKS_PATH: &str = "api/cron/tasks";
 const REMARK_MAX_CHARS: usize = 512;
+const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +53,24 @@ struct Remark<'a> {
 #[derive(Deserialize)]
 struct RemarkAck {
     ok: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SchedulePreviewRequest<'a> {
+    spec: &'a str,
+    after: &'a str,
+    count: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_zone: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SchedulePreviewResult {
+    ok: bool,
+    description: String,
+    next_runs: Vec<String>,
 }
 
 type TaskList = RwSignal<Option<Result<Vec<Task>, Error>>>;
@@ -188,6 +207,7 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                 let path = remark_path(&task.key)?;
                 Some(remark_editor(task, path, index, tasks, editing, saving, notice))
             }))}
+            {administrator.then(|| view! { <SchedulePreview/> })}
         </section>
     }
 }
@@ -355,6 +375,106 @@ fn remark_editor(
     }
 }
 
+#[component]
+fn SchedulePreview() -> impl IntoView {
+    let spec = NodeRef::<leptos::html::Input>::new();
+    let time_zone = NodeRef::<leptos::html::Input>::new();
+    let pending = RwSignal::new(false);
+    let result = RwSignal::new(None::<Result<SchedulePreviewResult, Error>>);
+    let submit = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        if pending.get_untracked() {
+            return;
+        }
+        let (Some(spec), Some(time_zone)) = (spec.get_untracked(), time_zone.get_untracked())
+        else {
+            return;
+        };
+        let spec = spec.value();
+        let time_zone = time_zone.value();
+        let Some(after) = web_sys::js_sys::Date::new_0().to_iso_string().as_string() else {
+            result.set(Some(Err(Error::BadResponse)));
+            return;
+        };
+        pending.set(true);
+        result.set(None);
+        spawn_local(async move {
+            let time_zone = time_zone.trim();
+            let request = SchedulePreviewRequest {
+                spec: spec.trim(),
+                after: &after,
+                count: PREVIEW_MAX_OCCURRENCES,
+                time_zone: (!time_zone.is_empty()).then_some(time_zone),
+            };
+            let outcome = api::post::<SchedulePreviewResult>("api/cron/parse", &request)
+                .await
+                .and_then(|outcome| {
+                    if outcome.ok && outcome.next_runs.len() <= usize::from(request.count) {
+                        Ok(outcome)
+                    } else {
+                        Err(Error::BadResponse)
+                    }
+                });
+            let _ = result.try_set(Some(outcome));
+            let _ = pending.try_set(false);
+        });
+    };
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="cron-preview-heading">
+            <h2 id="cron-preview-heading">"排程预览"</h2>
+            <form class="perf-card-body" on:submit=submit>
+                <label for="cron-preview-spec">"排程表达式"</label>
+                <input id="cron-preview-spec" type="text" placeholder="@daily" maxlength="256"
+                    node_ref=spec required disabled=move || pending.get()
+                    on:input=move |_| result.set(None)/>
+                <label for="cron-preview-time-zone">"IANA 时区（留空使用活动时区）"</label>
+                <input id="cron-preview-time-zone" type="text" placeholder="Asia/Shanghai" maxlength="128"
+                    node_ref=time_zone disabled=move || pending.get()
+                    on:input=move |_| result.set(None)/>
+                <button type="submit" disabled=move || pending.get()>"预览排程"</button>
+            </form>
+            <div class="perf-card-body" aria-live="polite">
+                {move || if pending.get() {
+                    view! { <p>"正在计算触发时间…"</p> }.into_any()
+                } else {
+                    result.with(|result| match result.as_ref() {
+                        None => ().into_any(),
+                        Some(Err(error)) => {
+                            let message = match error {
+                                Error::Http(400) => "请检查排程表达式和 IANA 时区。",
+                                Error::Http(401) => "会话已失效，请重新登录。",
+                                Error::Http(403) => "当前会话或管理入口无权预览排程。",
+                                Error::Http(404) => "此实例未提供排程预览接口。",
+                                Error::Http(503) => "调度时区尚未就绪，请稍后重试。",
+                                _ => error.notice(),
+                            };
+                            view! { <p>{message}</p> }.into_any()
+                        }
+                        Some(Ok(outcome)) => {
+                            let description = outcome.description.clone();
+                            let times = outcome.next_runs.iter().cloned().map(|at| {
+                                let attribute = at.clone();
+                                view! { <li><time datetime=attribute>{at}</time></li> }
+                            }).collect_view();
+                            view! {
+                                <p>{description}</p>
+                                {if outcome.next_runs.is_empty() {
+                                    view! { <p>"当前排程没有可计算的触发时间。"</p> }.into_any()
+                                } else {
+                                    view! {
+                                        <h3>"预计触发时间（UTC）"</h3>
+                                        <ol>{times}</ol>
+                                    }.into_any()
+                                }}
+                            }.into_any()
+                        }
+                    })
+                }}
+            </div>
+        </section>
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,5 +499,22 @@ mod tests {
         ] {
             assert!(remark_path(key).is_none());
         }
+    }
+
+    #[test]
+    fn schedule_preview_uses_only_the_parse_request_fields() {
+        let mut request = SchedulePreviewRequest {
+            spec: "@daily",
+            after: "2026-06-01T00:00:00.000Z",
+            count: PREVIEW_MAX_OCCURRENCES,
+            time_zone: None,
+        };
+        let mut expected = serde_json::json!({
+            "spec": "@daily", "after": "2026-06-01T00:00:00.000Z", "count": 5,
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+        request.time_zone = Some("Asia/Kathmandu");
+        expected["timeZone"] = serde_json::json!("Asia/Kathmandu");
+        assert_eq!(serde_json::to_value(&request).unwrap(), expected);
     }
 }
