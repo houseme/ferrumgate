@@ -82,6 +82,7 @@
 | POST | `/api/ssl/certs/{key}/copy` | Copy an uploaded certificate as a disabled entry | ssl:write |
 | PUT | `/api/ssl/certs/{key}` | Rename an uploaded certificate or rotate its PEM | ssl:write |
 | DELETE | `/api/ssl/certs/{key}` | Delete a disabled uploaded certificate without deployment targets | ssl:write |
+| PUT | `/api/ssl/certs/{key}/enable` | Stage uploaded certificate activation without replacing a TLS selection | ssl:write |
 | PUT | `/api/ssl/certs-order` | Order certificate entries | ssl:write |
 | PUT | `/api/ssl/certs-group` | Set a group for certificate entries | ssl:write |
 | GET | `/api/ssl/settings` | Get certificate renewal settings | ssl:read |

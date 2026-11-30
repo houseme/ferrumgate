@@ -44,25 +44,43 @@ impl CertIndex {
 
     /// Compares the winners of two indices built from the same shared entries.
     fn same_selection(&self, other: &Self) -> bool {
+        self.exact.len() == other.exact.len()
+            && self.wildcard.len() == other.wildcard.len()
+            && self.ip_default.is_some() == other.ip_default.is_some()
+            && self.preserves_selection(other)
+    }
+
+    /// Allows adding coverage while preserving each existing winner.
+    fn preserves_selection(&self, other: &Self) -> bool {
         fn same_winners(
             left: &HashMap<Arc<str>, Arc<LoadedCert>>,
             right: &HashMap<Arc<str>, Arc<LoadedCert>>,
         ) -> bool {
-            left.len() == right.len()
-                && left.iter().all(|(name, entry)| {
-                    right
-                        .get(name)
-                        .is_some_and(|winner| Arc::ptr_eq(entry, winner))
-                })
+            left.iter().all(|(name, entry)| {
+                right
+                    .get(name)
+                    .is_some_and(|winner| Arc::ptr_eq(entry, winner))
+            })
         }
 
         same_winners(&self.exact, &other.exact)
             && same_winners(&self.wildcard, &other.wildcard)
-            && match (&self.ip_default, &other.ip_default) {
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                (None, None) => true,
-                _ => false,
-            }
+            && self.ip_default.as_ref().is_none_or(|current| {
+                other
+                    .ip_default
+                    .as_ref()
+                    .is_some_and(|candidate| Arc::ptr_eq(current, candidate))
+            })
+            && other.exact.iter().all(|(name, candidate)| {
+                self.exact.contains_key(name)
+                    || (self
+                        .select(name, None)
+                        .is_none_or(|current| Arc::ptr_eq(&current, candidate))
+                        && parse_ip_literal(name).is_none_or(|local| {
+                            self.select("", Some(local))
+                                .is_none_or(|current| Arc::ptr_eq(&current, candidate))
+                        }))
+            })
     }
 
     /// Selects a certificate for a TLS handshake: normalized SNI exact
@@ -203,6 +221,39 @@ pub fn order_preserves_tls(certs: &[Cert], order: &[usize]) -> bool {
     current.same_selection(&proposed)
 }
 
+/// Checks an upload toggle against the certificate selection in the saved
+/// configuration. Other enabled sources may change outside this snapshot.
+pub fn activation_preserves_tls(certs: &[Cert], target: usize, enable: bool) -> bool {
+    let Some(cert) = certs.get(target) else {
+        return false;
+    };
+    if cert.source != CertSource::Upload {
+        return false;
+    }
+
+    let mut current = CertIndex::default();
+    let mut proposed = CertIndex::default();
+    for (index, cert) in certs.iter().enumerate() {
+        let should_enable = if index == target { enable } else { cert.enable };
+        if !cert.enable && !should_enable {
+            continue;
+        }
+        if cert.source != CertSource::Upload {
+            return false;
+        }
+        let Ok(Some(loaded)) = stored::load(cert) else {
+            return false;
+        };
+        if cert.enable {
+            current.add(&loaded);
+        }
+        if should_enable {
+            proposed.add(&loaded);
+        }
+    }
+    current.preserves_selection(&proposed)
+}
+
 /// Inserts `cert` under `key` unless the current entry expires later.
 fn keep_latest(map: &mut HashMap<Arc<str>, Arc<LoadedCert>>, key: &str, cert: &Arc<LoadedCert>) {
     let replace = match map.get(key) {
@@ -300,6 +351,24 @@ mod tests {
             let after = CertIndex::build([right, left].into_iter());
             assert!(!before.same_selection(&after));
         }
+    }
+
+    #[test]
+    fn activation_preserves_wildcard_and_ip_fallbacks() {
+        let current = cert(&["*.example.com"], &[ip("192.0.2.10")], expires_at(60));
+        let before = CertIndex::build(std::iter::once(current.clone()));
+        for candidate in [
+            cert(&["new.example.com"], &[], expires_at(30)),
+            cert(&[], &[ip("192.0.2.11")], expires_at(30)),
+        ] {
+            let after = CertIndex::build([current.clone(), candidate].into_iter());
+            assert!(!before.preserves_selection(&after));
+        }
+
+        let independent = cert(&["other.org"], &[], expires_at(30));
+        let after = CertIndex::build([current, independent].into_iter());
+        assert!(before.preserves_selection(&after));
+        assert!(!after.preserves_selection(&before));
     }
 
     #[test]

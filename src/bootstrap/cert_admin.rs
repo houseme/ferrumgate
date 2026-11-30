@@ -13,7 +13,7 @@ use axum::{
 use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
 use fg_config::ConfigStore;
 use fg_gateway::certs::{
-    index::order_preserves_tls,
+    index::{activation_preserves_tls, order_preserves_tls},
     model::{Cert, CertSource, FileConfig, Settings},
     routes::list_view,
     validate::{is_valid_remark, normalize_settings, validate_managed_upload},
@@ -26,6 +26,7 @@ const CONFIG: &str = "ssl";
 const CERTS: &str = "/api/ssl/certs";
 const CERT_ENTRY: &str = "/api/ssl/certs/{key}";
 const CERT_COPY: &str = "/api/ssl/certs/{key}/copy";
+const CERT_ENABLE: &str = "/api/ssl/certs/{key}/enable";
 const SETTINGS: &str = "/api/ssl/settings";
 const MAX_CERT_CONFIG_WORKERS: usize = 2;
 const MAX_PEM_BYTES: usize = 1024 * 1024;
@@ -69,6 +70,12 @@ struct CopyUpload {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnableUpload {
+    enable: bool,
+}
+
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum UpdateUpload {
     Rotate(RotateUpload),
@@ -95,6 +102,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
     let (entry_store, entry_workers) = (store.clone(), workers.clone());
     let (delete_store, delete_workers) = (store.clone(), workers.clone());
     let (copy_store, copy_workers) = (store.clone(), workers.clone());
+    let (enable_store, enable_workers) = (store.clone(), workers.clone());
     let (order_store, order_workers) = (store.clone(), workers.clone());
     let (group_store, group_workers) = (store.clone(), workers.clone());
     let (settings_store, settings_workers) = (store.clone(), workers.clone());
@@ -179,6 +187,26 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 with_config(delete_store, delete_workers, move |store, raw, config| {
                     delete_upload(store, raw, config, &key)
                 })
+            },
+        )
+        .route(
+            Method::PUT,
+            CERT_ENABLE,
+            "Stage uploaded certificate activation without replacing a TLS selection",
+            move |Path(key): Path<String>, ApiJson(request): ApiJson<EnableUpload>| async move {
+                let Json(changed) =
+                    with_config(enable_store, enable_workers, move |store, raw, config| {
+                        set_upload_enabled(store, raw, config, &key, request.enable)
+                    })
+                    .await?;
+                let mut response = Json(json!({"ok": true})).into_response();
+                if changed {
+                    response.headers_mut().insert(
+                        "x-ferrumgate-activation",
+                        HeaderValue::from_static("reload-or-restart"),
+                    );
+                }
+                Ok::<_, ApiError>(response)
             },
         )
         .route(
@@ -387,6 +415,39 @@ fn delete_upload(
     config.certs.remove(index);
     save_config(store, raw, &config)?;
     Ok(json!({"ok": true}))
+}
+
+fn set_upload_enabled(
+    store: &ConfigStore,
+    raw: Option<&[u8]>,
+    mut config: FileConfig,
+    key: &str,
+    enable: bool,
+) -> Result<bool, ApiError> {
+    let index = upload_entry_index(&config, key)?;
+    let cert = &config.certs[index];
+    if cert.enable == enable {
+        return Ok(false);
+    }
+    // An enabled scheduler can publish on-disk changes before a reload.
+    if config.settings.enable || !cert.deploys.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "certificate activation requires disabled automatic renewal and no deployment targets",
+        ));
+    }
+    if enable {
+        validate_upload_material(cert)?;
+    }
+    if !activation_preserves_tls(&config.certs, index, enable) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "cannot preserve TLS selection for this certificate activation",
+        ));
+    }
+    config.certs[index].enable = enable;
+    save_config(store, raw, &config)?;
+    Ok(true)
 }
 
 fn upload_entry_index(config: &FileConfig, key: &str) -> Result<usize, ApiError> {
@@ -685,6 +746,29 @@ mod tests {
         assert_eq!(error.status, StatusCode::CONFLICT);
         assert_eq!(store.load_raw(CONFIG)?, current);
         assert!(store.versions(CONFIG)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upload_toggle_rejects_running_renewal_without_writing() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let config = FileConfig {
+            settings: Settings {
+                enable: true,
+                ..Settings::default()
+            },
+            certs: vec![Cert {
+                key: "target".into(),
+                source: CertSource::Upload,
+                ..Cert::default()
+            }],
+            ..FileConfig::default()
+        };
+        let error = set_upload_enabled(&store, None, config, "target", true)
+            .expect_err("renewal would activate a saved change before reload");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert!(store.load_raw(CONFIG)?.is_none());
         Ok(())
     }
 

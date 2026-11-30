@@ -236,6 +236,13 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         roots.add(cert.der().clone())?;
         (cert, key)
     };
+    #[cfg(unix)]
+    let (activation_cert, activation_key) = {
+        let key = KeyPair::generate()?;
+        let cert = CertificateParams::new(vec!["activated.test".into()])?.self_signed(&key)?;
+        roots.add(cert.der().clone())?;
+        (cert, key)
+    };
     let mut tls = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
@@ -341,6 +348,10 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
     );
     assert_eq!(
         docs["paths"]["/api/ssl/certs/{key}/copy"]["post"]["x-required-scope"],
+        "ssl:write"
+    );
+    assert_eq!(
+        docs["paths"]["/api/ssl/certs/{key}/enable"]["put"]["x-required-scope"],
         "ssl:write"
     );
     assert_eq!(
@@ -984,6 +995,109 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
             .await?
             .context("connect after deleting and reloading the certificate copy")?;
         assert_eq!(peer(&live).as_ref(), Some(rotated_cert.der()));
+        check_certificate().await?;
+
+        let connect_activated = async || -> Result<_> {
+            timeout(DEADLINE, async {
+                let tcp = TcpStream::connect(tls_address).await?;
+                Ok(connector
+                    .connect(ServerName::try_from("activated.test")?, tcp)
+                    .await)
+            })
+            .await?
+        };
+        let mut stage = saved;
+        let mut draft = stage["certs"][0].clone();
+        draft["key"] = "activation-draft".into();
+        draft["remark"] = "activation-draft".into();
+        draft["enable"] = false.into();
+        draft["deploys"] = json!([]);
+        draft["certPem"] = activation_cert.pem().into();
+        draft["keyPem"] = activation_key.serialize_pem().into();
+        let entries = stage["certs"].as_array_mut().context("SSL entries")?;
+        let draft_index = entries.len();
+        entries.push(draft);
+        let mut redundant = entries[0].clone();
+        redundant["key"] = "redundant-upload".into();
+        redundant["deploys"] = json!([]);
+        let redundant_index = entries.len();
+        entries.push(redundant);
+        store.save("ssl", &stage)?;
+
+        let enable_path = "/api/ssl/certs/activation-draft/enable";
+        let disable_path = "/api/ssl/certs/redundant-upload/enable";
+        let enable_body = Bytes::from_static(br#"{"enable":true}"#);
+        let disable_body = Bytes::from_static(br#"{"enable":false}"#);
+        let before_stage = store.load_raw("ssl")?.context("pre-activation SSL")?;
+        let versions_before = store.versions("ssl")?.len();
+        for (path, token, body, expected) in [
+            (
+                enable_path,
+                None,
+                enable_body.clone(),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                enable_path,
+                Some(read.as_str()),
+                enable_body.clone(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                enable_path,
+                Some(writer.as_str()),
+                Bytes::from_static(br#"{"enable":true,"remark":"unexpected"}"#),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/api/ssl/certs/upload/enable",
+                Some(writer.as_str()),
+                disable_body.clone(),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let (status, _) = call_with_body(admin, Method::PUT, path, token, body).await?;
+            assert_eq!(status, expected);
+        }
+        assert_eq!(store.load_raw("ssl")?, Some(before_stage));
+        assert_eq!(store.versions("ssl")?.len(), versions_before);
+
+        for (path, index, enabled, body) in [
+            (enable_path, draft_index, true, enable_body),
+            (disable_path, redundant_index, false, disable_body),
+        ] {
+            let previous = store.load_raw("ssl")?.context("SSL before toggle")?;
+            let version_count = store.versions("ssl")?.len();
+            for changed in [true, false] {
+                let (status, headers, response) =
+                    call_with_headers(admin, Method::PUT, path, Some(&writer), body.clone())
+                        .await?;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(
+                    headers
+                        .get("x-ferrumgate-activation")
+                        .map(|value| value.as_bytes()),
+                    changed.then_some(&b"reload-or-restart"[..])
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&response)?,
+                    json!({"ok": true})
+                );
+                let versions = store.versions("ssl")?;
+                assert_eq!(versions.len(), version_count + 1);
+                assert_eq!(store.read_version("ssl", &versions[0].id)?, previous);
+            }
+            stage["certs"][index]["enable"] = enabled.into();
+            let persisted = store.load_raw("ssl")?.context("staged SSL")?;
+            assert!(serde_json::from_slice::<Value>(&persisted)? == stage);
+        }
+        assert!(connect_activated().await?.is_err());
+        check_certificate().await?;
+        reload().await?;
+        let live = connect_activated()
+            .await?
+            .context("connect after activation reload")?;
+        assert_eq!(peer(&live).as_ref(), Some(activation_cert.der()));
         check_certificate().await?;
     }
 
