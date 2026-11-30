@@ -70,9 +70,19 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
     let router = {
         let metadata = manager.clone();
         let stat_budget = budget.clone();
+        let mount_test = manager.clone();
+        let test_budget = budget.clone();
         let create = manager.clone();
         let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_MKDIRS));
         router
+            .route(
+                Method::POST,
+                "/api/storage/mounts/{key}/test",
+                "Test an enabled local mount by listing its confined root",
+                move |path: Result<Path<String>, PathRejection>| async move {
+                    managed_test_mount(mount_test, test_budget, path).await
+                },
+            )
             .route(
                 Method::GET,
                 "/api/storage/files/{key}/stat",
@@ -144,6 +154,33 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 managed_read(file_download(manager, path, parse_path_query(&uri), headers, Some(permit))).await
             },
         )
+}
+
+#[cfg(unix)]
+async fn managed_test_mount(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    path: Result<Path<String>, PathRejection>,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let Ok(permit) = budget.try_acquire_owned() else {
+        return managed_busy();
+    };
+    match tokio::task::spawn_blocking(move || {
+        // A disconnected client must not release capacity before the filesystem call returns.
+        let _permit = permit;
+        manager.test_local_mount(&key)
+    })
+    .await
+    {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
+        _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage test failed")
+            .into_response(),
+    }
 }
 
 #[cfg(unix)]

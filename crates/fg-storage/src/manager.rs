@@ -215,6 +215,29 @@ impl StorageManager {
     }
 
     #[cfg(unix)]
+    pub(crate) fn test_local_mount(&self, key: &str) -> Result<MountTestResult, FsError> {
+        use crate::fs::local::map_dir_error;
+
+        let config = self.snapshot();
+        let mount = enabled_local_mount(&config, key)?;
+        let root =
+            fg_files::ConfinedRoot::open(&mount.path).map_err(|err| map_dir_error(err, key))?;
+        let limit = config
+            .effective_max_list_entries()
+            .min(crate::limits::MAX_LIST_ENTRIES);
+        let entries = root
+            .list_dir_bounded("", limit)
+            .map_err(|err| map_dir_error(err, key))?;
+
+        Ok(MountTestResult {
+            ok: true,
+            kind: mount.kind,
+            read_only: mount.read_only,
+            entry_count: entries.len(),
+        })
+    }
+
+    #[cfg(unix)]
     pub(crate) fn create_local_directory(&self, key: &str, path: &str) -> Result<(), FsError> {
         use crate::fs::local::map_dir_error;
 

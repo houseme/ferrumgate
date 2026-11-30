@@ -112,7 +112,8 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
                 {"key":"dav","name":"Deferred remote","enable":true,"kind":"webdav",
                  "url":"http://remote-credential.example.test/","username":"remote-user","password":"remote-password"},
                 {"key":"writable","name":"Writable fixture","enable":true,"path":fixture.path()},
-                {"key":"disabled","name":"Disabled fixture","enable":false,"path":fixture.path()}
+                {"key":"disabled","name":"Disabled fixture","enable":false,"path":fixture.path()},
+                {"key":"crowded","name":"Crowded fixture","enable":true,"path":many}
             ]
         }),
     )?;
@@ -159,6 +160,56 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(inventory["mounts"][0]["key"], "local");
     assert_eq!(inventory["mounts"][1]["kind"], "webdav");
     assert_eq!(inventory["mounts"][1]["password"], "********");
+
+    let test_path = format!("{MOUNTS}/local/test");
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(admin, Method::POST, &test_path, token, None, None)
+                .await?
+                .0,
+            expected
+        );
+    }
+    let (status, _, bytes) =
+        request(admin, Method::POST, &test_path, Some(&writer), None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"ok": true, "kind": "local", "readOnly": true, "entryCount": 2})
+    );
+    for (key, expected) in [
+        ("dav", StatusCode::NOT_IMPLEMENTED),
+        ("disabled", StatusCode::FORBIDDEN),
+        ("missing", StatusCode::NOT_FOUND),
+        ("crowded", StatusCode::BAD_GATEWAY),
+    ] {
+        let path = format!("{MOUNTS}/{key}/test");
+        let (status, _, bytes) =
+            request(admin, Method::POST, &path, Some(&writer), None, None).await?;
+        assert_eq!(status, expected, "{key}");
+        let message = String::from_utf8_lossy(&bytes);
+        assert!(!message.contains("remote-"));
+        assert!(!message.contains(fixture.path().to_str().unwrap()));
+    }
+    let relocated = fixture.path().join("relocated");
+    std::fs::rename(&many, &relocated)?;
+    std::os::unix::fs::symlink(&directory, &many)?;
+    let (status, _, body) = request(
+        admin,
+        Method::POST,
+        &format!("{MOUNTS}/crowded/test"),
+        Some(&writer),
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!String::from_utf8_lossy(&body).contains("protected fixture"));
+    std::fs::remove_file(&many)?;
+    std::fs::rename(&relocated, &many)?;
 
     let list = format!("{LOCAL_FILES}/list");
     assert_eq!(
