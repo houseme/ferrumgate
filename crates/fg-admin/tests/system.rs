@@ -104,6 +104,27 @@ async fn get_raw(admin: &Admin, path: &str) -> Result<(StatusCode, HeaderMap, hy
 }
 
 #[tokio::test]
+async fn selfcheck_reports_unsampled_clock_as_unavailable() -> Result<()> {
+    let (status, response) = post_json(&router(), "/api/system/selfcheck", "").await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let mut clock_results = response["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("time."))
+        });
+    assert_eq!(
+        clock_results.next(),
+        Some(&serde_json::json!({"id": "time.unavailable", "status": "info"}))
+    );
+    assert_eq!(clock_results.next(), None);
+    Ok(())
+}
+
+#[tokio::test]
 async fn storage_usage_reads_the_configured_root_and_external_logs() -> Result<()> {
     let config = tempfile::tempdir()?;
     let logs = tempfile::tempdir()?;
@@ -263,6 +284,7 @@ async fn status_lists_module_states_and_runtime_fields() -> Result<()> {
     assert_eq!(body["os"], std::env::consts::OS);
     assert_eq!(body["arch"], std::env::consts::ARCH);
     assert_eq!(body["uptimeSeconds"], 0);
+    assert!(body["procRssBytes"].is_u64());
     assert!(body["startedAt"].as_str().unwrap().contains('T'));
     assert!(
         body["configDir"]

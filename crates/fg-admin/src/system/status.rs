@@ -2,16 +2,22 @@
 
 use std::sync::Arc;
 
-use axum::{Json, http::Method};
+use axum::{
+    Json,
+    http::{Method, StatusCode},
+};
+use fg_core::sysstat::resident_bytes;
 use schemars::JsonSchema;
 use serde::Serialize;
 use time::OffsetDateTime;
+use tokio::sync::Semaphore;
 
 use super::{ModuleState, SummarySource};
-use crate::{ApiRouter, RouteModels};
+use crate::{ApiError, ApiRouter, RouteModels, http::run_blocking};
 
 pub(super) fn mount(router: ApiRouter, source: &Arc<SummarySource>) -> ApiRouter {
     let status = source.clone();
+    let samplers = Arc::new(Semaphore::new(2));
     router.modeled_route(
         Method::GET,
         "/api/status",
@@ -19,7 +25,20 @@ pub(super) fn mount(router: ApiRouter, source: &Arc<SummarySource>) -> ApiRouter
         RouteModels::default().response::<StatusView>(),
         move || {
             let source = status.clone();
-            async move { Json(source.status_view()) }
+            let samplers = samplers.clone();
+            async move {
+                let sample = if cfg!(target_os = "linux") {
+                    run_blocking(
+                        &samplers,
+                        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "process stats busy"),
+                        resident_bytes,
+                    )
+                    .await?
+                } else {
+                    0
+                };
+                Ok::<_, ApiError>(Json(source.status_view(sample)))
+            }
         },
     )
 }
@@ -40,7 +59,7 @@ pub struct StatusView {
 }
 
 impl SummarySource {
-    pub(super) fn status_view(&self) -> StatusView {
+    pub(super) fn status_view(&self, rss_sample: u64) -> StatusView {
         StatusView {
             version: env!("CARGO_PKG_VERSION"),
             started_at: OffsetDateTime::from(self.started_at)
@@ -50,9 +69,36 @@ impl SummarySource {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             config_dir: self.config_dir.display().to_string(),
-            proc_rss_bytes: self.proc_rss_bytes,
+            proc_rss_bytes: if rss_sample == 0 {
+                self.proc_rss_bytes
+            } else {
+                rss_sample
+            },
             timezone: self.settings.time_zone.clone(),
             modules: self.module_states(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use fg_core::{registry::Registry, settings::Settings};
+
+    use super::*;
+
+    #[test]
+    fn current_resident_memory_overrides_startup_value_when_available() {
+        let registry = Registry::new(&[]);
+        let snapshot = SummarySource {
+            config_dir: "fixture-data".into(),
+            modules: Arc::new((registry, registry.resolve_enabled(&[], false))),
+            started_at: SystemTime::UNIX_EPOCH,
+            proc_rss_bytes: 2 << 20,
+            settings: Arc::new(Settings::default()),
+        };
+        assert_eq!(snapshot.status_view(3 << 20).proc_rss_bytes, 3 << 20);
+        assert_eq!(snapshot.status_view(0).proc_rss_bytes, 2 << 20);
     }
 }

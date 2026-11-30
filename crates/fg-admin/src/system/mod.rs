@@ -65,7 +65,7 @@ impl SystemRoutes {
         let public_ip = publicip::PublicIpCache::new(self.public_ip);
         let onboarding_store = self.onboarding_store;
         let router = probe::mount(router, self.probe_head);
-        let router = selfcheck::mount(router, local_interfaces, local_clock_skew);
+        let router = selfcheck::mount(router, local_interfaces);
         let external_logs = PathBuf::from(&source.settings.log_dir);
         let external_logs = (!source.settings.disable_log_persist && external_logs.is_absolute())
             .then_some(external_logs);
@@ -136,14 +136,6 @@ fn parse_packed_v6(hex: &str) -> Option<std::net::IpAddr> {
         segments[index] = u16::from_str_radix(text, 16).ok()?;
     }
     Some(IpAddr::V6(Ipv6Addr::from(segments)))
-}
-
-use std::time::Duration;
-
-/// Best-effort clock skew: none without a trusted time source on this
-/// platform yet; the HTTP Date check lands with the probe's date capture.
-fn local_clock_skew() -> Duration {
-    Duration::default()
 }
 
 impl SummarySource {

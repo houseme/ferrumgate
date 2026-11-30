@@ -1,5 +1,5 @@
-//! The system self-check: user-triggered (it contacts outside services),
-//! returning only ids, statuses and machine parameters.
+//! The user-triggered system self-check reports local findings as ids,
+//! statuses and machine parameters.
 
 use std::{
     collections::BTreeMap,
@@ -30,21 +30,17 @@ pub struct SelfcheckResponse {
     pub results: Vec<CheckResult>,
 }
 
-pub(super) fn mount(
-    router: ApiRouter,
-    interfaces: fn() -> Vec<InterfaceAddress>,
-    clock_skew: fn() -> Duration,
-) -> ApiRouter {
+pub(super) fn mount(router: ApiRouter, interfaces: fn() -> Vec<InterfaceAddress>) -> ApiRouter {
     router.modeled_route(
         Method::POST,
         "/api/system/selfcheck",
-        "Run the system self-check (contacts outside services)",
+        "Run local system self-checks",
         RouteModels::default().response::<SelfcheckResponse>(),
         move || async move {
             let env = CheckEnv::default();
             let mut results = Vec::new();
             results.extend(address_checks(&interfaces(), &env));
-            results.extend(clock_check(clock_skew()));
+            results.push(clock_check(None));
             results.extend(port_checks().await);
             Json(SelfcheckResponse { results })
         },
@@ -93,9 +89,9 @@ pub fn address_checks(interfaces: &[InterfaceAddress], env: &CheckEnv) -> Vec<Ch
     if env.public_ipv4.is_some() {
         results.push(CheckResult::ok("net.reachable4"));
     }
-    let has_public_v6 = interfaces.iter().any(|item| {
-        item.address.is_ipv6() && !is_loopback_v6(item.address) && !is_overlay(&item.name)
-    });
+    let has_public_v6 = interfaces
+        .iter()
+        .any(|item| is_public_v6(item.address) && !is_overlay(&item.name));
     results.push(if has_public_v6 {
         CheckResult::ok("net.direct6")
     } else {
@@ -139,21 +135,27 @@ fn is_cgnat(address: IpAddr) -> bool {
     }
 }
 
-fn is_loopback_v6(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V6(ip) => ip.is_loopback() || (ip.segments()[0] & 0xffc0) == 0xfe80,
-        IpAddr::V4(_) => false,
-    }
+fn is_public_v6(address: IpAddr) -> bool {
+    matches!(
+        address,
+        IpAddr::V6(ip)
+            if !fg_net::client_addr::is_internal(address)
+                && !ip.is_multicast()
+                && ip.to_ipv4_mapped().is_none()
+    )
 }
 
-pub fn clock_check(skew: Duration) -> Vec<CheckResult> {
+fn clock_check(skew: Option<Duration>) -> CheckResult {
+    let Some(skew) = skew else {
+        return CheckResult::info("time.unavailable");
+    };
     let seconds = skew.as_secs();
     if seconds < 90 {
-        vec![CheckResult::ok("time.clock").param("skewSeconds", seconds)]
+        CheckResult::ok("time.clock").param("skewSeconds", seconds)
     } else if seconds < 600 {
-        vec![CheckResult::warn("time.drift").param("skewSeconds", seconds)]
+        CheckResult::warn("time.drift").param("skewSeconds", seconds)
     } else {
-        vec![CheckResult::fail("time.drift").param("skewSeconds", seconds)]
+        CheckResult::fail("time.drift").param("skewSeconds", seconds)
     }
 }
 
@@ -252,15 +254,48 @@ mod tests {
     }
 
     #[test]
-    fn clock_check_uses_thresholds() {
-        assert_eq!(clock_check(Duration::from_secs(5))[0].id, "time.clock");
-        assert_eq!(clock_check(Duration::from_secs(120))[0].id, "time.drift");
-        assert_eq!(
-            clock_check(Duration::from_secs(120))[0].status,
-            Status::Warn
+    fn direct_ipv6_check_excludes_local_multicast_mapped_and_overlay_addresses() {
+        let mut interfaces: Vec<_> = [
+            "::",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "ff02::1",
+            "::ffff:10.0.0.1",
+        ]
+        .into_iter()
+        .map(|address| InterfaceAddress {
+            address: address.parse().unwrap(),
+            name: "eth0".into(),
+        })
+        .collect();
+        let public = "2001:4860::1".parse().unwrap();
+        interfaces.push(InterfaceAddress {
+            address: public,
+            name: "tailscale0".into(),
+        });
+        assert!(
+            address_checks(&interfaces, &CheckEnv::default())
+                .iter()
+                .any(|result| result.id == "net.no6")
         );
+        interfaces.last_mut().unwrap().name = "eth0".into();
+        assert!(
+            address_checks(&interfaces, &CheckEnv::default())
+                .iter()
+                .any(|result| result.id == "net.direct6")
+        );
+    }
+
+    #[test]
+    fn clock_check_uses_thresholds() {
+        assert_eq!(clock_check(None).id, "time.unavailable");
+        assert_eq!(clock_check(Some(Duration::from_secs(5))).id, "time.clock");
+        let warning = clock_check(Some(Duration::from_secs(120)));
+        assert_eq!(warning.id, "time.drift");
+        assert_eq!(warning.status, Status::Warn);
         assert_eq!(
-            clock_check(Duration::from_secs(700))[0].status,
+            clock_check(Some(Duration::from_secs(700))).status,
             Status::Fail
         );
     }

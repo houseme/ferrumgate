@@ -185,24 +185,33 @@ fn starttime_field(stat: &str) -> Option<u64> {
         .and_then(|field| field.parse().ok())
 }
 
-fn resident_bytes() -> u64 {
+/// Samples this process's current resident memory without reading other
+/// counters. Returns zero when the platform cannot provide an estimate.
+pub fn resident_bytes() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        fs::read_to_string("/proc/self/statm")
+        fs::read_to_string("/proc/self/status")
             .ok()
-            .and_then(|statm| {
-                statm
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|pages| pages.parse::<u64>().ok())
-            })
-            .map(|pages| pages * 4096)
+            .and_then(|status| resident_bytes_from_status(&status))
             .unwrap_or(0)
     }
     #[cfg(not(target_os = "linux"))]
     {
         0
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resident_bytes_from_status(status: &str) -> Option<u64> {
+    let mut fields = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_ascii_whitespace();
+    let kibibytes = fields.next()?.parse::<u64>().ok()?;
+    if fields.next()? != "kB" || fields.next().is_some() {
+        return None;
+    }
+    kibibytes.checked_mul(1024)
 }
 
 fn open_fds() -> Option<u64> {
@@ -262,5 +271,19 @@ mod tests {
         assert_eq!(starttime_field(stat), Some(4242));
         let simple = "1 (init) S 0 1 1 0 1 64 0 0 0 0 0 0 0 0 1 0 99 8 7 0";
         assert_eq!(starttime_field(simple), Some(7));
+    }
+
+    #[test]
+    fn parses_resident_memory_from_linux_status_without_page_size_assumption() {
+        let status = "VmHWM:\t 864 kB\nVmRSS:\t 720 kB\nRssAnon:\t 304 kB";
+        assert_eq!(resident_bytes_from_status(status), Some(720 * 1024));
+        for invalid in [
+            "VmHWM: 720 kB",
+            "VmRSS: 720 bytes",
+            "VmRSS: 720 kB trailing",
+            "VmRSS: 18446744073709551615 kB",
+        ] {
+            assert_eq!(resident_bytes_from_status(invalid), None);
+        }
     }
 }
