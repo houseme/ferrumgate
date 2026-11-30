@@ -162,6 +162,23 @@ async fn calendar_task_uses_configured_time_zone_in_fgate() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{response}");
+    let next_run = upcoming
+        .to_offset(UtcOffset::UTC)
+        .replace_nanosecond(0)?
+        .format(&time::format_description::well_known::Rfc3339)?;
+    timeout(DEADLINE, async {
+        loop {
+            let (status, tasks) =
+                request(admin, Method::GET, "/api/cron/tasks", Some(&write)).await?;
+            assert_eq!(status, StatusCode::OK, "{tasks}");
+            if tasks[0]["nextRun"] == next_run {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("armed Kathmandu timer must be reported in UTC")??;
     timeout(DEADLINE, async {
         let (stream, _) = listener.accept().await?;
         hyper::server::conn::http1::Builder::new()
@@ -336,6 +353,7 @@ async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
     assert_eq!(status, StatusCode::OK, "{tasks}");
     assert_eq!(tasks[0]["history"][0]["output"], "********");
     assert_eq!(tasks[0]["enable"], false);
+    assert_eq!(tasks[0]["nextRun"], Value::Null);
 
     let log_path = "/api/logs?source=fg_core::cron";
     let (status, _) = request(admin, Method::GET, log_path, Some(&write)).await?;

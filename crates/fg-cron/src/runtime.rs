@@ -124,13 +124,19 @@ impl Drop for RunningGuard {
     }
 }
 
+struct ScheduledLoop {
+    token: CancellationToken,
+    spec: String,
+    next_run: watch::Receiver<Option<OffsetDateTime>>,
+}
+
 /// The cron scheduler. Share it (`Arc`) between the module loop (`run`)
 /// and the management routes (`run_now`, `history`, `forget`,
 /// `on_change_handle`).
 pub struct Scheduler {
     config: Arc<AsyncRwLock<FileConfig>>,
     inner: Arc<Inner>,
-    loops: Mutex<HashMap<String, CancellationToken>>,
+    loops: Mutex<HashMap<String, ScheduledLoop>>,
     reload_tx: watch::Sender<u64>,
     reload_rx: watch::Receiver<u64>,
     settings: Option<watch::Receiver<Arc<Settings>>>,
@@ -198,6 +204,19 @@ impl Scheduler {
             .get(key)
             .map(|history| history.records().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Reads the timer armed by the matching enabled task loop, if any.
+    pub fn next_run(&self, task: &Task) -> Option<OffsetDateTime> {
+        if !task.enable {
+            return None;
+        }
+        let loops = self.loops.lock().expect("loops lock");
+        let schedule = loops.get(&task.key)?;
+        if schedule.spec != task.spec || schedule.next_run.has_changed().is_err() {
+            return None;
+        }
+        *schedule.next_run.borrow()
     }
 
     /// Number of runs currently executing (scheduled or manual).
@@ -371,19 +390,24 @@ impl Scheduler {
         zone: watch::Receiver<TimeZone>,
     ) {
         let token = CancellationToken::new();
-        self.loops
-            .lock()
-            .expect("loops lock")
-            .insert(task.key.clone(), token.clone());
+        let (next_run, observed) = watch::channel(None);
+        self.loops.lock().expect("loops lock").insert(
+            task.key.clone(),
+            ScheduledLoop {
+                token: token.clone(),
+                spec: task.spec.clone(),
+                next_run: observed,
+            },
+        );
         let scheduler = Arc::clone(self);
         loops.spawn(async move {
-            task_loop(&scheduler, task, token, zone).await;
+            task_loop(&scheduler, task, token, zone, next_run).await;
         });
     }
 
     fn stop_loops(&self) {
-        for (_, token) in self.loops.lock().expect("loops lock").drain() {
-            token.cancel();
+        for (_, schedule) in self.loops.lock().expect("loops lock").drain() {
+            schedule.token.cancel();
         }
     }
 }
@@ -411,6 +435,7 @@ async fn task_loop(
     task: Task,
     token: CancellationToken,
     mut zone_updates: watch::Receiver<TimeZone>,
+    next_run: watch::Sender<Option<OffsetDateTime>>,
 ) {
     let parsed = match schedule::parse(&task.spec) {
         Ok(parsed) => parsed,
@@ -431,6 +456,7 @@ async fn task_loop(
             return;
         };
         let wait = Duration::try_from(next - now).unwrap_or(Duration::ZERO);
+        next_run.send_replace(next.checked_to_offset(time::UtcOffset::UTC));
         tokio::select! {
             biased;
             _ = token.cancelled() => return,
@@ -438,11 +464,13 @@ async fn task_loop(
                 if changed.is_err() {
                     return;
                 }
+                next_run.send_replace(None);
                 zone = zone_updates.borrow_and_update().clone();
                 continue;
             }
             _ = tokio::time::sleep(wait) => {}
         }
+        next_run.send_replace(None);
         if token.is_cancelled() {
             return;
         }

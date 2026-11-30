@@ -202,22 +202,23 @@ async fn reload_restores_task_loops_on_config_change() {
 async fn time_zone_update_rearms_waiting_calendar_task() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;
+    let calendar = Task {
+        key: "calendar".into(),
+        name: "calendar".into(),
+        spec: "1 45 5 * * *".into(),
+        enable: true,
+        kind: TaskKind::Http,
+        http: Some(HttpTask {
+            url: "http://127.0.0.1/".into(),
+            method: "GET".into(),
+            ..HttpTask::default()
+        }),
+        ..Task::default()
+    };
     store.save(
         fg_cron::CONFIG_NAME,
         &FileConfig {
-            tasks: vec![Task {
-                key: "calendar".into(),
-                name: "calendar".into(),
-                spec: "1 45 5 * * *".into(),
-                enable: true,
-                kind: TaskKind::Http,
-                http: Some(HttpTask {
-                    url: "http://127.0.0.1/".into(),
-                    method: "GET".into(),
-                    ..HttpTask::default()
-                }),
-                ..Task::default()
-            }],
+            tasks: vec![calendar.clone()],
         },
     )?;
     let mut settings = Settings::default();
@@ -252,9 +253,27 @@ async fn time_zone_update_rearms_waiting_calendar_task() -> anyhow::Result<()> {
     let runner = tokio::spawn(fg_core::module::Module::run(module, drain_rx));
     tokio::time::timeout(Duration::from_secs(3), computed.notified()).await?;
     assert!(scheduler.history("calendar").is_empty());
+    let utc = time::macros::datetime!(2026-01-01 05:45:01 UTC);
+    assert!(
+        wait_for(Duration::from_secs(3), || scheduler.next_run(&calendar)
+            == Some(utc))
+        .await
+    );
+    let mut changed = calendar.clone();
+    changed.spec = "@daily".into();
+    assert_eq!(scheduler.next_run(&changed), None);
+    changed = calendar.clone();
+    changed.enable = false;
+    assert_eq!(scheduler.next_run(&changed), None);
 
     settings.time_zone = "Asia/Kathmandu".into();
     settings_tx.send(Arc::new(settings))?;
+    let kathmandu = time::macros::datetime!(2026-01-01 00:00:01 UTC);
+    assert!(
+        wait_for(Duration::from_secs(3), || scheduler.next_run(&calendar)
+            == Some(kathmandu))
+        .await
+    );
     assert!(
         wait_for(Duration::from_secs(3), || {
             scheduler
@@ -267,6 +286,7 @@ async fn time_zone_update_rearms_waiting_calendar_task() -> anyhow::Result<()> {
     );
     drain_tx.send(true)?;
     runner.await??;
+    assert_eq!(scheduler.next_run(&calendar), None);
     Ok(())
 }
 

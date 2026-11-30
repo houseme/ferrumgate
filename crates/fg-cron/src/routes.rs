@@ -9,7 +9,7 @@
 //!
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
-//! | GET | `/api/cron/tasks` | — | `[TaskView]` (normalized, with read-only `history`) |
+//! | GET | `/api/cron/tasks` | — | `[TaskView]` (normalized with `nextRun` and `history`) |
 //! | POST | `/api/cron/tasks` | `Task` | created `TaskView` |
 //! | POST | `/api/cron/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, inserted after the source) |
 //! | PUT | `/api/cron/tasks/{key}` | `Task` | replaced `TaskView` |
@@ -76,13 +76,14 @@ pub struct RoutesState {
     pub scheduler: Arc<Scheduler>,
 }
 
-/// A task as listed by the API: the stored task plus its read-only run
-/// history.
+/// A task as listed by the API, including its armed timer and run history.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskView {
     #[serde(flatten)]
     pub task: Task,
+    /// The next armed trigger in UTC RFC 3339, or null while unarmed.
+    pub next_run: Option<String>,
     pub history: Vec<RecordView>,
 }
 
@@ -118,7 +119,14 @@ fn task_view(task: Task, scheduler: &Scheduler) -> TaskView {
         .iter()
         .map(record_view)
         .collect();
-    TaskView { task, history }
+    let next_run = scheduler
+        .next_run(&task)
+        .and_then(|next| next.format(&Rfc3339).ok());
+    TaskView {
+        task,
+        next_run,
+        history,
+    }
 }
 
 /// Adds the cron collection, run-now and parser routes to `router`.
