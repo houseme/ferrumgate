@@ -171,7 +171,7 @@ impl LocalDownloads {
             .read_to_end(&mut data)
             .map_err(|_| ManagerError::Io("backup preflight failed".into()))?;
         ensure_running()?;
-        let zip = restore::preflight_zip(data, password)?;
+        let zip = restore::preflight_zip(data.into(), password)?;
         ensure_running()?;
         let owner = self.config_dir.metadata().map_err(io_error)?.uid();
         let mut result = RestorePreflight::default();

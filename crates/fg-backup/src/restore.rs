@@ -102,14 +102,23 @@ pub struct RestoreChanges {
     pub preserved: Vec<String>,
 }
 
+/// Summary for a supplied archive without comparing the live configuration.
+#[cfg(unix)]
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadedRestorePreflight {
+    pub entry_count: usize,
+    pub has_account: bool,
+}
+
 #[cfg(unix)]
 pub(crate) fn preflight_zip(
-    raw_bytes: Vec<u8>,
+    raw_bytes: axum::body::Bytes,
     password: Option<&str>,
-) -> Result<Vec<u8>, RestoreError> {
+) -> Result<axum::body::Bytes, RestoreError> {
     check_payload_size(&raw_bytes)?;
     match password {
-        Some(password) => Ok(crypto::decrypt_for_preflight(&raw_bytes, password)?),
+        Some(password) => Ok(crypto::decrypt_for_preflight(&raw_bytes, password)?.into()),
         None if crypto::is_encrypted(&raw_bytes) => Err(RestoreError::PasswordRequired),
         None => Ok(raw_bytes),
     }

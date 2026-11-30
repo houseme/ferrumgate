@@ -15,7 +15,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader, Lines},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     net::TcpStream,
     process::{Child, ChildStderr, Command},
     time::timeout,
@@ -23,6 +23,7 @@ use tokio::{
 
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const EXPORT_PATH: &str = "/api/system/backup";
+const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 const SETTINGS_PATH: &str = "/api/backup/settings";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-archive-password";
@@ -506,10 +507,17 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             doc["paths"]["/api/backup/local/{name}/preflight"]["post"]["x-token-allowed"],
             false
         );
+        let uploaded_preflight = &doc["paths"][UPLOAD_PREFLIGHT_PATH]["post"];
+        assert_eq!(uploaded_preflight["x-token-allowed"], false);
+        assert_eq!(
+            uploaded_preflight["x-upload-max-bytes"],
+            fg_backup::model::limits::MAX_UPLOAD_BYTES as u64
+        );
         for path in [
             "/api/backup/secrets",
             "/api/backup/download/{name}",
             "/api/backup/restore",
+            "/api/system/restore",
         ] {
             assert!(doc["paths"][path].is_null(), "sensitive route {path}");
         }
@@ -638,6 +646,70 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 );
             }
         }
+
+        let plain = Bytes::from(std::fs::read(&archive)?);
+        for (token, cookie, bytes, expected) in [
+            (None, None, plain.clone(), StatusCode::UNAUTHORIZED),
+            (
+                Some(writer.as_str()),
+                None,
+                plain.clone(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                None,
+                Some(viewer_cookie.as_str()),
+                plain.clone(),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                None,
+                Some(admin_cookie.as_str()),
+                Bytes::from_static(b"fixture-invalid-upload"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                None,
+                Some(admin_cookie.as_str()),
+                Bytes::copy_from_slice(&encrypted),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (None, Some(admin_cookie.as_str()), plain, StatusCode::OK),
+        ] {
+            let mut builder = Request::builder()
+                .method(Method::POST)
+                .uri(UPLOAD_PREFLIGHT_PATH)
+                .header(header::HOST, address.to_string())
+                .header(header::CONTENT_TYPE, "application/zip");
+            if let Some(token) = token {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            if let Some(cookie) = cookie {
+                builder = builder.header(header::COOKIE, cookie);
+            }
+            let (parts, response) = send_once(address, builder.body(Full::new(bytes))?).await?;
+            assert_eq!(parts.status, expected);
+            assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+            assert!(!std::str::from_utf8(&response)?.contains("fixture-"));
+            if expected == StatusCode::OK {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&response)?,
+                    json!({"entryCount": contents.entries.len(), "hasAccount": true})
+                );
+            }
+        }
+        let mut oversized = TcpStream::connect(address).await?;
+        oversized
+            .write_all(format!(
+                "POST {UPLOAD_PREFLIGHT_PATH} HTTP/1.1\r\nHost: {address}\r\nCookie: {admin_cookie}\r\nContent-Length: {}\r\n\r\n",
+                fg_backup::model::limits::MAX_UPLOAD_BYTES + 1,
+            ).as_bytes())
+            .await?;
+        let mut status_line = String::new();
+        BufReader::new(oversized)
+            .read_line(&mut status_line)
+            .await?;
+        assert!(status_line.starts_with("HTTP/1.1 413 "), "{status_line}");
         assert_eq!(store.load_raw("backup")?, settings_before);
         assert_eq!(store.load_raw("fixture")?, fixture_before);
         assert_eq!(store.versions("backup")?.len(), 1);

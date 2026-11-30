@@ -66,6 +66,7 @@ pub enum ManagerError {
     StorageUnavailable(String),
     Io(String),
     Restore(RestoreError),
+    UploadTimedOut,
 }
 
 impl fmt::Display for ManagerError {
@@ -86,6 +87,7 @@ impl fmt::Display for ManagerError {
             Self::StorageUnavailable(msg) => write!(f, "{msg}"),
             Self::Io(msg) => write!(f, "{msg}"),
             Self::Restore(err) => write!(f, "{err}"),
+            Self::UploadTimedOut => f.write_str("backup preflight upload timed out"),
         }
     }
 }
@@ -112,6 +114,8 @@ pub struct BackupManager {
     pub(crate) downloads: crate::download::LocalDownloads,
     #[cfg(unix)]
     export_slot: Arc<Semaphore>,
+    #[cfg(unix)]
+    upload_preflight_slot: Arc<Semaphore>,
     settings: Arc<ArcSwap<Settings>>,
     storage: Option<Arc<StorageManager>>,
     events: Option<EventBus>,
@@ -203,6 +207,8 @@ impl BackupManager {
             downloads: crate::download::LocalDownloads::open(store.dir())?,
             #[cfg(unix)]
             export_slot: Arc::new(Semaphore::new(1)),
+            #[cfg(unix)]
+            upload_preflight_slot: Arc::new(Semaphore::new(1)),
             store,
             settings: Arc::new(ArcSwap::from_pointee(settings)),
             storage: deps.storage,
@@ -757,6 +763,60 @@ impl BackupManager {
         name: String,
     ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
         self.check_local_archive(name, None).await
+    }
+
+    /// Reads and checks one administrator's plain backup upload without staging it.
+    /// The input slot covers both upload and validation, even if the client disconnects
+    /// while the blocking validator is running.
+    #[cfg(unix)]
+    pub async fn uploaded_restore_preflight(
+        &self,
+        body: axum::body::Body,
+    ) -> std::result::Result<restore::UploadedRestorePreflight, ManagerError> {
+        let permit = self
+            .upload_preflight_slot
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ManagerError::Conflict("a backup preflight upload is in progress".into())
+            })?;
+        let bytes = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                return Err(ManagerError::Conflict("backup runtime is draining".into()));
+            }
+            result = tokio::time::timeout(
+                Duration::from_secs(120),
+                axum::body::to_bytes(body, limits::MAX_UPLOAD_BYTES),
+            ) => result.map_err(|_| ManagerError::UploadTimedOut)?
+                .map_err(|_| ManagerError::BadRequest("could not read backup upload".into()))?,
+        };
+        let lock = self
+            .run_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
+        let cancel = self.cancel.child_token();
+        let _cancel = cancel.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _lock = lock;
+            let zip = restore::preflight_zip(bytes, None)?;
+            let mut result = restore::UploadedRestorePreflight::default();
+            archive::visit_validated_entries(&zip, |entry| {
+                if cancel.is_cancelled() {
+                    return Err(ManagerError::Conflict(
+                        "backup preflight was canceled".into(),
+                    ));
+                }
+                result.entry_count += 1;
+                result.has_account |= entry.name == "account.json";
+                Ok(())
+            })?;
+            Ok(result)
+        })
+        .await
+        .map_err(|_| ManagerError::Io("backup preflight failed".into()))?
     }
 
     /// Checks a local encrypted archive using the supplied password without applying it.

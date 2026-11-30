@@ -434,6 +434,10 @@ fn manager_error_response(err: ManagerError) -> Response {
         }
         ManagerError::Io(msg) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &msg),
         ManagerError::Restore(restore_err) => restore_error_response(restore_err),
+        ManagerError::UploadTimedOut => error_response(
+            StatusCode::REQUEST_TIMEOUT,
+            "backup preflight upload timed out",
+        ),
     }
 }
 
@@ -454,6 +458,42 @@ fn restore_error_response(err: RestoreError) -> Response {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_upload_uses_one_slot_without_locking_backup_operations() -> anyhow::Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let manager = BackupManager::load(store, crate::Deps::default())?;
+        {
+            let (reader, _writer) = tokio::io::duplex(64);
+            let upload = manager.uploaded_restore_preflight(Body::from_stream(
+                tokio_util::io::ReaderStream::new(reader),
+            ));
+            tokio::pin!(upload);
+            tokio::select! {
+                biased;
+                result = &mut upload => panic!("stalled upload completed: {result:?}"),
+                () = std::future::ready(()) => {},
+            }
+            assert!(matches!(
+                manager.uploaded_restore_preflight(Body::empty()).await,
+                Err(ManagerError::Conflict(_))
+            ));
+            assert!(
+                manager
+                    .local_retention_preview()
+                    .await?
+                    .candidates
+                    .is_empty()
+            );
+        }
+        assert!(matches!(
+            manager.uploaded_restore_preflight(Body::empty()).await,
+            Err(ManagerError::Restore(_))
+        ));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn current_export_body_uses_its_own_slot_without_blocking_drain() -> anyhow::Result<()> {

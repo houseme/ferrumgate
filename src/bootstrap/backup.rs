@@ -17,6 +17,9 @@ const SETTINGS_PATH: &str = "/api/backup/settings";
 const PREFLIGHT_PATH: &str = "/api/backup/local/{name}/preflight";
 
 #[cfg(unix)]
+const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
+
+#[cfg(unix)]
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 
 #[cfg(unix)]
@@ -91,6 +94,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             );
         let preflight = manager.clone();
         let encrypted_preflight = manager.clone();
+        let upload_preflight = manager.clone();
         let router = router
             .route(
                 Method::GET,
@@ -113,6 +117,19 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                       ApiJson(body): ApiJson<EncryptedPreflight>| async move {
                     encrypted_preflight
                         .local_encrypted_restore_preflight(name, body.password)
+                        .await
+                        .map(Json)
+                        .map_err(preflight_error)
+                },
+            )
+            .upload_route(
+                Method::POST,
+                UPLOAD_PREFLIGHT_PATH,
+                "Check a plain backup upload without restoring it",
+                fg_backup::model::limits::MAX_UPLOAD_BYTES as u64,
+                move |body: axum::body::Body| async move {
+                    upload_preflight
+                        .uploaded_restore_preflight(body)
                         .await
                         .map(Json)
                         .map_err(preflight_error)
@@ -232,6 +249,7 @@ fn preflight_error(error: ManagerError) -> ApiError {
         ManagerError::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid backup archive request"),
         ManagerError::NotFound(_) => (StatusCode::NOT_FOUND, "backup not found"),
         ManagerError::Forbidden(_) => (StatusCode::FORBIDDEN, "backup not accessible"),
+        ManagerError::UploadTimedOut => (StatusCode::REQUEST_TIMEOUT, "backup upload timed out"),
         ManagerError::Restore(RestoreError::PayloadTooLarge { .. }) => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "backup exceeds preflight size limit",
