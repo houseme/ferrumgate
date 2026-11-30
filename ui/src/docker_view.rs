@@ -1,0 +1,353 @@
+use leptos::prelude::*;
+use serde::Deserialize;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api::{self, Error},
+    list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
+};
+
+const CONTAINERS_PATH: &str = "api/docker/containers";
+
+#[derive(Deserialize)]
+struct Container {
+    id: String,
+    names: Vec<String>,
+    image: String,
+    state: String,
+}
+
+impl Container {
+    fn label(&self) -> &str {
+        self.names
+            .first()
+            .map(|name| name.trim_start_matches('/'))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.id.get(..12).unwrap_or("未命名容器"))
+    }
+
+    fn state_label(&self) -> &'static str {
+        match self.state.as_str() {
+            "created" => "已创建",
+            "restarting" => "重启中",
+            "running" => "运行中",
+            "removing" => "移除中",
+            "paused" => "已暂停",
+            "exited" => "已退出",
+            "dead" => "已停止",
+            _ => "未知",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stats {
+    cpu_percent: f64,
+    mem_usage: u64,
+    mem_limit: u64,
+    mem_percent: f64,
+    net_rx_bytes: u64,
+    net_tx_bytes: u64,
+    blk_read_bytes: u64,
+    blk_write_bytes: u64,
+    pids: u64,
+}
+
+enum Load<T> {
+    Pending,
+    Ready(T),
+    Failed(&'static str),
+}
+
+struct Selection {
+    name: String,
+    path: String,
+    snapshot: Load<Stats>,
+}
+
+fn stats_path(id: &str) -> Option<String> {
+    ((12..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| format!("{CONTAINERS_PATH}/{id}/stats"))
+}
+
+fn notice(error: Error, not_found: &'static str) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403) => "Docker 模块未启用，或当前会话无读取权限。",
+        Error::Http(404) => not_found,
+        Error::Http(502) => "本地 Docker 服务不可用。",
+        Error::Http(503) => "Docker 读取繁忙，请稍后重试。",
+        Error::Http(504) => "Docker 读取超时。",
+        _ => error.notice(),
+    }
+}
+
+fn load_containers(state: RwSignal<Load<Vec<Container>>>, busy: RwSignal<bool>) {
+    busy.set(true);
+    state.set(Load::Pending);
+    spawn_local(async move {
+        let result = match api::get(CONTAINERS_PATH).await {
+            Ok(rows) => Load::Ready(rows),
+            Err(error) => Load::Failed(notice(error, "此实例未提供 Docker 清单接口。")),
+        };
+        let _ = state.try_set(result);
+        let _ = busy.try_set(false);
+    });
+}
+
+fn load_stats(
+    selected: RwSignal<Option<Selection>>,
+    busy: RwSignal<bool>,
+    name: String,
+    path: String,
+) {
+    busy.set(true);
+    selected.set(Some(Selection {
+        name: name.clone(),
+        path: path.clone(),
+        snapshot: Load::Pending,
+    }));
+    spawn_local(async move {
+        let snapshot = match api::get(&path).await {
+            Ok(stats) => Load::Ready(stats),
+            Err(error) => Load::Failed(notice(error, "容器或统计接口不存在。")),
+        };
+        let _ = selected.try_set(Some(Selection {
+            name,
+            path,
+            snapshot,
+        }));
+        let _ = busy.try_set(false);
+    });
+}
+
+#[component]
+pub fn DockerView() -> impl IntoView {
+    let containers = RwSignal::new(Load::<Vec<Container>>::Pending);
+    let selected = RwSignal::new(None::<Selection>);
+    let busy = RwSignal::new(false);
+    let query = RwSignal::new(String::new());
+    let requested_page = RwSignal::new(1_usize);
+    let matching = Memo::new(move |_| {
+        let query = query.get();
+        containers.with(|load| {
+            let Load::Ready(rows) = load else {
+                return Vec::new();
+            };
+            let indexed = rows.iter().enumerate().collect::<Vec<_>>();
+            filter_sorted(
+                &indexed,
+                &query,
+                |(_, row)| {
+                    [
+                        row.label(),
+                        &row.id,
+                        &row.image,
+                        &row.state,
+                        row.state_label(),
+                    ]
+                },
+                |(_, left), (_, right)| {
+                    left.label().cmp(right.label()).then(left.id.cmp(&right.id))
+                },
+            )
+            .into_iter()
+            .map(|(index, _)| *index)
+            .collect::<Vec<_>>()
+        })
+    });
+    load_containers(containers, busy);
+
+    view! {
+        <section class="overview configuration-view">
+            <div class="overview-heading">
+                <h1>"Docker"</h1>
+                <button type="button" class="quiet" disabled=move || busy.get()
+                    on:click=move |_| {
+                        if !busy.get_untracked() {
+                            selected.set(None);
+                            load_containers(containers, busy);
+                        }
+                    }>"刷新容器"</button>
+            </div>
+            <section class="module-panel configuration-panel">
+                <h2>"容器"</h2>
+                <div class="list-toolbar">
+                    <label for="docker-container-filter">"筛选容器"</label>
+                    <input id="docker-container-filter" type="search" maxlength="128"
+                        on:input=move |event| {
+                            query.set(event_target_value(&event));
+                            requested_page.set(1);
+                        }/>
+                </div>
+                {move || matching.with(|matching| containers.with(|result| match result {
+                    Load::Pending => view! { <p class="list-empty" role="status">"正在读取容器…"</p> }.into_any(),
+                    Load::Failed(reason) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
+                    Load::Ready(rows) => container_table(rows, matching, requested_page, selected, busy),
+                }))}
+            </section>
+            {move || selected.with(|selection| {
+                selection.as_ref().map(|selection| {
+                    let name = selection.name.clone();
+                    let path = selection.path.clone();
+                    let snapshot = match &selection.snapshot {
+                        Load::Pending => view! { <p role="status">"正在读取统计…"</p> }.into_any(),
+                        Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
+                        Load::Ready(stats) => stats_view(stats).into_any(),
+                    };
+                    let refresh_name = name.clone();
+                    view! {
+                        <section class="module-panel configuration-panel">
+                            <h2>"容器统计 · "{name}</h2>
+                            <div class="perf-card-body">
+                                <button type="button" class="quiet" disabled=move || busy.get()
+                                    on:click=move |_| {
+                                        if !busy.get_untracked() {
+                                            load_stats(selected, busy, refresh_name.clone(), path.clone());
+                                        }
+                                    }>"刷新统计"</button>
+                                {snapshot}
+                            </div>
+                        </section>
+                    }
+                })
+            })}
+        </section>
+    }
+}
+
+fn container_table(
+    rows: &[Container],
+    filtered: &[usize],
+    requested: RwSignal<usize>,
+    selected: RwSignal<Option<Selection>>,
+    busy: RwSignal<bool>,
+) -> AnyView {
+    if rows.is_empty() {
+        return view! { <p class="list-empty" role="status">"暂无容器。"</p> }.into_any();
+    }
+    if filtered.is_empty() {
+        return view! { <p class="list-empty" role="status">"没有匹配的容器。"</p> }.into_any();
+    }
+    let page = paginate(filtered, requested.get(), DEFAULT_PAGE_SIZE);
+    let current = page.number;
+    let count = page.count;
+    let rendered = page
+        .rows
+        .iter()
+        .map(|&index| &rows[index])
+        .map(|item| {
+            let name = item.label().chars().take(255).collect::<String>();
+            let selected_name = name.clone();
+            let image = item.image.chars().take(255).collect::<String>();
+            let state = item.state_label();
+            let path = stats_path(&item.id);
+            let valid = path.is_some();
+            let action_label = format!("读取统计 · {name}");
+            view! {
+                <tr>
+                    <th scope="row">{name}</th><td>{image}</td><td>{state}</td>
+                    <td>
+                        <button type="button" class="quiet" aria-label=action_label
+                            disabled=move || !valid || busy.get()
+                            on:click=move |_| {
+                                if !busy.get_untracked() && let Some(path) = &path {
+                                    load_stats(selected, busy, selected_name.clone(), path.clone());
+                                }
+                            }>"读取统计"</button>
+                    </td>
+                </tr>
+            }
+        })
+        .collect_view();
+    let summary = format!("第 {current} / {count} 页，共 {} 项", filtered.len());
+    view! {
+        <div class="table-scroll configuration-panel">
+            <table>
+                <thead><tr><th scope="col">"容器名称"</th><th scope="col">"镜像"</th>
+                    <th scope="col">"状态"</th><th scope="col">"统计"</th></tr></thead>
+                <tbody>{rendered}</tbody>
+            </table>
+        </div>
+        <div class="list-pagination" aria-label="容器分页">
+            <span role="status">{summary}</span>
+            <button type="button" class="quiet" disabled={current <= 1}
+                on:click=move |_| requested.set(current.saturating_sub(1))>"上一页"</button>
+            <button type="button" class="quiet" disabled={current >= count}
+                on:click=move |_| requested.set(current.saturating_add(1))>"下一页"</button>
+        </div>
+    }
+    .into_any()
+}
+
+fn bytes_label(bytes: u64) -> String {
+    let unit = [
+        (1_u64 << 40, "TiB"),
+        (1 << 30, "GiB"),
+        (1 << 20, "MiB"),
+        (1 << 10, "KiB"),
+    ];
+    unit.into_iter()
+        .find(|(scale, _)| bytes >= *scale)
+        .map_or_else(
+            || format!("{bytes} B"),
+            |(scale, unit)| format!("{:.1} {unit}", bytes as f64 / scale as f64),
+        )
+}
+
+fn stats_view(stats: &Stats) -> impl IntoView + use<> {
+    let memory = if stats.mem_limit == 0 {
+        bytes_label(stats.mem_usage)
+    } else {
+        format!(
+            "{} / {} ({:.1}%)",
+            bytes_label(stats.mem_usage),
+            bytes_label(stats.mem_limit),
+            stats.mem_percent
+        )
+    };
+    let network = format!(
+        "接收 {} / 发送 {}",
+        bytes_label(stats.net_rx_bytes),
+        bytes_label(stats.net_tx_bytes)
+    );
+    let io = format!(
+        "读取 {} / 写入 {}",
+        bytes_label(stats.blk_read_bytes),
+        bytes_label(stats.blk_write_bytes)
+    );
+    view! {
+        <dl class="perf-readings">
+            <div><dt>"CPU"</dt><dd>{format!("{:.1}%", stats.cpu_percent)}</dd></div>
+            <div><dt>"内存"</dt><dd>{memory}</dd></div>
+            <div><dt>"网络"</dt><dd>{network}</dd></div>
+            <div><dt>"块 I/O"</dt><dd>{io}</dd></div>
+            <div><dt>"进程数"</dt><dd>{stats.pids}</dd></div>
+        </dl>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stats_requests_only_use_hexadecimal_container_ids() {
+        assert_eq!(
+            stats_path("0123456789ab").as_deref(),
+            Some("api/docker/containers/0123456789ab/stats")
+        );
+        assert!(stats_path(&"F".repeat(64)).is_some());
+        for bad in [
+            "",
+            "0123456789a",
+            "0123456789a/extra",
+            "0123456789a%2f",
+            "0123456789ag",
+        ] {
+            assert!(stats_path(bad).is_none());
+        }
+        assert!(stats_path(&"0".repeat(65)).is_none());
+    }
+}

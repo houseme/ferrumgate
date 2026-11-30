@@ -1,4 +1,5 @@
 mod api;
+mod docker_view;
 mod list;
 mod perf_view;
 mod system_view;
@@ -16,17 +17,25 @@ enum Route {
     Overview,
     Web,
     Performance,
+    Docker,
     System,
 }
 
 impl Route {
-    const ALL: [Self; 4] = [Self::Overview, Self::Web, Self::Performance, Self::System];
+    const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Web,
+        Self::Performance,
+        Self::Docker,
+        Self::System,
+    ];
 
     fn path(self) -> &'static str {
         match self {
             Self::Overview => "#/overview",
             Self::Web => "#/web",
             Self::Performance => "#/performance",
+            Self::Docker => "#/docker",
             Self::System => "#/system",
         }
     }
@@ -36,6 +45,7 @@ impl Route {
             Self::Overview => "总览",
             Self::Web => "Web 服务",
             Self::Performance => "站点性能",
+            Self::Docker => "Docker",
             Self::System => "系统",
         }
     }
@@ -389,6 +399,7 @@ fn Workspace(app: AppState, status: Status) -> impl IntoView {
             Route::Overview => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Web => view! { <web_view::WebView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
+            Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::System => view! { <system_view::SystemView/> }.into_any(),
         }}
     }
