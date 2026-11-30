@@ -186,6 +186,49 @@ tbody th { font-family: ui-monospace, monospace; font-size: .92rem; overflow-wra
 
 .module-status.enabled { background: var(--enabled-bg); color: var(--enabled-text); }
 
+.workspace-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .45rem;
+    margin: 0 0 1.25rem;
+    padding-bottom: .6rem;
+    border-bottom: 1px solid var(--line);
+}
+
+.workspace-nav a {
+    color: inherit;
+    text-decoration: none;
+    padding: .45rem .65rem;
+    border-radius: .35rem;
+}
+
+.workspace-nav a[aria-current="page"] {
+    background: var(--enabled-bg);
+    color: var(--enabled-text);
+    font-weight: 680;
+}
+
+.workspace-nav a:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+}
+
+.list-toolbar, .configuration-toolbar, .list-pagination {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: .55rem;
+    padding: .65rem 1.2rem;
+}
+
+.list-toolbar input, .configuration-toolbar input { width: min(18rem, 100%); margin: 0; }
+.list-pagination { border-top: 1px solid var(--line); }
+.list-pagination span { margin-right: auto; color: var(--muted); }
+.list-empty, .configuration-message { padding: 0 1.2rem 1rem; color: var(--muted); }
+.table-scroll, .configuration-table { overflow-x: auto; }
+.configuration-panel { margin-top: 1rem; }
+.configuration-panel td { overflow-wrap: anywhere; }
+
 @media (max-width: 550px) {
     .metrics { grid-template-columns: 1fr; }
     .metrics > div { padding: .75rem; }

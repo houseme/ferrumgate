@@ -49,7 +49,7 @@ pub struct Status {
     pub modules: Vec<Module>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 pub struct Module {
     pub id: String,
     pub group: String,
@@ -123,11 +123,15 @@ impl Error {
 }
 
 pub async fn session() -> Result<Session, Error> {
-    json(&checked("GET", "api/session", None).await?).await
+    get("api/session").await
 }
 
 pub async fn status() -> Result<Status, Error> {
-    json(&checked("GET", "api/status", None).await?).await
+    get("api/status").await
+}
+
+pub(crate) async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Error> {
+    json(&checked("GET", path, None).await?).await
 }
 
 pub async fn log_in(credentials: &Credentials<'_>) -> Result<(), Error> {
