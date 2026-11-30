@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
@@ -9,6 +9,7 @@ use crate::{
 
 const CONTAINERS_PATH: &str = "api/docker/containers";
 const IMAGES_PATH: &str = "api/docker/images";
+const VOLUMES_PATH: &str = "api/docker/volumes";
 const VISIBLE_IMAGE_TAGS: usize = 3;
 
 #[derive(Deserialize)]
@@ -86,6 +87,12 @@ impl Image {
     }
 }
 
+#[derive(Deserialize)]
+struct Volume {
+    name: String,
+    driver: String,
+}
+
 enum Load<T> {
     Pending,
     Ready(T),
@@ -125,6 +132,24 @@ fn load_containers(state: RwSignal<Load<Vec<Container>>>, busy: RwSignal<bool>) 
         };
         let _ = state.try_set(result);
         let _ = busy.try_set(false);
+    });
+}
+
+fn load_inventory<T: DeserializeOwned + Send + Sync + 'static>(
+    state: RwSignal<Option<Load<Vec<T>>>>,
+    path: &'static str,
+    not_found: &'static str,
+) {
+    if state.with_untracked(|result| matches!(result, Some(Load::Pending))) {
+        return;
+    }
+    state.set(Some(Load::Pending));
+    spawn_local(async move {
+        let result = match api::get(path).await {
+            Ok(rows) => Load::Ready(rows),
+            Err(error) => Load::Failed(notice(error, not_found)),
+        };
+        let _ = state.try_set(Some(result));
     });
 }
 
@@ -246,6 +271,7 @@ pub fn DockerView() -> impl IntoView {
                 })
             })}
             <ImageInventory/>
+            <VolumeInventory/>
         </section>
     }
 }
@@ -269,19 +295,9 @@ fn ImageInventory() -> impl IntoView {
             <h2 id="docker-images-heading">"镜像"</h2>
             <div class="list-toolbar">
                 <button type="button" class="quiet" disabled=busy
-                    on:click=move |_| {
-                        if images.with_untracked(|result| matches!(result, Some(Load::Pending))) {
-                            return;
-                        }
-                        images.set(Some(Load::Pending));
-                        spawn_local(async move {
-                            let result = match api::get(IMAGES_PATH).await {
-                                Ok(rows) => Load::Ready(rows),
-                                Err(error) => Load::Failed(notice(error, "此实例未提供镜像清单接口。")),
-                            };
-                            let _ = images.try_set(Some(result));
-                        });
-                    }>{move || if images.with(Option::is_none) { "读取镜像" } else { "刷新镜像" }}</button>
+                    on:click=move |_| load_inventory(images, IMAGES_PATH, "此实例未提供镜像清单接口。")>
+                    {move || if images.with(Option::is_none) { "读取镜像" } else { "刷新镜像" }}
+                </button>
                 <Show when=move || images.with(|result| matches!(result, Some(Load::Ready(_))))>
                     <label for="docker-image-filter">"筛选镜像"</label>
                     <input id="docker-image-filter" type="search" maxlength="128"
@@ -331,9 +347,6 @@ fn image_table(rows: &[Image], filtered: &[usize], requested: RwSignal<usize>) -
         return view! { <p class="list-empty" role="status">"没有匹配的镜像。"</p> }.into_any();
     }
     let page = paginate(filtered, requested.get(), DEFAULT_PAGE_SIZE);
-    let current = page.number;
-    let count = page.count;
-    let summary = format!("第 {current} / {count} 页，共 {} 项", filtered.len());
     let rendered = page
         .rows
         .iter()
@@ -375,13 +388,96 @@ fn image_table(rows: &[Image], filtered: &[usize], requested: RwSignal<usize>) -
                 <tbody>{rendered}</tbody>
             </table>
         </div>
-        <div class="list-pagination" aria-label="镜像分页">
-            <span role="status">{summary}</span>
-            <button type="button" class="quiet" disabled={current <= 1}
-                on:click=move |_| requested.set(current.saturating_sub(1))>"上一页"</button>
-            <button type="button" class="quiet" disabled={current >= count}
-                on:click=move |_| requested.set(current.saturating_add(1))>"下一页"</button>
+        {list_pagination(requested, page.number, page.count, filtered.len(), "镜像分页")}
+    }
+    .into_any()
+}
+
+#[component]
+fn VolumeInventory() -> impl IntoView {
+    let volumes = RwSignal::new(None::<Load<Vec<Volume>>>);
+    let query = RwSignal::new(String::new());
+    let requested_page = RwSignal::new(1_usize);
+    let matching = Memo::new(move |_| {
+        let query = query.get();
+        volumes.with(|result| match result {
+            Some(Load::Ready(rows)) => matching_volumes(rows, &query),
+            _ => Vec::new(),
+        })
+    });
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="docker-volumes-heading">
+            <h2 id="docker-volumes-heading">"卷"</h2>
+            <div class="list-toolbar">
+                <button type="button" class="quiet"
+                    disabled=move || volumes.with(|result| matches!(result, Some(Load::Pending)))
+                    on:click=move |_| load_inventory(volumes, VOLUMES_PATH, "此实例未提供卷清单接口。")>
+                    {move || if volumes.with(Option::is_none) { "读取卷" } else { "刷新卷" }}
+                </button>
+                <Show when=move || volumes.with(|result| matches!(result, Some(Load::Ready(_))))>
+                    <label for="docker-volume-filter">"筛选卷"</label>
+                    <input id="docker-volume-filter" type="search" maxlength="128"
+                        prop:value=move || query.get()
+                        on:input=move |event| {
+                            query.set(event_target_value(&event));
+                            requested_page.set(1);
+                        }/>
+                </Show>
+            </div>
+            {move || matching.with(|filtered| volumes.with(|result| match result {
+                None => ().into_any(),
+                Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取卷…"</p> }.into_any(),
+                Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
+                Some(Load::Ready(rows)) => volume_table(rows, filtered, requested_page),
+            }))}
+        </section>
+    }
+}
+
+fn matching_volumes(volumes: &[Volume], query: &str) -> Vec<usize> {
+    let indexed = volumes.iter().enumerate().collect::<Vec<_>>();
+    filter_sorted(
+        &indexed,
+        query,
+        |(_, row)| [row.name.as_str(), row.driver.as_str()],
+        |(_, left), (_, right)| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.driver.cmp(&right.driver))
+        },
+    )
+    .into_iter()
+    .map(|(index, _)| *index)
+    .collect()
+}
+
+fn volume_table(rows: &[Volume], filtered: &[usize], requested: RwSignal<usize>) -> AnyView {
+    if rows.is_empty() {
+        return view! { <p class="list-empty" role="status">"暂无卷。"</p> }.into_any();
+    }
+    if filtered.is_empty() {
+        return view! { <p class="list-empty" role="status">"没有匹配的卷。"</p> }.into_any();
+    }
+    let page = paginate(filtered, requested.get(), DEFAULT_PAGE_SIZE);
+    let rendered = page
+        .rows
+        .iter()
+        .map(|&index| {
+            let row = &rows[index];
+            let name = row.name.chars().take(255).collect::<String>();
+            let driver = row.driver.chars().take(255).collect::<String>();
+            view! { <tr><th scope="row">{name}</th><td>{driver}</td></tr> }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll configuration-panel">
+            <table>
+                <thead><tr><th scope="col">"卷名称"</th><th scope="col">"驱动"</th></tr></thead>
+                <tbody>{rendered}</tbody>
+            </table>
         </div>
+        {list_pagination(requested, page.number, page.count, filtered.len(), "卷分页")}
     }
     .into_any()
 }
@@ -400,8 +496,6 @@ fn container_table(
         return view! { <p class="list-empty" role="status">"没有匹配的容器。"</p> }.into_any();
     }
     let page = paginate(filtered, requested.get(), DEFAULT_PAGE_SIZE);
-    let current = page.number;
-    let count = page.count;
     let rendered = page
         .rows
         .iter()
@@ -430,7 +524,6 @@ fn container_table(
             }
         })
         .collect_view();
-    let summary = format!("第 {current} / {count} 页，共 {} 项", filtered.len());
     view! {
         <div class="table-scroll configuration-panel">
             <table>
@@ -439,7 +532,21 @@ fn container_table(
                 <tbody>{rendered}</tbody>
             </table>
         </div>
-        <div class="list-pagination" aria-label="容器分页">
+        {list_pagination(requested, page.number, page.count, filtered.len(), "容器分页")}
+    }
+    .into_any()
+}
+
+fn list_pagination(
+    requested: RwSignal<usize>,
+    current: usize,
+    count: usize,
+    total: usize,
+    label: &'static str,
+) -> impl IntoView {
+    let summary = format!("第 {current} / {count} 页，共 {total} 项");
+    view! {
+        <div class="list-pagination" aria-label=label>
             <span role="status">{summary}</span>
             <button type="button" class="quiet" disabled={current <= 1}
                 on:click=move |_| requested.set(current.saturating_sub(1))>"上一页"</button>
@@ -447,7 +554,6 @@ fn container_table(
                 on:click=move |_| requested.set(current.saturating_add(1))>"下一页"</button>
         </div>
     }
-    .into_any()
 }
 
 fn bytes_label(bytes: u64) -> String {
@@ -540,5 +646,21 @@ mod tests {
         assert_eq!(matching_images(&rows, "sha256:c"), [2]);
         assert_eq!(matching_images(&rows, "悬空"), [2]);
         assert!(matching_images(&rows, "hidden").is_empty());
+    }
+
+    #[test]
+    fn volume_inventory_filters_and_orders_only_visible_metadata() {
+        let rows: Vec<Volume> = serde_json::from_str(
+            r#"[
+                {"name":"z-cache","driver":"local","mountpoint":"/private/fixture"},
+                {"name":"archive","driver":"vendor/plugin:1"},
+                {"name":"a-cache","driver":"local"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(matching_volumes(&rows, ""), [2, 1, 0]);
+        assert_eq!(matching_volumes(&rows, " CACHE "), [2, 0]);
+        assert_eq!(matching_volumes(&rows, "vendor/plugin:1"), [1]);
+        assert!(matching_volumes(&rows, "fixture").is_empty());
     }
 }
