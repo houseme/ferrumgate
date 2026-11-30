@@ -691,6 +691,7 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
         ("bytes=2-5", "2345"),
         ("bytes=-2", "89"),
         ("bytes=8-", "89"),
+        ("bytes=8-184467440737095516160", "89"),
     ] {
         let mut req = request(Method::GET, path, "app.test", full(""));
         req.headers_mut().insert("range", range.parse()?);
@@ -706,10 +707,42 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
         assert_eq!(reply.headers()["content-range"], content_range);
         assert_eq!(reply.into_body().collect().await?.to_bytes(), expected);
     }
+    let mut multiple = request(Method::GET, path, "app.test", full(""));
+    multiple
+        .headers_mut()
+        .insert("range", "Bytes=,8-9, ,0-1,184467440737095516160-,".parse()?);
+    let reply = send(&mut client, multiple).await?;
+    assert_eq!(reply.status(), 206);
+    assert!(!reply.headers().contains_key("content-range"));
+    assert_eq!(reply.headers()[LAST_MODIFIED], last_modified);
+    let boundary = reply.headers()[CONTENT_TYPE]
+        .to_str()?
+        .strip_prefix("multipart/byteranges; boundary=")
+        .expect("multipart boundary");
+    let expected = format!(
+        "--{boundary}\r\nContent-Type: text/plain\r\nContent-Range: bytes 8-9/10\r\n\r\n89\r\n--{boundary}\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-1/10\r\n\r\n01\r\n--{boundary}--\r\n"
+    );
+    assert_eq!(reply.headers()[CONTENT_LENGTH], expected.len().to_string());
+    assert_eq!(
+        reply.into_body().collect().await?.to_bytes(),
+        expected.as_bytes()
+    );
+
+    for range in [
+        "bytes=0-3,3-5",
+        "bytes=0-4,5-9",
+        "bytes=0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-7,8-8",
+    ] {
+        let mut req = request(Method::GET, path, "app.test", full(""));
+        req.headers_mut().insert("range", range.parse()?);
+        let reply = send(&mut client, req).await?;
+        assert_eq!(reply.status(), 200);
+        assert_eq!(reply.into_body().collect().await?.to_bytes(), "0123456789");
+    }
     let mut out_of_range = request(Method::GET, path, "app.test", full(""));
     out_of_range
         .headers_mut()
-        .insert("range", "bytes=20-".parse()?);
+        .insert("range", "bytes=20-,30-".parse()?);
     let reply = send(&mut client, out_of_range).await?;
     assert_eq!(reply.status(), 416);
     assert_eq!(reply.headers()["content-range"], "bytes */10");

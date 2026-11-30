@@ -222,6 +222,20 @@ async fn directory_static_gzip_streams_and_preserves_identity_ranges() -> Result
             .to_bytes(),
         &public.as_bytes()[4..=16]
     );
+    let mut ranges = gzip(Method::GET, "/", "static.test");
+    ranges
+        .headers_mut()
+        .insert(header::RANGE, "bytes=4-16,64-127".parse()?);
+    let partial = send(&mut client, ranges).await?;
+    assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+    assert!(!partial.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(partial.headers()[header::VARY], vary);
+    assert!(
+        partial.headers()[header::CONTENT_TYPE]
+            .to_str()?
+            .starts_with("multipart/byteranges;")
+    );
+    assert!(partial.into_body().collect().await?.to_bytes().len() > 77);
 
     for (name, value) in [
         (header::COOKIE, "session=fixture"),

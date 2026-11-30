@@ -1,5 +1,6 @@
 use std::{
     ffi::OsString,
+    fmt,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     pin::Pin,
@@ -17,7 +18,7 @@ use flate2::{Compression, write::GzEncoder};
 use futures_util::{
     TryStreamExt,
     future::Either as StreamEither,
-    stream::{MapOk, Stream},
+    stream::{MapOk, Stream, try_unfold},
 };
 use http_body_util::{Either, Full, StreamBody};
 use hyper::{
@@ -46,6 +47,7 @@ const MAX_GZIP_RESPONSES: u32 = 16;
 static GZIP_WORKERS: Semaphore = Semaphore::const_new(MAX_GZIP_RESPONSES as usize);
 const CHUNK_BYTES: usize = 64 * 1024;
 const GZIP_QUEUE_DEPTH: usize = 2;
+const MAX_BYTE_RANGES: usize = 8;
 
 #[derive(Debug, Default)]
 pub(crate) struct GzipChunks {
@@ -70,8 +72,28 @@ impl Stream for GzipChunks {
     }
 }
 
-type FileChunks =
-    MapOk<StreamEither<ReaderStream<Take<File>>, GzipChunks>, fn(Bytes) -> Frame<Bytes>>;
+pub(crate) struct MultipartChunks(Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send>>);
+
+impl fmt::Debug for MultipartChunks {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MultipartChunks")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Stream for MultipartChunks {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(self: Pin<&mut Self>, ctx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().0.as_mut().poll_next(ctx)
+    }
+}
+
+type FileChunks = MapOk<
+    StreamEither<ReaderStream<Take<File>>, StreamEither<GzipChunks, MultipartChunks>>,
+    fn(Bytes) -> Frame<Bytes>,
+>;
 pub(crate) type LocalBody = Either<Full<Bytes>, StreamBody<FileChunks>>;
 
 #[derive(Deserialize, serde::Serialize)]
@@ -240,17 +262,22 @@ impl StaticFiles {
             return Ok(reply);
         }
         let mut range_header = None;
+        let mut multipart = None;
         let mut offset = 0;
         let mut length = size;
         if method == Method::GET && status == StatusCode::OK && !headers.contains_key(IF_RANGE) {
-            match requested_range(headers, size) {
-                Ok(Some((start, end))) => {
+            match requested_ranges(headers, size) {
+                Ok(ByteRanges::Single(start, end)) => {
                     status = StatusCode::PARTIAL_CONTENT;
                     offset = start;
                     length = end - start + 1;
                     range_header = Some(format!("bytes {start}-{end}/{size}"));
                 }
-                Ok(None) => {}
+                Ok(ByteRanges::Multiple(ranges)) => {
+                    status = StatusCode::PARTIAL_CONTENT;
+                    multipart = Some(ranges);
+                }
+                Ok(ByteRanges::Full) => {}
                 Err(()) => {
                     let mut reply = empty_reply(StatusCode::RANGE_NOT_SATISFIABLE);
                     reply.headers_mut().insert(
@@ -270,12 +297,24 @@ impl StaticFiles {
             None
         };
         let encoded = gzip.is_some() || (accepts_gzip && method == Method::HEAD);
-        let body = if encoded {
+        let mut content_type = None;
+        let body = if let Some(ranges) = multipart {
+            let (chunks, content, total) =
+                multipart_body(File::from_std(file), ranges, &media, size)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            content_type = Some(content);
+            length = total;
+            Either::Right(StreamBody::new(
+                StreamEither::Right(StreamEither::Right(chunks))
+                    .map_ok(Frame::data as fn(Bytes) -> Frame<Bytes>),
+            ))
+        } else if encoded {
             let chunks = gzip.map_or_else(GzipChunks::default, |permit| {
                 gzip_chunks(file, size, permit)
             });
             Either::Right(StreamBody::new(
-                StreamEither::Right(chunks).map_ok(Frame::data as fn(Bytes) -> Frame<Bytes>),
+                StreamEither::Right(StreamEither::Left(chunks))
+                    .map_ok(Frame::data as fn(Bytes) -> Frame<Bytes>),
             ))
         } else if method == Method::HEAD || length == 0 {
             Either::Left(Full::default())
@@ -296,7 +335,9 @@ impl StaticFiles {
         let headers = reply.headers_mut();
         headers.insert(
             CONTENT_TYPE,
-            HeaderValue::from_str(media.as_ref()).expect("valid MIME guess"),
+            content_type.unwrap_or_else(|| {
+                HeaderValue::from_str(media.as_ref()).expect("valid MIME guess")
+            }),
         );
         headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         if let Some((_, value)) = last_modified {
@@ -530,40 +571,161 @@ fn not_modified(
             .is_some_and(|since| modified <= since)
 }
 
-fn requested_range(headers: &HeaderMap, size: u64) -> Result<Option<(u64, u64)>, ()> {
+enum ByteRanges {
+    Full,
+    Single(u64, u64),
+    Multiple(Vec<(u64, u64)>),
+}
+
+fn requested_ranges(headers: &HeaderMap, size: u64) -> Result<ByteRanges, ()> {
     let mut fields = headers.get_all(RANGE).iter();
     let Some(field) = fields.next() else {
-        return Ok(None);
+        return Ok(ByteRanges::Full);
     };
     let text = field.to_str().map_err(|_| ())?;
-    let Some(range) = text.strip_prefix("bytes=") else {
-        return Ok(None);
+    let Some((unit, range)) = text.split_once('=') else {
+        return Ok(ByteRanges::Full);
     };
-    if fields.next().is_some() || range.contains(',') {
-        return Ok(None);
+    if !unit.eq_ignore_ascii_case("bytes") || fields.next().is_some() {
+        return Ok(ByteRanges::Full);
     }
-    let (start, end) = range.trim().split_once('-').ok_or(())?;
-    if size == 0 {
-        return Err(());
+    if !range.contains(',') {
+        return parse_range(range, size)?
+            .map(|(start, end)| ByteRanges::Single(start, end))
+            .ok_or(());
     }
-    let last = size - 1;
-    if start.is_empty() {
-        let suffix: u64 = end.parse().map_err(|_| ())?;
-        if suffix == 0 {
-            return Err(());
+
+    let mut ranges = Vec::new();
+    let mut count = 0;
+    for (index, member) in range.split(',').enumerate() {
+        if index >= MAX_BYTE_RANGES * 2 {
+            return Ok(ByteRanges::Full);
         }
-        return Ok(Some((size.saturating_sub(suffix), last)));
+        let member = member.trim();
+        if member.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_BYTE_RANGES {
+            return Ok(ByteRanges::Full);
+        }
+        let Some((start, end)) = parse_range(member, size)? else {
+            continue;
+        };
+        if ranges
+            .iter()
+            .any(|&(left, right)| start <= right && left <= end)
+        {
+            return Ok(ByteRanges::Full);
+        }
+        ranges.push((start, end));
     }
-    let start: u64 = start.parse().map_err(|_| ())?;
+    match ranges.as_slice() {
+        [] => Err(()),
+        [(start, end)] => Ok(ByteRanges::Single(*start, *end)),
+        _ if ranges
+            .iter()
+            .map(|&(start, end)| end - start + 1)
+            .sum::<u64>()
+            == size =>
+        {
+            Ok(ByteRanges::Full)
+        }
+        _ => Ok(ByteRanges::Multiple(ranges)),
+    }
+}
+
+fn parse_range(range: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let (start, end) = range.trim().split_once('-').ok_or(())?;
+    if start.is_empty() {
+        let suffix = range_number(end)?;
+        return Ok((suffix != 0 && size != 0).then(|| (size.saturating_sub(suffix), size - 1)));
+    }
+    let start = range_number(start)?;
     let end = if end.is_empty() {
-        last
+        u64::MAX
     } else {
-        end.parse::<u64>().map_err(|_| ())?.min(last)
+        range_number(end)?
     };
     if start > end {
         return Err(());
     }
-    Ok(Some((start, end)))
+    Ok((start < size).then(|| (start, end.min(size - 1))))
+}
+
+fn range_number(text: &str) -> Result<u64, ()> {
+    if text.is_empty() {
+        return Err(());
+    }
+    // Values above u64 still compare safely against any possible file size.
+    text.bytes().try_fold(0_u64, |value, digit| {
+        if !digit.is_ascii_digit() {
+            return Err(());
+        }
+        Ok(value
+            .saturating_mul(10)
+            .saturating_add(u64::from(digit - b'0')))
+    })
+}
+
+struct MultipartState {
+    file: File,
+    parts: std::vec::IntoIter<(u64, u64, Bytes)>,
+    remaining: u64,
+    closing: Option<Bytes>,
+}
+
+fn multipart_body(
+    file: File,
+    ranges: Vec<(u64, u64)>,
+    media: &mime::Mime,
+    size: u64,
+) -> io::Result<(MultipartChunks, HeaderValue, u64)> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+    let boundary = format!("{:032x}", u128::from_ne_bytes(random));
+    let content_type = HeaderValue::try_from(format!("multipart/byteranges; boundary={boundary}"))
+        .expect("ASCII multipart boundary");
+    let closing = Bytes::from(format!("\r\n--{boundary}--\r\n"));
+    let mut total = closing.len() as u64;
+    let mut parts = Vec::with_capacity(ranges.len());
+    for (index, (start, end)) in ranges.into_iter().enumerate() {
+        let prefix = if index == 0 { "" } else { "\r\n" };
+        let header = Bytes::from(format!(
+            "{prefix}--{boundary}\r\nContent-Type: {media}\r\nContent-Range: bytes {start}-{end}/{size}\r\n\r\n"
+        ));
+        let length = end - start + 1;
+        total = total
+            .checked_add(length)
+            .and_then(|bytes| bytes.checked_add(header.len() as u64))
+            .ok_or_else(|| io::Error::other("multipart response length overflow"))?;
+        parts.push((start, length, header));
+    }
+    let state = MultipartState {
+        file,
+        parts: parts.into_iter(),
+        remaining: 0,
+        closing: Some(closing),
+    };
+    let chunks = try_unfold(state, |mut state| async move {
+        if state.remaining != 0 {
+            let limit = state.remaining.min(CHUNK_BYTES as u64);
+            let mut chunk = Vec::with_capacity(limit as usize);
+            let read = (&mut state.file).take(limit).read_buf(&mut chunk).await?;
+            if read == 0 {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+            }
+            state.remaining -= read as u64;
+            return Ok(Some((Bytes::from(chunk), state)));
+        }
+        if let Some((start, length, header)) = state.parts.next() {
+            state.file.seek(io::SeekFrom::Start(start)).await?;
+            state.remaining = length;
+            return Ok(Some((header, state)));
+        }
+        Ok(state.closing.take().map(|closing| (closing, state)))
+    });
+    Ok((MultipartChunks(Box::pin(chunks)), content_type, total))
 }
 
 #[cfg(test)]
