@@ -106,17 +106,25 @@ struct AppState {
     notice: RwSignal<Option<&'static str>>,
     totp: RwSignal<bool>,
     route: RwSignal<Route>,
+    module_query: RwSignal<String>,
+    module_page: RwSignal<usize>,
 }
 
 impl AppState {
     fn transition(self, screen: Screen) {
         let previous = self.route.get_untracked();
         let page = screen.allowed_page(previous);
-        if page != previous {
-            self.route.set(page);
-        }
         replace_hash(screen.route(page));
-        self.screen.set(screen);
+        batch(move || {
+            if page != previous {
+                self.route.set(page);
+            }
+            if matches!(screen, Screen::SignIn | Screen::ChangePassword(_)) {
+                self.module_query.set(String::new());
+                self.module_page.set(1);
+            }
+            self.screen.set(screen);
+        });
     }
 
     fn location_changed(self) {
@@ -218,6 +226,8 @@ fn App() -> impl IntoView {
         notice: RwSignal::new(None),
         totp: RwSignal::new(false),
         route: RwSignal::new(Route::parse(&location_hash()).unwrap_or_default()),
+        module_query: RwSignal::new(String::new()),
+        module_page: RwSignal::new(1),
     };
     window_event_listener(leptos::ev::hashchange, move |_| app.location_changed());
     app.refresh();
@@ -463,16 +473,18 @@ fn Overview(app: AppState, status: Status) -> impl IntoView {
                 <div><dt>"服务版本"</dt><dd>{status.version}</dd></div>
             </dl>
             <p class="platform"><span>{platform}</span><span>{status.timezone}</span></p>
-            <ModuleList modules=status.modules/>
+            <ModuleList modules=status.modules query=app.module_query page=app.module_page/>
         </section>
     }
 }
 
 #[component]
-fn ModuleList(modules: Vec<api::Module>) -> impl IntoView {
+fn ModuleList(
+    modules: Vec<api::Module>,
+    query: RwSignal<String>,
+    page: RwSignal<usize>,
+) -> impl IntoView {
     const MODULE_PAGE_SIZE: usize = 10;
-    let query = RwSignal::new(String::new());
-    let page = RwSignal::new(1_usize);
     let filtered = Memo::new(move |_| {
         list::filter_sorted(
             &modules,
@@ -484,15 +496,26 @@ fn ModuleList(modules: Vec<api::Module>) -> impl IntoView {
         .cloned()
         .collect::<Vec<_>>()
     });
+    Effect::new(move |_| {
+        let requested = page.get_untracked();
+        let clamped =
+            filtered.with(|rows| list::paginate(rows, requested, MODULE_PAGE_SIZE).number);
+        if clamped != requested {
+            page.set(clamped);
+        }
+    });
     view! {
         <section class="module-panel">
             <h2>"模块状态"</h2>
             <div class="list-toolbar">
                 <label for="module-filter">"筛选模块"</label>
                 <input id="module-filter" type="search" maxlength="128"
+                    prop:value=move || query.get()
                     on:input=move |event| {
-                        query.set(event_target_value(&event));
-                        page.set(1);
+                        batch(move || {
+                            query.set(event_target_value(&event));
+                            page.set(1);
+                        });
                     }/>
             </div>
             {move || filtered.with(|rows| {
