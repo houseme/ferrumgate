@@ -267,7 +267,7 @@ struct RestorePreflight {
     changes: RestoreChanges,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RestoreChanges {
     added: Vec<String>,
     replaced: Vec<String>,
@@ -275,20 +275,59 @@ struct RestoreChanges {
     preserved: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreflightChange {
+    Added,
+    Replaced,
+    Unchanged,
+    Preserved,
+}
+
+impl PreflightChange {
+    const ALL: [Self; 4] = [
+        Self::Added,
+        Self::Replaced,
+        Self::Unchanged,
+        Self::Preserved,
+    ];
+
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Added => "added",
+            Self::Replaced => "replaced",
+            Self::Unchanged => "unchanged",
+            Self::Preserved => "preserved",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Added => "新增",
+            Self::Replaced => "替换",
+            Self::Unchanged => "相同",
+            Self::Preserved => "保留账户",
+        }
+    }
+}
+
 impl RestoreChanges {
-    fn groups(&self) -> [(&'static str, &[String]); 4] {
+    fn groups(&self) -> [(PreflightChange, &[String]); 4] {
         [
-            ("新增", &self.added),
-            ("替换", &self.replaced),
-            ("相同", &self.unchanged),
-            ("保留账户", &self.preserved),
+            (PreflightChange::Added, &self.added),
+            (PreflightChange::Replaced, &self.replaced),
+            (PreflightChange::Unchanged, &self.unchanged),
+            (PreflightChange::Preserved, &self.preserved),
         ]
     }
 
-    fn entries(&self) -> impl Iterator<Item = (&'static str, &str)> {
+    fn entries(
+        &self,
+        selected: Option<PreflightChange>,
+    ) -> impl Iterator<Item = (PreflightChange, &str)> {
         self.groups()
             .into_iter()
-            .flat_map(|(label, names)| names.iter().map(move |name| (label, name.as_str())))
+            .filter(move |(change, _)| selected.is_none_or(|selected| selected == *change))
+            .flat_map(|(change, names)| names.iter().map(move |name| (change, name.as_str())))
     }
 }
 
@@ -304,7 +343,7 @@ impl RestorePreflight {
                 != self.entry_count
             || !self
                 .changes
-                .entries()
+                .entries(None)
                 .all(|(_, name)| safe_configuration_name(name))
         {
             return Err(Error::BadResponse);
@@ -1086,28 +1125,24 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
                 .changes
                 .groups()
                 .into_iter()
-                .map(|(label, entries)| {
+                .map(|(change, entries)| {
                     let count = entries.len();
                     view! {
                         <div>
-                            <dt>{label}</dt>
+                            <dt>{change.label()}</dt>
                             <dd>{count}" 项"</dd>
                         </div>
                     }
                 })
                 .collect_view();
-            let entries = preview
-                .changes
-                .entries()
-                .map(|(label, name)| (label, name.to_owned()))
-                .collect();
+            let changes = preview.changes.clone();
             view! {
                 <dl class="metrics">
                     <div><dt>"归档配置条目"</dt><dd>{entry_count}</dd></div>
                     <div><dt>"归档含账户配置"</dt><dd>{has_account}</dd></div>
                     {groups}
                 </dl>
-                <PreflightEntries entries/>
+                <PreflightEntries changes/>
             }
             .into_any()
         }
@@ -1122,39 +1157,63 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
 }
 
 #[component]
-fn PreflightEntries(entries: Vec<(&'static str, String)>) -> impl IntoView {
-    let entries = StoredValue::new(entries);
+fn PreflightEntries(changes: RestoreChanges) -> impl IntoView {
+    let changes = StoredValue::new(changes);
+    let category = RwSignal::new(None::<PreflightChange>);
     let page = RwSignal::new(1_usize);
-    move || {
-        entries.with_value(|entries| {
-        let window = paginate(entries, page.get(), DEFAULT_PAGE_SIZE);
-        let current = window.number;
-        let count = window.count;
-        let rows = window
-            .rows
-            .iter()
-            .map(|(label, name)| view! {
-                <tr><th scope="row">{name.clone()}</th><td>{*label}</td></tr>
-            })
-            .collect_view();
-        view! {
-            <div class="configuration-table">
-                <table aria-label="恢复预检配置条目">
-                    <thead><tr><th scope="col">"配置文件"</th><th scope="col">"预检结果"</th></tr></thead>
-                    <tbody>{rows}</tbody>
-                </table>
-            </div>
-            {(count > 1).then(|| view! {
-                <nav class="list-pagination" aria-label="恢复预检条目分页">
-                    <span role="status">{format!("第 {current} / {count} 页")}</span>
-                    <button class="quiet" type="button" disabled=current == 1
-                        on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
-                    <button class="quiet" type="button" disabled=current >= count
-                        on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
-                </nav>
-            })}
-        }
-    })
+    view! {
+        <div class="configuration-toolbar">
+            <label for="backup-preflight-category">"预检分类"</label>
+            <select id="backup-preflight-category"
+                prop:value=move || category.get().map_or("", PreflightChange::tag)
+                on:change=move |event| {
+                    let value = event_target_value(&event);
+                    batch(|| {
+                        category.set(PreflightChange::ALL.into_iter().find(|change| change.tag() == value));
+                        page.set(1);
+                    });
+                }>
+                <option value="">"全部"</option>
+                {PreflightChange::ALL.into_iter().map(|change| view! {
+                    <option value=change.tag()>{change.label()}</option>
+                }).collect_view()}
+            </select>
+        </div>
+        {move || changes.with_value(|changes| {
+            let entries = changes.entries(category.get()).collect::<Vec<_>>();
+            if entries.is_empty() {
+                return view! {
+                    <p class="list-empty" role="status">"此分类暂无配置条目。"</p>
+                }.into_any();
+            }
+            let window = paginate(&entries, page.get(), DEFAULT_PAGE_SIZE);
+            let current = window.number;
+            let count = window.count;
+            let rows = window
+                .rows
+                .iter()
+                .map(|(change, name)| view! {
+                    <tr><th scope="row">{(*name).to_owned()}</th><td>{change.label()}</td></tr>
+                })
+                .collect_view();
+            view! {
+                <div class="configuration-table">
+                    <table aria-label="恢复预检配置条目">
+                        <thead><tr><th scope="col">"配置文件"</th><th scope="col">"预检结果"</th></tr></thead>
+                        <tbody>{rows}</tbody>
+                    </table>
+                </div>
+                {(count > 1).then(|| view! {
+                    <nav class="list-pagination" aria-label="恢复预检条目分页">
+                        <span role="status">{format!("第 {current} / {count} 页")}</span>
+                        <button class="quiet" type="button" disabled=current == 1
+                            on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+                        <button class="quiet" type="button" disabled=current >= count
+                            on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+                    </nav>
+                })}
+            }.into_any()
+        })}
     }
 }
 
@@ -1574,7 +1633,7 @@ mod tests {
     }
 
     #[test]
-    fn preflight_entries_paginate_all_validated_groups_in_order() {
+    fn preflight_entries_filter_and_paginate_validated_groups_in_order() {
         let changes = RestoreChanges {
             added: (0..=DEFAULT_PAGE_SIZE)
                 .map(|index| format!("added-{index:03}.json"))
@@ -1590,20 +1649,27 @@ mod tests {
         }
         .validate()
         .unwrap();
-        let entries = preview.changes.entries().collect::<Vec<_>>();
+        let entries = preview.changes.entries(None).collect::<Vec<_>>();
         let first = paginate(&entries, 1, DEFAULT_PAGE_SIZE);
         assert_eq!(first.count, 2);
         assert_eq!(first.rows.len(), DEFAULT_PAGE_SIZE);
-        assert_eq!(first.rows[0], ("新增", "added-000.json"));
+        assert_eq!(first.rows[0], (PreflightChange::Added, "added-000.json"));
         let second = paginate(&entries, 2, DEFAULT_PAGE_SIZE);
         assert_eq!(
             second.rows,
             [
-                ("新增", "added-050.json"),
-                ("替换", "changed.json"),
-                ("相同", "existing.json"),
-                ("保留账户", "account.json"),
+                (PreflightChange::Added, "added-050.json"),
+                (PreflightChange::Replaced, "changed.json"),
+                (PreflightChange::Unchanged, "existing.json"),
+                (PreflightChange::Preserved, "account.json"),
             ]
         );
+        let replacements = preview
+            .changes
+            .entries(Some(PreflightChange::Replaced))
+            .collect::<Vec<_>>();
+        let filtered = paginate(&replacements, 2, DEFAULT_PAGE_SIZE);
+        assert_eq!(filtered.number, 1);
+        assert_eq!(filtered.rows, [(PreflightChange::Replaced, "changed.json")]);
     }
 }
