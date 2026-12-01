@@ -311,9 +311,57 @@ struct ImageHistoryEntry {
     size: i64,
 }
 
-struct ImageHistory {
+#[derive(Deserialize)]
+struct ImagePlatform {
+    id: String,
+    os: Option<String>,
+    architecture: Option<String>,
+    variant: Option<String>,
+}
+
+impl ImagePlatform {
+    fn validate_identity(self, id: &str) -> Result<Self, Error> {
+        if self.id == id {
+            Ok(self)
+        } else {
+            Err(Error::BadResponse)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageRead {
+    Platform,
+    History,
+}
+
+impl ImageRead {
+    fn action(self, expanded: bool) -> &'static str {
+        match (self, expanded) {
+            (Self::Platform, false) => "读取镜像平台",
+            (Self::Platform, true) => "关闭镜像平台",
+            (Self::History, false) => "读取层历史",
+            (Self::History, true) => "关闭层历史",
+        }
+    }
+
+    fn path(self, id: &str) -> String {
+        match self {
+            Self::Platform => format!("{IMAGES_PATH}/{id}"),
+            Self::History => format!("{IMAGES_PATH}/{id}/history"),
+        }
+    }
+}
+
+enum ImageSnapshot {
+    Platform(ImagePlatform),
+    History(Vec<ImageHistoryEntry>),
+}
+
+struct ImageSelection {
     image_index: usize,
-    entries: Load<Vec<ImageHistoryEntry>>,
+    kind: ImageRead,
+    snapshot: Load<ImageSnapshot>,
 }
 
 #[derive(Clone, Copy)]
@@ -322,7 +370,7 @@ struct ImagePanels {
     read: RwSignal<InventoryRead>,
     tags: RwSignal<Option<usize>>,
     tags_page: RwSignal<usize>,
-    history: RwSignal<Option<ImageHistory>>,
+    selection: RwSignal<Option<ImageSelection>>,
     history_page: RwSignal<usize>,
 }
 
@@ -368,24 +416,19 @@ fn matching_container_id(actual: &str, requested: &str) -> bool {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(requested))
 }
 
-fn image_history_path(id: &str) -> Option<String> {
+fn image_digest(id: &str) -> Option<String> {
     let id = id.strip_prefix("sha256:").unwrap_or(id);
     (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| format!("{IMAGES_PATH}/sha256:{}/history", id.to_ascii_lowercase()))
+        .then(|| format!("sha256:{}", id.to_ascii_lowercase()))
 }
 
-fn image_history_matches_row(
-    read: InventoryRead,
-    rows: &[Image],
-    index: usize,
-    path: &str,
-) -> bool {
+fn image_read_matches_row(read: InventoryRead, rows: &[Image], index: usize, id: &str) -> bool {
     read == InventoryRead::Ready
         && rows
             .get(index)
-            .and_then(|row| image_history_path(&row.id))
+            .and_then(|row| image_digest(&row.id))
             .as_deref()
-            == Some(path)
+            == Some(id)
 }
 
 fn notice(error: Error, not_found: &'static str) -> &'static str {
@@ -526,39 +569,54 @@ fn load_container_selection(
     });
 }
 
-fn load_image_history(
-    history: RwSignal<Option<ImageHistory>>,
+fn load_image_selection(
+    selection: RwSignal<Option<ImageSelection>>,
     busy: RwSignal<bool>,
     images: RwSignal<Option<Vec<Image>>>,
     read: RwSignal<InventoryRead>,
     image_index: usize,
-    path: String,
+    kind: ImageRead,
+    id: String,
 ) {
     busy.set(true);
-    history.set(Some(ImageHistory {
+    selection.set(Some(ImageSelection {
         image_index,
-        entries: Load::Pending,
+        kind,
+        snapshot: Load::Pending,
     }));
     spawn_local(async move {
-        let result = api::get(&path).await;
+        let path = kind.path(&id);
+        let result = match kind {
+            ImageRead::Platform => api::get::<ImagePlatform>(&path)
+                .await
+                .and_then(|platform| platform.validate_identity(&id))
+                .map(ImageSnapshot::Platform),
+            ImageRead::History => api::get(&path).await.map(ImageSnapshot::History),
+        };
         batch(|| {
             // Closing, filtering or refreshing can invalidate this response.
-            let denied = history
+            let denied = selection
                 .try_update(|selection| {
                     let item = selection
                         .as_mut()
-                        .filter(|item| item.image_index == image_index)?;
+                        .filter(|item| item.image_index == image_index && item.kind == kind)?;
                     match result {
                         Err(error @ Error::Http(401 | 403)) => {
                             *selection = None;
                             Some(error)
                         }
                         result => {
-                            item.entries = match result {
-                                Ok(entries) => Load::Ready(entries),
-                                Err(error) => {
-                                    Load::Failed(notice(error, "镜像不存在或此实例未提供层历史。"))
-                                }
+                            item.snapshot = match result {
+                                Ok(snapshot) => Load::Ready(snapshot),
+                                Err(error) => Load::Failed(notice(
+                                    error,
+                                    match kind {
+                                        ImageRead::Platform => {
+                                            "镜像不存在或此实例未提供镜像详情接口。"
+                                        }
+                                        ImageRead::History => "镜像不存在或此实例未提供层历史。",
+                                    },
+                                )),
                             };
                             None
                         }
@@ -712,7 +770,7 @@ fn EngineOverview() -> impl IntoView {
     }
 }
 
-fn engine_version_label(value: &str) -> &str {
+fn docker_metadata_label(value: &str) -> &str {
     let value = value.trim();
     if !value.is_empty()
         && value.len() <= 64
@@ -727,8 +785,8 @@ fn engine_version_label(value: &str) -> &str {
 }
 
 fn engine_summary(snapshot: &EngineSnapshot) -> impl IntoView + use<> {
-    let version = engine_version_label(&snapshot.version.version).to_owned();
-    let api_version = engine_version_label(&snapshot.version.api_version).to_owned();
+    let version = docker_metadata_label(&snapshot.version.version).to_owned();
+    let api_version = docker_metadata_label(&snapshot.version.api_version).to_owned();
     let containers = snapshot.info.containers;
     let images = snapshot.info.images;
     let status = format!(
@@ -755,31 +813,31 @@ fn ImageInventory() -> impl IntoView {
     let read = RwSignal::new(InventoryRead::Idle);
     let disk_usage = RwSignal::new(None::<ImageDiskUsage>);
     let disk_read = RwSignal::new(InventoryRead::Idle);
-    let history = RwSignal::new(None::<ImageHistory>);
-    let history_busy = RwSignal::new(false);
+    let selection = RwSignal::new(None::<ImageSelection>);
+    let selection_busy = RwSignal::new(false);
     let history_page = RwSignal::new(1_usize);
     let panels = ImagePanels {
         images,
         read,
         tags: RwSignal::new(None),
         tags_page: RwSignal::new(1),
-        history,
+        selection,
         history_page,
     };
-    let can_read_history =
-        Memo::new(move |_| read.get() == InventoryRead::Ready && !history_busy.get());
-    let request_history = Callback::new(move |(index, path): (usize, String)| {
-        if history_busy.get_untracked() {
+    let can_read_image =
+        Memo::new(move |_| read.get() == InventoryRead::Ready && !selection_busy.get());
+    let request_image = Callback::new(move |(index, kind, id): (usize, ImageRead, String)| {
+        if selection_busy.get_untracked() {
             return;
         }
         let read_state = read.get_untracked();
         let current = images.with_untracked(|rows| {
             rows.as_ref()
-                .is_some_and(|rows| image_history_matches_row(read_state, rows, index, &path))
+                .is_some_and(|rows| image_read_matches_row(read_state, rows, index, &id))
         });
         if current {
             history_page.set(1);
-            load_image_history(history, history_busy, images, read, index, path);
+            load_image_selection(selection, selection_busy, images, read, index, kind, id);
         }
     });
     let query = RwSignal::new(String::new());
@@ -802,7 +860,7 @@ fn ImageInventory() -> impl IntoView {
             <div class="list-toolbar">
                 <button type="button" class="quiet" disabled=move || read.get() == InventoryRead::Pending
                     on:click=move |_| {
-                        history.set(None);
+                        selection.set(None);
                         panels.tags.set(None);
                         load_inventory(images, read, IMAGES_PATH, IMAGE_LIST_NOT_FOUND);
                     }>
@@ -820,7 +878,7 @@ fn ImageInventory() -> impl IntoView {
                     <input id="docker-image-filter" type="search" maxlength="128"
                         prop:value=move || query.get()
                         on:input=move |event| batch(|| {
-                            history.set(None);
+                            selection.set(None);
                             panels.tags.set(None);
                             query.set(event_target_value(&event));
                             requested_page.set(1);
@@ -838,7 +896,7 @@ fn ImageInventory() -> impl IntoView {
                         };
                         batch(|| {
                             dangling_filter.set(filter);
-                            history.set(None);
+                            selection.set(None);
                             panels.tags.set(None);
                             requested_page.set(1);
                         });
@@ -860,7 +918,7 @@ fn ImageInventory() -> impl IntoView {
                         };
                         batch(|| {
                             sort.set(next);
-                            history.set(None);
+                            selection.set(None);
                             panels.tags.set(None);
                             requested_page.set(1);
                         });
@@ -883,7 +941,7 @@ fn ImageInventory() -> impl IntoView {
             {move || matching.with(|filtered| images.with(|rows| rows.as_ref().map(|rows|
                 image_table(
                     rows, filtered.as_deref().unwrap_or_default(), requested_page,
-                    can_read_history, request_history, panels,
+                    can_read_image, request_image, panels,
                 ),
             )))}
         </section>
@@ -919,8 +977,8 @@ fn image_table(
     rows: &[Image],
     filtered: &[usize],
     requested: RwSignal<usize>,
-    can_read_history: Memo<bool>,
-    request_history: Callback<(usize, String)>,
+    can_read_image: Memo<bool>,
+    request_image: Callback<(usize, ImageRead, String)>,
     panels: ImagePanels,
 ) -> AnyView {
     if rows.is_empty() {
@@ -937,15 +995,30 @@ fn image_table(
             let row = &rows[index];
             let id = row.id.chars().take(128).collect::<String>();
             let tag_identity = id.clone();
-            let history_path = image_history_path(&row.id);
-            let valid_id = history_path.is_some();
-            let label_id = id.clone();
-            let expanded = move || {
-                panels.history.with(|selection| {
-                    selection.as_ref().is_some_and(|item| item.image_index == index)
-                })
-            };
-            let action = move || if expanded() { "关闭层历史" } else { "读取层历史" };
+            let digest = image_digest(&row.id);
+            let valid_id = digest.is_some();
+            let actions = [ImageRead::Platform, ImageRead::History].into_iter().map(|kind| {
+                let digest = digest.clone();
+                let label_id = id.clone();
+                let expanded = move || panels.selection.with(|selection| {
+                    selection.as_ref().is_some_and(|item| item.image_index == index && item.kind == kind)
+                });
+                    let action = move || kind.action(expanded());
+                view! {
+                    <button type="button" class="quiet"
+                        aria-label=move || format!("{} · {label_id}", action())
+                        aria-expanded=move || expanded().to_string()
+                        disabled=move || !valid_id || (!expanded() && !can_read_image.get())
+                        on:click=move |_| batch(|| {
+                            if expanded() {
+                                panels.selection.set(None);
+                            } else if let Some(digest) = &digest {
+                                panels.tags.set(None);
+                                request_image.run((index, kind, digest.clone()));
+                            }
+                        })>{action}</button>
+                }
+            }).collect_view();
             let tags = row
                 .visible_tags()
                 .into_iter()
@@ -981,7 +1054,7 @@ fn image_table(
                                         .and_then(|rows| rows.get(index))
                                         .is_some_and(|row| row.id == tag_identity && !row.extra_tags().is_empty()))
                                 {
-                                    panels.history.set(None);
+                                    panels.selection.set(None);
                                     panels.tags_page.set(1);
                                     panels.tags.set(Some(index));
                                 }
@@ -990,20 +1063,7 @@ fn image_table(
                         </button>
                     })}</td>
                     <td>{size}</td><td>{containers}</td><td>{row.state_label()}</td>
-                    <td>
-                        <button type="button" class="quiet"
-                            aria-label=move || format!("{} · {label_id}", action())
-                            aria-expanded=move || expanded().to_string()
-                            disabled=move || !valid_id || (!expanded() && !can_read_history.get())
-                            on:click=move |_| batch(|| {
-                                if expanded() {
-                                    panels.history.set(None);
-                                } else if let Some(path) = &history_path {
-                                    panels.tags.set(None);
-                                    request_history.run((index, path.clone()));
-                                }
-                            })>{action}</button>
-                    </td>
+                    <td>{actions}</td>
                 </tr>
                 {move || {
                     if !tags_open() { return None; }
@@ -1012,10 +1072,22 @@ fn image_table(
                         Some(view! { <tr><td colspan="6">{extra_image_tags(row.extra_tags(), panels.tags_page)}</td></tr> })
                     })
                 }}
-                {move || panels.history.with(|selection| selection.as_ref()
+                {move || panels.selection.with(|selection| selection.as_ref()
                     .filter(|item| item.image_index == index)
-                    .map(|item| view! {
-                        <tr><td colspan="6">{image_history_view(&item.entries, panels.history_page)}</td></tr>
+                    .map(|item| {
+                        let content = match &item.snapshot {
+                            Load::Pending => {
+                                let label = match item.kind {
+                                    ImageRead::Platform => "正在读取镜像平台…",
+                                    ImageRead::History => "正在读取镜像层历史…",
+                                };
+                                view! { <p role="status">{label}</p> }.into_any()
+                            }
+                            Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
+                            Load::Ready(ImageSnapshot::Platform(platform)) => image_platform_view(platform).into_any(),
+                            Load::Ready(ImageSnapshot::History(entries)) => image_history_view(entries, panels.history_page),
+                        };
+                        view! { <tr><td colspan="6">{content}</td></tr> }
                     }))}
             }
         })
@@ -1025,7 +1097,7 @@ fn image_table(
             <table>
                 <thead><tr><th scope="col">"镜像 ID"</th><th scope="col">"标签"</th>
                     <th scope="col">"大小"</th><th scope="col">"容器数"</th><th scope="col">"状态"</th>
-                    <th scope="col">"层历史"</th></tr></thead>
+                    <th scope="col">"镜像信息"</th></tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
@@ -1050,18 +1122,26 @@ fn extra_image_tags(tags: &[String], requested: RwSignal<usize>) -> impl IntoVie
     }
 }
 
-fn image_history_view(
-    entries: &Load<Vec<ImageHistoryEntry>>,
-    requested: RwSignal<usize>,
-) -> AnyView {
-    let entries = match entries {
-        Load::Pending => return view! { <p role="status">"正在读取镜像层历史…"</p> }.into_any(),
-        Load::Failed(reason) => return view! { <p role="status">{*reason}</p> }.into_any(),
-        Load::Ready(entries) if entries.is_empty() => {
-            return view! { <p role="status">"暂无镜像层历史。"</p> }.into_any();
-        }
-        Load::Ready(entries) => entries,
-    };
+fn image_platform_view(platform: &ImagePlatform) -> impl IntoView + use<> {
+    let fields = [
+        ("操作系统", platform.os.as_deref()),
+        ("架构", platform.architecture.as_deref()),
+        ("架构变体", platform.variant.as_deref()),
+    ];
+    let readings = fields
+        .into_iter()
+        .map(|(label, value)| {
+            let value = value.map_or("未提供", docker_metadata_label).to_owned();
+            view! { <div><dt>{label}</dt><dd>{value}</dd></div> }
+        })
+        .collect_view();
+    view! { <dl class="perf-readings" aria-label="镜像平台">{readings}</dl> }
+}
+
+fn image_history_view(entries: &[ImageHistoryEntry], requested: RwSignal<usize>) -> AnyView {
+    if entries.is_empty() {
+        return view! { <p role="status">"暂无镜像层历史。"</p> }.into_any();
+    }
     let page = paginate(entries, requested.get(), DEFAULT_PAGE_SIZE);
     let rendered = page
         .rows
@@ -1693,16 +1773,21 @@ mod tests {
     }
 
     #[test]
-    fn image_history_requests_only_use_full_sha256_ids() {
+    fn image_requests_only_use_canonical_full_sha256_ids() {
         let hex = "aF".repeat(32);
-        let expected = format!(
-            "api/docker/images/sha256:{}/history",
-            hex.to_ascii_lowercase()
-        );
-        assert_eq!(image_history_path(&hex).as_deref(), Some(expected.as_str()));
+        let id = format!("sha256:{}", hex.to_ascii_lowercase());
+        assert_eq!(image_digest(&hex).as_deref(), Some(id.as_str()));
         assert_eq!(
-            image_history_path(&format!("sha256:{hex}")).as_deref(),
-            Some(expected.as_str())
+            image_digest(&format!("sha256:{hex}")).as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(
+            ImageRead::Platform.path(&id),
+            format!("api/docker/images/{id}")
+        );
+        assert_eq!(
+            ImageRead::History.path(&id),
+            format!("api/docker/images/{id}/history")
         );
         for invalid in [
             "local/image:latest".to_owned(),
@@ -1712,12 +1797,12 @@ mod tests {
             format!("{}%2f", &hex[..61]),
             format!("{}?", &hex[..63]),
         ] {
-            assert!(image_history_path(&invalid).is_none());
+            assert!(image_digest(&invalid).is_none());
         }
     }
 
     #[test]
-    fn image_history_requires_the_matching_row_of_a_current_snapshot() {
+    fn image_read_requires_the_matching_row_of_a_current_snapshot() {
         let mut rows = ["A", "b"].map(|hex| Image {
             id: format!("sha256:{}", hex.repeat(64)),
             repo_tags: Vec::new(),
@@ -1725,38 +1810,41 @@ mod tests {
             containers: 0,
             dangling: false,
         });
-        let path = image_history_path(&rows[0].id).unwrap();
-        assert!(image_history_matches_row(
-            InventoryRead::Ready,
-            &rows,
-            0,
-            &path
-        ));
+        let id = image_digest(&rows[0].id).unwrap();
+        assert!(image_read_matches_row(InventoryRead::Ready, &rows, 0, &id));
         for read in [
             InventoryRead::Idle,
             InventoryRead::Pending,
             InventoryRead::Failed("fixture"),
         ] {
-            assert!(!image_history_matches_row(read, &rows, 0, &path));
+            assert!(!image_read_matches_row(read, &rows, 0, &id));
         }
         rows.swap(0, 1);
-        assert!(!image_history_matches_row(
-            InventoryRead::Ready,
-            &rows,
-            0,
-            &path
-        ));
-        assert!(image_history_matches_row(
-            InventoryRead::Ready,
-            &rows,
-            1,
-            &path
-        ));
-        assert!(!image_history_matches_row(
-            InventoryRead::Ready,
-            &rows,
-            2,
-            &path
+        assert!(!image_read_matches_row(InventoryRead::Ready, &rows, 0, &id));
+        assert!(image_read_matches_row(InventoryRead::Ready, &rows, 1, &id));
+        assert!(!image_read_matches_row(InventoryRead::Ready, &rows, 2, &id));
+    }
+
+    #[test]
+    fn image_platform_accepts_missing_metadata_and_rejects_a_mismatched_image() {
+        let id = format!("sha256:{}", "a".repeat(64));
+        let legacy: ImagePlatform =
+            serde_json::from_value(serde_json::json!({"id": &id, "size": 0})).unwrap();
+        let legacy = legacy.validate_identity(&id).unwrap();
+        assert!(legacy.os.is_none() && legacy.architecture.is_none() && legacy.variant.is_none());
+
+        let payload = serde_json::json!({
+            "id": &id, "os": "linux", "architecture": "arm64", "variant": "v8",
+            "created": "2026-10-01T10:00:00Z", "size": 32768, "config": {"env": ["private"]},
+        });
+        let metadata: ImagePlatform = serde_json::from_value(payload).unwrap();
+        assert_eq!(metadata.os.as_deref(), Some("linux"));
+        assert_eq!(metadata.architecture.as_deref(), Some("arm64"));
+        assert_eq!(metadata.variant.as_deref(), Some("v8"));
+        let other = format!("sha256:{}", "b".repeat(64));
+        assert!(matches!(
+            metadata.validate_identity(&other),
+            Err(Error::BadResponse)
         ));
     }
 
@@ -1781,10 +1869,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            engine_version_label(&snapshot.version.version),
+            docker_metadata_label(&snapshot.version.version),
             "29.0.0-rc.1"
         );
-        assert_eq!(engine_version_label(&snapshot.version.api_version), "1.52");
+        assert_eq!(docker_metadata_label(&snapshot.version.api_version), "1.52");
         assert_eq!(snapshot.info.containers, 5);
         assert_eq!(snapshot.info.images, 3);
         for invalid in [
@@ -1793,7 +1881,7 @@ mod tests {
             "1.52\nprivate",
             &"1".repeat(65),
         ] {
-            assert_eq!(engine_version_label(invalid), "未知");
+            assert_eq!(docker_metadata_label(invalid), "未知");
         }
     }
 
