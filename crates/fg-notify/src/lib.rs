@@ -790,6 +790,10 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             rule_and_metric: Option<(&'a str, &'a str)>,
             reason: String,
         },
+        UpstreamHealth {
+            site: &'a str,
+            available: bool,
+        },
     }
 
     let info = event.kind.info();
@@ -800,6 +804,8 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             | Kind::DdnsFailed
             | Kind::PerfAlert
             | Kind::PerfRecovered
+            | Kind::UpstreamDown
+            | Kind::UpstreamUp
     ) && event.message_key == info.description_key
         && template == limits::DEFAULT_TEMPLATE
     {
@@ -869,6 +875,16 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                     _ => None,
                 }
             }
+            Kind::UpstreamDown | Kind::UpstreamUp
+                if event.module == "webservice" && event.args.len() == 2 =>
+            {
+                arg("site")
+                    .zip(arg("upstream"))
+                    .map(|(site, _)| DefaultFallback::UpstreamHealth {
+                        site,
+                        available: event.kind == Kind::UpstreamUp,
+                    })
+            }
             _ => None,
         }
     } else {
@@ -885,6 +901,13 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             Some(DefaultFallback::DdnsFailed { .. }) => fg_i18n::tr!(lang, "DDNS 同步失败"),
             Some(DefaultFallback::PerfAlert { .. }) => fg_i18n::tr!(lang, "性能告警"),
             Some(DefaultFallback::PerfRecovered { .. }) => fg_i18n::tr!(lang, "性能告警已结束"),
+            Some(DefaultFallback::UpstreamHealth { available, .. }) => {
+                if *available {
+                    fg_i18n::tr!(lang, "站点上游恢复可用")
+                } else {
+                    fg_i18n::tr!(lang, "站点上游健康检查失败")
+                }
+            }
             None => info.name.to_owned(),
         };
     }
@@ -960,6 +983,17 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                 rule_and_metric: None,
                 reason,
             }) => fg_i18n::tr!(lang, "性能告警已结束。原因是{reason}。", reason = reason),
+            Some(DefaultFallback::UpstreamHealth { site, available }) => {
+                if available {
+                    fg_i18n::tr!(lang, "站点 {site} 的一个上游节点已恢复可用。", site = site,)
+                } else {
+                    fg_i18n::tr!(
+                        lang,
+                        "站点 {site} 的一个上游节点未通过健康检查。",
+                        site = site,
+                    )
+                }
+            }
             None if event.args.is_empty() => info.name.to_owned(),
             None => event
                 .args
@@ -1657,6 +1691,83 @@ mod tests {
         event.args.push(("reason", "ruleDeleted".into()));
         let duplicate = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
         assert_eq!(duplicate.title, "perf.recovered");
+    }
+
+    #[test]
+    fn upstream_health_transitions_localize_without_backend_addresses() {
+        let settings = Settings::default();
+        for (kind, source_title, source_body, english_title, english_body) in [
+            (
+                Kind::UpstreamDown,
+                "站点上游健康检查失败",
+                "站点 app.test 的一个上游节点未通过健康检查。",
+                "Site upstream health check failed",
+                "An upstream for app.test failed its health check.",
+            ),
+            (
+                Kind::UpstreamUp,
+                "站点上游恢复可用",
+                "站点 app.test 的一个上游节点已恢复可用。",
+                "Site upstream available again",
+                "An upstream for app.test is available again.",
+            ),
+        ] {
+            let mut event = Event::new(kind, "webservice");
+            event.args = vec![
+                ("upstream", "private-backend.test:8443".into()),
+                ("site", "app.test".into()),
+            ];
+            event.fields.push(("extra", "private-field".into()));
+            let source =
+                build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+            assert_eq!(source.title, source_title);
+            assert_eq!(source.body, source_body);
+            let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+            if fg_i18n::BUILT.contains(&"en") {
+                assert_eq!(english.title, english_title);
+                assert_eq!(english.body, english_body);
+            } else {
+                assert_eq!(english.title, source.title);
+                assert_eq!(english.body, source.body);
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_health_preserves_custom_and_unrecognized_events() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::UpstreamDown, "webservice");
+        event.args = vec![
+            ("site", "app.test".into()),
+            ("upstream", "private-backend.test:8443".into()),
+        ];
+        let template = "Own message {site} {upstream}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "upstream.down");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message app.test private-backend.test:8443"
+        );
+
+        event.message_key = "Custom health for {site}";
+        let overridden = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(overridden.title, "upstream.down");
+        assert_eq!(overridden.body, "Custom health for app.test");
+
+        event.message_key = Kind::UpstreamDown.info().description_key;
+        event.module = "other";
+        let other = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(other.title, "upstream.down");
+
+        event.module = "webservice";
+        event.args[1].0 = "site";
+        let duplicate = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(duplicate.title, "upstream.down");
+
+        event.args[1].0 = "upstream";
+        event.args[0].1.clear();
+        let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(incomplete.title, "upstream.down");
     }
 
     #[test]

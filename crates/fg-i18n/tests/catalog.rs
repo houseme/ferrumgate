@@ -58,6 +58,16 @@ fn event_templates_follow_the_compiled_tier_and_keep_named_parameters() {
             "性能告警已结束。原因是{reason}。",
             &[("reason", "Synthetic reason")][..],
         ),
+        (
+            "站点上游健康检查失败",
+            "站点 {site} 的一个上游节点未通过健康检查。",
+            &[("site", "fixture.example.test")][..],
+        ),
+        (
+            "站点上游恢复可用",
+            "站点 {site} 的一个上游节点已恢复可用。",
+            &[("site", "fixture.example.test")][..],
+        ),
     ] {
         let expected = fg_i18n::format::placeholders(body);
         let arguments = args

@@ -18,5 +18,9 @@
   "请求量不足": "there were too few requests",
   "规则已修改": "the rule was edited",
   "规则已停用": "the rule was disabled",
-  "规则已删除": "the rule was deleted"
+  "规则已删除": "the rule was deleted",
+  "站点上游健康检查失败": "Site upstream health check failed",
+  "站点 {site} 的一个上游节点未通过健康检查。": "An upstream for {site} failed its health check.",
+  "站点上游恢复可用": "Site upstream available again",
+  "站点 {site} 的一个上游节点已恢复可用。": "An upstream for {site} is available again."
 }

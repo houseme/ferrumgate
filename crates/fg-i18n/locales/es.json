@@ -18,5 +18,9 @@
   "请求量不足": "no hubo suficientes solicitudes",
   "规则已修改": "se modificó la regla",
   "规则已停用": "se desactivó la regla",
-  "规则已删除": "se eliminó la regla"
+  "规则已删除": "se eliminó la regla",
+  "站点上游健康检查失败": "Falló la comprobación de estado de un servidor de origen",
+  "站点 {site} 的一个上游节点未通过健康检查。": "Un servidor de origen del sitio {site} no superó la comprobación de estado.",
+  "站点上游恢复可用": "Servidor de origen disponible de nuevo",
+  "站点 {site} 的一个上游节点已恢复可用。": "Un servidor de origen del sitio {site} está disponible de nuevo."
 }

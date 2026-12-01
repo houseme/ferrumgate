@@ -18,5 +18,9 @@
   "请求量不足": "le nombre de requêtes était insuffisant",
   "规则已修改": "la règle a été modifiée",
   "规则已停用": "la règle a été désactivée",
-  "规则已删除": "la règle a été supprimée"
+  "规则已删除": "la règle a été supprimée",
+  "站点上游健康检查失败": "Échec du contrôle de santé d’un serveur en amont",
+  "站点 {site} 的一个上游节点未通过健康检查。": "Un serveur en amont du site {site} n’a pas passé le contrôle de santé.",
+  "站点上游恢复可用": "Serveur en amont de nouveau disponible",
+  "站点 {site} 的一个上游节点已恢复可用。": "Un serveur en amont du site {site} est de nouveau disponible."
 }
