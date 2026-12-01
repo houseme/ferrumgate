@@ -1318,6 +1318,30 @@ fn panel_appearance_update(
     Ok(update)
 }
 
+fn appearance_review_rows(
+    current: &PanelAppearance,
+    changes: &PanelAppearanceUpdate,
+) -> Vec<(&'static str, String, String)> {
+    let text = [
+        ("标题", &current.title, changes.title.as_ref()),
+        ("副标题", &current.subtitle, changes.subtitle.as_ref()),
+        ("描述", &current.description, changes.description.as_ref()),
+    ]
+    .into_iter()
+    .filter_map(|(field, saved, proposed)| {
+        proposed.map(|proposed| (field, saved.clone(), proposed.clone()))
+    });
+    let numbers = [
+        ("桌面列数", current.columns, changes.columns),
+        ("移动端列数", current.mobile_columns, changes.mobile_columns),
+    ]
+    .into_iter()
+    .filter_map(|(field, saved, proposed)| {
+        proposed.map(|proposed| (field, saved.to_string(), proposed.to_string()))
+    });
+    text.chain(numbers).collect()
+}
+
 enum AppearanceSaveFailure {
     Correct(&'static str),
     Reread(&'static str),
@@ -1356,6 +1380,7 @@ fn panel_appearance_editor(
     let reviewing = move || pending.with(Option::is_some);
     let locked = move || busy.get() || reviewing();
     let review_revision = revision.clone();
+    let preview_revision = revision.clone();
     let prepare = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         if busy.get_untracked() || pending.with_untracked(Option::is_some) {
@@ -1454,13 +1479,49 @@ fn panel_appearance_editor(
             <input id="panel-mobile-columns" type="number" min="1" max="8" step="1" required
                 readonly=locked prop:value=move || mobile_columns.get()
                 on:input=move |event| mobile_columns.set(event_target_value(&event))/>
-            {move || if reviewing() {
+            {move || pending.with(|update| if let Some(update) = update {
+                let rows = appearance.with(|result| match result {
+                    Load::Ready(current)
+                        if current.revision.as_deref() == Some(preview_revision.as_str()) =>
+                    {
+                        Some(appearance_review_rows(current, update))
+                    }
+                    _ => None,
+                });
+                let Some(rows) = rows else {
+                    return status("预览已失效。请重新读取面板外观。").into_any();
+                };
+                let rows = rows.into_iter().map(|(field, saved, proposed)| {
+                    view! {
+                        <tr>
+                            <th scope="row">{field}</th>
+                            <td>{if saved.is_empty() {
+                                view! { <em>"空值"</em> }.into_any()
+                            } else {
+                                view! { <pre>{saved}</pre> }.into_any()
+                            }}</td>
+                            <td>{if proposed.is_empty() {
+                                view! { <em>"清空"</em> }.into_any()
+                            } else {
+                                view! { <pre>{proposed}</pre> }.into_any()
+                            }}</td>
+                        </tr>
+                    }
+                }).collect_view();
+                let save = save.clone();
                 view! {
                     <p class="help">"保存这组外观设置到停用面板？"</p>
+                    <div class="configuration-table">
+                        <table aria-label="面板外观变更预览">
+                            <thead><tr><th scope="col">"字段"</th>
+                                <th scope="col">"原值"</th><th scope="col">"待保存值"</th></tr></thead>
+                            <tbody>{rows}</tbody>
+                        </table>
+                    </div>
                     <button type="button" class="quiet"
                         on:click=move |_| pending.set(None)>"返回修改"</button>
                     <button type="button" disabled=move || busy.get()
-                        on:click=save.clone()>"确认保存"</button>
+                        on:click=save>"确认保存"</button>
                 }.into_any()
             } else {
                 view! {
@@ -1471,7 +1532,7 @@ fn panel_appearance_editor(
                         }>"取消"</button>
                     <button type="submit" disabled=move || busy.get()>"检查变更"</button>
                 }.into_any()
-            }}
+            })}
         </form>
     }
     .into_any()
@@ -2080,6 +2141,35 @@ mod tests {
         assert!(update("", &"工".repeat(201), "12", "1").is_err());
         assert!(update("", "", "13", "1").is_err());
         assert!(update("", "", "1", "0").is_err());
+    }
+
+    #[test]
+    fn appearance_review_shows_only_the_normalized_values_being_saved() {
+        let current = PanelAppearance {
+            title: "Unchanged".into(),
+            subtitle: "Original subtitle".into(),
+            description: " Previous\n  line ".into(),
+            columns: 6,
+            mobile_columns: 2,
+            plain_links_editable: false,
+            revision: None,
+        };
+        let update =
+            panel_appearance_update(&current, "Unchanged", " ", " Proposed\n  line ", "8", "2")
+                .unwrap();
+        let review = appearance_review_rows(&current, &update);
+        let values: Vec<_> = review
+            .iter()
+            .map(|(field, saved, proposed)| (*field, saved.as_str(), proposed.as_str()))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("副标题", "Original subtitle", ""),
+                ("描述", " Previous\n  line ", "Proposed\n  line"),
+                ("桌面列数", "6", "8"),
+            ]
+        );
     }
 
     #[test]
