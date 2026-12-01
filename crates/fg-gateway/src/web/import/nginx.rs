@@ -2477,6 +2477,34 @@ fn convert_server(
     }
 
     let summary = build_site_summary(kind, &site, &extras);
+    let mut returns = server
+        .directives
+        .iter()
+        .filter(|directive| directive.name == "return");
+    let server_returns_close = returns.clone().any(|directive| {
+        directive
+            .args
+            .first()
+            .is_some_and(|code| code.parse::<u16>() == Ok(444))
+    });
+    let skipped = if server_returns_close || kind == SiteKind::Close {
+        let exact_return = returns
+            .next()
+            .is_some_and(|directive| matches!(directive.args.as_slice(), [code] if code == "444"));
+        let has_other_flow = server
+            .directives
+            .iter()
+            .any(|directive| matches!(directive.name.as_str(), "if" | "rewrite" | "break"));
+        (kind != SiteKind::Close
+            || !exact_return
+            || returns.next().is_some()
+            || has_other_flow
+            || !server.locations.is_empty())
+        .then(|| "close requires a standalone server-level return 444".to_owned())
+    } else {
+        None
+    };
+    let accepted = skipped.is_none();
     let plan = SitePlan {
         name: site_name,
         domains,
@@ -2484,7 +2512,7 @@ fn convert_server(
         summary,
         source: server.source_file.to_string(),
         default: is_default,
-        skipped: None,
+        skipped,
         warnings,
         ignored,
         cert_missing,
@@ -2494,7 +2522,7 @@ fn convert_server(
 
     (
         plan,
-        Some(SiteDraft {
+        accepted.then_some(SiteDraft {
             site,
             extras,
             is_default,

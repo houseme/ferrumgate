@@ -33,15 +33,19 @@ pub fn plan_nginx(
             "allow" | "deny" | "auth_basic" | "auth_request"
         )
     });
+    let unresolved_includes = !parsed.includes.is_empty();
     let drafts = plan
         .drafts
         .into_iter()
         .map(|(index, draft)| {
-            (
-                index,
-                draft,
-                inherited_access.then_some("inherited access rules require manual migration"),
-            )
+            let manual_migration = if inherited_access {
+                Some("inherited access rules require manual migration")
+            } else if unresolved_includes && draft.site.site_type == SiteKind::Close.as_str() {
+                Some("unresolved includes require manual review of the close site")
+            } else {
+                None
+            };
+            (index, draft, manual_migration)
         })
         .collect();
     plan_candidate(config, plan.report, drafts, enable, "nginx")
@@ -150,8 +154,7 @@ fn plan_candidate(
                 manual_migration
             } else if listener.http3 || listener.proxy_protocol || listener.plain_http {
                 Some("listener transport options require manual migration")
-            } else if matches!(site_plan.kind, SiteKind::Close)
-                || !extras.locations.is_empty()
+            } else if !extras.locations.is_empty()
                 || extras.autoindex
                 || extras.client_max_body_size.is_some_and(|limit| limit > 0)
             {
@@ -217,6 +220,45 @@ pub async fn check_nginx_candidate(config: &FileConfig) -> Result<()> {
 mod tests {
     use super::*;
     use nginx::parse_nginx;
+
+    #[test]
+    fn close_import_skips_scoped_returns_and_unresolved_control_flow() {
+        for (input, reason) in [
+            (
+                "server { server_name close.test; location / { return 444; } }",
+                "standalone server-level",
+            ),
+            (
+                "server { server_name close.test; if ($host = close.test) { return 302 /login; } return 444; }",
+                "standalone server-level",
+            ),
+            (
+                "server { server_name close.test; return 200 ok; return 444; }",
+                "standalone server-level",
+            ),
+            (
+                "server { server_name close.test; return 444; return 200 ok; }",
+                "standalone server-level",
+            ),
+            (
+                "server { server_name close.test; include extra.conf; return 444; }",
+                "unresolved includes",
+            ),
+        ] {
+            let parsed = parse_nginx(input).unwrap();
+            let (report, candidate) =
+                plan_nginx(&parsed, FileConfig::default(), &[], false).unwrap();
+            assert!(candidate.is_none(), "{input}");
+            assert_eq!(report.skipped, 1, "{report:?}");
+            assert!(
+                report.listeners[0].sites[0]
+                    .skipped
+                    .as_ref()
+                    .is_some_and(|message| message.contains(reason)),
+                "{report:?}"
+            );
+        }
+    }
 
     #[test]
     fn unsupported_access_and_path_rules_stay_out_of_candidate() {

@@ -5,7 +5,7 @@ use http_body_util::BodyExt;
 use hyper::{Method, StatusCode, client::conn::http1::SendRequest, header};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     process::Command,
     time::timeout,
 };
@@ -110,7 +110,7 @@ async fn nginx_import_previews_saves_and_serves_after_reload() -> Result<()> {
     .await??;
     let mut client = http_client(connect(admin).await?).await?;
     let separate = format!(
-        "# configuration file /etc/nginx/conf.d/sample.conf:\nserver {{ listen 127.0.0.1:{staged}; server_name staged.test; return 200 'staged'; }}"
+        "# configuration file /etc/nginx/conf.d/sample.conf:\nserver {{ listen 127.0.0.1:{staged}; server_name staged.test; return 444; }}"
     );
     assert_eq!(
         import(&mut client, None, &separate, true, false).await?.0,
@@ -119,6 +119,7 @@ async fn nginx_import_previews_saves_and_serves_after_reload() -> Result<()> {
     let (status, preview) = import(&mut client, Some(token), &separate, false, false).await?;
     assert_eq!(status, StatusCode::OK, "{preview}");
     assert_eq!(preview["applied"], false);
+    assert_eq!(preview["listeners"][0]["sites"][0]["kind"], "close");
     assert_eq!(
         preview["listeners"][0]["sites"][0]["source"],
         "/etc/nginx/conf.d/sample.conf"
@@ -135,6 +136,7 @@ async fn nginx_import_previews_saves_and_serves_after_reload() -> Result<()> {
     let saved: Value = serde_json::from_slice(&raw)?;
     assert_eq!(saved["listeners"][1]["enable"], false);
     assert_eq!(saved["listeners"][1]["sites"][0]["enable"], false);
+    assert_eq!(saved["listeners"][1]["sites"][0]["siteType"], "close");
 
     let before_bundle = store.load_raw("webservice")?;
     let mut bundle_request = json!({
@@ -245,6 +247,14 @@ async fn nginx_import_previews_saves_and_serves_after_reload() -> Result<()> {
     assert_eq!(duplicate["skipped"], 3);
     assert_eq!(store.load_raw("webservice")?, written);
 
+    let close =
+        format!("server {{ listen 127.0.0.1:{active}; server_name close.test; return 444; }}");
+    let (status, applied) = import(&mut client, Some(token), &close, true, true).await?;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["listeners"][0]["existingKey"], "edge");
+    assert_eq!(applied["listeners"][0]["sites"][0]["kind"], "close");
+
     let pid = child.id().context("gateway PID")?.to_string();
     assert!(
         Command::new("kill")
@@ -278,6 +288,12 @@ async fn nginx_import_previews_saves_and_serves_after_reload() -> Result<()> {
         get(&mut gateway, "private.test", "/").await?.0,
         StatusCode::NOT_FOUND.as_u16()
     );
+    let mut closing = connect(SocketAddr::from(([127, 0, 0, 1], active))).await?;
+    closing
+        .write_all(b"GET / HTTP/1.1\r\nHost: close.test\r\n\r\n")
+        .await?;
+    assert_eq!(timeout(DEADLINE, closing.read(&mut [0])).await??, 0);
+    assert_eq!(get(&mut gateway, "base.test", "/").await?.1, "base");
     assert!(
         Command::new("kill")
             .args(["-INT", &pid])
