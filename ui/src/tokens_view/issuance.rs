@@ -6,7 +6,10 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::js_sys::Date;
 
-use super::{TokenRow, TokenScopes, valid_scope_domain, valid_timestamp, valid_token_name};
+use super::{
+    TokenRow, TokenScopes, revoke, valid_scope_domain, valid_timestamp, valid_token_id,
+    valid_token_name,
+};
 use crate::api::{self, Error};
 
 const DAY_MS: f64 = 86_400_000.0;
@@ -17,18 +20,21 @@ pub(super) enum State {
     Editing,
     Review(Plan),
     Rotate(Rotation),
+    Revoke(revoke::Target),
+    Revoking(Arc<()>),
     Submitting(Arc<()>, Mutation),
     Revealed(Secret),
+    Revoked,
     Failed(&'static str),
 }
 
 impl State {
     pub(super) fn idle(&self) -> bool {
-        matches!(self, Self::Closed)
+        matches!(self, Self::Closed | Self::Revoked)
     }
 
     pub(super) fn submitting(&self) -> bool {
-        matches!(self, Self::Submitting(..))
+        matches!(self, Self::Submitting(..) | Self::Revoking(_))
     }
 }
 
@@ -92,7 +98,7 @@ impl Rotation {
         if row.disabled || row.expired || row.legacy != Some(false) {
             return None;
         }
-        let id = row.id.as_deref().filter(|id| valid_id(id))?;
+        let id = row.id.as_deref().filter(|id| valid_token_id(id))?;
         let name = row.name.as_deref()?;
         let scope = row
             .scopes
@@ -233,10 +239,6 @@ fn lower_hex(value: &str, length: usize) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub(super) fn read_scope(scope: &str) -> bool {
@@ -402,9 +404,9 @@ pub(super) fn TokenIssuer(
     view! {
         <div class="configuration-panel">
             {move || state.with(|current| match current {
-                State::Closed => view! {
+                State::Closed | State::Revoked => view! {
                     <button class="quiet" type="button" on:click=move |_| {
-                        if state.try_with_untracked(|state| matches!(state, State::Closed)) == Some(true) {
+                        if state.try_with_untracked(State::idle) == Some(true) {
                             form_notice.set(None);
                             state.set(State::Editing);
                         }
@@ -530,6 +532,12 @@ pub(super) fn TokenResult(state: RwSignal<State>) -> impl IntoView {
                 let message = *message;
                 view! { <p class="help" role="status">{message}</p> }.into_any()
             }
+            State::Revoking(_) => view! {
+                <p class="help" role="status">"正在撤销 API 令牌…"</p>
+            }.into_any(),
+            State::Revoked => view! {
+                <p class="help" role="status">"API 令牌已撤销，当前凭据已失效。"</p>
+            }.into_any(),
             _ => ().into_any(),
         })}
     }
@@ -659,8 +667,8 @@ mod tests {
             expiry: "2026-12-02T12:00:00Z".into(),
             revision: "a".repeat(64),
         };
-        assert!(valid_id(&target.id));
-        assert!(!valid_id("abc%2F012345"));
+        assert!(valid_token_id(&target.id));
+        assert!(!valid_token_id("abc%2F012345"));
         let mut response = serde_json::json!({"token":{
             "id":target.id,"name":target.name,"scopes":[target.scope],
             "createdAt":target.created,"expiresAt":target.expiry,

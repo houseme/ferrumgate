@@ -1,4 +1,5 @@
 mod issuance;
+mod revoke;
 
 use std::cmp::Ordering;
 
@@ -49,13 +50,25 @@ struct TokenList {
 }
 
 impl TokenList {
-    fn rotation(&self, id: &str) -> Option<issuance::Rotation> {
-        let mut rows = self.rows.iter().filter(|row| row.id.as_deref() == Some(id));
-        let row = rows.next()?;
-        if rows.next().is_some() {
+    fn unique_token(&self, id: &str) -> Option<&TokenRow> {
+        if !valid_token_id(id) {
             return None;
         }
-        issuance::Rotation::eligible(row, self.clock?.now()?)
+        let mut rows = self.rows.iter().filter(|row| row.id.as_deref() == Some(id));
+        let row = rows.next()?;
+        rows.next().is_none().then_some(row)
+    }
+
+    fn rotation(&self, id: &str) -> Option<issuance::Rotation> {
+        issuance::Rotation::eligible(self.unique_token(id)?, self.clock?.now()?)
+    }
+
+    fn revocation(&self, id: &str) -> Option<revoke::Target> {
+        let row = self.unique_token(id)?;
+        Some(revoke::Target {
+            id: id.to_owned(),
+            name: row.name.as_ref()?.clone(),
+        })
     }
 }
 
@@ -202,6 +215,10 @@ fn valid_timestamp(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || b"-:.+TZ".contains(&byte))
 }
 
+fn valid_token_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[component]
 pub fn TokensView() -> impl IntoView {
     let tokens = Action::new_local(|_: &()| async {
@@ -271,7 +288,46 @@ pub fn TokensView() -> impl IntoView {
         };
         issuance::rotate_token(target, clock, issue_state, rotated);
     });
+    let revoke_open = Callback::new(move |id: String| {
+        if tokens.pending().get_untracked() || !issue_state.with_untracked(issuance::State::idle) {
+            return;
+        }
+        if let Some(target) =
+            token_list.with_untracked(|result| result.as_ref()?.as_ref().ok()?.revocation(&id))
+        {
+            issue_state.set(issuance::State::Revoke(target));
+        }
+    });
+    let revoke = Callback::new(move |target: revoke::Target| {
+        if tokens.pending().get_untracked()
+            || !issue_state.with_untracked(
+                |state| matches!(state, issuance::State::Revoke(current) if current == &target),
+            )
+        {
+            return;
+        }
+        let same_target = token_list.with_untracked(|result| {
+            result
+                .as_ref()
+                .and_then(|list| list.as_ref().ok())
+                .and_then(|list| list.unique_token(&target.id))
+                .and_then(|row| row.name.as_deref())
+                == Some(target.name.as_str())
+        });
+        if !same_target {
+            issue_state.set(issuance::State::Failed(
+                "令牌清单已变化，请刷新后重新核对。",
+            ));
+            return;
+        }
+        revoke::submit(target, issue_state, token_list);
+    });
     let hide_on_leave = window_event_listener_untyped("pagehide", move |_| {
+        if issue_state.try_with_untracked(|state| matches!(state, issuance::State::Revoking(_)))
+            == Some(true)
+        {
+            let _ = token_list.try_set(None);
+        }
         let _ = issue_state.try_set(issuance::State::Closed);
     });
     on_cleanup(move || hide_on_leave.remove());
@@ -326,11 +382,12 @@ pub fn TokensView() -> impl IntoView {
                         Some(Ok(list)) if list.rows.is_empty() => view! {
                             <p class="list-empty" role="status">"暂无 API 令牌。"</p>
                         }.into_any(),
-                        Some(Ok(list)) => token_table(list, &query.get(), usage.get(), page, rotate_open, issue_state),
+                        Some(Ok(list)) => token_table(list, &query.get(), usage.get(), page, rotate_open, revoke_open, issue_state),
                     })
                 }}
             </section>
             <issuance::RotationView state=issue_state rotate/>
+            <revoke::RevokeView state=issue_state revoke/>
             <issuance::TokenResult state=issue_state/>
             <ScopeCatalog issue_state issued can_issue/>
         </section>
@@ -499,6 +556,7 @@ fn token_table(
     usage: UsageFilter,
     page: RwSignal<usize>,
     rotate_open: Callback<String>,
+    revoke_open: Callback<String>,
     state: RwSignal<issuance::State>,
 ) -> AnyView {
     let mut matching = list::filter_sorted(
@@ -548,6 +606,19 @@ fn token_table(
                     }
                 })
             });
+            let revoke = row
+                .id
+                .as_ref()
+                .filter(|id| row.name.is_some() && tokens.unique_token(id).is_some())
+                .map(|id| {
+                    let id = id.clone();
+                    let label = format!("撤销令牌 · {name}");
+                    view! {
+                        <button class="quiet" type="button" aria-label=label
+                            disabled=move || !state.with(issuance::State::idle)
+                            on:click=move |_| revoke_open.run(id.clone())>"撤销令牌"</button>
+                    }
+                });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
@@ -555,7 +626,7 @@ fn token_table(
                     <td>{expiry}</td>
                     <td>{last_used}</td>
                     <td>{scopes}</td>
-                    <td>{rotate}</td>
+                    <td><div class="overview-heading">{rotate}{revoke}</div></td>
                 </tr>
             }
         })
@@ -691,5 +762,24 @@ mod tests {
         assert!(UsageFilter::All.matches(&row));
         assert!(!UsageFilter::Recorded.matches(&row));
         assert!(!UsageFilter::Unrecorded.matches(&row));
+    }
+
+    #[test]
+    fn revocation_uses_only_a_unique_valid_token_id_and_visible_name() {
+        let mut rows: Vec<TokenRow> = serde_json::from_value(serde_json::json!([
+            {"id":"aaaaaaaabbbb","name":"临时监控","scopes":["status:read"],"disabled":false,"expired":false},
+            {"id":"aaaaaaaa%2Fb","name":"无效标识","scopes":["status:read"],"disabled":false,"expired":false},
+            {"id":"aaaaaaaaaaaa","name":" ","scopes":["status:read"],"disabled":false,"expired":false},
+            {"id":"aaaaaaaabbbb","name":"重复项","scopes":["status:read"],"disabled":true,"expired":true}
+        ])).unwrap();
+        let duplicate = rows.pop().unwrap();
+        let mut list = TokenList { rows, clock: None };
+        let target = list.revocation("aaaaaaaabbbb").unwrap();
+        assert_eq!(target.id, "aaaaaaaabbbb");
+        assert_eq!(target.name, "临时监控");
+        assert!(list.revocation("aaaaaaaa%2Fb").is_none());
+        assert!(list.revocation("aaaaaaaaaaaa").is_none());
+        list.rows.push(duplicate);
+        assert!(list.revocation("aaaaaaaabbbb").is_none());
     }
 }
