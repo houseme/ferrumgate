@@ -203,12 +203,50 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         request_with_body(address, Method::GET, saved_task_path, Some(&token), None).await?;
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("x-ferrumgate-activation"));
+    let home_summary: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(
-        serde_json::from_slice::<Value>(&bytes)?,
+        home_summary,
         json!({
             "key":"012345abcdef", "name":"home", "provider":"cloudflare", "group":"", "remark":"",
             "enable":false, "recordCount":2, "interval":0, "forceInterval":3600, "httpTimeout":0,
         })
+    );
+
+    let saved_tasks_path = "/api/ddns/tasks-saved";
+    assert_eq!(
+        request(address, Method::GET, saved_tasks_path, None)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let oversized_query = format!("offset={}1", "0".repeat(64));
+    for query in [
+        "limit=0",
+        "limit=101",
+        "offset=-1",
+        "offset=4294967296",
+        "limit=1&limit=2",
+        "unknown=fixture-ddns-query",
+        oversized_query.as_str(),
+    ] {
+        let path = format!("{saved_tasks_path}?{query}");
+        let (status, bytes) = request(address, Method::GET, &path, Some(&token)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "query {query}");
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-query"));
+    }
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::GET,
+        "/api/ddns/tasks-saved?limit=1",
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"items":[home_summary], "offset":0, "limit":1, "total":2, "omitted":0})
     );
 
     let records_path = "/api/ddns/tasks/012345abcdef/records";
@@ -1068,13 +1106,21 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let saved_spare_path = "/api/ddns/tasks/spare/saved";
     let (status, bytes) = request(address, Method::GET, saved_spare_path, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
+    let spare_summary: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(
-        serde_json::from_slice::<Value>(&bytes)?,
+        spare_summary,
         json!({
             "key":"spare", "name":"Backup DNS", "provider":"cloudflare", "group":"Lab",
             "remark":"Awaiting configuration", "enable":false, "recordCount":0,
             "interval":0, "forceInterval":3600, "httpTimeout":0,
         })
+    );
+    let last_page = "/api/ddns/tasks-saved?offset=2";
+    let (status, bytes) = request(address, Method::GET, last_page, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"items":[spare_summary], "offset":2, "limit":50, "total":3, "omitted":0})
     );
 
     let spare_path = "/api/ddns/tasks/spare";
@@ -1126,6 +1172,12 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
             .await?
             .0,
         StatusCode::NOT_FOUND
+    );
+    let (status, bytes) = request(address, Method::GET, last_page, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"items":[], "offset":2, "limit":50, "total":2, "omitted":0})
     );
 
     let (status, headers, _) =

@@ -15,6 +15,7 @@
 //! |---|---|---|---|
 //! | GET | `/api/ddns/tasks` | — | `[TaskView]` (normalized, masked `credentials.secret`, read-only `status`) |
 //! | POST | `/api/ddns/tasks` | task draft in production, `Task` in the component router | staged `{"key":"…"}` in production, created `TaskView` in the component router |
+//! | GET | `/api/ddns/tasks-saved` | optional `offset` and `limit` query | page of redacted task metadata in saved order |
 //! | GET | `/api/ddns/tasks/{key}/saved` | — | redacted task metadata from the managed configuration file |
 //! | POST | `/api/ddns/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, secrets filled from the source) |
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
@@ -65,8 +66,8 @@ use std::{
 use axum::{
     Json,
     body::Bytes,
-    extract::{Path, rejection::PathRejection},
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    extract::{Path, Query, rejection::PathRejection},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
@@ -138,6 +139,8 @@ pub(crate) fn mount_admin(
     let task_draft_worker = worker.clone();
     let saved_task_store = store.clone();
     let saved_task_worker = worker.clone();
+    let saved_tasks_store = store.clone();
+    let saved_tasks_worker = worker.clone();
     let task_delete_store = store.clone();
     let task_delete_worker = worker.clone();
     let task_delete_config = tasks.config.clone();
@@ -209,6 +212,33 @@ pub(crate) fn mount_admin(
                         Ok((json!({"key": key}), changed))
                     },
                 )
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/tasks-saved",
+            "List saved DDNS task metadata",
+            move |uri: Uri| async move {
+                let invalid_query =
+                    || ApiError::new(StatusCode::BAD_REQUEST, "invalid saved task page");
+                if uri
+                    .query()
+                    .is_some_and(|query| query.len() > SAVED_TASK_QUERY_MAX_BYTES)
+                {
+                    return Err(invalid_query());
+                }
+                let Query(SavedTasksPage { offset, limit }) =
+                    Query::try_from_uri(&uri).map_err(|_| invalid_query())?;
+                let limit = limit.unwrap_or(SAVED_TASK_PAGE_DEFAULT);
+                if !(1..=SAVED_TASK_PAGE_MAX).contains(&limit) {
+                    return Err(invalid_query());
+                }
+                with_managed_config(
+                    saved_tasks_store,
+                    saved_tasks_worker,
+                    move |_, _, config| Ok((saved_tasks_page(&config.tasks, offset, limit), false)),
+                )
+                .await
             },
         )
         .route(
@@ -480,36 +510,103 @@ struct ManagedRecordDraft {
     group: String,
 }
 
-fn saved_task_summary(tasks: Vec<Task>, key: &str) -> Result<Value, ApiError> {
-    let (_, task) = unique_managed_task(tasks, key)?;
+const SAVED_TASK_QUERY_MAX_BYTES: usize = 64;
+const SAVED_TASK_PAGE_DEFAULT: u16 = 50;
+const SAVED_TASK_PAGE_MAX: u16 = 100;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SavedTasksPage {
+    offset: u32,
+    limit: Option<u16>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedTaskSummary<'a> {
+    key: &'a str,
+    name: &'a str,
+    provider: &'a str,
+    group: &'a str,
+    remark: &'a str,
+    enable: bool,
+    record_count: usize,
+    interval: u32,
+    force_interval: u32,
+    http_timeout: u32,
+}
+
+fn project_saved_task(task: &Task) -> Option<SavedTaskSummary<'_>> {
+    let key = task.key.trim();
     let name = task.name.trim();
     let provider = task.provider.trim();
     let group = task.group.trim();
     let remark = task.remark.trim();
-    if !valid_task_name(name)
+    if !valid_key(key)
+        || name.len() > 4 * limits::NAME_MAX_CHARS
+        || !valid_task_name(name)
+        || remark.len() > 4 * limits::REMARK_FIELD_MAX_CHARS
         || !valid_task_remark(remark)
+        || group.len() > 4 * limits::GROUP_MAX_CHARS
         || group.chars().count() > limits::GROUP_MAX_CHARS
         || group.chars().any(char::is_control)
         || !fg_dns::ALL_NAMES.contains(&provider)
     {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "invalid DDNS task metadata",
-        ));
+        return None;
     }
     // Report stored timing options, including zero for automatic defaults.
-    Ok(json!({
-        "key": key,
-        "name": name,
-        "provider": provider,
-        "group": group,
-        "remark": remark,
-        "enable": task.enable,
-        "recordCount": task.records.len(),
-        "interval": task.interval,
-        "forceInterval": task.force_interval,
-        "httpTimeout": task.http_timeout,
-    }))
+    Some(SavedTaskSummary {
+        key,
+        name,
+        provider,
+        group,
+        remark,
+        enable: task.enable,
+        record_count: task.records.len(),
+        interval: task.interval,
+        force_interval: task.force_interval,
+        http_timeout: task.http_timeout,
+    })
+}
+
+fn saved_task_summary(tasks: Vec<Task>, key: &str) -> Result<Value, ApiError> {
+    let (_, task) = unique_managed_task(tasks, key)?;
+    let summary = project_saved_task(&task)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "invalid DDNS task metadata"))?;
+    Ok(json!(summary))
+}
+
+fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16) -> Value {
+    let mut unique = HashMap::new();
+    for task in tasks {
+        let key = task.key.trim();
+        if valid_key(key) {
+            unique
+                .entry(key)
+                .and_modify(|unique| *unique = false)
+                .or_insert(true);
+        }
+    }
+
+    let mut total = 0;
+    let mut items = Vec::with_capacity(usize::from(limit).min(tasks.len()));
+    for task in tasks {
+        if unique.get(task.key.trim()) == Some(&true)
+            && let Some(summary) = project_saved_task(task)
+        {
+            if total >= offset as usize && items.len() < usize::from(limit) {
+                items.push(summary);
+            }
+            total += 1;
+        }
+    }
+    json!({
+        "items": items,
+        "offset": offset,
+        "limit": limit,
+        "total": total,
+        "omitted": tasks.len() - total,
+    })
 }
 
 fn managed_record_inventory(tasks: &[Task], key: &str) -> Result<Vec<ManagedRecord>, ApiError> {
@@ -2458,6 +2555,37 @@ mod tests {
                 Err(error) if error.status == StatusCode::CONFLICT
             ));
         }
+    }
+
+    #[test]
+    fn saved_tasks_page_counts_only_valid_unique_tasks_in_saved_order() {
+        let tasks: Vec<Task> = (0..105)
+            .map(|index| Task {
+                key: format!("task-{index}"),
+                name: "Home".into(),
+                provider: "cloudflare".into(),
+                ..Task::default()
+            })
+            .chain([
+                Task {
+                    key: " task-1 ".into(),
+                    ..Task::default()
+                },
+                Task {
+                    key: "task-invalid".into(),
+                    provider: "unknown-provider".into(),
+                    ..Task::default()
+                },
+                Task::default(),
+            ])
+            .collect();
+        let page = saved_tasks_page(&tasks, 1, SAVED_TASK_PAGE_MAX);
+        assert_eq!(page["total"], 104);
+        assert_eq!(page["omitted"], 4);
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(100));
+        assert_eq!(page["items"][0]["key"], "task-2");
+        assert_eq!(page["items"][99]["key"], "task-101");
+        assert_eq!(saved_tasks_page(&tasks, u32::MAX, 1)["items"], json!([]));
     }
 
     #[test]

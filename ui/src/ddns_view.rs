@@ -32,6 +32,28 @@ impl Task {
 }
 
 #[derive(Deserialize)]
+struct SavedTasksPage {
+    items: Vec<Task>,
+    offset: usize,
+    limit: usize,
+    total: usize,
+    omitted: usize,
+}
+
+impl SavedTasksPage {
+    fn validate(self, offset: usize) -> Result<Self, Error> {
+        if self.offset != offset
+            || self.limit != DEFAULT_PAGE_SIZE
+            || self.items.len() != self.total.saturating_sub(offset).min(DEFAULT_PAGE_SIZE)
+            || !self.items.iter().all(|task| valid_task_key(&task.key))
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize)]
 struct Record {
     key: String,
     enable: bool,
@@ -178,7 +200,7 @@ pub fn DdnsView() -> impl IntoView {
                 >"刷新任务"</button>
             </div>
             <section class="module-panel configuration-panel">
-                <h2>"DDNS 任务"</h2>
+                <h2>"当前 DDNS 任务"</h2>
                 <div class="configuration-toolbar">
                     {filter_input("ddns-task-filter", "筛选任务", task_query, task_page)}
                 </div>
@@ -240,7 +262,7 @@ pub fn DdnsView() -> impl IntoView {
                                 <tbody>{rendered}</tbody>
                             </table>
                         </div>
-                        {page_controls("任务分页", page.number, page.count, task_page)}
+                        {page_controls("任务分页", page.number, page.count, None, move |number| task_page.set(number))}
                     }.into_any()
                 })}
             </section>
@@ -262,29 +284,60 @@ pub fn DdnsView() -> impl IntoView {
                     }.into_any()
                 })}
             </section>
-            <SavedTaskLookup/>
+            <SavedTasksView/>
         </section>
     }
 }
 
 #[component]
-fn SavedTaskLookup() -> impl IntoView {
+fn SavedTasksView() -> impl IntoView {
+    let list = RwSignal::new(None::<Load<SavedTasksPage>>);
+    let requested_page = RwSignal::new(1_usize);
     let input = NodeRef::<html::Input>::new();
     let result = RwSignal::new(None::<Load<Task>>);
-    let pending = move || result.with(|result| matches!(result, Some(Load::Pending)));
-    let submit = move |event: SubmitEvent| {
-        event.prevent_default();
-        if result.with_untracked(|result| matches!(result, Some(Load::Pending))) {
+    let busy = Memo::new(move |_| {
+        list.with(|state| matches!(state, Some(Load::Pending)))
+            || result.with(|state| matches!(state, Some(Load::Pending)))
+    });
+    let read_page = move |page: usize| {
+        if busy.get_untracked() {
             return;
         }
-        let Some(input) = input.get_untracked() else {
+        let Some(offset) = page
+            .checked_sub(1)
+            .and_then(|index| index.checked_mul(DEFAULT_PAGE_SIZE))
+        else {
             return;
         };
-        let key = input.value();
+        batch(|| {
+            requested_page.set(page);
+            list.set(Some(Load::Pending));
+        });
+        spawn_local(async move {
+            let path = format!("api/ddns/tasks-saved?offset={offset}&limit={DEFAULT_PAGE_SIZE}");
+            let response = api::get::<SavedTasksPage>(&path)
+                .await
+                .and_then(|page| page.validate(offset));
+            let _ = list.try_set(Some(match response {
+                Ok(page) => Load::Ready(page),
+                Err(error) => {
+                    Load::Failed(ddns_notice(error, "此实例未提供已保存的 DDNS 任务列表。"))
+                }
+            }));
+        });
+    };
+    let lookup = move |key: String| {
+        if busy.get_untracked() {
+            return;
+        }
         let Some(path) = saved_task_path(&key) else {
             result.set(Some(Load::Failed("任务标识无效。")));
             return;
         };
+        if let Some(input) = input.get_untracked() {
+            input.set_value(&key);
+            let _ = input.focus();
+        }
         result.set(Some(Load::Pending));
         spawn_local(async move {
             let response = match api::get::<Task>(&path).await {
@@ -299,21 +352,38 @@ fn SavedTaskLookup() -> impl IntoView {
             let _ = result.try_set(Some(response));
         });
     };
+    let submit = move |event: SubmitEvent| {
+        event.prevent_default();
+        if let Some(input) = input.get_untracked() {
+            lookup(input.value());
+        }
+    };
 
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="ddns-saved-heading">
-            <h2 id="ddns-saved-heading">"已保存任务摘要"</h2>
+            <h2 id="ddns-saved-heading">"已保存的 DDNS 任务"</h2>
+            <button type="button" class="quiet" disabled=move || busy.get()
+                on:click=move |_| read_page(requested_page.get_untracked())>
+                {move || if list.with(Option::is_none) { "读取已保存列表" } else { "刷新已保存列表" }}
+            </button>
+            {move || list.with(|list| match list {
+                None => ().into_any(),
+                Some(Load::Pending) => status("正在读取已保存的 DDNS 任务列表…"),
+                Some(Load::Failed(reason)) => status(reason),
+                Some(Load::Ready(page)) => saved_tasks_table(page, read_page, lookup, busy),
+            })}
+            <h3>"已保存任务摘要"</h3>
             <p class="help">"按任务标识查看已保存的配置，包括尚未加载的草稿。"</p>
             <form class="configuration-toolbar" method="get" on:submit=submit>
                 <label for="ddns-saved-key">"任务标识（key）"</label>
                 <input id="ddns-saved-key" node_ref=input type="text" required
                     pattern=r"[A-Za-z0-9_\-]{1,64}" autocomplete="off" spellcheck="false"
-                    readonly=pending on:input=move |_| {
+                    readonly=move || busy.get() on:input=move |_| {
                         if !result.with_untracked(|result| matches!(result, Some(Load::Pending))) {
                             result.set(None);
                         }
                     }/>
-                <button type="submit" class="quiet" disabled=pending>"查看已保存任务"</button>
+                <button type="submit" class="quiet" disabled=move || busy.get()>"查看已保存任务"</button>
             </form>
             {move || result.with(|result| match result {
                 None => ().into_any(),
@@ -332,6 +402,64 @@ fn SavedTaskLookup() -> impl IntoView {
             })}
         </section>
     }
+}
+
+fn saved_tasks_table(
+    page: &SavedTasksPage,
+    read_page: impl Fn(usize) + Copy + 'static,
+    lookup: impl Fn(String) + Copy + 'static,
+    busy: Memo<bool>,
+) -> AnyView {
+    let number = page.offset / page.limit + 1;
+    let count = page.total.div_ceil(page.limit).max(1);
+    let rows = if number > count {
+        view! {
+            {status("已保存列表发生变更，该页已无任务。")}
+            <button type="button" class="quiet" disabled=move || busy.get()
+                on:click=move |_| read_page(count)>"查看最后一页"</button>
+        }
+        .into_any()
+    } else if page.items.is_empty() {
+        status("暂无可查看的已保存任务。")
+    } else {
+        let rendered = page.items.iter().map(|task| {
+            let key = task.key.clone();
+            let key_label = key.clone();
+            let name = task.label().to_owned();
+            let label = format!("查看已保存任务 · {key}");
+            view! {
+                <tr>
+                    <th scope="row"><button type="button" class="quiet" aria-label=label
+                        disabled=move || busy.get() on:click=move |_| lookup(key.clone())>{name}</button></th>
+                    <td>{key_label}</td>
+                    <td>{task.provider.clone()}</td>
+                    <td>{task.group.clone()}</td>
+                    <td>{task.record_count}</td>
+                    <td>{enabled_badge(task.enable)}</td>
+                </tr>
+            }
+        }).collect_view();
+        view! {
+            <div class="configuration-table">
+                <table aria-label="已保存的 DDNS 任务">
+                    <thead><tr><th scope="col">"名称"</th><th scope="col">"任务标识"</th>
+                        <th scope="col">"DNS 提供商"</th><th scope="col">"分组"</th>
+                        <th scope="col">"记录数"</th><th scope="col">"启用状态"</th></tr></thead>
+                    <tbody>{rendered}</tbody>
+                </table>
+            </div>
+            {page_controls("已保存任务分页", number, count, Some(busy), read_page)}
+        }
+        .into_any()
+    };
+    let omitted = page.omitted;
+    view! {
+        {(omitted > 0).then(|| view! {
+            <p class="help" role="status">{format!("已跳过 {omitted} 项无法查看的任务。")}</p>
+        })}
+        {rows}
+    }
+    .into_any()
 }
 
 fn filter_tasks<'a>(rows: &'a [Task], query: &str) -> Vec<&'a Task> {
@@ -402,7 +530,7 @@ fn records_table(result: &Load<Vec<Record>>, query: &str, requested: RwSignal<us
                 <tbody>{rendered}</tbody>
             </table>
         </div>
-        {page_controls("记录分页", page.number, page.count, requested)}
+        {page_controls("记录分页", page.number, page.count, None, move |number| requested.set(number))}
     }
     .into_any()
 }
@@ -439,18 +567,19 @@ fn page_controls(
     label: &'static str,
     current: usize,
     count: usize,
-    page: RwSignal<usize>,
+    busy: Option<Memo<bool>>,
+    go_to: impl Fn(usize) + Copy + 'static,
 ) -> AnyView {
     if count <= 1 {
         return ().into_any();
     }
     view! {
         <nav aria-label=label class="list-pagination">
-            <button type="button" class="quiet" disabled={current <= 1}
-                on:click=move |_| page.set(current - 1)>"上一页"</button>
+            <button type="button" class="quiet" disabled=move || { current <= 1 || busy.is_some_and(|busy| busy.get()) }
+                on:click=move |_| go_to(current - 1)>"上一页"</button>
             <span role="status">{format!("第 {current}/{count} 页")}</span>
-            <button type="button" class="quiet" disabled={current >= count}
-                on:click=move |_| page.set(current + 1)>"下一页"</button>
+            <button type="button" class="quiet" disabled=move || { current >= count || busy.is_some_and(|busy| busy.get()) }
+                on:click=move |_| go_to(current + 1)>"下一页"</button>
         </nav>
     }
     .into_any()
@@ -458,7 +587,8 @@ fn page_controls(
 
 #[cfg(test)]
 mod tests {
-    use super::{Task, records_path, saved_task_path};
+    use super::{SavedTasksPage, Task, records_path, saved_task_path};
+    use serde_json::json;
 
     #[test]
     fn record_requests_require_a_valid_task_key() {
@@ -509,5 +639,30 @@ mod tests {
         assert_eq!(task.group, "sites");
         assert_eq!(task.record_count, 0);
         assert!(!task.enable);
+    }
+
+    #[test]
+    fn saved_task_page_requires_the_requested_window_and_addressable_keys() {
+        let mut page = json!({
+            "items": [{"key":"draft-51","name":"Draft","provider":"cloudflare","group":"",
+                "enable":false,"recordCount":0}],
+            "offset": 50, "limit": 50, "total": 51, "omitted": 3,
+        });
+        let parse = |page: &serde_json::Value| {
+            serde_json::from_value::<SavedTasksPage>(page.clone()).unwrap()
+        };
+        let result = parse(&page).validate(50).unwrap();
+        assert_eq!(result.items[0].key, "draft-51");
+        assert_eq!(result.omitted, 3);
+        assert!(parse(&page).validate(0).is_err());
+
+        page["items"][0]["key"] = json!("unsafe/key");
+        assert!(parse(&page).validate(50).is_err());
+        page["items"] = json!([]);
+        assert!(parse(&page).validate(50).is_err());
+        page["total"] = json!(10);
+        assert!(parse(&page).validate(50).is_ok());
+        page["limit"] = json!(1);
+        assert!(parse(&page).validate(50).is_err());
     }
 }
