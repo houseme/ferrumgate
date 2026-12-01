@@ -220,6 +220,8 @@ fn valid_entry_segment(name: &str) -> bool {
 #[derive(Deserialize)]
 struct EntryStatResponse {
     entry: EntryStat,
+    #[serde(rename = "readOnly")]
+    read_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -229,6 +231,7 @@ struct EntryStat {
     path: String,
     is_dir: bool,
     size: u64,
+    modified: Option<String>,
 }
 
 impl EntryStatResponse {
@@ -239,15 +242,35 @@ impl EntryStatResponse {
         Ok(if is_dir {
             EntryResult::Directory
         } else {
-            EntryResult::File(self.entry.size)
+            EntryResult::File(FileMetadata {
+                size: self.entry.size,
+                modified: self.entry.modified,
+                read_only: self.read_only,
+            })
         })
     }
 }
 
 enum EntryResult {
     Directory,
-    File(u64),
+    File(FileMetadata),
     Entries(Vec<MountRootListEntry>),
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct FileMetadata {
+    size: u64,
+    modified: Option<String>,
+    read_only: Option<bool>,
+}
+
+impl FileMetadata {
+    fn writable(&self) -> bool {
+        self.read_only == Some(false)
+            && self.modified.as_ref().is_some_and(|timestamp| {
+                (20..=30).contains(&timestamp.len()) && timestamp.ends_with('Z')
+            })
+    }
 }
 
 struct EntryRead {
@@ -388,6 +411,42 @@ enum DirectoryCreation {
     Pending,
     Complete,
     NeedsRefresh(&'static str),
+}
+
+enum FileRename {
+    Idle,
+    Pending,
+    Complete,
+    NeedsRefresh(&'static str),
+}
+
+#[derive(Clone)]
+struct RenameSource {
+    key: String,
+    name: String,
+    index: usize,
+    metadata: FileMetadata,
+}
+
+#[derive(Serialize)]
+struct RenameRequest<'a> {
+    from: &'a str,
+    to: &'a str,
+}
+
+#[derive(Deserialize)]
+struct RenameReceipt {
+    ok: bool,
+    from: String,
+    to: String,
+}
+
+impl RenameReceipt {
+    fn confirm(self, from: &str, to: &str) -> Result<(), Error> {
+        (self.ok && self.from == from && self.to == to)
+            .then_some(())
+            .ok_or(Error::BadResponse)
+    }
 }
 
 #[derive(Serialize)]
@@ -564,6 +623,7 @@ struct RootPanel {
     child_entry: RwSignal<Option<EntryRead>>,
     child_directory: DirectoryPage,
     creation: RwSignal<DirectoryCreation>,
+    rename: RwSignal<FileRename>,
 }
 
 impl RootPanel {
@@ -578,6 +638,7 @@ impl RootPanel {
             child_entry: RwSignal::new(None::<EntryRead>),
             child_directory: DirectoryPage::new(child, EntryRead::entries),
             creation: RwSignal::new(DirectoryCreation::Editing(None)),
+            rename: RwSignal::new(FileRename::Idle),
         }
     }
 }
@@ -723,6 +784,9 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                         .creation
                         .with(|state| matches!(state, DirectoryCreation::Pending))
                     || root
+                        .rename
+                        .with(|state| matches!(state, FileRename::Pending))
+                    || root
                         .entry
                         .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
                     || root
@@ -755,6 +819,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                                 root.child.set(None);
                                 root.child_entry.set(None);
                                 root.creation.set(DirectoryCreation::Editing(None));
+                                root.rename.set(FileRename::Idle);
                             }
                             mounts.dispatch(());
                         }
@@ -1017,6 +1082,7 @@ fn root_read_button(
                     return;
                 }
                 root.creation.set(DirectoryCreation::Editing(None));
+                root.rename.set(FileRename::Idle);
                 if begin_root_read(root, &key, &name, operation) {
                     let path = path.clone();
                     spawn_local(load_root(root, path, operation, mount_writable));
@@ -1124,6 +1190,12 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
                 DirectoryCreation::Complete => Some("目录已创建。"),
                 DirectoryCreation::NeedsRefresh(message) => Some(*message),
                 _ => None,
+            }.map(|message| view! { <p class="configuration-message" role="status">{message}</p> }))}
+            {move || root.rename.with(|state| match state {
+                FileRename::Pending => Some("正在核对源文件并重命名…"),
+                FileRename::Complete => Some("文件已重命名。"),
+                FileRename::NeedsRefresh(message) => Some(*message),
+                FileRename::Idle => None,
             }.map(|message| view! { <p class="configuration-message" role="status">{message}</p> }))}
             {move || root.entry.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
             {move || root.child.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
@@ -1721,6 +1793,209 @@ fn entry_download_link(
     })
 }
 
+fn validate_rename(root: RootPanel, source: &RenameSource, to: &str) -> Result<(), &'static str> {
+    if to == source.name || to.len() > MAX_NEW_DIRECTORY_NAME_BYTES || !valid_entry_segment(to) {
+        return Err("请输入不同的合法文件名，最多 255 字节。");
+    }
+    let verified = root.entry.with_untracked(|entry| {
+        entry.as_ref().is_some_and(|entry| {
+            entry.parent.is_none()
+                && entry.key == source.key
+                && entry.index == source.index
+                && entry.name == source.name
+                && matches!(entry.outcome.as_ref(), Some(Ok(EntryResult::File(metadata))) if metadata == &source.metadata && metadata.writable())
+        })
+    });
+    if !verified
+        || !root
+            .directory
+            .with_visible_rows(|rows| rows.contains(&source.index))
+    {
+        return Err("请重新选择当前清单中已核对的源文件。");
+    }
+    root.read.with_untracked(|read| {
+        let read = read
+            .as_ref()
+            .filter(|read| {
+                read.writable(&source.key)
+                    && current_entry(read, &source.key, source.index, &source.name, false)
+            })
+            .ok_or("请重新读取可写挂载的根目录清单。")?;
+        if read
+            .current_entries()
+            .is_some_and(|entries| entries.iter().any(|entry| entry.name == to))
+        {
+            return Err("同名条目已存在。");
+        }
+        Ok(())
+    })
+}
+
+fn rename_error(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403 | 404 | 501) => "当前无法重命名文件。请重新读取根目录清单。",
+        Error::Http(409) => "目标名称发生冲突。请重新读取根目录清单。",
+        _ => "未能确认重命名结果。请重新读取根目录清单。",
+    }
+}
+
+fn rename_root_file(source: RenameSource, to: String, root: RootPanel, pending: Memo<bool>) {
+    if pending.get_untracked()
+        || root
+            .rename
+            .with_untracked(|state| matches!(state, FileRename::NeedsRefresh(_)))
+    {
+        return;
+    }
+    if let Err(message) = validate_rename(root, &source, &to) {
+        root.rename.set(FileRename::NeedsRefresh(message));
+        return;
+    }
+    let (Some(stat), Some(list)) = (
+        local_file_path(&source.key, RootOperation::Stat),
+        local_file_path(&source.key, RootOperation::List),
+    ) else {
+        return;
+    };
+    let Some(mount_name) = root
+        .read
+        .with_untracked(|read| read.as_ref().map(|read| read.name.clone()))
+    else {
+        return;
+    };
+    let encoded = String::from(web_sys::js_sys::encode_uri_component(&source.name));
+    let stat_path = format!("{stat}?path={encoded}");
+    let rename_path = format!("api/storage/files/{}/rename", source.key);
+    root.rename.set(FileRename::Pending);
+    spawn_local(async move {
+        let fresh = api::get::<EntryStatResponse>(&stat_path)
+            .await
+            .and_then(|response| response.for_target(&source.name, &source.name, false));
+        if root
+            .rename
+            .try_with_untracked(|state| matches!(state, FileRename::Pending))
+            != Some(true)
+        {
+            return;
+        }
+        let state = if matches!(fresh, Ok(EntryResult::File(metadata)) if metadata == source.metadata)
+            && validate_rename(root, &source, &to).is_ok()
+        {
+            let outcome = api::post::<RenameReceipt>(
+                &rename_path,
+                &RenameRequest {
+                    from: &source.name,
+                    to: &to,
+                },
+            )
+            .await
+            .and_then(|response| response.confirm(&source.name, &to));
+            match outcome {
+                Ok(()) => {
+                    if begin_root_read(root, &source.key, &mount_name, RootOperation::List) {
+                        load_root(root, list, RootOperation::List, true).await;
+                    }
+                    FileRename::Complete
+                }
+                Err(error) => FileRename::NeedsRefresh(rename_error(&error)),
+            }
+        } else {
+            FileRename::NeedsRefresh("源文件已变化或无法核对。请重新读取根目录清单。")
+        };
+        if matches!(state, FileRename::NeedsRefresh(_)) {
+            let _ = root.entry.try_set(None);
+        }
+        let _ = root.rename.try_set(state);
+    });
+}
+
+fn entry_rename_view(
+    read: &EntryRead,
+    metadata: &FileMetadata,
+    root: RootPanel,
+    pending: Memo<bool>,
+) -> Option<impl IntoView + use<>> {
+    if read.parent.is_some()
+        || !metadata.writable()
+        || !valid_mount_key(&read.key)
+        || !root.read.with(|current| {
+            current
+                .as_ref()
+                .is_some_and(|current| current.writable(&read.key))
+        })
+        || current_download_target(read, root).as_deref() != Some(read.name.as_str())
+    {
+        return None;
+    }
+    let source = RenameSource {
+        key: read.key.clone(),
+        name: read.name.clone(),
+        index: read.index,
+        metadata: metadata.clone(),
+    };
+    let preview_source = source.clone();
+    let input = NodeRef::<leptos::html::Input>::new();
+    let proposed = RwSignal::new(None::<String>);
+    let validation = RwSignal::new(None::<&'static str>);
+    let enabled = move || {
+        !pending.get()
+            && !root
+                .rename
+                .with(|state| matches!(state, FileRename::NeedsRefresh(_)))
+    };
+    Some(view! {
+        <section class="configuration-panel" aria-labelledby="mount-rename-heading">
+            <h4 id="mount-rename-heading">"重命名根目录文件"</h4>
+            <form class="configuration-toolbar" on:submit=move |event: leptos::ev::SubmitEvent| {
+                event.prevent_default();
+                    if pending.get_untracked()
+                        || root.rename.with_untracked(|state| matches!(state, FileRename::NeedsRefresh(_)))
+                        || proposed.with_untracked(Option::is_some)
+                    {
+                    return;
+                }
+                let Some(input) = input.get_untracked() else { return; };
+                let to = input.value();
+                match validate_rename(root, &preview_source, &to) {
+                    Ok(()) => {
+                        validation.set(None);
+                        proposed.set(Some(to));
+                    }
+                    Err(message) => validation.set(Some(message)),
+                }
+            }>
+                <label for="mount-rename-name">"新文件名"</label>
+                <input id="mount-rename-name" type="text" node_ref=input required
+                    maxlength=MAX_NEW_DIRECTORY_NAME_BYTES
+                    readonly=move || !enabled() || proposed.with(Option::is_some)/>
+                {move || proposed.with(|proposed_name| match proposed_name {
+                    Some(to) => {
+                        let source = source.clone();
+                        let prompt = format!("将「{}」重命名为「{to}」？", source.name);
+                        let to = to.clone();
+                        view! {
+                            <p class="configuration-message" role="status">{prompt}</p>
+                            <button type="button" class="quiet" disabled=move || pending.get()
+                                on:click=move |_| proposed.set(None)>"取消"</button>
+                            <button type="button" disabled=move || !enabled()
+                                on:click=move |_| {
+                                    if proposed.with_untracked(|name| name.as_deref() == Some(to.as_str())) {
+                                        rename_root_file(source.clone(), to.clone(), root, pending);
+                                    }
+                                }>"确认重命名"</button>
+                        }.into_any()
+                    }
+                    None => view! {
+                        <button type="submit" disabled=move || !enabled()>"预览重命名"</button>
+                    }.into_any(),
+                })}
+                {move || validation.get().map(|message| view! { <p class="configuration-message" role="status">{message}</p> })}
+            </form>
+        </section>
+    })
+}
+
 fn entry_read_view(
     read: &EntryRead,
     root: RootPanel,
@@ -1761,14 +2036,18 @@ fn entry_read_view(
             <dl class="perf-card-body perf-readings"><div><dt>"类型"</dt><dd>"目录"</dd></div></dl>
         }
         .into_any(),
-        Some(Ok(EntryResult::File(bytes))) => view! {
+        Some(Ok(EntryResult::File(metadata))) => {
+            let bytes = metadata.size;
+            view! {
             <dl class="perf-card-body perf-readings">
                 <div><dt>"类型"</dt><dd>"普通文件"</dd></div>
                 <div><dt>"逻辑大小"</dt><dd>{format!("{bytes} 字节")}</dd></div>
             </dl>
             {entry_download_link(read, root, pending)}
+            {entry_rename_view(read, metadata, root, pending)}
+            }
+            .into_any()
         }
-        .into_any(),
         Some(Ok(EntryResult::Entries(_))) => ().into_any(),
     };
     let directory = read.entries().map(|entries| {
@@ -1934,6 +2213,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rename_preflight_compares_the_exact_writable_file_metadata_and_receipt() {
+        let mut response = serde_json::json!({"readOnly":false,"entry":{
+            "name":"source.txt","path":"source.txt","isDir":false,"size":12,
+            "modified":"2026-12-02T00:00:00.001Z"
+        }});
+        let read = |value| {
+            let parsed: EntryStatResponse = serde_json::from_value(value).unwrap();
+            match parsed.for_target("source.txt", "source.txt", false) {
+                Ok(EntryResult::File(metadata)) => metadata,
+                _ => panic!("expected a root file"),
+            }
+        };
+        let source = read(response.clone());
+        assert!(source.writable());
+        response["entry"]["modified"] = "2026-12-02T00:00:00.002Z".into();
+        assert!(source != read(response.clone()));
+        response["readOnly"] = true.into();
+        assert!(!read(response).writable());
+
+        let receipt = |from, to| {
+            serde_json::from_value::<RenameReceipt>(
+                serde_json::json!({"ok":true,"from":from,"to":to}),
+            )
+            .unwrap()
+        };
+        assert!(
+            receipt("source.txt", "next.txt")
+                .confirm("source.txt", "next.txt")
+                .is_ok()
+        );
+        assert!(matches!(
+            receipt("source.txt", "other.txt").confirm("source.txt", "next.txt"),
+            Err(Error::BadResponse)
+        ));
+        assert!(matches!(
+            receipt("parent/source.txt", "next.txt").confirm("source.txt", "next.txt"),
+            Err(Error::BadResponse)
+        ));
+    }
+
+    #[test]
     fn directory_creation_requires_a_current_writable_root_from_both_views() {
         let mut read = RootRead::start(None, "local", "Mount", RootOperation::List);
         for (json, mount_writable, writable) in [
@@ -2058,7 +2378,10 @@ mod tests {
             name: "old.txt".into(),
             parent: None,
             operation: RootOperation::Stat,
-            outcome: Some(Ok(EntryResult::File(10))),
+            outcome: Some(Ok(EntryResult::File(FileMetadata {
+                size: 10,
+                ..FileMetadata::default()
+            }))),
             retained_entries: None,
         };
         let mut read = RootRead::start(Some(previous), "local", "Mount", RootOperation::List);
@@ -2167,7 +2490,10 @@ mod tests {
             Some("folder"),
             RootOperation::Stat,
         );
-        stat.finish(Ok(EntryResult::File(10)));
+        stat.finish(Ok(EntryResult::File(FileMetadata {
+            size: 10,
+            ..FileMetadata::default()
+        })));
         assert!(visible_download_target(&stat, &root, &[0], Some((&previous, &[0]))).is_some());
 
         let mut read = EntryRead::start(
@@ -2492,7 +2818,7 @@ mod tests {
         };
         assert!(matches!(
             response().for_target("report.txt", "report.txt", false),
-            Ok(EntryResult::File(12))
+            Ok(EntryResult::File(FileMetadata { size: 12, .. }))
         ));
         assert!(matches!(
             response().for_target("Report.txt", "report.txt", false),
@@ -2534,7 +2860,10 @@ mod tests {
             name: entries[DEFAULT_PAGE_SIZE].name.clone(),
             parent: None,
             operation: RootOperation::Stat,
-            outcome: Some(Ok(EntryResult::File(7))),
+            outcome: Some(Ok(EntryResult::File(FileMetadata {
+                size: 7,
+                ..FileMetadata::default()
+            }))),
             retained_entries: None,
         };
         let current = RootRead {
@@ -2624,7 +2953,10 @@ mod tests {
             name: name.into(),
             parent: Some(parent.into()),
             operation: RootOperation::Stat,
-            outcome: Some(Ok(EntryResult::File(5))),
+            outcome: Some(Ok(EntryResult::File(FileMetadata {
+                size: 5,
+                ..FileMetadata::default()
+            }))),
             retained_entries: None,
         };
         let root_rows = matching_source_indices(root.entries().unwrap(), "档案", Some(true));
@@ -2652,7 +2984,10 @@ mod tests {
             visible_download_target(&verified, &root, &root_rows, Some((&listing, &child_rows)))
                 .is_none()
         );
-        verified.outcome = Some(Ok(EntryResult::File(5)));
+        verified.outcome = Some(Ok(EntryResult::File(FileMetadata {
+            size: 5,
+            ..FileMetadata::default()
+        })));
         root.outcome = Some(Ok(listed_entries(page_entries(
             "elsewhere",
             "elsewhere",
@@ -2900,7 +3235,7 @@ mod tests {
         };
         assert!(matches!(
             response().for_target("report.txt", "parent/report.txt", false),
-            Ok(EntryResult::File(17))
+            Ok(EntryResult::File(FileMetadata { size: 17, .. }))
         ));
         assert!(matches!(
             response().for_target("report.txt", "other/report.txt", false),
