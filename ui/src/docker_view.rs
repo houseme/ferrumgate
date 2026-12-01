@@ -312,14 +312,16 @@ struct ImageHistoryEntry {
 }
 
 #[derive(Deserialize)]
-struct ImagePlatform {
+struct ImageDetails {
     id: String,
     os: Option<String>,
     architecture: Option<String>,
     variant: Option<String>,
+    created: Option<String>,
+    size: Option<u64>,
 }
 
-impl ImagePlatform {
+impl ImageDetails {
     fn validate_identity(self, id: &str) -> Result<Self, Error> {
         if self.id == id {
             Ok(self)
@@ -354,7 +356,7 @@ impl ImageRead {
 }
 
 enum ImageSnapshot {
-    Platform(ImagePlatform),
+    Platform(ImageDetails),
     History(Vec<ImageHistoryEntry>),
 }
 
@@ -587,7 +589,7 @@ fn load_image_selection(
     spawn_local(async move {
         let path = kind.path(&id);
         let result = match kind {
-            ImageRead::Platform => api::get::<ImagePlatform>(&path)
+            ImageRead::Platform => api::get::<ImageDetails>(&path)
                 .await
                 .and_then(|platform| platform.validate_identity(&id))
                 .map(ImageSnapshot::Platform),
@@ -1084,7 +1086,7 @@ fn image_table(
                                 view! { <p role="status">{label}</p> }.into_any()
                             }
                             Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
-                            Load::Ready(ImageSnapshot::Platform(platform)) => image_platform_view(platform).into_any(),
+                            Load::Ready(ImageSnapshot::Platform(details)) => image_details_view(details).into_any(),
                             Load::Ready(ImageSnapshot::History(entries)) => image_history_view(entries, panels.history_page),
                         };
                         view! { <tr><td colspan="6">{content}</td></tr> }
@@ -1122,11 +1124,63 @@ fn extra_image_tags(tags: &[String], requested: RwSignal<usize>) -> impl IntoVie
     }
 }
 
-fn image_platform_view(platform: &ImagePlatform) -> impl IntoView + use<> {
+fn image_created_at(value: &str) -> Option<&str> {
+    if !(20..=35).contains(&value.len()) {
+        return None;
+    }
+    let (whole, rest) = value.split_at_checked(19)?;
+    if !whole.bytes().enumerate().all(|(index, byte)| match index {
+        4 | 7 => byte == b'-',
+        10 => byte == b'T',
+        13 | 16 => byte == b':',
+        _ => byte.is_ascii_digit(),
+    }) {
+        return None;
+    }
+    let fraction = if let Some(fraction) = rest.strip_suffix('Z') {
+        fraction
+    } else {
+        let (fraction, zone) = rest.split_at_checked(rest.len().checked_sub(6)?)?;
+        let [b'+' | b'-', a, b, b':', c, d] = zone.as_bytes() else {
+            return None;
+        };
+        if ![a, b, c, d].into_iter().all(u8::is_ascii_digit)
+            || zone[1..3].parse::<u8>().ok()? > 23
+            || zone[4..6].parse::<u8>().ok()? > 59
+        {
+            return None;
+        }
+        fraction
+    };
+    if !fraction.is_empty()
+        && !fraction.strip_prefix('.').is_some_and(|nanos| {
+            (1..=9).contains(&nanos.len()) && nanos.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let year = whole[..4].parse::<u16>().ok()?;
+    let month = whole[5..7].parse::<u8>().ok()?;
+    let day = whole[8..10].parse::<u8>().ok()?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u8::from(leap),
+        _ => return None,
+    };
+    ((1..=days).contains(&day)
+        && whole[11..13].parse::<u8>().ok()? < 24
+        && whole[14..16].parse::<u8>().ok()? < 60
+        && whole[17..19].parse::<u8>().ok()? < 60)
+        .then_some(value)
+}
+
+fn image_details_view(details: &ImageDetails) -> impl IntoView + use<> {
     let fields = [
-        ("操作系统", platform.os.as_deref()),
-        ("架构", platform.architecture.as_deref()),
-        ("架构变体", platform.variant.as_deref()),
+        ("操作系统", details.os.as_deref()),
+        ("架构", details.architecture.as_deref()),
+        ("架构变体", details.variant.as_deref()),
     ];
     let readings = fields
         .into_iter()
@@ -1135,7 +1189,27 @@ fn image_platform_view(platform: &ImagePlatform) -> impl IntoView + use<> {
             view! { <div><dt>{label}</dt><dd>{value}</dd></div> }
         })
         .collect_view();
-    view! { <dl class="perf-readings" aria-label="镜像平台">{readings}</dl> }
+    let created = match details.created.as_deref() {
+        Some(timestamp) => image_created_at(timestamp).map_or_else(
+            || "未知".into_any(),
+            |timestamp| {
+                let datetime = timestamp.to_owned();
+                let label = datetime.clone();
+                view! { <time datetime=datetime>{label}</time> }.into_any()
+            },
+        ),
+        None => "未提供".into_any(),
+    };
+    let size = details
+        .size
+        .map_or_else(|| "未提供".to_owned(), bytes_label);
+    view! {
+        <dl class="perf-readings" aria-label="镜像详情">
+            {readings}
+            <div><dt>"创建时间"</dt><dd>{created}</dd></div>
+            <div><dt>"镜像大小"</dt><dd>{size}</dd></div>
+        </dl>
+    }
 }
 
 fn image_history_view(entries: &[ImageHistoryEntry], requested: RwSignal<usize>) -> AnyView {
@@ -1826,26 +1900,57 @@ mod tests {
     }
 
     #[test]
-    fn image_platform_accepts_missing_metadata_and_rejects_a_mismatched_image() {
+    fn image_details_accept_missing_metadata_and_reject_a_mismatched_image() {
         let id = format!("sha256:{}", "a".repeat(64));
-        let legacy: ImagePlatform =
-            serde_json::from_value(serde_json::json!({"id": &id, "size": 0})).unwrap();
+        let legacy: ImageDetails = serde_json::from_value(serde_json::json!({"id": &id})).unwrap();
         let legacy = legacy.validate_identity(&id).unwrap();
         assert!(legacy.os.is_none() && legacy.architecture.is_none() && legacy.variant.is_none());
+        assert!(legacy.created.is_none() && legacy.size.is_none());
+        let empty: ImageDetails =
+            serde_json::from_value(serde_json::json!({"id": &id, "size": 0, "created": null}))
+                .unwrap();
+        assert_eq!(empty.size.map(bytes_label).as_deref(), Some("0 B"));
+        assert!(empty.created.is_none());
 
         let payload = serde_json::json!({
             "id": &id, "os": "linux", "architecture": "arm64", "variant": "v8",
             "created": "2026-10-01T10:00:00Z", "size": 32768, "config": {"env": ["private"]},
         });
-        let metadata: ImagePlatform = serde_json::from_value(payload).unwrap();
+        let metadata: ImageDetails = serde_json::from_value(payload).unwrap();
         assert_eq!(metadata.os.as_deref(), Some("linux"));
         assert_eq!(metadata.architecture.as_deref(), Some("arm64"));
         assert_eq!(metadata.variant.as_deref(), Some("v8"));
+        assert_eq!(
+            metadata.created.as_deref().and_then(image_created_at),
+            Some("2026-10-01T10:00:00Z")
+        );
+        assert_eq!(metadata.size.map(bytes_label).as_deref(), Some("32.0 KiB"));
         let other = format!("sha256:{}", "b".repeat(64));
         assert!(matches!(
             metadata.validate_identity(&other),
             Err(Error::BadResponse)
         ));
+    }
+
+    #[test]
+    fn image_created_at_accepts_bounded_calendar_timestamps_with_an_explicit_offset() {
+        for value in [
+            "2026-10-01T10:00:00Z",
+            "2024-02-29T23:59:59.123456789+08:00",
+            "2026-10-01T10:00:00.1-05:30",
+        ] {
+            assert_eq!(image_created_at(value), Some(value));
+        }
+        for invalid in [
+            "2026-10-01T10:00:00",
+            "2026-02-29T23:00:00Z",
+            "2024-02-29T24:00:00Z",
+            "2024-02-29T23:00:00+24:00",
+            "2024-02-29T23:00:00.1234567890Z",
+            "unix:///private/docker.sock",
+        ] {
+            assert!(image_created_at(invalid).is_none());
+        }
     }
 
     #[test]
