@@ -207,9 +207,9 @@ pub fn ConfirmView() -> impl IntoView {
                         let before_restart = confirmation.status == Phase::WaitRestart;
                         let rollback_label = if before_restart { "撤销待重启变更" } else { "回退并重启" };
                         let rollback_prompt = if before_restart {
-                            "撤销这项待重启的设置将恢复此次保存前的模块开关。"
+                            "撤销这项待重启的变更将恢复此次保存前的设置。"
                         } else {
-                            "服务将排空现有连接并重启，恢复此次保存前的模块开关。"
+                            "服务将排空现有连接并重启，恢复此次保存前的设置。"
                         };
                         let active_origin = confirmation.direct_confirmation_origin().map(str::to_owned);
                         view! {

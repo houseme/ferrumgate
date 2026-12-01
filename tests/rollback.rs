@@ -614,6 +614,28 @@ async fn check_pending_save_on_start(wait_restart: bool) -> Result<()> {
 }
 
 #[cfg(unix)]
+async fn management_ready(
+    logs: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
+    mut observe: impl FnMut(&str),
+) -> Result<std::net::SocketAddr> {
+    use anyhow::Context as _;
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(line) = logs.next_line().await? {
+            observe(&line);
+            if line.contains("management ready") {
+                return Ok(line
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("listen="))
+                    .context("management address")?
+                    .parse()?);
+            }
+        }
+        anyhow::bail!("fgate exited before management was ready");
+    })
+    .await?
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> Result<()> {
     guarded_settings_restore_after_restart(GuardedRollbackSource::Expiry).await
@@ -650,31 +672,10 @@ async fn guarded_settings_restore_after_restart(source: GuardedRollbackSource) -
     use hyper_util::rt::TokioIo;
     use serde_json::Value;
     use tokio::{
-        io::{AsyncBufReadExt, BufReader, Lines},
+        io::{AsyncBufReadExt, BufReader},
         net::TcpStream,
-        process::ChildStderr,
         time::timeout,
     };
-
-    async fn management_ready(
-        logs: &mut Lines<BufReader<ChildStderr>>,
-        mut observe: impl FnMut(&str),
-    ) -> Result<SocketAddr> {
-        timeout(DEADLINE, async {
-            while let Some(line) = logs.next_line().await? {
-                observe(&line);
-                if line.contains("management ready") {
-                    return Ok(line
-                        .split_whitespace()
-                        .find_map(|word| word.strip_prefix("listen="))
-                        .context("management address")?
-                        .parse()?);
-                }
-            }
-            anyhow::bail!("fgate exited before management was ready");
-        })
-        .await?
-    }
 
     async fn request(
         address: SocketAddr,
@@ -855,6 +856,284 @@ async fn guarded_settings_restore_after_restart(source: GuardedRollbackSource) -
 
     nix_kill(pid).await?;
     assert!(timeout(DEADLINE, child.wait()).await??.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_listener_stages_cancels_and_recovers_from_a_startup_conflict() -> Result<()> {
+    use std::net::SocketAddr;
+
+    use anyhow::Context as _;
+    use fg_auth::AccountManager;
+    use futures_util::{SinkExt, StreamExt};
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Method, Request, StatusCode, body::Bytes, client::conn::http1, header};
+    use hyper_util::rt::TokioIo;
+    use serde_json::Value;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+    use tokio_tungstenite::{
+        client_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
+
+    const SETTINGS: &str = "/api/system/settings";
+    async fn request(
+        address: SocketAddr,
+        cookie: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        revision: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
+        timeout(DEADLINE, async {
+            let io = TcpStream::connect(address).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(io)).await?;
+            tokio::spawn(connection);
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, address.to_string())
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, format!("http://{address}"))
+                .header(header::CONNECTION, "close");
+            if let Some(revision) = revision {
+                builder = builder.header(header::IF_MATCH, format!("\"{revision}\""));
+            }
+            let bytes = if let Some(body) = body {
+                builder = builder
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-gately-confirm", "1");
+                serde_json::to_vec(&body)?
+            } else {
+                Vec::new()
+            };
+            let response = sender
+                .send_request(builder.body(Full::new(Bytes::from(bytes)))?)
+                .await?;
+            let status = response.status();
+            let body = response.into_body().collect().await?.to_bytes();
+            Ok((status, serde_json::from_slice(&body)?))
+        })
+        .await?
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(dir.path())?;
+    let original_reservation = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let original = original_reservation.local_addr()?;
+    let occupied = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let candidate = occupied.local_addr()?;
+    let original_bytes = format!("{{ \"listen\" : \"{original}\" }}\n");
+    store.write_raw("ferrumgate", original_bytes.as_bytes())?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Initial-bind$Fixture123"))?;
+    accounts.change_credentials(
+        "Initial-bind$Fixture123",
+        "operator",
+        "Active-bind$Fixture123",
+    )?;
+    let admin = accounts
+        .login("operator", "Active-bind$Fixture123")?
+        .context("administrator session")?;
+    let cookie = format!("gately_token={}", admin.token);
+    drop(accounts);
+
+    let spawn = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["run", "-c"])
+            .arg(dir.path())
+            .args(flags)
+            .env_remove("FERRUMGATE_APPLY_DIR")
+            .env_remove("FERRUMGATE_AUTO_UPDATE_CHECK")
+            .env_remove("FERRUMGATE_DEMO")
+            .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+            .env("FERRUMGATE_LOG_LEVEL", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+    };
+
+    drop(original_reservation);
+    let mut child = spawn(&[])?;
+    let pid = child.id().context("fgate PID")?;
+    let mut logs = BufReader::new(child.stderr.take().context("startup log")?).lines();
+    assert_eq!(management_ready(&mut logs, |_| {}).await?, original);
+    let proposal = json!({"listen":candidate.to_string()});
+    for (body, want) in [
+        (proposal.clone(), StatusCode::CONFLICT),
+        (json!({"listen":"127.0.0.1:0"}), StatusCode::BAD_REQUEST),
+        (json!({"listen":"0.0.0.0:16680"}), StatusCode::BAD_REQUEST),
+        (
+            json!({"listen":candidate.to_string(),"disabledModules":["webservice"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            request(original, &cookie, Method::PUT, SETTINGS, Some(body), None)
+                .await?
+                .0,
+            want
+        );
+        assert!(fg_config::confirm::read_state(dir.path()).is_none());
+        assert_eq!(
+            store.load_raw("ferrumgate")?.as_deref(),
+            Some(original_bytes.as_bytes())
+        );
+    }
+    drop(occupied);
+    let stage = || {
+        request(
+            original,
+            &cookie,
+            Method::PUT,
+            SETTINGS,
+            Some(proposal.clone()),
+            None,
+        )
+    };
+    let (status, response) = stage().await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["restartRequired"], true);
+    let pending = fg_config::confirm::read_state(dir.path()).context("guarded listener save")?;
+    assert!(pending.wait_restart);
+    assert_eq!(
+        request(
+            original,
+            &cookie,
+            Method::POST,
+            "/api/system/confirm/rollback",
+            None,
+            Some(&pending.id),
+        )
+        .await?,
+        (StatusCode::OK, json!({"result":"rolledBack"}))
+    );
+    let (status, response) = request(original, &cookie, Method::GET, SETTINGS, None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response["listen"], original.to_string());
+    assert_eq!(response["restartRequired"], false);
+    assert_eq!(
+        store.load_raw("ferrumgate")?.as_deref(),
+        Some(original_bytes.as_bytes())
+    );
+
+    let (status, response) = stage().await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    // Occupy the candidate after preflight, so only the real bind can detect
+    // the race. The failed startup must restore the original prior to service.
+    let racer = TcpListener::bind(candidate).await?;
+    assert_eq!(
+        request(
+            original,
+            &cookie,
+            Method::POST,
+            "/api/system/restart",
+            None,
+            None
+        )
+        .await?,
+        (StatusCode::OK, json!({"ok":true}))
+    );
+    let mut recovered = false;
+    let restored = management_ready(&mut logs, |line| {
+        if line.contains("unconfirmed save rolled back on startup") {
+            assert!(line.contains("reason=\"listenerBind\""), "{line}");
+            recovered = true;
+        }
+    })
+    .await?;
+    assert!(recovered && restored == original);
+    assert_eq!(child.id(), Some(pid));
+    assert_eq!(
+        store.load_raw("ferrumgate")?.as_deref(),
+        Some(original_bytes.as_bytes())
+    );
+    assert!(fg_config::confirm::read_state(dir.path()).is_none());
+    drop(racer);
+    let (status, response) = stage().await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(
+        request(
+            original,
+            &cookie,
+            Method::POST,
+            "/api/system/restart",
+            None,
+            None
+        )
+        .await?,
+        (StatusCode::OK, json!({"ok":true}))
+    );
+    assert_eq!(management_ready(&mut logs, |_| {}).await?, candidate);
+    let (status, active) = request(
+        candidate,
+        &cookie,
+        Method::GET,
+        "/api/system/confirm/offer",
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{active}");
+    let candidate_origin = format!("http://{candidate}");
+    assert_eq!(active["confirmationOrigin"], candidate_origin);
+    let proof = active["confirmationProof"].as_str().context("proof")?;
+    let confirmation = timeout(DEADLINE, async {
+        let mut upgrade = format!("ws://{candidate}/api/system/confirm/connect-versioned")
+            .into_client_request()?;
+        upgrade
+            .headers_mut()
+            .insert(header::ORIGIN, candidate_origin.parse()?);
+        upgrade
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse()?);
+        let (mut socket, _) = client_async(upgrade, TcpStream::connect(candidate).await?).await?;
+        socket
+            .send(Message::text(format!("confirm:{proof}")))
+            .await?;
+        let message = socket.next().await.context("confirmation result")??;
+        Ok::<Value, anyhow::Error>(serde_json::from_str(message.to_text()?)?)
+    })
+    .await??;
+    assert_eq!(confirmation, json!({"result":"confirmed"}));
+    assert!(fg_config::confirm::read_state(dir.path()).is_none());
+    assert_eq!(
+        store
+            .load_raw("ferrumgate")?
+            .map(|raw| serde_json::from_slice::<Value>(&raw))
+            .transpose()?
+            .context("confirmed settings")?["listen"],
+        candidate.to_string()
+    );
+    nix_kill(pid).await?;
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+
+    let mut overridden = spawn(&["--admin-listen", "127.0.0.1:0"])?;
+    let mut logs =
+        BufReader::new(overridden.stderr.take().context("override startup log")?).lines();
+    let override_address = management_ready(&mut logs, |_| {}).await?;
+    let (status, response) = request(
+        override_address,
+        &cookie,
+        Method::PUT,
+        SETTINGS,
+        Some(json!({"listen":original.to_string()})),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response["error"],
+        "guarded HTTP listener staging is unavailable for this launch"
+    );
+    assert!(fg_config::confirm::read_state(dir.path()).is_none());
+    nix_kill(overridden.id().context("override PID")?).await?;
+    assert!(timeout(DEADLINE, overridden.wait()).await??.success());
     Ok(())
 }
 

@@ -10,12 +10,14 @@ use std::{
     fs::{self, File, OpenOptions},
     hash::{BuildHasher, RandomState},
     io::{self, BufReader, Read, Seek, Write},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
+use fg_core::settings::{Settings, management_bind_address};
 use hmac::{KeyInit, Mac, SimpleHmac};
 use serde::{
     Deserialize, Deserializer, Serialize,
@@ -147,6 +149,7 @@ pub enum RollbackReason {
     Timeout,
     Manual,
     Boots,
+    ListenerBind,
 }
 
 impl RollbackReason {
@@ -155,6 +158,7 @@ impl RollbackReason {
             Self::Timeout => "timeout",
             Self::Manual => "manual",
             Self::Boots => "boots",
+            Self::ListenerBind => "listenerBind",
         }
     }
 }
@@ -196,6 +200,15 @@ struct StoredConfirm {
     restart_requested: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     boot_limit_rollback: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    listener_bind_rollback: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardedRollbackTrigger {
+    Manual,
+    RestartRequested,
+    ListenerBindFailed,
 }
 
 fn read_state_checked(dir: &Path) -> Result<Option<StoredConfirm>> {
@@ -345,6 +358,7 @@ impl ConfigStore {
             manual_rollback: false,
             restart_requested: false,
             boot_limit_rollback: false,
+            listener_bind_rollback: false,
         };
         write_state_locked(self.dir(), &state)?;
         let result = self.write_locked(SETTINGS, &self.path(SETTINGS)?, replacement, &mut history);
@@ -437,20 +451,81 @@ impl ConfigStore {
     /// The CLI and a running service may use different store instances, so
     /// this only publishes intent. Recovery rechecks the candidate bytes.
     pub fn schedule_guarded_rollback(&self, expected: &PendingGeneration) -> Result<bool> {
-        self.schedule_guarded_rollback_inner(expected, false)
+        self.schedule_guarded_rollback_inner(expected, GuardedRollbackTrigger::Manual)
     }
 
     /// Schedules rollback and asks a running Unix daemon to restart if it
     /// activated this exact independent guarded generation.
     pub fn schedule_guarded_restart(&self, expected: &PendingGeneration) -> Result<bool> {
-        self.schedule_guarded_rollback_inner(expected, true)
+        self.schedule_guarded_rollback_inner(expected, GuardedRollbackTrigger::RestartRequested)
+    }
+
+    /// Latches recovery for the exact startup generation whose changed HTTP
+    /// listener just failed to bind. Other guarded settings remain staged.
+    pub fn schedule_guarded_listener_rollback(
+        &self,
+        expected: &GuardedRuntimeDeadline,
+        failed_address: SocketAddr,
+    ) -> Result<bool> {
+        if expected.directory.as_ref() != self.dir() {
+            return Ok(false);
+        }
+        let Some(generation) = self.pending_generation()? else {
+            return Ok(false);
+        };
+        let mut stored = parse_pending(&generation.bytes)?;
+        if generation.digest() != expected.digest {
+            // If rename succeeded but the directory sync failed, accept only
+            // our own listener rollback marker on the same original generation.
+            if !stored.pending.rollback || !stored.listener_bind_rollback {
+                return Ok(false);
+            }
+            stored.pending.rollback = false;
+            stored.listener_bind_rollback = false;
+            let original_digest: [u8; 32] =
+                Sha256::digest(serde_json::to_vec_pretty(&stored)?).into();
+            if original_digest != expected.digest {
+                return Ok(false);
+            }
+        }
+        let Some(candidate) = guarded_runtime_candidate(&stored) else {
+            return Ok(false);
+        };
+        let mut candidate: Settings = serde_json::from_slice(candidate)
+            .map_err(|_| anyhow::anyhow!("invalid guarded settings candidate"))?;
+        let mut original: Settings = stored.pending.files[SETTINGS]
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("invalid archived guarded settings"))?
+            .unwrap_or_default();
+        candidate.normalize();
+        original.normalize();
+        let current = management_bind_address(&candidate.listen).ok();
+        let old = management_bind_address(&original.listen).ok();
+        candidate.listen.clone_from(&original.listen);
+        if current != Some(failed_address)
+            || !failed_address.ip().is_loopback()
+            || failed_address.port() == 0
+            || candidate != original
+            || !old.is_some_and(|old| {
+                old != failed_address && old.ip().is_loopback() && old.port() != 0
+            })
+        {
+            return Ok(false);
+        }
+        self.schedule_guarded_rollback_inner(
+            &generation,
+            GuardedRollbackTrigger::ListenerBindFailed,
+        )
     }
 
     fn schedule_guarded_rollback_inner(
         &self,
         expected: &PendingGeneration,
-        restart: bool,
+        trigger: GuardedRollbackTrigger,
     ) -> Result<bool> {
+        let restart = trigger == GuardedRollbackTrigger::RestartRequested;
         let dir = self.dir();
         if expected.directory != dir {
             return Ok(false);
@@ -486,7 +561,8 @@ impl ConfigStore {
         }
         if !stored.pending.rollback || (restart && !stored.restart_requested) {
             stored.pending.rollback = true;
-            stored.manual_rollback = true;
+            stored.listener_bind_rollback = trigger == GuardedRollbackTrigger::ListenerBindFailed;
+            stored.manual_rollback = !stored.listener_bind_rollback;
             stored.restart_requested = restart;
             publish_state_locked(dir, &stored, Some(file))
                 .context("publish guarded rollback request")?;
@@ -1161,6 +1237,8 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         Some(RollbackReason::Manual)
     } else if pending.rollback && stored.boot_limit_rollback {
         Some(RollbackReason::Boots)
+    } else if pending.rollback && stored.listener_bind_rollback {
+        Some(RollbackReason::ListenerBind)
     } else if pending.rollback || unusable_guarded_window || (!deferred && pending.expired(now)) {
         Some(RollbackReason::Timeout)
     } else if pending.boots >= MAX_BOOTS - 1 {
@@ -1488,6 +1566,7 @@ mod tests {
             manual_rollback: false,
             restart_requested: false,
             boot_limit_rollback: false,
+            listener_bind_rollback: false,
         };
 
         for allowed in [false, true] {
@@ -1553,6 +1632,43 @@ mod tests {
         assert_eq!(recovery.rolled_back, [SETTINGS]);
         assert_eq!(recovery.reason, Some(RollbackReason::Manual));
         assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_listener_rollback_requires_the_failed_address_and_startup_generation() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let original = b"{ \"listen\" : \"127.0.0.1:16680\" }\n";
+        let candidate = b"{\"listen\":\"127.0.0.1:16681\"}\n";
+        let old_address = "127.0.0.1:16680".parse()?;
+        let candidate_address = "127.0.0.1:16681".parse()?;
+        store.write_raw(SETTINGS, original)?;
+        store
+            .save_settings_wait_restart(Some(original), candidate, DEFAULT_TIMEOUT)?
+            .context("stage listener")?;
+        let first = recover(store.dir(), SystemTime::now())?
+            .guarded_runtime_deadline
+            .context("first startup generation")?;
+        let next = recover(store.dir(), SystemTime::now())?
+            .guarded_runtime_deadline
+            .context("second startup generation")?;
+        assert!(!store.schedule_guarded_listener_rollback(&first, candidate_address)?);
+        assert!(!store.schedule_guarded_listener_rollback(&next, old_address)?);
+        assert!(store.schedule_guarded_listener_rollback(&next, candidate_address)?);
+        assert!(store.schedule_guarded_listener_rollback(&next, candidate_address)?);
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(candidate.as_slice())
+        );
+        let restored = recover(store.dir(), SystemTime::now())?;
+        assert_eq!(restored.reason, Some(RollbackReason::ListenerBind));
+        assert_eq!(restored.rolled_back, [SETTINGS]);
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(original.as_slice())
+        );
         Ok(())
     }
 
@@ -2059,6 +2175,7 @@ mod tests {
                 manual_rollback: false,
                 restart_requested: false,
                 boot_limit_rollback: false,
+                listener_bind_rollback: false,
             },
         )?;
         assert!(recover(dir.path(), now())?.resume.is_none());

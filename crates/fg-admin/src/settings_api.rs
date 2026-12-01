@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs::DirBuilder, path::Path, sync::Arc};
+use std::{collections::BTreeMap, fs::DirBuilder, net::TcpListener, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -13,7 +13,7 @@ use fg_config::{
 };
 use fg_core::{
     registry::{CATALOG, Registry},
-    settings::{Effect, Settings, ThirdLoginSettings},
+    settings::{Effect, Settings, ThirdLoginSettings, management_bind_address},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
@@ -47,6 +47,7 @@ pub struct SettingsState {
     current: watch::Sender<Arc<Settings>>,
     third_login: watch::Sender<Arc<ThirdLoginSettings>>,
     origin: Option<Url>,
+    guarded_http_listener: bool,
     writer: Arc<Semaphore>,
     modules: Arc<Vec<ModuleOption>>,
     effects: Arc<BTreeMap<String, Effect>>,
@@ -120,6 +121,7 @@ impl SettingsState {
             current: watch::Sender::new(started.clone()),
             started,
             origin,
+            guarded_http_listener: false,
             writer: Arc::new(Semaphore::new(1)),
             modules: Arc::new(modules),
             effects: Arc::new(
@@ -132,6 +134,13 @@ impl SettingsState {
 
     pub fn subscribe(&self) -> watch::Receiver<Arc<Settings>> {
         self.current.subscribe()
+    }
+
+    /// Enables listener staging when the daemon can re-execute itself and
+    /// actually uses the on-disk listener setting on restart.
+    pub fn with_guarded_http_listener(mut self, enabled: bool) -> Self {
+        self.guarded_http_listener = enabled;
+        self
     }
 
     pub fn subscribe_third_login(&self) -> watch::Receiver<Arc<ThirdLoginSettings>> {
@@ -193,8 +202,7 @@ impl SettingsState {
         let outcome = self
             .store
             .rollback_settings_wait_restart(expected_id, |original| {
-                // A guarded save changes only disabledModules. Preserve all
-                // other live settings, including in-memory migration defaults.
+                // Restore only the fields eligible for guarded staging.
                 let mut restored: Settings = match original {
                     Some(contents) => serde_json::from_str(contents)?,
                     None => Settings::default(),
@@ -202,6 +210,7 @@ impl SettingsState {
                 restored.normalize();
                 let mut current = self.snapshot().as_ref().clone();
                 current.disabled_modules = restored.disabled_modules;
+                current.listen = restored.listen;
                 self.current.send_replace(Arc::new(current));
                 Ok(())
             })
@@ -214,6 +223,43 @@ impl SettingsState {
                 "only an unchanged guarded settings save awaiting restart can be rolled back",
             )),
         }
+    }
+
+    fn check_guarded_http_listener(&self, old: &Settings, next: &Settings) -> Result<(), ApiError> {
+        if !self.guarded_http_listener {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "guarded HTTP listener staging is unavailable for this launch",
+            ));
+        }
+        if old.changed_with_effect(&self.started, Effect::NeedsRestart) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "apply or undo the previously saved restart settings first",
+            ));
+        }
+        let valid =
+            |address: &std::net::SocketAddr| address.ip().is_loopback() && address.port() != 0;
+        let current = management_bind_address(&old.listen).ok().filter(valid);
+        let candidate = management_bind_address(&next.listen).ok().filter(valid);
+        let (Some(current), Some(candidate)) = (current, candidate) else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "save confirmation requires fixed loopback HTTP listeners",
+            ));
+        };
+        if current == candidate {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "save confirmation requires a different listener address",
+            ));
+        }
+        TcpListener::bind(candidate).map(drop).map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "candidate management listener cannot currently bind",
+            )
+        })
     }
 
     fn save(
@@ -272,15 +318,20 @@ impl SettingsState {
         }
         let guarded_timeout = if guarded {
             let mut comparable = old.as_ref().clone();
-            comparable
-                .disabled_modules
-                .clone_from(&next.disabled_modules);
+            let listener_changed = next.listen != old.listen;
+            if listener_changed {
+                comparable.listen.clone_from(&next.listen);
+            } else {
+                comparable
+                    .disabled_modules
+                    .clone_from(&next.disabled_modules);
+            }
             if comparable != next
                 || (session_hours != 0 && session_hours != accounts.session_hours())
             {
                 return ApiError::new(
                     StatusCode::BAD_REQUEST,
-                    "save confirmation only supports changes to disabledModules",
+                    "save confirmation supports a listener-only or disabledModules-only change",
                 )
                 .into_response();
             }
@@ -288,6 +339,9 @@ impl SettingsState {
                 return ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled")
                     .into_response();
             };
+            if listener_changed && let Err(error) = self.check_guarded_http_listener(&old, &next) {
+                return error.into_response();
+            }
             Some(timeout)
         } else {
             None

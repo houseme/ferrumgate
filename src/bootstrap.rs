@@ -203,6 +203,8 @@ pub async fn serve(
     let origin = options.admin_origin.clone();
     let setup_events = events.clone();
     let apply_dir = options.apply_dir.take();
+    let guarded_http_listener =
+        cfg!(unix) && !demo && options.admin_listen.is_none() && apply_dir.is_none();
     let data_config = config.clone();
     let (accounts, tokens, settings, store, shared_config_dir, modules, update_cache, guarded_deadline) = tokio::task::spawn_blocking(move || {
         let store = ConfigStore::open(&directory)?;
@@ -277,7 +279,8 @@ pub async fn serve(
             tracing::info!(target: "fg_core::auth", "legacy API token migrated");
         }
         let settings =
-            SettingsState::open_with_origin(store.clone(), MANAGEMENT_REGISTRY, origin)?;
+            SettingsState::open_with_origin(store.clone(), MANAGEMENT_REGISTRY, origin)?
+                .with_guarded_http_listener(guarded_http_listener);
         let shared_config_dir = data_config.canonicalize().is_ok_and(|path| path == store.dir());
         let modules = ManagementModules::prepare(&store, &settings, &setup_events, demo)?;
         let update_cache = fg_admin::update::load_cache(store.dir());
@@ -330,9 +333,31 @@ pub async fn serve(
         address.ip().is_loopback(),
         "management listener must bind to loopback"
     );
-    let listener = TcpListener::bind(address)
-        .await
-        .context("bind management listener")?;
+    let listener = match TcpListener::bind(address).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            if guarded_http_listener && let Some(deadline) = guarded_deadline.clone() {
+                let rollback_store = store.clone();
+                let scheduled = tokio::task::spawn_blocking(move || {
+                    for _ in 0..3 {
+                        match rollback_store.schedule_guarded_listener_rollback(&deadline, address)
+                        {
+                            Ok(scheduled) => return Ok(scheduled),
+                            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+                        }
+                    }
+                    rollback_store.schedule_guarded_listener_rollback(&deadline, address)
+                })
+                .await?
+                .context("record guarded management listener rollback")?;
+                if scheduled {
+                    tracing::warn!(%error, "guarded management listener could not bind; restarting to restore settings");
+                    return Ok(Outcome::Restart);
+                }
+            }
+            return Err(error).context("bind management listener");
+        }
+    };
     if demo {
         fg_admin::demo::enable();
         tracing::info!(target: "fgate::bootstrap", "demo mode enabled: read-only visitor tour");
