@@ -66,7 +66,7 @@ struct RunLogFields {
 
 impl RunLogEntry {
     fn summary(&self) -> Option<(&str, [&'static str; 3])> {
-        if self.source != RUN_LOG_SOURCE || !is_run_log_time(&self.time) {
+        if self.source != RUN_LOG_SOURCE || utc_timestamp_key(&self.time).is_none() {
             return None;
         }
         let kind = match self.fields.kind.as_str() {
@@ -89,15 +89,13 @@ impl RunLogEntry {
     }
 }
 
-fn is_run_log_time(value: &str) -> bool {
-    let Some(stamp) = value.strip_suffix('Z') else {
-        return false;
-    };
+fn utc_timestamp_key(value: &str) -> Option<(&str, u32)> {
+    let stamp = value.strip_suffix('Z')?;
     let (seconds, fraction) = stamp
         .split_once('.')
         .map_or((stamp, None), |(whole, nanos)| (whole, Some(nanos)));
-    seconds.len() == 19
-        && seconds
+    if seconds.len() != 19
+        || !seconds
             .bytes()
             .enumerate()
             .all(|(index, byte)| match index {
@@ -106,9 +104,20 @@ fn is_run_log_time(value: &str) -> bool {
                 13 | 16 => byte == b':',
                 _ => byte.is_ascii_digit(),
             })
-        && fraction.is_none_or(|nanos| {
-            (1..=9).contains(&nanos.len()) && nanos.bytes().all(|byte| byte.is_ascii_digit())
-        })
+    {
+        return None;
+    }
+    let nanos = match fraction {
+        Some(fraction)
+            if (1..=9).contains(&fraction.len())
+                && fraction.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            fraction.parse::<u32>().ok()? * 10_u32.pow((9 - fraction.len()) as u32)
+        }
+        Some(_) => return None,
+        None => 0,
+    };
+    Some((seconds, nanos))
 }
 
 #[derive(Serialize)]
@@ -136,7 +145,34 @@ struct SchedulePreviewRequest<'a> {
 struct SchedulePreviewResult {
     ok: bool,
     description: String,
+    next_run: Option<String>,
     next_runs: Vec<String>,
+}
+
+impl SchedulePreviewResult {
+    fn validate(self, request: &SchedulePreviewRequest<'_>) -> Result<Self, Error> {
+        if !self.ok
+            || self.next_runs.len() > usize::from(request.count)
+            || self.next_run.as_ref() != self.next_runs.first()
+        {
+            return Err(Error::BadResponse);
+        }
+        let mut previous = utc_timestamp_key(request.after).ok_or(Error::BadResponse)?;
+        for value in &self.next_runs {
+            let current = utc_timestamp_key(value).ok_or(Error::BadResponse)?;
+            if current <= previous {
+                return Err(Error::BadResponse);
+            }
+            previous = current;
+        }
+        Ok(self)
+    }
+}
+
+struct SchedulePreviewSnapshot {
+    after: String,
+    time_zone: Option<String>,
+    schedule: SchedulePreviewResult,
 }
 
 type TaskList = RwSignal<Option<Result<Vec<Task>, Error>>>;
@@ -517,7 +553,7 @@ fn SchedulePreview() -> impl IntoView {
     let spec = NodeRef::<leptos::html::Input>::new();
     let time_zone = NodeRef::<leptos::html::Input>::new();
     let pending = RwSignal::new(false);
-    let result = RwSignal::new(None::<Result<SchedulePreviewResult, Error>>);
+    let result = RwSignal::new(None::<Result<SchedulePreviewSnapshot, Error>>);
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         if pending.get_untracked() {
@@ -536,21 +572,21 @@ fn SchedulePreview() -> impl IntoView {
         pending.set(true);
         result.set(None);
         spawn_local(async move {
-            let time_zone = time_zone.trim();
+            let selected_zone = time_zone.trim();
+            let selected_zone = (!selected_zone.is_empty()).then_some(selected_zone);
             let request = SchedulePreviewRequest {
                 spec: spec.trim(),
                 after: &after,
                 count: PREVIEW_MAX_OCCURRENCES,
-                time_zone: (!time_zone.is_empty()).then_some(time_zone),
+                time_zone: selected_zone,
             };
             let outcome = api::post::<SchedulePreviewResult>("api/cron/parse", &request)
                 .await
-                .and_then(|outcome| {
-                    if outcome.ok && outcome.next_runs.len() <= usize::from(request.count) {
-                        Ok(outcome)
-                    } else {
-                        Err(Error::BadResponse)
-                    }
+                .and_then(|outcome| outcome.validate(&request))
+                .map(|schedule| SchedulePreviewSnapshot {
+                    after,
+                    time_zone: selected_zone.map(str::to_owned),
+                    schedule,
                 });
             let _ = result.try_set(Some(outcome));
             let _ = pending.try_set(false);
@@ -587,14 +623,25 @@ fn SchedulePreview() -> impl IntoView {
                             };
                             view! { <p>{message}</p> }.into_any()
                         }
-                        Some(Ok(outcome)) => {
+                        Some(Ok(snapshot)) => {
+                            let outcome = &snapshot.schedule;
                             let description = outcome.description.clone();
-                            let times = outcome.next_runs.iter().cloned().map(|at| {
+                            let reference = snapshot.after.clone();
+                            let reference_attr = reference.clone();
+                            let zone = snapshot.time_zone.clone()
+                                .unwrap_or_else(|| "活动调度时区".to_owned());
+                            let times = outcome.next_runs.iter().cloned().enumerate().map(|(index, at)| {
                                 let attribute = at.clone();
-                                view! { <li><time datetime=attribute>{at}</time></li> }
+                                view! { <li>{(index == 0).then_some("下一次触发 · ")}<time datetime=attribute>{at}</time></li> }
                             }).collect_view();
                             view! {
                                 <p>{description}</p>
+                                <dl class="metrics">
+                                    <div><dt>"计算所用时区"</dt><dd>{zone}</dd></div>
+                                    <div><dt>"计算起点（UTC）"</dt>
+                                        <dd><time datetime=reference_attr>{reference}</time></dd>
+                                    </div>
+                                </dl>
                                 {if outcome.next_runs.is_empty() {
                                     view! { <p>"当前排程没有可计算的触发时间。"</p> }.into_any()
                                 } else {
@@ -653,6 +700,41 @@ mod tests {
         request.time_zone = Some("Asia/Kathmandu");
         expected["timeZone"] = serde_json::json!("Asia/Kathmandu");
         assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+    }
+
+    #[test]
+    fn preview_requires_consistent_ordered_utc_occurrences_after_reference() {
+        use serde_json::json;
+
+        let request = SchedulePreviewRequest {
+            spec: "@daily",
+            after: "2026-06-01T00:00:00Z",
+            count: 2,
+            time_zone: Some("Asia/Kathmandu"),
+        };
+        let first = "2026-06-01T00:00:00.1Z";
+        let second = "2026-06-01T00:00:00.110Z";
+        let validate =
+            |next_run, next_runs: serde_json::Value| {
+                serde_json::from_value::<SchedulePreviewResult>(json!({
+                "ok": true, "description": "fixture", "nextRun": next_run, "nextRuns": next_runs,
+            })).unwrap().validate(&request)
+            };
+        assert!(validate(Some(first), json!([first, second])).is_ok());
+        assert!(validate(None, json!([])).is_ok());
+        assert!(validate(Some(second), json!([first, second])).is_err());
+        assert!(validate(None, json!([first])).is_err());
+        assert!(validate(Some(first), json!([first, "2026-06-01T00:00:00.10Z"])).is_err());
+        assert!(validate(Some(request.after), json!([request.after])).is_err());
+        assert!(validate(Some(second), json!([second, first])).is_err());
+        assert!(validate(Some(first), json!([first, second, "2026-06-01T00:00:01Z"])).is_err());
+        assert!(
+            validate(
+                Some("2026-06-01T00:00:01+00:00"),
+                json!(["2026-06-01T00:00:01+00:00"])
+            )
+            .is_err()
+        );
     }
 
     #[test]
