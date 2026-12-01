@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 
 use crate::{
     api::{self, Error},
@@ -50,6 +50,53 @@ struct Entry {
     at: String,
     event: String,
     outcome: Outcome,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Rule {
+    name: String,
+    enable: bool,
+    min_level: RuleLevel,
+    events: Vec<IgnoredAny>,
+    channels: Vec<IgnoredAny>,
+}
+
+impl Rule {
+    fn label(&self) -> &str {
+        let name = self.name.trim();
+        if name.is_empty() {
+            "未命名规则"
+        } else if name.contains(['/', '\\'])
+            || name.chars().any(char::is_control)
+            || name.chars().count() > 128
+        {
+            "规则名称不可显示"
+        } else {
+            name
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RuleLevel {
+    Info,
+    Warn,
+    Error,
+    #[serde(other)]
+    Unknown,
+}
+
+impl RuleLevel {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Info => "信息",
+            Self::Warn => "警告",
+            Self::Error => "错误",
+            Self::Unknown => "未知",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -195,7 +242,104 @@ pub fn NotifyView() -> impl IntoView {
                     }
                 }}
             </section>
+            <NotifyRules/>
         </section>
+    }
+}
+
+#[component]
+fn NotifyRules() -> impl IntoView {
+    let rules = Action::new_local(|_: &()| api::get::<Vec<Rule>>("api/notify/rules"));
+    let page = RwSignal::new(1_usize);
+
+    view! {
+        <section id="notify-rules-panel" class="module-panel configuration-panel"
+            aria-labelledby="notify-rules-heading" aria-busy=move || rules.pending().get().to_string()>
+            <div class="overview-heading">
+                <h2 id="notify-rules-heading">"通知规则"</h2>
+                <button type="button" class="quiet" disabled=move || rules.pending().get()
+                    on:click=move |_| {
+                        if !rules.pending().get_untracked() {
+                            page.set(1);
+                            rules.dispatch(());
+                        }
+                    }>{move || if rules.value().with(Option::is_some) {
+                        "刷新通知规则"
+                    } else {
+                        "读取通知规则"
+                    }}</button>
+            </div>
+            {move || {
+                if rules.pending().get() {
+                    return view! {
+                        <p class="list-empty" role="status">"正在读取通知规则…"</p>
+                    }.into_any();
+                }
+                rules.value().with(|result| match result.as_ref() {
+                    None => ().into_any(),
+                    Some(Ok(rules)) if rules.is_empty() => view! {
+                        <p class="list-empty" role="status">"暂无通知规则。"</p>
+                    }.into_any(),
+                    Some(Ok(rules)) => rules_table(rules, page).into_any(),
+                    Some(Err(error)) => {
+                        let message = match error {
+                            Error::Http(403) => "当前会话无权读取通知规则。",
+                            Error::Http(404) => "通知规则在当前实例不可用。",
+                            _ => notice(error),
+                        };
+                        view! { <p class="list-empty" role="status">{message}</p> }.into_any()
+                    }
+                })
+            }}
+        </section>
+    }
+}
+
+fn rules_table(rules: &[Rule], page: RwSignal<usize>) -> impl IntoView + use<> {
+    let selected = list::paginate(rules, page.get(), list::DEFAULT_PAGE_SIZE);
+    let current = selected.number;
+    let pages = selected.count;
+    let summary = format!("第 {current} / {pages} 页，共 {} 条", rules.len());
+    let rows = selected
+        .rows
+        .iter()
+        .map(|rule| {
+            let name = rule.label().to_owned();
+            let enabled = rule.enable;
+            let level = rule.min_level.label();
+            let event_count = rule.events.len();
+            let channel_count = rule.channels.len();
+            view! {
+                <tr>
+                    <th scope="row">{name}</th>
+                    <td><span class="module-status" class:enabled=enabled>
+                        {if enabled { "已启用" } else { "已停用" }}
+                    </span></td>
+                    <td>{level}</td>
+                    <td>{event_count}</td>
+                    <td>{channel_count}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll">
+            <table aria-label="通知规则">
+                <thead><tr>
+                    <th scope="col">"规则名称"</th><th scope="col">"启用状态"</th>
+                    <th scope="col">"最低级别"</th><th scope="col">"事件条件数"</th>
+                    <th scope="col">"渠道数"</th>
+                </tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+        <nav class="list-pagination" aria-label="通知规则分页">
+            <span role="status">{summary}</span>
+            <button class="quiet" type="button" disabled={current <= 1}
+                on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+            <button class="quiet" type="button" disabled={current >= pages}
+                on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+        </nav>
     }
 }
 
@@ -255,6 +399,24 @@ fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_only_keep_display_fields_and_count_references() {
+        let mut rule = serde_json::from_value::<Rule>(serde_json::json!({
+            "key": "fixture-private-rule", "name": "运维通知", "enable": false,
+            "minLevel": "warn", "events": ["ddns.*", "upstream.*"],
+            "channels": ["fixture-private-channel"], "template": "private {message}",
+            "silence": {"dedupKey": "fixture-private-dedup", "windowMinutes": 5},
+        }))
+        .unwrap();
+        assert_eq!(rule.label(), "运维通知");
+        assert!(!rule.enable);
+        assert_eq!(rule.min_level.label(), "警告");
+        assert_eq!(rule.events.len(), 2);
+        assert_eq!(rule.channels.len(), 1);
+        rule.name = "https://example.invalid/fixture-private".into();
+        assert_eq!(rule.label(), "规则名称不可显示");
+    }
 
     #[test]
     fn history_filters_are_bounded_and_cannot_add_query_parameters() {
