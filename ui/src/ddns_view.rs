@@ -1054,6 +1054,10 @@ fn SavedRecords(
     let rows = RwSignal::new(None::<Load<Vec<Record>>>);
     let page = RwSignal::new(1_usize);
     let record_type = RwSignal::new(String::new());
+    let query = RwSignal::new(String::new());
+    let filter_disabled = Memo::new(move |_| {
+        !rows.with(|state| matches!(state, Some(Load::Ready(records)) if !records.is_empty()))
+    });
     let path = saved_records_path(&task_key);
     let has_path = path.is_some();
     let load = move |_| {
@@ -1063,6 +1067,7 @@ fn SavedRecords(
         let Some(path) = path.clone() else { return };
         let requested = page.get_untracked();
         let selected_type = record_type.get_untracked();
+        let lookup = query.get_untracked();
         batch(|| {
             pending.set(true);
             rows.set(Some(Load::Pending));
@@ -1082,10 +1087,10 @@ fn SavedRecords(
                 if requested > 1
                     && let Load::Ready(records) = &response
                 {
-                    let count = if selected_type.is_empty() {
+                    let count = if selected_type.is_empty() && lookup.trim().is_empty() {
                         records.len()
                     } else {
-                        records_of_type(records, &selected_type).count()
+                        matching_saved_records(records, &selected_type, &lookup).count()
                     };
                     let current = requested.min(count.div_ceil(DEFAULT_PAGE_SIZE).max(1));
                     if current != requested {
@@ -1106,11 +1111,23 @@ fn SavedRecords(
                     on:click=load>
                     {move || if rows.with(Option::is_none) { "读取已保存记录" } else { "刷新已保存记录" }}
                 </button>
+                <label for="ddns-saved-record-query">"查找已保存记录"</label>
+                <input id="ddns-saved-record-query" type="search" maxlength="253"
+                    placeholder="主机名、主域或记录标识" prop:value=move || query.get()
+                    disabled=move || filter_disabled.get()
+                    on:input=move |event| {
+                        if !filter_disabled.get_untracked() {
+                            batch(|| {
+                                query.set(event_target_value(&event));
+                                page.set(1);
+                            });
+                        }
+                    }/>
                 <label for="ddns-saved-record-type">"已保存记录类型"</label>
                 <select id="ddns-saved-record-type" prop:value=move || record_type.get()
-                    disabled=move || !rows.with(|state| matches!(state, Some(Load::Ready(records)) if !records.is_empty()))
+                    disabled=move || filter_disabled.get()
                     on:change=move |event| {
-                        if !rows.with_untracked(|state| matches!(state, Some(Load::Ready(records)) if !records.is_empty())) {
+                        if filter_disabled.get_untracked() {
                             return;
                         }
                         let selected = event_target_value(&event);
@@ -1130,19 +1147,58 @@ fn SavedRecords(
                 Some(Load::Pending) => status("正在读取已保存的 DNS 记录…"),
                 Some(Load::Failed(reason)) => status(reason),
                 Some(Load::Ready(records)) if records.is_empty() => status("此任务尚无已保存的 DNS 记录。"),
-                Some(Load::Ready(records)) => record_type.with(|selected| saved_records_table(records, selected, page)),
+                Some(Load::Ready(records)) => record_type.with(|selected| {
+                    query.with(|query| saved_records_table(records, selected, query, page))
+                }),
             })}
         </section>
     }
 }
 
-fn records_of_type<'a>(records: &'a [Record], typ: &str) -> impl Iterator<Item = &'a Record> {
-    records.iter().filter(move |record| record.typ == typ)
+fn matching_saved_records<'a>(
+    records: &'a [Record],
+    typ: &str,
+    query: &str,
+) -> impl Iterator<Item = &'a Record> {
+    let query = query.trim().as_bytes();
+    records.iter().filter(move |record| {
+        (typ.is_empty() || record.typ == typ)
+            && (query.is_empty() || matches_record_name(record, query))
+    })
 }
 
-fn saved_records_table(records: &[Record], typ: &str, requested: RwSignal<usize>) -> AnyView {
+fn matches_record_name(record: &Record, query: &[u8]) -> bool {
+    let zone = record.zone.as_bytes();
+    let sub = record.sub.as_bytes();
+    if [record.key.as_bytes(), zone, sub].into_iter().any(|field| {
+        field
+            .windows(query.len())
+            .any(|part| part.eq_ignore_ascii_case(query))
+    }) {
+        return true;
+    }
+
+    // Compare an absolute hostname without allocating a combined name per row.
+    let host = query.strip_suffix(b".").unwrap_or(query);
+    if sub.is_empty() || sub == b"@" {
+        return host.eq_ignore_ascii_case(zone);
+    }
+    host.get(..sub.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(sub))
+        && host.get(sub.len()) == Some(&b'.')
+        && host
+            .get(sub.len() + 1..)
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(zone))
+}
+
+fn saved_records_table(
+    records: &[Record],
+    typ: &str,
+    query: &str,
+    requested: RwSignal<usize>,
+) -> AnyView {
     let page = requested.get();
-    let (grid, number, count) = if typ.is_empty() {
+    let (grid, number, count) = if typ.is_empty() && query.trim().is_empty() {
         let window = paginate(records, page, DEFAULT_PAGE_SIZE);
         (
             record_grid(window.rows.iter(), "已保存 DNS 记录"),
@@ -1150,9 +1206,9 @@ fn saved_records_table(records: &[Record], typ: &str, requested: RwSignal<usize>
             window.count,
         )
     } else {
-        let matched: Vec<_> = records_of_type(records, typ).collect();
+        let matched: Vec<_> = matching_saved_records(records, typ, query).collect();
         if matched.is_empty() {
-            return status("没有符合所选类型的已保存 DNS 记录。");
+            return status("没有符合筛选条件的已保存 DNS 记录。");
         }
         let window = paginate(&matched, page, DEFAULT_PAGE_SIZE);
         (
@@ -1538,37 +1594,43 @@ fn page_controls(
 mod tests {
     use super::{
         GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate, Record,
-        RecordComparison, SavedTasksPage, SelectedTask, Task, TaskComparison, records_of_type,
-        records_path, saved_records_comparison_path, saved_records_path,
+        RecordComparison, SavedTasksPage, SelectedTask, Task, TaskComparison,
+        matching_saved_records, records_path, saved_records_comparison_path, saved_records_path,
         saved_task_comparison_path, saved_task_path, task_metadata_path, utc_runtime_time,
     };
     use serde_json::json;
 
     #[test]
-    fn saved_record_type_filter_matches_exactly_and_preserves_saved_order() {
-        let record = |key: &str, typ: &str| Record {
+    fn saved_record_filters_combine_type_and_public_name_in_saved_order() {
+        let record = |key: &str, typ: &str, sub: &str| Record {
             key: key.into(),
             typ: typ.into(),
             enable: false,
             zone: "example.test".into(),
-            sub: "@".into(),
+            sub: sub.into(),
             ttl: 60,
-            group: String::new(),
+            group: "leave-me".into(),
         };
         let rows = [
-            record("record-z", "A"),
-            record("record-middle", "AAAA"),
-            record("record-caa", "CAA"),
-            record("record-a", "A"),
+            record("record-z", "A", "edge.name"),
+            record("record-middle", "AAAA", "edge.name"),
+            record("record-caa", "CAA", "edge.other"),
+            record("record-a", "A", "edge.other"),
+            record("apex", "NS", "@"),
         ];
-        assert_eq!(
-            records_of_type(&rows, "A")
+        let filtered_keys = |typ: &str, query: &str| {
+            matching_saved_records(&rows, typ, query)
                 .map(|record| record.key.as_str())
-                .collect::<Vec<_>>(),
-            ["record-z", "record-a"]
-        );
-        assert_eq!(records_of_type(&rows, "AAAA").count(), 1);
-        assert_eq!(records_of_type(&rows, "TXT").count(), 0);
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(filtered_keys("A", ""), ["record-z", "record-a"]);
+        assert_eq!(filtered_keys("A", " EdGe "), ["record-z", "record-a"]);
+        assert_eq!(filtered_keys("AAAA", "example"), ["record-middle"]);
+        assert_eq!(filtered_keys("", "CORD-CAA"), ["record-caa"]);
+        assert_eq!(filtered_keys("A", "EDGE.NAME.EXAMPLE.TEST."), ["record-z"]);
+        assert_eq!(filtered_keys("", "EXAMPLE.TEST."), ["apex"]);
+        assert!(filtered_keys("TXT", "edge").is_empty());
+        assert!(filtered_keys("", "leave-me").is_empty());
     }
 
     #[test]
