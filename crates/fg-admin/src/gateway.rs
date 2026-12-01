@@ -580,7 +580,10 @@ fn browser_write_authority(
     let path = request.uri().path();
     let account_action = matches!(
         (request.method(), path),
-        (&Method::POST, "/api/login" | "/api/logout") | (&Method::PUT, "/api/account")
+        (
+            &Method::POST,
+            "/api/login" | "/api/logout" | "/api/login/passkey/begin" | "/api/login/passkey/finish"
+        ) | (&Method::PUT, "/api/account")
     );
     let cron_remark = *request.method() == Method::PUT
         && path
@@ -1611,6 +1614,8 @@ mod tests {
         for (method, path) in [
             ("POST", "/api/login"),
             ("POST", "/api/logout"),
+            ("POST", "/api/login/passkey/begin"),
+            ("POST", "/api/login/passkey/finish"),
             ("PUT", "/api/account"),
         ] {
             let (status, _, body) = send(
@@ -1641,6 +1646,34 @@ mod tests {
             ),
             ("PUT", "/api/account", "nas.local", "same-site", origin),
             ("POST", "/api/login", "nas.local", "cross-site", origin),
+            (
+                "POST",
+                "/api/login/passkey/begin",
+                "nas.local:5667",
+                "same-origin",
+                origin,
+            ),
+            (
+                "POST",
+                "/api/login/passkey/finish",
+                "nas.local",
+                "same-site",
+                origin,
+            ),
+            (
+                "PUT",
+                "/api/login/passkey/finish",
+                "nas.local",
+                "same-origin",
+                origin,
+            ),
+            (
+                "POST",
+                "/api/login/passkey/other",
+                "nas.local",
+                "same-origin",
+                origin,
+            ),
             (
                 "POST",
                 "/api/login",

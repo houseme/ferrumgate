@@ -9,6 +9,7 @@ use wasm_bindgen_futures::spawn_local;
 use crate::{
     api::{self, Error},
     take_secret,
+    webauthn::{self, Ceremony, Proof, valid_id},
 };
 
 const MAX_PASSKEYS: usize = 10;
@@ -51,16 +52,6 @@ fn valid_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-fn valid_id(id: &str) -> bool {
-    // WebAuthn credential IDs contain up to 1023 bytes, encoded without padding.
-    !id.is_empty()
-        && id.len() <= 1364
-        && id.len() % 4 != 1
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
 fn unique_key<'a>(keys: &'a [Passkey], id: &str) -> Option<&'a Passkey> {
     if !valid_id(id) {
         return None;
@@ -84,7 +75,7 @@ struct PasswordStatus {
 
 #[derive(Clone)]
 enum Edit {
-    Register(Arc<registration::Proof>),
+    Register(Arc<Proof>),
     Remove(Passkey),
 }
 
@@ -152,7 +143,7 @@ pub fn PasskeysView() -> impl IntoView {
     let busy = move || passkeys.pending().get() || password.pending().get() || writing.get();
     let action_disabled = Signal::derive(move || busy() || edit.with(Option::is_some));
     let requested = RwSignal::new(false);
-    let offered = registration::available();
+    let offered = webauthn::available(Ceremony::Registration);
     let can_write = move |candidate: Option<&Edit>| {
         if passkeys.pending().get_untracked()
             || password.pending().get_untracked()
@@ -229,16 +220,17 @@ pub fn PasskeysView() -> impl IntoView {
         }));
         spawn_local(async move {
             let result = match operation {
-                Edit::Register(proof) => proof
-                    .save::<Vec<Passkey>>(&name, &typed_password)
-                    .await
-                    .and_then(bounded)
-                    .and_then(|keys| {
-                        unique_key(&keys, &proof.id)
-                            .filter(|key| key.name == name)
-                            .ok_or(Error::BadResponse)?;
-                        Ok(keys)
-                    }),
+                Edit::Register(proof) => {
+                    registration::save::<Vec<Passkey>>(&proof, &name, &typed_password)
+                        .await
+                        .and_then(bounded)
+                        .and_then(|keys| {
+                            unique_key(&keys, &proof.id)
+                                .filter(|key| key.name == name)
+                                .ok_or(Error::BadResponse)?;
+                            Ok(keys)
+                        })
+                }
                 Edit::Remove(key) => {
                     let path = format!("{PASSKEYS_PATH}/{}", key.id);
                     api::delete_json::<Vec<Passkey>>(

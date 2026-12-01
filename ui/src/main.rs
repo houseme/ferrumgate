@@ -37,6 +37,7 @@ mod tunnel_status_view;
 mod two_factor_view;
 mod update_state_view;
 mod web_view;
+mod webauthn;
 mod wol_view;
 
 use leptos::{html, prelude::*};
@@ -382,6 +383,24 @@ fn SignIn(app: AppState) -> impl IntoView {
     let username = NodeRef::<html::Input>::new();
     let password = NodeRef::<html::Input>::new();
     let code = NodeRef::<html::Input>::new();
+    let passkey_available = webauthn::available(webauthn::Ceremony::Authentication);
+    let sign_in_passkey = move |_| {
+        if !app.begin() {
+            return;
+        }
+        app.notice.set(Some("请完成 Passkey 验证。"));
+        spawn_local(async move {
+            match webauthn::sign_in().await {
+                Ok(()) => {
+                    app.notice.set(None);
+                    app.totp.set(false);
+                    app.load_session().await;
+                }
+                Err(message) => app.notice.set(Some(message)),
+            }
+            app.busy.set(false);
+        });
+    };
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         if !app.begin() {
@@ -443,9 +462,15 @@ fn SignIn(app: AppState) -> impl IntoView {
                         inputmode="numeric" pattern="[0-9]{6}" maxlength="6" node_ref=code required
                         disabled=move || app.busy.get()/>
                 </Show>
-                <button type="submit" disabled=move || app.busy.get()>
-                    {move || if app.busy.get() { "正在登录…" } else { "登录" }}
-                </button>
+                <div class="overview-heading">
+                    <button type="submit" disabled=move || app.busy.get()>
+                        {move || if app.busy.get() { "正在登录…" } else { "登录" }}
+                    </button>
+                    {passkey_available.then(|| view! {
+                        <button class="quiet" type="button" disabled=move || app.busy.get()
+                            on:click=sign_in_passkey>"使用 Passkey 登录"</button>
+                    })}
+                </div>
             </form>
         </section>
     }

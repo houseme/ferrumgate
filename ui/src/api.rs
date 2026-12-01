@@ -258,6 +258,17 @@ pub async fn log_out() -> Result<(), Error> {
     acknowledgement(checked("POST", "api/logout", None, None).await?).await
 }
 
+pub(crate) async fn finish_passkey_login(assertion: &impl Serialize) -> Result<(), Error> {
+    let response = checked(
+        "POST",
+        "api/login/passkey/finish",
+        Some(encode(assertion)?),
+        None,
+    )
+    .await?;
+    acknowledgement(response).await
+}
+
 pub async fn change_password(credentials: &NewCredentials<'_>) -> Result<(), Error> {
     let response = checked("PUT", "api/account", Some(encode(credentials)?), None).await?;
     acknowledgement(response).await
