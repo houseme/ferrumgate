@@ -239,7 +239,7 @@ fn compress(view: &DiskView, generation: u64, path: &Path) -> io::Result<()> {
         #[serde(with = "time::serde::rfc3339")]
         time: OffsetDateTime,
     }
-    scan_forward_lines(source.try_clone()?, metadata.len(), |line| {
+    scan_forward_lines(source.try_clone()?, metadata.len(), &|| false, |line| {
         if let Ok(entry) = serde_json::from_slice::<Timestamp>(line) {
             let time = entry.time.unix_timestamp();
             minimum = minimum.min(time);
@@ -491,9 +491,16 @@ mod tests {
         corrupt[footer] ^= 1;
         fs::write(&path, corrupt)?;
         let read = LogFile::open(&path, true)?.unwrap();
-        assert!(read.visit::<true>(Some(&filter), &mut |_| panic!("archive was not skipped"))?);
+        assert!(
+            read.visit::<true>(Some(&filter), &|| false, &mut |_| panic!(
+                "archive was not skipped"
+            ))?
+        );
         let read = LogFile::open(&path, true)?.unwrap();
-        assert!(read.visit::<true>(None, &mut |_| Ok(true)).is_err());
+        assert!(
+            read.visit::<true>(None, &|| false, &mut |_| Ok(true))
+                .is_err()
+        );
         Ok(())
     }
 }

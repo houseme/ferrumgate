@@ -151,7 +151,7 @@ impl LogHandle {
         let mut has_more = false;
         let mut bytes = 0usize;
         self.snapshot(module, after, before)?
-            .visit::<true>(filter, |row| {
+            .visit::<true>(filter, &|| false, |row| {
                 let entry = row.entry();
                 if entry.seq <= after {
                     return Ok(false);
@@ -204,7 +204,7 @@ impl LogHandle {
         if matches!(format, Format::Csv) {
             output.write_all(b"\xEF\xBB\xBFtime,level,source,message,ip,host,site,status,method,path,rule,user,deny\r\n")?;
         }
-        snapshot.visit::<false>(filter, |row| {
+        snapshot.visit::<false>(filter, &cancelled, |row| {
             if cancelled() {
                 return Err(io::ErrorKind::BrokenPipe.into());
             }
@@ -308,6 +308,20 @@ pub(super) struct LogFile {
     gzip: bool,
 }
 
+struct CancellableReader<R, F> {
+    reader: R,
+    cancelled: F,
+}
+
+impl<R: Read, F: Fn() -> bool> Read for CancellableReader<R, F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.reader.read(buffer)
+    }
+}
+
 impl LogFile {
     pub fn open(path: &Path, gzip: bool) -> io::Result<Option<Self>> {
         let Some(file) = open_regular(path, false)? else {
@@ -320,8 +334,12 @@ impl LogFile {
     pub fn visit<const REVERSE: bool>(
         self,
         filter: Option<&Filter>,
+        cancelled: &impl Fn() -> bool,
         visit: &mut impl FnMut(Entry) -> io::Result<bool>,
     ) -> io::Result<bool> {
+        if cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         if self.gzip {
             let decoder = GzDecoder::new(self.file.take(self.size));
             if filter.is_some_and(|filter| {
@@ -345,14 +363,20 @@ impl LogFile {
                 scan_reverse(Cursor::new(contents), size, visit)
             } else {
                 scan_lines(
-                    BufReader::with_capacity(BLOCK, decoder.take(MAX_RAW)),
+                    BufReader::with_capacity(
+                        BLOCK,
+                        CancellableReader {
+                            reader: decoder.take(MAX_RAW),
+                            cancelled,
+                        },
+                    ),
                     |line| decode(line, visit),
                 )
             }
         } else if REVERSE {
             scan_reverse(self.file, self.size, visit)
         } else {
-            scan_forward(self.file, self.size, visit)
+            scan_forward_lines(self.file, self.size, cancelled, |line| decode(line, visit))
         }
     }
 }
@@ -382,6 +406,7 @@ impl Snapshot {
     fn visit<const REVERSE: bool>(
         mut self,
         filter: &Filter,
+        cancelled: &impl Fn() -> bool,
         mut visit: impl FnMut(Row) -> io::Result<bool>,
     ) -> io::Result<()> {
         let peek = |live: &VecDeque<Arc<Entry>>| {
@@ -426,7 +451,7 @@ impl Snapshot {
             visit(Row::File(entry))
         };
         for file in self.files {
-            let proceed = file.visit::<REVERSE>(Some(filter), &mut merge)?;
+            let proceed = file.visit::<REVERSE>(Some(filter), cancelled, &mut merge)?;
             if !proceed {
                 return Ok(());
             }
@@ -445,17 +470,24 @@ pub(super) fn scan_forward(
     size: u64,
     mut visit: impl FnMut(Entry) -> io::Result<bool>,
 ) -> io::Result<bool> {
-    scan_forward_lines(file, size, |line| decode(line, &mut visit))
+    scan_forward_lines(file, size, &|| false, |line| decode(line, &mut visit))
 }
 
 pub(super) fn scan_forward_lines(
     mut file: File,
     size: u64,
+    cancelled: &impl Fn() -> bool,
     visit: impl FnMut(&[u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let start = size.saturating_sub(MAX_FILE_BYTES);
     file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::with_capacity(BLOCK, file.take(size - start));
+    let mut reader = BufReader::with_capacity(
+        BLOCK,
+        CancellableReader {
+            reader: file.take(size - start),
+            cancelled,
+        },
+    );
     if start != 0 {
         reader.skip_until(b'\n')?;
     }
@@ -613,7 +645,62 @@ fn write_csv(output: &mut impl Write, entry: &Entry) -> io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{fs, time::Duration};
+    use std::{cell::Cell, fs, time::Duration};
+
+    #[test]
+    fn cancelled_export_stops_between_blocks_without_a_decodable_record() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let logs = Logs::start(
+            crate::Options {
+                directory: Some(root.path().to_owned()),
+                ..crate::Options::default()
+            },
+            io::sink(),
+        )?;
+        fs::write(root.path().join("gately.log"), vec![b'x'; BLOCK * 4])?;
+        let checks = Cell::new(0);
+        let result = logs.handle().export_projected(
+            Export {
+                module: Module::System,
+                after: 0,
+                before: 0,
+                filter: &Filter::default(),
+                format: Format::JsonLines,
+            },
+            io::sink(),
+            |entry| Cow::Borrowed(entry),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 4
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(checks.get(), 4);
+        logs.shutdown(Duration::from_secs(3))?;
+        Ok(())
+    }
+
+    #[test]
+    fn gzip_log_scan_checks_cancellation_between_decompressed_blocks() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("webservice.log.gz");
+        let mut encoder =
+            flate2::write::GzEncoder::new(File::create(&path)?, flate2::Compression::fast());
+        encoder.write_all(&vec![b'x'; BLOCK * 4])?;
+        encoder.finish()?;
+        let file = LogFile::open(&path, true)?.expect("archive exists");
+        let checks = Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 3
+        };
+        let result = file.visit::<false>(None, &cancelled, &mut |_| {
+            panic!("the archive contains no decodable log records")
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(checks.get(), 3);
+        Ok(())
+    }
 
     #[test]
     fn cancelled_export_stops_before_opening_log_files() -> anyhow::Result<()> {
@@ -677,7 +764,7 @@ mod tests {
             .write_all(record(3).as_bytes())?;
         fs::write(&current, record(4))?;
         let mut sequences = Vec::new();
-        view.visit::<false>(&Filter::default(), |item| {
+        view.visit::<false>(&Filter::default(), &|| false, |item| {
             sequences.push(item.entry().seq);
             Ok(true)
         })?;
