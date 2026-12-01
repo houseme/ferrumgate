@@ -125,6 +125,8 @@ impl Entry {
 struct Catalogue {
     entries: Vec<Entry>,
     modules: BTreeSet<String>,
+    methods: BTreeSet<String>,
+    access: BTreeSet<String>,
 }
 
 impl Catalogue {
@@ -134,6 +136,8 @@ impl Catalogue {
         }
         let mut entries = Vec::new();
         let mut modules = BTreeSet::new();
+        let mut methods = BTreeSet::new();
+        let mut access = BTreeSet::new();
         for (path, item) in document.paths {
             let Some(module) = path
                 .strip_prefix("/api/")
@@ -151,23 +155,40 @@ impl Catalogue {
                     .filter(|tag| !tag.is_empty())
                     .unwrap_or_else(|| module.to_owned());
                 modules.insert(module.clone());
-                entries.push(Entry {
+                let entry = Entry {
                     method,
                     path: path.clone(),
                     module,
                     operation,
-                });
+                };
+                if !methods.contains(method) {
+                    methods.insert(method.to_owned());
+                }
+                let required = entry.access();
+                if !access.contains(required) {
+                    access.insert(required.to_owned());
+                }
+                entries.push(entry);
             }
         }
-        Ok(Self { entries, modules })
+        Ok(Self {
+            entries,
+            modules,
+            methods,
+            access,
+        })
     }
 
-    fn matching(&self, query: &str, module: &str) -> Vec<usize> {
+    fn matching(&self, query: &str, module: &str, method: &str, access: &str) -> Vec<usize> {
         let candidates = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, row)| module.is_empty() || row.module == module)
+            .filter(|(_, row)| {
+                (module.is_empty() || row.module == module)
+                    && (method.is_empty() || row.method == method)
+                    && (access.is_empty() || row.access() == access)
+            })
             .collect::<Vec<_>>();
         filter_sorted(
             &candidates,
@@ -183,13 +204,29 @@ impl Catalogue {
 
 type LoadState = RwSignal<Option<Result<Catalogue, Error>>>;
 
-fn load_document(state: LoadState) {
+fn load_document(state: LoadState, filters: [RwSignal<String>; 3]) {
     state.set(None);
     spawn_local(async move {
         let result = api::get(DOCUMENT_PATH)
             .await
             .and_then(Catalogue::from_document);
-        let _ = state.try_set(Some(result));
+        batch(|| {
+            if let Ok(catalogue) = &result {
+                for (selected, options) in filters.into_iter().zip([
+                    &catalogue.modules,
+                    &catalogue.methods,
+                    &catalogue.access,
+                ]) {
+                    if selected
+                        .try_with_untracked(|value| !value.is_empty() && !options.contains(value))
+                        == Some(true)
+                    {
+                        let _ = selected.try_set(String::new());
+                    }
+                }
+            }
+            let _ = state.try_set(Some(result));
+        });
     });
 }
 
@@ -207,16 +244,21 @@ pub fn OpenApiView() -> impl IntoView {
     let state = LoadState::new(None);
     let query = RwSignal::new(String::new());
     let module = RwSignal::new(String::new());
+    let method = RwSignal::new(String::new());
+    let access = RwSignal::new(String::new());
+    let filters = [module, method, access];
     let requested = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
         let module = module.get();
+        let method = method.get();
+        let access = access.get();
         let query = query.get();
         state.with(|value| match value {
-            Some(Ok(catalogue)) => catalogue.matching(&query, &module),
+            Some(Ok(catalogue)) => catalogue.matching(&query, &module, &method, &access),
             _ => Vec::new(),
         })
     });
-    load_document(state);
+    load_document(state, filters);
 
     view! {
         <section class="overview configuration-view" aria-labelledby="openapi-heading">
@@ -226,8 +268,7 @@ pub fn OpenApiView() -> impl IntoView {
                     on:click=move |_| {
                         if state.with_untracked(Option::is_some) {
                             requested.set(1);
-                            module.set(String::new());
-                            load_document(state);
+                            load_document(state, filters);
                         }
                     }>"刷新文档"</button>
             </div>
@@ -235,28 +276,13 @@ pub fn OpenApiView() -> impl IntoView {
                 <div class="list-toolbar">
                     <label for="openapi-filter">"筛选操作"</label>
                     <input id="openapi-filter" type="search" maxlength="128"
-                        on:input=move |event| {
+                        on:input=move |event| batch(|| {
                             query.set(event_target_value(&event));
                             requested.set(1);
-                        }/>
-                    <label for="openapi-module">"模块"</label>
-                    <select id="openapi-module" prop:value=move || module.get()
-                        disabled=move || state.with(|value| !matches!(value, Some(Ok(_))))
-                        on:change=move |event| {
-                            let select = event_target::<web_sys::HtmlSelectElement>(&event);
-                            module.set(select.value());
-                            requested.set(1);
-                        }>
-                        <option value="">"全部模块"</option>
-                        {move || state.with(|value| match value {
-                            Some(Ok(catalogue)) => catalogue.modules.iter().map(|name| {
-                                let name = name.clone();
-                                let value = name.clone();
-                                view! { <option value=value>{name}</option> }
-                            }).collect_view(),
-                            _ => Vec::new(),
-                        })}
-                    </select>
+                        })/>
+                    {catalogue_filter("openapi-module", "模块", "全部模块", state, module, requested, |catalogue| &catalogue.modules)}
+                    {catalogue_filter("openapi-method", "方法", "全部方法", state, method, requested, |catalogue| &catalogue.methods)}
+                    {catalogue_filter("openapi-access", "权限要求", "全部权限要求", state, access, requested, |catalogue| &catalogue.access)}
                     {move || state.with(|value| matches!(value, Some(Ok(_)))).then(|| view! {
                         <a href=DOCUMENT_PATH download="openapi.json">"下载 OpenAPI 规范"</a>
                     })}
@@ -270,6 +296,40 @@ pub fn OpenApiView() -> impl IntoView {
                 }))}
             </section>
         </section>
+    }
+}
+
+fn catalogue_filter(
+    id: &'static str,
+    label: &'static str,
+    all: &'static str,
+    state: LoadState,
+    selected: RwSignal<String>,
+    requested: RwSignal<usize>,
+    options: fn(&Catalogue) -> &BTreeSet<String>,
+) -> impl IntoView {
+    view! {
+        <label for=id>{label}</label>
+        <select id=id prop:value=move || selected.get()
+            disabled=move || state.with(|value| !matches!(value, Some(Ok(_))))
+            on:change=move |event| {
+                let value = event_target::<web_sys::HtmlSelectElement>(&event).value();
+                batch(|| {
+                    selected.set(value);
+                    requested.set(1);
+                });
+            }>
+            <option value="">{all}</option>
+            {move || state.with(|value| match value {
+                Some(Ok(catalogue)) => options(catalogue).iter().map(|name| {
+                    let current = selected.with_untracked(|value| value == name);
+                    let name = name.clone();
+                    let value = name.clone();
+                    view! { <option value=value selected=current>{name}</option> }
+                }).collect_view(),
+                _ => Vec::new(),
+            })}
+        </select>
     }
 }
 
@@ -462,9 +522,27 @@ mod tests {
             catalogue.modules.iter().collect::<Vec<_>>(),
             ["example", "system"]
         );
-        assert_eq!(catalogue.matching("EXPORT", ""), vec![3]);
-        assert_eq!(catalogue.matching("/API/", "example"), vec![0, 1]);
-        assert!(catalogue.matching("ignored", "").is_empty());
+        assert_eq!(catalogue.methods.iter().collect::<Vec<_>>(), ["GET", "PUT"]);
+        assert_eq!(catalogue.access.len(), 4);
+        assert!(catalogue.access.contains("仅限会话"));
+        assert!(catalogue.access.contains("example:write"));
+        assert_eq!(catalogue.matching("EXPORT", "", "", ""), vec![3]);
+        assert_eq!(catalogue.matching("/API/", "example", "", ""), vec![0, 1]);
+        assert_eq!(catalogue.matching("/API/", "example", "GET", ""), vec![0]);
+        assert_eq!(
+            catalogue.matching("fixture", "example", "PUT", "example:write"),
+            vec![1]
+        );
+        assert_eq!(catalogue.matching("", "", "GET", "仅限会话"), vec![3]);
+        assert_eq!(catalogue.matching("", "", "GET", "模块凭证"), vec![0]);
+        assert!(
+            catalogue
+                .matching("", "", "GET", "example:write")
+                .is_empty()
+        );
+        assert!(catalogue.matching("", "", "PUT", "example").is_empty());
+        assert!(catalogue.matching("", "", "GE", "").is_empty());
+        assert!(catalogue.matching("ignored", "", "", "").is_empty());
         let entries = &catalogue.entries;
         assert_eq!(entries[0].access(), "模块凭证");
         let put = &entries[1];
