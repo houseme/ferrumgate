@@ -5,10 +5,11 @@
 //! names are kebab-case and stable — they are what the workflow file and the
 //! `ci` plan reference.
 
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::ci::env::{PebbleBinaries, has_binary, pebble_binaries};
 use crate::ci::matrix;
@@ -367,6 +368,9 @@ pub(super) fn run_matrix_job(root: &Path, selected: Option<&str>) -> Result<()> 
         None => &variants[..],
     };
     for variant in variants {
+        if matches!(variant.id.as_str(), "no-default" | "minimal") {
+            check_core_dependencies(root, &manifest, variant)?;
+        }
         // Tests also compile the selected variant, so skip a duplicate check.
         let subcommand = if variant.run_tests { "test" } else { "check" };
         let mut args = vec![subcommand, "--locked", "-p", "ferrumgate"];
@@ -375,6 +379,65 @@ pub(super) fn run_matrix_job(root: &Path, selected: Option<&str>) -> Result<()> 
         cargo(root, &args)?;
     }
     println!("ci matrix: {} variants ok", variants.len());
+    Ok(())
+}
+
+fn check_core_dependencies(
+    root: &Path,
+    manifest: &Manifest,
+    variant: &matrix::BuildVariant,
+) -> Result<()> {
+    let output = cargo_command(
+        root,
+        &[
+            "tree",
+            "--locked",
+            "-p",
+            "ferrumgate",
+            "--edges",
+            "normal,build",
+            "--target",
+            "all",
+            "--prefix",
+            "none",
+            "--format",
+            "{p}",
+            "--color",
+            "never",
+        ],
+    )
+    .args(&variant.cargo_args)
+    .stderr(Stdio::inherit())
+    .output()
+    .context("failed to spawn `cargo tree`")?;
+    ensure!(
+        output.status.success(),
+        "`cargo tree` failed with {}",
+        output.status
+    );
+    check_core_dependency_tree(manifest, &variant.id, std::str::from_utf8(&output.stdout)?)?;
+    println!(
+        "ci matrix: {} dependency graph excludes optional module crates",
+        variant.id
+    );
+    Ok(())
+}
+
+fn check_core_dependency_tree(manifest: &Manifest, variant: &str, tree: &str) -> Result<()> {
+    let names: BTreeSet<_> = tree
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let unexpected: Vec<_> = manifest
+        .optional()
+        .map(|module| format!("fg-{}", module.id))
+        .filter(|name| names.contains(name.as_str()))
+        .collect();
+    ensure!(
+        unexpected.is_empty(),
+        "core-only build variant {variant} includes optional module crates: {}",
+        unexpected.join(", ")
+    );
     Ok(())
 }
 
@@ -412,6 +475,21 @@ fn run_each_feature_job(root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_dependency_tree_rejects_optional_module_crates() -> Result<()> {
+        let manifest = crate::modules::testing::repo_manifest();
+        let core = "ferrumgate v0.1.0\nfg-core v0.1.0\nfg-waf-engine v0.1.0\n";
+        check_core_dependency_tree(&manifest, "no-default", core)?;
+
+        let tree = format!("{core}fg-waf v0.1.0\nfg-ddns v0.1.0 (*)\n");
+        let error = check_core_dependency_tree(&manifest, "minimal", &tree).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "core-only build variant minimal includes optional module crates: fg-ddns, fg-waf"
+        );
+        Ok(())
+    }
 
     #[test]
     fn ci_plan_lists_all_jobs() {
