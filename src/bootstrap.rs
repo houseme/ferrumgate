@@ -335,7 +335,7 @@ pub async fn serve(
         tracing::info!(target: "fgate::bootstrap", "demo mode enabled: read-only visitor tour");
     }
     let restart = RestartTrigger::default();
-    let process_start = std::time::SystemTime::now();
+    let process_start = (SystemTime::now(), Instant::now());
     let result: Result<Outcome> = async {
         let (ready, waiting) = oneshot::channel();
         let (request_shutdown, shutdown) = oneshot::channel();
@@ -495,7 +495,7 @@ struct ManagementService {
     update_cache: fg_admin::update::UpdateCache,
     events: EventBus,
     restart: RestartTrigger,
-    process_start: std::time::SystemTime,
+    process_start: (SystemTime, Instant),
 }
 
 fn mount_directory_routes(router: ApiRouter, store: &Arc<ConfigStore>) -> ApiRouter {
@@ -929,7 +929,7 @@ impl ManagementService {
         let admin = fg_admin::SystemRoutes {
             config_dir: directory.clone(),
             modules: module_status,
-            started_at: process_start,
+            started_at: process_start.0,
             settings: settings_snapshot,
             public_ip: crate::publicip::lookup()?,
             probe_head: crate::publicip::probe_head()?,
@@ -941,7 +941,7 @@ impl ManagementService {
             signing_key,
             accounts: accounts.clone(),
         }
-        .register(router)
+        .register_from_start(router, process_start.1)
         .finish();
         // WP-14 management-entry access control: resolve the posture once
         // from the startup settings snapshot and gate the whole router.

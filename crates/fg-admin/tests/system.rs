@@ -2,6 +2,7 @@ use std::{
     io::{Cursor, Read},
     path::PathBuf,
     sync::Arc,
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Result;
@@ -23,6 +24,12 @@ fn router_with(
     settings: Settings,
     principal: impl Fn(&HeaderMap) -> Option<Principal> + Send + Sync + 'static,
 ) -> Admin {
+    system_routes(config_dir, settings)
+        .register(ApiRouter::new(principal))
+        .finish()
+}
+
+fn system_routes(config_dir: PathBuf, settings: Settings) -> SystemRoutes {
     // AccountManager holds an exclusive .account.lock for its whole
     // lifetime, and tests using this helper run in parallel: give each
     // call its own account directory.
@@ -67,13 +74,56 @@ fn router_with(
         signing_key: std::sync::Arc::new(vec![0u8; 32]),
         accounts: Arc::new(accounts),
     }
-    .register(ApiRouter::new(principal))
-    .finish()
 }
 
 async fn get(admin: &Admin, path: &str) -> Result<(StatusCode, serde_json::Value)> {
     let (status, _, bytes) = get_raw(admin, path).await?;
     Ok((status, serde_json::from_slice(&bytes)?))
+}
+
+#[tokio::test]
+async fn runtime_uptime_survives_an_independent_wall_clock() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut routes = system_routes(directory.path().to_owned(), Settings::default());
+    let future_wall_start = SystemTime::now() + Duration::from_secs(3_600);
+    routes.started_at = future_wall_start;
+    let monotonic_start = Instant::now() - Duration::from_secs(8);
+    let router = ApiRouter::new(|_| Some(Principal::Session { read_only: false }));
+    let admin = routes.register_from_start(router, monotonic_start).finish();
+
+    let (status, info) = get(&admin, "/api/status").await?;
+    assert_eq!(status, StatusCode::OK);
+    let timestamp = info["startedAt"].as_str().expect("RFC 3339 start time");
+    assert_eq!(
+        time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)?,
+        time::OffsetDateTime::from(future_wall_start)
+    );
+    let first = info["uptimeSeconds"].as_u64().expect("status uptime");
+    assert!(first >= 8);
+
+    let (status, report) = get(&admin, "/api/system/diagnostics?preview=1").await?;
+    assert_eq!(status, StatusCode::OK);
+    let files = report["files"].as_array().expect("diagnostic files");
+    let summary = files
+        .iter()
+        .find(|file| file["name"] == "summary.json")
+        .expect("summary file");
+    let summary: serde_json::Value =
+        serde_json::from_str(summary["content"].as_str().expect("summary JSON"))?;
+    let second = summary["uptimeSeconds"]
+        .as_u64()
+        .expect("diagnostic uptime");
+    assert!(second >= first);
+
+    let (status, _, body) = get_raw(&admin, "/api/metrics").await?;
+    assert_eq!(status, StatusCode::OK);
+    let metric: f64 = std::str::from_utf8(&body)?
+        .lines()
+        .find_map(|line| line.strip_prefix("ferrumgate_uptime_seconds "))
+        .expect("uptime gauge")
+        .parse()?;
+    assert!(metric >= second as f64);
+    Ok(())
 }
 
 async fn get_raw(admin: &Admin, path: &str) -> Result<(StatusCode, HeaderMap, hyper::body::Bytes)> {
@@ -684,8 +734,6 @@ fn stub_lookup(
             >
     })
 }
-
-use std::time::Duration;
 
 #[tokio::test]
 async fn publicip_coalesces_concurrent_lookups() -> Result<()> {

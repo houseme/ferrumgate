@@ -22,7 +22,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use super::SummarySource;
+use super::{SummarySource, Uptime};
 use crate::{ApiError, ApiRouter, RouteModels, http::run_blocking};
 
 const MAX_INFLIGHT: usize = 2;
@@ -63,7 +63,7 @@ impl DiagnosticsFile {
 }
 
 /// Both formats share the route's administrator session and audit policy.
-pub(super) fn mount(router: ApiRouter, source: Arc<SummarySource>) -> ApiRouter {
+pub(super) fn mount(router: ApiRouter, source: Arc<SummarySource>, uptime: Uptime) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(MAX_INFLIGHT));
     let mut models = RouteModels::default()
         .query::<DiagnosticsQuery>()
@@ -81,7 +81,7 @@ pub(super) fn mount(router: ApiRouter, source: Arc<SummarySource>) -> ApiRouter 
             run_blocking(
                 &workers,
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "diagnostics busy"),
-                move || respond(&source, preview),
+                move || respond(&source, preview, uptime.seconds()),
             )
             .await?
         },
@@ -101,8 +101,12 @@ impl DiagnosticsQuery {
     }
 }
 
-fn respond(source: &SummarySource, preview: bool) -> Result<Response, ApiError> {
-    let bundle = collect(source)?;
+fn respond(
+    source: &SummarySource,
+    preview: bool,
+    uptime_seconds: u64,
+) -> Result<Response, ApiError> {
+    let bundle = collect(source, uptime_seconds)?;
     if preview {
         return Ok(Json(bundle).into_response());
     }
@@ -121,7 +125,7 @@ fn respond(source: &SummarySource, preview: bool) -> Result<Response, ApiError> 
         .into_response())
 }
 
-fn collect(source: &SummarySource) -> Result<DiagnosticsPreview, ApiError> {
+fn collect(source: &SummarySource, uptime_seconds: u64) -> Result<DiagnosticsPreview, ApiError> {
     let modules = source.module_states();
     let count = |status| {
         modules
@@ -137,7 +141,7 @@ fn collect(source: &SummarySource) -> Result<DiagnosticsPreview, ApiError> {
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "uptimeSeconds": source.uptime_seconds(),
+        "uptimeSeconds": uptime_seconds,
         "procRssBytes": process.rss_bytes,
         "locales": LOCALES,
         "moduleCounts": {

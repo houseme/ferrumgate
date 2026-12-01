@@ -5,10 +5,10 @@
 use axum::{http::Method, response::IntoResponse};
 use fg_core::metrics::{Sample, write_text};
 
+use super::Uptime;
 use crate::{ApiRouter, RouteModels};
 
-pub(super) fn mount(router: ApiRouter, started_at: std::time::SystemTime) -> ApiRouter {
-    let uptime = started_at;
+pub(super) fn mount(router: ApiRouter, uptime: Uptime) -> ApiRouter {
     router.modeled_route(
         Method::GET,
         "/api/metrics",
@@ -17,37 +17,28 @@ pub(super) fn mount(router: ApiRouter, started_at: std::time::SystemTime) -> Api
             crate::StreamPolicy::ReadOnlySafe,
             &["text/plain; version=0.0.4; charset=utf-8"],
         ),
-        move || {
-            let started = uptime;
-            async move {
-                let samples = global_samples(started);
-                (
-                    [(
-                        axum::http::header::CONTENT_TYPE,
-                        "text/plain; version=0.0.4; charset=utf-8",
-                    )],
-                    write_text(&samples),
-                )
-                    .into_response()
-            }
+        move || async move {
+            let samples = global_samples(uptime.seconds());
+            (
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; version=0.0.4; charset=utf-8",
+                )],
+                write_text(&samples),
+            )
+                .into_response()
         },
     )
 }
 
-/// The global metric set; module providers append theirs behind the same
-/// prefix so scrapers see one namespace.
-pub fn global_samples(started_at: std::time::SystemTime) -> Vec<Sample> {
+fn global_samples(uptime: u64) -> Vec<Sample> {
     use fg_core::sysstat::{Procfs, Sysstat};
     let proc = Procfs.proc();
-    let uptime = std::time::SystemTime::now()
-        .duration_since(started_at)
-        .map(|elapsed| elapsed.as_secs() as f64)
-        .unwrap_or(0.0);
     let mut samples = vec![
         Sample::gauge(
             "ferrumgate_uptime_seconds",
             "Seconds since the management process started",
-            uptime,
+            uptime as f64,
         ),
         Sample::gauge(
             "ferrumgate_proc_rss_bytes",

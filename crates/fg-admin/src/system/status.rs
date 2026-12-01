@@ -12,10 +12,10 @@ use serde::Serialize;
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
-use super::{ModuleState, SummarySource};
+use super::{ModuleState, SummarySource, Uptime};
 use crate::{ApiError, ApiRouter, RouteModels, http::run_blocking};
 
-pub(super) fn mount(router: ApiRouter, source: &Arc<SummarySource>) -> ApiRouter {
+pub(super) fn mount(router: ApiRouter, source: &Arc<SummarySource>, uptime: Uptime) -> ApiRouter {
     let status = source.clone();
     let samplers = Arc::new(Semaphore::new(2));
     router.modeled_route(
@@ -37,7 +37,7 @@ pub(super) fn mount(router: ApiRouter, source: &Arc<SummarySource>) -> ApiRouter
                 } else {
                     0
                 };
-                Ok::<_, ApiError>(Json(source.status_view(sample)))
+                Ok::<_, ApiError>(Json(source.status_view(sample, uptime.seconds())))
             }
         },
     )
@@ -59,13 +59,13 @@ pub struct StatusView {
 }
 
 impl SummarySource {
-    pub(super) fn status_view(&self, rss_sample: u64) -> StatusView {
+    pub(super) fn status_view(&self, rss_sample: u64, uptime_seconds: u64) -> StatusView {
         StatusView {
             version: env!("CARGO_PKG_VERSION"),
             started_at: OffsetDateTime::from(self.started_at)
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_default(),
-            uptime_seconds: self.uptime_seconds(),
+            uptime_seconds,
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             config_dir: self.config_dir.display().to_string(),
@@ -98,7 +98,7 @@ mod tests {
             proc_rss_bytes: 2 << 20,
             settings: Arc::new(Settings::default()),
         };
-        assert_eq!(snapshot.status_view(3 << 20).proc_rss_bytes, 3 << 20);
-        assert_eq!(snapshot.status_view(0).proc_rss_bytes, 2 << 20);
+        assert_eq!(snapshot.status_view(3 << 20, 0).proc_rss_bytes, 3 << 20);
+        assert_eq!(snapshot.status_view(0, 0).proc_rss_bytes, 2 << 20);
     }
 }

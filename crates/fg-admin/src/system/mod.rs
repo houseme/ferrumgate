@@ -12,7 +12,12 @@ pub mod selfcheck;
 mod status;
 pub mod storage;
 
-use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
 
 use crate::ApiRouter;
 use fg_core::{registry::CATALOG, settings::Settings, sysstat::Procfs};
@@ -58,6 +63,26 @@ impl SystemRoutes {
     /// Wires `GET /api/status` and `GET /api/system/info`, both scoped to
     /// `status:read`. Call before `finish`.
     pub fn register(self, router: ApiRouter) -> ApiRouter {
+        let uptime = Uptime {
+            start: Instant::now(),
+            offset: self.started_at.elapsed().unwrap_or_default(),
+        };
+        self.register_with_uptime(router, uptime)
+    }
+
+    /// Registers the routes with the host's monotonic process start.
+    /// `started_at` remains the wall-clock timestamp shown to operators.
+    pub fn register_from_start(self, router: ApiRouter, start: Instant) -> ApiRouter {
+        self.register_with_uptime(
+            router,
+            Uptime {
+                start,
+                offset: Duration::ZERO,
+            },
+        )
+    }
+
+    fn register_with_uptime(self, router: ApiRouter, uptime: Uptime) -> ApiRouter {
         let source = Arc::new(SummarySource {
             proc_rss_bytes: <Procfs as fg_core::sysstat::Sysstat>::proc(&Procfs).rss_bytes,
             config_dir: self.config_dir.clone(),
@@ -74,8 +99,8 @@ impl SystemRoutes {
             .then_some(external_logs);
         let router = storage::mount(router, source.config_dir.clone(), external_logs);
         let router = onboarding::mount(router, onboarding_store.clone(), self.accounts.clone());
-        let router = metrics::mount(router, self.started_at);
-        let router = diagnostics::mount(router, source.clone());
+        let router = metrics::mount(router, uptime);
+        let router = diagnostics::mount(router, source.clone(), uptime);
         let router = history::mount(router, onboarding_store.clone());
         let confirm = crate::confirm::ConfirmState {
             store: onboarding_store.clone(),
@@ -98,18 +123,23 @@ impl SystemRoutes {
                 signing_key: self.signing_key,
             }),
         );
-        public_ip.mount(info::mount(status::mount(router, &source), &source))
+        public_ip.mount(info::mount(status::mount(router, &source, uptime), &source))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Uptime {
+    start: Instant,
+    offset: Duration,
+}
+
+impl Uptime {
+    fn seconds(self) -> u64 {
+        self.offset.saturating_add(self.start.elapsed()).as_secs()
     }
 }
 
 impl SummarySource {
-    pub fn uptime_seconds(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(self.started_at)
-            .map(|elapsed| elapsed.as_secs())
-            .unwrap_or(0)
-    }
-
     pub fn module_states(&self) -> Vec<ModuleState> {
         let (registry, enabled) = &*self.modules;
         CATALOG
