@@ -7,6 +7,7 @@ use crate::{
 };
 
 const PREVIEW_PATH: &str = "api/system/diagnostics?preview=1";
+const DOWNLOAD_PATH: &str = "api/system/diagnostics?preview=0";
 const PREVIEW_FILES: [&str; 3] = ["README.txt", "summary.json", "modules.json"];
 const MAX_CONTENT_BYTES: usize = 16 * 1024;
 
@@ -170,7 +171,10 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
                 <div><dt>"配置分区可用空间"</dt><dd>{available}" 字节"</dd></div>
             })}
         </dl>
-        <h3 id="system-diagnostics-files-heading">"预览文件"</h3>
+        <div class="overview-heading">
+            <h3 id="system-diagnostics-files-heading">"预览文件"</h3>
+            <a href=DOWNLOAD_PATH download="ferrumgate-diagnostics.zip">"下载诊断 ZIP"</a>
+        </div>
         <p class="help">"预览文件总大小 "{total_file_bytes}" 字节"</p>
         <ul aria-labelledby="system-diagnostics-files-heading">{files}</ul>
     }
