@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use crate::ApiRouter;
+use crate::{ApiRouter, PortforwardBatchCheck};
 use fg_core::{registry::CATALOG, settings::Settings, sysstat::Procfs};
 
 /// Inputs for the system routes: configuration directory, module
@@ -69,22 +69,33 @@ impl SystemRoutes {
             start: Instant::now(),
             offset: self.started_at.elapsed().unwrap_or_default(),
         };
-        self.register_with_uptime(router, uptime)
+        self.register_with_uptime(router, uptime, None)
     }
 
     /// Registers the routes with the host's monotonic process start.
     /// `started_at` remains the wall-clock timestamp shown to operators.
-    pub fn register_from_start(self, router: ApiRouter, start: Instant) -> ApiRouter {
+    pub fn register_from_start(
+        self,
+        router: ApiRouter,
+        start: Instant,
+        portforward_batch_check: Option<PortforwardBatchCheck>,
+    ) -> ApiRouter {
         self.register_with_uptime(
             router,
             Uptime {
                 start,
                 offset: Duration::ZERO,
             },
+            portforward_batch_check,
         )
     }
 
-    fn register_with_uptime(self, router: ApiRouter, uptime: Uptime) -> ApiRouter {
+    fn register_with_uptime(
+        self,
+        router: ApiRouter,
+        uptime: Uptime,
+        portforward_batch_check: Option<PortforwardBatchCheck>,
+    ) -> ApiRouter {
         let source = Arc::new(SummarySource {
             proc_rss_bytes: <Procfs as fg_core::sysstat::Sysstat>::proc(&Procfs).rss_bytes,
             config_dir: self.config_dir.clone(),
@@ -123,6 +134,7 @@ impl SystemRoutes {
                 settings: source.settings.clone(),
                 hops: self.hops,
                 signing_key: self.signing_key,
+                portforward_batch_check,
             }),
         );
         public_ip.mount(info::mount(status::mount(router, &source, uptime), &source))

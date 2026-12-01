@@ -6,19 +6,102 @@ use axum::{
     http::{HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use fg_admin::{ApiJson, ApiRouter};
+use fg_admin::{ApiError, ApiJson, ApiRouter};
 use fg_config::ConfigStore;
+use fg_core::access_path::{PathRisk, RiskKind};
 use fg_gateway::l4::portforward::{
     FileConfig, Rule, Settings, normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
 };
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Semaphore;
 
 const CONFIG: &str = "portforward";
 const MAX_CONFIG_WORKERS: usize = 2;
 // The data-plane loader rejects portforward.json above 1 MiB.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+
+/// Runs the saved batch-enable edit and validation on a private candidate.
+/// Tentative binds are held together to catch overlapping listen addresses
+/// in the same batch, with at most the compiler's 64 listeners per transport.
+pub(super) fn check_batch_listeners(
+    store: &ConfigStore,
+    body: &Value,
+) -> Result<Vec<PathRisk>, ApiError> {
+    let batch = BatchEnable::deserialize(body).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid port forwarding batch candidate",
+        )
+    })?;
+    let error = |failure| match failure {
+        Failure::Api(status, message) => ApiError::new(status, message),
+        Failure::Problems(_) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid portforward configuration")
+        }
+    };
+    let (_, config) = load_config(store).map_err(error)?;
+    let (tcp, udp) = routes::batch_enable_listeners(config, batch).map_err(error)?;
+    let mut held = Vec::with_capacity(tcp.len() + udp.len());
+    let mut findings = Vec::new();
+    for (addresses, kind, protocol, name) in [
+        (tcp, Type::STREAM, Protocol::TCP, "TCP"),
+        (udp, Type::DGRAM, Protocol::UDP, "UDP"),
+    ] {
+        for address in addresses {
+            let reason = if address.port() == 0 {
+                "port 0 selects a dynamic port and cannot be preflighted".to_owned()
+            } else {
+                let attempt = Socket::new(Domain::for_address(address), kind, Some(protocol))
+                    .and_then(|socket| {
+                        socket.bind(&address.into())?;
+                        Ok(socket)
+                    });
+                match attempt {
+                    Ok(socket) => {
+                        // TCP stays bound without listen(), so this preview
+                        // never accepts connections on a proposed address.
+                        held.push(socket);
+                        continue;
+                    }
+                    Err(error) => error.to_string(),
+                }
+            };
+            findings.push(PathRisk {
+                kind: RiskKind::ListenUnavailable,
+                hop: 0,
+                module: CONFIG.to_owned(),
+                fields: vec!["listen_address".to_owned(), "listen_ports".to_owned()],
+                addr: address.to_string(),
+                error: format!("{name}: {reason}"),
+            });
+        }
+    }
+    Ok(findings)
+}
+
+fn load_config(store: &ConfigStore) -> Result<(Option<Vec<u8>>, FileConfig), Failure> {
+    let raw = store
+        .load_raw(CONFIG)
+        .map_err(|_| internal("could not read port forwarding configuration"))?;
+    if raw
+        .as_ref()
+        .is_some_and(|bytes| bytes.len() > MAX_CONFIG_BYTES)
+    {
+        return Err(internal(
+            "saved port forwarding configuration exceeds 1 MiB",
+        ));
+    }
+    let config = raw
+        .as_deref()
+        .map(serde_json::from_slice::<FileConfig>)
+        .transpose()
+        .map_err(|_| internal("invalid saved port forwarding configuration"))?
+        .unwrap_or_default();
+    Ok((raw, config))
+}
 
 struct PortforwardAdmin {
     store: Arc<ConfigStore>,
@@ -256,24 +339,7 @@ impl PortforwardAdmin {
         })?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let raw = self
-                .store
-                .load_raw(CONFIG)
-                .map_err(|_| internal("could not read port forwarding configuration"))?;
-            if raw
-                .as_ref()
-                .is_some_and(|bytes| bytes.len() > MAX_CONFIG_BYTES)
-            {
-                return Err(internal(
-                    "saved port forwarding configuration exceeds 1 MiB",
-                ));
-            }
-            let config = raw
-                .as_deref()
-                .map(serde_json::from_slice::<FileConfig>)
-                .transpose()
-                .map_err(|_| internal("invalid saved port forwarding configuration"))?
-                .unwrap_or_default();
+            let (raw, config) = load_config(&self.store)?;
             apply(&self.store, raw.as_deref(), config)
         })
         .await

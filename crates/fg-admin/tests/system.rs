@@ -90,7 +90,9 @@ async fn runtime_uptime_survives_an_independent_wall_clock() -> Result<()> {
     routes.started_at = future_wall_start;
     let monotonic_start = Instant::now() - Duration::from_secs(8);
     let router = ApiRouter::new(|_| Some(Principal::Session { read_only: false }));
-    let admin = routes.register_from_start(router, monotonic_start).finish();
+    let admin = routes
+        .register_from_start(router, monotonic_start, None)
+        .finish();
 
     let (status, info) = get(&admin, "/api/status").await?;
     assert_eq!(status, StatusCode::OK);

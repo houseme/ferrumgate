@@ -35,6 +35,9 @@ const CHECK_UNAVAILABLE: ApiError = ApiError::new(
 const PATH_CHECK_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
 
+pub type PortforwardBatchCheck =
+    fn(&fg_config::ConfigStore, &serde_json::Value) -> Result<Vec<PathRisk>, ApiError>;
+
 pub struct ChangesetState {
     pub hold: Arc<ApplyHold>,
     pub confirm: ConfirmState,
@@ -46,6 +49,7 @@ pub struct ChangesetState {
     pub hops: Arc<HopRegistry>,
     /// Signing key for path headers (owned by the Web service handoff).
     pub signing_key: Arc<Vec<u8>>,
+    pub portforward_batch_check: Option<PortforwardBatchCheck>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -304,6 +308,13 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
+    if change.method == "PUT" && change.path == "/api/portforward/rules-enable" {
+        let check = state.portforward_batch_check.ok_or(CHECK_UNAVAILABLE)?;
+        return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
+            check(&state.confirm.store, &change.body)
+        })
+        .await?;
+    }
     if is_policy_preview(&change) {
         // These settings flags have no rule key, enable switch or listener.
         // Their risks do not depend on any hop or on a socket probe.
@@ -408,6 +419,7 @@ mod tests {
             settings: Arc::default(),
             hops: Arc::default(),
             signing_key: Arc::default(),
+            portforward_batch_check: None,
         });
         let request = |body| AccessCheckRequest {
             method: "PUT".to_owned(),

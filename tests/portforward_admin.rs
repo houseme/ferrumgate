@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, StatusCode, body::Bytes, header};
+use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -31,7 +31,7 @@ async fn call(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value)> {
-    let (status, body, _) = call_with_activation(address, method, path, token, body).await?;
+    let (status, body, _) = call_with_headers(address, method, path, token, body).await?;
     Ok((status, body))
 }
 
@@ -42,6 +42,21 @@ async fn call_with_activation(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value, Option<String>)> {
+    let (status, body, headers) = call_with_headers(address, method, path, token, body).await?;
+    let activation = headers
+        .get("x-ferrumgate-activation")
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()?;
+    Ok((status, body, activation))
+}
+
+async fn call_with_headers(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value, HeaderMap)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -62,14 +77,13 @@ async fn call_with_activation(
             Bytes::new()
         };
         let response = sender.send_request(request.body(Full::new(body))?).await?;
-        let status = response.status();
-        let activation = response
-            .headers()
-            .get("x-ferrumgate-activation")
-            .map(|value| value.to_str().map(str::to_owned))
-            .transpose()?;
-        let body = response.into_body().collect().await?.to_bytes();
-        Ok((status, serde_json::from_slice(&body)?, activation))
+        let (metadata, body) = response.into_parts();
+        let bytes = body.collect().await?.to_bytes();
+        Ok((
+            metadata.status,
+            serde_json::from_slice(&bytes)?,
+            metadata.headers,
+        ))
     })
     .await?
 }
@@ -436,6 +450,137 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     forwarded.write_all(b"after!").await?;
     timeout(DEADLINE, upstream.read_exact(&mut buffer)).await??;
     assert_eq!(&buffer, b"after!");
+
+    let (status, _, login) = call_with_headers(
+        admin,
+        Method::POST,
+        "/api/login",
+        None,
+        Some(json!({"username":"operator","password":"Fixture-portforward$123"})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let session = login
+        .get(header::SET_COOKIE)
+        .context("administrator session cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .and_then(|cookie| cookie.strip_prefix("gately_token="))
+        .context("administrator session token")?;
+    let occupied_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let occupied = occupied_tcp.local_addr()?;
+    let _occupied_udp = UdpSocket::bind(occupied).await?;
+    let reservation = UdpSocket::bind("127.0.0.1:0").await?;
+    let overlap = reservation.local_addr()?;
+
+    let mut candidate: Value = serde_json::from_slice(
+        &store
+            .load_raw("portforward")?
+            .context("saved forwarding rules")?,
+    )?;
+    let rules = candidate["rules"]
+        .as_array_mut()
+        .context("forwarding rules")?;
+    for (key, address, port, protocols) in [
+        (
+            "probe-occupied",
+            "127.0.0.1",
+            occupied.port(),
+            json!(["tcp", "udp"]),
+        ),
+        ("probe-wildcard", "0.0.0.0", overlap.port(), json!(["udp"])),
+        (
+            "probe-specific",
+            "127.0.0.1",
+            overlap.port(),
+            json!(["udp"]),
+        ),
+    ] {
+        rules.push(json!({
+            "key": key,
+            "name": key,
+            "enable": false,
+            "protocols": protocols,
+            "listen_address": address,
+            "listen_ports": port.to_string(),
+            "target_addresses": [backend.local_addr()?.to_string()],
+        }));
+    }
+    store.save("portforward", &candidate)?;
+    drop(reservation);
+    let original = store.load_raw("portforward")?;
+    let versions = || {
+        store.versions("portforward").map(|versions| {
+            versions
+                .into_iter()
+                .map(|version| version.id)
+                .collect::<Vec<_>>()
+        })
+    };
+    let history = versions()?;
+    let preview = |keys: &[&str], enable: bool| {
+        json!({
+            "method": "PUT",
+            "path": "/api/portforward/rules-enable",
+            "body": {"keys": keys, "enable": enable}
+        })
+    };
+    const ACCESS_CHECK: &str = "/api/system/access-path/check";
+    assert_eq!(
+        call(
+            admin,
+            Method::POST,
+            ACCESS_CHECK,
+            Some(&write),
+            Some(preview(&["edge"], true))
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let access_check = |body| call(admin, Method::POST, ACCESS_CHECK, Some(session), Some(body));
+    assert_eq!(
+        access_check(preview(&["edge"], true)).await?,
+        (StatusCode::OK, json!([]))
+    );
+    assert_eq!(
+        access_check(preview(&["edge"], false)).await?,
+        (StatusCode::OK, json!([]))
+    );
+    assert_eq!(
+        access_check(preview(&["probe-occupied", "unknown"], true))
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, findings) = access_check(preview(
+        &["edge", "probe-occupied", "probe-wildcard", "probe-specific"],
+        true,
+    ))
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{findings}");
+    let findings = findings.as_array().context("listener findings")?;
+    assert_eq!(findings.len(), 3, "{findings:?}");
+    for (finding, (address, prefix)) in
+        findings
+            .iter()
+            .zip([(occupied, "TCP: "), (occupied, "UDP: "), (overlap, "UDP: ")])
+    {
+        assert_eq!(finding["kind"], "listenUnavailable");
+        assert_eq!(finding["module"], "portforward");
+        assert_eq!(finding["addr"], address.to_string());
+        assert!(
+            finding["error"]
+                .as_str()
+                .context("reason")?
+                .starts_with(prefix)
+        );
+    }
+    // Closing the tentative wildcard scope also leaves its port available.
+    let _released = UdpSocket::bind(overlap).await?;
+    assert_eq!(store.load_raw("portforward")?, original);
+    assert_eq!(versions()?, history);
 
     store.write_raw("portforward", br#"{"broken":"fixture-private"}"#)?;
     let (status, body) = call(admin, Method::GET, RULES, Some(&read), None).await?;
