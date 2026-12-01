@@ -329,6 +329,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
     let panels = RwSignal::new(Load::<Vec<PanelSummary>>::Pending);
     let appearance = RwSignal::new(Load::<PanelAppearance>::Pending);
     let selected = RwSignal::new(None::<(String, String)>);
+    let query = RwSignal::new(String::new());
     let page_number = RwSignal::new(1_usize);
     let confirmation = RwSignal::new(None::<PanelAction>);
     let notice = RwSignal::new(None::<String>);
@@ -374,13 +375,25 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                             batch(|| {
                                 requested.set(true);
                                 selected.set(None);
-                                page_number.set(1);
                                 confirmation.set(None);
                                 notice.set(None);
                                 load(panels, busy, PANELS_PATH.to_owned());
                             });
                         }
                     }>{move || if requested.get() { "刷新面板" } else { "读取面板" }}</button>
+                {move || requested.get().then(|| view! {
+                    <label for="panel-filter">"按名称或分组筛选面板"</label>
+                    <input id="panel-filter" type="search" maxlength="128"
+                        prop:value=move || query.get()
+                        on:input=move |event| {
+                            batch(|| {
+                                query.set(event_target_value(&event));
+                                page_number.set(1);
+                                selected.set(None);
+                                confirmation.set(None);
+                            });
+                        }/>
+                })}
             </div>
             {move || requested.get().then(|| panels.with(|result| {
                 let rows = match result {
@@ -389,7 +402,11 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                     Load::Ready(rows) if rows.is_empty() => return status("暂无导航面板。").into_any(),
                     Load::Ready(rows) => rows,
                 };
-                let page = paginate(&rows[..rows.len().min(MAX_PANELS)], page_number.get(), DEFAULT_PAGE_SIZE);
+                let filtered = filter_panels(rows, &query.get());
+                let page = paginate(&filtered, page_number.get(), DEFAULT_PAGE_SIZE);
+                if page.rows.is_empty() {
+                    return status("没有匹配的导航面板。").into_any();
+                }
                 let rendered = page.rows.iter().map(|panel| {
                     let key = panel.key.clone();
                     let pressed_key = key.clone();
@@ -541,6 +558,15 @@ fn panel_appearance(result: &Load<PanelAppearance>) -> AnyView {
         </dl>
     }
     .into_any()
+}
+
+fn filter_panels<'a>(rows: &'a [PanelSummary], query: &str) -> Vec<&'a PanelSummary> {
+    filter_sorted(
+        &rows[..rows.len().min(MAX_PANELS)],
+        query,
+        |panel| [label(&panel.name, &panel.key), &panel.group],
+        |_, _| std::cmp::Ordering::Equal,
+    )
 }
 
 fn filter_listeners<'a>(rows: &'a [Listener], query: &str) -> Vec<&'a Listener> {
@@ -709,6 +735,48 @@ mod tests {
             assert_eq!(panel_path(invalid, ""), None);
         }
         assert_eq!(panel_path(&"x".repeat(65), ""), None);
+    }
+
+    #[test]
+    fn panel_filter_matches_visible_fields_in_saved_order_within_the_limit() {
+        let mut rows: Vec<_> = [
+            ("private-key", "Zulu", "ÉTAGE"),
+            ("alpha-id", "Alpha", "Étage"),
+            ("unnamed-id", "", ""),
+        ]
+        .into_iter()
+        .map(|(key, name, group)| PanelSummary {
+            key: key.into(),
+            name: name.into(),
+            group: group.into(),
+            enable: false,
+        })
+        .collect();
+        assert_eq!(
+            filter_panels(&rows, "  étage ")
+                .iter()
+                .map(|panel| panel.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Zulu", "Alpha"],
+        );
+        assert_eq!(filter_panels(&rows, "lPh")[0].key, "alpha-id");
+        assert_eq!(filter_panels(&rows, "UNNAMED")[0].key, "unnamed-id");
+        assert!(filter_panels(&rows, "private-key").is_empty());
+
+        rows.resize_with(MAX_PANELS, || PanelSummary {
+            key: String::new(),
+            name: String::new(),
+            group: String::new(),
+            enable: false,
+        });
+        rows.push(PanelSummary {
+            key: "outside-limit".into(),
+            name: String::new(),
+            group: String::new(),
+            enable: false,
+        });
+        assert_eq!(filter_panels(&rows, "").len(), MAX_PANELS);
+        assert!(filter_panels(&rows, "outside-limit").is_empty());
     }
 
     #[test]
