@@ -194,6 +194,8 @@ struct StoredConfirm {
     manual_rollback: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     restart_requested: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    boot_limit_rollback: bool,
 }
 
 fn read_state_checked(dir: &Path) -> Result<Option<StoredConfirm>> {
@@ -342,6 +344,7 @@ impl ConfigStore {
             guarded_settings: Some(candidate.to_owned()),
             manual_rollback: false,
             restart_requested: false,
+            boot_limit_rollback: false,
         };
         write_state_locked(self.dir(), &state)?;
         let result = self.write_locked(SETTINGS, &self.path(SETTINGS)?, replacement, &mut history);
@@ -1156,6 +1159,8 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         stored.guarded_settings.is_some() && !pending.hold && activation < pending.created;
     let reason = if pending.rollback && stored.manual_rollback {
         Some(RollbackReason::Manual)
+    } else if pending.rollback && stored.boot_limit_rollback {
+        Some(RollbackReason::Boots)
     } else if pending.rollback || unusable_guarded_window || (!deferred && pending.expired(now)) {
         Some(RollbackReason::Timeout)
     } else if pending.boots >= MAX_BOOTS - 1 {
@@ -1201,11 +1206,12 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
     for name in pending.files.keys() {
         validate_name(name).context("validate pending rollback configuration name")?;
     }
-    if reason == RollbackReason::Timeout && !pending.rollback {
-        // Latch the time-based decision before touching any config so a
-        // later clock adjustment cannot resume a partial rollback.
+    if !pending.rollback {
+        // Publish the decision before touching any config so a retry
+        // keeps the original cause after a partial restore.
         pending.rollback = true;
-        write_state_locked(dir, &stored).context("persist expired confirmation rollback")?;
+        stored.boot_limit_rollback = reason == RollbackReason::Boots;
+        write_state_locked(dir, &stored).context("persist startup confirmation rollback")?;
     }
     let pending = stored.pending;
     for (name, contents) in &pending.files {
@@ -1481,6 +1487,7 @@ mod tests {
             guarded_settings: Some(candidate.to_owned()),
             manual_rollback: false,
             restart_requested: false,
+            boot_limit_rollback: false,
         };
 
         for allowed in [false, true] {
@@ -2051,6 +2058,7 @@ mod tests {
                 guarded_settings: Some("{\"disabledModules\":[\"ddns\"]}\n".to_owned()),
                 manual_rollback: false,
                 restart_requested: false,
+                boot_limit_rollback: false,
             },
         )?;
         assert!(recover(dir.path(), now())?.resume.is_none());
@@ -2498,6 +2506,41 @@ mod tests {
         assert_eq!(retry.reason, Some(RollbackReason::Timeout));
         assert_eq!(retry.rolled_back, ["ddns", "locked"]);
         assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn boot_limit_rollback_keeps_its_cause_after_partial_recovery() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let dir = directory.path();
+        let live = dir.join("ddns.json");
+        let blocked = dir.join("locked.json");
+        let mut archived = files();
+        archived.insert("locked".to_owned(), None);
+        let pending = begin(dir, archived, DEFAULT_TIMEOUT, now())?;
+        fs::write(&live, "{\"live\":1}")?;
+        fs::create_dir(&blocked)?;
+
+        for boot in 1..MAX_BOOTS {
+            let recovery = recover(dir, now())?;
+            assert_eq!(
+                recovery.resume.context("awaiting confirmation")?.boots,
+                boot
+            );
+        }
+        assert!(recover(dir, now()).is_err());
+        let stored = read_state_checked(dir)?.context("retain partial boot-limit rollback")?;
+        assert!(stored.pending.rollback);
+        assert!(stored.boot_limit_rollback);
+        assert_eq!(stored.pending.files, pending.files);
+        assert_eq!(fs::read_to_string(&live)?, "{\"previous\":true}\n");
+
+        fs::remove_dir(blocked)?;
+        let recovery = recover(dir, pending.deadline)?;
+        assert_eq!(recovery.reason, Some(RollbackReason::Boots));
+        assert_eq!(recovery.rolled_back, ["ddns", "locked"]);
+        assert!(recovery.guarded_runtime_deadline.is_none());
+        assert!(read_state_checked(dir)?.is_none());
         Ok(())
     }
 
