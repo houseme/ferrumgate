@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::js_sys::Date;
@@ -24,6 +24,8 @@ struct Container {
     names: Vec<String>,
     image: String,
     state: String,
+    #[serde(default, deserialize_with = "classify_container_status")]
+    status: ContainerStatus,
 }
 
 impl Container {
@@ -33,6 +35,71 @@ impl Container {
             .map(|name| name.trim_start_matches('/'))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| self.id.get(..12).unwrap_or("未命名容器"))
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ContainerStatus {
+    #[default]
+    Normal,
+    Unhealthy,
+    FailedExit,
+}
+
+fn classify_container_status<'de, D: Deserializer<'de>>(
+    value: D,
+) -> Result<ContainerStatus, D::Error> {
+    let status = Option::<String>::deserialize(value)?.unwrap_or_default();
+    let unhealthy = b"(unhealthy)";
+    if status
+        .as_bytes()
+        .windows(unhealthy.len())
+        .any(|part| part.eq_ignore_ascii_case(unhealthy))
+    {
+        return Ok(ContainerStatus::Unhealthy);
+    }
+    let failed_exit = status
+        .strip_prefix("Exited (")
+        .and_then(|rest| rest.split_once(')'))
+        .and_then(|(code, _)| code.trim().parse::<i32>().ok())
+        .is_some_and(|code| code != 0);
+    Ok(if failed_exit {
+        ContainerStatus::FailedExit
+    } else {
+        ContainerStatus::Normal
+    })
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ContainerFilter {
+    #[default]
+    All,
+    Running,
+    Stopped,
+    Abnormal,
+}
+
+impl ContainerFilter {
+    const OPTIONS: [(Self, &'static str, &'static str); 4] = [
+        (Self::All, "all", "全部状态"),
+        (Self::Running, "running", "运行中"),
+        (Self::Stopped, "stopped", "已停止"),
+        (Self::Abnormal, "abnormal", "异常"),
+    ];
+
+    fn matches(self, row: &Container) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => row.state.eq_ignore_ascii_case("running"),
+            Self::Stopped => !row.state.eq_ignore_ascii_case("running"),
+            Self::Abnormal => {
+                row.state.eq_ignore_ascii_case("restarting")
+                    || row.state.eq_ignore_ascii_case("dead")
+                    || row.status == ContainerStatus::Unhealthy
+                    || (row.state.eq_ignore_ascii_case("exited")
+                        && row.status == ContainerStatus::FailedExit)
+            }
+        }
     }
 }
 
@@ -438,31 +505,12 @@ pub fn DockerView() -> impl IntoView {
         load_container_selection(target, selected, selection_busy, containers, read)
     });
     let query = RwSignal::new(String::new());
+    let status_filter = RwSignal::new(ContainerFilter::All);
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
         containers.with(|rows| {
             rows.as_ref().map(|rows| {
-                let query = query.get();
-                let indexed = rows.iter().enumerate().collect::<Vec<_>>();
-                filter_sorted(
-                    &indexed,
-                    &query,
-                    |(_, row)| {
-                        [
-                            row.label(),
-                            &row.id,
-                            &row.image,
-                            &row.state,
-                            container_state_label(&row.state),
-                        ]
-                    },
-                    |(_, left), (_, right)| {
-                        left.label().cmp(right.label()).then(left.id.cmp(&right.id))
-                    },
-                )
-                .into_iter()
-                .map(|(index, _)| *index)
-                .collect::<Vec<_>>()
+                query.with(|query| matching_containers(rows, query, status_filter.get()))
             })
         })
     });
@@ -496,6 +544,29 @@ pub fn DockerView() -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested_page.set(1);
                         })/>
+                    <label for="docker-container-status">"容器状态"</label>
+                    <select id="docker-container-status"
+                        prop:value=move || {
+                            let current = status_filter.get();
+                            ContainerFilter::OPTIONS.into_iter()
+                                .find_map(|(filter, tag, _)| (filter == current).then_some(tag))
+                                .unwrap_or("all")
+                        }
+                        on:change=move |event| {
+                            let tag = event_target_value(&event);
+                            let next = ContainerFilter::OPTIONS.into_iter()
+                                .find_map(|(filter, value, _)| (value == tag).then_some(filter))
+                                .unwrap_or_default();
+                            batch(|| {
+                                status_filter.set(next);
+                                selected.set(None);
+                                requested_page.set(1);
+                            });
+                        }>
+                        {ContainerFilter::OPTIONS.into_iter().map(|(_, tag, label)|
+                            view! { <option value=tag>{label}</option> }
+                        ).collect_view()}
+                    </select>
                 </div>
                 <div role="status">
                     {move || inventory_status(read.get(), containers.with(Option::is_some), "正在读取容器…")}
@@ -1016,6 +1087,31 @@ fn network_table(rows: &[Network], filtered: &[usize], requested: RwSignal<usize
     .into_any()
 }
 
+fn matching_containers(rows: &[Container], query: &str, filter: ContainerFilter) -> Vec<usize> {
+    let indexed = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| filter.matches(row))
+        .collect::<Vec<_>>();
+    filter_sorted(
+        &indexed,
+        query,
+        |(_, row)| {
+            [
+                row.label(),
+                &row.id,
+                &row.image,
+                &row.state,
+                container_state_label(&row.state),
+            ]
+        },
+        |(_, left), (_, right)| left.label().cmp(right.label()).then(left.id.cmp(&right.id)),
+    )
+    .into_iter()
+    .map(|(index, _)| *index)
+    .collect()
+}
+
 fn container_table(
     rows: &[Container],
     filtered: &[usize],
@@ -1208,6 +1304,43 @@ fn stats_view(stats: &Stats) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_status_filter_combines_backend_categories_with_keyword_search() {
+        let rows: Vec<Container> = serde_json::from_str(
+            r#"[
+                {"id":"a","names":["/a"],"image":"web:latest","state":"running"},
+                {"id":"b","names":["/b"],"image":"web:latest","state":"running","status":"Up 1 minute (UNHEALTHY) private-status"},
+                {"id":"c","names":["/c"],"image":"web:old","state":"exited","status":"Exited (137) 1 minute ago"},
+                {"id":"d","names":["/d"],"image":"web:latest","state":"exited","status":"Exited (0) 1 minute ago"},
+                {"id":"e","names":["/e"],"image":"cache","state":"dead","status":null},
+                {"id":"f","names":["/f"],"image":"cache","state":"restarting"},
+                {"id":"g","names":["/g"],"image":"cache","state":"paused"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            matching_containers(&rows, "", ContainerFilter::All),
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            matching_containers(&rows, "", ContainerFilter::Running),
+            [0, 1]
+        );
+        assert_eq!(
+            matching_containers(&rows, "", ContainerFilter::Stopped),
+            [2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            matching_containers(&rows, "", ContainerFilter::Abnormal),
+            [1, 2, 4, 5]
+        );
+        assert_eq!(
+            matching_containers(&rows, "LATEST", ContainerFilter::Abnormal),
+            [1]
+        );
+        assert!(matching_containers(&rows, "private-status", ContainerFilter::All).is_empty());
+    }
 
     #[test]
     fn inventory_retains_the_clamped_page_across_failures_and_growth() {
