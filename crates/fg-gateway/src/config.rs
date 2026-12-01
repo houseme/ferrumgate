@@ -113,6 +113,7 @@ pub(crate) struct ProxyRoute {
     pub locations: Box<[ProxyLocation]>,
     pub websocket: bool,
     pub upstream_h2c: bool,
+    pub gzip: bool,
     pub health: Option<HealthCheck>,
     /// WP-23 per-site options. The TOML path uses the legacy behavior:
     /// always send the target host, always forward, nothing else.
@@ -531,6 +532,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
                 locations: Box::default(),
                 websocket: route.websocket,
                 upstream_h2c: route.upstream_h2c,
+                gzip: false,
                 health,
                 // Legacy behavior: Host is the target authority and the
                 // forwarding headers are always written.

@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 /// Responses smaller than this byte threshold are left uncompressed.
 pub const MIN_COMPRESS_SIZE: usize = 256;
 const MAX_FIXED_TEXT_BYTES: usize = 64 * 1024;
+const MAX_PROXY_BYTES: usize = 64 * 1024;
 pub(crate) const GZIP_VARY: HeaderValue =
     HeaderValue::from_static("Accept-Encoding, Authorization, Proxy-Authorization, Cookie, Range");
 
@@ -231,6 +232,103 @@ pub(crate) fn accepts_gzip(method: &Method, headers: &HeaderMap) -> bool {
         && runtime_encoding(parse_accept_encoding(
             headers.get_all(header::ACCEPT_ENCODING),
         )) == Encoding::Gzip
+}
+
+const PROXY_GZIP_VARY: [&str; 11] = [
+    "Accept-Encoding",
+    "Cache-Control",
+    "Authorization",
+    "Proxy-Authorization",
+    "Cookie",
+    "Range",
+    "If-Match",
+    "If-None-Match",
+    "If-Modified-Since",
+    "If-Unmodified-Since",
+    "If-Range",
+];
+
+pub(crate) fn bypass_proxy_gzip(headers: &HeaderMap) -> bool {
+    PROXY_GZIP_VARY[2..]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+        || headers.contains_key(header::UPGRADE)
+        || compression_cache_control(headers)
+}
+
+fn compression_cache_control(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
+        let Ok(value) = value.to_str() else {
+            return true;
+        };
+        value.split(',').any(|directive| {
+            let name = directive.split('=').next().unwrap_or("").trim();
+            ["no-transform", "no-store", "private"]
+                .iter()
+                .any(|blocked| name.eq_ignore_ascii_case(blocked))
+        })
+    })
+}
+
+pub(crate) fn proxy_gzip_length(status: StatusCode, headers: &HeaderMap) -> Option<usize> {
+    if status != StatusCode::OK
+        || [
+            "content-encoding",
+            "content-range",
+            "digest",
+            "content-digest",
+            "repr-digest",
+            "content-md5",
+            "signature",
+            "signature-input",
+            "set-cookie",
+            "trailer",
+        ]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+        || compression_cache_control(headers)
+        || !headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(compressible)
+    {
+        return None;
+    }
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse::<usize>()
+        .ok()
+        .filter(|length| (MIN_COMPRESS_SIZE..=MAX_PROXY_BYTES).contains(length))
+}
+
+pub(crate) fn add_proxy_gzip_vary(headers: &mut HeaderMap) {
+    let mut seen = [false; PROXY_GZIP_VARY.len()];
+    for token in headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|value| value.split(',').map(str::trim))
+    {
+        if token == "*" {
+            return;
+        }
+        for (present, name) in seen.iter_mut().zip(PROXY_GZIP_VARY) {
+            *present |= token.eq_ignore_ascii_case(name);
+        }
+    }
+    let missing = PROXY_GZIP_VARY
+        .into_iter()
+        .zip(seen)
+        .filter_map(|(name, present)| (!present).then_some(name))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        headers.append(
+            header::VARY,
+            HeaderValue::from_str(&missing.join(", ")).expect("known field names"),
+        );
+    }
 }
 
 /// Returns `true` when `content_type` represents a compressible text-like type.

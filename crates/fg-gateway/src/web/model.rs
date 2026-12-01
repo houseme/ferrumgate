@@ -189,7 +189,7 @@ pub struct Site {
     /// Opt in to the site's built-in error page and upstream interception.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_page: Option<ErrorPageSite>,
-    /// Opt in to gzip for a public fixed-text or static site.
+    /// Opt in to gzip for a public proxy, fixed-text or static site.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression: Option<super::compress::CompressConfig>,
     /// Opt in to per-peer request rate limiting.
@@ -413,13 +413,16 @@ impl Site {
 
     pub(crate) fn validate_compression(&self) -> Result<(), &'static str> {
         if self.compression.is_some_and(|config| config.enabled)
-            && (!matches!(self.site_type.as_str(), "text" | "static")
+            && (!matches!(self.site_type.as_str(), "proxy" | "text" | "static")
                 || self.basic_auth
                 || self.web_auth
                 || self.shared_users
+                || self.trust_auth_users
                 || self.forward_auth.is_some())
         {
-            return Err("compression requires a fixed-text or static site without authentication");
+            return Err(
+                "compression requires a proxy, fixed-text or static site without authentication",
+            );
         }
         Ok(())
     }

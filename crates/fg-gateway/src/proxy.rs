@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use http_body_util::{BodyExt, Either, Empty, Full};
+use futures_util::StreamExt;
+use http_body_util::{
+    BodyExt, BodyStream, Either, Empty, Full, StreamBody, combinators::UnsyncBoxBody,
+};
 use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
     body::{Body, Bytes, Frame, Incoming, SizeHint},
@@ -32,6 +35,7 @@ use crate::{
     tls::ConnectionIdentity,
     web::{
         auth::{self, AuthPathReply, AuthSite, Authenticator, BasicOutcome},
+        compress,
         error_pages::{self, ErrorPageOptions, RequestMeta},
         identity::{self, Visitor},
         obs::{ObsHub, SiteObs, passive},
@@ -65,7 +69,8 @@ impl From<Either<DataBody, Empty<Bytes>>> for RequestBody {
     }
 }
 
-type ProxyBody = Either<DataBody, LocalBody>;
+type OriginBody = Either<DataBody, UnsyncBoxBody<Bytes, hyper::Error>>;
+type ProxyBody = Either<OriginBody, LocalBody>;
 type Reply = Response<ProxyBody>;
 type UpgradedTunnel = (Tunnel, Option<Permit>);
 
@@ -173,6 +178,8 @@ impl Body for ResponseBody {
 /// Buffer size above which a request body is no longer replayed and the
 /// attempt plan collapses to a single backend (WP-23 3b).
 const MAX_REPLAY_BYTES: usize = 256 * 1024;
+const PROXY_GZIP_BUDGET: Duration = Duration::from_millis(20);
+static PROXY_GZIP_WORKERS: Semaphore = Semaphore::const_new(8);
 
 // Shared across listener and configuration generations so reload does not
 // add more concurrent password work.
@@ -467,7 +474,7 @@ impl Proxy {
             return reply(StatusCode::BAD_REQUEST);
         }
         let host = config::canonical_host(authority.host()).expect("validated authority");
-        let (route, pool, location_headers, mut attempts, error_page) = {
+        let (route, pool, location_headers, mut attempts, error_page, gzip_enabled, gzip_request) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
             }
@@ -573,6 +580,16 @@ impl Proxy {
                     };
                 }
             };
+            let gzip_enabled = matches!(&route.action, RouteAction::Proxy(proxy) if proxy.gzip)
+                && !options.basic_auth
+                && !options.web_auth
+                && !options.shared_users
+                && options.forward_auth.is_none()
+                && !options.trust_auth_users;
+            let gzip_request = gzip_enabled
+                && request.method() == Method::GET
+                && compress::accepts_gzip(request.method(), request.headers())
+                && !compress::bypass_proxy_gzip(request.headers());
             // WP-23 per-site options. Every step below is a no-op on the
             // TOML path (`SiteProxyOptions::default`), so legacy routes
             // behave byte-for-byte as before.
@@ -867,7 +884,15 @@ impl Proxy {
                 };
                 vec![backend]
             };
-            (route, pool, location_headers, attempts, error_page)
+            (
+                route,
+                pool,
+                location_headers,
+                attempts,
+                error_page,
+                gzip_enabled,
+                gzip_request,
+            )
         };
         let grpc = is_grpc(request.headers());
         if grpc && !downstream_h2 {
@@ -985,6 +1010,7 @@ impl Proxy {
         // fully edited headers (strip, forwarding, identity, edits). Each
         // attempt clones it and only swaps the `Host`/target authority.
         let (mut template, body) = request.into_parts();
+        let gzip_request = gzip_request && !compress::bypass_proxy_gzip(&template.headers);
         template.version = if upstream_h2_required {
             Version::HTTP_2
         } else {
@@ -1131,6 +1157,14 @@ impl Proxy {
                 response.map(|_| Either::Right(Either::Left(Full::default())))
             }
             AttemptOutcome::Served(mut response) if !response.status().is_informational() => {
+                let gzip_length = if gzip_enabled
+                    && matches!(template.method, Method::GET | Method::HEAD)
+                    && matches!(response.version(), Version::HTTP_10 | Version::HTTP_11)
+                {
+                    compress::proxy_gzip_length(response.status(), response.headers())
+                } else {
+                    None
+                };
                 if strip_hop_headers(response.headers_mut()).is_err() {
                     return gateway_error(StatusCode::BAD_GATEWAY);
                 }
@@ -1152,8 +1186,26 @@ impl Proxy {
                     page_reply(page)
                 } else {
                     headers::apply(response.headers_mut(), &route.options.response_headers);
+                    let gzip_length = gzip_length.filter(|length| {
+                        compress::proxy_gzip_length(response.status(), response.headers())
+                            == Some(*length)
+                    });
+                    if gzip_length.is_some() {
+                        compress::add_proxy_gzip_vary(response.headers_mut());
+                    }
                     let trailers = downstream_h2 && response.version() == Version::HTTP_2;
-                    response.map(|body| Either::Left(DataBody::new(body, trailers)))
+                    let response = response.map(|body| DataBody::new(body, trailers));
+                    if let Some(length) = gzip_length
+                        && gzip_request
+                        && response.body().size_hint().exact() == Some(length as u64)
+                    {
+                        match gzip_proxy_response(response, length).await {
+                            Ok(encoded) => encoded,
+                            Err(()) => gateway_error(StatusCode::BAD_GATEWAY),
+                        }
+                    } else {
+                        response.map(|body| Either::Left(Either::Left(body)))
+                    }
                 };
                 if let Some(origin) = cors_origin.as_deref()
                     && let Some(cors) = route.options.cors.as_ref()
@@ -1276,6 +1328,90 @@ impl Proxy {
             reply(StatusCode::UNAUTHORIZED)
         })
     }
+}
+
+async fn gzip_proxy_response(response: Response<DataBody>, length: usize) -> Result<Reply, ()> {
+    let Ok(permit) = PROXY_GZIP_WORKERS.try_acquire() else {
+        return Ok(response.map(|body| Either::Left(Either::Left(body))));
+    };
+    let (mut parts, mut body) = response.into_parts();
+    let mut prefix = Vec::with_capacity(length);
+    let deadline = tokio::time::Instant::now() + PROXY_GZIP_BUDGET;
+    let prefetch = tokio::time::timeout_at(deadline, async {
+        while prefix.len() < length {
+            let data = body.frame().await.ok_or(())?.map_err(|_| ())?;
+            let data = data.into_data().map_err(|_| ())?;
+            if data.len() > length - prefix.len() {
+                return Err(());
+            }
+            prefix.extend_from_slice(&data);
+        }
+        Ok::<_, ()>(())
+    })
+    .await;
+
+    match prefetch {
+        Ok(Ok(())) => {}
+        Ok(Err(())) => return Err(()),
+        Err(_) if prefix.is_empty() => {
+            return Ok(Response::from_parts(
+                parts,
+                Either::Left(Either::Left(body)),
+            ));
+        }
+        Err(_) => {
+            // Retain admission until the replay buffer enters Hyper's
+            // backpressure path, or until the downstream drops the body.
+            let prefix = futures_util::stream::once(async move {
+                let _permit = permit;
+                Ok(Frame::data(Bytes::from(prefix)))
+            });
+            let body = StreamBody::new(prefix.chain(BodyStream::new(body))).boxed_unsync();
+            return Ok(Response::from_parts(
+                parts,
+                Either::Left(Either::Right(body)),
+            ));
+        }
+    }
+
+    let original = Bytes::from(prefix);
+    let input = original.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        compress::gzip_compress(&input)
+            .ok()
+            .filter(|gzip| gzip.len() < input.len())
+    });
+    let gzip = match tokio::time::timeout_at(deadline, &mut worker).await {
+        Ok(result) => result.ok().flatten(),
+        Err(_) => {
+            worker.abort();
+            None
+        }
+    };
+    let data = if let Some(gzip) = gzip {
+        let headers = &mut parts.headers;
+        headers.insert(
+            hyper::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(gzip.len()));
+        headers.remove(hyper::header::ACCEPT_RANGES);
+        if let Some(etag) = headers
+            .get(hyper::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|etag| HeaderValue::from_str(&compress::weaken_etag(etag)).ok())
+        {
+            headers.insert(hyper::header::ETAG, etag);
+        }
+        Bytes::from(gzip)
+    } else {
+        original
+    };
+    Ok(Response::from_parts(
+        parts,
+        Either::Right(Either::Left(Full::new(data))),
+    ))
 }
 
 /// Running bcrypt cannot be interrupted. The job holds its permit until it

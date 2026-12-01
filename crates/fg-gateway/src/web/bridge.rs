@@ -578,6 +578,9 @@ fn compile_proxy_site(site: &Site, label: &str) -> Result<CompiledSiteHandler, V
         // was dropped by the migration mapping).
         websocket: true,
         upstream_h2c: site.upstream_h2c,
+        gzip: site
+            .compression
+            .is_some_and(|compression| compression.enabled),
         health,
         options: Box::new(options),
     }))
