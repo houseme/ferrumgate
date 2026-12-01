@@ -10,10 +10,27 @@ use crate::{
 };
 
 const MOUNTS_PATH: &str = "api/storage/mounts";
+const SAVED_MOUNTS_PATH: &str = "api/storage/mounts/saved";
 
 #[derive(Deserialize)]
 struct MountList {
     mounts: Vec<Mount>,
+}
+
+#[derive(Deserialize)]
+struct SavedMountList {
+    mounts: Vec<SavedMountRow>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedMountRow {
+    key: String,
+    name: String,
+    group: String,
+    enable: bool,
+    read_only: bool,
+    active_local: bool,
 }
 
 #[derive(Deserialize)]
@@ -180,15 +197,20 @@ fn notice(error: &Error) -> &'static str {
 #[component]
 pub fn MountsView() -> impl IntoView {
     let mounts = Action::new_local(|_: &()| async { api::get::<MountList>(MOUNTS_PATH).await });
+    let saved_mounts =
+        Action::new_local(|_: &()| async { api::get::<SavedMountList>(SAVED_MOUNTS_PATH).await });
     let selected = RwSignal::new(None::<Selection>);
     let comparison = RwSignal::new(ComparisonLoad::Idle);
     let pending = Memo::new(move |_| {
         mounts.pending().get()
+            || saved_mounts.pending().get()
             || selected.with(saved_pending)
             || comparison.with(|state| matches!(state, ComparisonLoad::Loading))
     });
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1_usize);
+    let saved_page = RwSignal::new(1_usize);
+    let only_unloaded = RwSignal::new(false);
     mounts.dispatch(());
 
     view! {
@@ -207,6 +229,7 @@ pub fn MountsView() -> impl IntoView {
             </div>
             <section class="module-panel configuration-panel" aria-label="当前挂载设置"
                 aria-busy=move || if mounts.pending().get() { "true" } else { "false" }>
+                <h2>"当前挂载"</h2>
                 <div class="list-toolbar">
                     <label for="mounts-filter">"筛选挂载"</label>
                     <input id="mounts-filter" type="search" maxlength="128"
@@ -233,6 +256,51 @@ pub fn MountsView() -> impl IntoView {
                     })
                 }}
             </section>
+            <section class="module-panel configuration-panel" aria-labelledby="saved-mounts-heading"
+                aria-busy=move || if saved_mounts.pending().get() { "true" } else { "false" }>
+                <div class="overview-heading">
+                    <h2 id="saved-mounts-heading">"已保存的本地挂载"</h2>
+                    <button type="button" class="quiet" disabled=move || pending.get()
+                        on:click=move |_| {
+                            if !pending.get_untracked() {
+                                selected.set(None);
+                                comparison.set(ComparisonLoad::Idle);
+                                saved_page.set(1);
+                                saved_mounts.dispatch(());
+                            }
+                        }>"读取已保存清单"</button>
+                </div>
+                <Show when=move || !saved_mounts.pending().get() && saved_mounts.value().with(|value| {
+                    matches!(value.as_ref(), Some(Ok(list)) if !list.mounts.is_empty())
+                })>
+                    <div class="list-toolbar">
+                        <label>
+                            <input type="checkbox" prop:checked=move || only_unloaded.get()
+                                on:change=move |_| {
+                                    only_unloaded.update(|value| *value = !*value);
+                                    saved_page.set(1);
+                                }/>
+                            "仅显示未加载的挂载"
+                        </label>
+                    </div>
+                </Show>
+                {move || {
+                    if saved_mounts.pending().get() {
+                        return view! { <p class="list-empty" role="status">"正在读取已保存的本地挂载…"</p> }.into_any();
+                    }
+                    saved_mounts.value().with(|value| match value.as_ref() {
+                        None => ().into_any(),
+                        Some(Err(error)) => view! {
+                            <p class="list-empty" role="status">{notice(error)}</p>
+                        }.into_any(),
+                        Some(Ok(list)) if list.mounts.is_empty() => view! {
+                            <p class="list-empty" role="status">"暂无已保存的本地挂载。"</p>
+                        }.into_any(),
+                        Some(Ok(list)) => saved_mount_table(&list.mounts, only_unloaded.get(),
+                            saved_page, selected, comparison, pending),
+                    })
+                }}
+            </section>
             {move || selected.with(|item| {
                 item.as_ref().map(|item| saved_view(item, selected, comparison, pending))
             })}
@@ -255,7 +323,6 @@ fn mount_table(
     let window = paginate(&matched, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
     let count = window.count;
-    let summary = format!("第 {current} / {count} 页，共 {} 项", matched.len());
     let rows = window
         .rows
         .iter()
@@ -263,31 +330,7 @@ fn mount_table(
             let [driver, enabled, policy] = mount.labels();
             let name = mount.name.clone();
             let saved = mount.saved_path().map(|path| {
-                let key = mount.key.clone();
-                let selected_name = name.clone();
-                let action_label = format!("读取已保存设置 · {name}");
-                view! {
-                    <button type="button" class="quiet" aria-label=action_label
-                        disabled=move || pending.get()
-                        on:click=move |_| {
-                            if pending.get_untracked() {
-                                return;
-                            }
-                            comparison.set(ComparisonLoad::Idle);
-                            selected.set(Some(Selection { name: selected_name.clone(), outcome: None }));
-                            let path = path.clone();
-                            let key = key.clone();
-                            spawn_local(async move {
-                                let outcome = api::get::<SavedLocalMountResponse>(&path).await
-                                    .and_then(|response| response.for_key(&key));
-                                let _ = selected.try_update(|item| {
-                                    if let Some(item) = item {
-                                        item.outcome = Some(outcome);
-                                    }
-                                });
-                            });
-                        }>"读取已保存设置"</button>
-                }
+                saved_mount_button(path, &mount.key, &name, selected, comparison, pending)
             });
             view! {
                 <tr>
@@ -310,15 +353,128 @@ fn mount_table(
                 <tbody>{rows}</tbody>
             </table>
         </div>
-        <div class="list-pagination" aria-label="存储挂载分页">
-            <span role="status">{summary}</span>
+        {mount_pagination("当前挂载分页", current, count, matched.len(), page)}
+    }
+    .into_any()
+}
+
+fn saved_mount_rows(mounts: &[SavedMountRow], only_unloaded: bool) -> Vec<&SavedMountRow> {
+    mounts
+        .iter()
+        .filter(|mount| !only_unloaded || !mount.active_local)
+        .collect()
+}
+
+fn saved_mount_table(
+    mounts: &[SavedMountRow],
+    only_unloaded: bool,
+    page: RwSignal<usize>,
+    selected: RwSignal<Option<Selection>>,
+    comparison: RwSignal<ComparisonLoad>,
+    pending: Memo<bool>,
+) -> AnyView {
+    let entries = saved_mount_rows(mounts, only_unloaded);
+    if entries.is_empty() {
+        return view! { <p class="list-empty" role="status">"没有尚未加载的本地挂载。"</p> }
+            .into_any();
+    }
+    let window = paginate(&entries, page.get(), DEFAULT_PAGE_SIZE);
+    let rows = window
+        .rows
+        .iter()
+        .map(|mount| {
+            let name = mount.name.clone();
+            let group = if mount.group.is_empty() {
+                "未分组"
+            } else {
+                &mount.group
+            }
+            .to_owned();
+            let loaded = if mount.active_local {
+                "已加载"
+            } else {
+                "未加载"
+            };
+            let enabled = enabled_label(mount.enable);
+            let policy = policy_label(mount.read_only);
+            let saved = saved_local_mount_path(&mount.key).map(|path| {
+                saved_mount_button(path, &mount.key, &name, selected, comparison, pending)
+            });
+            view! {
+                <tr>
+                    <th scope="row">{name}</th><td>{group}</td><td>{loaded}</td>
+                    <td>{enabled}</td><td>{policy}</td><td>{saved}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll">
+            <table aria-label="已保存的本地挂载">
+                <thead><tr>
+                    <th scope="col">"名称"</th><th scope="col">"分组"</th>
+                    <th scope="col">"当前加载"</th><th scope="col">"保存的启停"</th>
+                    <th scope="col">"保存的策略"</th><th scope="col">"详情"</th>
+                </tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+        {mount_pagination("已保存挂载分页", window.number, window.count, entries.len(), page)}
+    }
+    .into_any()
+}
+
+fn mount_pagination(
+    label: &'static str,
+    current: usize,
+    count: usize,
+    total: usize,
+    page: RwSignal<usize>,
+) -> impl IntoView {
+    view! {
+        <nav class="list-pagination" aria-label=label>
+            <span role="status">{format!("第 {current} / {count} 页，共 {total} 项")}</span>
             <button type="button" class="quiet" disabled={current <= 1}
                 on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
             <button type="button" class="quiet" disabled={current >= count}
                 on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
-        </div>
+        </nav>
     }
-    .into_any()
+}
+
+fn saved_mount_button(
+    path: String,
+    key: &str,
+    name: &str,
+    selected: RwSignal<Option<Selection>>,
+    comparison: RwSignal<ComparisonLoad>,
+    pending: Memo<bool>,
+) -> impl IntoView + use<> {
+    let key = key.to_owned();
+    let action_label = format!("读取已保存设置 · {name}");
+    let name = name.to_owned();
+    view! {
+        <button type="button" class="quiet" aria-label=action_label
+            disabled=move || pending.get()
+            on:click=move |_| {
+                if pending.get_untracked() {
+                    return;
+                }
+                comparison.set(ComparisonLoad::Idle);
+                selected.set(Some(Selection { name: name.clone(), outcome: None }));
+                let path = path.clone();
+                let key = key.clone();
+                spawn_local(async move {
+                    let outcome = api::get::<SavedLocalMountResponse>(&path).await
+                        .and_then(|response| response.for_key(&key));
+                    let _ = selected.try_update(|item| {
+                        if let Some(item) = item {
+                            item.outcome = Some(outcome);
+                        }
+                    });
+                });
+            }>"读取已保存设置"</button>
+    }
 }
 
 fn saved_view(
@@ -504,6 +660,60 @@ mod tests {
         assert_eq!(saved.remark, "Notes");
         assert!(!saved.enable);
         assert!(saved.read_only);
+    }
+
+    #[test]
+    fn saved_mount_list_filters_by_loaded_status_and_keeps_saved_order() {
+        let list: SavedMountList = serde_json::from_str(r#"{"mounts":[
+            {"key":"Loaded","name":"Disabled","group":"","enable":false,"readOnly":true,"activeLocal":true},
+            {"key":"Draft","name":"With note","group":"Archives","enable":true,"readOnly":false,"activeLocal":false,
+                "path":"/private/source","password":"fixture"},
+            {"key":"other","name":"Draft","group":"","enable":false,"readOnly":false,"activeLocal":false}
+        ]}"#).unwrap();
+        let all = saved_mount_rows(&list.mounts, false);
+        assert_eq!(
+            all.iter()
+                .map(|mount| mount.key.as_str())
+                .collect::<Vec<_>>(),
+            ["Loaded", "Draft", "other"]
+        );
+        let drafts = saved_mount_rows(&list.mounts, true);
+        assert_eq!(
+            drafts
+                .iter()
+                .map(|mount| mount.key.as_str())
+                .collect::<Vec<_>>(),
+            ["Draft", "other"]
+        );
+        assert_eq!(
+            saved_local_mount_path(&drafts[0].key).as_deref(),
+            Some("api/storage/mounts/Draft/saved")
+        );
+        assert!(drafts[0].enable);
+        assert!(!drafts[1].enable);
+    }
+
+    #[test]
+    fn saved_mount_list_applies_the_existing_page_limit() {
+        let mounts = (0..=DEFAULT_PAGE_SIZE)
+            .map(|index| SavedMountRow {
+                key: format!("draft-{index}"),
+                name: String::new(),
+                group: String::new(),
+                enable: false,
+                read_only: true,
+                active_local: false,
+            })
+            .collect::<Vec<_>>();
+        let drafts = saved_mount_rows(&mounts, true);
+        assert_eq!(
+            paginate(&drafts, 1, DEFAULT_PAGE_SIZE).rows.len(),
+            DEFAULT_PAGE_SIZE
+        );
+        assert_eq!(
+            paginate(&drafts, 2, DEFAULT_PAGE_SIZE).rows[0].key,
+            format!("draft-{DEFAULT_PAGE_SIZE}")
+        );
     }
 
     #[test]
