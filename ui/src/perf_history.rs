@@ -72,15 +72,17 @@ impl Window {
 enum Metric {
     HostCpu,
     HostMem,
+    HostDisk,
     HostLoad1,
     ProcCpu,
     ProcRss,
 }
 
 impl Metric {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::HostCpu,
         Self::HostMem,
+        Self::HostDisk,
         Self::HostLoad1,
         Self::ProcCpu,
         Self::ProcRss,
@@ -90,6 +92,7 @@ impl Metric {
         match self {
             Self::HostCpu => "主机 CPU",
             Self::HostMem => "主机内存使用率",
+            Self::HostDisk => "配置分区使用率",
             Self::HostLoad1 => "主机负载（1 分钟）",
             Self::ProcCpu => "FerrumGate 进程 CPU",
             Self::ProcRss => "进程 RSS",
@@ -98,7 +101,7 @@ impl Metric {
 
     fn unit(self) -> &'static str {
         match self {
-            Self::HostCpu | Self::HostMem | Self::ProcCpu => "%",
+            Self::HostCpu | Self::HostMem | Self::HostDisk | Self::ProcCpu => "%",
             Self::HostLoad1 => "",
             Self::ProcRss => " MiB",
         }
@@ -106,7 +109,7 @@ impl Metric {
 
     fn reading(self, value: Option<f64>) -> Option<f64> {
         sample_value(value)
-            .filter(|value| self != Self::HostMem || *value <= 100.0)
+            .filter(|value| !matches!(self, Self::HostMem | Self::HostDisk) || *value <= 100.0)
             .map(|value| match self {
                 Self::ProcRss => value / 1_048_576.0,
                 _ => value,
@@ -115,7 +118,7 @@ impl Metric {
 
     fn scale(self, max_reading: f64) -> f64 {
         match self {
-            Self::HostMem => 100.0,
+            Self::HostMem | Self::HostDisk => 100.0,
             Self::HostCpu | Self::ProcCpu => max_reading.max(100.0),
             Self::HostLoad1 | Self::ProcRss => max_reading.max(1.0),
         }
@@ -140,6 +143,8 @@ struct Metrics {
     host_cpu: Series,
     #[serde(default)]
     host_mem: Series,
+    #[serde(default)]
+    host_disk: Series,
     #[serde(default)]
     host_load1: Series,
     #[serde(default)]
@@ -264,6 +269,7 @@ pub(super) fn PerfHistory() -> impl IntoView {
                     let series = match selected {
                         Metric::HostCpu => &series.host_cpu,
                         Metric::HostMem => &series.host_mem,
+                        Metric::HostDisk => &series.host_disk,
                         Metric::HostLoad1 => &series.host_load1,
                         Metric::ProcCpu => &series.proc_cpu,
                         Metric::ProcRss => &series.proc_rss,
@@ -428,6 +434,33 @@ mod tests {
         assert_eq!(hour.len(), 60);
         assert_eq!(hour[0].at, "10");
         assert_eq!(hour[59].at, "69");
+    }
+
+    #[test]
+    fn config_volume_history_preserves_zero_and_rejects_invalid_percentages() {
+        let data: Overview = serde_json::from_str(
+            r#"{"range":"24h","step":300,"series":{"hostDisk":{"points":[
+                {"at":"2026-12-02T00:00:00Z","value":null},
+                {"at":"2026-12-02T00:05:00Z","value":0},
+                {"at":"2026-12-02T00:10:00Z","value":73.25},
+                {"at":"2026-12-02T00:15:00Z","value":100},
+                {"at":"2026-12-02T00:20:00Z","value":101},
+                {"at":"2026-12-02T00:25:00Z","value":-1}
+            ]}}}"#,
+        )
+        .unwrap();
+        let metric = Metric::HostDisk;
+        let readings = recent_points(&data.series.host_disk, Window::Day)
+            .iter()
+            .map(|point| metric.reading(point.value))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            readings,
+            [None, Some(0.0), Some(73.25), Some(100.0), None, None]
+        );
+        assert_eq!(format_metric(readings[1], metric.unit()), "0.00%");
+        assert_eq!(metric.reading(Some(f64::INFINITY)), None);
+        assert_eq!(metric.scale(73.25), 100.0);
     }
 
     #[test]

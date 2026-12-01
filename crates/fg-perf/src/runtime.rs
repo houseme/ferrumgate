@@ -252,6 +252,7 @@ pub struct PerfService {
     persist: PersistFn,
     events: EventBus,
     deps: Deps,
+    read_config_disk: bool,
     site_stats: std::sync::OnceLock<SiteStatsReader>,
     state: Mutex<PerfState>,
 }
@@ -264,7 +265,18 @@ impl PerfService {
         initial_rules: &[AlertRule],
         persist: PersistFn,
         events: EventBus,
+        deps: Deps,
+    ) -> Arc<Self> {
+        Self::with_disk_sampling(config, initial_rules, persist, events, deps, false)
+    }
+
+    pub(crate) fn with_disk_sampling(
+        config: Arc<RwLock<FileConfig>>,
+        initial_rules: &[AlertRule],
+        persist: PersistFn,
+        events: EventBus,
         mut deps: Deps,
+        read_config_disk: bool,
     ) -> Arc<Self> {
         let mut state = PerfState::default();
         update_rule_counts(&mut state, initial_rules);
@@ -279,6 +291,7 @@ impl PerfService {
             persist,
             events,
             deps,
+            read_config_disk,
             site_stats,
             state: Mutex::new(state),
         })
@@ -338,10 +351,11 @@ impl PerfService {
     pub async fn sample_once(&self) -> Vec<AlertEvent> {
         let mut deps = self.deps.clone();
         deps.site_stats = self.site_stats.get().cloned();
+        let read_config_disk = self.read_config_disk;
         // Dropping the wait on drain also aborts a sampler still queued for
         // a blocking worker. A started platform probe can finish its bounded read.
         let mut sampler = tokio::task::JoinSet::new();
-        sampler.spawn_blocking(move || gather_raw(&deps));
+        sampler.spawn_blocking(move || gather_raw(&deps, read_config_disk));
         let Some(Ok(raw)) = sampler.join_next().await else {
             tracing::warn!("perf sampling task aborted");
             return Vec::new();
@@ -371,7 +385,7 @@ impl PerfService {
 
             let host_mem = (raw.host.mem_total > 0)
                 .then(|| raw.host.mem_used as f64 / raw.host.mem_total as f64 * 100.0);
-            let host_disk = disk_usage_percent(&raw.host.disks, self.deps.config_mount.as_deref());
+            let host_disk = raw.host_disk;
             let host_load1 = host_load1(&raw.host);
             let proc_rss =
                 (raw.proc_stats.rss_bytes > 0).then_some(raw.proc_stats.rss_bytes as f64);
@@ -772,13 +786,20 @@ impl PerfService {
 
 struct RawSample {
     host: HostStats,
+    host_disk: Option<f64>,
     proc_stats: fg_core::sysstat::ProcStats,
     sites: Vec<SiteSnapshot>,
     procs: Vec<(ProcHandle, RawProc)>,
 }
 
-fn gather_raw(deps: &Deps) -> RawSample {
+fn gather_raw(deps: &Deps, read_config_disk: bool) -> RawSample {
     let host = deps.sysstat.host();
+    let config_mount = deps.config_mount.as_deref();
+    let host_disk = if read_config_disk {
+        config_mount.and_then(config_disk_percent)
+    } else {
+        disk_usage_percent(&host.disks, config_mount)
+    };
     let proc_stats = deps.sysstat.proc();
     let sites = deps
         .site_stats
@@ -800,10 +821,43 @@ fn gather_raw(deps: &Deps) -> RawSample {
         .unwrap_or_default();
     RawSample {
         host,
+        host_disk,
         proc_stats,
         sites,
         procs,
     }
+}
+
+#[cfg(unix)]
+fn config_disk_percent(path: &Path) -> Option<f64> {
+    use rustix::fs::{Mode, OFlags, fstatvfs, open};
+
+    let dir = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let stat = fstatvfs(dir).ok()?;
+    if stat.f_frsize == 0 {
+        return None;
+    }
+    used_blocks_percent(stat.f_blocks, stat.f_bfree)
+}
+
+#[cfg(not(unix))]
+fn config_disk_percent(_: &Path) -> Option<f64> {
+    None
+}
+
+#[cfg(unix)]
+fn used_blocks_percent(total: u64, free: u64) -> Option<f64> {
+    if total == 0 {
+        return None;
+    }
+    // Free blocks reserved for privileged use are still not in use.
+    let used = total.checked_sub(free)?;
+    Some(used as f64 / total as f64 * 100.0)
 }
 
 fn update_rule_counts(state: &mut PerfState, rules: &[AlertRule]) {
@@ -925,5 +979,19 @@ async fn wait_drain(drain: &mut watch::Receiver<bool>) {
         if drain.changed().await.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod disk_tests {
+    use super::used_blocks_percent;
+
+    #[test]
+    fn disk_use_requires_coherent_nonzero_capacity() {
+        assert_eq!(used_blocks_percent(0, 0), None);
+        assert_eq!(used_blocks_percent(10, 11), None);
+        assert_eq!(used_blocks_percent(100, 100), Some(0.0));
+        assert_eq!(used_blocks_percent(100, 25), Some(75.0));
+        assert_eq!(used_blocks_percent(u64::MAX, 0), Some(100.0));
     }
 }

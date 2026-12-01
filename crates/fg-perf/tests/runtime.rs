@@ -157,6 +157,42 @@ async fn module_run_drains_while_the_sampler_is_blocked() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn production_host_disk_reports_the_config_filesystem_or_a_missing_sample()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("private-perf-config");
+    let store = ConfigStore::open(&config)?;
+    store.save("perf", &FileConfig::default())?;
+    let module =
+        Module::configured(store, EventBus::default())?.expect("configured performance module");
+    let service = module.service();
+    service.sample_once().await;
+    let overview = serde_json::to_value(service.overview(Window::Min))?;
+    let points = overview["series"]["hostDisk"]["points"].as_array().unwrap();
+    let value = points.last().unwrap()["value"]
+        .as_f64()
+        .expect("temporary directory filesystem capacity");
+    assert!((0.0..=100.0).contains(&value));
+    assert!(!overview.to_string().contains("private-perf-config"));
+    #[cfg(not(target_os = "linux"))]
+    assert!(overview["series"]["hostLoad1"]["points"][0]["value"].is_null());
+
+    std::fs::rename(config, dir.path().join("unavailable"))?;
+    service.sample_once().await;
+    let overview = service.overview(Window::Min);
+    assert!(
+        overview.series["hostDisk"]
+            .points
+            .last()
+            .unwrap()
+            .value
+            .is_none()
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn sample_loop_reads_site_stats_and_proc_registry() {
     let dir = tempfile::tempdir().unwrap();

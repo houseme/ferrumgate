@@ -96,7 +96,7 @@ impl Module {
                 );
             }
         }
-        Ok(Self::from_config(store, events, deps, config))
+        Ok(Self::from_config(store, events, deps, config, false))
     }
 
     /// Prepares production sampling when `perf.json` exists. Unavailable
@@ -122,7 +122,13 @@ impl Module {
             proc_reader: process_reader,
             ..Deps::default()
         };
-        Ok(Some(Self::from_config(store, events, deps, Some(config))))
+        Ok(Some(Self::from_config(
+            store,
+            events,
+            deps,
+            Some(config),
+            true,
+        )))
     }
 
     fn from_config(
@@ -130,6 +136,7 @@ impl Module {
         events: EventBus,
         mut deps: Deps,
         previous: Option<FileConfig>,
+        read_config_disk: bool,
     ) -> Self {
         if deps.config_mount.is_none() {
             deps.config_mount = Some(store.dir().to_path_buf());
@@ -169,7 +176,14 @@ impl Module {
             *previous = Some(normalize(config.clone()));
             Ok(())
         });
-        let service = PerfService::new(config, &initial_rules, persist, events, deps);
+        let service = PerfService::with_disk_sampling(
+            config,
+            &initial_rules,
+            persist,
+            events,
+            deps,
+            read_config_disk,
+        );
         let state = Arc::new(RoutesState {
             service: Arc::clone(&service),
         });
