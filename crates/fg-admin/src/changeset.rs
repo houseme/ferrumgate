@@ -35,8 +35,29 @@ const CHECK_UNAVAILABLE: ApiError = ApiError::new(
 const PATH_CHECK_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
 
-pub type PortforwardBatchCheck =
-    fn(&fg_config::ConfigStore, &serde_json::Value) -> Result<Vec<PathRisk>, ApiError>;
+#[derive(Debug, PartialEq, Eq)]
+pub enum PortforwardEnableTarget {
+    Batch,
+    Rule(String),
+}
+
+impl PortforwardEnableTarget {
+    fn from_path(path: &str) -> Option<Self> {
+        if path == "/api/portforward/rules-enable" {
+            return Some(Self::Batch);
+        }
+        let key = path
+            .strip_prefix("/api/portforward/rules/")?
+            .strip_suffix("/enable")?;
+        (!key.is_empty() && !key.contains('/')).then(|| Self::Rule(key.to_owned()))
+    }
+}
+
+pub type PortforwardEnableCheck = fn(
+    &fg_config::ConfigStore,
+    PortforwardEnableTarget,
+    &serde_json::Value,
+) -> Result<Vec<PathRisk>, ApiError>;
 
 pub struct ChangesetState {
     pub hold: Arc<ApplyHold>,
@@ -49,7 +70,7 @@ pub struct ChangesetState {
     pub hops: Arc<HopRegistry>,
     /// Signing key for path headers (owned by the Web service handoff).
     pub signing_key: Arc<Vec<u8>>,
-    pub portforward_batch_check: Option<PortforwardBatchCheck>,
+    pub portforward_enable_check: Option<PortforwardEnableCheck>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -308,10 +329,12 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
-    if change.method == "PUT" && change.path == "/api/portforward/rules-enable" {
-        let check = state.portforward_batch_check.ok_or(CHECK_UNAVAILABLE)?;
+    if change.method == "PUT"
+        && let Some(target) = PortforwardEnableTarget::from_path(&change.path)
+    {
+        let check = state.portforward_enable_check.ok_or(CHECK_UNAVAILABLE)?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
-            check(&state.confirm.store, &change.body)
+            check(&state.confirm.store, target, &change.body)
         })
         .await?;
     }
@@ -419,7 +442,7 @@ mod tests {
             settings: Arc::default(),
             hops: Arc::default(),
             signing_key: Arc::default(),
-            portforward_batch_check: None,
+            portforward_enable_check: None,
         });
         let request = |body| AccessCheckRequest {
             method: "PUT".to_owned(),
@@ -449,6 +472,31 @@ mod tests {
         }
         assert_eq!(budget.available_permits(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn portforward_enable_preflight_matches_only_its_candidate_paths() {
+        use PortforwardEnableTarget::{Batch, Rule};
+
+        assert_eq!(
+            PortforwardEnableTarget::from_path("/api/portforward/rules-enable"),
+            Some(Batch)
+        );
+        assert_eq!(
+            PortforwardEnableTarget::from_path("/api/portforward/rules/check_1/enable"),
+            Some(Rule("check_1".to_owned()))
+        );
+        for other in [
+            "/api/portforward/rules/check_1",
+            "/api/portforward/rules//enable",
+            "/api/portforward/rules/check/1/enable",
+            "/api/portforward/rules/check_1/enable/extra",
+            "/api/portforward/rules/check_1/enable?next=true",
+            "/api/portforward/rules-enable/extra",
+            "/api/protoroute/rules/check_1/enable",
+        ] {
+            assert_eq!(PortforwardEnableTarget::from_path(other), None);
+        }
     }
 
     #[test]
