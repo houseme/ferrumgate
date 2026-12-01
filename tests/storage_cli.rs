@@ -287,6 +287,18 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(dir["entry"]["size"], 0);
     assert!(dir["entry"].get("mime").is_none());
 
+    let encoded_name = "notes +?= # 中文.txt";
+    let encoded_file = fixture.path().join(encoded_name);
+    std::fs::write(&encoded_file, b"content")?;
+    let encoded_stat = format!("{stat}?path=notes%20%2B%3F%3D%20%23%20%E4%B8%AD%E6%96%87.txt");
+    let (status, _, data) = get(admin, &encoded_stat, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let metadata: Value = serde_json::from_slice(&data)?;
+    assert_eq!(metadata["entry"]["name"], encoded_name);
+    assert_eq!(metadata["entry"]["path"], encoded_name);
+    assert_eq!(metadata["entry"]["size"], 7);
+    std::fs::remove_file(encoded_file)?;
+
     std::os::unix::fs::symlink(&directory, fixture.path().join("private-alias"))?;
     std::os::unix::fs::symlink(
         fixture.path().join("visible.txt"),
