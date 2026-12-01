@@ -69,16 +69,8 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
         task.group = task.group.trim().to_owned();
         task.provider = task.provider.trim().to_owned();
         task.remark = task.remark.trim().to_owned();
-        task.interval = if task.interval == 0 {
-            limits::INTERVAL_DEFAULT
-        } else {
-            task.interval.max(limits::INTERVAL_MIN)
-        };
-        task.http_timeout = if task.http_timeout == 0 {
-            limits::HTTP_TIMEOUT_DEFAULT
-        } else {
-            task.http_timeout.min(limits::HTTP_TIMEOUT_MAX)
-        };
+        (task.interval, task.http_timeout) =
+            normalized_task_timing(task.interval, task.http_timeout);
         task.credentials.id = task.credentials.id.trim().to_owned();
         task.credentials.secret = task.credentials.secret.trim().to_owned();
         task.credentials.extra = task
@@ -96,6 +88,20 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
         normalize_webhook(&mut task.webhook);
     }
     config
+}
+
+pub(crate) fn normalized_task_timing(interval: u32, http_timeout: u32) -> (u32, u32) {
+    let interval = if interval == 0 {
+        limits::INTERVAL_DEFAULT
+    } else {
+        interval.max(limits::INTERVAL_MIN)
+    };
+    let http_timeout = if http_timeout == 0 {
+        limits::HTTP_TIMEOUT_DEFAULT
+    } else {
+        http_timeout.min(limits::HTTP_TIMEOUT_MAX)
+    };
+    (interval, http_timeout)
 }
 
 fn normalize_source(source: &IpSource) -> IpSource {

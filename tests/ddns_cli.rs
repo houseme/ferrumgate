@@ -212,6 +212,36 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         })
     );
 
+    let compare_task_path = "/api/ddns/tasks/012345abcdef/saved/compare";
+    for (path, credential, expected_status) in [
+        (compare_task_path, None, StatusCode::UNAUTHORIZED),
+        (
+            "/api/ddns/tasks/missing/saved/compare",
+            Some(token.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/ddns/tasks/invalid.key/saved/compare",
+            Some(token.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, bytes) = request(address, Method::GET, path, credential).await?;
+        assert_eq!(status, expected_status);
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-"));
+    }
+    let (status, headers, bytes) =
+        request_with_body(address, Method::GET, compare_task_path, Some(&token), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"activeTask":true,"pendingChanges":{
+            "name":false,"provider":false,"group":false,"remark":false,"enable":false,
+            "interval":false,"forceInterval":false,"httpTimeout":false,"recordCount":false,
+        }})
+    );
+
     let saved_tasks_path = "/api/ddns/tasks-saved";
     assert_eq!(
         request(address, Method::GET, saved_tasks_path, None)
@@ -661,6 +691,15 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let saved_task: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(saved_task["name"], "家庭网关");
     assert_eq!(saved_task["remark"], "备用接入");
+    let (status, bytes) = request(address, Method::GET, compare_task_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"activeTask":true,"pendingChanges":{
+            "name":true,"provider":false,"group":false,"remark":true,"enable":true,
+            "interval":false,"forceInterval":false,"httpTimeout":false,"recordCount":false,
+        }})
+    );
 
     let (status, headers, _) =
         request_with_body(address, Method::PUT, metadata_path, Some(&writer), metadata).await?;
@@ -1197,6 +1236,18 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
             "remark":"Awaiting configuration", "enable":false, "recordCount":0,
             "interval":0, "forceInterval":3600, "httpTimeout":0,
         })
+    );
+    let (status, bytes) = request(
+        address,
+        Method::GET,
+        "/api/ddns/tasks/spare/saved/compare",
+        Some(&token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"activeTask":false,"pendingChanges":null})
     );
     let (status, records) = request(
         address,

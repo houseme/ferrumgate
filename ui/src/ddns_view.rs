@@ -35,6 +35,55 @@ impl Task {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskComparison {
+    active_task: bool,
+    pending_changes: Option<TaskChanges>,
+}
+
+impl TaskComparison {
+    fn validate(self) -> Result<Self, Error> {
+        if self.active_task != self.pending_changes.is_some() {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskChanges {
+    name: bool,
+    provider: bool,
+    group: bool,
+    remark: bool,
+    enable: bool,
+    interval: bool,
+    force_interval: bool,
+    http_timeout: bool,
+    record_count: bool,
+}
+
+impl TaskChanges {
+    fn labels(&self) -> Vec<&'static str> {
+        [
+            (self.name, "名称"),
+            (self.provider, "DNS 提供商"),
+            (self.group, "分组"),
+            (self.remark, "备注"),
+            (self.enable, "启用状态"),
+            (self.interval, "检查间隔"),
+            (self.force_interval, "强制同步间隔"),
+            (self.http_timeout, "HTTP 超时"),
+            (self.record_count, "记录数"),
+        ]
+        .into_iter()
+        .filter_map(|(changed, label)| changed.then_some(label))
+        .collect()
+    }
+}
+
+#[derive(Deserialize)]
 struct SavedTasksPage {
     items: Vec<Task>,
     offset: usize,
@@ -143,6 +192,10 @@ fn records_path(key: &str) -> Option<String> {
 
 fn saved_task_path(key: &str) -> Option<String> {
     valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/saved"))
+}
+
+fn saved_task_comparison_path(key: &str) -> Option<String> {
+    saved_task_path(key).map(|path| path + "/compare")
 }
 
 fn saved_records_path(key: &str) -> Option<String> {
@@ -354,7 +407,7 @@ fn SavedTasksView() -> impl IntoView {
     let requested_page = RwSignal::new(1_usize);
     let input = NodeRef::<html::Input>::new();
     let result = RwSignal::new(None::<Load<Task>>);
-    let saved_records_pending = RwSignal::new(false);
+    let detail_pending = RwSignal::new(false);
     let busy = Memo::new(move |_| {
         list.with(|state| matches!(state, Some(Load::Pending)))
             || result.with(|state| matches!(state, Some(Load::Pending)))
@@ -458,9 +511,78 @@ fn SavedTasksView() -> impl IntoView {
                         <div><dt>"记录数"</dt><dd>{task.record_count}</dd></div>
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
-                    <SavedRecords task_key=task.key.clone() summary_busy=busy pending=saved_records_pending/>
-                    <SavedRecordsComparison task_key=task.key.clone() summary_busy=busy pending=saved_records_pending/>
+                    <SavedTaskComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
+                    <SavedRecords task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
+                    <SavedRecordsComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                 }.into_any(),
+            })}
+        </section>
+    }
+}
+
+#[component]
+fn SavedTaskComparison(
+    task_key: String,
+    summary_busy: Memo<bool>,
+    pending: RwSignal<bool>,
+) -> impl IntoView {
+    let result = RwSignal::new(None::<Load<TaskComparison>>);
+    let path = saved_task_comparison_path(&task_key);
+    let has_path = path.is_some();
+    let compare = move |_| {
+        if summary_busy.get_untracked() || pending.get_untracked() {
+            return;
+        }
+        let Some(path) = path.clone() else { return };
+        batch(|| {
+            pending.set(true);
+            result.set(Some(Load::Pending));
+        });
+        spawn_local(async move {
+            let outcome = api::get(&path).await.and_then(TaskComparison::validate);
+            let response = match outcome {
+                Ok(comparison) => Load::Ready(comparison),
+                Err(Error::Http(409)) => Load::Failed("任务标识重复或任务配置无效。"),
+                Err(Error::Http(503)) => Load::Failed("已保存配置读取繁忙，请稍后重试。"),
+                Err(error) => Load::Failed(ddns_notice(
+                    error,
+                    "找不到已保存任务，或此实例未提供任务对比接口。",
+                )),
+            };
+            batch(|| {
+                let _ = result.try_set(Some(response));
+                let _ = pending.try_set(false);
+            });
+        });
+    };
+
+    view! {
+        <section aria-labelledby="ddns-task-comparison-heading">
+            <h3 id="ddns-task-comparison-heading">"任务字段差异"</h3>
+            <button type="button" class="quiet" disabled=move || !has_path || summary_busy.get() || pending.get()
+                on:click=compare>
+                {move || if result.with(Option::is_none) { "对比已保存与当前任务" } else { "重新对比任务字段" }}
+            </button>
+            {move || result.with(|result| match result {
+                None => ().into_any(),
+                Some(Load::Pending) => status("正在对比已保存与当前任务的字段…"),
+                Some(Load::Failed(reason)) => status(reason),
+                Some(Load::Ready(comparison)) => {
+                    let Some(changes) = &comparison.pending_changes else {
+                        return status("当前配置中没有此任务。");
+                    };
+                    let labels = changes.labels();
+                    if labels.is_empty() {
+                        return status("已保存与当前任务的字段一致。");
+                    }
+                    view! {
+                        <div role="status">
+                            <dl class="metrics">
+                                <div><dt>"已变更字段"</dt><dd>{labels.join("、")}</dd></div>
+                            </dl>
+                        </div>
+                    }.into_any()
+                }
             })}
         </section>
     }
@@ -835,8 +957,9 @@ fn page_controls(
 #[cfg(test)]
 mod tests {
     use super::{
-        RecordComparison, SavedTasksPage, Task, records_path, saved_records_comparison_path,
-        saved_records_path, saved_task_path,
+        RecordComparison, SavedTasksPage, Task, TaskComparison, records_path,
+        saved_records_comparison_path, saved_records_path, saved_task_comparison_path,
+        saved_task_path,
     };
     use serde_json::json;
 
@@ -849,6 +972,10 @@ mod tests {
         assert_eq!(
             saved_task_path("wan_1-edge").as_deref(),
             Some("api/ddns/tasks/wan_1-edge/saved")
+        );
+        assert_eq!(
+            saved_task_comparison_path("wan_1-edge").as_deref(),
+            Some("api/ddns/tasks/wan_1-edge/saved/compare")
         );
         assert_eq!(
             saved_records_path("wan_1-edge").as_deref(),
@@ -881,6 +1008,10 @@ mod tests {
                 "unexpected accepted key {key:?}"
             );
             assert!(
+                saved_task_comparison_path(key).is_none(),
+                "unexpected accepted key {key:?}"
+            );
+            assert!(
                 saved_records_path(key).is_none(),
                 "unexpected accepted key {key:?}"
             );
@@ -907,6 +1038,41 @@ mod tests {
         assert_eq!(task.group, "sites");
         assert_eq!(task.record_count, 0);
         assert!(!task.enable);
+    }
+
+    #[test]
+    fn task_comparison_projects_only_changed_field_labels() {
+        let mut response = json!({"activeTask":true,"pendingChanges":{
+            "name":true,"provider":false,"group":false,"remark":false,"enable":true,
+            "interval":false,"forceInterval":true,"httpTimeout":false,"recordCount":true,
+        }});
+        let decode = |response: &serde_json::Value| {
+            serde_json::from_value::<TaskComparison>(response.clone())
+                .unwrap()
+                .validate()
+        };
+        let diff = decode(&response).unwrap();
+        assert_eq!(
+            diff.pending_changes.unwrap().labels(),
+            ["名称", "启用状态", "强制同步间隔", "记录数"]
+        );
+        response["pendingChanges"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .for_each(|flag| *flag = json!(false));
+        assert!(
+            decode(&response)
+                .unwrap()
+                .pending_changes
+                .unwrap()
+                .labels()
+                .is_empty()
+        );
+        response["pendingChanges"] = serde_json::Value::Null;
+        assert!(decode(&response).is_err());
+        response["activeTask"] = json!(false);
+        assert!(decode(&response).unwrap().pending_changes.is_none());
     }
 
     #[test]

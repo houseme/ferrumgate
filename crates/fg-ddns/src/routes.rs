@@ -17,6 +17,7 @@
 //! | POST | `/api/ddns/tasks` | task draft in production, `Task` in the component router | staged `{"key":"…"}` in production, created `TaskView` in the component router |
 //! | GET | `/api/ddns/tasks-saved` | optional `offset` and `limit` query | page of redacted task metadata in saved order |
 //! | GET | `/api/ddns/tasks/{key}/saved` | — | redacted task metadata from the managed configuration file |
+//! | GET | `/api/ddns/tasks/{key}/saved/compare` | — | differences in saved and active task metadata |
 //! | GET | `/api/ddns/tasks/{key}/saved/records` | — | redacted record inventory in saved order |
 //! | GET | `/api/ddns/tasks/{key}/saved/records/compare` | — | differences in saved and active record metadata |
 //! | POST | `/api/ddns/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, secrets filled from the source) |
@@ -141,6 +142,9 @@ pub(crate) fn mount_admin(
     let task_draft_worker = worker.clone();
     let saved_task_store = store.clone();
     let saved_task_worker = worker.clone();
+    let compare_task_store = store.clone();
+    let compare_task_worker = worker.clone();
+    let compare_task_config = tasks.config.clone();
     let saved_records_store = store.clone();
     let saved_records_worker = worker.clone();
     let compare_records_store = store.clone();
@@ -259,6 +263,27 @@ pub(crate) fn mount_admin(
                 with_managed_config(saved_task_store, saved_task_worker, move |_, _, config| {
                     Ok((saved_task_summary(config.tasks, &key)?, false))
                 })
+                .await
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/tasks/{key}/saved/compare",
+            "Compare saved and active DDNS task metadata",
+            move |Path(key): Path<String>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(
+                    compare_task_store,
+                    compare_task_worker,
+                    move |_, _, config| {
+                        let (_, saved) = unique_managed_task(config.tasks, &key)?;
+                        let active = compare_task_config.blocking_read();
+                        let active = active_managed_task(&active.tasks, &key)?;
+                        Ok((compare_task_metadata(&saved, active)?, false))
+                    },
+                )
                 .await
             },
         )
@@ -619,9 +644,38 @@ fn project_saved_task(task: &Task) -> Option<SavedTaskSummary<'_>> {
 
 fn saved_task_summary(tasks: Vec<Task>, key: &str) -> Result<Value, ApiError> {
     let (_, task) = unique_managed_task(tasks, key)?;
-    let summary = project_saved_task(&task)
-        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "invalid DDNS task metadata"))?;
-    Ok(json!(summary))
+    Ok(json!(checked_saved_task_summary(&task)?))
+}
+
+fn checked_saved_task_summary(task: &Task) -> Result<SavedTaskSummary<'_>, ApiError> {
+    project_saved_task(task)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "invalid DDNS task metadata"))
+}
+
+fn compare_task_metadata(saved: &Task, active: Option<&Task>) -> Result<Value, ApiError> {
+    let saved = checked_saved_task_summary(saved)?;
+    let Some(active) = active else {
+        return Ok(json!({"activeTask": false, "pendingChanges": null}));
+    };
+    let active = checked_saved_task_summary(active)?;
+    let (saved_interval, saved_timeout) =
+        validate::normalized_task_timing(saved.interval, saved.http_timeout);
+    let (active_interval, active_timeout) =
+        validate::normalized_task_timing(active.interval, active.http_timeout);
+    Ok(json!({
+        "activeTask": true,
+        "pendingChanges": {
+            "name": saved.name != active.name,
+            "provider": saved.provider != active.provider,
+            "group": saved.group != active.group,
+            "remark": saved.remark != active.remark,
+            "enable": saved.enable != active.enable,
+            "interval": saved_interval != active_interval,
+            "forceInterval": saved.force_interval != active.force_interval,
+            "httpTimeout": saved_timeout != active_timeout,
+            "recordCount": saved.record_count != active.record_count,
+        },
+    }))
 }
 
 fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16) -> Value {
@@ -669,17 +723,21 @@ fn managed_record_inventory(
     if !valid_key(key) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
     }
+    active_managed_task(tasks, key)?
+        .map(|task| redacted_record_inventory(&task.records, false))
+        .transpose()
+}
+
+fn active_managed_task<'a>(tasks: &'a [Task], key: &str) -> Result<Option<&'a Task>, ApiError> {
     let mut matching = tasks.iter().filter(|task| task.key == key);
-    let Some(task) = matching.next() else {
-        return Ok(None);
-    };
+    let task = matching.next();
     if matching.next().is_some() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "ambiguous DDNS task key",
         ));
     }
-    redacted_record_inventory(&task.records, false).map(Some)
+    Ok(task)
 }
 
 fn compare_record_inventory(saved: &[ManagedRecord], active: Option<&[ManagedRecord]>) -> Value {
@@ -2679,6 +2737,54 @@ mod tests {
                 Err(error) if error.status == StatusCode::CONFLICT
             ));
         }
+    }
+
+    #[test]
+    fn task_comparison_uses_effective_timing_and_ignores_private_fields() {
+        let saved = Task {
+            key: " home ".into(),
+            name: " Home ".into(),
+            provider: "cloudflare".into(),
+            interval: 1,
+            force_interval: 0,
+            http_timeout: u32::MAX,
+            records: vec![Record {
+                value: "fixture-private-record-value".into(),
+                ..Record::default()
+            }],
+            ..Task::default()
+        };
+        let mut active = Task {
+            key: "home".into(),
+            name: "Home".into(),
+            interval: limits::INTERVAL_MIN,
+            force_interval: limits::FORCE_INTERVAL_DEFAULT,
+            http_timeout: limits::HTTP_TIMEOUT_MAX,
+            records: vec![Record::default()],
+            ..saved.clone()
+        };
+        active.credentials.secret = "fixture-private-secret".into();
+        assert_eq!(
+            compare_task_metadata(&saved, Some(&active)).expect("task comparison"),
+            json!({"activeTask":true,"pendingChanges":{
+                "name":false,"provider":false,"group":false,"remark":false,"enable":false,
+                "interval":false,"forceInterval":true,"httpTimeout":false,"recordCount":false,
+            }})
+        );
+
+        active.provider = "dynv6".into();
+        active.group = "ops".into();
+        active.interval = 120;
+        active.http_timeout = 40;
+        active.records.clear();
+        let flags = compare_task_metadata(&saved, Some(&active)).expect("compared updated task");
+        assert_eq!(
+            flags["pendingChanges"],
+            json!({
+                "name":false,"provider":true,"group":true,"remark":false,"enable":false,
+                "interval":true,"forceInterval":true,"httpTimeout":true,"recordCount":true,
+            })
+        );
     }
 
     #[test]
