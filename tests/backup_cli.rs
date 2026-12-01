@@ -26,7 +26,7 @@ const EXPORT_PATH: &str = "/api/system/backup";
 const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 const SETTINGS_PATH: &str = "/api/backup/settings";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
-const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-archive-password";
+const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-归档-password";
 const LEGACY_FIXTURE_PASSWORD: &str = "fixture-legacy-preflight";
 
 // Public synthetic interoperability vector, generated independently of fg-backup.
@@ -112,7 +112,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
     let writer = create("backup:write")?.1;
     drop(tokens);
 
-    let (mut child, address, _logs) = start_backup(dir.path()).await?;
+    let (mut child, address, _logs) = start_backup(dir.path(), &[]).await?;
     let name = timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -805,6 +805,22 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let compare_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=true");
         let summary_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=false");
         let invalid_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=maybe");
+        for (identity, expected) in [
+            (String::new(), StatusCode::UNAUTHORIZED),
+            (
+                format!("Authorization: Bearer {writer}\r\n"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                format!("Cookie: {viewer_cookie}\r\n"),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            assert_eq!(
+                check_rejected_preflight(address, &identity).await?,
+                expected
+            );
+        }
         for (path, token, cookie, bytes, expected) in [
             (
                 UPLOAD_PREFLIGHT_PATH,
@@ -895,6 +911,73 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 assert_eq!(serde_json::from_slice::<Value>(&response)?, expected);
             }
         }
+
+        let password = header::HeaderValue::from_bytes(PREFLIGHT_PASSWORD.as_bytes())?;
+        let encoded = Bytes::copy_from_slice(&encrypted);
+        for (path, password, status) in [
+            (summary_path.as_str(), password.clone(), StatusCode::OK),
+            (compare_path.as_str(), password.clone(), StatusCode::OK),
+            (
+                compare_path.as_str(),
+                header::HeaderValue::from_static("fixture-wrong-password"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                compare_path.as_str(),
+                header::HeaderValue::from_str(
+                    &"y".repeat(fg_backup::model::limits::MAX_PASSWORD_LEN + 1),
+                )?,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                compare_path.as_str(),
+                header::HeaderValue::from_bytes(b"\xff")?,
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::HOST, address.to_string())
+                .header(header::COOKIE, admin_cookie.as_str())
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("x-backup-password", password)
+                .body(Full::new(encoded.clone()))?;
+            let (parts, bytes) = send_once(address, request).await?;
+            assert_eq!(parts.status, status);
+            assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+            let text = std::str::from_utf8(&bytes)?;
+            assert!(!text.contains("fixture-archive-secret"));
+            assert!(!text.contains("fixture-encrypted-"));
+            assert!(!text.contains("fixture-wrong-password"));
+            if status == StatusCode::OK {
+                let mut expected =
+                    json!({"entryCount": contents.entries.len(), "hasAccount": true});
+                if path == compare_path {
+                    expected["changes"] =
+                        saved_changes.clone().context("saved archive comparison")?;
+                }
+                assert_eq!(serde_json::from_slice::<Value>(&bytes)?, expected);
+            }
+        }
+
+        let (parts, bytes) = send_once(
+            address,
+            Request::builder()
+                .method(Method::POST)
+                .uri(UPLOAD_PREFLIGHT_PATH)
+                .header(header::HOST, address.to_string())
+                .header(header::COOKIE, admin_cookie.as_str())
+                .header("x-backup-password", password)
+                .header("x-backup-password", "fixture-wrong-password")
+                .body(Full::new(encoded))?,
+        )
+        .await?;
+        assert_eq!(parts.status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes)?,
+            json!({"error": "invalid backup preflight password header"})
+        );
         let mut oversized = TcpStream::connect(address).await?;
         oversized
             .write_all(format!(
@@ -919,10 +1002,11 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
     assert!(!audit.contains("fixture-archive-secret"));
     assert!(!audit.contains("fixture-backup-secret"));
     assert!(!audit.contains("fixture-attempted-password"));
+    assert!(!audit.contains("fixture-not-for-logs"));
     assert!(!audit.contains(PREFLIGHT_PASSWORD));
     assert!(!audit.contains("fixture-wrong-password"));
 
-    let (mut restarted, address, _restarted_logs) = start_backup(dir.path()).await?;
+    let (mut restarted, address, _restarted_logs) = start_backup(dir.path(), &[]).await?;
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -956,7 +1040,30 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         Ok::<_, anyhow::Error>(())
     })
     .await??;
-    stop_backup(&mut restarted).await
+    stop_backup(&mut restarted).await?;
+
+    let (mut demo, address, _demo_logs) = start_backup(dir.path(), &["--demo"]).await?;
+    assert_eq!(
+        check_rejected_preflight(address, &format!("Cookie: {admin_cookie}\r\n")).await?,
+        StatusCode::FORBIDDEN
+    );
+    stop_backup(&mut demo).await
+}
+
+async fn check_rejected_preflight(address: SocketAddr, identity: &str) -> Result<StatusCode> {
+    timeout(DEADLINE, async {
+        let mut connection = TcpStream::connect(address).await?;
+        // Leave the declared body unsent to prove that authorization runs first.
+        connection
+            .write_all(format!(
+                "POST {UPLOAD_PREFLIGHT_PATH} HTTP/1.1\r\nHost: {address}\r\n{identity}X-Backup-Password: fixture-not-for-logs\r\nContent-Length: 32\r\n\r\n",
+            ).as_bytes())
+            .await?;
+        let mut status = String::new();
+        BufReader::new(connection).read_line(&mut status).await?;
+        status.split_whitespace().nth(1).context("early preflight response")?.parse()
+            .map_err(anyhow::Error::from)
+    }).await.context("preflight response before upload body")?
 }
 
 async fn assert_legacy_local_preflight(
@@ -1035,11 +1142,15 @@ async fn send_once(
     .await?
 }
 
-async fn start_backup(dir: &Path) -> Result<(Child, SocketAddr, Lines<BufReader<ChildStderr>>)> {
+async fn start_backup(
+    dir: &Path,
+    extra_args: &[&str],
+) -> Result<(Child, SocketAddr, Lines<BufReader<ChildStderr>>)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["run", "--config-dir"])
         .arg(dir)
         .args(["--admin-listen", "127.0.0.1:0"])
+        .args(extra_args)
         .env_remove("FERRUMGATE_APPLY_DIR")
         .env_remove("FERRUMGATE_DEMO")
         .env_remove("FERRUMGATE_LOG_LEVEL")

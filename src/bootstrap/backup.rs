@@ -22,6 +22,9 @@ const PREFLIGHT_PATH: &str = "/api/backup/local/{name}/preflight";
 const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 
 #[cfg(unix)]
+const UPLOAD_PREFLIGHT_PASSWORD: &str = "x-backup-password";
+
+#[cfg(unix)]
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 
 #[cfg(unix)]
@@ -171,15 +174,17 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             .upload_route(
                 Method::POST,
                 UPLOAD_PREFLIGHT_PATH,
-                "Check a plain backup upload without restoring it",
+                "Check a plain or encrypted backup upload without restoring it",
                 fg_backup::model::limits::MAX_UPLOAD_BYTES as u64,
                 move |query: Result<Query<UploadPreflightQuery>, QueryRejection>,
+                      headers: HeaderMap,
                       body: axum::body::Body| async move {
                     let Query(query) = query.map_err(|_| {
                         ApiError::new(StatusCode::BAD_REQUEST, "invalid backup preflight query")
                     })?;
+                    let password = upload_preflight_password(&headers)?;
                     upload_preflight
-                        .uploaded_restore_preflight(body, query.compare)
+                        .uploaded_restore_preflight(body, query.compare, password)
                         .await
                         .map(Json)
                         .map_err(preflight_error)
@@ -292,6 +297,27 @@ fn retention_error(error: ManagerError) -> ApiError {
         error @ ManagerError::Validation(_) => settings_error(error),
         other => api_error(other),
     }
+}
+
+#[cfg(unix)]
+fn upload_preflight_password(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let mut values = headers.get_all(UPLOAD_PREFLIGHT_PASSWORD).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid backup preflight password header",
+        )
+    };
+    if values.next().is_some()
+        || value.as_bytes().len() > fg_backup::model::limits::MAX_PASSWORD_LEN
+    {
+        return Err(invalid());
+    }
+    let value = std::str::from_utf8(value.as_bytes()).map_err(|_| invalid())?;
+    Ok((!value.is_empty()).then(|| value.to_owned()))
 }
 
 #[cfg(unix)]

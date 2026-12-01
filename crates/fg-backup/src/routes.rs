@@ -470,6 +470,7 @@ mod tests {
             let upload = manager.uploaded_restore_preflight(
                 Body::from_stream(tokio_util::io::ReaderStream::new(reader)),
                 true,
+                None,
             );
             tokio::pin!(upload);
             tokio::select! {
@@ -479,7 +480,7 @@ mod tests {
             }
             assert!(matches!(
                 manager
-                    .uploaded_restore_preflight(Body::empty(), false)
+                    .uploaded_restore_preflight(Body::empty(), false, None)
                     .await,
                 Err(ManagerError::Conflict(_))
             ));
@@ -493,7 +494,7 @@ mod tests {
         }
         assert!(matches!(
             manager
-                .uploaded_restore_preflight(Body::empty(), false)
+                .uploaded_restore_preflight(Body::empty(), false, None)
                 .await,
             Err(ManagerError::Restore(_))
         ));
