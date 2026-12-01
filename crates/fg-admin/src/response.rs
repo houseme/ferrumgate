@@ -89,6 +89,17 @@ pub(super) async fn transform(
         return Response::from_parts(parts, body);
     }
 
+    // Prepared bytes already have the negotiated representation. Serving
+    // them requires neither a transform worker nor a blocking task.
+    if gzip
+        && !restricted
+        && !translate
+        && let Some(PreparedGzip(bytes)) = parts.extensions.remove::<PreparedGzip>()
+    {
+        replace_body_headers(headers, bytes.len(), true);
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+
     let Ok(permit) = budget.try_acquire_owned() else {
         return if restricted {
             ApiError::new(
@@ -100,14 +111,6 @@ pub(super) async fn transform(
             Response::from_parts(parts, body)
         };
     };
-    if gzip
-        && !restricted
-        && !translate
-        && let Some(PreparedGzip(bytes)) = parts.extensions.remove::<PreparedGzip>()
-    {
-        replace_body_headers(headers, bytes.len(), true);
-        return Response::from_parts(parts, Body::from(bytes));
-    }
     let Ok(Ok(bytes)) =
         tokio::time::timeout(Duration::from_secs(15), to_bytes(body, MAX_RESPONSE)).await
     else {
@@ -294,12 +297,21 @@ mod tests {
         assert_eq!(bytes, prepared_gzip.0);
         assert_eq!(bytes.as_ptr(), prepared_gzip.0.as_ptr());
 
-        let fallback = transform(response(), false, true, Arc::new(Semaphore::new(0)), None).await;
-        assert!(!fallback.headers().contains_key(header::CONTENT_ENCODING));
-        assert_eq!(fallback.headers()[header::VARY], "Accept-Encoding");
-        let bytes = to_bytes(fallback.into_body(), MAX_RESPONSE).await.unwrap();
-        assert_eq!(bytes, identity);
-        assert_eq!(bytes.as_ptr(), identity.as_ptr());
+        let saturated = Arc::new(Semaphore::new(0));
+        let cached = transform(response(), false, true, saturated.clone(), None).await;
+        assert_eq!(cached.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(cached.headers()[header::VARY], "Accept-Encoding");
+        let bytes = to_bytes(cached.into_body(), MAX_RESPONSE).await.unwrap();
+        assert_eq!(bytes.as_ptr(), prepared_gzip.0.as_ptr());
+        let denied = transform(response(), true, true, saturated, None).await;
+        assert_eq!(denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !to_bytes(denied.into_body(), MAX_RESPONSE)
+                .await
+                .unwrap()
+                .windows(b"fixture-secret".len())
+                .any(|part| part == b"fixture-secret")
+        );
 
         let restricted = transform(response(), true, true, Arc::new(Semaphore::new(1)), None).await;
         assert_eq!(restricted.headers()[header::CONTENT_ENCODING], "gzip");
