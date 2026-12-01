@@ -14,6 +14,7 @@ use axum::{
     extract::{WebSocketUpgrade, ws::Message},
     http::{HeaderMap, Method, StatusCode, Uri, header},
 };
+use data_encoding::HEXLOWER;
 use schemars::JsonSchema;
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -31,6 +32,22 @@ use fg_config::{ConfigStore, confirm as confirm_state};
 /// Configuration names whose saves participate in confirmation.
 pub const CONFIRM_MODULES: [&str; 3] = ["portforward", "protoroute", "webservice"];
 pub const CONFIRM_HEADER: &str = "x-gately-confirm";
+
+const PROOF_BYTES: usize = 32;
+const PROOF_PREFIX: &str = "confirm:";
+const VERSIONED_MESSAGE_BYTES: usize = PROOF_PREFIX.len() + PROOF_BYTES * 2;
+const STATUS_BUSY: ApiError =
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation status busy");
+const STATUS_UNAVAILABLE: ApiError = ApiError::new(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "confirmation status unavailable",
+);
+const OFFER_FORBIDDEN: ApiError = ApiError::new(
+    StatusCode::FORBIDDEN,
+    "direct administrator confirmation session required",
+);
+const OFFER_INACTIVE: ApiError =
+    ApiError::new(StatusCode::CONFLICT, "no applicable confirmation offer");
 
 #[derive(Clone)]
 pub struct ConfirmState {
@@ -56,62 +73,142 @@ pub struct ConfirmView {
     /// The direct browser origin eligible to request cancellation before restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollback_origin: Option<String>,
+    /// The direct browser origin eligible to open a versioned confirmation socket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation_origin: Option<String>,
+    /// A session-bound proof for this exact pending generation, provided only by the offer route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation_proof: Option<String>,
 }
 
-/// Mounts the read-only lifecycle view. Authentication and authorization
-/// follow the management router's existing administrator-session policy.
+/// Mounts the lifecycle view and the direct-session versioned offer.
 fn mount_status(router: ApiRouter, state: ConfirmState, external_admin_origin: bool) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(1));
-    router.modeled_route(
-        Method::GET,
-        "/api/system/confirm",
-        "Get the pending save confirmation",
-        RouteModels::default().response::<ConfirmView>(),
-        move |accepted: Option<Extension<TcpAcceptedAt>>,
-              source: Option<Extension<fg_net::ClientAddr>>,
-              uri: Uri,
-              headers: HeaderMap| async move {
-            run_blocking(
-                &workers,
-                ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation status busy"),
-                move || {
-                    let pending = state.store.confirmation_status().map_err(|_| {
-                        ApiError::new(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "confirmation status unavailable",
-                        )
-                    })?;
+    let offer_workers = workers.clone();
+    let offer_state = state.clone();
+    router
+        .modeled_route(
+            Method::GET,
+            "/api/system/confirm",
+            "Get the pending save confirmation",
+            RouteModels::default().response::<ConfirmView>(),
+            move |accepted: Option<Extension<TcpAcceptedAt>>,
+                  source: Option<Extension<fg_net::ClientAddr>>,
+                  uri: Uri,
+                  headers: HeaderMap| async move {
+                run_blocking(&workers, STATUS_BUSY, move || {
+                    let pending = state
+                        .store
+                        .confirmation_status()
+                        .map_err(|_| STATUS_UNAVAILABLE)?;
                     let Some(pending) = pending else {
                         return Ok::<_, ApiError>(Json(inactive_view()));
                     };
-                    let mut view = status_view(
-                        pending.deadline,
-                        SystemTime::now(),
-                        pending.rollback,
-                        pending.hold,
-                        pending.wait_restart,
-                        pending.modules().map(str::to_owned).collect(),
-                    );
-                    if !external_admin_origin
-                        && !crate::demo::enabled()
-                        && let Some(id) = pending.guarded_restart_id()
-                        && let Some(Extension(accepted)) = accepted
-                        && !forwarded_request(&headers, source.map(|Extension(source)| source))
-                        && !headers.contains_key(header::AUTHORIZATION)
-                        && cookie(&headers, COOKIE_NAME)
-                            .is_some_and(|session| writable_session(&state.accounts, session))
-                        && let Some(origin) =
-                            confirmation_page_origin(&headers, &uri, accepted.listener())
+                    let now = SystemTime::now();
+                    let mut view = pending_view(&pending, now);
+                    let rollback_id = pending.guarded_restart_id();
+                    if (rollback_id.is_some() || pending.is_applying(now))
+                        && let Some((_, origin)) = confirmation_page_session(
+                            &state.accounts,
+                            external_admin_origin,
+                            accepted,
+                            source,
+                            &uri,
+                            &headers,
+                        )
                     {
-                        view.id = id.to_owned();
-                        view.rollback_origin = Some(origin);
+                        if let Some(id) = rollback_id {
+                            view.id = id.to_owned();
+                            view.rollback_origin = Some(origin);
+                        } else {
+                            view.confirmation_origin = Some(origin);
+                        }
                     }
                     Ok(Json(view))
-                },
-            )
-            .await?
-        },
+                })
+                .await?
+            },
+        )
+        .modeled_route(
+            Method::GET,
+            "/api/system/confirm/offer",
+            "Get a direct-session proof for the applicable pending change",
+            RouteModels::default().response::<ConfirmView>(),
+            move |accepted: Option<Extension<TcpAcceptedAt>>,
+                  source: Option<Extension<fg_net::ClientAddr>>,
+                  uri: Uri,
+                  headers: HeaderMap| async move {
+                let (session, origin) = confirmation_page_session(
+                    &offer_state.accounts,
+                    external_admin_origin,
+                    accepted,
+                    source,
+                    &uri,
+                    &headers,
+                )
+                .ok_or(OFFER_FORBIDDEN)?;
+                let session = session.to_owned();
+                run_blocking(&offer_workers, STATUS_BUSY, move || {
+                    let (pending, generation) = offer_state
+                        .store
+                        .pending_confirmation_offer(SystemTime::now())
+                        .map_err(|_| STATUS_UNAVAILABLE)?
+                        .ok_or(OFFER_INACTIVE)?;
+                    let proof = generation.proof(session.as_bytes());
+                    if !writable_session(&offer_state.accounts, &session) {
+                        return Err(OFFER_FORBIDDEN);
+                    }
+                    let now = SystemTime::now();
+                    if !pending.is_applying(now) {
+                        return Err(OFFER_INACTIVE);
+                    }
+                    let mut view = pending_view(&pending, now);
+                    view.confirmation_origin = Some(origin);
+                    view.confirmation_proof = Some(HEXLOWER.encode(&proof));
+                    Ok(Json(view))
+                })
+                .await?
+            },
+        )
+}
+
+fn confirmation_page_session<'a>(
+    accounts: &AccountManager,
+    external_admin_origin: bool,
+    accepted: Option<Extension<TcpAcceptedAt>>,
+    source: Option<Extension<fg_net::ClientAddr>>,
+    uri: &Uri,
+    headers: &'a HeaderMap,
+) -> Option<(&'a str, String)> {
+    if external_admin_origin
+        || crate::demo::enabled()
+        || forwarded_request(headers, source.map(|Extension(source)| source))
+        || headers.contains_key(header::AUTHORIZATION)
+    {
+        return None;
+    }
+    let Extension(accepted) = accepted?;
+    let origin = confirmation_page_origin(headers, uri, accepted.listener())?;
+    let session =
+        cookie(headers, COOKIE_NAME).filter(|session| writable_session(accounts, session))?;
+    Some((session, origin))
+}
+
+fn pending_view(pending: &confirm_state::PendingStatus, now: SystemTime) -> ConfirmView {
+    status_view(
+        pending.deadline,
+        now,
+        pending.rollback,
+        pending.hold,
+        pending.wait_restart,
+        pending.modules().map(str::to_owned).collect(),
     )
+}
+
+#[derive(Clone, Copy)]
+enum SocketProtocol {
+    Legacy,
+    Versioned,
 }
 
 /// Mounts status and confirmation of the pending state observed at upgrade.
@@ -122,10 +219,49 @@ pub(super) fn mount(
     external_admin_origin: bool,
 ) -> ApiRouter {
     let socket_workers = Arc::new(Semaphore::new(1));
-    mount_status(router, state.clone(), external_admin_origin).route(
+    let router = mount_status(router, state.clone(), external_admin_origin);
+    let router = mount_socket(
+        router,
+        state.clone(),
+        listener,
+        external_admin_origin,
+        socket_workers.clone(),
+        SocketProtocol::Legacy,
+    );
+    mount_socket(
+        router,
+        state,
+        listener,
+        external_admin_origin,
+        socket_workers,
+        SocketProtocol::Versioned,
+    )
+}
+
+fn mount_socket(
+    router: ApiRouter,
+    state: ConfirmState,
+    listener: SocketAddr,
+    external_admin_origin: bool,
+    socket_workers: Arc<Semaphore>,
+    protocol: SocketProtocol,
+) -> ApiRouter {
+    let (path, summary, max_bytes) = match protocol {
+        SocketProtocol::Legacy => (
+            "/api/system/confirm/connect",
+            "Confirm the pending change over a fresh management TCP connection",
+            32,
+        ),
+        SocketProtocol::Versioned => (
+            "/api/system/confirm/connect-versioned",
+            "Confirm the exact offered change over a fresh management TCP connection",
+            VERSIONED_MESSAGE_BYTES,
+        ),
+    };
+    router.route(
         Method::GET,
-        "/api/system/confirm/connect",
-        "Confirm the pending change over a fresh management TCP connection",
+        path,
+        summary,
         move |accepted: Option<Extension<TcpAcceptedAt>>,
               source: Option<Extension<fg_net::ClientAddr>>,
               uri: Uri,
@@ -165,10 +301,10 @@ pub(super) fn mount(
                 .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation busy"))?;
             Ok::<_, ApiError>(
                 upgrade
-                    .max_message_size(32)
-                    .max_frame_size(32)
+                    .max_message_size(max_bytes)
+                    .max_frame_size(max_bytes)
                     .on_upgrade(move |socket| {
-                        handle_socket(state, socket, accepted, session, permit)
+                        handle_socket(state, socket, accepted, session, permit, protocol)
                     }),
             )
         },
@@ -218,6 +354,8 @@ fn status_view(
         modules,
         errors: None,
         rollback_origin: None,
+        confirmation_origin: None,
+        confirmation_proof: None,
     }
 }
 
@@ -231,6 +369,8 @@ fn inactive_view() -> ConfirmView {
         modules: Vec::new(),
         errors: None,
         rollback_origin: None,
+        confirmation_origin: None,
+        confirmation_proof: None,
     }
 }
 
@@ -261,6 +401,7 @@ async fn handle_socket(
     accepted: TcpAcceptedAt,
     session: String,
     permit: OwnedSemaphorePermit,
+    protocol: SocketProtocol,
 ) {
     let accepted_at = accepted.system_time();
     let Some(remaining) = SystemTime::now()
@@ -281,18 +422,31 @@ async fn handle_socket(
         else {
             return;
         };
-        let Some(Ok(Message::Text(proof))) = socket.recv().await else {
+        let Some(Ok(Message::Text(command))) = socket.recv().await else {
             return;
         };
-        if proof.as_str() != "confirm" {
-            return;
-        }
+        let proof = match protocol {
+            SocketProtocol::Legacy if command.as_str() == "confirm" => None,
+            SocketProtocol::Legacy => return,
+            SocketProtocol::Versioned => match parse_proof(command.as_str()) {
+                Some(proof) => Some(proof),
+                None => return,
+            },
+        };
         let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let matches = proof.is_none_or(|proof| {
+                generation
+                    .as_ref()
+                    .is_some_and(|generation| generation.matches_proof(session.as_bytes(), &proof))
+            });
             anyhow::ensure!(
                 writable_session(&state.accounts, &session),
                 "administrator session required"
             );
+            if !matches {
+                return Ok(confirm_state::ConfirmResult::Applying);
+            }
             match generation {
                 Some(expected) => state.store.confirm_pending(&expected, accepted_at),
                 None => Ok(confirm_state::ConfirmResult::None),
@@ -306,6 +460,16 @@ async fn handle_socket(
         let _ = socket.send(Message::text(payload.to_string())).await;
     })
     .await;
+}
+
+fn parse_proof(command: &str) -> Option<[u8; PROOF_BYTES]> {
+    let encoded = command.strip_prefix(PROOF_PREFIX)?;
+    if encoded.len() != PROOF_BYTES * 2 {
+        return None;
+    }
+    let mut proof = [0; PROOF_BYTES];
+    HEXLOWER.decode_mut(encoded.as_bytes(), &mut proof).ok()?;
+    Some(proof)
 }
 
 /// Registers a save through the confirm workflow: reads the involved
@@ -357,6 +521,20 @@ pub fn has_admin_session(headers: &HeaderMap) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versioned_confirm_command_requires_exact_lowercase_proof() {
+        let bytes = [0xab; PROOF_BYTES];
+        let encoded = HEXLOWER.encode(&bytes);
+        let command = format!("{PROOF_PREFIX}{encoded}");
+        assert_eq!(command.len(), VERSIONED_MESSAGE_BYTES);
+        assert_eq!(parse_proof(&command), Some(bytes));
+        assert!(parse_proof(&format!("{PROOF_PREFIX}{}", encoded.to_ascii_uppercase())).is_none());
+        assert!(parse_proof(&command[..command.len() - 1]).is_none());
+        assert!(parse_proof(&format!("{command} ")).is_none());
+        assert!(parse_proof(&format!("invalid:{encoded}")).is_none());
+        assert!(parse_proof("confirm").is_none());
+    }
 
     #[test]
     fn deadline_boundary_expires_without_overriding_nonwaiting_phases() {

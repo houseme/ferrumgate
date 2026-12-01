@@ -1391,10 +1391,12 @@ dependencies = [
  "anyhow",
  "fg-core",
  "fg-testkit",
+ "hmac 0.13.0",
  "libc",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "time",
 ]
