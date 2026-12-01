@@ -168,6 +168,8 @@ pub struct Recovery {
     pub errors: Vec<String>,
     /// A pending state worth resuming after a successful start.
     pub resume: Option<PendingConfirm>,
+    /// The deadline bound to the guarded state published by this recovery.
+    pub guarded_runtime_deadline: Option<GuardedRuntimeDeadline>,
 }
 
 /// Reads a bounded, regular pending state file. A missing or unreadable
@@ -986,13 +988,13 @@ fn lock_state(dir: &Path, create: bool) -> Result<Option<File>> {
 /// saves, keeping the file out of `.json` globbing.
 pub fn write_state(dir: &Path, state: &PendingConfirm) -> Result<()> {
     let _transaction = lock_state(dir, true)?;
-    write_state_locked(dir, state)
+    write_state_locked(dir, state).map(drop)
 }
 
-fn write_state_locked(dir: &Path, state: &impl Serialize) -> Result<()> {
-    publish_state_locked(dir, state, None)?;
+fn write_state_locked(dir: &Path, state: &impl Serialize) -> Result<Vec<u8>> {
+    let bytes = publish_state_locked(dir, state, None)?;
     sync_directory(dir)?;
-    Ok(())
+    Ok(bytes)
 }
 
 fn publish_state_locked(
@@ -1053,6 +1055,7 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         reason: None,
         errors: Vec::new(),
         resume: None,
+        guarded_runtime_deadline: None,
     };
     let Some(mut stored) = read_state_checked(dir)? else {
         return Ok(empty());
@@ -1099,13 +1102,23 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         } else {
             pending.deadline = pending.resumed_deadline(now);
         }
-        write_state_locked(dir, &stored)?;
+        let bytes = write_state_locked(dir, &stored)?;
+        // Arm the timer from the exact published generation without releasing
+        // and reacquiring the pending-state lock.
+        let guarded_runtime_deadline =
+            guarded_runtime_candidate(&stored).map(|_| GuardedRuntimeDeadline {
+                deadline: stored.pending.deadline,
+                directory: Arc::from(dir),
+                digest: Sha256::digest(&bytes).into(),
+                unsynced_rollback: None,
+            });
         return Ok(Recovery {
             restore: BTreeMap::new(),
             rolled_back: Vec::new(),
             reason: None,
             errors: Vec::new(),
             resume: Some(stored.pending),
+            guarded_runtime_deadline,
         });
     };
     for name in pending.files.keys() {
@@ -1149,6 +1162,7 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         reason: Some(reason),
         errors: pending.errors,
         resume: None,
+        guarded_runtime_deadline: None,
     })
 }
 
@@ -1575,13 +1589,23 @@ mod tests {
         let deferred = read_state(dir.path()).context("waiting restart")?;
         assert!(store.guarded_runtime_deadline()?.is_none());
 
-        let started = recover(dir.path(), deferred.created)?
-            .resume
-            .context("activated guarded settings")?;
-        let mut expected = store
-            .guarded_runtime_deadline()?
+        let recovered = recover(store.dir(), deferred.created)?;
+        let started = recovered.resume.context("activated guarded settings")?;
+        let mut expected = recovered
+            .guarded_runtime_deadline
             .context("armed deadline")?;
         assert_eq!(expected.deadline, started.deadline);
+        {
+            let _transaction = lock_state(store.dir(), false)?.context("pending-state lock")?;
+            let busy = store
+                .guarded_runtime_deadline()
+                .err()
+                .context("a second deadline lookup cannot reacquire the lock")?;
+            assert!(matches!(
+                busy.downcast_ref::<std::fs::TryLockError>(),
+                Some(std::fs::TryLockError::WouldBlock)
+            ));
+        }
         assert!(!store.latch_guarded_expiry(&mut expected, || {
             started.deadline - Duration::from_secs(1)
         })?);
@@ -1589,16 +1613,15 @@ mod tests {
 
         // Re-arming on another boot keeps the ID and deadline, but changes
         // the persisted generation, so the old timer must not latch it.
-        let resumed = recover(dir.path(), started.applied + Duration::from_secs(1))?
-            .resume
-            .context("later guarded generation")?;
+        let recovered = recover(store.dir(), started.applied + Duration::from_secs(1))?;
+        let resumed = recovered.resume.context("later guarded generation")?;
         assert_eq!(resumed.id, started.id);
         assert_eq!(resumed.deadline, started.deadline);
         assert!(!store.latch_guarded_expiry(&mut expected, || resumed.deadline)?);
         assert_eq!(read_state(dir.path()), Some(resumed.clone()));
 
-        let mut active = store
-            .guarded_runtime_deadline()?
+        let mut active = recovered
+            .guarded_runtime_deadline
             .context("resumed deadline")?;
         let deadline = active.deadline;
         assert!(store.latch_guarded_expiry(&mut active, || deadline)?);
@@ -1613,6 +1636,7 @@ mod tests {
         assert!(!store.latch_guarded_expiry(&mut active, || deadline)?);
         let rollback = recover(dir.path(), deadline - Duration::from_secs(1))?;
         assert_eq!(rollback.reason, Some(RollbackReason::Timeout));
+        assert!(rollback.guarded_runtime_deadline.is_none());
         assert_eq!(
             store.load_raw(SETTINGS)?.as_deref(),
             Some(original.as_slice())
@@ -2090,6 +2114,7 @@ mod tests {
             let at_boot = now() + Duration::from_secs(120);
             let recovery = recover(dir.path(), at_boot).unwrap();
             assert!(recovery.rolled_back.is_empty());
+            assert!(recovery.guarded_runtime_deadline.is_none());
             let started = recovery.resume.unwrap();
             assert_eq!(started.applied, at_boot);
             assert_eq!(started.deadline, at_boot + DEFAULT_TIMEOUT);

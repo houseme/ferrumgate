@@ -233,14 +233,8 @@ pub async fn serve(
                         "pending confirmation resumed on startup"
                     );
                 }
-                if cfg!(unix) && !demo && recovery.resume.is_some() {
-                    match store.guarded_runtime_deadline() {
-                        Ok(deadline) => deadline,
-                        Err(error) => {
-                            tracing::warn!(%error, "guarded confirmation deadline could not be scheduled");
-                            None
-                        }
-                    }
+                if cfg!(unix) && !demo {
+                    recovery.guarded_runtime_deadline
                 } else {
                     None
                 }
