@@ -242,7 +242,14 @@ impl Job {
                     root,
                     &["fmt", "--manifest-path", "ui/Cargo.toml", "--check"],
                 )?;
-                run_command(&mut ui_test_command(root), "cargo test (management UI)")?;
+                run_command(
+                    &mut ui_cargo_command(root, "test"),
+                    "cargo test (management UI)",
+                )?;
+                run_command(
+                    &mut ui_clippy_command(root),
+                    "cargo clippy (management UI Wasm)",
+                )?;
                 crate::ui_build::run(root, &["--offline".to_string()])?;
             }
             Job::SupplyChain => {
@@ -281,12 +288,12 @@ impl Job {
     }
 }
 
-fn ui_test_command(root: &Path) -> Command {
+fn ui_cargo_command(root: &Path, subcommand: &str) -> Command {
     let target = root.join("target/ui-cargo");
     let mut command = cargo_command(
         root,
         &[
-            "test",
+            subcommand,
             "--manifest-path",
             "ui/Cargo.toml",
             "--locked",
@@ -296,6 +303,19 @@ fn ui_test_command(root: &Path) -> Command {
     command
         .env("CARGO_TARGET_DIR", &target)
         .env("CARGO_BUILD_BUILD_DIR", &target);
+    command
+}
+
+fn ui_clippy_command(root: &Path) -> Command {
+    let mut command = ui_cargo_command(root, "clippy");
+    command.args([
+        "--target",
+        "wasm32-unknown-unknown",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ]);
     command
 }
 
@@ -524,9 +544,11 @@ mod tests {
 
     #[test]
     fn ui_job_targets_the_standalone_workspace_offline() {
-        let command = ui_test_command(Path::new("fixture"));
+        let root = Path::new("fixture");
+        let test = ui_cargo_command(root, "test");
+        let clippy = ui_clippy_command(root);
         assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
+            test.get_args().collect::<Vec<_>>(),
             [
                 "test",
                 "--manifest-path",
@@ -535,12 +557,31 @@ mod tests {
                 "--offline"
             ]
         );
-        let target = Path::new("fixture").join("target/ui-cargo");
-        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
-            assert_eq!(
-                command.get_envs().find(|(key, _)| *key == name),
-                Some((std::ffi::OsStr::new(name), Some(target.as_os_str())))
-            );
+        assert_eq!(
+            clippy.get_args().collect::<Vec<_>>(),
+            [
+                "clippy",
+                "--manifest-path",
+                "ui/Cargo.toml",
+                "--locked",
+                "--offline",
+                "--target",
+                "wasm32-unknown-unknown",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ]
+        );
+        let target = root.join("target/ui-cargo");
+        for command in [&test, &clippy] {
+            assert_eq!(command.get_current_dir(), Some(root));
+            for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+                assert_eq!(
+                    command.get_envs().find(|(key, _)| *key == name),
+                    Some((std::ffi::OsStr::new(name), Some(target.as_os_str())))
+                );
+            }
         }
         assert!(Job::Ui.available());
         assert!(!Job::default_plan().contains(&Job::Ui));

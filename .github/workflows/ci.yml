@@ -161,7 +161,7 @@ jobs:
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: stable
-          components: rustfmt
+          components: rustfmt, clippy
           target: wasm32-unknown-unknown
           build-warnings: warn
           cache: false
@@ -204,7 +204,7 @@ jobs:
           cargo build --locked -p xtask
           # Trunk calls unfiltered cargo metadata even for a Wasm build.
           cargo fetch --locked --manifest-path ui/Cargo.toml
-      - name: Test and build the management UI offline
+      - name: Test, lint and build the management UI offline
         env:
           CARGO_NET_OFFLINE: 'true'
         run: cargo run --locked -p xtask -- ci ui
