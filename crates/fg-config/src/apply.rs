@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 
-use crate::ConfigStore;
+use crate::{ConfigStore, MAX_BYTES, check_size, open_config, read_limited};
 
 /// Credentials and tokens are managed only through login sessions.
 const FORBIDDEN: [&str; 2] = ["account", "tokens"];
@@ -32,8 +32,18 @@ pub fn apply_config_dir(store: &ConfigStore, dir: &Path) -> Result<ApplyReport> 
     let candidates = collect(dir)?;
     let mut staged = Vec::new();
     for (name, path) in candidates {
-        let bytes =
-            fs::read(&path).with_context(|| format!("read declarative file {}", path.display()))?;
+        let file = open_config(&path)
+            .with_context(|| format!("open declarative file {name}.json"))?
+            .with_context(|| format!("declarative file {name}.json disappeared"))?;
+        let mut bytes = read_limited(file, MAX_BYTES)
+            .with_context(|| format!("read declarative file {name}.json (limit 64 MiB)"))?;
+        if !bytes.ends_with(b"\n") {
+            // Count the newline in preflight, before any earlier file can
+            // be published. The store enforces the size of the final bytes.
+            check_size(&name, bytes.len() + 1)
+                .with_context(|| format!("normalize declarative file {name}.json"))?;
+            bytes.push(b'\n');
+        }
         let checked = staged.len() + 1;
         serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|error| {
             anyhow!(
@@ -41,12 +51,6 @@ pub fn apply_config_dir(store: &ConfigStore, dir: &Path) -> Result<ApplyReport> 
                  were checked: {error}"
             )
         })?;
-        let mut bytes = bytes;
-        if !bytes.ends_with(b"\n") {
-            // Match the store's write format so unchanged files are not
-            // rewritten on every start over a missing final newline.
-            bytes.push(b'\n');
-        }
         staged.push((name, bytes));
     }
     let mut report = ApplyReport {
