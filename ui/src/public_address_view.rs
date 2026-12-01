@@ -154,7 +154,8 @@ mod tests {
 
     #[test]
     fn cache_projection_distinguishes_cached_missing_and_unrecorded_families() {
-        let read = |body| Availability::from(serde_json::from_str::<CachedResult>(body).unwrap());
+        let read =
+            |body: &str| Availability::from(serde_json::from_str::<CachedResult>(body).unwrap());
         let empty = read("{}");
         assert!(!empty.cached);
         assert_eq!(empty.checked_at, None);
