@@ -73,6 +73,34 @@ struct TaskTiming {
     http_timeout: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
+enum StunReferenceFilter {
+    All,
+    Referenced,
+    Unreferenced,
+    Unknown,
+}
+
+impl StunReferenceFilter {
+    fn value(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Referenced => "referenced",
+            Self::Unreferenced => "unreferenced",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn matches(self, references: Option<bool>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Referenced => references == Some(true),
+            Self::Unreferenced => references == Some(false),
+            Self::Unknown => references.is_none(),
+        }
+    }
+}
+
 impl Task {
     fn label(&self) -> &str {
         if self.name.is_empty() {
@@ -467,6 +495,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
     let busy = RwSignal::new(false);
     let selected = RwSignal::new(None::<SelectedTask>);
     let task_query = RwSignal::new(String::new());
+    let task_stun_filter = RwSignal::new(StunReferenceFilter::All);
     let record_query = RwSignal::new(String::new());
     let record_type = RwSignal::new(String::new());
     let task_page = RwSignal::new(1_usize);
@@ -540,7 +569,8 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
             });
             let page = if requested > 1 {
                 task_query.with_untracked(|query| {
-                    paginate(&filter_tasks(rows, query), requested, DEFAULT_PAGE_SIZE).number
+                    let matching = filter_tasks(rows, query, task_stun_filter.get_untracked());
+                    paginate(&matching, requested, DEFAULT_PAGE_SIZE).number
                 })
             } else {
                 1
@@ -576,6 +606,26 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                 <h2>"当前 DDNS 任务"</h2>
                 <div class="configuration-toolbar">
                     {filter_input("ddns-task-filter", "筛选任务", task_query, task_page)}
+                    <label for="ddns-task-stun-filter">"记录 STUN 引用"</label>
+                    <select id="ddns-task-stun-filter" prop:value=move || task_stun_filter.get().value()
+                        on:change=move |event| {
+                            let filter = match event_target_value(&event).as_str() {
+                                "" => StunReferenceFilter::All,
+                                "referenced" => StunReferenceFilter::Referenced,
+                                "unreferenced" => StunReferenceFilter::Unreferenced,
+                                "unknown" => StunReferenceFilter::Unknown,
+                                _ => return,
+                            };
+                            batch(|| {
+                                task_stun_filter.set(filter);
+                                task_page.set(1);
+                            });
+                        }>
+                        <option value="">"全部任务"</option>
+                        <option value="referenced">"已配置引用"</option>
+                        <option value="unreferenced">"未配置引用"</option>
+                        <option value="unknown">"未知"</option>
+                    </select>
                 </div>
                 {move || tasks.with(|result| {
                     let rows = match result {
@@ -584,7 +634,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                         Load::Ready(rows) if rows.is_empty() => return status("暂无 DDNS 任务。"),
                         Load::Ready(rows) => rows,
                     };
-                    let filtered = filter_tasks(rows, &task_query.get());
+                    let filtered = task_query.with(|query| filter_tasks(rows, query, task_stun_filter.get()));
                     let page = paginate(&filtered, task_page.get(), DEFAULT_PAGE_SIZE);
                     if page.rows.is_empty() {
                         return status("没有匹配的 DDNS 任务。");
@@ -620,6 +670,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                                 <td>{task.provider.clone()}</td>
                                 <td>{task.group.clone()}</td>
                                 <td>{task.record_count}</td>
+                                <td>{stun_reference_label(task.records_reference_stun)}</td>
                                 <td>{enabled_badge(task.enable)}</td>
                             </tr>
                         }
@@ -628,7 +679,8 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                         <div class="configuration-table">
                             <table>
                                 <thead><tr><th scope="col">"名称"</th><th scope="col">"DNS 提供商"</th>
-                                    <th scope="col">"分组"</th><th scope="col">"记录数"</th><th scope="col">"状态"</th></tr></thead>
+                                    <th scope="col">"分组"</th><th scope="col">"记录数"</th>
+                                    <th scope="col">"STUN 引用"</th><th scope="col">"状态"</th></tr></thead>
                                 <tbody>{rendered}</tbody>
                             </table>
                         </div>
@@ -1506,8 +1558,8 @@ fn saved_tasks_table(
     .into_any()
 }
 
-fn filter_tasks<'a>(rows: &'a [Task], query: &str) -> Vec<&'a Task> {
-    filter_sorted(
+fn filter_tasks<'a>(rows: &'a [Task], query: &str, stun: StunReferenceFilter) -> Vec<&'a Task> {
+    let mut filtered = filter_sorted(
         rows,
         query,
         |task| [task.label(), &task.key, &task.provider, &task.group],
@@ -1516,7 +1568,11 @@ fn filter_tasks<'a>(rows: &'a [Task], query: &str) -> Vec<&'a Task> {
                 .cmp(right.label())
                 .then(left.key.cmp(&right.key))
         },
-    )
+    );
+    if !matches!(stun, StunReferenceFilter::All) {
+        filtered.retain(|task| stun.matches(task.records_reference_stun));
+    }
+    filtered
 }
 
 fn filter_records<'a>(rows: &'a [Record], query: &str, typ: &str) -> Vec<&'a Record> {
@@ -1824,11 +1880,50 @@ mod tests {
     use super::{
         Error, GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate,
         RECORD_LIMIT, Record, RecordComparison, RecordInventory, SavedTasksPage, SelectedTask,
-        Task, TaskComparison, TaskTiming, filter_records, format_timing_value,
-        matching_saved_records, records_path, saved_records_comparison_path, saved_records_path,
-        saved_task_comparison_path, saved_task_path, task_metadata_path, utc_runtime_time,
+        StunReferenceFilter, Task, TaskComparison, TaskTiming, filter_records, filter_tasks,
+        format_timing_value, matching_saved_records, records_path, saved_records_comparison_path,
+        saved_records_path, saved_task_comparison_path, saved_task_path, task_metadata_path,
+        utc_runtime_time,
     };
     use serde_json::json;
+
+    #[test]
+    fn active_task_stun_filter_combines_with_text_and_keeps_unknown_distinct() {
+        let task = |key: &str, name: &str, group: &str, stun: Option<bool>| -> Task {
+            serde_json::from_value(json!({
+                "key":key,"name":name,"enable":false,"group":group,"provider":"cloudflare",
+                "recordCount":1,"recordsReferenceStun":stun,
+            }))
+            .unwrap()
+        };
+        let tasks = [
+            task("wan-z", "Z WAN", "Étage", Some(true)),
+            task("wan-unknown", "C WAN", "Étage", None),
+            task("wan-local", "B WAN", "Étage", Some(false)),
+            task("wan-a", "A WAN", "Étage", Some(true)),
+            task("lab", "Lab", "Lab", Some(true)),
+        ];
+        let keys = |query: &str, stun| {
+            filter_tasks(&tasks, query, stun)
+                .into_iter()
+                .map(|task| task.key.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(" étage ", StunReferenceFilter::Referenced),
+            ["wan-a", "wan-z"]
+        );
+        assert_eq!(
+            keys("wan", StunReferenceFilter::Unreferenced),
+            ["wan-local"]
+        );
+        assert_eq!(keys("wan", StunReferenceFilter::Unknown), ["wan-unknown"]);
+        assert_eq!(
+            keys("wan", StunReferenceFilter::All),
+            ["wan-a", "wan-local", "wan-unknown", "wan-z"]
+        );
+        assert!(keys("lab", StunReferenceFilter::Unknown).is_empty());
+    }
 
     #[test]
     fn task_stun_projection_distinguishes_absence_from_unknown() {
