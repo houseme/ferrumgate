@@ -7,6 +7,7 @@ USE_PROCD=1
 
 PROG=/usr/bin/fgate
 CONF_DIR=/etc/ferrumgate
+ADMIN_UI_DIR=/usr/share/ferrumgate/admin-ui
 DEFAULT_LISTEN=":16680"
 
 is_valid_port() {
@@ -69,13 +70,16 @@ start_service() {
 
 	procd_open_instance ferrumgate
 	procd_set_param env FERRUMGATE_CONFIG_DIR="$CONF_DIR"
+	set -- "$PROG" run --config-dir "$CONF_DIR"
 	if is_valid_port "$uci_port"; then
 		base_listen="$(current_listen_addr)"
 		effective_listen="$(replace_listen_port "$base_listen" "$uci_port")"
-		procd_set_param command "$PROG" run --config-dir "$CONF_DIR" --admin-listen "$effective_listen"
-	else
-		procd_set_param command "$PROG" run --config-dir "$CONF_DIR"
+		set -- "$@" --admin-listen "$effective_listen"
 	fi
+	if [ -f "$ADMIN_UI_DIR/index.html" ]; then
+		set -- "$@" --admin-ui-dir "$ADMIN_UI_DIR"
+	fi
+	procd_set_param command "$@"
 	procd_set_param respawn 3600 5 5
 	procd_set_param limits nofile="65535 65535"
 	procd_set_param stdout 1

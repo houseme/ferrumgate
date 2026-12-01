@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod admin_ui;
 pub mod build;
 pub mod docker;
 pub mod fpk;
@@ -291,6 +293,7 @@ fn run_openwrt(args: &[String]) -> Result<()> {
     let mut version: Option<String> = None;
     let mut target_id: Option<String> = None;
     let mut out_dir = PathBuf::from("dist");
+    let mut admin_ui_dir: Option<PathBuf> = None;
     let mut stage_only = false;
 
     let mut i = 0;
@@ -309,6 +312,7 @@ fn run_openwrt(args: &[String]) -> Result<()> {
                     "--version" => version = Some(value.clone()),
                     "--target" => target_id = Some(value.clone()),
                     "--out" => out_dir = PathBuf::from(value),
+                    "--admin-ui-dir" => admin_ui_dir = Some(PathBuf::from(value)),
                     other => bail!("package openwrt: unknown flag `{other}`"),
                 }
                 i += 2;
@@ -323,7 +327,8 @@ fn run_openwrt(args: &[String]) -> Result<()> {
         .with_context(|| format!("package openwrt: unknown target `{target_id}`"))?;
 
     let stage_dir = out_dir.join(format!("stage-{}", arch.target_id));
-    let parsed_ver = stage_openwrt_tree(&binary, &version, arch, &stage_dir)?;
+    let parsed_ver =
+        stage_openwrt_tree(&binary, &version, arch, &stage_dir, admin_ui_dir.as_deref())?;
     if stage_only {
         println!("package openwrt: staged {}", stage_dir.display());
         return Ok(());
@@ -433,6 +438,9 @@ fn print_help() {
     println!("    --admin-ui-dir <path>   add a published xtask ui-build bundle to a Unix tar");
     println!("  fpk [flags]               stage and build fnOS .fpk package");
     println!("  openwrt [flags]           stage and build OpenWrt .ipk/.apk packages");
+    println!(
+        "    --admin-ui-dir <path>   add a published xtask ui-build bundle to an OpenWrt package"
+    );
     println!("  luci [flags]              stage arch-independent luci-app-ferrumgate");
     println!("  docker [flags]            build 3-platform Docker image via buildx");
 }

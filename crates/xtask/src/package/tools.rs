@@ -45,9 +45,9 @@ pub const FNPACK_TOOL: PinnedTool = PinnedTool {
 /// environment for OpenWrt `.ipk` and `.apk` (apk-tools v3) builds (WP-92 §3.4).
 pub const OPENWRT_PACKAGER_IMAGE: PinnedTool = PinnedTool {
     name: "openwrt-packager-alpine",
-    version: "3.24",
-    source: "docker.io/library/alpine:3.24@sha256:a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c",
-    sha256: "a8560b36e8b8210634f77d9f7f9efd7ffa463e380b75e2e74aff4511df3ef88c",
+    version: "3.24.4",
+    source: "docker.io/library/alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
+    sha256: "f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf",
     kind: ToolKind::ContainerImage,
 };
 

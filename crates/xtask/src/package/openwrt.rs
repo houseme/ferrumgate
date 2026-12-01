@@ -9,6 +9,8 @@ use std::process::Command;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
+#[cfg(unix)]
+use crate::package::admin_ui::stage_admin_ui;
 use crate::package::tools::openwrt_packager_image_ref;
 
 /// Description of one OpenWrt target architecture.
@@ -258,6 +260,7 @@ pub fn stage_openwrt_tree(
     version: &str,
     arch: &OpenwrtArch,
     staging_dir: &Path,
+    admin_ui_dir: Option<&Path>,
 ) -> Result<OpenwrtVersion> {
     ensure!(
         binary.is_file(),
@@ -265,15 +268,27 @@ pub fn stage_openwrt_tree(
         binary.display()
     );
     let parsed_ver = convert_version(version)?;
+    #[cfg(not(unix))]
+    ensure!(
+        admin_ui_dir.is_none(),
+        "packing management UI assets requires a Unix host"
+    );
 
-    if staging_dir.exists() {
-        std::fs::remove_dir_all(staging_dir)
-            .with_context(|| format!("failed to clean {}", staging_dir.display()))?;
+    let parent = staging_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let candidate = tempfile::Builder::new()
+        .prefix(".stage-openwrt-")
+        .tempdir_in(parent)?;
+    let rootfs = candidate.path().join("rootfs");
+    let control = candidate.path().join("control");
+    let apk_meta = candidate.path().join("apk");
+    #[cfg(unix)]
+    if let Some(source) = admin_ui_dir {
+        stage_admin_ui(source, &rootfs.join("usr/share/ferrumgate/admin-ui"))?;
     }
-
-    let rootfs = staging_dir.join("rootfs");
-    let control = staging_dir.join("control");
-    let apk_meta = staging_dir.join("apk");
 
     for dir in [
         rootfs.join("usr/bin"),
@@ -334,6 +349,12 @@ pub fn stage_openwrt_tree(
         }
     }
 
+    if staging_dir.exists() {
+        std::fs::remove_dir_all(staging_dir)
+            .with_context(|| format!("failed to clean {}", staging_dir.display()))?;
+    }
+    std::fs::rename(candidate.path(), staging_dir)
+        .with_context(|| format!("failed to publish {}", staging_dir.display()))?;
     Ok(parsed_ver)
 }
 
@@ -378,15 +399,13 @@ printf '2.0\n' > /tmp/pkg/debian-binary
 tar -czf /tmp/pkg/data.tar.gz -C /tmp/pkg/data .
 tar -czf /tmp/pkg/control.tar.gz -C /tmp/pkg/control .
 tar -czf "/work/out/${IPK_NAME}" -C /tmp/pkg debian-binary control.tar.gz data.tar.gz
-if command -v apk >/dev/null 2>&1; then
-    apk mkpkg --info "name:ferrumgate" --info "version:${PKG_VER}" --info "arch:noarch" \
-        --info "description:FerrumGate reverse proxy and network gateway" \
-        --info "license:Apache-2.0" \
-        --script "pre-install:/work/stage/apk/pre-install" \
-        --script "post-install:/work/stage/apk/post-install" \
-        --files /tmp/pkg/data \
-        --output "/work/out/${APK_NAME}"
-fi
+apk mkpkg --info "name:ferrumgate" --info "version:${PKG_VER}" --info "arch:noarch" \
+    --info "description:FerrumGate reverse proxy and network gateway" \
+    --info "license:Apache-2.0" \
+    --script "pre-install:/work/stage/apk/pre-install" \
+    --script "post-install:/work/stage/apk/post-install" \
+    --files /tmp/pkg/data \
+    --output "/work/out/${APK_NAME}"
 "#;
 
 /// Executes the pinned Alpine container packager to build `.ipk` and `.apk`.
@@ -398,7 +417,15 @@ pub fn build_openwrt_packages(
 ) -> Result<(PathBuf, PathBuf)> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create {}", out_dir.display()))?;
-    let args = docker_packager_args(staging_dir, out_dir, version, arch);
+    let staged_packages = tempfile::Builder::new()
+        .prefix(".package-openwrt-")
+        .tempdir_in(out_dir.canonicalize()?)?;
+    let args = docker_packager_args(
+        &staging_dir.canonicalize()?,
+        staged_packages.path(),
+        version,
+        arch,
+    );
     let status = Command::new("docker")
         .args(&args)
         .status()
@@ -407,5 +434,15 @@ pub fn build_openwrt_packages(
         bail!("OpenWrt container packager failed with {status}");
     }
     let names = package_filenames(version, arch);
-    Ok((out_dir.join(names.ipk), out_dir.join(names.apk)))
+    let ipk = staged_packages.path().join(&names.ipk);
+    let apk = staged_packages.path().join(&names.apk);
+    ensure!(
+        ipk.is_file() && apk.is_file(),
+        "OpenWrt packager did not create both packages"
+    );
+    let published_ipk = out_dir.join(names.ipk);
+    let published_apk = out_dir.join(names.apk);
+    std::fs::rename(ipk, &published_ipk).context("publish OpenWrt IPK")?;
+    std::fs::rename(apk, &published_apk).context("publish OpenWrt APK")?;
+    Ok((published_ipk, published_apk))
 }

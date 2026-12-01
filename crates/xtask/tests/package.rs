@@ -695,13 +695,13 @@ fn openwrt_packages_arch_all_with_arch_check() {
         );
     }
 
-    // Verify container packager args use pinned alpine:3.24@sha256:... image.
+    // Verify container packager args use a pinned Alpine 3.24 patch release.
     let arm64 = find_openwrt_arch("openwrt-arm64").unwrap();
     let docker_args = docker_packager_args(temp.path(), temp.path(), &rel, arm64);
     assert!(
-        docker_args
-            .iter()
-            .any(|arg| arg.starts_with("docker.io/library/alpine:3.24@sha256:")),
+        docker_args.iter().any(
+            |arg| arg.starts_with("docker.io/library/alpine:3.24.") && arg.contains("@sha256:")
+        ),
         "OpenWrt packager must pin alpine:3.24 by digest: {docker_args:?}"
     );
 
@@ -738,7 +738,7 @@ fn openwrt_keep_d_preserves_config_dir() {
     let stage = temp.path().join("openwrt-stage");
     let arch = find_openwrt_arch("openwrt-arm64").unwrap();
 
-    stage_openwrt_tree(&bin, "v0.5.4", arch, &stage).expect("stage openwrt");
+    stage_openwrt_tree(&bin, "v0.5.4", arch, &stage, None).expect("stage openwrt");
 
     let keep_d = std::fs::read_to_string(stage.join("rootfs/lib/upgrade/keep.d/ferrumgate"))
         .expect("keep.d file exists");
@@ -750,6 +750,55 @@ fn openwrt_keep_d_preserves_config_dir() {
         std::fs::read_to_string(stage.join("rootfs/etc/init.d/ferrumgate")).unwrap(),
         PROCD_INIT_SCRIPT
     );
+    assert!(!stage.join("rootfs/usr/share/ferrumgate/admin-ui").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn openwrt_cli_stages_the_published_management_ui_and_rejects_partial_updates() -> anyhow::Result<()>
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new()?;
+    let binary = temp.path().join("fgate");
+    let bundle = temp.path().join("published ui");
+    let out = temp.path().join("dist");
+    std::fs::write(&binary, b"fixture executable")?;
+    write_admin_ui_fixture(&bundle);
+    let staged = out.join("stage-openwrt-arm64/rootfs/usr/share/ferrumgate/admin-ui");
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .current_dir(repo_root())
+            .args(["package", "openwrt", "--stage-only", "--binary"])
+            .arg(&binary)
+            .args(["--version", "v0.5.4", "--target", "openwrt-arm64", "--out"])
+            .arg(&out)
+            .arg("--admin-ui-dir")
+            .arg(&bundle)
+            .output()
+    };
+    let first = run()?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    for name in ADMIN_UI_FILES {
+        let asset = staged.join(name);
+        assert_eq!(std::fs::read(&asset)?, name.as_bytes());
+        assert_eq!(asset.metadata()?.permissions().mode() & 0o777, 0o644);
+    }
+
+    // A changed index with a missing required asset must leave the previous stage usable.
+    std::fs::write(bundle.join("index.html"), b"updated index")?;
+    std::fs::remove_file(bundle.join("assets/fg-ui_bg.wasm"))?;
+    let invalid = run()?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("assets/fg-ui_bg.wasm"));
+    assert_eq!(std::fs::read(staged.join("index.html"))?, b"index.html");
+    assert!(staged.join("assets/fg-ui_bg.wasm").is_file());
+    assert_eq!(std::fs::read_dir(&out)?.count(), 1);
+    Ok(())
 }
 
 #[test]
@@ -832,9 +881,11 @@ fn procd_init_script_ignores_invalid_port_keeps_host() {
 #[test]
 fn procd_starts_directory_mode_with_an_optional_loopback_port_override() -> anyhow::Result<()> {
     let directory = TempDir::new()?;
+    let ui_dir = directory.path().join("separate management UI");
     let script = format!(
         r#"{PROCD_INIT_SCRIPT}
 CONF_DIR="$1"
+ADMIN_UI_DIR="$2"
 config_load() {{ :; }}
 config_get_bool() {{ enabled=1; }}
 config_get() {{ uci_port="$PORT"; }}
@@ -853,6 +904,7 @@ start_service
         let output = Command::new("/bin/sh")
             .args(["-c", &script, "openwrt-fixture"])
             .arg(directory.path())
+            .arg(&ui_dir)
             .env("PORT", port)
             .output()?;
         assert!(
@@ -884,6 +936,19 @@ start_service
     assert_eq!(
         launch("9000")?,
         [arguments.as_slice(), &["--admin-listen", "[::1]:9000"]].concat()
+    );
+
+    write_admin_ui_fixture(&ui_dir);
+    let ui_args = ["--admin-ui-dir", ui_dir.to_str().unwrap()];
+    assert_eq!(launch("")?, [arguments.as_slice(), &ui_args].concat());
+    assert_eq!(
+        launch("9000")?,
+        [
+            arguments.as_slice(),
+            &["--admin-listen", "[::1]:9000"],
+            &ui_args
+        ]
+        .concat()
     );
     Ok(())
 }
