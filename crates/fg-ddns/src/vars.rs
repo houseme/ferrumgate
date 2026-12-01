@@ -159,8 +159,15 @@ pub(crate) fn references_stun_mapping(template: &str) -> bool {
 
 /// Whether a valid variable names the changed rule by name or key.
 pub(crate) fn references_stun_rule(template: &str, rule: &str, key: Option<&str>) -> bool {
+    matching_stun_variable(template, |name, _| name == rule || Some(name) == key)
+}
+
+pub(crate) fn matching_stun_variable(
+    template: &str,
+    matches: impl Fn(&str, StunPart) -> bool,
+) -> bool {
     contains_variable(template, |name| {
-        stun_variable(name).is_some_and(|(name, _)| name == rule || Some(name) == key)
+        stun_variable(name).is_some_and(|(rule, part)| matches(rule, part))
     })
 }
 
@@ -170,16 +177,22 @@ fn stun_variable(name: &str) -> Option<(&str, StunPart)> {
 
 fn contains_variable(template: &str, matches: impl Fn(&str) -> bool) -> bool {
     let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        let Some(end) = rest[start..].find('}') else {
-            break;
-        };
-        if matches(&rest[start + 1..start + end]) {
+    while let Some((span, name)) = next_variable(rest) {
+        if matches(name) {
             return true;
         }
-        rest = &rest[start + end + 1..];
+        rest = &rest[span.end..];
     }
     false
+}
+
+/// Selects the innermost opening brace before the next closing brace,
+/// so JSON object delimiters do not hide placeholders inside the object.
+pub(crate) fn next_variable(text: &str) -> Option<(std::ops::Range<usize>, &str)> {
+    let open = text.find('{')?;
+    let close = open + text[open..].find('}')?;
+    let start = text[..close].rfind('{')?;
+    Some((start..close + 1, &text[start + 1..close]))
 }
 
 #[cfg(test)]

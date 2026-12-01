@@ -449,6 +449,99 @@ async fn stun_changes_during_manual_round_sync_only_the_latest_mapping() {
     );
 }
 
+#[tokio::test]
+async fn stun_webhook_only_by_key_renders_json_without_syncing_dns() {
+    use std::convert::Infallible;
+
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Response, body::Bytes, server::conn::http1, service::service_fn};
+    use hyper_util::rt::TokioIo;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback webhook");
+    let endpoint = listener.local_addr().expect("webhook address");
+    let (observed, mut delivery) = tokio::sync::mpsc::channel(2);
+    let fixture = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let observed = observed.clone();
+            http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(
+                    TokioIo::new(socket),
+                    service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                        let observed = observed.clone();
+                        async move {
+                            let body = request
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("webhook request body")
+                                .to_bytes();
+                            observed.send(body).await.expect("observe delivery");
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+                        }
+                    }),
+                )
+                .await
+                .expect("serve webhook fixture");
+        }
+    });
+
+    let (provider_new, dns_calls) = fake_provider_new();
+    let (policy, outbound) = watch::channel(false);
+    let mut task = base_task("unused");
+    task.ipv4 = IpSource::default();
+    task.records[0].value = "192.0.2.40".into();
+    task.webhook = fg_ddns::model::WebhookConfig {
+        enable: true,
+        method: "POST".into(),
+        url: format!("http://{endpoint}/hook"),
+        headers: vec!["Content-Type: application/json".into()],
+        body: r#"{"mapping":{"port":"{STUN_012345abcdef_PORT}"}}"#.into(),
+        ..Default::default()
+    };
+    let scheduler = Arc::new(Scheduler::new(
+        Arc::new(RwLock::new(config_with(vec![task], true))),
+        Deps {
+            provider_new,
+            stun: Some(Arc::new(|rule, part| {
+                (rule == "012345abcdef" && part == fg_ddns::StunPart::Port)
+                    .then_some(StunValue::Port(4402))
+            })),
+            outbound_blocked: Some(Arc::new(move || {
+                let mut outbound = outbound.clone();
+                Box::pin(async move {
+                    let _ = outbound.wait_for(|blocked| *blocked).await;
+                })
+            })),
+            ..deps_with_fake_startup()
+        },
+    ));
+    scheduler.notify_stun_change("unrelated").await;
+    scheduler.notify_stun_change("012345abcdef").await;
+    let body = tokio::time::timeout(Duration::from_secs(2), delivery.recv())
+        .await
+        .expect("Webhook-only event should send")
+        .expect("observed webhook");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).expect("expanded JSON"),
+        serde_json::json!({"mapping": {"port": "4402"}}),
+    );
+    assert!(wait_until(|| scheduler.inflight() == 0).await);
+    assert!(dns_calls.lock().expect("calls").is_empty());
+    assert!(scheduler.status("task00000001").is_none());
+
+    policy.send(true).expect("restrict outbound");
+    scheduler.notify_stun_change("012345abcdef").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), delivery.recv())
+            .await
+            .is_err()
+    );
+    fixture.abort();
+}
+
 fn deps_with_fake_startup() -> Deps {
     Deps {
         startup_delay: Some(Duration::from_secs(10)),
