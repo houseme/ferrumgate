@@ -1,4 +1,5 @@
-use fg_admin::AuditLog;
+use anyhow::Context;
+use fg_admin::{AuditLog, Category, Entry};
 use fg_auth::{AccountManager, token::TokenManager};
 
 use super::*;
@@ -192,6 +193,135 @@ async fn audit_records_logins_changes_and_sensitive_reads_without_bodies() -> Re
             "{query}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_offsets_cross_rotated_files_after_all_filters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    let accounts = prepare_accounts(store.clone(), true)?;
+    let fixture = |sequence: u8| Entry {
+        time: format!("2026-12-02T00:00:{sequence:02}Z"),
+        actor: if sequence == 6 {
+            "skip-sample"
+        } else {
+            "page-sample"
+        }
+        .into(),
+        ip: "127.0.0.1".parse().unwrap(),
+        via: None,
+        category: if sequence == 4 {
+            Category::Access
+        } else {
+            Category::Change
+        },
+        module: "fixture".into(),
+        method: "PUT".into(),
+        path: format!("/api/fixture/{sequence:02}"),
+        status: 200,
+        detail: format!("page-{sequence:02}"),
+    };
+    let line_bytes = (serde_json::to_vec(&fixture(0))?.len() + 1) as u64;
+    // The writer rotates after the third equal-length line exceeds this cap.
+    let audit = AuditLog::open_with(store.dir(), line_bytes * 2)?;
+    for sequence in 0..8 {
+        let entry = fixture(sequence);
+        assert_eq!((serde_json::to_vec(&entry)?.len() + 1) as u64, line_bytes);
+        audit.record(entry);
+    }
+    audit.flush();
+    assert!(store.dir().join("audit.log.2").is_file());
+    assert_eq!(audit.failed(), 0);
+    let admin = accounts
+        .login("operator", PASSWORD)?
+        .context("administrator session")?;
+    let viewer = accounts
+        .login("viewer", "fixture-viewer-password")?
+        .context("read-only session")?;
+    let admin_cookie = format!("gately_token={}", admin.token);
+    let viewer_cookie = format!("gately_token={}", viewer.token);
+    let router = ApiRouter::default()
+        .with_audit(audit)
+        .with_accounts(accounts, "", false)?
+        .finish();
+    let document = router.document();
+    let offset = document["paths"]["/api/audit"]["get"]["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|parameter| parameter["name"] == "offset")
+        .context("OpenAPI audit offset parameter")?;
+    assert_eq!(offset["in"], "query");
+    assert_eq!(offset["required"], false);
+    assert_eq!(offset["schema"]["type"], "integer");
+    assert_eq!(offset["schema"]["minimum"].as_f64(), Some(0.0));
+    let server = Server::start(router.router).await?;
+    let filters = "/api/audit?category=change&q=PAGE-sample&from=2026-12-02T00%3A00%3A01Z&to=2026-12-02T00%3A00%3A07Z&limit=2";
+    let auth = [("cookie", admin_cookie.as_str())];
+    let last_offset = format!("&offset={}", usize::MAX);
+    for (suffix, expected) in [
+        ("", &["page-07", "page-05"][..]),
+        ("&offset=0", &["page-07", "page-05"][..]),
+        ("&offset=2", &["page-03", "page-02"][..]),
+        ("&offset=4", &["page-01"][..]),
+        ("&offset=5", &[][..]),
+        (last_offset.as_str(), &[][..]),
+    ] {
+        let (status, _, page) = server
+            .call("GET", &format!("{filters}{suffix}"), &auth, Body::empty())
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{suffix}");
+        assert_eq!(page["total"], 5, "{suffix}");
+        let details = page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["detail"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(details, expected, "{suffix}");
+    }
+    for invalid in [
+        "-1",
+        "1.5",
+        "",
+        "nope",
+        "18446744073709551616",
+        "1&offset=2",
+    ] {
+        assert_eq!(
+            server
+                .call(
+                    "GET",
+                    &format!("/api/audit?offset={invalid}"),
+                    &auth,
+                    Body::empty()
+                )
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST,
+            "{invalid}",
+        );
+    }
+    assert_eq!(
+        server
+            .call("GET", "/api/audit?offset=1", &[], Body::empty())
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED,
+    );
+    assert_eq!(
+        server
+            .call(
+                "GET",
+                "/api/audit?offset=1",
+                &[("cookie", viewer_cookie.as_str())],
+                Body::empty()
+            )
+            .await?
+            .0,
+        StatusCode::FORBIDDEN,
+    );
     Ok(())
 }
 

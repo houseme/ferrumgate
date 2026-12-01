@@ -231,6 +231,8 @@ fn valid_entry_segment(name: &str) -> bool {
 #[derive(Deserialize)]
 struct EntryStatResponse {
     entry: EntryStat,
+    #[serde(rename = "readOnly")]
+    read_only: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +242,13 @@ struct EntryStat {
     path: String,
     is_dir: bool,
     size: u64,
+    modified: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileMetadata {
+    size: u64,
+    writable_modified: Option<String>,
 }
 
 impl EntryStatResponse {
@@ -250,14 +259,21 @@ impl EntryStatResponse {
         Ok(if is_dir {
             EntryResult::Directory
         } else {
-            EntryResult::File(self.entry.size)
+            EntryResult::File(FileMetadata {
+                size: self.entry.size,
+                writable_modified: self.entry.modified.filter(|modified| {
+                    self.read_only == Some(false)
+                        && (20..=35).contains(&modified.len())
+                        && modified.is_ascii()
+                }),
+            })
         })
     }
 }
 
 enum EntryResult {
     Directory,
-    File(u64),
+    File(FileMetadata),
     Entries(Vec<MountRootListEntry>),
 }
 
@@ -1835,10 +1851,10 @@ fn entry_read_view(
             <dl class="perf-card-body perf-readings"><div><dt>"类型"</dt><dd>"目录"</dd></div></dl>
         }
         .into_any(),
-        Some(Ok(EntryResult::File(bytes))) => view! {
+        Some(Ok(EntryResult::File(file))) => view! {
             <dl class="perf-card-body perf-readings">
                 <div><dt>"类型"</dt><dd>"普通文件"</dd></div>
-                <div><dt>"逻辑大小"</dt><dd>{format!("{bytes} 字节")}</dd></div>
+                <div><dt>"逻辑大小"</dt><dd>{format!("{} 字节", file.size)}</dd></div>
             </dl>
             {entry_download_link(read, root, pending)}
         }
@@ -2008,6 +2024,13 @@ fn comparison_view(state: &ComparisonLoad) -> AnyView {
 mod tests {
     use super::*;
 
+    fn file_metadata(size: u64) -> FileMetadata {
+        FileMetadata {
+            size,
+            writable_modified: None,
+        }
+    }
+
     #[test]
     fn directory_creation_requires_a_current_writable_root_from_both_views() {
         let mut read = RootRead::start(None, "local", "Mount", RootOperation::List);
@@ -2139,7 +2162,7 @@ mod tests {
             name: "old.txt".into(),
             parent: None,
             operation: RootOperation::Stat,
-            outcome: Some(Ok(EntryResult::File(10))),
+            outcome: Some(Ok(EntryResult::File(file_metadata(10)))),
             retained_entries: None,
         };
         let mut read = RootRead::start(Some(previous), "local", "Mount", RootOperation::List);
@@ -2248,7 +2271,7 @@ mod tests {
             Some("folder"),
             RootOperation::Stat,
         );
-        stat.finish(Ok(EntryResult::File(10)));
+        stat.finish(Ok(EntryResult::File(file_metadata(10))));
         assert!(visible_download_target(&stat, &root, &[0], Some((&previous, &[0]))).is_some());
 
         let mut read = EntryRead::start(
@@ -2575,7 +2598,7 @@ mod tests {
         };
         assert!(matches!(
             response().for_target("report.txt", "report.txt", false),
-            Ok(EntryResult::File(12))
+            Ok(EntryResult::File(FileMetadata { size: 12, .. }))
         ));
         assert!(matches!(
             response().for_target("Report.txt", "report.txt", false),
@@ -2617,7 +2640,7 @@ mod tests {
             name: entries[DEFAULT_PAGE_SIZE].name.clone(),
             parent: None,
             operation: RootOperation::Stat,
-            outcome: Some(Ok(EntryResult::File(7))),
+            outcome: Some(Ok(EntryResult::File(file_metadata(7)))),
             retained_entries: None,
         };
         let current = RootRead {
@@ -2707,7 +2730,7 @@ mod tests {
             name: name.into(),
             parent: Some(parent.into()),
             operation: RootOperation::Stat,
-            outcome: Some(Ok(EntryResult::File(5))),
+            outcome: Some(Ok(EntryResult::File(file_metadata(5)))),
             retained_entries: None,
         };
         let root_rows = matching_source_indices(root.entries().unwrap(), "档案", Some(true));
@@ -2735,7 +2758,7 @@ mod tests {
             visible_download_target(&verified, &root, &root_rows, Some((&listing, &child_rows)))
                 .is_none()
         );
-        verified.outcome = Some(Ok(EntryResult::File(5)));
+        verified.outcome = Some(Ok(EntryResult::File(file_metadata(5))));
         root.outcome = Some(Ok(listed_entries(page_entries(
             "elsewhere",
             "elsewhere",
@@ -2985,7 +3008,7 @@ mod tests {
         };
         assert!(matches!(
             response().for_target("report.txt", "parent/report.txt", false),
-            Ok(EntryResult::File(17))
+            Ok(EntryResult::File(FileMetadata { size: 17, .. }))
         ));
         assert!(matches!(
             response().for_target("report.txt", "other/report.txt", false),

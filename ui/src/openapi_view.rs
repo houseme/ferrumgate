@@ -392,6 +392,20 @@ fn read_notice(error: &Error) -> &'static str {
     }
 }
 
+fn clear_filters(
+    query: RwSignal<String>,
+    filters: [RwSignal<String>; 5],
+    requested: RwSignal<usize>,
+) {
+    batch(|| {
+        query.set(String::new());
+        for filter in filters {
+            filter.set(String::new());
+        }
+        requested.set(1);
+    });
+}
+
 #[component]
 pub fn OpenApiView() -> impl IntoView {
     let snapshot = CatalogueSnapshot::new(None);
@@ -434,6 +448,7 @@ pub fn OpenApiView() -> impl IntoView {
                 <div class="list-toolbar">
                     <label for="openapi-filter">"筛选操作"</label>
                     <input id="openapi-filter" type="search" maxlength="128"
+                        prop:value=move || query.get()
                         on:input=move |event| batch(|| {
                             query.set(event_target_value(&event));
                             requested.set(1);
@@ -443,6 +458,10 @@ pub fn OpenApiView() -> impl IntoView {
                     {catalogue_filter("openapi-domain", "权限域", "全部权限域", snapshot, domain, requested, |catalogue| &catalogue.domains)}
                     {catalogue_filter("openapi-access", "权限要求", "全部权限要求", snapshot, access, requested, |catalogue| &catalogue.access)}
                     {catalogue_filter("openapi-token", "令牌支持", "全部操作", snapshot, token, requested, |catalogue| &catalogue.tokens)}
+                    <button id="openapi-reset-filters" type="button" class="quiet"
+                        disabled=move || query.with(String::is_empty)
+                            && filters.iter().all(|filter| filter.with(String::is_empty))
+                        on:click=move |_| clear_filters(query, filters, requested)>"清除筛选"</button>
                     {move || matches!(read.get(), DocumentRead::Ready).then(|| view! {
                         <a href=DOCUMENT_PATH download="openapi.json">"下载 OpenAPI 规范"</a>
                     })}
@@ -800,6 +819,25 @@ mod tests {
                 );
                 assert_eq!(page.get_untracked(), 1);
             }
+        });
+    }
+
+    #[test]
+    fn clearing_catalogue_filters_resets_the_query_and_page() {
+        Owner::new().with(|| {
+            let query = RwSignal::new("logs".to_owned());
+            let filters = ["system", "GET", "logs:read", "支持令牌", "logs"]
+                .map(|value| RwSignal::new(value.to_owned()));
+            let page = RwSignal::new(3);
+
+            clear_filters(query, filters, page);
+            assert!(query.with_untracked(String::is_empty));
+            assert!(
+                filters
+                    .iter()
+                    .all(|filter| filter.with_untracked(String::is_empty))
+            );
+            assert_eq!(page.get_untracked(), 1);
         });
     }
 

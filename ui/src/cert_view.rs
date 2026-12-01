@@ -154,12 +154,7 @@ impl Certificate {
     }
 
     fn expiry_status(&self) -> Option<&'static str> {
-        (!matches!(
-            self.renewal_reason(),
-            Some(RenewalReason::InvalidValidity | RenewalReason::NotYetValid)
-        ) && expiry_seconds(&self.not_after).is_some()
-            && self.days_remaining.is_none())
-        .then_some("已过期")
+        self.expired().then_some("已过期")
     }
 
     fn renewal_reason(&self) -> Option<&RenewalReason> {
@@ -172,6 +167,77 @@ impl Certificate {
         self.renewal_reason()
             .map(RenewalReason::label)
             .or(self.needs_renewal.then_some("需续签"))
+    }
+
+    fn expired(&self) -> bool {
+        !matches!(
+            self.renewal_reason(),
+            Some(RenewalReason::InvalidValidity | RenewalReason::NotYetValid)
+        ) && self.days_remaining.is_none()
+            && expiry_seconds(&self.not_after).is_some()
+    }
+
+    fn renewal_due(&self) -> bool {
+        matches!(self.source, Source::Acme)
+            && (self.needs_renewal || self.renewal_reason().is_some())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RenewalFilter {
+    All,
+    Due,
+    IssuerUnavailable,
+    Expired,
+}
+
+impl RenewalFilter {
+    fn from_key(key: &str) -> Self {
+        match key {
+            "due" => Self::Due,
+            "issuer-unavailable" => Self::IssuerUnavailable,
+            "expired" => Self::Expired,
+            _ => Self::All,
+        }
+    }
+
+    fn includes(self, certificate: &Certificate) -> bool {
+        match self {
+            Self::All => true,
+            Self::Due => certificate.renewal_due(),
+            Self::IssuerUnavailable => {
+                certificate.renewal_due()
+                    && certificate.acme_renewal.as_ref().is_some_and(|renewal| {
+                        renewal.automatic_enabled == Some(true)
+                            && renewal.issuer_available == Some(false)
+                    })
+            }
+            Self::Expired => certificate.expired(),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct RenewalCounts {
+    all: usize,
+    due: usize,
+    issuer_unavailable: usize,
+    expired: usize,
+}
+
+impl RenewalCounts {
+    fn from_certificates(certificates: &[Certificate]) -> Self {
+        let mut counts = Self {
+            all: certificates.len(),
+            ..Self::default()
+        };
+        for certificate in certificates {
+            counts.due += usize::from(RenewalFilter::Due.includes(certificate));
+            counts.issuer_unavailable +=
+                usize::from(RenewalFilter::IssuerUnavailable.includes(certificate));
+            counts.expired += usize::from(RenewalFilter::Expired.includes(certificate));
+        }
+        counts
     }
 }
 
@@ -269,7 +335,17 @@ pub fn CertView() -> impl IntoView {
     let certificates = RwSignal::new(None::<CertList>);
     let read = RwSignal::new(ReadState::Idle);
     let query = RwSignal::new(String::new());
+    let renewal_filter = RwSignal::new(RenewalFilter::All);
     let requested = RwSignal::new(1_usize);
+    let counts = Memo::new(move |_| {
+        certificates.with(|snapshot| {
+            snapshot
+                .as_ref()
+                .map_or_else(RenewalCounts::default, |list| {
+                    RenewalCounts::from_certificates(&list.certs)
+                })
+        })
+    });
     let refresh = move || {
         read_snapshot(
             certificates,
@@ -297,13 +373,30 @@ pub fn CertView() -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested.set(1);
                         }/>
+                    <label for="cert-renewal-filter">"续签状态"</label>
+                    <select id="cert-renewal-filter"
+                        disabled=move || certificates.with(Option::is_none)
+                        on:change=move |event| {
+                            let key = event_target::<web_sys::HtmlSelectElement>(&event).value();
+                            batch(|| {
+                                renewal_filter.set(RenewalFilter::from_key(&key));
+                                requested.set(1);
+                            });
+                        }>
+                        <option value="">{move || format!("全部证书（{}）", counts.get().all)}</option>
+                        <option value="due">{move || format!("需续签（{}）", counts.get().due)}</option>
+                        <option value="issuer-unavailable">{move || format!(
+                            "需续签且签发不可用（{}）", counts.get().issuer_unavailable
+                        )}</option>
+                        <option value="expired">{move || format!("已过期（{}）", counts.get().expired)}</option>
+                    </select>
                 </div>
                 {move || snapshot_status(read.get(), certificates.with(Option::is_some), "正在读取证书条目…")}
                 {move || certificates.with(|snapshot| snapshot.as_ref().map(|list| {
                     if list.certs.is_empty() {
                         status("暂无证书条目。").into_any()
                     } else {
-                        certificate_table(&list.certs, &query.get(), requested)
+                        certificate_table(&list.certs, &query.get(), renewal_filter.get(), requested)
                     }
                 }))}
             </section>
@@ -355,11 +448,13 @@ fn renewal_details(policy: &RenewalPolicy) -> impl IntoView + use<> {
 fn certificate_table(
     certificates: &[Certificate],
     query: &str,
+    renewal: RenewalFilter,
     requested: RwSignal<usize>,
 ) -> AnyView {
-    let matching = filter_sorted(certificates, query, Certificate::search_fields, |_, _| {
+    let mut matching = filter_sorted(certificates, query, Certificate::search_fields, |_, _| {
         Ordering::Equal
     });
+    matching.retain(|certificate| renewal.includes(certificate));
     if matching.is_empty() {
         return status("没有匹配的证书。").into_any();
     }
@@ -448,6 +543,51 @@ mod tests {
         assert!(!policy.enable);
         assert_eq!(policy.renew_before_days, 11);
         assert_eq!(policy.short_lived_renew_hours, 80);
+    }
+
+    #[test]
+    fn renewal_filters_distinguish_due_certificates_without_inventing_issuer_state() {
+        let list: CertList = serde_json::from_str(
+            r#"{"certs":[
+                {"key":"disabled","remark":"","source":"acme","enable":false,"domains":[],
+                 "notAfter":"","daysRemaining":null,"needsRenewal":true,
+                 "acmeRenewal":{"automaticEnabled":false,"issuerAvailable":false,"reason":"notIssued"}},
+                {"key":"unavailable","remark":"","source":"acme","enable":true,"domains":[],
+                 "notAfter":"1800000000","daysRemaining":0,"needsRenewal":true,
+                 "acmeRenewal":{"automaticEnabled":true,"issuerAvailable":false,"reason":"expiresSoon"}},
+                {"key":"legacy","remark":"","source":"acme","enable":true,"domains":[],
+                 "notAfter":"","daysRemaining":null,"needsRenewal":true},
+                {"key":"ready","remark":"","source":"acme","enable":true,"domains":[],
+                 "notAfter":"1800000000","daysRemaining":100,"needsRenewal":false,
+                 "acmeRenewal":{"automaticEnabled":true,"issuerAvailable":false,"reason":null}},
+                {"key":"expired","remark":"","source":"upload","enable":true,"domains":[],
+                 "notAfter":"1700000000","daysRemaining":null,"needsRenewal":false},
+                {"key":"missing","remark":"","source":"file","enable":true,"domains":[],
+                 "notAfter":"","daysRemaining":null,"needsRenewal":false},
+                {"key":"unknown-issuer","remark":"","source":"acme","enable":true,"domains":[],
+                 "notAfter":"","daysRemaining":null,"needsRenewal":true,
+                 "acmeRenewal":{"automaticEnabled":true,"reason":"notIssued"}}
+            ]}"#,
+        )
+        .unwrap();
+        let counts = RenewalCounts::from_certificates(&list.certs);
+        assert_eq!(
+            (
+                counts.all,
+                counts.due,
+                counts.issuer_unavailable,
+                counts.expired
+            ),
+            (7, 4, 1, 1)
+        );
+        let unavailable = RenewalFilter::from_key("issuer-unavailable");
+        assert!(!unavailable.includes(&list.certs[0]));
+        assert!(unavailable.includes(&list.certs[1]));
+        assert!(!unavailable.includes(&list.certs[2]));
+        assert!(!unavailable.includes(&list.certs[3]));
+        assert!(!unavailable.includes(&list.certs[6]));
+        assert!(RenewalFilter::Expired.includes(&list.certs[4]));
+        assert!(!RenewalFilter::Expired.includes(&list.certs[5]));
     }
 
     #[test]
