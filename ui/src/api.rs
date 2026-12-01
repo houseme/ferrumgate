@@ -134,6 +134,18 @@ pub(crate) async fn get<T: DeserializeOwned>(path: &str) -> Result<T, Error> {
     json(&checked("GET", path, None, None).await?).await
 }
 
+pub(crate) async fn get_with_header<T: DeserializeOwned>(
+    path: &str,
+    name: &str,
+) -> Result<(T, Option<String>), Error> {
+    let response = checked("GET", path, None, None).await?;
+    let value = response
+        .headers()
+        .get(name)
+        .map_err(|_| Error::BadResponse)?;
+    Ok((json(&response).await?, value))
+}
+
 pub(crate) async fn post_if_match<T: DeserializeOwned>(path: &str, id: &str) -> Result<T, Error> {
     json(&checked("POST", path, None, Some(id)).await?).await
 }

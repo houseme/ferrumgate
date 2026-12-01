@@ -12,6 +12,7 @@ const DISPLAY_DOMAINS: usize = 6;
 const PANELS_PATH: &str = "api/webservice/panels";
 const MAX_PANELS: usize = 50;
 const MAX_PANEL_LINKS: usize = 500;
+const PANEL_LINK_REVISION: &str = "x-ferrumgate-panel-links-revision";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -71,12 +72,20 @@ struct PanelAppearance {
 #[derive(Deserialize)]
 struct PanelLinkList {
     links: Vec<PanelLink>,
+    #[serde(skip)]
+    revision: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 struct PanelLink {
     name: String,
     url: String,
+}
+
+#[derive(Serialize)]
+struct PanelLinksUpdate {
+    links: Vec<PanelLink>,
+    revision: String,
 }
 
 impl PanelLinkList {
@@ -92,6 +101,27 @@ impl PanelLinkList {
             return Err(Error::BadResponse);
         }
         Ok(self)
+    }
+
+    fn update(
+        &self,
+        position: usize,
+        revision: &str,
+        replacement: PanelLink,
+    ) -> Option<PanelLinksUpdate> {
+        if !valid_panel_link_revision(revision) || self.revision.as_deref() != Some(revision) {
+            return None;
+        }
+        let index = position.checked_sub(1)?;
+        if self.links.get(index)? == &replacement {
+            return None;
+        }
+        let mut links = self.links.clone();
+        links[index] = replacement;
+        Some(PanelLinksUpdate {
+            links,
+            revision: revision.to_owned(),
+        })
     }
 }
 
@@ -326,7 +356,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                     <tbody>{rendered}</tbody>
                                 </table>
                             </div>
-                            {page_controls("监听器分页", page.number, page.count, listener_page)}
+                            {page_controls("监听器分页", page.number, page.count, move |next| listener_page.set(next))}
                         }.into_any()
                     }
                 })}
@@ -522,7 +552,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                             <tbody>{rendered}</tbody>
                         </table>
                     </div>
-                    {page_controls("导航面板分页", page.number, page.count, page_number)}
+                    {page_controls("导航面板分页", page.number, page.count, move |next| page_number.set(next))}
                 }.into_any()
             }))}
             {move || selected.with(|selection| selection.as_ref().map(|(key, name)| {
@@ -638,7 +668,9 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
     let result = RwSignal::new(None::<Load<PanelLinkList>>);
     let page = RwSignal::new(1_usize);
     let query = RwSignal::new(String::new());
-    let load = move |_| {
+    let editing = RwSignal::new(None::<usize>);
+    let notice = RwSignal::new(None::<&'static str>);
+    let request = move |update: Option<PanelLinksUpdate>| {
         if busy.get_untracked() {
             return;
         }
@@ -647,18 +679,39 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
         let requested_query = query.get_untracked();
         batch(|| {
             busy.set(true);
+            editing.set(None);
             result.set(Some(Load::Pending));
+            notice.set(update.is_some().then_some("正在保存普通链接…"));
         });
         spawn_local(async move {
-            let outcome = api::get(&path).await.and_then(PanelLinkList::validate);
-            let response = match outcome {
-                Ok(list) => Load::Ready(list),
-                Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
-                Err(Error::Http(404)) => Load::Failed("面板不存在，或此实例未提供链接查看。"),
-                Err(Error::Http(409)) => {
-                    Load::Failed("面板当前不支持查看普通链接。请刷新面板列表。")
+            let (response, message) = if let Some(update) = update {
+                match api::put::<PanelSummary>(&path, &update).await {
+                    Ok(panel)
+                        if !panel.enable
+                            && panel_path(&panel.key, "/links").as_deref()
+                                == Some(path.as_str()) =>
+                    {
+                        (read_panel_links(&path).await, Some("普通链接已保存。"))
+                    }
+                    Err(Error::Http(412)) => {
+                        (Load::Failed("链接已变更。请刷新普通链接后重新核对。"), None)
+                    }
+                    Err(Error::Http(409)) => (
+                        Load::Failed("面板当前无法编辑，或配置有并发变更。请重新读取面板。"),
+                        None,
+                    ),
+                    Err(Error::Http(400)) => (
+                        Load::Failed("配置未通过校验。请刷新普通链接并核对输入。"),
+                        None,
+                    ),
+                    Err(Error::Http(401)) => {
+                        (Load::Failed("会话已失效。请刷新页面后重新登录。"), None)
+                    }
+                    Err(Error::Http(403)) => (Load::Failed("当前会话无权保存普通链接。"), None),
+                    _ => (Load::Failed("无法确认保存结果。请刷新普通链接。"), None),
                 }
-                Err(error) => Load::Failed(error.notice()),
+            } else {
+                (read_panel_links(&path).await, None)
             };
             batch(|| {
                 if requested > 1
@@ -671,17 +724,21 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                     }
                 }
                 let _ = result.try_set(Some(response));
+                let _ = notice.try_set(message);
                 let _ = busy.try_set(false);
             });
         });
     };
+    let refresh = request.clone();
 
     view! {
         <section aria-labelledby="panel-plain-links-heading">
             <h4 id="panel-plain-links-heading">"普通导航链接"</h4>
-            <button type="button" class="quiet" disabled=move || busy.get() on:click=load>
+            <button type="button" class="quiet" disabled=move || busy.get()
+                on:click=move |_| refresh(None)>
                 {move || if result.with(Option::is_none) { "读取普通链接" } else { "刷新普通链接" }}
             </button>
+            {move || notice.get().map(status)}
             {move || result.with(|result| matches!(result, Some(Load::Ready(list)) if !list.links.is_empty()))
                 .then(|| view! {
                     <div class="configuration-toolbar">
@@ -692,10 +749,30 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                                 batch(|| {
                                     query.set(event_target_value(&event));
                                     page.set(1);
+                                    editing.set(None);
                                 });
                             }/>
                     </div>
                 })}
+            {move || editing.get().and_then(|position| result.with(|state| {
+                let Some(Load::Ready(list)) = state else { return None; };
+                let current = list.links.get(position.checked_sub(1)?)?.clone();
+                let revision = list.revision.clone()?;
+                let request = request.clone();
+                let save = Callback::new(move |replacement| {
+                    if busy.get_untracked() || editing.get_untracked() != Some(position) {
+                        return;
+                    }
+                    let update = result.with_untracked(|state| match state {
+                        Some(Load::Ready(list)) => list.update(position, &revision, replacement),
+                        _ => None,
+                    });
+                    if let Some(update) = update {
+                        request(Some(update));
+                    }
+                });
+                Some(panel_link_editor(position, current, busy, editing, save))
+            }))}
             {move || result.with(|result| match result {
                 None => ().into_any(),
                 Some(Load::Pending) => status("正在读取普通导航链接…").into_any(),
@@ -711,6 +788,7 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                     let first = (window.number - 1) * DEFAULT_PAGE_SIZE + 1;
                     let last = first + window.rows.len() - 1;
                     let total = list.links.len();
+                    let editable = list.revision.is_some();
                     let summary = if query.trim().is_empty() {
                         format!("第 {first} 至 {last} 条，共 {total} 条。")
                     } else {
@@ -721,6 +799,17 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                             <td>{position}</td>
                             <th scope="row">{link.name.clone()}</th>
                             <td><bdi dir="ltr"><code>{link.url.clone()}</code></bdi></td>
+                            {editable.then(|| view! {
+                                <td><button type="button" class="quiet"
+                                    aria-label=format!("编辑第 {position} 条普通链接")
+                                    disabled=move || busy.get()
+                                    on:click=move |_| {
+                                        if !busy.get_untracked() {
+                                            notice.set(None);
+                                            editing.set(Some(position));
+                                        }
+                                    }>"编辑"</button></td>
+                            })}
                         </tr>
                     }).collect_view();
                     view! {
@@ -728,16 +817,165 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                         <div class="configuration-table">
                             <table aria-label="普通导航链接">
                                 <thead><tr><th scope="col">"保存序号"</th>
-                                    <th scope="col">"名称"</th><th scope="col">"地址"</th></tr></thead>
+                                    <th scope="col">"名称"</th><th scope="col">"地址"</th>
+                                    {editable.then(|| view! { <th scope="col">"操作"</th> })}
+                                </tr></thead>
                                 <tbody>{rows}</tbody>
                             </table>
                         </div>
-                        {page_controls("普通导航链接分页", window.number, window.count, page)}
+                        {page_controls("普通导航链接分页", window.number, window.count, move |next| {
+                            batch(|| {
+                                editing.set(None);
+                                page.set(next);
+                            });
+                        })}
                     }.into_any()
                 }
             })}
         </section>
     }
+}
+
+async fn read_panel_links(path: &str) -> Load<PanelLinkList> {
+    let outcome = api::get_with_header::<PanelLinkList>(path, PANEL_LINK_REVISION)
+        .await
+        .and_then(|(mut list, revision)| {
+            list.revision = revision.filter(|value| valid_panel_link_revision(value));
+            list.validate()
+        });
+    match outcome {
+        Ok(list) => Load::Ready(list),
+        Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
+        Err(Error::Http(404)) => Load::Failed("面板不存在，或此实例未提供链接查看。"),
+        Err(Error::Http(409)) => Load::Failed("面板当前不支持查看普通链接。请刷新面板列表。"),
+        Err(error) => Load::Failed(error.notice()),
+    }
+}
+
+fn valid_panel_link_revision(revision: &str) -> bool {
+    revision.len() == 64
+        && revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn proposed_panel_link(
+    current: &PanelLink,
+    name: &str,
+    url: &str,
+) -> Result<PanelLink, &'static str> {
+    let name = name.trim();
+    let url = url.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return Err("名称应为 1 至 64 个字符。");
+    }
+    if url != current.url {
+        let absolute_http = url.split_once("://").is_some_and(|(scheme, tail)| {
+            let authority = tail.split('/').next().unwrap_or_default();
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !authority.is_empty()
+                && !authority.contains(['@', '%'])
+        });
+        if url.len() > 2048
+            || !absolute_http
+            || url.contains(['?', '#', '{', '}', '\\'])
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err("地址应为最多 2048 字节的 HTTP 或 HTTPS 绝对地址，无凭据、查询或片段。");
+        }
+    }
+    if name == current.name && url == current.url {
+        return Err("此链接没有变更。");
+    }
+    Ok(PanelLink {
+        name: name.into(),
+        url: url.into(),
+    })
+}
+
+fn panel_link_editor(
+    position: usize,
+    current: PanelLink,
+    busy: RwSignal<bool>,
+    editing: RwSignal<Option<usize>>,
+    save: Callback<PanelLink>,
+) -> AnyView {
+    let name = RwSignal::new(current.name.clone());
+    let url = RwSignal::new(current.url.clone());
+    let input = NodeRef::<leptos::html::Textarea>::new();
+    input.on_load(|input| {
+        let _ = input.focus();
+    });
+    let pending = RwSignal::new(None::<PanelLink>);
+    let error = RwSignal::new(None::<&'static str>);
+    let locked = move || busy.get() || pending.with(Option::is_some);
+    let original = current.clone();
+    let prepare = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        if busy.get_untracked()
+            || editing.get_untracked() != Some(position)
+            || pending.with_untracked(Option::is_some)
+        {
+            return;
+        }
+        match proposed_panel_link(&original, &name.get_untracked(), &url.get_untracked()) {
+            Ok(next) if next.url == original.url || web_sys::Url::new(&next.url).is_ok() => {
+                pending.set(Some(next));
+                error.set(None);
+            }
+            Ok(_) => error.set(Some("地址格式不正确。")),
+            Err(reason) => error.set(Some(reason)),
+        }
+    };
+    view! {
+        <section aria-labelledby="panel-link-edit-heading">
+            <h4 id="panel-link-edit-heading">{format!("编辑第 {position} 条普通链接")}</h4>
+            <form class="perf-card-body" on:submit=prepare>
+                <label for="panel-link-name">"名称"</label>
+                <textarea id="panel-link-name" rows="2" maxlength="128" node_ref=input
+                    prop:value=move || name.get() readonly=locked required
+                    on:input=move |event| name.set(event_target_value(&event))></textarea>
+                <label for="panel-link-url">"地址"</label>
+                <input id="panel-link-url" type="text" maxlength="2048" dir="ltr"
+                    prop:value=move || url.get() readonly=locked required
+                    on:input=move |event| url.set(event_target_value(&event))/>
+                {move || pending.with(|draft| match draft {
+                    Some(next) => {
+                        let before_name = current.name.clone();
+                        let after_name = next.name.clone();
+                        let before_url = current.url.clone();
+                        let after_url = next.url.clone();
+                        view! {
+                            <p class="help">"确认将这条链接保存到停用面板？"</p>
+                            <dl class="metrics system-details">
+                                <div><dt>"原名称"</dt><dd>{before_name}</dd></div>
+                                <div><dt>"新名称"</dt><dd>{after_name}</dd></div>
+                                <div><dt>"原地址"</dt><dd><bdi dir="ltr"><code>{before_url}</code></bdi></dd></div>
+                                <div><dt>"新地址"</dt><dd><bdi dir="ltr"><code>{after_url}</code></bdi></dd></div>
+                            </dl>
+                            <button type="button" class="quiet" disabled=move || busy.get()
+                                on:click=move |_| pending.set(None)>"返回修改"</button>
+                            <button type="button" disabled=move || busy.get()
+                                on:click=move |_| {
+                                    if !busy.get_untracked()
+                                        && let Some(replacement) = pending.try_update(Option::take).flatten()
+                                    {
+                                        save.run(replacement);
+                                    }
+                                }>"确认保存链接"</button>
+                        }.into_any()
+                    }
+                    None => view! {
+                        <button type="submit" disabled=move || busy.get()>"预览变更"</button>
+                    }.into_any(),
+                })}
+                <button type="button" class="quiet" disabled=move || busy.get()
+                    on:click=move |_| editing.set(None)>"取消编辑链接"</button>
+            </form>
+            {move || error.get().map(status)}
+        </section>
+    }
+    .into_any()
 }
 
 fn matching_panel_links<'a>(links: &'a [PanelLink], query: &str) -> Vec<(usize, &'a PanelLink)> {
@@ -1028,7 +1266,7 @@ fn sites_table(result: &Load<Vec<Site>>, query: &str, requested: RwSignal<usize>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
-        {page_controls("站点分页", page.number, page.count, requested)}
+        {page_controls("站点分页", page.number, page.count, move |next| requested.set(next))}
     }
     .into_any()
 }
@@ -1061,7 +1299,7 @@ fn page_controls(
     label: &'static str,
     current: usize,
     count: usize,
-    page: RwSignal<usize>,
+    set_page: impl Fn(usize) + Copy + Send + Sync + 'static,
 ) -> AnyView {
     if count <= 1 {
         return ().into_any();
@@ -1069,10 +1307,10 @@ fn page_controls(
     view! {
         <nav aria-label=label class="list-pagination">
             <button type="button" class="quiet" disabled={current <= 1}
-                on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+                on:click=move |_| set_page(current.saturating_sub(1))>"上一页"</button>
             <span role="status">{format!("第 {current}/{count} 页")}</span>
             <button type="button" class="quiet" disabled={current >= count}
-                on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+                on:click=move |_| set_page(current.saturating_add(1))>"下一页"</button>
         </nav>
     }
     .into_any()
@@ -1155,6 +1393,7 @@ mod tests {
         list.links[0].name = "工".repeat(65);
         assert!(list.validate().is_err());
         let oversized = PanelLinkList {
+            revision: None,
             links: (0..=MAX_PANEL_LINKS)
                 .map(|_| PanelLink {
                     name: "Draft link".into(),
@@ -1163,6 +1402,91 @@ mod tests {
                 .collect(),
         };
         assert!(oversized.validate().is_err());
+    }
+
+    #[test]
+    fn plain_link_edit_requires_exact_revision_and_replaces_only_selected_position() {
+        let revision = "a1".repeat(32);
+        let supplied = serde_json::json!({
+            "revision": revision,
+            "links": [
+                {"name":"First", "url":"https://fixture.invalid/First"},
+                {"name":"Name\nwith break", "url":"https://fixture.invalid/Second"},
+                {"name":"Third", "url":"https://fixture.invalid/Third"}
+            ]
+        });
+        let mut list: PanelLinkList = serde_json::from_value(supplied.clone()).unwrap();
+        let current = &list.links[1];
+        let proposed =
+            proposed_panel_link(current, &current.name, " https://fixture.invalid/new ").unwrap();
+        assert!(list.update(2, &revision, proposed.clone()).is_none());
+        list.revision = Some(revision.clone());
+        assert!(list.update(2, &"b1".repeat(32), proposed.clone()).is_none());
+        assert!(list.update(0, &revision, proposed.clone()).is_none());
+        assert!(list.update(4, &revision, proposed.clone()).is_none());
+        assert!(list.update(2, &revision, list.links[1].clone()).is_none());
+        let update = list
+            .update(2, &revision, proposed)
+            .expect("one link replaced");
+        let mut expected = supplied;
+        expected["links"][1]["url"] = serde_json::json!("https://fixture.invalid/new");
+        assert_eq!(serde_json::to_value(update).unwrap(), expected);
+        assert_eq!(list.links[1].url, "https://fixture.invalid/Second");
+
+        list.revision = Some("A".repeat(64));
+        assert!(!valid_panel_link_revision(&"a".repeat(63)));
+        assert!(!valid_panel_link_revision(&"g".repeat(64)));
+        assert!(
+            list.update(2, &"A".repeat(64), list.links[0].clone())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn plain_link_preview_bounds_text_and_rejects_credential_like_addresses() {
+        let current = PanelLink {
+            name: "Original".into(),
+            url: "https://fixture.invalid/saved".into(),
+        };
+        assert!(proposed_panel_link(&current, "Original", &current.url).is_err());
+        assert!(proposed_panel_link(&current, " ", &current.url).is_err());
+        assert!(proposed_panel_link(&current, &"🌍".repeat(64), &current.url).is_ok());
+        assert!(proposed_panel_link(&current, &"🌍".repeat(65), &current.url).is_err());
+        let prefix = "https://fixture.invalid/";
+        assert!(
+            proposed_panel_link(
+                &current,
+                "New",
+                &format!("{prefix}{}", "x".repeat(2048 - prefix.len()))
+            )
+            .is_ok()
+        );
+        assert!(
+            proposed_panel_link(
+                &current,
+                "New",
+                &format!("{prefix}{}", "x".repeat(2049 - prefix.len()))
+            )
+            .is_err()
+        );
+        for unsafe_url in [
+            "../path",
+            "//fixture.invalid/absolute",
+            "https://user:password@fixture.invalid/",
+            "https://%65xample.invalid/",
+            "https://fixture.invalid/?",
+            "https://fixture.invalid/path?token=fixture",
+            "https://fixture.invalid/#section",
+            "https://fixture.invalid/{placeholder}",
+            "https://fixture.invalid/path\\folder",
+            "https://fixture.invalid/path with spaces",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                proposed_panel_link(&current, "New", unsafe_url).is_err(),
+                "{unsafe_url}"
+            );
+        }
     }
 
     #[test]
