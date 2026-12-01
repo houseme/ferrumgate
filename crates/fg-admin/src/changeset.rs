@@ -308,7 +308,13 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
-    if change.method == "PUT" && change.path == "/api/portforward/rules-enable" {
+    if change.path == "/api/portforward/rules-enable" {
+        if change.method != "PUT" {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "batch listener preflight requires PUT",
+            ));
+        }
         let check = state.portforward_batch_check.ok_or(CHECK_UNAVAILABLE)?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
             check(&state.confirm.store, &change.body)
