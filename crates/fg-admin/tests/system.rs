@@ -1120,9 +1120,13 @@ async fn access_path_preflight_uses_trusted_request_provenance() -> Result<()> {
 
 #[tokio::test]
 async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Result<()> {
-    use std::time::{Duration, SystemTime};
+    use std::{
+        sync::atomic::{AtomicU8, Ordering},
+        time::{Duration, SystemTime},
+    };
 
-    const CHECK: &str = "/api/system/access-path/check";
+    const PATH_CHECK: &str = "/api/system/access-path/check";
+    const CHECK: &str = "/api/system/changeset/check";
     const DISCARD: &str = "/api/system/changeset/discard";
     let dir = tempfile::tempdir()?;
     let store = fg_config::ConfigStore::open(dir.path())?;
@@ -1130,6 +1134,8 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
     let registry = Registry::new(&["webservice"]);
     let enabled = registry.resolve_enabled(&[], false);
     let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let principal = Arc::new(AtomicU8::new(0));
+    let request_principal = principal.clone();
     let admin = SystemRoutes {
         config_dir: dir.path().to_owned(),
         modules: Arc::new((registry, enabled)),
@@ -1145,8 +1151,15 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         signing_key: std::sync::Arc::new(vec![0u8; 32]),
         accounts: Arc::new(accounts),
     }
-    .register(ApiRouter::new(|_| {
-        Some(Principal::Session { read_only: false })
+    .register(ApiRouter::new(move |_| {
+        match request_principal.load(Ordering::Relaxed) {
+            0 => Some(Principal::Session { read_only: false }),
+            1 => Some(Principal::Session { read_only: true }),
+            2 => Some(Principal::Token {
+                scopes: vec!["*".into()],
+            }),
+            _ => None,
+        }
     }))
     .finish();
     // The changeset endpoints are session-only; this test pins their
@@ -1156,9 +1169,24 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         "!denied"
     );
     assert_eq!(
+        admin.document()["paths"][PATH_CHECK]["post"]["x-required-scope"],
+        "!denied"
+    );
+    assert_eq!(
         admin.document()["paths"][CHECK]["post"]["x-required-scope"],
         "!denied"
     );
+    let empty_check = (StatusCode::OK, serde_json::json!([]));
+    assert_eq!(post_json(&admin, CHECK, "").await?, empty_check);
+    for (mode, status) in [
+        (1, StatusCode::FORBIDDEN),
+        (2, StatusCode::FORBIDDEN),
+        (3, StatusCode::UNAUTHORIZED),
+    ] {
+        principal.store(mode, Ordering::Relaxed);
+        assert_eq!(post_json(&admin, CHECK, "").await?.0, status);
+    }
+    principal.store(0, Ordering::Relaxed);
 
     let on_hold = std::net::TcpListener::bind("127.0.0.1:0")?;
     let address = on_hold.local_addr()?;
@@ -1167,7 +1195,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         "path": "/api/system/settings",
         "body": {"listen": format!(" :{} ", address.port())},
     });
-    let (status, body) = post_json(&admin, CHECK, &serde_json::to_string(&probe)?).await?;
+    let (status, body) = post_json(&admin, PATH_CHECK, &serde_json::to_string(&probe)?).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body[0]["kind"], "adminListen");
     assert_eq!(body[0]["addr"], address.to_string());
@@ -1175,7 +1203,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
     assert_eq!(body[1]["addr"], address.to_string());
 
     probe["body"]["listen"] = serde_json::json!(" \t ");
-    let (status, body) = post_json(&admin, CHECK, &serde_json::to_string(&probe)?).await?;
+    let (status, body) = post_json(&admin, PATH_CHECK, &serde_json::to_string(&probe)?).await?;
     assert_eq!(status, StatusCode::OK);
     let default = fg_core::settings::management_bind_address(fg_core::settings::DEFAULT_LISTEN)?;
     // Availability may depend on the host; both results must name the default.
@@ -1183,7 +1211,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
     assert_eq!(body[0]["addr"], default.to_string());
 
     probe["body"]["listen"] = serde_json::json!("fixture-private-candidate");
-    let (status, body) = post_json(&admin, CHECK, &serde_json::to_string(&probe)?).await?;
+    let (status, body) = post_json(&admin, PATH_CHECK, &serde_json::to_string(&probe)?).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body,
@@ -1194,7 +1222,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
     );
 
     probe["method"] = serde_json::json!("GET");
-    let (status, body) = post_json(&admin, CHECK, &serde_json::to_string(&probe)?).await?;
+    let (status, body) = post_json(&admin, PATH_CHECK, &serde_json::to_string(&probe)?).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         body["error"],
@@ -1212,16 +1240,32 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
     );
     let guarded = std::fs::read(&state_path)?;
     hold.begin();
+    assert_eq!(post_json(&admin, CHECK, "").await?, empty_check);
     assert!(hold.defer_action(
         "webservice",
         "site",
         Box::new(|| panic!("discarded action"))
     ));
+    let queued = hold.snapshot();
+    assert_eq!(
+        post_json(&admin, CHECK, "").await?,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({"error": "batch listener preflight unavailable"}),
+        )
+    );
+    assert_eq!(hold.snapshot(), queued);
+    assert_eq!(std::fs::read(&state_path)?, guarded);
+    assert_eq!(
+        store.load_raw("ferrumgate")?.as_deref(),
+        Some(settings.as_slice())
+    );
     let (status, body) = post_json(&admin, DISCARD, "").await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, serde_json::json!({"active": false, "pending": []}));
     assert!(!hold.is_active());
     assert!(hold.pending().is_empty());
+    assert_eq!(post_json(&admin, CHECK, "").await?, empty_check);
     assert_eq!(std::fs::read(&state_path)?, guarded);
     assert_eq!(
         store.load_raw("ferrumgate")?.as_deref(),

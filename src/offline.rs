@@ -53,23 +53,34 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
         list_candidates(&candidates(&store)?);
         return Ok(0);
     }
-    let Some(candidate) = select(&store, pending, last, config, version)? else {
+    if pending {
+        let generation = store
+            .pending_generation()?
+            .context("没有可回滚的待确认变更")?;
+        if !yes && !confirm("回滚待确认变更")? {
+            println!("已取消");
+            return Ok(0);
+        }
+        ensure!(
+            store.schedule_guarded_rollback(&generation)?,
+            "待确认变更已改变或不支持命令行登记回滚"
+        );
+        println!("已安排在下次启动时回滚待确认变更");
+        return Ok(0);
+    }
+    let Some(candidate) = select(&store, last, config, version)? else {
         return Ok(0);
     };
-    let name = if candidate.request.pending {
-        "待确认变更".to_owned()
-    } else {
-        format!(
-            "配置 {} 到 {}",
-            candidate.name,
-            candidate
-                .request
-                .version
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_default()
-        )
-    };
+    let name = format!(
+        "配置 {} 到 {}",
+        candidate.name,
+        candidate
+            .request
+            .version
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    );
     if !yes && !confirm(&format!("回滚 {name}"))? {
         println!("已取消");
         return Ok(0);
@@ -174,23 +185,10 @@ fn list_candidates(candidates: &[Candidate]) {
 
 fn select(
     store: &ConfigStore,
-    pending: bool,
     last: bool,
     config: Option<String>,
     version: Option<String>,
 ) -> Result<Option<Candidate>> {
-    if pending {
-        return Ok(Some(Candidate {
-            request: RollbackRequest {
-                config: String::new(),
-                version: None,
-                last: false,
-                pending: true,
-                created_at: time::OffsetDateTime::now_utc(),
-            },
-            name: String::new(),
-        }));
-    }
     if last {
         // Version ids are timestamp strings, so lexicographic order is time
         // order across configurations as well.

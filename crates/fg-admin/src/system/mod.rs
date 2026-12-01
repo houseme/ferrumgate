@@ -91,7 +91,6 @@ impl SystemRoutes {
             router,
             Arc::new(crate::changeset::ChangesetState {
                 hold: self.hold,
-                store: onboarding_store.clone(),
                 confirm,
                 admin_listen: self.admin_listen,
                 settings: source.settings.clone(),

@@ -28,12 +28,15 @@ pub const APPLY_DELAY: Duration = Duration::from_millis(300);
 
 const CHANGESET_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "batch change in progress");
+const CHECK_UNAVAILABLE: ApiError = ApiError::new(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "batch listener preflight unavailable",
+);
 const PATH_CHECK_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
 
 pub struct ChangesetState {
     pub hold: Arc<ApplyHold>,
-    pub store: Arc<fg_config::ConfigStore>,
     pub confirm: ConfirmState,
     /// The management listener this process started with.
     pub admin_listen: SocketAddr,
@@ -103,7 +106,7 @@ impl From<&PathRisk> for RiskView {
 
 pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter {
     let begin = state.clone();
-    let check = state.clone();
+    let check = state.hold.clone();
     let apply = state.clone();
     let discard = state.clone();
     let path_view = state.clone();
@@ -111,6 +114,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
     let path_checks = Arc::new(Semaphore::new(1));
     let operations = Arc::new(Semaphore::new(1));
     let begin_gate = operations.clone();
+    let check_gate = operations.clone();
     let apply_gate = operations.clone();
     router
         .modeled_route(
@@ -131,18 +135,15 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
         .modeled_route(
             Method::POST,
             "/api/system/changeset/check",
-            "Test that every enabled listener in the hold can still bind",
+            "Report whether the held listener batch can be verified",
             RouteModels::default().response::<Vec<String>>(),
-            move || {
-                let state = check.clone();
-                async move {
-                    let failures = tokio::task::spawn_blocking({
-                        let store = state.store.clone();
-                        move || check_listeners(&store)
-                    })
-                    .await
-                    .map_err(|_| ApiError::internal())?;
-                    Ok::<_, ApiError>(Json(failures))
+            move || async move {
+                let _operation = check_gate.try_acquire().map_err(|_| CHANGESET_BUSY)?;
+                if check.pending_count() == 0 {
+                    Ok(Json(Vec::<String>::new()))
+                } else {
+                    // The hold has actions but no associated listener snapshot.
+                    Err(CHECK_UNAVAILABLE)
                 }
             },
         )
@@ -255,16 +256,6 @@ fn confirm_timeout(settings: &fg_core::settings::Settings) -> Duration {
     } else {
         Duration::from_secs(seconds as u64)
     }
-}
-
-/// Binds every enabled listener address the hold knows about; failures are
-/// reported as "address: reason" strings.
-fn check_listeners(store: &fg_config::ConfigStore) -> Vec<String> {
-    let _ = store;
-    // TODO(WP-34/35/21): the modules register listener addresses with the
-    // hold once their defer_action integration lands; until then there is
-    // nothing to test, so every check passes vacuously.
-    Vec::new()
 }
 
 #[derive(serde::Deserialize, JsonSchema)]

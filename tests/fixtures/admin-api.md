@@ -113,7 +113,7 @@
 | GET | `/api/system/confirm/connect` | Confirm the pending change over a fresh management TCP connection | !denied |
 | GET | `/api/system/confirm/connect-versioned` | Confirm the exact offered change over a fresh management TCP connection | !denied |
 | POST | `/api/system/changeset/begin` | Start a batch change; saves take effect only on apply | !denied |
-| POST | `/api/system/changeset/check` | Test that every enabled listener in the hold can still bind | !denied |
+| POST | `/api/system/changeset/check` | Report whether the held listener batch can be verified | !denied |
 | POST | `/api/system/changeset/apply` | Apply every held change in save order | !denied |
 | POST | `/api/system/changeset/discard` | Discard the batch and drop every held action | !denied |
 | GET | `/api/system/access-path` | Get the current access path and held items | !denied |

@@ -408,6 +408,45 @@ impl ConfigStore {
             .context("read pending confirmation generation")
     }
 
+    /// Schedules the observed independent guarded save for startup recovery.
+    /// The CLI and a running service may use different store instances, so
+    /// this only publishes intent. Recovery rechecks the candidate bytes.
+    pub fn schedule_guarded_rollback(&self, expected: &PendingGeneration) -> Result<bool> {
+        let dir = self.dir();
+        if expected.directory != dir {
+            return Ok(false);
+        }
+        let Some(_transaction) = lock_state(dir, false)? else {
+            return Ok(false);
+        };
+        let Some(mut file) = open_state(dir)? else {
+            return Ok(false);
+        };
+        if file.metadata()?.len() != expected.bytes.len() as u64
+            || !same_contents(&mut file, &expected.bytes)?
+        {
+            return Ok(false);
+        }
+        let mut stored = parse_pending(&expected.bytes)?;
+        let Some(candidate) = stored.guarded_settings.as_deref() else {
+            return Ok(false);
+        };
+        if stored.pending.hold || !valid_guarded_id(&stored.pending.id) {
+            return Ok(false);
+        }
+        let _settings = self.lock.lock().expect("config store lock poisoned");
+        if !matches_settings(dir, Some(candidate.as_bytes()))? {
+            return Ok(false);
+        }
+        if !stored.pending.rollback {
+            stored.pending.rollback = true;
+            publish_state_locked(dir, &stored, Some(file))
+                .context("publish guarded rollback request")?;
+        }
+        sync_directory(dir).context("sync guarded rollback request")?;
+        Ok(true)
+    }
+
     /// Captures offer metadata and the exact generation from the same read.
     pub fn pending_confirmation_offer(
         &self,
@@ -509,7 +548,7 @@ impl ConfigStore {
         } else {
             stored.pending.rollback = true;
             Some(
-                publish_state_locked(dir, &stored)
+                publish_state_locked(dir, &stored, None)
                     .context("publish expired guarded settings rollback")?,
             )
         };
@@ -852,19 +891,43 @@ pub fn write_state(dir: &Path, state: &PendingConfirm) -> Result<()> {
 }
 
 fn write_state_locked(dir: &Path, state: &impl Serialize) -> Result<()> {
-    publish_state_locked(dir, state)?;
+    publish_state_locked(dir, state, None)?;
     sync_directory(dir)?;
     Ok(())
 }
 
-fn publish_state_locked(dir: &Path, state: &impl Serialize) -> Result<Vec<u8>> {
+fn publish_state_locked(
+    dir: &Path,
+    state: &impl Serialize,
+    preserve_owner: Option<File>,
+) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec_pretty(state)?;
     let path = dir.join(STATE_FILE);
     anyhow::ensure!(
         bytes.len() <= MAX_BYTES,
         "pending state exceeds the size limit"
     );
-    let temp = stage(dir, "pending-confirm", |file| file.write_all(&bytes))?;
+    let temp = stage(dir, "pending-confirm", |file| {
+        file.write_all(&bytes)?;
+        #[cfg(unix)]
+        if let Some(previous) = &preserve_owner {
+            use rustix::{
+                fs::{fchown, fstat},
+                process::{Gid, Uid},
+            };
+            let previous = fstat(previous)?;
+            let staged = fstat(&*file)?;
+            if (previous.st_uid, previous.st_gid) != (staged.st_uid, staged.st_gid) {
+                fchown(
+                    file,
+                    Some(Uid::from_raw(previous.st_uid)),
+                    Some(Gid::from_raw(previous.st_gid)),
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+    drop(preserve_owner);
     temp.persist(path).context("publish pending state")?;
     Ok(bytes)
 }
@@ -1213,6 +1276,43 @@ mod tests {
 
     fn files() -> BTreeMap<String, Option<String>> {
         BTreeMap::from([("ddns".to_owned(), Some("{\"previous\":true}\n".to_owned()))])
+    }
+
+    #[test]
+    fn scheduled_guarded_rollback_checks_the_exact_state_and_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let original = b"{\"language\":\"en\"}\n";
+        let first = b"{\"language\":\"zh\"}\n";
+        let newer = b"{\"language\":\"de\"}\n";
+        store.write_raw(SETTINGS, original)?;
+        store
+            .save_settings_wait_restart(Some(original), first, DEFAULT_TIMEOUT)?
+            .context("register first candidate")?;
+        let selected = store.pending_generation()?.context("first generation")?;
+
+        store.write_raw(SETTINGS, newer)?;
+        assert!(!store.schedule_guarded_rollback(&selected)?);
+        assert_eq!(fs::read(dir.path().join(STATE_FILE))?, selected.bytes);
+
+        store
+            .save_settings_wait_restart(Some(newer), first, DEFAULT_TIMEOUT)?
+            .context("register the same candidate against the newer original")?;
+        let current = store.pending_generation()?.context("new generation")?;
+        assert!(!store.schedule_guarded_rollback(&selected)?);
+        assert_eq!(fs::read(dir.path().join(STATE_FILE))?, current.bytes);
+
+        assert!(store.schedule_guarded_rollback(&current)?);
+        let latched = store.pending_generation()?.context("latched generation")?;
+        assert!(store.schedule_guarded_rollback(&latched)?);
+        assert_eq!(fs::read(dir.path().join(STATE_FILE))?, latched.bytes);
+        assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(first.as_slice()));
+        assert_eq!(
+            recover(dir.path(), SystemTime::now())?.rolled_back,
+            [SETTINGS]
+        );
+        assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
+        Ok(())
     }
 
     #[test]

@@ -12,6 +12,7 @@ const MAX_ACCOUNTS: usize = 20;
 const MAX_USERNAME_BYTES: usize = 64;
 const MIN_PASSWORD_CHARS: usize = 10;
 const MAX_PASSWORD_BYTES: usize = 72;
+const PASSWORD_NOTICE: &str = "密码至少需 10 个字符，最多 72 个 UTF-8 字节，且不能包含控制字符。";
 
 #[derive(Deserialize)]
 struct Account {
@@ -32,10 +33,56 @@ struct CreatedAccount {
     role: Role,
 }
 
+#[derive(Serialize)]
+struct ResetPassword<'a> {
+    password: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResetResult {
+    ok: bool,
+}
+
 fn valid_username(username: &str) -> bool {
     username.len() <= MAX_USERNAME_BYTES
         && !username.trim().is_empty()
         && !username.chars().any(char::is_control)
+}
+
+fn valid_password(password: &str) -> bool {
+    password.len() <= MAX_PASSWORD_BYTES
+        && password.chars().count() >= MIN_PASSWORD_CHARS
+        && !password.chars().any(char::is_control)
+}
+
+fn resettable_name(names: &[String], username: &str) -> bool {
+    valid_username(username)
+        && !matches!(username, "." | "..")
+        && !username.contains(['/', '\\', '%'])
+        && names
+            .iter()
+            .filter(|name| name.as_str() == username)
+            .count()
+            == 1
+}
+
+fn reset_path(names: &[String], username: &str) -> Option<String> {
+    if !resettable_name(names, username) {
+        return None;
+    }
+    let mut path = format!("{ACCOUNTS_PATH}/");
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in username.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            path.push(char::from(byte));
+        } else {
+            path.push('%');
+            path.push(char::from(HEX[usize::from(byte >> 4)]));
+            path.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    Some(path)
 }
 
 fn display_names(accounts: Vec<Account>) -> Vec<String> {
@@ -74,11 +121,26 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
     let account_list = accounts.value();
     let requested = RwSignal::new(false);
     let create_open = RwSignal::new(false);
+    let reset_for = RwSignal::new(None::<String>);
     let submitting = RwSignal::new(false);
     let notice = RwSignal::new(None::<&'static str>);
     let username_input = NodeRef::<html::Input>::new();
     let password_input = NodeRef::<html::Input>::new();
+    let reset_password = NodeRef::<html::Input>::new();
+    let reset_confirmation = NodeRef::<html::Input>::new();
     let busy = move || submitting.get() || accounts.pending().get();
+    let disable_reset =
+        Memo::new(move |_| busy() || create_open.get() || reset_for.with(Option::is_some));
+    let select_reset = Callback::new(move |username: String| {
+        if !disable_reset.get_untracked()
+            && account_list.with_untracked(
+                |result| matches!(result, Some(Ok(names)) if resettable_name(names, &username)),
+            )
+        {
+            notice.set(None);
+            reset_for.set(Some(username));
+        }
+    });
 
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
@@ -97,13 +159,8 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
             notice.set(Some("请输入有效用户名，最多 64 个 UTF-8 字节。"));
             return;
         }
-        if password.len() > MAX_PASSWORD_BYTES
-            || password.chars().count() < MIN_PASSWORD_CHARS
-            || password.chars().any(char::is_control)
-        {
-            notice.set(Some(
-                "密码至少需 10 个字符，最多 72 个 UTF-8 字节，且不能包含控制字符。",
-            ));
+        if !valid_password(&password) {
+            notice.set(Some(PASSWORD_NOTICE));
             return;
         }
         let username = username.to_owned();
@@ -141,14 +198,83 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
         });
     };
 
+    let submit_reset = Callback::new(move |username: String| {
+        if submitting.get_untracked()
+            || accounts.pending().get_untracked()
+            || reset_for.try_with_untracked(|target| target.as_deref() == Some(username.as_str()))
+                != Some(true)
+        {
+            return;
+        }
+        let password = take_secret(reset_password).unwrap_or_default();
+        let confirmation = take_secret(reset_confirmation).unwrap_or_default();
+        if !valid_password(&password) {
+            notice.set(Some(PASSWORD_NOTICE));
+            return;
+        }
+        if password != confirmation {
+            notice.set(Some("两次输入的新密码不一致。"));
+            return;
+        }
+        drop(confirmation);
+        let path = account_list.with_untracked(|result| match result {
+            Some(Ok(names)) => reset_path(names, &username),
+            _ => None,
+        });
+        let Some(path) = path else {
+            reset_for.set(None);
+            notice.set(Some("无法确认重置目标，请刷新只读账号清单。"));
+            return;
+        };
+        submitting.set(true);
+        notice.set(None);
+        spawn_local(async move {
+            let result = api::put::<ResetResult>(
+                &path,
+                &ResetPassword {
+                    password: &password,
+                },
+            )
+            .await;
+            drop(password);
+            let message = match result {
+                Ok(ResetResult { ok: true }) => {
+                    let _ = reset_for.try_set(None);
+                    "只读账号密码已重置。该账号的现有会话已失效。"
+                }
+                Err(Error::Http(400)) => "无法重置密码。请检查新密码强度。",
+                Err(Error::Http(401)) => {
+                    let _ = account_list.try_set(None);
+                    let _ = reset_for.try_set(None);
+                    "会话已失效，请重新登录。"
+                }
+                Err(Error::Http(403)) => "当前会话或管理入口不允许重置只读账号密码。",
+                Err(Error::Http(404)) => {
+                    let _ = account_list.try_set(None);
+                    let _ = reset_for.try_set(None);
+                    "该只读账号已不存在，请刷新清单。"
+                }
+                Err(Error::Http(429)) => "请求过于频繁，请稍后再试。",
+                _ => {
+                    let _ = reset_for.try_set(None);
+                    "无法确认密码重置结果，请让该账号重新登录核对。"
+                }
+            };
+            let _ = notice.try_set(Some(message));
+            let _ = submitting.try_set(false);
+        });
+    });
+
     view! {
         <section id="readonly-accounts-panel" class="module-panel configuration-panel"
             aria-labelledby="readonly-accounts-heading" aria-busy=move || busy().to_string()>
             <div class="overview-heading">
                 <h2 id="readonly-accounts-heading">"只读账号"</h2>
-                <button type="button" class="quiet" disabled=busy
+                <button type="button" class="quiet" disabled=move || busy() || reset_for.with(Option::is_some)
                     on:click=move |_| {
-                        if !submitting.get_untracked() && !accounts.pending().get_untracked() {
+                        if !submitting.get_untracked() && !accounts.pending().get_untracked()
+                            && reset_for.with_untracked(Option::is_none)
+                        {
                             notice.set(None);
                             requested.set(true);
                             accounts.dispatch(());
@@ -180,8 +306,9 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
             } else {
                 view! {
                     <div class="list-toolbar">
-                        <button type="button" class="quiet" disabled=busy on:click=move |_| {
-                            if !submitting.get_untracked() && !accounts.pending().get_untracked() {
+                        <button type="button" class="quiet" disabled=move || disable_reset.get()
+                            on:click=move |_| {
+                            if !disable_reset.get_untracked() {
                                 notice.set(None);
                                 create_open.set(true);
                             }
@@ -204,23 +331,73 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
                     Some(Ok(names)) if names.is_empty() => view! {
                         <p class="list-empty" role="status">"暂无只读账号。"</p>
                     }.into_any(),
-                    Some(Ok(names)) => account_names(names).into_any(),
+                    Some(Ok(names)) => account_names(names, select_reset, disable_reset).into_any(),
                 })
             }}
+            {move || reset_for.with(|target| target.as_ref().map(|username| {
+                let target = username.clone();
+                let submit_name = target.clone();
+                view! {
+                    <form id="readonly-account-reset" class="perf-card-body configuration-panel"
+                        method="post" autocomplete="off" aria-labelledby="readonly-reset-heading"
+                        on:submit=move |event: leptos::ev::SubmitEvent| {
+                            event.prevent_default();
+                            submit_reset.run(submit_name.clone());
+                        }>
+                        <h3 id="readonly-reset-heading">"重置只读账号密码"</h3>
+                        <dl class="metrics">
+                            <div><dt>"目标账号"</dt><dd><pre><bdi id="readonly-reset-target">{target}</bdi></pre></dd></div>
+                        </dl>
+                        <p class="help">"重置后，该账号的现有会话将失效。"</p>
+                        <label for="readonly-reset-password">"新密码"</label>
+                        <input id="readonly-reset-password" type="password" maxlength="72"
+                            autocomplete="off" node_ref=reset_password required disabled=busy/>
+                        <label for="readonly-reset-confirmation">"确认新密码"</label>
+                        <input id="readonly-reset-confirmation" type="password" maxlength="72"
+                            autocomplete="off" node_ref=reset_confirmation required disabled=busy/>
+                        <div class="overview-heading">
+                            <button type="submit" disabled=busy>"确认重置密码"</button>
+                            <button type="button" class="quiet" disabled=move || submitting.get()
+                                on:click=move |_| {
+                                    if !submitting.get_untracked() {
+                                        drop(take_secret(reset_password));
+                                        drop(take_secret(reset_confirmation));
+                                        reset_for.set(None);
+                                        notice.set(None);
+                                    }
+                                }>"取消重置"</button>
+                        </div>
+                    </form>
+                }
+            }))}
         </section>
     }
 }
 
-fn account_names(names: &[String]) -> impl IntoView + use<> {
+fn account_names(
+    names: &[String],
+    select_reset: Callback<String>,
+    disabled: Memo<bool>,
+) -> impl IntoView + use<> {
     let rows = names
         .iter()
-        .cloned()
-        .map(|name| view! { <tr><td>{name}</td></tr> })
+        .map(|name| {
+            let action = resettable_name(names, name).then(|| {
+                let username = name.clone();
+                let label = format!("重置密码 · {username}");
+                view! {
+                    <button type="button" class="quiet" aria-label=label disabled=move || disabled.get()
+                        on:click=move |_| select_reset.run(username.clone())>"重置密码"</button>
+                }
+            });
+            let name = name.clone();
+            view! { <tr><td><bdi>{name}</bdi></td><td>{action}</td></tr> }
+        })
         .collect_view();
     view! {
         <div class="table-scroll">
             <table aria-label="已配置的只读账号">
-                <thead><tr><th scope="col">"用户名"</th></tr></thead>
+                <thead><tr><th scope="col">"用户名"</th><th scope="col">"操作"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
@@ -295,5 +472,64 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn reset_paths_encode_exact_case_sensitive_unique_names() {
+        let names = [
+            "Viewer",
+            "viewer",
+            "QA 监控?#",
+            " legacy ",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "a%2Fb",
+            "duplicate",
+            "duplicate",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            reset_path(&names, "Viewer").as_deref(),
+            Some("api/account/users/Viewer")
+        );
+        assert_eq!(
+            reset_path(&names, "viewer").as_deref(),
+            Some("api/account/users/viewer")
+        );
+        assert_eq!(
+            reset_path(&names, "QA 监控?#").as_deref(),
+            Some("api/account/users/QA%20%E7%9B%91%E6%8E%A7%3F%23")
+        );
+        assert_eq!(
+            reset_path(&names, " legacy ").as_deref(),
+            Some("api/account/users/%20legacy%20")
+        );
+        for unsafe_or_unlisted in [".", "..", "a/b", "a\\b", "a%2Fb", "duplicate", "VIEWER"] {
+            assert_eq!(reset_path(&names, unsafe_or_unlisted), None);
+        }
+    }
+
+    #[test]
+    fn reset_uses_exact_password_body_and_acknowledgement() {
+        assert_eq!(
+            serde_json::to_value(ResetPassword {
+                password: "fixture-password"
+            })
+            .unwrap(),
+            serde_json::json!({"password":"fixture-password"})
+        );
+        assert!(
+            serde_json::from_str::<ResetResult>(r#"{"ok":true}"#)
+                .unwrap()
+                .ok
+        );
+        assert!(
+            !serde_json::from_str::<ResetResult>(r#"{"ok":false}"#)
+                .unwrap()
+                .ok
+        );
+        assert!(serde_json::from_str::<ResetResult>(r#"{"ok":true,"extra":true}"#).is_err());
     }
 }

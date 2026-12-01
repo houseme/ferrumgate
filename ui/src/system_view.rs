@@ -8,6 +8,7 @@ use crate::diagnostics_view::DiagnosticsView;
 use crate::listen_preview_view::ListenPreviewView;
 use crate::log_sources_view::LogSourcesView;
 use crate::onboarding_view::OnboardingView;
+use crate::passkeys_view::PasskeysView;
 use crate::public_address_view::PublicAddressView;
 use crate::readonly_accounts_view::ReadonlyAccountsView;
 use crate::runtime_settings_view::RuntimeSettingsView;
@@ -17,6 +18,7 @@ use crate::two_factor_view::TwoFactorView;
 use crate::update_state_view::UpdateStateView;
 
 const LOG_LIMIT: usize = 50;
+const MAX_BUILD_LOCALES: usize = 16;
 
 #[derive(Deserialize)]
 struct SelfCheckReport {
@@ -103,12 +105,38 @@ impl SelfCheckResult {
 #[serde(rename_all = "camelCase")]
 struct BuildInfo {
     version: String,
+    #[serde(default)]
     rustc: String,
     os: String,
     arch: String,
     included_modules: Vec<String>,
     absent_modules: Vec<String>,
+    #[serde(default)]
+    languages: LanguageTier,
+    #[serde(default)]
     locales: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum LanguageTier {
+    Full,
+    CjkEn,
+    Zh,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl LanguageTier {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Full => "完整（full）",
+            Self::CjkEn => "简中、繁中与英语（cjk-en）",
+            Self::Zh => "仅简中（zh）",
+            Self::Unknown => "未记录",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -173,10 +201,11 @@ pub fn SystemView(administrator: bool, on_factor_changed: Callback<bool>) -> imp
             <PublicAddressView/>
             <SecurityView/>
             {administrator.then(|| view! { <TwoFactorView on_factor_changed/> })}
+            {administrator.then(|| view! { <PasskeysView/> })}
             {administrator.then(|| view! { <ReadonlyAccountsView/> })}
             <LogSourcesView administrator/>
-            <section class="module-panel">
-                <h2>"构建信息"</h2>
+            <section class="module-panel" aria-labelledby="system-build-heading">
+                <h2 id="system-build-heading">"构建信息"</h2>
                 {move || {
                     info.map(|result| match result {
                         Ok(info) => build_details(info).into_any(),
@@ -276,14 +305,59 @@ fn SelfCheckView() -> impl IntoView {
     }
 }
 
+fn compiler_version(value: &str) -> Option<&str> {
+    let mut words = value.split_ascii_whitespace();
+    let version = match words.next()? {
+        "rustc" => words.next()?,
+        version => version,
+    };
+    let (numbers, channel) = match version.split_once('-') {
+        Some((numbers, channel)) => (numbers, Some(channel)),
+        None => (version, None),
+    };
+    let numeric = |part: &str| {
+        (1..=5).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let mut parts = numbers.split('.');
+    let valid_numbers = (0..3).all(|_| parts.next().is_some_and(numeric)) && parts.next().is_none();
+    let valid_channel = channel.is_none_or(|channel| {
+        let (name, sequence) = match channel.split_once('.') {
+            Some((name, sequence)) => (name, Some(sequence)),
+            None => (channel, None),
+        };
+        matches!(name, "nightly" | "beta" | "dev") && sequence.is_none_or(numeric)
+    });
+    (valid_numbers && valid_channel).then_some(version)
+}
+
+fn build_locales(locales: &[String]) -> String {
+    let mut labels = Vec::new();
+    for locale in locales.iter().take(MAX_BUILD_LOCALES).map(String::as_str) {
+        let mut parts = locale.split('-');
+        let valid = locale.len() <= 35
+            && parts.next().is_some_and(|part| {
+                (2..=8).contains(&part.len()) && part.bytes().all(|byte| byte.is_ascii_alphabetic())
+            })
+            && parts.all(|part| {
+                (1..=8).contains(&part.len())
+                    && part.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        if valid && !labels.contains(&locale) {
+            labels.push(locale);
+        }
+    }
+    if labels.is_empty() {
+        "未记录".into()
+    } else {
+        labels.join("、")
+    }
+}
+
 fn build_details(info: &BuildInfo) -> impl IntoView + use<> {
     let platform = format!("{} / {}", info.os, info.arch);
-    let locales = info.locales.join("、");
-    let compiler = if info.rustc.is_empty() {
-        "未记录".to_owned()
-    } else {
-        info.rustc.clone()
-    };
+    let locales = build_locales(&info.locales);
+    let tier = info.languages.label();
+    let compiler = compiler_version(&info.rustc).unwrap_or("未记录").to_owned();
     view! {
         <dl class="metrics system-details">
             <div><dt>"服务版本"</dt><dd>{info.version.clone()}</dd></div>
@@ -291,6 +365,7 @@ fn build_details(info: &BuildInfo) -> impl IntoView + use<> {
             <div><dt>"编译器"</dt><dd>{compiler}</dd></div>
             <div><dt>"已编译模块"</dt><dd>{info.included_modules.len()}</dd></div>
             <div><dt>"未编译模块"</dt><dd>{info.absent_modules.len()}</dd></div>
+            <div><dt>"编译语言档"</dt><dd>{tier}</dd></div>
             <div><dt>"内置语言"</dt><dd>{locales}</dd></div>
         </dl>
     }
@@ -328,6 +403,44 @@ fn log_table(entries: &[LogEntry]) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_language_tier_and_locale_labels_are_independent() {
+        let parse = |value| serde_json::from_str::<BuildInfo>(value).unwrap();
+        let payload = r#"{"version":"0.1.0","os":"linux","arch":"aarch64",
+            "includedModules":[],"absentModules":[],"languages":"cjk-en",
+            "locales":["zh-CN","en","zh-TW","sr-Latn","zh-CN","/private/path"],"configDir":"/private"}"#;
+        let info = parse(payload);
+        assert_eq!(info.languages.label(), "简中、繁中与英语（cjk-en）");
+        assert_eq!(build_locales(&info.locales), "zh-CN、en、zh-TW、sr-Latn");
+        assert_eq!(compiler_version(&info.rustc), None);
+        let unknown = parse(&payload.replace("cjk-en", "fixture.invalid"));
+        assert_eq!(unknown.languages.label(), "未记录");
+        assert_eq!(build_locales(&unknown.locales), "zh-CN、en、zh-TW、sr-Latn");
+    }
+
+    #[test]
+    fn compiler_display_keeps_only_a_rust_version_token() {
+        assert_eq!(
+            compiler_version("rustc 1.100.1 (extra metadata)"),
+            Some("1.100.1")
+        );
+        assert_eq!(compiler_version("1.101.0-beta.2"), Some("1.101.0-beta.2"));
+        assert_eq!(
+            compiler_version("rustc 1.102.0-nightly"),
+            Some("1.102.0-nightly")
+        );
+        for invalid in [
+            "",
+            "/private/bin/rustc",
+            "1.2.3-credential",
+            "1.2..3",
+            "1.2.3-",
+            "1.2.3..",
+        ] {
+            assert_eq!(compiler_version(invalid), None, "{invalid}");
+        }
+    }
 
     #[test]
     fn self_check_projects_known_labels_and_fixed_details() {
