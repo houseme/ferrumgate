@@ -10,29 +10,35 @@ include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 
 type Table = HashMap<String, String>;
 
-static TABLES: LazyLock<HashMap<&'static str, OnceLock<Table>>> = LazyLock::new(|| {
+struct Catalog {
+    blob: &'static [u8],
+    table: OnceLock<Table>,
+}
+
+static TABLES: LazyLock<HashMap<&'static str, Catalog>> = LazyLock::new(|| {
     EMBEDDED
         .iter()
-        .map(|&(language, _)| (language, OnceLock::new()))
+        .map(|&(language, blob)| {
+            (
+                language,
+                Catalog {
+                    blob,
+                    table: OnceLock::new(),
+                },
+            )
+        })
         .collect()
 });
 
 fn table(language: &str) -> Option<&'static Table> {
-    let slot = TABLES.get(language)?;
-    if let Some(table) = slot.get() {
-        return Some(table);
-    }
-    let &(_, blob) = EMBEDDED
-        .iter()
-        .find(|&&(tag, _)| tag.eq_ignore_ascii_case(language))?;
-    let mut raw = Vec::new();
-    flate2::read::GzDecoder::new(blob)
-        .read_to_end(&mut raw)
-        .expect("a valid embedded locale");
-    let table: Table = serde_json::from_slice(&raw).expect("a valid embedded catalog");
-    // A concurrent winner may have installed an equivalent table first.
-    let _ = slot.set(table);
-    Some(slot.get().expect("the catalog was just installed"))
+    let catalog = TABLES.get(language)?;
+    Some(catalog.table.get_or_init(|| {
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(catalog.blob)
+            .read_to_end(&mut raw)
+            .expect("a valid embedded locale");
+        serde_json::from_slice(&raw).expect("a valid embedded catalog")
+    }))
 }
 
 /// Returns the translation for `key`, or `None` when the language or the key

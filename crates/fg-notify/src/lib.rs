@@ -68,7 +68,7 @@ pub struct Deps {
     /// The global update proxy URL (empty/None = unset) for the「使用全局
     /// 更新代理」proxy choices.
     pub update_proxy: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>>,
-    /// The server UI language (used when `settings.language` is empty).
+    /// The server language used when there is no built notification preference.
     pub server_language: Option<Arc<dyn Fn() -> String + Send + Sync>>,
     /// Whether new outbound delivery attempts are currently prohibited.
     pub restrict_outbound: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -124,19 +124,16 @@ impl Dispatcher {
         })
     }
 
-    /// The notification language: the setting, else the server language.
-    fn language(&self, settings: &Settings) -> String {
-        if !settings.language.is_empty() {
-            return settings.language.clone();
-        }
-        self.deps
-            .server_language
-            .as_ref()
-            .and_then(|language| {
-                let tag = language();
-                (!tag.is_empty()).then_some(tag)
+    fn language(&self, settings: &Settings) -> &'static str {
+        let built_language = |tag: &str| {
+            fg_i18n::lang::normalize(tag).filter(|normalized| fg_i18n::BUILT.contains(normalized))
+        };
+        built_language(&settings.language)
+            .or_else(|| {
+                let server_language = self.deps.server_language.as_ref()?;
+                built_language(&server_language())
             })
-            .unwrap_or_default()
+            .unwrap_or(fg_i18n::SOURCE)
     }
 
     /// The global update proxy URL, if provided.
@@ -196,7 +193,7 @@ impl Dispatcher {
         }
         let config = self.config.read().await;
         let settings = &config.settings;
-        let lang = self.language(settings);
+        let mut lang = None;
         let policy = RetryPolicy::from_settings(settings.effective_retries());
         let pending_on = settings.effective_pending_hours() > 0;
         let now = SystemTime::now();
@@ -205,7 +202,8 @@ impl Dispatcher {
             if !rule_matches(rule, &event) {
                 continue;
             }
-            let mut message = build_message(&event, settings, &lang);
+            let lang = *lang.get_or_insert_with(|| self.language(settings));
+            let mut message = build_message(&event, settings, lang);
             let template = if rule.template.is_empty() {
                 limits::DEFAULT_TEMPLATE
             } else {
@@ -723,8 +721,8 @@ impl Dispatcher {
         let effective = self.effective_proxy(&settings, channel);
         drop(config);
         let message = Message {
-            title: test_title(&settings.server_name, &lang),
-            body: fg_i18n::tr(&lang, "这是一条来自 FerrumGate 的测试通知。"),
+            title: test_title(&settings.server_name, lang),
+            body: fg_i18n::tr!(lang, "这是一条来自 FerrumGate 的测试通知。"),
             kind: "notify.test".to_owned(),
             level: model::level_json::label(fg_core::events::Level::Info).to_owned(),
             time: rfc3339(SystemTime::now()),
@@ -822,7 +820,7 @@ fn backfill_message(message: &PendingMessage) -> Message {
 }
 
 fn test_title(server_name: &str, lang: &str) -> String {
-    let title = fg_i18n::tr(lang, "通知测试");
+    let title = fg_i18n::tr!(lang, "通知测试");
     if server_name.is_empty() {
         title
     } else {

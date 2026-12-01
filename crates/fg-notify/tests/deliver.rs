@@ -349,28 +349,37 @@ async fn silence_window_dedups_published_events() {
 }
 
 #[tokio::test]
-async fn test_notification_sent_once() {
+async fn test_notification_uses_built_language_and_sends_once() {
     let server = common::FakeHttp::start("200 OK", "ok").await;
     let dir = tempfile::tempdir().expect("tempdir");
     let store = ConfigStore::open(dir.path()).expect("store");
     let events = EventBus::default();
-    let module = module_with(
-        &store,
-        &events,
-        webhook_channel("ch0000000001", &server.base),
-        auth_rule("rule00000001", &["ch0000000001"]),
-    );
-    let channel = {
-        let config = module.config();
-        config.read().await.channels[0].clone()
+    let channel = webhook_channel("ch0000000001", &server.base);
+    store
+        .save(
+            "notify",
+            &FileConfig {
+                settings: fg_notify::Settings {
+                    language: "EN_us".into(),
+                    server_name: "fixture".into(),
+                    ..fg_notify::Settings::default()
+                },
+                channels: vec![channel.clone()],
+                ..FileConfig::default()
+            },
+        )
+        .expect("save notify settings");
+    let deps = Deps {
+        server_language: Some(Arc::new(|| "zh_TW".into())),
+        ..Deps::default()
     };
-    // Two consecutive test sends: exactly one request each, no retry and
-    // no pending on failure paths.
+    let module = Module::new(store, events, deps).expect("module");
     module
         .dispatcher()
         .test_send(&channel)
         .await
         .expect("test send");
+    module.config().write().await.settings.language = "unknown".to_owned();
     module
         .dispatcher()
         .test_send(&channel)
@@ -378,7 +387,21 @@ async fn test_notification_sent_once() {
         .expect("test send");
     let requests = server.captured();
     assert_eq!(requests.len(), 2, "{requests:?}");
-    for request in &requests {
+    let source = ("[fixture] 通知测试", "这是一条来自 FerrumGate 的测试通知。");
+    let traditional = if fg_i18n::BUILT.contains(&"zh-TW") {
+        ("[fixture] 通知測試", "這是一則來自 FerrumGate 的測試通知。")
+    } else {
+        source
+    };
+    let explicit = if fg_i18n::BUILT.contains(&"en") {
+        (
+            "[fixture] Notification test",
+            "This is a test notification from FerrumGate.",
+        )
+    } else {
+        traditional
+    };
+    for (request, (title, message)) in requests.iter().zip([explicit, traditional]) {
         assert!(
             request
                 .to_ascii_lowercase()
@@ -388,6 +411,8 @@ async fn test_notification_sent_once() {
         let body = request.rsplit("\r\n\r\n").next().unwrap_or_default();
         let envelope: serde_json::Value = serde_json::from_str(body).expect("default envelope");
         assert_eq!(envelope["kind"], "notify.test");
+        assert_eq!(envelope["title"], title);
+        assert_eq!(envelope["message"], message);
     }
     // The history records the test sends.
     let history = module.dispatcher().history();
