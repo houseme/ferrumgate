@@ -11,6 +11,7 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
 use fg_config::{ConfigStore, Loaded};
+use fg_core::access_path::PathRisk;
 use fg_gateway::web::{
     FileConfig, Listener, Settings, Site,
     auth::login_page::{self, LoginBranding, LoginPage},
@@ -33,6 +34,35 @@ const LOGIN_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\"
 struct WebAdmin {
     store: Arc<ConfigStore>,
     workers: Arc<Semaphore>,
+}
+
+/// Simulates the saved listener edit, then probes only new TCP addresses.
+pub(super) fn check_batch_listeners(
+    store: &ConfigStore,
+    body: &serde_json::Value,
+) -> Result<Vec<PathRisk>, ApiError> {
+    let batch = BatchEnable::deserialize(body).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid Web listener batch candidate",
+        )
+    })?;
+    let config = match store.load::<FileConfig>(CONFIG).map_err(|_| internal())? {
+        Loaded::Found(config) => config,
+        Loaded::Missing => FileConfig::default(),
+    };
+    let tcp = routes::batch_enable_listeners(config, batch).map_err(|error| match error {
+        routes::Failure::Api(status, message) => ApiError::new(status, message),
+        routes::Failure::Problems(_) => {
+            ApiError::new(StatusCode::BAD_REQUEST, "invalid Web configuration")
+        }
+    })?;
+    Ok(super::listener_preflight::probe(
+        CONFIG,
+        &["listenIp", "port"],
+        tcp,
+        Vec::new(),
+    ))
 }
 
 pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {

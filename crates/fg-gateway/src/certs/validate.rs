@@ -11,6 +11,7 @@ use hyper::{Uri, http::uri::Scheme};
 use serde_json::{Map, Value};
 
 use super::model::{Cert, CertSource, FileConfig, Settings};
+use crate::acme::{decode_eab_key, valid_account_email, valid_eab_key_id, valid_profile};
 use crate::config::{canonical_host, valid_authority};
 
 /// Settings defaults (upstream `defaultSettings`) and the short-lived
@@ -58,9 +59,9 @@ pub fn normalize_settings(settings: &mut Settings) {
     }
 }
 
-/// Checks prerequisites for directory-mode issuers without making an order or
-/// reading credentials. A true result means issuance was requested, even though
-/// the directory signer has not yet been connected.
+/// Checks directory-mode configuration without opening credential files or
+/// contacting an issuer. A true result indicates requested issuance; a
+/// structurally valid entry may still need credentials and a connected signer.
 pub fn preflight_acme(config: &FileConfig, business_tls_port: Option<u16>) -> anyhow::Result<bool> {
     preflight_acme_on_ports(
         config,
@@ -94,17 +95,6 @@ fn check_acme_entry(
     https_enabled: bool,
     business_ports: &[u16],
 ) -> anyhow::Result<()> {
-    fn optional_string<'a>(
-        acme: &'a Map<String, Value>,
-        field: &'static str,
-    ) -> anyhow::Result<&'a str> {
-        acme.get(field).map_or(Ok(""), |value| {
-            value
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("{field} must be a string"))
-        })
-    }
-
     let ca = optional_string(acme, "ca")?;
     let directory = optional_string(acme, "directoryUrl")?;
     ensure!(
@@ -129,11 +119,104 @@ fn check_acme_entry(
         );
     }
 
+    let profile = optional_string(acme, "profile")?;
+    ensure!(
+        profile.is_empty() || valid_profile(profile),
+        "invalid ACME profile name"
+    );
+    let email = optional_string(acme, "email")?;
+    ensure!(
+        email.is_empty() || valid_account_email(email),
+        "ACME email must be a valid mail address"
+    );
+    ensure!(
+        matches!(optional_string(acme, "network")?, "" | "tcp4" | "tcp6"),
+        "network must be tcp4 or tcp6 when set"
+    );
+    let kid = optional_string(acme, "eabKid")?;
+    ensure!(
+        kid.is_empty() || valid_eab_key_id(kid),
+        "invalid ACME eabKid"
+    );
+    let hmac = optional_string(acme, "eabHmac")?;
+    if !hmac.is_empty() {
+        ensure!(!kid.is_empty(), "eabHmac requires eabKid");
+        decode_eab_key(hmac.trim()).context("invalid ACME eabHmac")?;
+    }
+
     match optional_string(acme, "challenge")? {
-        "" | "dns" => Ok(()),
-        "http" => check_http01(acme, https_enabled, business_ports),
+        "" | "dns" => {
+            check_identifiers(acme, true, profile)?;
+            check_dns01(acme)
+        }
+        "http" => {
+            check_http01(acme, https_enabled, business_ports)?;
+            check_identifiers(acme, false, profile)
+        }
         _ => anyhow::bail!("challenge must be dns or http"),
     }
+}
+
+fn optional_string<'a>(record: &'a Map<String, Value>, field: &str) -> anyhow::Result<&'a str> {
+    match record.get(field) {
+        None | Some(Value::Null) => Ok(""),
+        Some(Value::String(value)) => Ok(value),
+        Some(_) => anyhow::bail!("{field} must be a string"),
+    }
+}
+
+fn check_dns01(acme: &Map<String, Value>) -> anyhow::Result<()> {
+    let provider = optional_string(acme, "provider")?;
+    let zone = optional_string(acme, "zone")?;
+    ensure!(
+        zone.is_empty()
+            || canonical_host(zone)
+                .is_some_and(|zone| zone.contains('.') && crate::tls::ip_literal(&zone).is_none()),
+        "zone must be a qualified DNS name"
+    );
+    if let Some(value) = acme.get("credentials").filter(|value| !value.is_null()) {
+        let credentials = value.as_object().context("credentials must be an object")?;
+        if !credentials.is_empty() {
+            ensure!(
+                !provider.trim().is_empty(),
+                "credentials require a DNS provider"
+            );
+        }
+        for field in ["id", "secret", "ID", "Secret"] {
+            optional_string(credentials, field)
+                .map_err(|_| anyhow::anyhow!("credentials id and secret must be strings"))?;
+        }
+    }
+    if let Some(value) = acme.get("resolvers") {
+        ensure!(
+            value.as_array().is_some_and(|resolvers| {
+                resolvers.iter().all(|item| {
+                    item.as_str()
+                        .is_some_and(|resolver| !resolver.trim().is_empty())
+                })
+            }),
+            "resolvers must be an array of nonempty strings"
+        );
+    }
+    if let Some(value) = acme.get("propagationTimeout") {
+        ensure!(
+            value
+                .as_u64()
+                .is_some_and(|seconds| u32::try_from(seconds).is_ok()),
+            "propagationTimeout must be an unsigned 32-bit number of seconds"
+        );
+    }
+    for field in [
+        "skipPropagationCheck",
+        "disableAuthoritativeCheck",
+        "disableCname",
+    ] {
+        ensure!(
+            acme.get(field).is_none_or(Value::is_boolean),
+            "{field} must be a boolean"
+        );
+    }
+    Ok(())
 }
 
 fn check_http01(
@@ -155,22 +238,30 @@ fn check_http01(
         !business_ports.contains(&challenge_port),
         "httpPort must be separate from all Web business listeners"
     );
+    Ok(())
+}
+
+fn check_identifiers(acme: &Map<String, Value>, dns: bool, profile: &str) -> anyhow::Result<()> {
+    let challenge = if dns { "DNS-01" } else { "HTTP-01" };
     let domains = acme
         .get("domains")
         .and_then(Value::as_array)
         .filter(|domains| (1..=20).contains(&domains.len()))
-        .context("HTTP-01 requires 1..=20 identifiers in domains")?;
-    let mut seen = HashSet::new();
+        .with_context(|| format!("{challenge} requires 1..=20 identifiers in domains"))?;
+    let mut seen = HashSet::with_capacity(domains.len());
     for domain in domains {
-        let host = domain
+        let domain = domain
             .as_str()
-            .and_then(canonical_host)
-            .context("HTTP-01 domains must be DNS names or IP addresses, without wildcards")?;
-        if let Ok(ip) = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<IpAddr>()
-        {
+            .context("ACME domains must contain strings")?;
+        let wildcard = domain.strip_prefix("*.");
+        ensure!(
+            dns || wildcard.is_none(),
+            "HTTP-01 domains must be DNS names or IP addresses, without wildcards"
+        );
+        let host = canonical_host(wildcard.unwrap_or(domain))
+            .context("ACME domains must be DNS names or IP addresses")?;
+        if let Some(ip) = crate::tls::ip_literal(&host) {
+            ensure!(!dns, "DNS-01 domains cannot contain IP identifiers");
             ensure!(
                 !ip.is_unspecified()
                     && !ip.is_multicast()
@@ -179,13 +270,19 @@ fn check_http01(
                 "invalid HTTP-01 IP identifier"
             );
             ensure!(
-                acme.get("profile").and_then(Value::as_str) == Some("shortlived"),
+                profile == "shortlived",
                 "HTTP-01 IP identifiers require profile = shortlived"
             );
         } else {
-            ensure!(host.contains('.'), "HTTP-01 requires a qualified DNS name");
+            ensure!(
+                host.contains('.'),
+                "{challenge} requires a qualified DNS name"
+            );
         }
-        ensure!(seen.insert(host), "duplicate HTTP-01 identifier");
+        ensure!(
+            seen.insert((wildcard.is_some(), host)),
+            "duplicate {challenge} identifier"
+        );
     }
     Ok(())
 }

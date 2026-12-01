@@ -86,8 +86,8 @@ pub struct Listener {
     pub tls: bool,
     /// Minimum TLS version. Empty, 1.0 and 1.1 select the 1.2 minimum.
     pub min_tls: String,
-    /// Serve plain HTTP on the same port alongside TLS.
-    pub plain_http: bool,
+    /// Plain HTTP handling on the same port as TLS.
+    pub plain_http: PlainHttp,
     /// Extra plain HTTP port ("" disables).
     pub http_port: String,
     pub accept_proxy_protocol: bool,
@@ -100,6 +100,39 @@ pub struct Listener {
     /// This listener is the default site target.
     pub default: bool,
     pub remark: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PlainHttp {
+    Legacy(bool),
+    Mode(PlainHttpMode),
+}
+
+impl Default for PlainHttp {
+    fn default() -> Self {
+        Self::Legacy(false)
+    }
+}
+
+impl PlainHttp {
+    pub(crate) fn mode(self) -> PlainHttpMode {
+        match self {
+            Self::Legacy(false) => PlainHttpMode::Off,
+            Self::Legacy(true) => PlainHttpMode::Redirect,
+            Self::Mode(mode) => mode,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlainHttpMode {
+    #[default]
+    #[serde(rename = "")]
+    Off,
+    Redirect,
+    Serve,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -549,7 +582,7 @@ mod tests {
         assert_eq!(web.port, 443);
         assert!(web.tls);
         assert_eq!(web.min_tls, "1.2");
-        assert!(!web.plain_http);
+        assert_eq!(web.plain_http, PlainHttp::Legacy(false));
         assert_eq!(web.http_port, "80");
         assert!(web.accept_proxy_protocol);
         assert_eq!(web.access_scheme, "https");
@@ -668,7 +701,7 @@ mod tests {
                     port: 443,
                     tls: true,
                     min_tls: "1.2".into(),
-                    plain_http: true,
+                    plain_http: PlainHttp::Legacy(true),
                     http_port: "80".into(),
                     accept_proxy_protocol: true,
                     access_scheme: "https".into(),

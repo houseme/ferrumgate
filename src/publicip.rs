@@ -37,7 +37,7 @@ const RESTRICTED_ECHO: &str = "公网地址查询已受出站策略限制";
 
 /// Builds the probe's HEAD lookup, reporting only the status code.
 pub fn probe_head() -> Result<fg_admin::probe::HeadLookup> {
-    let client = fg_gateway_client(false)?;
+    let client = fg_gateway_client(true)?;
     Ok(Arc::new(move |hostport: String, https: bool| {
         let client = client.clone();
         let authority = format!("{}://{hostport}/", if https { "https" } else { "http" });
@@ -49,10 +49,10 @@ pub fn probe_head() -> Result<fg_admin::probe::HeadLookup> {
                 .uri(uri)
                 .body(Full::new(Bytes::new()))
                 .map_err(|error| error.to_string())?;
-            let response = tokio::time::timeout(Duration::from_secs(10), client.request(request))
+            let response = client
+                .request(request)
                 .await
-                .map_err(|_| "operation timed out".to_owned())?
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| format!("{:#}", anyhow::Error::new(error)))?;
             Ok(response.status().as_u16())
         }) as Pin<Box<dyn std::future::Future<Output = Result<u16, String>> + Send>>
     }))

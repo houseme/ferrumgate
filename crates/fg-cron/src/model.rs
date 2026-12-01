@@ -20,6 +20,10 @@ pub mod limits {
     pub const HTTP_TIMEOUT_DEFAULT: u32 = 30;
     /// HTTP tasks: ceiling for `timeout` in seconds.
     pub const HTTP_TIMEOUT_MAX: u32 = 600;
+    /// Deadline for resolving a configured DoH endpoint hostname.
+    pub const DOH_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Maximum number of addresses retained per configured DoH endpoint.
+    pub const DOH_BOOTSTRAP_ADDRESSES: usize = 4;
     /// FerrumGate protection: cron expression length.
     pub const SPEC_MAX_CHARS: usize = 256;
     /// FerrumGate protection: `headers` entries per HTTP task.

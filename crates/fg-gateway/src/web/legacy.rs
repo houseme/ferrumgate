@@ -22,8 +22,10 @@ use tokio::{
 
 use crate::{
     config::{Settings, milliseconds},
+    proxy::{Disconnect, RedirectPlainHttp},
     server::Generation,
     tls::ConnectionIdentity,
+    web::model::PlainHttpMode,
 };
 
 pub(crate) struct Web {
@@ -63,6 +65,7 @@ impl Module for Web {
             .max_send_buf_size(64 * 1024);
 
         let handshake_timeout = milliseconds(settings.tls_handshake_timeout_ms);
+        let sniff_timeout = milliseconds(settings.header_timeout_ms);
         {
             let health = async {
                 loop {
@@ -130,7 +133,11 @@ impl Module for Web {
                     }
                 };
                 let _ = stream.set_nodelay(true);
-                let tls = state.load().web[slot].tls.clone();
+                let (tls, plain_http) = {
+                    let current = state.load();
+                    let listener = &current.web[slot];
+                    (listener.tls.clone(), listener.plain_http)
+                };
                 let state = state.clone();
                 let mut drain = drain.clone();
                 let http = http.clone();
@@ -139,6 +146,23 @@ impl Module for Web {
                     let _permit = permit;
                     let _ = timeout_at(deadline, async {
                         if let Some(tls) = tls {
+                            if plain_http != PlainHttpMode::Off {
+                                // Keep the first byte in the socket for the selected parser.
+                                let mut first = [0];
+                                let peeked = tokio::select! {
+                                    biased;
+                                    _ = drain.changed() => return,
+                                    result = timeout(sniff_timeout, stream.peek(&mut first)) => result,
+                                };
+                                if !matches!(peeked, Ok(Ok(1))) {
+                                    return;
+                                }
+                                if first[0] != 0x16 {
+                                    serve_http(&http, stream, &state, slot, peer, Http1Ingress::MixedPlain, drain)
+                                        .await;
+                                    return;
+                                }
+                            }
                             let negotiated = tokio::select! {
                                 biased;
                                 _ = drain.changed() => return,
@@ -157,7 +181,7 @@ impl Module for Web {
                                             &state,
                                             slot,
                                             peer,
-                                            Some(&identity),
+                                            Http1Ingress::Tls(&identity),
                                             drain,
                                         )
                                         .await;
@@ -166,7 +190,8 @@ impl Module for Web {
                                 _ => tracing::debug!("TLS handshake failed or timed out"),
                             }
                         } else {
-                            serve_http(&http, stream, &state, slot, peer, None, drain).await;
+                            serve_http(&http, stream, &state, slot, peer, Http1Ingress::Plain, drain)
+                                .await;
                         }
                     })
                     .await;
@@ -179,20 +204,42 @@ impl Module for Web {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Http1Ingress<'a> {
+    Plain,
+    MixedPlain,
+    Tls(&'a ConnectionIdentity),
+}
+
 async fn serve_http(
     http: &http1::Builder,
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     state: &ArcSwap<Generation>,
     slot: usize,
     peer: SocketAddr,
-    tls_identity: Option<&ConnectionIdentity>,
+    ingress: Http1Ingress<'_>,
     mut drain: watch::Receiver<bool>,
 ) {
     let tunnel = OnceLock::new();
     let result = {
-        let service = service_fn(|request| async {
+        let service = service_fn(|mut request: hyper::Request<hyper::body::Incoming>| async {
             let current = state.load_full();
-            current.web[slot]
+            let listener = &current.web[slot];
+            let tls_identity = match ingress {
+                Http1Ingress::Plain => None,
+                Http1Ingress::Tls(identity) => Some(identity),
+                Http1Ingress::MixedPlain => {
+                    match listener.plain_http {
+                        PlainHttpMode::Off => return Err(Disconnect),
+                        PlainHttpMode::Redirect => {
+                            request.extensions_mut().insert(RedirectPlainHttp);
+                        }
+                        PlainHttpMode::Serve => {}
+                    }
+                    None
+                }
+            };
+            listener
                 .proxy
                 .forward(request, peer, tls_identity, Some(&tunnel))
                 .await

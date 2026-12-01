@@ -1,4 +1,5 @@
-# Build unsigned release archives and packages for WP-92.
+# Build release archives and packages for WP-92.
+# Optionally publish a verified signed installer manifest for WP-93.
 # Publish multi-architecture container images with SBOM and provenance.
 
 name: Release
@@ -119,6 +120,9 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
+    outputs:
+      archives_id: ${{ steps.upload-archives.outputs.artifact-id }}
+      openwrt_id: ${{ steps.upload-openwrt.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,6 +206,7 @@ jobs:
             --version "$RELEASE_VERSION" \
             --out dist/artifacts
       - name: Upload unsigned release artifacts
+        id: upload-archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-artifacts-linux
@@ -219,6 +224,7 @@ jobs:
               --admin-ui-dir "$RUNNER_TEMP/release-admin-ui"
           done
       - name: Upload unsigned OpenWrt release packages
+        id: upload-openwrt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-artifacts-openwrt
@@ -234,6 +240,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    outputs:
+      archives_id: ${{ steps.upload-archives.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -275,10 +283,104 @@ jobs:
               --admin-ui-dir "$RUNNER_TEMP/release-admin-ui"
           done
       - name: Upload unsigned macOS release artifacts
+        id: upload-archives
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-artifacts-macos
           path: dist/artifacts
+          if-no-files-found: error
+
+  sign-manifest:
+    name: Sign and verify the release package manifest
+    needs: [binaries, binaries-macos]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.FERRUMGATE_SIGNING_PUBKEY != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          build-warnings: warn
+          cache: false
+      - name: Build the locked offline signing tool
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/release-sign-tool
+        run: cargo build --locked -p xtask
+      - name: Check the producing jobs supplied all artifact IDs
+        shell: bash
+        env:
+          ARCHIVES_ID: ${{ needs.binaries.outputs.archives_id }}
+          MACOS_ID: ${{ needs.binaries-macos.outputs.archives_id }}
+          OPENWRT_ID: ${{ needs.binaries.outputs.openwrt_id }}
+        run: |
+          for id in "$ARCHIVES_ID" "$MACOS_ID" "$OPENWRT_ID"; do
+            if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+              echo 'A release package artifact ID is missing or invalid' >&2
+              exit 1
+            fi
+          done
+      - name: Download verified Linux archive artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.binaries.outputs.archives_id }}
+          path: ${{ runner.temp }}/release-to-sign/archives
+          digest-mismatch: error
+      - name: Download verified macOS archive artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.binaries-macos.outputs.archives_id }}
+          path: ${{ runner.temp }}/release-to-sign/macos
+          digest-mismatch: error
+      - name: Download verified OpenWrt artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.binaries.outputs.openwrt_id }}
+          path: ${{ runner.temp }}/release-to-sign/openwrt
+          digest-mismatch: error
+      - name: Sign the complete package set and verify with the configured public key
+        shell: bash
+        env:
+          SIGNING_PUBLIC_KEY: ${{ vars.FERRUMGATE_SIGNING_PUBKEY }}
+          SIGNING_PRIVATE_KEY: ${{ secrets.FERRUMGATE_SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.FERRUMGATE_SIGNING_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$SIGNING_PRIVATE_KEY" || -z "$SIGNING_PASSWORD" ]]; then
+            echo 'Release signing requires the private key and password secrets' >&2
+            exit 1
+          fi
+          private_key=$SIGNING_PRIVATE_KEY
+          password=$SIGNING_PASSWORD
+          unset SIGNING_PRIVATE_KEY SIGNING_PASSWORD
+          shopt -s nullglob
+          archives=("$RUNNER_TEMP/release-to-sign/archives/"*.tar.gz)
+          macos=("$RUNNER_TEMP/release-to-sign/macos/"*.tar.gz)
+          ipk=("$RUNNER_TEMP/release-to-sign/openwrt/"*.ipk)
+          apk=("$RUNNER_TEMP/release-to-sign/openwrt/"*.apk)
+          if (( ${#archives[@]} != 5 || ${#macos[@]} != 2 || ${#ipk[@]} != 3 || ${#apk[@]} != 3 )); then
+            echo 'Expected 5 release archives, 2 macOS archives, 3 IPKs and 3 APKs' >&2
+            exit 1
+          fi
+          umask 077
+          keys=$(mktemp -d "$RUNNER_TEMP/release-sign-keys.XXXXXX")
+          trap 'rm -rf -- "$keys"' EXIT
+          printf '%s\n' "$SIGNING_PUBLIC_KEY" > "$keys/public"
+          printf '%s\n' "$private_key" > "$keys/private"
+          printf '%s\n' "$password" > "$keys/password"
+          unset private_key password
+          "$RUNNER_TEMP/release-sign-tool/debug/xtask" sign bundle \
+            --out-dir "$RUNNER_TEMP/signed-release-manifest" \
+            --public-key "$keys/public" --key "$keys/private" --password-file "$keys/password" \
+            --trusted-comment "FerrumGate $RELEASE_VERSION" \
+            --artifacts "${archives[@]}" "${macos[@]}" "${ipk[@]}" "${apk[@]}"
+      - name: Upload verified signature and checksums
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-release-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed-release-manifest/
           if-no-files-found: error
 
   image:

@@ -15,12 +15,12 @@ use std::{
 
 use fg_core::settings::Settings;
 use hickory_resolver::{
-    TokioResolver,
+    ResolverBuilder, TokioResolver,
     config::{NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts},
     net::runtime::TokioRuntimeProvider,
 };
 use reqwest::dns::{Name, Resolve, Resolving};
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::{Outcome, truncate_output};
@@ -75,23 +75,25 @@ pub type HttpExecutor = Arc<
 /// Uses the active global policy for each run. DNS results and nameserver
 /// connections are reused while the configured server list stays the same.
 pub fn configured(settings: watch::Receiver<Arc<Settings>>) -> HttpExecutor {
-    let resolver: Mutex<Option<(Vec<String>, Arc<CustomDns>)>> = Mutex::new(None);
+    let resolver: Mutex<Option<CustomDns>> = Mutex::new(None);
     Arc::new(move |request| {
         let settings = settings.borrow().clone();
         let dns = if settings.restrict_outbound || settings.dns_servers.is_empty() {
             None
         } else {
             let mut cache = resolver.lock().expect("cron DNS cache poisoned");
-            if !cache
-                .as_ref()
-                .is_some_and(|(servers, _)| servers == &settings.dns_servers)
+            if let Some(resolver) = &*cache
+                && resolver.servers.as_ref() == settings.dns_servers.as_slice()
             {
-                *cache = Some((
-                    settings.dns_servers.clone(),
-                    Arc::new(CustomDns::new(&settings.dns_servers)),
-                ));
+                Some(resolver.clone())
+            } else {
+                let resolver = CustomDns {
+                    servers: settings.dns_servers.clone().into(),
+                    resolver: Arc::new(OnceCell::new()),
+                };
+                *cache = Some(resolver.clone());
+                Some(resolver)
             }
-            cache.as_ref().map(|(_, dns)| dns.clone())
         };
         Box::pin(async move {
             anyhow::ensure!(
@@ -103,43 +105,25 @@ pub fn configured(settings: watch::Receiver<Arc<Settings>>) -> HttpExecutor {
     })
 }
 
-struct CustomDns(Result<TokioResolver, &'static str>);
-
-impl CustomDns {
-    fn new(servers: &[String]) -> Self {
-        let nameservers = servers
-            .iter()
-            .map(|server| {
-                let address = dns_address(server)
-                    .filter(|address| address.port() != 0)
-                    .ok_or("cron DNS requires nameservers specified as IP addresses or IP:port")?;
-                let mut nameserver = NameServerConfig::udp_and_tcp(address.ip());
-                for connection in &mut nameserver.connections {
-                    connection.port = address.port();
-                }
-                Ok(nameserver)
-            })
-            .collect::<Result<Vec<_>, _>>();
-        Self(nameservers.and_then(|nameservers| {
-            let mut options = ResolverOpts::default();
-            options.use_hosts_file = ResolveHosts::Never;
-            TokioResolver::builder_with_config(
-                ResolverConfig::from_name_servers(nameservers),
-                TokioRuntimeProvider::default(),
-            )
-            .with_options(options)
-            .build()
-            .map_err(|_| "cron DNS resolver could not be initialized")
-        }))
-    }
+#[derive(Clone)]
+struct CustomDns {
+    servers: Arc<[String]>,
+    resolver: Arc<OnceCell<TokioResolver>>,
 }
 
 impl Resolve for CustomDns {
     fn resolve(&self, name: Name) -> Resolving {
-        let resolver = self.0.clone();
+        let dns = self.clone();
         Box::pin(async move {
+            let resolver =
+                dns.resolver
+                    .get_or_try_init(|| async {
+                        resolver_builder(&dns.servers).await?.build().map_err(|_| {
+                            io::Error::other("cron DNS resolver could not be initialized")
+                        })
+                    })
+                    .await?;
             let lookup = resolver
-                .map_err(io::Error::other)?
                 .lookup_ip(name.as_str())
                 .await
                 .map_err(|_| io::Error::other("cron DNS lookup failed"))?;
@@ -147,6 +131,96 @@ impl Resolve for CustomDns {
             Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
         })
     }
+}
+
+async fn resolver_builder(servers: &[String]) -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
+    let mut nameservers = Vec::new();
+    for server in servers {
+        if let Some(address) = dns_address(server) {
+            if address.port() == 0 {
+                return Err(io::Error::other("invalid cron DNS server port"));
+            }
+            let mut nameserver = NameServerConfig::udp_and_tcp(address.ip());
+            for connection in &mut nameserver.connections {
+                connection.port = address.port();
+            }
+            nameservers.push(nameserver);
+        } else {
+            nameservers.extend(doh_nameservers(server).await?);
+        }
+    }
+    let mut options = ResolverOpts::default();
+    options.use_hosts_file = ResolveHosts::Never;
+    Ok(TokioResolver::builder_with_config(
+        ResolverConfig::from_name_servers(nameservers),
+        TokioRuntimeProvider::default(),
+    )
+    .with_options(options))
+}
+
+// System resolution bootstraps a named DoH endpoint only. Query names from
+// HTTP tasks go exclusively to the configured resolver pool.
+async fn doh_nameservers(server: &str) -> io::Result<Vec<NameServerConfig>> {
+    let invalid = || io::Error::other("invalid cron DNS-over-HTTPS endpoint");
+    let shorthand = server
+        .get(..4)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("doh@"));
+    let url = if shorthand {
+        reqwest::Url::parse(&format!("https://{}", &server[4..]))
+    } else {
+        reqwest::Url::parse(server)
+    }
+    .map_err(|_| invalid())?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
+    {
+        return Err(invalid());
+    }
+    let host = url.host_str().ok_or_else(invalid)?;
+    // Hickory couples TLS names with the HTTP authority, whose IPv6 literal
+    // syntax is incompatible with the TLS IP form on this transport.
+    if host.starts_with('[') {
+        return Err(io::Error::other("use a hostname for an IPv6 DoH endpoint"));
+    }
+    let port = url.port().unwrap_or(443);
+    let mut path = if shorthand && url.path() == "/" {
+        "/dns-query".to_owned()
+    } else {
+        url.path().to_owned()
+    };
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let path = Arc::<str>::from(path);
+    let server_name = Arc::<str>::from(host);
+    let addresses = tokio::time::timeout(
+        limits::DOH_BOOTSTRAP_TIMEOUT,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| io::Error::other("cron DoH bootstrap timed out"))?
+    .map_err(|_| io::Error::other("cron DoH endpoint could not be resolved"))?;
+    let mut nameservers: Vec<NameServerConfig> = Vec::new();
+    for address in addresses {
+        if nameservers.iter().any(|server| server.ip == address.ip()) {
+            continue;
+        }
+        let mut server =
+            NameServerConfig::https(address.ip(), server_name.clone(), Some(path.clone()));
+        server.connections[0].port = address.port();
+        nameservers.push(server);
+        if nameservers.len() == limits::DOH_BOOTSTRAP_ADDRESSES {
+            break;
+        }
+    }
+    if nameservers.is_empty() {
+        return Err(io::Error::other("cron DoH endpoint has no addresses"));
+    }
+    Ok(nameservers)
 }
 
 fn dns_address(server: &str) -> Option<SocketAddr> {
@@ -244,7 +318,7 @@ pub async fn execute(request: HttpRequest) -> anyhow::Result<HttpResponse> {
 
 async fn execute_with_dns(
     request: HttpRequest,
-    dns: Option<Arc<CustomDns>>,
+    dns: Option<CustomDns>,
 ) -> anyhow::Result<HttpResponse> {
     let method = reqwest::Method::from_bytes(request.method.as_bytes())
         .map_err(|error| anyhow::anyhow!("无效的 HTTP 方法：{error}"))?;
@@ -286,6 +360,173 @@ async fn execute_with_dns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn configured_doh_verifies_tls_and_caches_answers() -> anyhow::Result<()> {
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hickory_resolver::proto::{
+            op::{Message, MessageType, OpCode},
+            rr::{
+                RData, Record, RecordType,
+                rdata::{A, AAAA},
+            },
+        };
+        use http_body_util::{BodyExt, Full};
+        use hyper::{
+            Method, Request, Response,
+            body::{Bytes, Incoming},
+            header,
+            service::service_fn,
+        };
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use tokio::{net::TcpListener, time::timeout};
+        use tokio_rustls::TlsAcceptor;
+
+        let fixture = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![fixture.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(fixture.signing_key.serialize_der()).into(),
+        )?;
+        server_tls.alpn_protocols.push(b"h2".to_vec());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(fixture.cert.der().clone())?;
+        let trusted_tls = rustls::ClientConfig::builder_with_provider(
+            rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let dns = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoints: Arc<[String]> = vec![format!(
+            "https://{}/custom-dns?zone=fixture",
+            dns.local_addr()?
+        )]
+        .into();
+        let acceptor = TlsAcceptor::from(Arc::new(server_tls));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn({
+            let queries = queries.clone();
+            async move {
+                while let Ok((stream, _)) = dns.accept().await {
+                    let acceptor = acceptor.clone();
+                    let queries = queries.clone();
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let service = service_fn(move |request: Request<Incoming>| {
+                            let queries = queries.clone();
+                            async move {
+                                assert_eq!(request.method(), Method::POST);
+                                assert_eq!(
+                                    request.uri().path_and_query().unwrap().as_str(),
+                                    "/custom-dns?zone=fixture"
+                                );
+                                assert_eq!(
+                                    request.headers()[header::CONTENT_TYPE],
+                                    "application/dns-message"
+                                );
+                                let bytes = request.into_body().collect().await?.to_bytes();
+                                let input = Message::from_vec(&bytes)?;
+                                let question = input.queries.first().expect("fixture DNS query");
+                                assert_eq!(question.name.to_utf8(), "cron-doh.fixture.test.");
+                                let answer = match question.query_type {
+                                    RecordType::A => RData::A(A(Ipv4Addr::LOCALHOST)),
+                                    RecordType::AAAA => {
+                                        RData::AAAA(AAAA(Ipv4Addr::LOCALHOST.to_ipv6_mapped()))
+                                    }
+                                    _ => anyhow::bail!("unexpected DNS question type"),
+                                };
+                                let mut message = Message::new(
+                                    input.metadata.id,
+                                    MessageType::Response,
+                                    OpCode::Query,
+                                );
+                                message.metadata.recursion_available = true;
+                                message.add_query(question.clone());
+                                message.answers.push(Record::from_rdata(
+                                    question.name.clone(),
+                                    120,
+                                    answer,
+                                ));
+                                queries.fetch_add(1, Ordering::Relaxed);
+                                Ok::<_, anyhow::Error>(
+                                    Response::builder()
+                                        .header(header::CONTENT_TYPE, "application/dns-message")
+                                        .body(Full::new(Bytes::from(message.to_vec()?)))?,
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                            .serve_connection(TokioIo::new(tls), service)
+                            .await;
+                    });
+                }
+            }
+        });
+        let untrusted = CustomDns {
+            servers: endpoints.clone(),
+            resolver: Arc::new(OnceCell::new()),
+        };
+        let name = || "cron-doh.fixture.test".parse().expect("DNS query name");
+        assert!(
+            timeout(Duration::from_secs(5), untrusted.resolve(name()))
+                .await?
+                .is_err()
+        );
+        assert_eq!(queries.load(Ordering::Relaxed), 0);
+
+        let resolver = resolver_builder(&endpoints)
+            .await?
+            .with_tls_config(trusted_tls)
+            .build()?;
+        let trusted = CustomDns {
+            servers: endpoints,
+            resolver: Arc::new(OnceCell::new_with(Some(resolver))),
+        };
+        for _ in 0..2 {
+            let addresses = timeout(Duration::from_secs(5), trusted.resolve(name()))
+                .await?
+                .map_err(anyhow::Error::from_boxed)?
+                .collect::<Vec<_>>();
+            assert!(addresses.contains(&"127.0.0.1:0".parse()?));
+        }
+        assert_eq!(queries.load(Ordering::Relaxed), 2);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doh_shorthand_and_unsafe_endpoint_forms() -> anyhow::Result<()> {
+        use hickory_resolver::config::ProtocolConfig;
+
+        let endpoints = doh_nameservers("dOh@127.0.0.1:8443").await?;
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].connections[0].port, 8443);
+        let ProtocolConfig::Https { server_name, path } = &endpoints[0].connections[0].protocol
+        else {
+            anyhow::bail!("expected HTTP/2 protocol");
+        };
+        assert_eq!(server_name.as_ref(), "127.0.0.1");
+        assert_eq!(path.as_ref(), "/dns-query");
+        for invalid in [
+            "http://127.0.0.1/dns-query",
+            "https://user:secret@127.0.0.1/dns-query",
+            "https://127.0.0.1/dns-query#fragment",
+            "https://127.0.0.1:0/dns-query",
+            "https://[::1]/dns-query",
+        ] {
+            assert!(doh_nameservers(invalid).await.is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn custom_dns_address_forms() {

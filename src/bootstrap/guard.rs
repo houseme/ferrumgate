@@ -7,12 +7,14 @@ use axum::{
     http::{Method, StatusCode},
     response::IntoResponse,
 };
-use fg_admin::{ApiError, ApiRouter, RouteModels, SettingsState};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
 use fg_guard::{
     ManagedGuard,
-    routes::{BansQuery, bans_view},
+    bans::GuardBanError,
+    routes::{BansQuery, ban_error_status, bans_view},
+    validate::{MANUAL_DEFAULT_SECONDS, parse_net},
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -29,6 +31,15 @@ struct UnbanQuery {
 #[derive(Serialize, JsonSchema)]
 struct UnbanResult {
     removed: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ManualBan {
+    /// An IP address or CIDR network.
+    target: String,
+    /// Defaults to 86400. Use -1 for permanent or 3600 through 2592000 seconds.
+    seconds: Option<i64>,
 }
 
 pub(super) fn prepare(
@@ -54,15 +65,22 @@ pub(super) fn mount(
     guard: &ManagedGuard,
     portforward_bans_active: bool,
     web_bans_active: bool,
+    trusted_proxies: &[String],
 ) -> ApiRouter {
     let settings = guard.config();
     let jails = guard.config();
     let configured = guard.config();
     let engine = guard.engine();
     let service = guard.engine().service().clone();
+    let ban = service.clone();
     let unban = service.clone();
     let readers = Arc::new(Semaphore::new(2));
     let writer = Arc::new(Semaphore::new(1));
+    let ban_writer = writer.clone();
+    let protected: Arc<[_]> = trusted_proxies
+        .iter()
+        .filter_map(|target| parse_net(target))
+        .collect();
 
     router
         .route(
@@ -143,6 +161,23 @@ pub(super) fn mount(
             },
         )
         .modeled_route(
+            Method::POST,
+            "/api/guard/bans",
+            "Create a manual ban for an IP or CIDR",
+            RouteModels::default().request::<ManualBan>(),
+            move |ApiJson(input): ApiJson<ManualBan>| async move {
+                write_guard(ban_writer, move || {
+                    ban.ban_manual_with_protected_ranges(
+                        &input.target,
+                        input.seconds.unwrap_or(MANUAL_DEFAULT_SECONDS),
+                        &protected,
+                    )
+                })
+                .await
+                .map(Json)
+            },
+        )
+        .modeled_route(
             Method::DELETE,
             "/api/guard/bans",
             "Remove bans covered by the specified IP or CIDR",
@@ -152,24 +187,24 @@ pub(super) fn mount(
             move |query: Result<Query<UnbanQuery>, QueryRejection>| async move {
                 let Query(query) =
                     query.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid query"))?;
-                let permit = writer.try_acquire_owned().map_err(|_| {
-                    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "guard updates are busy")
-                })?;
-                let removed = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    unban.unban(&query.target)
-                })
-                .await
-                .map_err(|_| {
-                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "guard update failed")
-                })?
-                .map_err(|_| {
-                    ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "target must be an IP address or CIDR network",
-                    )
-                })?;
+                let removed = write_guard(writer, move || unban.unban(&query.target)).await?;
                 Ok::<_, ApiError>(Json(UnbanResult { removed }))
             },
         )
+}
+
+async fn write_guard<T: Send + 'static>(
+    writer: Arc<Semaphore>,
+    operation: impl FnOnce() -> Result<T, GuardBanError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let permit = writer
+        .try_acquire_owned()
+        .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "guard updates are busy"))?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
+    .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "guard update failed"))?
+    .map_err(|error| ApiError::new(ban_error_status(error), error.message()))
 }

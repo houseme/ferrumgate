@@ -22,7 +22,7 @@ use crate::web::{
     auth::{Authenticator, shared::AuthUser},
     obs::passive,
     panel::{PanelStore, validate_panels},
-    validate::active_listeners,
+    validate::{active_listeners, listener_address},
 };
 
 /// The management settings file (fg-core owns its schema).
@@ -230,6 +230,7 @@ async fn load_inner(
                 client: client.clone(),
             },
             authenticator,
+            plain_http: listener.plain_http.mode(),
         });
     }
 
@@ -245,16 +246,6 @@ async fn load_inner(
         udp_forward,
         certs: Arc::new(ssl_state),
     })
-}
-
-fn listener_address(listener: &Listener) -> std::net::SocketAddr {
-    std::net::SocketAddr::new(
-        listener
-            .listen_ip
-            .parse()
-            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])),
-        listener.port,
-    )
 }
 
 /// Derives the legacy server settings the serving pipeline still

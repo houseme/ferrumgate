@@ -299,7 +299,7 @@ async fn bans_create(state: Arc<RoutesState>, body: Bytes) -> Response {
     let seconds = request.seconds.unwrap_or(validate::MANUAL_DEFAULT_SECONDS);
     match state.service.ban_manual(&request.target, seconds) {
         Ok(entry) => Json(entry).into_response(),
-        Err(error) => Failure::Api(status_for(error), error.to_string()).into(),
+        Err(error) => Failure::Api(ban_error_status(error), error.to_string()).into(),
     }
 }
 
@@ -312,15 +312,16 @@ async fn bans_delete(
     };
     match state.service.unban(&params.target) {
         Ok(removed) => Json(json!({ "removed": removed })).into_response(),
-        Err(error) => Failure::Api(status_for(error), error.to_string()).into(),
+        Err(error) => Failure::Api(ban_error_status(error), error.to_string()).into(),
     }
 }
 
-fn status_for(error: GuardBanError) -> StatusCode {
+pub fn ban_error_status(error: GuardBanError) -> StatusCode {
     match error {
-        GuardBanError::InvalidTarget | GuardBanError::InvalidDuration | GuardBanError::Loopback => {
-            StatusCode::BAD_REQUEST
-        }
+        GuardBanError::InvalidTarget
+        | GuardBanError::InvalidDuration
+        | GuardBanError::Loopback
+        | GuardBanError::TrustedProxy => StatusCode::BAD_REQUEST,
         GuardBanError::AlreadyPermanent | GuardBanError::Full => StatusCode::CONFLICT,
     }
 }

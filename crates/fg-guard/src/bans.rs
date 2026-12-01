@@ -18,8 +18,8 @@ use anyhow::{Context, Result};
 use fg_config::ConfigStore;
 use fg_core::events::{Event, EventBus, Kind};
 use fg_net::banlist::{
-    BanCounts, BanFilter, BanHooks, BanOutcome, BanPolicy, BanStats, BanTable, Entry, Source,
-    system_clock,
+    BanCounts, BanFilter, BanHooks, BanKey, BanOutcome, BanPolicy, BanStats, BanTable, Entry,
+    Source, system_clock,
 };
 use ipnet::IpNet;
 
@@ -39,20 +39,27 @@ pub enum GuardBanError {
     InvalidTarget,
     InvalidDuration,
     Loopback,
+    TrustedProxy,
     AlreadyPermanent,
     Full,
 }
 
-impl std::fmt::Display for GuardBanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
+impl GuardBanError {
+    pub const fn message(self) -> &'static str {
+        match self {
             Self::InvalidTarget => "target must be an IP address or CIDR network",
             Self::InvalidDuration => "seconds must be -1 (permanent) or between 3600 and 2592000",
             Self::Loopback => "target covers the loopback address",
+            Self::TrustedProxy => "target overlaps a configured trusted proxy",
             Self::AlreadyPermanent => "already permanently banned",
             Self::Full => "ban table is full",
-        };
-        f.write_str(text)
+        }
+    }
+}
+
+impl std::fmt::Display for GuardBanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
     }
 }
 
@@ -278,9 +285,29 @@ impl GuardService {
     /// Manual ban from the admin API: `target` is an IP or CIDR,
     /// `seconds` is `-1` for permanent or 1..=720 hours.
     pub fn ban_manual(&self, target: &str, seconds: i64) -> Result<Entry, GuardBanError> {
+        self.ban_manual_with_protected_ranges(target, seconds, &[])
+    }
+
+    /// Checks the table's effective target against configured proxy IPs and ranges.
+    pub fn ban_manual_with_protected_ranges(
+        &self,
+        target: &str,
+        seconds: i64,
+        protected: &[IpNet],
+    ) -> Result<Entry, GuardBanError> {
         let cidr = parse_target(target).ok_or(GuardBanError::InvalidTarget)?;
         if !validate::valid_manual_seconds(seconds) {
             return Err(GuardBanError::InvalidDuration);
+        }
+        let effective = match BanKey::from_net(cidr) {
+            BanKey::V4(ip) => IpNet::from(IpAddr::V4(ip)),
+            BanKey::Net(net) => net,
+        };
+        if protected
+            .iter()
+            .any(|&range| overlaps_proxy(effective, range))
+        {
+            return Err(GuardBanError::TrustedProxy);
         }
         let permanent = seconds == validate::MANUAL_PERMANENT;
         let duration = if permanent {
@@ -446,6 +473,20 @@ fn parse_target(target: &str) -> Option<IpNet> {
         IpAddr::V4(v4) => IpNet::new(IpAddr::V4(v4), 32).ok()?,
         IpAddr::V6(v6) => IpNet::new(IpAddr::V6(v6), 128).ok()?,
     })
+}
+
+fn overlaps_proxy(target: IpNet, proxy: IpNet) -> bool {
+    // The table treats IPv4-mapped TCP peers as IPv4, even when the
+    // protected proxy range came from an IPv6 socket configuration.
+    let target = match (target, proxy) {
+        (IpNet::V4(net), IpNet::V6(_)) => IpNet::new(
+            IpAddr::V6(net.network().to_ipv6_mapped()),
+            96 + net.prefix_len(),
+        )
+        .expect("IPv4 prefix maps to a valid IPv6 prefix"),
+        _ => target,
+    };
+    target.contains(&proxy.network()) || proxy.contains(&target.network())
 }
 
 /// Publishes one `guard.banned` event for a landed ban; skipped entirely

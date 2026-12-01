@@ -57,6 +57,7 @@ mod ftp;
 mod guard;
 #[cfg(feature = "mod-knock")]
 mod knock;
+mod listener_preflight;
 mod modules;
 #[cfg(feature = "mod-netbird")]
 mod netbird;
@@ -949,7 +950,13 @@ fn mount_api_docs_modules(
         )?;
         let module = guard::prepare(store, settings, EventBus::default(), false)?
             .context("prepare guard documentation fixture")?;
-        guard::mount(router, &module, false, false)
+        guard::mount(
+            router,
+            &module,
+            false,
+            false,
+            &settings.snapshot().trusted_proxies,
+        )
     } else {
         router
     };
@@ -1070,7 +1077,12 @@ impl ManagementService {
         } else {
             router
         };
-        let router = modules.mount(router, ready.portforward_bans_active, ready.web_bans_active);
+        let router = modules.mount(
+            router,
+            ready.portforward_bans_active,
+            ready.web_bans_active,
+            &started.trusted_proxies,
+        );
         let (router, update_scheduler) =
             update::mount(router, update_cache, &store, &settings, ready.drain.clone());
         let router = match ready.web_observations {
@@ -1134,9 +1146,13 @@ impl ManagementService {
             }
             None => router,
         };
-        let portforward_batch_check = (shared_config_dir
-            && module_status.1.contains("portforward"))
-        .then_some(portforward_admin::check_batch_listeners as fg_admin::PortforwardBatchCheck);
+        let listener_batch_checks = fg_admin::ListenerBatchChecks {
+            portforward: (shared_config_dir && module_status.1.contains("portforward")).then_some(
+                portforward_admin::check_batch_listeners as fg_admin::ListenerBatchCheck,
+            ),
+            webservice: (shared_config_dir && module_status.1.contains("webservice"))
+                .then_some(web_admin::check_batch_listeners as fg_admin::ListenerBatchCheck),
+        };
         let admin = fg_admin::SystemRoutes {
             config_dir: directory.clone(),
             modules: module_status,
@@ -1157,7 +1173,7 @@ impl ManagementService {
             signing_key,
             accounts: accounts.clone(),
         }
-        .register_from_start(router, process_start.1, portforward_batch_check)
+        .register_from_start(router, process_start.1, listener_batch_checks)
         .finish();
         // WP-14 management-entry access control: resolve the posture once
         // from the startup settings snapshot and gate the whole router.
