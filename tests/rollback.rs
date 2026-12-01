@@ -81,6 +81,71 @@ async fn rollback_last_restores_the_newest_version_across_configurations() -> Re
 }
 
 #[tokio::test]
+async fn rollback_listing_and_last_keep_history_filtering_across_many_versions() -> Result<()> {
+    use std::fs;
+
+    const VERSION_COUNT: u32 = 4_097;
+    let directory = tempfile::tempdir()?;
+    let dir = directory.path();
+    for name in ["ferrumgate", "cron", "ddns", "tokens"] {
+        fs::write(dir.join(format!("{name}.json")), "{}")?;
+    }
+    let history = dir.join("history");
+    for name in ["cron", "ddns", "retired", "tokens"] {
+        fs::create_dir_all(history.join(name))?;
+    }
+    let ddns = history.join("ddns");
+    for nanos in (0..VERSION_COUNT).rev() {
+        fs::write(ddns.join(format!("20261201T000000.{nanos:09}Z.json")), "{}")?;
+    }
+    let newest = format!("20261201T000000.{:09}Z", VERSION_COUNT - 1);
+    fs::write(history.join("cron").join(format!("{newest}.json")), "{}")?;
+    let newer = "20990101T000000.000000000Z.json";
+    for name in ["retired", "tokens"] {
+        fs::write(history.join(name).join(newer), "{}")?;
+    }
+    fs::create_dir(ddns.join(newer))?;
+    fs::write(ddns.join("20990230T000000.000000000Z.json"), "{}")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        dir.join("ddns.json"),
+        ddns.join("20990102T000000.000000000Z.json"),
+    )?;
+
+    let listed =
+        tokio::time::timeout(DEADLINE, rollback_command(dir, &["--list"]).output()).await??;
+    assert!(listed.status.success(), "{:?}", listed.stderr);
+    let listing = String::from_utf8(listed.stdout)?;
+    let mut rows = listing.lines().skip(1);
+    assert!(
+        rows.next()
+            .unwrap()
+            .split_whitespace()
+            .eq(["1", "cron", newest.as_str()])
+    );
+    assert!(
+        rows.next()
+            .unwrap()
+            .split_whitespace()
+            .eq(["2", "ddns", newest.as_str()])
+    );
+    assert!(rows.next().is_none(), "{listing}");
+
+    let last =
+        tokio::time::timeout(DEADLINE, rollback_command(dir, &["--last"]).output()).await??;
+    assert!(last.status.success(), "{:?}", last.stderr);
+    let selected = String::from_utf8(last.stdout)?;
+    assert!(
+        selected.contains(&format!("配置 ddns 到 {newest}")),
+        "{selected}"
+    );
+    assert!(selected.contains("已取消"));
+    assert!(!dir.join("rollback-request.state").exists());
+    assert_eq!(fs::read(dir.join("ddns.json"))?, b"{}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn rollback_picker_restores_the_newest_version_of_the_selected_configuration() -> Result<()> {
     let directory = tempfile::tempdir()?;
     std::fs::write(directory.path().join("ferrumgate.json"), "{}\n")?;

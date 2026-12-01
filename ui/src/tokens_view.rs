@@ -18,14 +18,45 @@ const PAGE_SIZE: usize = 20;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TokenRow {
+    id: Option<String>,
     #[serde(deserialize_with = "decode_name")]
-    name: String,
+    name: Option<String>,
     #[serde(deserialize_with = "decode_scopes")]
-    scopes: String,
+    scopes: TokenScopes,
     disabled: bool,
     expired: bool,
+    legacy: Option<bool>,
+    created_at: Option<String>,
     expires_at: Option<String>,
     last_used_at: Option<String>,
+    rotation_revision: Option<String>,
+}
+
+impl TokenRow {
+    fn display_name(&self) -> &str {
+        self.name.as_deref().unwrap_or("名称不可显示")
+    }
+}
+
+struct TokenScopes {
+    display: String,
+    readonly: Option<String>,
+}
+
+struct TokenList {
+    rows: Vec<TokenRow>,
+    clock: Option<issuance::Clock>,
+}
+
+impl TokenList {
+    fn rotation(&self, id: &str) -> Option<issuance::Rotation> {
+        let mut rows = self.rows.iter().filter(|row| row.id.as_deref() == Some(id));
+        let row = rows.next()?;
+        if rows.next().is_some() {
+            return None;
+        }
+        issuance::Rotation::eligible(row, self.clock?.now()?)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -123,17 +154,17 @@ fn valid_token_name(name: &str) -> bool {
         && !contains_token_material(name)
 }
 
-fn decode_name<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
+fn decode_name<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
     let name = String::deserialize(decoder)?;
-    Ok(if valid_token_name(&name) {
-        name
-    } else {
-        "名称不可显示".into()
-    })
+    Ok(valid_token_name(&name).then_some(name))
 }
 
-fn decode_scopes<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
+fn decode_scopes<'de, D: Deserializer<'de>>(decoder: D) -> Result<TokenScopes, D::Error> {
     let mut scopes = Vec::<String>::deserialize(decoder)?;
+    let readonly = match scopes.as_slice() {
+        [scope] if issuance::read_scope(scope) => Some(scope.clone()),
+        _ => None,
+    };
     scopes.retain(|scope| valid_scope(scope));
     let truncated = scopes.len() > MAX_SCOPES;
     scopes.truncate(MAX_SCOPES);
@@ -141,7 +172,10 @@ fn decode_scopes<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Err
     if truncated {
         label.push('…');
     }
-    Ok(label)
+    Ok(TokenScopes {
+        display: label,
+        readonly,
+    })
 }
 
 fn valid_scope(scope: &str) -> bool {
@@ -171,9 +205,12 @@ fn valid_timestamp(value: &str) -> bool {
 #[component]
 pub fn TokensView() -> impl IntoView {
     let tokens = Action::new_local(|_: &()| async {
-        let mut rows = api::get::<Vec<TokenRow>>("api/tokens").await?;
+        let (mut rows, date) = api::get_with_header::<Vec<TokenRow>>("api/tokens", "Date").await?;
         rows.truncate(MAX_TOKENS);
-        Ok::<_, Error>(rows)
+        Ok::<_, Error>(TokenList {
+            rows,
+            clock: date.as_deref().and_then(issuance::Clock::from_date),
+        })
     });
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1_usize);
@@ -186,12 +223,53 @@ pub fn TokensView() -> impl IntoView {
     });
     let issued = Callback::new(move |row| {
         let _ = token_list.try_update(|result| {
-            if let Some(Ok(rows)) = result {
-                rows.insert(0, row);
-                rows.truncate(MAX_TOKENS);
+            if let Some(Ok(list)) = result {
+                list.rows.insert(0, row);
+                list.rows.truncate(MAX_TOKENS);
             }
         });
         let _ = page.try_set(1);
+    });
+    let rotate_open = Callback::new(move |id: String| {
+        if tokens.pending().get_untracked() || !issue_state.with_untracked(issuance::State::idle) {
+            return;
+        }
+        if let Some(target) =
+            token_list.with_untracked(|result| result.as_ref()?.as_ref().ok()?.rotation(&id))
+        {
+            issue_state.set(issuance::State::Rotate(target));
+        }
+    });
+    let rotated = Callback::new(move |row: TokenRow| {
+        let _ = token_list.try_update(|result| {
+            if let Some(Ok(list)) = result
+                && let Some(old) = list.rows.iter_mut().find(|old| old.id == row.id)
+            {
+                *old = row;
+            }
+        });
+    });
+    let rotate = Callback::new(move |target: issuance::Rotation| {
+        if tokens.pending().get_untracked()
+            || !issue_state.with_untracked(
+                |state| matches!(state, issuance::State::Rotate(current) if current == &target),
+            )
+        {
+            return;
+        }
+        let clock = token_list.with_untracked(|result| {
+            let list = result.as_ref()?.as_ref().ok()?;
+            (list.rotation(target.id()).as_ref() == Some(&target))
+                .then_some(list.clock)
+                .flatten()
+        });
+        let Some(clock) = clock else {
+            issue_state.set(issuance::State::Failed(
+                "令牌状态或版本已变化，请刷新清单后重新核对。",
+            ));
+            return;
+        };
+        issuance::rotate_token(target, clock, issue_state, rotated);
     });
     let hide_on_leave = window_event_listener_untyped("pagehide", move |_| {
         let _ = issue_state.try_set(issuance::State::Closed);
@@ -245,13 +323,15 @@ pub fn TokensView() -> impl IntoView {
                         Some(Err(error)) => view! {
                             <p class="list-empty" role="status">{read_notice(error)}</p>
                         }.into_any(),
-                        Some(Ok(rows)) if rows.is_empty() => view! {
+                        Some(Ok(list)) if list.rows.is_empty() => view! {
                             <p class="list-empty" role="status">"暂无 API 令牌。"</p>
                         }.into_any(),
-                        Some(Ok(rows)) => token_table(rows, &query.get(), usage.get(), page).into_any(),
+                        Some(Ok(list)) => token_table(list, &query.get(), usage.get(), page, rotate_open, issue_state),
                     })
                 }}
             </section>
+            <issuance::RotationView state=issue_state rotate/>
+            <issuance::TokenResult state=issue_state/>
             <ScopeCatalog issue_state issued can_issue/>
         </section>
     }
@@ -414,15 +494,17 @@ fn scope_table(domains: &[ScopeRow], query: &str) -> AnyView {
 }
 
 fn token_table(
-    rows: &[TokenRow],
+    tokens: &TokenList,
     query: &str,
     usage: UsageFilter,
     page: RwSignal<usize>,
-) -> impl IntoView + use<> {
+    rotate_open: Callback<String>,
+    state: RwSignal<issuance::State>,
+) -> AnyView {
     let mut matching = list::filter_sorted(
-        rows,
+        &tokens.rows,
         query,
-        |row| [row.name.as_str(), row.scopes.as_str()],
+        |row| [row.display_name(), row.scopes.display.as_str()],
         |_, _| Ordering::Equal,
     );
     matching.retain(|row| usage.matches(row));
@@ -437,11 +519,11 @@ fn token_table(
         .rows
         .iter()
         .map(|row| {
-            let name = row.name.clone();
-            let scopes = if row.scopes.is_empty() {
+            let name = row.display_name().to_owned();
+            let scopes = if row.scopes.display.is_empty() {
                 "—".to_owned()
             } else {
-                row.scopes.clone()
+                row.scopes.display.clone()
             };
             let enable = if row.disabled {
                 "已停用"
@@ -455,6 +537,17 @@ fn token_table(
             };
             let expiry = expiry_view(row);
             let last_used = last_used_view(row);
+            let rotate = row.id.as_ref().and_then(|id| {
+                tokens.rotation(id).map(|_| {
+                    let id = id.clone();
+                    let label = format!("轮换令牌 · {name}");
+                    view! {
+                        <button class="quiet" type="button" aria-label=label
+                            disabled=move || !state.with(issuance::State::idle)
+                            on:click=move |_| rotate_open.run(id.clone())>"轮换令牌"</button>
+                    }
+                })
+            });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
@@ -462,6 +555,7 @@ fn token_table(
                     <td>{expiry}</td>
                     <td>{last_used}</td>
                     <td>{scopes}</td>
+                    <td>{rotate}</td>
                 </tr>
             }
         })
@@ -472,7 +566,7 @@ fn token_table(
                 <thead><tr>
                     <th scope="col">"名称"</th><th scope="col">"启停"</th>
                     <th scope="col">"有效期"</th><th scope="col">"最近使用"</th>
-                    <th scope="col">"权限"</th>
+                    <th scope="col">"权限"</th><th scope="col">"操作"</th>
                 </tr></thead>
                 <tbody>{visible}</tbody>
             </table>
@@ -570,15 +664,16 @@ mod tests {
              "disabled":true,"expired":false,"expiresAt":null}
         ]))
         .unwrap();
-        assert_eq!(rows[0].name, "日报");
-        assert_eq!(rows[0].scopes, "logs:read、*");
+        assert_eq!(rows[0].display_name(), "日报");
+        assert_eq!(rows[0].scopes.display, "logs:read、*");
+        assert!(rows[0].scopes.readonly.is_none());
         assert!(!rows[0].disabled);
         assert!(rows[0].expired);
         assert!(rows[0].expires_at.as_deref().is_some_and(valid_timestamp));
         assert!(UsageFilter::Recorded.matches(&rows[0]));
         assert!(!UsageFilter::Unrecorded.matches(&rows[0]));
-        assert_eq!(rows[1].name, "名称不可显示");
-        assert_eq!(rows[1].scopes, "*:write、protoroute:read");
+        assert_eq!(rows[1].display_name(), "名称不可显示");
+        assert_eq!(rows[1].scopes.display, "*:write、protoroute:read");
         assert!(rows[1].disabled);
         assert!(!rows[1].expired);
         assert!(rows[1].expires_at.is_none());

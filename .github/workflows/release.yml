@@ -30,8 +30,90 @@ env:
   RELEASE_VERSION: ${{ inputs.version || github.ref_name }}
 
 jobs:
+  admin-ui:
+    name: Build management UI for Unix archives
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      artifact_id: ${{ steps.upload-ui.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust stable with the Wasm target
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          target: wasm32-unknown-unknown
+          build-warnings: warn
+          cache: false
+      - name: Identify Rust compiler
+        id: ui-toolchain
+        run: |
+          printf 'commit=%s\n' "$(rustc -vV | sed -n 's/^commit-hash: //p')" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo dependencies and standalone UI builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/ui-cargo
+          key: ${{ runner.os }}-ui-${{ steps.ui-toolchain.outputs.commit }}-${{ hashFiles('Cargo.lock', 'ui/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ui-${{ steps.ui-toolchain.outputs.commit }}-
+      # Keep these tool versions and checksums aligned with the management UI CI job.
+      - name: Install verified Trunk and wasm-bindgen CLI assets
+        shell: bash
+        run: |
+          tools=$(mktemp -d "$RUNNER_TEMP/ui-tools.XXXXXX")
+          while read -r tool digest url; do
+            archive="$tools/$tool.tar.gz"
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+              --max-time 60 --retry-max-time 120 -o "$archive" "$url"
+            printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+            member=$(tar -tzf "$archive" | awk -F/ -v tool="$tool" \
+              '$NF == tool { print; count++ } END { if (count != 1) exit 1 }')
+            tar -xzOf "$archive" -- "$member" > "$tools/$tool"
+            chmod 0755 "$tools/$tool"
+          done <<'UI_ASSETS'
+          trunk 26fca8a9952e46cd7d8b8b9a2e2c1786c090fc14b8e10b6678ab4d0f9f1a385f https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz
+          wasm-bindgen 9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz
+          UI_ASSETS
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+      - name: Prepare locked UI dependencies
+        run: |
+          cargo build --locked -p xtask
+          cargo fetch --locked --manifest-path ui/Cargo.toml
+      - name: Test, lint and build the management UI offline
+        id: ui-build
+        shell: bash
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        run: |
+          build_log=$(mktemp "$RUNNER_TEMP/release-ui.XXXXXX")
+          cargo run --locked -p xtask -- ci ui | tee "$build_log"
+          bundle=$(sed -n 's/^Admin UI directory: //p' "$build_log")
+          digest=${bundle##*/}
+          if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ||
+                "$bundle" != "$GITHUB_WORKSPACE/target/admin-ui/$digest" || ! -d "$bundle" ]]; then
+            echo 'The management UI build did not publish a valid bundle directory' >&2
+            exit 1
+          fi
+          printf 'bundle=%s\n' "$bundle" >> "$GITHUB_OUTPUT"
+      - name: Upload the management UI bundle
+        id: upload-ui
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-admin-ui-${{ github.run_attempt }}
+          path: ${{ steps.ui-build.outputs.bundle }}
+          if-no-files-found: error
+
   binaries:
     name: Build release binaries & packages
+    needs: admin-ui
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -77,16 +159,28 @@ jobs:
             --build-date "${{ steps.meta.outputs.build_date }}" \
             --targets linux-amd64,linux-arm64,linux-arm,windows-amd64,freebsd-amd64 \
             --out dist/bin
+      - name: Download verified release management UI
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release-admin-ui
+          digest-mismatch: error
       - name: Package release tarballs and LuCI staging
+        shell: bash
         run: |
           for target in linux-amd64 linux-arm64 linux-arm windows-amd64 freebsd-amd64; do
             exe="fgate"
-            if [ "$target" = "windows-amd64" ]; then exe="fgate.exe"; fi
+            ui_args=()
+            if [ "$target" = "windows-amd64" ]; then
+              exe="fgate.exe"
+            else
+              ui_args=(--admin-ui-dir "$RUNNER_TEMP/release-admin-ui")
+            fi
             cargo run --locked -p xtask -- package tar \
               --binary "dist/bin/${target}/${exe}" \
               --version "$RELEASE_VERSION" \
               --target "${target}" \
-              --out dist/artifacts
+              --out dist/artifacts "${ui_args[@]}"
           done
           cargo run --locked -p xtask -- package luci \
             --version "$RELEASE_VERSION" \
@@ -100,6 +194,7 @@ jobs:
 
   binaries-macos:
     name: Build macOS release binaries
+    needs: admin-ui
     runs-on: macos-latest
     timeout-minutes: 60
     permissions:
@@ -122,6 +217,12 @@ jobs:
             ''|*[!a-zA-Z0-9._+-]*) echo 'Invalid release version' >&2; exit 1 ;;
           esac
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - name: Download verified release management UI
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}
+          path: ${{ runner.temp }}/release-admin-ui
+          digest-mismatch: error
       - name: Build and archive darwin-amd64 and darwin-arm64
         run: |
           cargo run --locked -p xtask -- package build \
@@ -135,7 +236,8 @@ jobs:
               --binary "dist/bin/${target}/fgate" \
               --version "$RELEASE_VERSION" \
               --target "${target}" \
-              --out dist/artifacts
+              --out dist/artifacts \
+              --admin-ui-dir "$RUNNER_TEMP/release-admin-ui"
           done
       - name: Upload unsigned macOS release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

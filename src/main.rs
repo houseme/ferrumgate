@@ -72,10 +72,14 @@ struct RunOptions {
 enum Command {
     /// Export management API documentation without starting a listener.
     ApiDocs {
-        directory: PathBuf,
+        #[arg(required_unless_present = "list_modules")]
+        directory: Option<PathBuf>,
         /// Include an optional module using a local fixture. This flag can be repeated.
-        #[arg(long = "module", value_parser = ["backup", "cloudflared", "cron", "ddns", "docker", "easytier", "filebrowser", "frp", "ftp", "guard", "knock", "netbird", "nettools", "notify", "perf", "protoroute", "smb", "storage", "stun", "tailscale", "waf", "webdav", "webterminal", "wol"])]
+        #[arg(long = "module", value_parser = bootstrap::API_DOCS_MODULES)]
         modules: Vec<String>,
+        /// List optional module IDs and build availability as JSON.
+        #[arg(long, conflicts_with_all = ["directory", "modules"])]
+        list_modules: bool,
     },
     /// Validate and compile the configuration without opening listeners.
     Check {
@@ -267,7 +271,19 @@ struct McpArgs {
 async fn main() -> Result<()> {
     let Cli { run, command } = Cli::parse();
     match command.unwrap_or(Command::Run(run)) {
-        Command::ApiDocs { directory, modules } => bootstrap::export_api_docs(&directory, &modules),
+        Command::ApiDocs {
+            directory,
+            modules,
+            list_modules,
+        } => {
+            if list_modules {
+                bootstrap::list_api_docs_modules()
+            } else {
+                let directory =
+                    directory.context("API documentation requires an output directory")?;
+                bootstrap::export_api_docs(&directory, &modules)
+            }
+        }
         Command::Check {
             config,
             dir,
