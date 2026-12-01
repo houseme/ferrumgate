@@ -1240,6 +1240,14 @@ fn remove_state(dir: &Path) -> Result<bool> {
 /// expired active deadline, or `boots` reaching the cap each restore the
 /// archived contents. A deferred window starts on this boot.
 pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
+    recover_with_sync(dir, now, sync_directory)
+}
+
+fn recover_with_sync(
+    dir: &Path,
+    now: SystemTime,
+    sync_restored: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Recovery> {
     let _transaction = lock_state(dir, true)?;
     let empty = || Recovery {
         restore: BTreeMap::new(),
@@ -1252,13 +1260,21 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
     let Some(mut stored) = read_state_checked(dir)? else {
         return Ok(empty());
     };
-    if let Some(candidate) = stored.guarded_settings.as_deref()
+    let already_restored = if let Some(candidate) = stored.guarded_settings.as_deref()
         && !matches_settings(dir, Some(candidate.as_bytes()))?
     {
-        fs::remove_file(dir.join(STATE_FILE)).context("discard superseded guarded settings")?;
-        sync_directory(dir)?;
-        return Ok(empty());
-    }
+        let original = stored.pending.files[SETTINGS].as_deref().map(str::as_bytes);
+        if !stored.pending.rollback || !matches_settings(dir, original)? {
+            fs::remove_file(dir.join(STATE_FILE)).context("discard superseded guarded settings")?;
+            sync_directory(dir)?;
+            return Ok(empty());
+        }
+        // A prior recovery published the archive but left its rollback
+        // record. Synchronize that exact restore before removing the record.
+        true
+    } else {
+        false
+    };
     let pending = &mut stored.pending;
     let deferred = pending.wait_restart || pending.hold;
     let activation = if pending.wait_restart {
@@ -1329,29 +1345,31 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         write_state_locked(dir, &stored).context("persist startup confirmation rollback")?;
     }
     let pending = stored.pending;
-    for (name, contents) in &pending.files {
-        let path = dir.join(format!("{name}.json"));
-        match contents {
-            Some(contents) => {
-                check_size(name, contents.len())?;
-                let staged = stage(dir, name, |file| file.write_all(contents.as_bytes()))
-                    .with_context(|| format!("stage rollback configuration {name}"))?;
-                staged
-                    .persist(&path)
-                    .with_context(|| format!("restore configuration {name}"))?;
-            }
-            None => {
-                if let Err(error) = fs::remove_file(&path)
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(error).with_context(|| format!("remove configuration {name}"));
+    if !already_restored {
+        for (name, contents) in &pending.files {
+            let path = dir.join(format!("{name}.json"));
+            match contents {
+                Some(contents) => {
+                    check_size(name, contents.len())?;
+                    let staged = stage(dir, name, |file| file.write_all(contents.as_bytes()))
+                        .with_context(|| format!("stage rollback configuration {name}"))?;
+                    staged
+                        .persist(&path)
+                        .with_context(|| format!("restore configuration {name}"))?;
+                }
+                None => {
+                    if let Err(error) = fs::remove_file(&path)
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(error).with_context(|| format!("remove configuration {name}"));
+                    }
                 }
             }
         }
     }
     // Keep the rollback state until all per-file replacements and deletions
     // are durable. A failed recovery can safely repeat them on the next boot.
-    sync_directory(dir).context("sync recovered configuration files")?;
+    sync_restored(dir).context("sync recovered configuration files")?;
     fs::remove_file(dir.join(STATE_FILE)).context("remove recovered pending state")?;
     sync_directory(dir).context("sync recovered pending state removal")?;
     Ok(Recovery {
@@ -1805,6 +1823,51 @@ mod tests {
         let recovery = recover(store.dir(), SystemTime::now())?;
         assert!(recovery.rolled_back.is_empty());
         assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_startup_retries_restored_archive_sync_before_removing_state() -> Result<()> {
+        let replaced = b"{\"language\":\"en\"}\n";
+        let candidate = b"{\"language\":\"zh\"}\n";
+        for original in [Some(replaced.as_slice()), None] {
+            let dir = tempfile::tempdir()?;
+            let store = ConfigStore::open(dir.path())?;
+            if let Some(bytes) = original {
+                store.write_raw(SETTINGS, bytes)?;
+            }
+            store
+                .save_settings_wait_restart(original, candidate, DEFAULT_TIMEOUT)?
+                .context("guarded settings save")?;
+            let observed = store.pending_generation()?.context("guarded candidate")?;
+            assert!(store.schedule_guarded_rollback(&observed)?);
+            let state = dir.path().join(STATE_FILE);
+            let latched = fs::read(&state)?;
+
+            let error = recover_with_sync(store.dir(), SystemTime::now(), |_| {
+                assert_eq!(
+                    store
+                        .load_raw(SETTINGS)
+                        .expect("read restored archive")
+                        .as_deref(),
+                    original
+                );
+                Err(io::Error::other("injected directory sync failure"))
+            })
+            .err()
+            .context("restore should await a successful directory sync")?;
+            assert_eq!(error.to_string(), "sync recovered configuration files");
+            assert_eq!(fs::read(&state)?, latched);
+
+            let recovered = recover_with_sync(store.dir(), SystemTime::now(), |dir| {
+                assert_eq!(fs::read(&state)?, latched);
+                sync_directory(dir)
+            })?;
+            assert_eq!(recovered.reason, Some(RollbackReason::Manual));
+            assert_eq!(recovered.rolled_back, [SETTINGS]);
+            assert_eq!(store.load_raw(SETTINGS)?.as_deref(), original);
+            assert!(!state.exists());
+        }
         Ok(())
     }
 
