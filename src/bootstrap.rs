@@ -657,6 +657,19 @@ fn mount_api_docs_modules(
     } else {
         router
     };
+    #[cfg(feature = "mod-cron")]
+    let router = if modules.iter().any(|id| id == fg_cron::CONFIG_NAME) {
+        fg_cron::Module::new(store.clone(), fg_cron::Deps::default())?.mount_admin(router)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-perf")]
+    let router = if modules.iter().any(|id| id == fg_perf::CONFIG_NAME) {
+        fg_perf::Module::new(store.clone(), EventBus::default(), fg_perf::Deps::default())?
+            .mount_admin(router)
+    } else {
+        router
+    };
     Ok(router)
 }
 
