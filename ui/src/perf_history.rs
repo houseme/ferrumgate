@@ -74,16 +74,20 @@ enum Metric {
     HostMem,
     HostDisk,
     HostLoad1,
+    NetRx,
+    NetTx,
     ProcCpu,
     ProcRss,
 }
 
 impl Metric {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::HostCpu,
         Self::HostMem,
         Self::HostDisk,
         Self::HostLoad1,
+        Self::NetRx,
+        Self::NetTx,
         Self::ProcCpu,
         Self::ProcRss,
     ];
@@ -94,6 +98,8 @@ impl Metric {
             Self::HostMem => "主机内存使用率",
             Self::HostDisk => "配置分区使用率",
             Self::HostLoad1 => "主机负载（1 分钟）",
+            Self::NetRx => "主机接收速率",
+            Self::NetTx => "主机发送速率",
             Self::ProcCpu => "FerrumGate 进程 CPU",
             Self::ProcRss => "进程 RSS",
         }
@@ -103,6 +109,7 @@ impl Metric {
         match self {
             Self::HostCpu | Self::HostMem | Self::HostDisk | Self::ProcCpu => "%",
             Self::HostLoad1 => "",
+            Self::NetRx | Self::NetTx => " B/s",
             Self::ProcRss => " MiB",
         }
     }
@@ -120,8 +127,27 @@ impl Metric {
         match self {
             Self::HostMem | Self::HostDisk => 100.0,
             Self::HostCpu | Self::ProcCpu => max_reading.max(100.0),
-            Self::HostLoad1 | Self::ProcRss => max_reading.max(1.0),
+            Self::HostLoad1 | Self::NetRx | Self::NetTx | Self::ProcRss => max_reading.max(1.0),
         }
+    }
+
+    fn format(self, reading: Option<f64>) -> String {
+        if matches!(self, Self::NetRx | Self::NetTx)
+            && let Some(rate) = sample_value(reading)
+        {
+            const KIB: f64 = 1_024.0;
+            const MIB: f64 = KIB * KIB;
+            if rate >= MIB {
+                return format_metric(Some(rate / MIB), " MiB/s");
+            }
+            if rate >= KIB {
+                return format_metric(Some(rate / KIB), " KiB/s");
+            }
+            if rate > 0.0 && rate < 0.01 {
+                return "<0.01 B/s".to_owned();
+            }
+        }
+        format_metric(reading, self.unit())
     }
 }
 
@@ -147,6 +173,10 @@ struct Metrics {
     host_disk: Series,
     #[serde(default)]
     host_load1: Series,
+    #[serde(default)]
+    net_rx_bps: Series,
+    #[serde(default)]
+    net_tx_bps: Series,
     #[serde(default)]
     proc_cpu: Series,
     #[serde(default)]
@@ -271,6 +301,8 @@ pub(super) fn PerfHistory() -> impl IntoView {
                         Metric::HostMem => &series.host_mem,
                         Metric::HostDisk => &series.host_disk,
                         Metric::HostLoad1 => &series.host_load1,
+                        Metric::NetRx => &series.net_rx_bps,
+                        Metric::NetTx => &series.net_tx_bps,
                         Metric::ProcCpu => &series.proc_cpu,
                         Metric::ProcRss => &series.proc_rss,
                     };
@@ -305,11 +337,7 @@ fn render_series(
         .into_any();
     };
     let max = metric.scale(max);
-    let scale = format!(
-        "{} 量尺上限 {}。",
-        metric.label(),
-        format_metric(Some(max), metric.unit())
-    );
+    let scale = format!("{} 量尺上限 {}。", metric.label(), metric.format(Some(max)));
     let visible = newest_page(points, page.get(), window);
     let current = visible.number;
     let pages = visible.count;
@@ -322,7 +350,7 @@ fn render_series(
             let at = point.at.clone();
             let datetime = at.clone();
             let reading = metric.reading(point.value);
-            let text = format_metric(reading, metric.unit());
+            let text = metric.format(reading);
             let label = format!("{} {at}", metric.label());
             view! {
                 <tr>
@@ -336,7 +364,10 @@ fn render_series(
         })
         .collect_view();
     view! {
-        <p class="list-empty">{window.description()}" "{scale}</p>
+        <p class="list-empty">
+            {window.description()}" "{scale}
+            {matches!(metric, Metric::NetRx | Metric::NetTx).then_some(" 汇总主机网络接口流量。")}
+        </p>
         <div class="table-scroll">
             <table aria-label=metric.label()>
                 <thead><tr><th scope="col">"采样时间"</th><th scope="col">"数值"</th><th scope="col">"计量"</th></tr></thead>
@@ -482,6 +513,43 @@ mod tests {
         assert_eq!(readings, [None, Some(0.0), Some(165.25)]);
         assert_eq!(Metric::ProcCpu.scale(165.25), 165.25);
         assert_eq!(Metric::ProcCpu.scale(0.0), 100.0);
+    }
+
+    #[test]
+    fn network_history_keeps_bytes_per_second_and_selects_display_units() {
+        let data: Overview = serde_json::from_str(
+            r#"{"range":"24h","step":300,"series":{
+                "netRxBps":{"points":[
+                    {"at":"2026-12-02T00:00:00Z","value":null},
+                    {"at":"2026-12-02T00:05:00Z","value":0},
+                    {"at":"2026-12-02T00:10:00Z","value":1024},
+                    {"at":"2026-12-02T00:15:00Z","value":2097152}
+                ]},
+                "netTxBps":{"points":[
+                    {"at":"2026-12-02T00:00:00Z","value":-1},
+                    {"at":"2026-12-02T00:05:00Z","value":0.001},
+                    {"at":"2026-12-02T00:10:00Z","value":512.5}
+                ]}
+            }}"#,
+        )
+        .unwrap();
+        let readings = |metric: Metric, series: &Series| {
+            recent_points(series, Window::Day)
+                .iter()
+                .map(|point| metric.reading(point.value))
+                .collect::<Vec<_>>()
+        };
+        let rx = readings(Metric::NetRx, &data.series.net_rx_bps);
+        let tx = readings(Metric::NetTx, &data.series.net_tx_bps);
+        assert_eq!(rx, [None, Some(0.0), Some(1024.0), Some(2_097_152.0)]);
+        assert_eq!(tx, [None, Some(0.001), Some(512.5)]);
+        assert_eq!(Metric::NetRx.format(rx[0]), "暂无数据");
+        assert_eq!(Metric::NetRx.format(rx[1]), "0.00 B/s");
+        assert_eq!(Metric::NetRx.format(rx[2]), "1.00 KiB/s");
+        assert_eq!(Metric::NetRx.format(rx[3]), "2.00 MiB/s");
+        assert_eq!(Metric::NetTx.format(tx[1]), "<0.01 B/s");
+        assert_eq!(Metric::NetTx.format(tx[2]), "512.50 B/s");
+        assert_eq!(Metric::NetTx.scale(0.0), 1.0);
     }
 
     #[test]

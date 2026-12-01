@@ -92,6 +92,16 @@ fn history_rings_wrap() {
     // 300 five-minute buckets pushed, capacity 288 -> first kept bucket is index 12 (minute 60).
     assert_eq!(day.points.first().unwrap().at, at(12 * 300));
     assert_eq!(day.points.last().unwrap().at, at(299 * 300));
+
+    for metric in [ExtraMetric::NetRxBps, ExtraMetric::NetTxBps] {
+        for (window, capacity) in [
+            (Window::Min, limits::SHORT_SLOTS),
+            (Window::Hour, limits::HOUR_SLOTS),
+            (Window::Day, limits::DAY_SLOTS),
+        ] {
+            assert_eq!(history.extra_series(metric, window).points.len(), capacity);
+        }
+    }
 }
 
 #[test]

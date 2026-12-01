@@ -153,20 +153,34 @@ fn net_linux() -> Vec<NetRate> {
     let Ok(text) = fs::read_to_string("/proc/net/dev") else {
         return Vec::new();
     };
+    parse_net_linux(&text)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_net_linux(text: &str) -> Vec<NetRate> {
     let mut rates = Vec::new();
     for line in text.lines().skip(2) {
-        let Some((interface, counters)) = line.split_once('|') else {
+        let Some((interface, counters)) = line.rsplit_once(':') else {
             continue;
         };
-        let fields: Vec<_> = counters.split_whitespace().collect();
-        if fields.len() < 16 {
+        let interface = interface.trim();
+        if interface.is_empty() {
             continue;
         }
-        let (Ok(received), Ok(sent)) = (fields[0].parse::<u64>(), fields[8].parse::<u64>()) else {
+        // The headers use pipes. Device records use a colon followed by
+        // sixteen counters, with byte totals in columns zero and eight.
+        let mut fields = counters.split_whitespace();
+        let (Some(received), Some(sent)) = (
+            fields.next().and_then(|field| field.parse::<u64>().ok()),
+            fields.nth(7).and_then(|field| field.parse::<u64>().ok()),
+        ) else {
             continue;
         };
+        if fields.nth(6).is_none() {
+            continue;
+        }
         rates.push(NetRate {
-            interface: interface.trim().to_owned(),
+            interface: interface.to_owned(),
             received,
             sent,
         });
@@ -271,6 +285,26 @@ mod tests {
         assert_eq!(starttime_field(stat), Some(4242));
         let simple = "1 (init) S 0 1 1 0 1 64 0 0 0 0 0 0 0 0 1 0 99 8 7 0";
         assert_eq!(starttime_field(simple), Some(7));
+    }
+
+    #[test]
+    fn parses_linux_device_rows_and_rejects_incomplete_counters() {
+        let counters = parse_net_linux(concat!(
+            "Inter-|   Receive                                       |  Transmit\n",
+            " face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n",
+            "    lo: 813 9 0 0 0 0 0 0 1392 11 0 0 0 0 0 0\n",
+            "veth:7: 5110 18 1 2 3 4 5 6 6099 19 7 8 9 10 11 12\n",
+            "broken: 5 2 0 0 0 0 0 0 7 4 0 0 0 0 0\n",
+            "  bad1: invalid 2 0 0 0 0 0 0 7 4 0 0 0 0 0 0\n",
+            "  bad2: 5 2 0 0 0 0 0 0 invalid 4 0 0 0 0 0 0\n",
+            "      : 5 2 0 0 0 0 0 0 7 4 0 0 0 0 0 0\n",
+            "no colon record\n",
+        ));
+        let rows: Vec<_> = counters
+            .iter()
+            .map(|row| (row.interface.as_str(), row.received, row.sent))
+            .collect();
+        assert_eq!(rows, [("lo", 813, 1392), ("veth:7", 5110, 6099)]);
     }
 
     #[test]
