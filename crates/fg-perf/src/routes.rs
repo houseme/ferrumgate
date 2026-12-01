@@ -8,7 +8,7 @@
 //!
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
-//! | GET | `/api/perf/overview` | `?range=60s\|1h\|24h` | `{range,step,series,alerts}` |
+//! | GET | `/api/perf/overview` | `?range=60s\|1h\|24h&metric=…` | `{range,step,series,alerts}` |
 //! | GET | `/api/perf/sites` | — | `[SiteView]` |
 //! | GET | `/api/perf/processes` | `?scope=…` | `{processes,totalCpu,totalRss}` |
 //! | GET | `/api/perf/rules` | — | `[AlertRule]` (normalized) |
@@ -23,6 +23,12 @@
 //! | PUT | `/api/perf/rules-order` | `{"keys":[…]}` | `{"ok":true}` |
 //! | GET | `/api/perf/alerts` | — | `[ActiveAlertView]` |
 //! | GET | `/api/perf/metrics` | — | Prometheus text 0.0.4 |
+//!
+//! The overview returns all series when `metric` is omitted. To select one,
+//! supply its exact series key. Accepted keys are `hostCpu`, `hostMem`,
+//! `hostDisk`, `procCpu`, `procRss`, `siteActive`, `siteQps`, `site5xx`,
+//! `siteLatencyP95`, `backendConns`, `hostLoad1`, `netRxBps`, `netTxBps`,
+//! `managedCpu`, and `managedRss`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -41,7 +47,7 @@ use serde_json::json;
 
 use crate::{
     model::{AlertRule, FileConfig, Window, limits},
-    runtime::{ConfigWriteFailure, PerfService},
+    runtime::{ConfigWriteFailure, OverviewMetric, PerfService},
     validate::{normalize, random_key, valid_key, validate},
 };
 
@@ -291,7 +297,8 @@ fn query_param<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
 }
 
 async fn overview_view(state: Arc<RoutesState>, uri: Uri) -> Response {
-    let range = query_param(uri.query(), "range").unwrap_or("60s");
+    let query = uri.query();
+    let range = query_param(query, "range").unwrap_or("60s");
     let window = match range {
         "60s" => Window::Min,
         "1h" => Window::Hour,
@@ -304,7 +311,27 @@ async fn overview_view(state: Arc<RoutesState>, uri: Uri) -> Response {
             .into_response();
         }
     };
-    Json(state.service.overview(window)).into_response()
+    let mut metrics = query.unwrap_or_default().split('&').filter_map(|part| {
+        if part == "metric" {
+            Some("")
+        } else {
+            part.strip_prefix("metric=")
+        }
+    });
+    let selected = match metrics.next() {
+        None => None,
+        Some(tag) => match (OverviewMetric::from_tag(tag), metrics.next()) {
+            (Some(metric), None) => Some(metric),
+            _ => {
+                return Failure::Api(
+                    StatusCode::BAD_REQUEST,
+                    "invalid metric; expected one declared performance series key".into(),
+                )
+                .into_response();
+            }
+        },
+    };
+    Json(state.service.overview_selected(window, selected)).into_response()
 }
 
 async fn sites_view(state: Arc<RoutesState>) -> Response {

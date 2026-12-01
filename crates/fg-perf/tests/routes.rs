@@ -401,6 +401,45 @@ async fn overview_sites_processes_and_ranges() {
 }
 
 #[tokio::test]
+async fn overview_returns_only_the_requested_existing_series() {
+    let h = harness().await;
+    h.service.sample_once().await;
+    let (status, full) = h.send("GET", "/api/perf/overview?range=24h", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let full_series = full["series"].as_object().unwrap();
+    assert_eq!(full_series.len(), 15);
+
+    for (key, expected) in full_series {
+        let path = format!("/api/perf/overview?range=24h&metric={key}");
+        let (status, body) = h.send("GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "series {key}");
+        assert_eq!(body["range"], full["range"]);
+        assert_eq!(body["step"], full["step"]);
+        assert_eq!(body["alerts"], full["alerts"]);
+        let returned = body["series"].as_object().unwrap();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned.get(key), Some(expected));
+    }
+
+    for query in [
+        "metric",
+        "metric=",
+        "metric=host",
+        "metric=HostCpu",
+        "metric=hostCpu,hostMem",
+        "metric=hostCpu&metric=hostMem",
+    ] {
+        let path = format!("/api/perf/overview?{query}");
+        let (status, body) = h.send("GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "query {query}");
+        assert_eq!(
+            body["error"],
+            "invalid metric; expected one declared performance series key"
+        );
+    }
+}
+
+#[tokio::test]
 async fn overview_network_rates_preserve_byte_units_and_missing_samples() {
     let h = harness().await;
     // Start on a five-minute boundary so each fixture bucket is explicit.

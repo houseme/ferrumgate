@@ -171,6 +171,26 @@ pub struct OverviewView {
     pub alerts: AlertsSummary,
 }
 
+pub(crate) enum OverviewMetric {
+    Alertable(Metric),
+    Extra(ExtraMetric),
+}
+
+impl OverviewMetric {
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
+        Metric::ALL
+            .into_iter()
+            .find(|metric| metric.tag() == tag)
+            .map(Self::Alertable)
+            .or_else(|| {
+                ExtraMetric::ALL
+                    .into_iter()
+                    .find(|metric| metric.tag() == tag)
+                    .map(Self::Extra)
+            })
+    }
+}
+
 /// External capabilities injected by the assembler (conventions §3.4).
 #[derive(Clone)]
 pub struct Deps {
@@ -572,14 +592,32 @@ impl PerfService {
 
     /// Chart series and alert summary for `GET /api/perf/overview`.
     pub fn overview(&self, window: Window) -> OverviewView {
+        self.overview_selected(window, None)
+    }
+
+    pub(crate) fn overview_selected(
+        &self,
+        window: Window,
+        selected: Option<OverviewMetric>,
+    ) -> OverviewView {
         let state = self.lock();
-        let mut series = BTreeMap::new();
-        for metric in Metric::ALL {
-            series.insert(metric.tag(), state.history.series(metric, window));
-        }
-        for extra in ExtraMetric::ALL {
-            series.insert(extra.tag(), state.history.extra_series(extra, window));
-        }
+        let series = match selected {
+            Some(OverviewMetric::Alertable(metric)) => {
+                BTreeMap::from([(metric.tag(), state.history.series(metric, window))])
+            }
+            Some(OverviewMetric::Extra(metric)) => {
+                BTreeMap::from([(metric.tag(), state.history.extra_series(metric, window))])
+            }
+            None => Metric::ALL
+                .into_iter()
+                .map(|metric| (metric.tag(), state.history.series(metric, window)))
+                .chain(
+                    ExtraMetric::ALL
+                        .into_iter()
+                        .map(|metric| (metric.tag(), state.history.extra_series(metric, window))),
+                )
+                .collect(),
+        };
         OverviewView {
             range: window.range(),
             step: window.step(),
