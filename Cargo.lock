@@ -2057,6 +2057,7 @@ dependencies = [
  "mime_guess",
  "percent-encoding",
  "reqwest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "tempfile",

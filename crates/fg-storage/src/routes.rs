@@ -43,6 +43,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+use fg_admin::RouteModels;
 use fg_admin::{ApiRouter, StreamPolicy};
 use hyper::body::{Body as HttpBody, Frame};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -245,11 +247,15 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                         managed_rename(rename, writes, path, input)
                     },
                 )
-                .upload_route(
+                .modeled_upload_route(
                     Method::POST,
                     "/api/storage/files/{key}/upload",
                     "Stream a new confined local file on the configuration filesystem",
                     manager.snapshot().effective_max_upload_bytes(),
+                    RouteModels::default()
+                        .binary_request()
+                        .response::<LocalUploadReceipt>()
+                        .response_status(StatusCode::CREATED),
                     move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Body| {
                         managed_upload(upload, uploads, path, parse_path_query(&uri), body)
                     },
@@ -627,6 +633,14 @@ async fn managed_rename(
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+struct LocalUploadReceipt {
+    ok: bool,
+    path: String,
+    size: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 async fn managed_upload(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
@@ -709,7 +723,11 @@ async fn managed_upload(
     match result {
         Ok(Ok((path, size))) => (
             StatusCode::CREATED,
-            Json(json!({ "ok": true, "path": path, "size": size })),
+            Json(LocalUploadReceipt {
+                ok: true,
+                path,
+                size,
+            }),
         )
             .into_response(),
         Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),

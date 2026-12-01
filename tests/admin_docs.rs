@@ -165,6 +165,25 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             assert!(spec["paths"].get(path).is_none());
         }
     }
+    if native_mutations_supported {
+        let upload = &spec["paths"]["/api/storage/files/{key}/upload"]["post"];
+        assert!(
+            upload["x-upload-max-bytes"]
+                .as_u64()
+                .is_some_and(|limit| limit > 0)
+        );
+        assert_eq!(upload["x-stream"], false);
+        assert_eq!(upload["requestBody"]["required"], false);
+        assert_eq!(
+            upload["requestBody"]["content"]["application/octet-stream"]["schema"]["format"],
+            "binary"
+        );
+        assert!(upload["responses"].get("200").is_none());
+        let receipt = &upload["responses"]["201"]["content"]["application/json"]["schema"];
+        assert_eq!(receipt["properties"]["ok"]["type"], "boolean");
+        assert_eq!(receipt["properties"]["path"]["type"], "string");
+        assert_eq!(receipt["properties"]["size"]["type"], "integer");
+    }
     let query = spec["paths"]["/api/ddns/tasks-saved"]["get"]["parameters"]
         .as_array()
         .expect("saved DDNS tasks query parameters");

@@ -409,6 +409,30 @@ impl ApiRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
+        self.modeled_upload_route(
+            method,
+            path,
+            summary,
+            limit,
+            RouteModels::default(),
+            handler,
+        )
+    }
+
+    /// Documents the query and body contract of an existing bounded upload.
+    pub fn modeled_upload_route<H, T>(
+        self,
+        method: Method,
+        path: impl Into<String>,
+        summary: &'static str,
+        limit: u64,
+        models: RouteModels,
+        handler: H,
+    ) -> Self
+    where
+        H: Handler<T, ()>,
+        T: 'static,
+    {
         assert!(
             matches!(method, Method::POST | Method::PUT) && limit > 0,
             "uploads require POST or PUT and a positive limit"
@@ -421,7 +445,7 @@ impl ApiRouter {
                 upload_limit: Some(limit),
                 ..RouteMode::default()
             },
-            RouteModels::default(),
+            models,
             handler,
         )
     }
@@ -876,9 +900,11 @@ fn document<'a>(operations: impl Iterator<Item = &'a Operation>) -> Value {
                 "Authentication required",
             ),
         };
+        let success = route.models.success_status.unwrap_or(StatusCode::OK);
+        let success = success.as_str();
         let mut definition = json!({
             "summary":route.summary, "tags":[tag], "parameters":parameters,
-            "responses":{"200":{"description":"Success"},"401":{"description":unauthorized},"403":{"description":"Insufficient permission"}},
+            "responses":{(success):{"description":"Success"},"401":{"description":unauthorized},"403":{"description":"Insufficient permission"}},
             "security":security,"x-required-scope":route.access.to_string(),"x-token-allowed":token,"x-stream":route.mode.stream.is_some()
         });
         if let Some(limit) = route.mode.upload_limit {
@@ -888,7 +914,7 @@ fn document<'a>(operations: impl Iterator<Item = &'a Operation>) -> Value {
             definition["requestBody"] = request.clone();
         }
         if let Some(response) = &route.models.response {
-            definition["responses"]["200"]["content"] = response.clone();
+            definition["responses"][success]["content"] = response.clone();
         }
         paths.entry(route.path.clone()).or_insert_with(|| json!({}))
             [route.method.as_str().to_ascii_lowercase()] = definition;
