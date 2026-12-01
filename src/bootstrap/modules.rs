@@ -154,7 +154,7 @@ pub(super) struct ManagementModules {
     #[cfg(feature = "mod-easytier")]
     easytier: Option<fg_easytier::EasyTierInventory>,
     #[cfg(feature = "mod-cloudflared")]
-    cloudflared: Option<fg_cloudflared::CloudflaredInventory>,
+    cloudflared: Option<cloudflared::Module>,
 }
 
 impl ManagementModules {
@@ -493,7 +493,7 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-cloudflared")]
         let router = match &self.cloudflared {
-            Some(module) => cloudflared::mount(router, module),
+            Some(module) => module.mount(router),
             None => router,
         };
         router
@@ -547,6 +547,10 @@ impl ManagementModules {
         }
         #[cfg(feature = "mod-frp")]
         if let Some(module) = self.frp {
+            tasks.spawn(module.run(drain.clone()));
+        }
+        #[cfg(feature = "mod-cloudflared")]
+        if let Some(module) = self.cloudflared {
             tasks.spawn(module.run(drain.clone()));
         }
         #[cfg(feature = "mod-smb")]

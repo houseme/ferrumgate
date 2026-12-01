@@ -24,6 +24,8 @@ pub mod limits {
     /// FerrumGate protection: tunnels per file (upstream has no limit; the
     /// 4 MiB request body cap bounds it in practice).
     pub const TUNNELS_MAX: usize = 256;
+    /// Maximum encoded token passed to the managed connector.
+    pub const MANAGED_TOKEN_MAX_BYTES: usize = 8192;
     /// FerrumGate protection: `extraArgs` entries per tunnel.
     pub const EXTRA_ARGS_MAX: usize = 32;
     /// FerrumGate protection: `extraEnv` entries per tunnel.
@@ -55,6 +57,9 @@ pub mod limits {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct FileConfig {
+    /// Locally opts in to supervising one enabled token connector.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manage_tunnel: bool,
     pub settings: Settings,
     /// Online install settings (upstream `binstall.Config`).
     pub install: InstallConfig,
@@ -131,6 +136,7 @@ mod tests {
     #[test]
     fn file_config_round_trips_camel_case_fields() {
         let config = FileConfig {
+            manage_tunnel: false,
             settings: Settings {
                 program_path: "/usr/local/bin/cloudflared".into(),
             },

@@ -208,8 +208,11 @@ impl ManagedClients {
             validate::validate(&config).is_empty(),
             "invalid managed FRP client configuration"
         );
-        let executable =
-            trusted_client_program(Path::new(&config.settings.frpc_path), store.dir())?;
+        let executable = fg_proc::resolve::trusted_executable(
+            Path::new(&config.settings.frpc_path),
+            store.dir(),
+        )
+        .context("validate managed frpcPath")?;
         let mut desired = HashMap::with_capacity(config.clients.len());
         for client in &config.clients {
             let rendered = validate::render_client_toml(client, &config.proxies)
@@ -279,40 +282,6 @@ impl ManagedClients {
         }
         Ok(())
     }
-}
-
-fn trusted_client_program(configured: &Path, store_dir: &Path) -> Result<PathBuf> {
-    ensure!(
-        configured.is_absolute(),
-        "managed FRP requires an absolute frpcPath"
-    );
-    let program = configured
-        .canonicalize()
-        .context("resolve managed frpcPath")?;
-    ensure!(
-        program.is_file(),
-        "managed FRP requires a regular frpcPath file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let owner = store_dir.metadata()?.uid();
-        for component in program.ancestors() {
-            let metadata = component.metadata()?;
-            let mode = metadata.mode();
-            let sticky_directory = metadata.is_dir() && mode & 0o1000 != 0;
-            ensure!(
-                (metadata.uid() == 0 || metadata.uid() == owner)
-                    && (mode & 0o022 == 0 || sticky_directory)
-                    && (!metadata.is_file() || (mode & 0o111 != 0 && mode & 0o6000 == 0)),
-                "managed FRP frpcPath permissions do not allow trusted execution",
-            );
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = store_dir;
-    Ok(program)
 }
 
 impl Runtime {

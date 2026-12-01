@@ -6,6 +6,35 @@
 
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context as _, Result, ensure};
+
+/// Resolves an operator-selected local binary without falling back to discovery.
+pub fn trusted_executable(configured: &Path, config_dir: &Path) -> Result<PathBuf> {
+    ensure!(configured.is_absolute(), "program path must be absolute");
+    let program = configured.canonicalize().context("resolve program path")?;
+    ensure!(program.is_file(), "program path must name a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let owner = config_dir.metadata()?.uid();
+        for component in program.ancestors() {
+            let metadata = component.metadata()?;
+            let mode = metadata.mode();
+            let sticky_directory = metadata.is_dir() && mode & 0o1000 != 0;
+            ensure!(
+                (metadata.uid() == 0 || metadata.uid() == owner)
+                    && (mode & 0o022 == 0 || sticky_directory)
+                    && (!metadata.is_file() || (mode & 0o111 != 0 && mode & 0o6000 == 0)),
+                "program path permissions do not allow trusted execution",
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = config_dir;
+    Ok(program)
+}
+
 /// 程序可执行文件的来源。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedFrom {

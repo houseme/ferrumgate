@@ -8,7 +8,7 @@ use fg_auth::{
     token::{TokenInput, TokenManager},
 };
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
         .env_remove("FERRUMGATE_APPLY_DIR")
         .env_remove("FERRUMGATE_LOG_LEVEL")
         .env_remove("FERRUMGATE_DEMO")
+        .env("FERRUMGATE_FIXTURE_INHERITED", "sentinel")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -61,6 +62,17 @@ async fn request(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Value)> {
+    let credentials = token.map(|token| (header::AUTHORIZATION, format!("Bearer {token}")));
+    request_with_credentials(admin, method, path, credentials, None).await
+}
+
+async fn request_with_credentials(
+    admin: SocketAddr,
+    method: Method,
+    path: &str,
+    credentials: Option<(header::HeaderName, String)>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value)> {
     timeout(DEADLINE, async move {
         let stream = TcpStream::connect(admin).await?;
         let (mut sender, connection) =
@@ -71,12 +83,16 @@ async fn request(
             .uri(path)
             .header(header::HOST, admin.to_string())
             .header(header::CONNECTION, "close");
-        if let Some(token) = token {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some((name, value)) = credentials {
+            builder = builder.header(name, value);
         }
-        let response = sender
-            .send_request(builder.body(Empty::<Bytes>::new())?)
-            .await?;
+        let bytes = if let Some(body) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Bytes::from(serde_json::to_vec(&body)?)
+        } else {
+            Bytes::new()
+        };
+        let response = sender.send_request(builder.body(Full::new(bytes))?).await?;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();
         let json = if bytes.is_empty() {
@@ -186,5 +202,130 @@ async fn cloudflared_inventory_is_opt_in_scoped_and_excludes_tunnel_credentials(
     assert_eq!(store.load_raw("cloudflared")?, original);
     assert!(!store.dir().join("bin").exists());
     child.kill().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_cloudflared_isolates_the_token_and_drains_the_connector() -> Result<()> {
+    const STATUS: &str = "/api/cloudflared/status";
+    const TUNNEL_TOKEN: &str = "eyJhIjoiZml4dHVyZS1hY2NvdW50IiwidCI6IjAxMjM0NTY3LTg5YWItY2RlZi0wMTIzLTQ1Njc4OWFiY2RlZiIsInMiOiJabUZyWlMxelpXTnlaWFF0Wm05eUxYUmxjM1J6TFc5dWJIaz0ifQ==";
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let executable = directory.path().join("trusted-cloudflared");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/fg-cloudflared/tests/fixtures/cloudflared.rs");
+    assert!(
+        Command::new(rustc)
+            .args(["--edition=2024", "-o"])
+            .arg(&executable)
+            .arg(fixture)
+            .status()
+            .await?
+            .success()
+    );
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-cloudflared$321"))?;
+    accounts.change_credentials(
+        "Fixture-cloudflared$321",
+        "operator",
+        "Manage-cloudflared$123",
+    )?;
+    let session = accounts
+        .login("operator", "Manage-cloudflared$123")?
+        .context("fixture admin session")?;
+    drop(accounts);
+    let cookie = format!("gately_token={}", session.token);
+    let tokens = TokenManager::open(
+        store.clone(),
+        ["cloudflared".into()],
+        std::time::Instant::now(),
+    )?;
+    let read = token(&tokens, "cloudflared-reader", "cloudflared:read")?;
+    drop(tokens);
+    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    store.save(
+        "cloudflared",
+        &json!({
+            "manageTunnel": true,
+            "settings": {"binPath": executable},
+            "tunnels": [{
+                "key": "012345abcdef", "name": "fixture connector", "enable": true, "mode": "token",
+                "token": TUNNEL_TOKEN.trim_end_matches('='), "apiToken": "fixture-api-token"
+            }]
+        }),
+    )?;
+
+    let (mut child, admin) = start(&store).await?;
+    let (code, blocked) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(blocked["runtimeActive"], false);
+    assert!(blocked["connector"]["pid"].is_null());
+    let (code, body) = request_with_credentials(
+        admin,
+        Method::PUT,
+        "/api/system/settings",
+        Some((header::COOKIE, cookie)),
+        Some(json!({"restrictOutbound": false})),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (pid, record) = timeout(DEADLINE, async {
+        loop {
+            let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+            assert!(!status.to_string().contains(TUNNEL_TOKEN));
+            assert!(!status.to_string().contains("fixture-api-token"));
+            if let Some(pid) = status["connector"]["pid"].as_u64() {
+                let record = std::fs::read_dir(store.dir())?
+                    .collect::<std::io::Result<Vec<_>>>()?
+                    .into_iter()
+                    .find(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .ends_with(".fixture.json")
+                    });
+                if let Some(record) = record {
+                    assert_eq!(status["runtimeActive"], true);
+                    let observation: Value =
+                        serde_json::from_slice(&std::fs::read(record.path())?)?;
+                    return Ok::<_, anyhow::Error>((pid, observation));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(record["tunnelToken"], TUNNEL_TOKEN);
+    assert_eq!(record["inheritedEnvironment"], false);
+    assert!(!record["args"].to_string().contains(TUNNEL_TOKEN));
+    assert_eq!(record["args"][0], "tunnel");
+    assert_eq!(record["args"][1], "--config");
+    assert_eq!(
+        std::fs::read(record["args"][2].as_str().context("isolated config path")?)?,
+        b"{}\n"
+    );
+    assert_eq!(record["args"][3], "--no-autoupdate");
+    assert_eq!(record["args"][4], "--metrics");
+    assert_eq!(record["args"][5], "127.0.0.1:0");
+    assert_eq!(record["args"][6], "run");
+
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    assert!(
+        !Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .await?
+            .success()
+    );
     Ok(())
 }

@@ -43,11 +43,14 @@ pub use ingress::{
     split_ingress, validate_service,
 };
 pub use inventory::CloudflaredInventory;
+pub use managed::{ConnectorStatus, ManagedConnector};
 pub use model::{FileConfig, InstallConfig, Settings, Tunnel, TunnelKind};
 pub use routes::{LatestInfo, PersistFn, RoutesState};
 pub use token::{TokenError, TokenInfo, parse_token};
 pub use tunnel::{TunnelRuntime, parse_quick_url, tunnel_args, tunnel_env, tunnel_view};
 pub use validate::{Problem, normalize, normalize_tunnel, validate};
+
+mod managed;
 
 /// The module's configuration file (`cloudflared.json`) and permission
 /// domain / module ID.

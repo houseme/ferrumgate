@@ -365,6 +365,7 @@ mod tests {
     #[test]
     fn settings_and_proxy_length_are_capped() {
         let config = FileConfig {
+            manage_tunnel: false,
             settings: Settings {
                 program_path: "x".repeat(limits::PROGRAM_PATH_MAX_CHARS + 1),
             },

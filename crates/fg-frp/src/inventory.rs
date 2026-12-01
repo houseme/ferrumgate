@@ -255,7 +255,7 @@ mod tests {
         let Err(error) = FrpInventory::prepare(&store) else {
             panic!("managed frpc accepted a writable executable");
         };
-        assert!(error.to_string().contains("trusted execution"));
+        assert!(format!("{error:#}").contains("trusted execution"));
         assert!(!store.data_dir(CONFIG_NAME)?.exists());
         assert!(!store.data_dir("bin")?.exists());
         Ok(())

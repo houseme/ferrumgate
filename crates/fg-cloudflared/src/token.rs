@@ -64,6 +64,32 @@ struct RawToken {
 /// Parses a tunnel token, accepting the four base64 variants in turn
 /// (upstream `parseToken`). Surrounding whitespace is ignored.
 pub fn parse_token(token: &str) -> Result<TokenInfo, TokenError> {
+    let (_, parsed) = decode_token(token)?;
+    Ok(TokenInfo {
+        account_tag: parsed.a,
+        tunnel_id: parsed.t,
+        secret: parsed.s,
+    })
+}
+
+/// Normalizes the outer base64 for cloudflared while retaining token extensions.
+pub(crate) fn connector_token(token: &str) -> Result<String, TokenError> {
+    let (raw, parsed) = decode_token(token)?;
+    let id = parsed.t.as_str();
+    if !id.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        || !id
+            .bytes()
+            .all(|byte| byte == b'-' || byte.is_ascii_hexdigit())
+        || !STANDARD
+            .decode(parsed.s)
+            .is_ok_and(|secret| !secret.is_empty())
+    {
+        return Err(TokenError);
+    }
+    Ok(STANDARD.encode(raw))
+}
+
+fn decode_token(token: &str) -> Result<(Vec<u8>, RawToken), TokenError> {
     let trimmed = token.trim();
     let raw = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
         .into_iter()
@@ -75,11 +101,7 @@ pub fn parse_token(token: &str) -> Result<TokenInfo, TokenError> {
         // may be empty (the process would still fail auth downstream).
         return Err(TokenError);
     }
-    Ok(TokenInfo {
-        account_tag: parsed.a,
-        tunnel_id: parsed.t,
-        secret: parsed.s,
-    })
+    Ok((raw, parsed))
 }
 
 #[cfg(test)]

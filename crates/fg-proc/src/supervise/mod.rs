@@ -69,16 +69,26 @@ impl LogHandle {
 }
 
 /// 托管进程的启动规格。
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Spec {
     pub exe: PathBuf,
     pub args: Vec<std::ffi::OsString>,
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Start the program with only the explicitly supplied environment.
+    pub clear_env: bool,
     pub cwd: Option<PathBuf>,
     /// 模块 + 实例名，只用于归属与登记。
     pub owner: Owner,
     /// 稳定运行多久后重置退避（默认 30 秒）。
     pub stable_after: Duration,
+}
+
+impl std::fmt::Debug for Spec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spec")
+            .field("owner", &self.owner)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Spec {
@@ -87,6 +97,7 @@ impl Spec {
             exe: exe.into(),
             args: Vec::new(),
             env: Vec::new(),
+            clear_env: false,
             cwd: None,
             owner,
             stable_after: backoff::STABLE_AFTER,
@@ -329,6 +340,9 @@ fn program_name(spec: &Spec) -> String {
 fn build_command(spec: &Spec) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(&spec.exe);
     command.args(&spec.args);
+    if spec.clear_env {
+        command.env_clear();
+    }
     for (key, value) in &spec.env {
         command.env(key, value);
     }

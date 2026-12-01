@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow, ensure};
 use fg_config::ConfigStore;
 use serde::Serialize;
 
-use crate::{CONFIG_NAME, FileConfig, TunnelKind, model::limits};
+use crate::{CONFIG_NAME, FileConfig, ManagedConnector, TunnelKind, model::limits};
 
 const MAX_INVENTORY_CONFIG_BYTES: usize = 1024 * 1024;
 
@@ -25,28 +25,28 @@ pub struct TunnelEntry {
 impl CloudflaredInventory {
     /// Loads the inventory without preparing any processes or external clients.
     pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
-        let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
+        Ok(load_config(store)?.as_ref().map(Self::from_config))
+    }
+
+    /// Prepares an explicitly requested connector from the same snapshot as its inventory.
+    pub fn prepare(store: &ConfigStore) -> Result<Option<(Self, Option<ManagedConnector>)>> {
+        let Some(config) = load_config(store)? else {
             return Ok(None);
         };
-        ensure!(
-            bytes.len() <= MAX_INVENTORY_CONFIG_BYTES,
-            "cloudflared.json exceeds the 1 MiB inventory limit"
-        );
-        let FileConfig { tunnels, .. } = serde_json::from_slice(&bytes).map_err(|error| {
-            anyhow!(
-                "invalid cloudflared.json at line {}, column {}",
-                error.line(),
-                error.column()
-            )
-        })?;
-        ensure!(
-            tunnels.len() <= limits::TUNNELS_MAX,
-            "cloudflared.json exceeds the {}-tunnel inventory limit",
-            limits::TUNNELS_MAX
-        );
-        Ok(Some(Self {
-            tunnels: tunnels
-                .into_iter()
+        let inventory = Self::from_config(&config);
+        let managed = if config.manage_tunnel {
+            Some(ManagedConnector::new(store, config)?)
+        } else {
+            None
+        };
+        Ok(Some((inventory, managed)))
+    }
+
+    fn from_config(config: &FileConfig) -> Self {
+        Self {
+            tunnels: config
+                .tunnels
+                .iter()
                 .map(|tunnel| TunnelEntry {
                     key: label(&tunnel.key, limits::NAME_MAX_CHARS),
                     name: label(&tunnel.name, limits::NAME_MAX_CHARS),
@@ -55,8 +55,31 @@ impl CloudflaredInventory {
                     mode: tunnel.kind,
                 })
                 .collect(),
-        }))
+        }
     }
+}
+
+fn load_config(store: &ConfigStore) -> Result<Option<FileConfig>> {
+    let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
+        return Ok(None);
+    };
+    ensure!(
+        bytes.len() <= MAX_INVENTORY_CONFIG_BYTES,
+        "cloudflared.json exceeds the 1 MiB inventory limit"
+    );
+    let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow!(
+            "invalid cloudflared.json at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    ensure!(
+        config.tunnels.len() <= limits::TUNNELS_MAX,
+        "cloudflared.json exceeds the {}-tunnel inventory limit",
+        limits::TUNNELS_MAX
+    );
+    Ok(Some(config))
 }
 
 fn label(value: &str, limit: usize) -> String {

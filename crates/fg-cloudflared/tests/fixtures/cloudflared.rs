@@ -30,7 +30,7 @@ fn json_escape(text: &str) -> String {
     out
 }
 
-fn record(path: &str, args: &[String], token: &str) {
+fn record(path: &std::path::Path, args: &[String], token: &str) {
     let mut body = String::from("{\"args\":[");
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
@@ -42,9 +42,15 @@ fn record(path: &str, args: &[String], token: &str) {
     }
     body.push_str("],\"tunnelToken\":\"");
     body.push_str(&json_escape(token));
-    body.push_str("\"}");
+    body.push_str("\",\"inheritedEnvironment\":");
+    body.push_str(if env::var_os("FERRUMGATE_FIXTURE_INHERITED").is_some() {
+        "true"
+    } else {
+        "false"
+    });
+    body.push('}');
     // Readers use the final file's existence as the readiness signal.
-    let staged = format!("{path}.{}.tmp", process::id());
+    let staged = path.with_extension(format!("{}.tmp", process::id()));
     std::fs::write(&staged, body).expect("write complete fixture record");
     std::fs::rename(staged, path).expect("publish complete fixture record");
 }
@@ -57,7 +63,14 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let token = env::var("TUNNEL_TOKEN").unwrap_or_default();
     if let Ok(path) = env::var("FGCLOUDFLARED_RECORD") {
-        record(&path, &args, &token);
+        record(std::path::Path::new(&path), &args, &token);
+    }
+    if let Some(config) = args.windows(2).find(|pair| pair[0] == "--config") {
+        record(
+            &std::path::Path::new(&config[1]).with_extension("fixture.json"),
+            &args,
+            &token,
+        );
     }
     if args.iter().any(|arg| arg == "--version") {
         println!("cloudflared 2026.1.0 (fixture)");
