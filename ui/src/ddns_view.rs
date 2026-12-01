@@ -52,6 +52,7 @@ struct Task {
     group: String,
     provider: String,
     record_count: usize,
+    status: Option<TaskRuntime>,
 }
 
 impl Task {
@@ -62,6 +63,21 @@ impl Task {
             &self.name
         }
     }
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct TaskRuntime {
+    invalid_config: Option<bool>,
+    last_check: Option<String>,
+    last_success: Option<String>,
+    next_check: Option<String>,
+    last_error: Option<TaskRuntimeError>,
+}
+
+#[derive(Clone, Deserialize, PartialEq)]
+struct TaskRuntimeError {
+    time: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +221,18 @@ struct SelectedTask {
     key: String,
     name: String,
     path: String,
+    runtime: Option<TaskRuntime>,
+}
+
+impl SelectedTask {
+    fn new(task: &Task, path: String) -> Self {
+        Self {
+            key: task.key.clone(),
+            name: task.label().to_owned(),
+            path,
+            runtime: task.status.clone(),
+        }
+    }
 }
 
 fn valid_task_key(key: &str) -> bool {
@@ -289,11 +317,7 @@ pub fn DdnsView() -> impl IntoView {
             let next = previous.as_ref().and_then(|previous| {
                 rows.iter()
                     .find(|task| task.key == previous.key)
-                    .map(|task| SelectedTask {
-                        key: task.key.clone(),
-                        name: task.label().to_owned(),
-                        path: previous.path.clone(),
-                    })
+                    .map(|task| SelectedTask::new(task, previous.path.clone()))
             });
             let page = if requested > 1 {
                 task_query.with_untracked(|query| {
@@ -362,9 +386,7 @@ pub fn DdnsView() -> impl IntoView {
                     let rendered = page.rows.iter().map(|task| {
                         let key = task.key.clone();
                         let name = task.label().to_owned();
-                        let selection = records_path(&key).map(|path| SelectedTask {
-                            key: key.clone(), name: name.clone(), path,
-                        });
+                        let selection = records_path(&key).map(|path| SelectedTask::new(task, path));
                         let unavailable = selection.is_none();
                         view! {
                             <tr>
@@ -409,6 +431,20 @@ pub fn DdnsView() -> impl IntoView {
                     }.into_any()
                 })}
             </section>
+            {move || selected.with(|selection| {
+                let Some(item) = selection else { return ().into_any(); };
+                let snapshot = tasks.with(|result| match result {
+                    Load::Pending => status("正在刷新运行状态…"),
+                    Load::Failed(_) => status("当前运行状态无法读取。"),
+                    Load::Ready(_) => task_runtime_summary(item.runtime.as_ref()),
+                });
+                view! {
+                    <section class="module-panel configuration-panel" aria-labelledby="ddns-runtime-heading">
+                        <h2 id="ddns-runtime-heading">"任务运行状态 · "{item.name.clone()}</h2>
+                        {snapshot}
+                    </section>
+                }.into_any()
+            })}
             <section class="module-panel configuration-panel">
                 <h2>"DNS 记录"</h2>
                 {move || selected.with(|selection| {
@@ -1070,6 +1106,69 @@ fn enabled_badge(enabled: bool) -> impl IntoView {
     }
 }
 
+fn task_runtime_summary(runtime: Option<&TaskRuntime>) -> AnyView {
+    let Some(runtime) = runtime else {
+        return status("尚无此任务的运行状态。");
+    };
+    let config = match runtime.invalid_config {
+        Some(true) => "配置校验发现问题",
+        Some(false) => "未记录配置校验问题",
+        None => "暂无校验状态",
+    };
+    let times = [
+        ("最近检查（UTC）", runtime.last_check.as_deref()),
+        ("最近成功（UTC）", runtime.last_success.as_deref()),
+        ("下次检查（UTC）", runtime.next_check.as_deref()),
+        (
+            "最近错误（UTC）",
+            runtime
+                .last_error
+                .as_ref()
+                .and_then(|error| error.time.as_deref()),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, time)| {
+        let value = match time.and_then(utc_runtime_time) {
+            Some(time) => view! {
+                <time datetime=time.to_owned()>{time.to_owned()}</time>
+            }
+            .into_any(),
+            None => "—".into_any(),
+        };
+        view! { <div><dt>{label}</dt><dd>{value}</dd></div> }
+    })
+    .collect_view();
+    view! {
+        <dl class="metrics">
+            <div><dt>"配置校验"</dt><dd>{config}</dd></div>
+            {times}
+        </dl>
+    }
+    .into_any()
+}
+
+fn utc_runtime_time(value: &str) -> Option<&str> {
+    let stamp = value.strip_suffix('Z')?;
+    let (seconds, fraction) = stamp
+        .split_once('.')
+        .map_or((stamp, None), |(whole, nanos)| (whole, Some(nanos)));
+    (seconds.len() == 19
+        && seconds
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                10 => byte == b'T',
+                13 | 16 => byte == b':',
+                _ => byte.is_ascii_digit(),
+            })
+        && fraction.is_none_or(|nanos| {
+            (1..=9).contains(&nanos.len()) && nanos.bytes().all(|byte| byte.is_ascii_digit())
+        }))
+    .then_some(value)
+}
+
 fn status(message: &'static str) -> AnyView {
     view! { <p class="configuration-message" role="status">{message}</p> }.into_any()
 }
@@ -1099,9 +1198,9 @@ fn page_controls(
 #[cfg(test)]
 mod tests {
     use super::{
-        GlobalSettingsComparison, RecordComparison, SavedTasksPage, Task, TaskComparison,
-        records_path, saved_records_comparison_path, saved_records_path,
-        saved_task_comparison_path, saved_task_path,
+        GlobalSettingsComparison, RecordComparison, SavedTasksPage, SelectedTask, Task,
+        TaskComparison, records_path, saved_records_comparison_path, saved_records_path,
+        saved_task_comparison_path, saved_task_path, utc_runtime_time,
     };
     use serde_json::json;
 
@@ -1205,6 +1304,63 @@ mod tests {
         assert_eq!(task.group, "sites");
         assert_eq!(task.record_count, 0);
         assert!(!task.enable);
+        assert!(task.status.is_none());
+    }
+
+    #[test]
+    fn selected_task_uses_the_latest_runtime_summary() {
+        let mut response = json!({
+            "key":"wan","name":"WAN","enable":true,"group":"","provider":"cloudflare","recordCount":1,
+            "status":{
+                "invalidConfig":true,
+                "lastCheck":"2026-12-01T01:02:03Z",
+                "lastSuccess":null,
+                "nextCheck":"2026-12-01T01:02:33.123456789Z",
+                "lastError":{"time":"2026-12-01T01:02:02Z","message":"fixture-private-error"},
+                "ipv4":"192.0.2.1",
+            },
+        });
+        let active: Task = serde_json::from_value(response.clone()).unwrap();
+        let selection = SelectedTask::new(&active, records_path(&active.key).unwrap());
+        let runtime = selection.runtime.as_ref().unwrap();
+        assert_eq!(runtime.invalid_config, Some(true));
+        assert_eq!(
+            runtime.last_check.as_deref().and_then(utc_runtime_time),
+            Some("2026-12-01T01:02:03Z")
+        );
+        assert_eq!(
+            runtime.next_check.as_deref().and_then(utc_runtime_time),
+            Some("2026-12-01T01:02:33.123456789Z")
+        );
+        assert_eq!(
+            runtime
+                .last_error
+                .as_ref()
+                .and_then(|error| error.time.as_deref())
+                .and_then(utc_runtime_time),
+            Some("2026-12-01T01:02:02Z")
+        );
+        assert!(runtime.last_success.is_none());
+
+        response["status"]["invalidConfig"] = json!(false);
+        response["status"]["lastSuccess"] = json!("2026-12-01T01:02:40Z");
+        let updated: Task = serde_json::from_value(response).unwrap();
+        let updated = SelectedTask::new(&updated, selection.path.clone());
+        assert!(updated != selection);
+        assert_eq!((updated.key, updated.path), (selection.key, selection.path));
+    }
+
+    #[test]
+    fn invalid_runtime_times_are_omitted() {
+        for input in [
+            "fixture-private-error",
+            "2026-12-01T01:02:03+08:00",
+            "2026-12-01T01:02:03.Z",
+            "2026-12-01T01:02:03.1234567890Z",
+            "2026-12-01T01:02:03Z\n",
+        ] {
+            assert!(utc_runtime_time(input).is_none());
+        }
     }
 
     #[test]
