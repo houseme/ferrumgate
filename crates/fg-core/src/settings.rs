@@ -244,8 +244,8 @@ impl Settings {
                 });
             }
         };
-        let http = listener_address(&self.listen);
-        let https = listener_address(&self.https_listen);
+        let http = management_bind_address(&self.listen).ok();
+        let https = management_bind_address(&self.https_listen).ok();
         check(
             http.is_some(),
             "listen",
@@ -256,11 +256,13 @@ impl Settings {
             "httpsListen",
             "expected :port or an IP socket address",
         );
-        check(
-            https.is_none() || http != https,
-            "httpsListen",
-            "must differ from listen",
-        );
+        let overlap = http.zip(https).is_some_and(|(http, https)| {
+            http == https
+                || (http.port() == https.port()
+                    && http.is_ipv4() == https.is_ipv4()
+                    && (http.ip().is_unspecified() || https.ip().is_unspecified()))
+        });
+        check(!overlap, "httpsListen", "must differ from listen");
         check(
             !self.force_https || !self.https_listen.is_empty(),
             "forceHTTPS",
@@ -505,20 +507,6 @@ pub fn management_bind_address(value: &str) -> Result<SocketAddr, AddrParseError
         return Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
     }
     value.parse()
-}
-
-fn listener_address(value: &str) -> Option<SocketAddr> {
-    let (_, port) = value.rsplit_once(':')?;
-    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    if value.starts_with(':') && !value[1..].contains(':') {
-        return Some(SocketAddr::new(
-            Ipv4Addr::UNSPECIFIED.into(),
-            port.parse().ok()?,
-        ));
-    }
-    value.parse().ok()
 }
 
 fn valid_safe_path(path: &str) -> bool {

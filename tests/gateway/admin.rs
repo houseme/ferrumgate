@@ -578,6 +578,29 @@ async fn management_applies_settings_live_and_restarts_with_saved_listener_and_m
     assert_eq!(view["listen"], "127.0.0.1:1");
     assert_eq!(view["restartRequired"], false);
 
+    let before = store.load_raw("ferrumgate")?;
+    let mut conflicting = request(
+        Method::PUT,
+        "/api/system/settings",
+        "localhost",
+        full(r#"{"listen":":16680","httpsListen":"127.0.0.1:16680"}"#),
+    );
+    conflicting
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse()?);
+    conflicting
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    let rejected = send(&mut client, conflicting).await?;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let rejected: Value =
+        serde_json::from_slice(&rejected.into_body().collect().await?.to_bytes())?;
+    assert_eq!(
+        rejected["fields"],
+        json!([{ "field": "httpsListen", "message": "must differ from listen" }])
+    );
+    assert_eq!(store.load_raw("ferrumgate")?, before);
+
     let mut put = request(
         Method::PUT,
         "/api/system/settings",

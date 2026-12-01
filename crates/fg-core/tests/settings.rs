@@ -203,10 +203,22 @@ fn validates_listener_addresses_and_dependencies() {
         rejected(json!({"listen": listen}), "listen");
     }
     rejected(json!({"httpsListen": "localhost:8443"}), "httpsListen");
-    rejected(
-        json!({"listen": ":443", "httpsListen": "0.0.0.0:443"}),
-        "httpsListen",
-    );
+    for (listen, https) in [
+        (":443", "127.0.0.1:443"),
+        ("127.0.0.1:443", ":443"),
+        (":443", "0.0.0.0:443"),
+        ("[::1]:443", "[::]:443"),
+    ] {
+        rejected(
+            json!({"listen": listen, "httpsListen": https}),
+            "httpsListen",
+        );
+    }
+    for https in ["127.0.0.2:443", "[::1]:443", "127.0.0.1:8443"] {
+        normalized(json!({"listen": ":443", "httpsListen": https}))
+            .validate(&REGISTRY)
+            .unwrap();
+    }
     rejected(json!({"forceHTTPS": true}), "forceHTTPS");
     normalized(json!({"forceHTTPS":true,"httpsListen":"[::1]:443"}))
         .validate(&REGISTRY)
