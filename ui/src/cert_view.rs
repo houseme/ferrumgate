@@ -15,6 +15,7 @@ use crate::{
 };
 
 const DOMAIN_PREVIEW: usize = 6;
+const SAN_PAGE_SIZE: usize = 20;
 const CERTIFICATES_PATH: &str = "api/ssl/certs";
 const RENEWAL_SETTINGS_PATH: &str = "api/ssl/settings";
 
@@ -82,7 +83,7 @@ impl<'de> Deserialize<'de> for ConfiguredIdentifiers {
             fn visit_seq<S: SeqAccess<'de>>(self, mut values: S) -> Result<Self::Value, S::Error> {
                 let mut preview = ConfiguredIdentifiers::default();
                 while let Some(value) = values.next_element::<String>()? {
-                    if let Some(identifier) = configured_identifier(&value) {
+                    if let Some(identifier) = certificate_identifier(&value, false) {
                         preview.total += 1;
                         if preview.shown.len() < DOMAIN_PREVIEW {
                             preview.shown.push(identifier.to_owned());
@@ -96,7 +97,7 @@ impl<'de> Deserialize<'de> for ConfiguredIdentifiers {
     }
 }
 
-fn configured_identifier(value: &str) -> Option<&str> {
+fn certificate_identifier(value: &str, allow_single_label: bool) -> Option<&str> {
     let identifier = value.trim();
     if identifier.len() > 255 {
         return None;
@@ -113,9 +114,14 @@ fn configured_identifier(value: &str) -> Option<&str> {
     if identifier.parse::<IpAddr>().is_ok() {
         return Some(identifier);
     }
-    let host = identifier.strip_prefix("*.").unwrap_or(identifier);
+    let wildcard = identifier.strip_prefix("*.");
+    let host = wildcard.unwrap_or(identifier);
     let host = host.strip_suffix('.').unwrap_or(host);
-    let (_, suffix) = host.rsplit_once('.')?;
+    let suffix = match host.rsplit_once('.') {
+        Some((_, suffix)) => suffix,
+        None if allow_single_label && wildcard.is_none() => host,
+        None => return None,
+    };
     (host.len() <= 253
         && suffix.bytes().any(|byte| byte.is_ascii_alphabetic())
         && host.split('.').all(|label| {
@@ -581,7 +587,7 @@ pub fn CertView() -> impl IntoView {
                     if list.certs.is_empty() {
                         status("暂无证书条目。").into_any()
                     } else {
-                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested)
+                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested, certificates)
                     }
                 })))}
             </section>
@@ -695,6 +701,7 @@ fn certificate_table(
     certificates: &[Certificate],
     matching: &[usize],
     requested: RwSignal<usize>,
+    snapshot: RwSignal<Option<CertList>>,
 ) -> AnyView {
     if matching.is_empty() {
         return status("没有匹配的证书。").into_any();
@@ -709,6 +716,8 @@ fn certificate_table(
             let name = cert.label().to_owned();
             let source = cert.source.label();
             let domains = cert.domain_preview();
+            let additional = (cert.domains.len() > DOMAIN_PREVIEW)
+                .then(|| issued_san_details(snapshot, index, cert.key.clone()));
             let configured = cert.configured_domain_preview();
             let date = expiry_date(&cert.not_after);
             let expiry_status = cert.expiry_status();
@@ -728,6 +737,7 @@ fn certificate_table(
                     <td>{source}</td>
                     <td>
                         {domains}
+                        {additional}
                         {configured.map(|identifiers| view! {
                             <details class="help cert-configured-identifiers">
                                 <summary>"已配置域名或 IP"</summary>
@@ -776,6 +786,71 @@ fn certificate_table(
     .into_any()
 }
 
+fn additional_issued_identifiers(domains: &[String]) -> Vec<String> {
+    domains
+        .iter()
+        .skip(DOMAIN_PREVIEW)
+        .filter_map(|domain| certificate_identifier(domain, true).map(str::to_owned))
+        .collect()
+}
+
+fn issued_san_details(
+    snapshot: RwSignal<Option<CertList>>,
+    index: usize,
+    key: String,
+) -> impl IntoView {
+    let identifiers = RwSignal::new(None::<Vec<String>>);
+    let requested = RwSignal::new(1_usize);
+    view! {
+        <details class="help cert-issued-identifiers" on:toggle=move |event| {
+            let element = event_target::<web_sys::Element>(&event);
+            let names = if element.has_attribute("open") {
+                snapshot.try_with_untracked(|snapshot| {
+                    snapshot.as_ref()?.certs.get(index)
+                        .filter(|certificate| certificate.key == key)
+                        .map(|certificate| additional_issued_identifiers(&certificate.domains))
+                }).flatten()
+            } else {
+                None
+            };
+            batch(|| {
+                let _ = requested.try_set(1);
+                let _ = identifiers.try_set(names);
+            });
+        }>
+            <summary>"更多已签发域名或 IP"</summary>
+            {move || identifiers.with(|names| names.as_deref().map(|names| issued_san_page(names, requested)))}
+        </details>
+    }
+}
+
+fn issued_san_page(names: &[String], requested: RwSignal<usize>) -> AnyView {
+    if names.is_empty() {
+        return view! { <p>"暂无其他有效标识。"</p> }.into_any();
+    }
+    let page = paginate(names, requested.get(), SAN_PAGE_SIZE);
+    let (number, count) = (page.number, page.count);
+    let summary = format!("第 {number} / {count} 页，共 {} 项", names.len());
+    let rows = page
+        .rows
+        .iter()
+        .map(|identifier| view! { <li>{identifier.clone()}</li> })
+        .collect_view();
+    view! {
+        <ul aria-label="其他已签发域名或 IP">{rows}</ul>
+        {(count > 1).then(|| view! {
+            <nav aria-label="已签发域名或 IP 分页" class="list-pagination">
+                <button type="button" class="quiet" disabled={number <= 1}
+                    on:click=move |_| requested.set(number.saturating_sub(1))>"上一页"</button>
+                <span role="status">{summary}</span>
+                <button type="button" class="quiet" disabled={number >= count}
+                    on:click=move |_| requested.set(number.saturating_add(1))>"下一页"</button>
+            </nav>
+        })}
+    }
+    .into_any()
+}
+
 fn status(message: &'static str) -> impl IntoView {
     view! { <p class="configuration-message" role="status">{message}</p> }
 }
@@ -783,6 +858,31 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issued_identifier_details_page_only_the_validated_tail_of_the_san_report() {
+        let mut report = (1..=26)
+            .map(|index| format!("name-{index}.fixture.test"))
+            .collect::<Vec<_>>();
+        report.extend(
+            [
+                "https://private.fixture.test",
+                "localhost",
+                "::1",
+                "*.fixture.test",
+                "@ignored",
+            ]
+            .map(str::to_owned),
+        );
+        let details = additional_issued_identifiers(&report);
+        assert_eq!(details.len(), 23);
+        assert_eq!(paginate(&details, 1, SAN_PAGE_SIZE).rows, &report[6..26]);
+        assert_eq!(
+            paginate(&details, 2, SAN_PAGE_SIZE).rows,
+            ["localhost", "::1", "*.fixture.test"]
+        );
+        assert!(additional_issued_identifiers(&report[..6]).is_empty());
+    }
 
     #[test]
     fn certificate_filters_compose_exact_metadata_and_distinguish_unreported_expiry() {
