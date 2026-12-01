@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
@@ -63,6 +63,19 @@ struct PanelAppearance {
     description: String,
     columns: u8,
     mobile_columns: u8,
+}
+
+#[derive(Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PanelAppearanceUpdate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subtitle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    columns: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mobile_columns: Option<u8>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -332,6 +345,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let page_number = RwSignal::new(1_usize);
     let confirmation = RwSignal::new(None::<PanelAction>);
+    let editing = RwSignal::new(false);
     let notice = RwSignal::new(None::<String>);
     let run_action = move |action: PanelAction, path: String| {
         batch(|| {
@@ -376,6 +390,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                 requested.set(true);
                                 selected.set(None);
                                 confirmation.set(None);
+                                editing.set(false);
                                 notice.set(None);
                                 load(panels, busy, PANELS_PATH.to_owned());
                             });
@@ -391,6 +406,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                 page_number.set(1);
                                 selected.set(None);
                                 confirmation.set(None);
+                                editing.set(false);
                             });
                         }/>
                 })}
@@ -428,6 +444,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                             batch(|| {
                                                 selected.set(Some((key.clone(), name.clone())));
                                                 confirmation.set(None);
+                                                editing.set(false);
                                                 notice.set(None);
                                                 load(appearance, busy, path.clone());
                                             });
@@ -453,13 +470,21 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
             {move || selected.with(|selection| selection.as_ref().map(|(key, name)| {
                 let heading = format!("{name} 的外观");
                 let action_path = administrator.then(|| panel_path(key, "")).flatten();
+                let editor_path = action_path.as_ref().map(|path| format!("{path}/appearance"));
                 let key = key.clone();
                 let source = name.clone();
                 view! {
                     <div class="configuration-toolbar"><h3>{heading}</h3></div>
-                    {move || appearance.with(panel_appearance)}
+                    {move || appearance.with(|result| {
+                        if let (true, Some(path), Load::Ready(current)) = (editing.get(), &editor_path, result) {
+                            return panel_appearance_editor(current, path.clone(), appearance, busy, editing, notice);
+                        }
+                        panel_appearance(result)
+                    })}
                     {action_path.map(|path| view! {
-                        {move || if let Some(action) = confirmation.get() {
+                        {move || if editing.get() {
+                            ().into_any()
+                        } else if let Some(action) = confirmation.get() {
                             let path = path.clone();
                             let (prompt, button_text) = match action {
                                 PanelAction::Copy => (format!("将「{source}」复制为停用草稿？"), "确认复制"),
@@ -479,7 +504,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                 </div>
                             }.into_any()
                         } else {
-                            let can_delete = panels.with(|result| {
+                            let disabled_panel = panels.with(|result| {
                                 matches!(result, Load::Ready(rows)
                                     if rows.iter().any(|panel| panel.key == key && !panel.enable))
                             });
@@ -487,7 +512,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                 (PanelAction::Copy, "复制为停用草稿"),
                                 (PanelAction::Delete, "删除停用面板"),
                             ].into_iter()
-                                .filter(|(action, _)| *action == PanelAction::Copy || can_delete)
+                                .filter(|(action, _)| *action == PanelAction::Copy || disabled_panel)
                                 .map(|(action, text)| view! {
                                     <button class="quiet" type="button" disabled=move || busy.get()
                                         on:click=move |_| {
@@ -497,7 +522,21 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                             }
                                         }>{text}</button>
                                 }).collect_view();
-                            view! { <div class="configuration-toolbar">{buttons}</div> }.into_any()
+                            let can_edit = disabled_panel && appearance.with(|result| matches!(result, Load::Ready(_)));
+                            view! {
+                                <div class="configuration-toolbar">
+                                    {can_edit.then(|| view! {
+                                        <button class="quiet" type="button" disabled=move || busy.get()
+                                            on:click=move |_| {
+                                                if !busy.get_untracked() {
+                                                    editing.set(true);
+                                                    notice.set(None);
+                                                }
+                                            }>"编辑外观"</button>
+                                    })}
+                                    {buttons}
+                                </div>
+                            }.into_any()
                         }}
                     })}
                 }
@@ -556,6 +595,143 @@ fn panel_appearance(result: &Load<PanelAppearance>) -> AnyView {
             <div><dt>"桌面列数"</dt><dd>{appearance.columns}</dd></div>
             <div><dt>"移动端列数"</dt><dd>{appearance.mobile_columns}</dd></div>
         </dl>
+    }
+    .into_any()
+}
+
+fn panel_appearance_update(
+    current: &PanelAppearance,
+    title: &str,
+    subtitle: &str,
+    columns: &str,
+    mobile_columns: &str,
+) -> Result<PanelAppearanceUpdate, &'static str> {
+    let title = title.trim();
+    let subtitle = subtitle.trim();
+    if title.chars().count() > 100 || subtitle.chars().count() > 200 {
+        return Err("标题最多 100 个字符，副标题最多 200 个字符。");
+    }
+    let (Ok(columns @ 1..=12), Ok(mobile_columns @ 1..=8)) =
+        (columns.parse::<u8>(), mobile_columns.parse::<u8>())
+    else {
+        return Err("桌面列数须为 1 到 12，移动端列数须为 1 到 8。");
+    };
+    let update = PanelAppearanceUpdate {
+        title: (title != current.title.trim()).then(|| title.to_owned()),
+        subtitle: (subtitle != current.subtitle.trim()).then(|| subtitle.to_owned()),
+        columns: (columns != current.columns).then_some(columns),
+        mobile_columns: (mobile_columns != current.mobile_columns).then_some(mobile_columns),
+    };
+    if update == PanelAppearanceUpdate::default() {
+        return Err("外观没有变更。");
+    }
+    Ok(update)
+}
+
+fn panel_appearance_editor(
+    current: &PanelAppearance,
+    path: String,
+    appearance: RwSignal<Load<PanelAppearance>>,
+    busy: RwSignal<bool>,
+    editing: RwSignal<bool>,
+    notice: RwSignal<Option<String>>,
+) -> AnyView {
+    let title = RwSignal::new(current.title.clone());
+    let subtitle = RwSignal::new(current.subtitle.clone());
+    let columns = RwSignal::new(current.columns.to_string());
+    let mobile_columns = RwSignal::new(current.mobile_columns.to_string());
+    let pending = RwSignal::new(None::<PanelAppearanceUpdate>);
+    let reviewing = move || pending.with(Option::is_some);
+    let locked = move || busy.get() || reviewing();
+    let prepare = move |event: leptos::ev::SubmitEvent| {
+        event.prevent_default();
+        if busy.get_untracked() || pending.with_untracked(Option::is_some) {
+            return;
+        }
+        let update = appearance.with_untracked(|result| match result {
+            Load::Ready(current) => panel_appearance_update(
+                current,
+                &title.get_untracked(),
+                &subtitle.get_untracked(),
+                &columns.get_untracked(),
+                &mobile_columns.get_untracked(),
+            ),
+            _ => Err("请重新读取面板外观。"),
+        });
+        match update {
+            Ok(update) => {
+                pending.set(Some(update));
+                notice.set(None);
+            }
+            Err(reason) => notice.set(Some(reason.into())),
+        }
+    };
+    let save = move |_| {
+        if busy.get_untracked() || !editing.get_untracked() {
+            return;
+        }
+        let Some(update) = pending.try_update(Option::take).flatten() else {
+            return;
+        };
+        busy.set(true);
+        notice.set(Some("正在保存面板外观…".into()));
+        let path = path.clone();
+        spawn_local(async move {
+            let message = match api::put::<PanelSummary>(&path, &update).await {
+                Ok(panel) if !panel.enable => {
+                    let _ = editing.try_set(false);
+                    if appearance.try_set(Load::Pending).is_none() {
+                        let _ = appearance.try_set(fetch_load(&path).await);
+                    }
+                    "停用面板外观已保存。"
+                }
+                Ok(_) => Error::BadResponse.notice(),
+                Err(Error::Http(401)) => "会话已失效。请刷新页面后重新登录。",
+                Err(Error::Http(404)) => "面板已不存在。请刷新清单。",
+                Err(Error::Http(409)) => "面板已启用或配置已变更。请重新读取面板后再试。",
+                Err(error) => error.notice(),
+            };
+            batch(|| {
+                let _ = notice.try_set(Some(message.into()));
+                let _ = busy.try_set(false);
+            });
+        });
+    };
+    view! {
+        <form class="perf-card-body" on:submit=prepare>
+            <label for="panel-title">"标题"</label>
+            <input id="panel-title" type="text" readonly=locked prop:value=move || title.get()
+                on:input=move |event| title.set(event_target_value(&event))/>
+            <label for="panel-subtitle">"副标题"</label>
+            <input id="panel-subtitle" type="text" readonly=locked prop:value=move || subtitle.get()
+                on:input=move |event| subtitle.set(event_target_value(&event))/>
+            <label for="panel-columns">"桌面列数"</label>
+            <input id="panel-columns" type="number" min="1" max="12" step="1" required
+                readonly=locked prop:value=move || columns.get()
+                on:input=move |event| columns.set(event_target_value(&event))/>
+            <label for="panel-mobile-columns">"移动端列数"</label>
+            <input id="panel-mobile-columns" type="number" min="1" max="8" step="1" required
+                readonly=locked prop:value=move || mobile_columns.get()
+                on:input=move |event| mobile_columns.set(event_target_value(&event))/>
+            {move || if reviewing() {
+                view! {
+                    <p class="help">"保存这组外观设置到停用面板？"</p>
+                    <button type="button" class="quiet"
+                        on:click=move |_| pending.set(None)>"返回修改"</button>
+                    <button type="button" disabled=move || busy.get()
+                        on:click=save.clone()>"确认保存"</button>
+                }.into_any()
+            } else {
+                view! {
+                    <button type="button" class="quiet" disabled=move || busy.get()
+                        on:click=move |_| {
+                            editing.set(false);
+                            notice.set(None);
+                        }>"取消"</button>
+                    <button type="submit" disabled=move || busy.get()>"检查变更"</button>
+                }.into_any()
+            }}
+        </form>
     }
     .into_any()
 }
@@ -735,6 +911,35 @@ mod tests {
             assert_eq!(panel_path(invalid, ""), None);
         }
         assert_eq!(panel_path(&"x".repeat(65), ""), None);
+    }
+
+    #[test]
+    fn appearance_patch_checks_bounds_and_sends_only_changed_fields() {
+        let current = PanelAppearance {
+            title: " Draft ".into(),
+            subtitle: "First\nSecond".into(),
+            description: "Keep this".into(),
+            columns: 6,
+            mobile_columns: 2,
+        };
+        let patch = panel_appearance_update(&current, &current.title, &current.subtitle, "6", "8")
+            .expect("mobile column change");
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            serde_json::json!({"mobileColumns": 8}),
+        );
+        let patch = panel_appearance_update(&current, "Draft", " ", "6", "2")
+            .expect("subtitle can be cleared");
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            serde_json::json!({"subtitle": ""})
+        );
+        assert!(panel_appearance_update(&current, "Draft", &current.subtitle, "6", "2").is_err());
+        assert!(panel_appearance_update(&current, &"🌍".repeat(100), "", "12", "1").is_ok());
+        assert!(panel_appearance_update(&current, &"🌍".repeat(101), "", "12", "1").is_err());
+        assert!(panel_appearance_update(&current, "", &"工".repeat(201), "12", "1").is_err());
+        assert!(panel_appearance_update(&current, "", "", "13", "1").is_err());
+        assert!(panel_appearance_update(&current, "", "", "1", "0").is_err());
     }
 
     #[test]
