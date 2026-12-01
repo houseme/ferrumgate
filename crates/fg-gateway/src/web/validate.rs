@@ -283,11 +283,11 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
                 reason: "panel 站点需要合法的导航面板键".to_string(),
             })
         }
-        "proxy" | "redirect" | "static" | "text" | "panel" => {}
+        "proxy" | "redirect" | "static" | "text" | "panel" | "close" => {}
         other => problems.push(Problem {
             field: field("siteType"),
             reason: format!(
-                "siteType 只能为 proxy、redirect、static、text 或 panel，当前为 {other:?}"
+                "siteType 只能为 proxy、redirect、static、text、panel 或 close，当前为 {other:?}"
             ),
         }),
     }

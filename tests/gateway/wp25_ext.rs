@@ -25,7 +25,6 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use std::convert::Infallible;
 use tokio::{
     net::{TcpListener, TcpStream},
     time::timeout,
@@ -222,9 +221,7 @@ async fn spawn_frontend(proxy: Proxy) -> Result<SocketAddr> {
                         TokioIo::new(stream),
                         service_fn(move |request: Request<Incoming>| {
                             let proxy = proxy.clone();
-                            async move {
-                                Ok::<_, Infallible>(proxy.forward(request, peer, None, None).await)
-                            }
+                            async move { proxy.forward(request, peer, None, None).await }
                         }),
                     )
                     .await;

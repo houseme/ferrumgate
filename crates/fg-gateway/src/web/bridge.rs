@@ -56,6 +56,7 @@ pub(crate) type CompiledSiteHandler = RouteAction;
 ///   charset=utf-8`).
 /// - `static`: `SiteResponse::Static` rooted at `root`.
 /// - `panel`: render the named panel after site access and authentication.
+/// - `close`: abort the exchange without sending response headers.
 ///
 /// The compile of static sites touches the filesystem (canonicalizing
 /// and opening the root), so — like `SiteResponse::compile` itself —
@@ -129,8 +130,9 @@ pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Ve
                 source,
             })))
         }
+        "close" => Ok(CompiledSiteHandler::Close),
         other => Err(vec![format!(
-            "site {label}: unknown site_type {other:?} (expected proxy, redirect, static, text or panel)"
+            "site {label}: unknown site_type {other:?} (expected proxy, redirect, static, text, panel or close)"
         )]),
     }
 }

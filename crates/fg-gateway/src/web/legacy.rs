@@ -151,12 +151,10 @@ async fn serve_http(
     let result = {
         let service = service_fn(|request| async {
             let current = state.load_full();
-            Ok::<_, std::convert::Infallible>(
-                current
-                    .proxy
-                    .forward(request, peer, tls_identity, Some(&tunnel))
-                    .await,
-            )
+            current
+                .proxy
+                .forward(request, peer, tls_identity, Some(&tunnel))
+                .await
         });
         let connection = http
             .serve_connection(TokioIo::new(stream), service)
@@ -197,12 +195,10 @@ async fn serve_h2(
         let current = state.load_full();
         let tls_identity = tls_identity.clone();
         async move {
-            Ok::<_, std::convert::Infallible>(
-                current
-                    .proxy
-                    .forward(request, peer, Some(&tls_identity), None)
-                    .await,
-            )
+            current
+                .proxy
+                .forward(request, peer, Some(&tls_identity), None)
+                .await
         }
     });
     let connection = http.serve_connection(TokioIo::new(stream), service);

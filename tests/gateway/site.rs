@@ -12,6 +12,50 @@ use super::common::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn close_site_aborts_http1_without_sending_a_response() -> Result<()> {
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::time::timeout;
+
+    let directory = tempfile::tempdir()?;
+    let config = json!({
+        "settings": {"enable": true, "statsEnabled": true},
+        "listeners": [{
+            "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": 0,
+            "sites": [
+                {"key": "disconnect", "domains": ["close.test"], "siteType": "close",
+                 "accessLog": true, "accessDeny": ["127.0.0.0/8"],
+                 "rateLimit": {"enable": true, "rate": 0.001, "burst": 1}},
+                {"key": "text", "domains": ["text.test"], "siteType": "text",
+                 "textBody": "still a response", "textStatusCode": 444}
+            ]
+        }]
+    });
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    // Repeated requests from the same denied source still disconnect.
+    for _ in 0..2 {
+        let mut stream = connect(gateway.addr).await?;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: close.test\r\n\r\n")
+            .await?;
+        let mut byte = [0];
+        assert_eq!(timeout(DEADLINE, stream.read(&mut byte)).await??, 0);
+        let log = gateway.wait_log("site access response headers in").await?;
+        assert!(log.contains("status=444"), "{log}");
+    }
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    let (status, body) = get(&mut client, "text.test", "/").await?;
+    assert_eq!(status, 444);
+    assert_eq!(body, "still a response");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_locations_route_after_site_authentication_and_rewrite() -> Result<()> {
     use hyper::header::AUTHORIZATION;
     use serde_json::{Value, json};

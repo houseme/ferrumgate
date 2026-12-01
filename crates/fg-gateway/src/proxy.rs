@@ -67,6 +67,22 @@ impl From<Either<DataBody, Empty<Bytes>>> for RequestBody {
 type ProxyBody = Either<DataBody, LocalBody>;
 type Reply = Response<ProxyBody>;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Disconnect;
+
+impl std::fmt::Display for Disconnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("site closed the HTTP exchange")
+    }
+}
+
+impl std::error::Error for Disconnect {}
+
+const DISCONNECT_STATUS: StatusCode = match StatusCode::from_u16(444) {
+    Ok(status) => status,
+    Err(_) => unreachable!(),
+};
+
 pub(crate) struct ResponseBody {
     inner: ProxyBody,
     observation: Option<ResponseBytes>,
@@ -325,48 +341,52 @@ impl Proxy {
         peer: SocketAddr,
         tls_identity: Option<&ConnectionIdentity>,
         tunnel: Option<&OnceLock<Tunnel>>,
-    ) -> Response<ResponseBody> {
-        if self.routes.observations.is_none() && !self.routes.access_logs {
-            return self
-                .forward_request(request, peer, tls_identity, tunnel, None)
-                .await
-                .map(|inner| ResponseBody {
-                    inner,
-                    observation: None,
-                });
-        }
-        let is_head = request.method() == Method::HEAD;
+    ) -> Result<Response<ResponseBody>, Disconnect> {
+        let observe = self.routes.observations.is_some() || self.routes.access_logs;
+        let is_head = observe && request.method() == Method::HEAD;
         let mut observed = None;
         let response = self
-            .forward_request(request, peer, tls_identity, tunnel, Some(&mut observed))
+            .forward_request(
+                request,
+                peer,
+                tls_identity,
+                tunnel,
+                observe.then_some(&mut observed),
+            )
             .await;
         let status = response.status();
-        response.map(|inner| {
-            let observation = observed.and_then(
-                |ObservedRequest {
-                     route,
-                     started,
-                     active,
-                 }| {
-                    let elapsed = started.elapsed();
-                    if let Some(log) = &route.access_log {
-                        log.record(status, elapsed);
-                    }
-                    let active = active?;
-                    let minute = passive::record(&active.0, status.as_u16(), elapsed);
-                    // A completed HTTP handshake is not an active upgraded tunnel.
-                    (!is_head
-                        && !inner.is_end_stream()
-                        && !matches!(status.as_u16(), 100..=199 | 204 | 304))
-                    .then(move || ResponseBytes {
-                        active,
-                        minute,
-                        bytes: 0,
-                    })
-                },
-            );
-            ResponseBody { inner, observation }
-        })
+        let disconnect =
+            status == DISCONNECT_STATUS && response.extensions().get::<Disconnect>().is_some();
+        let observation = observed.and_then(
+            |ObservedRequest {
+                 route,
+                 started,
+                 active,
+             }| {
+                let elapsed = started.elapsed();
+                if let Some(log) = &route.access_log {
+                    log.record(status, elapsed);
+                }
+                let active = active?;
+                let minute = passive::record(&active.0, status.as_u16(), elapsed);
+                // A completed HTTP handshake is not an active upgraded tunnel.
+                (!disconnect
+                    && !is_head
+                    && !response.body().is_end_stream()
+                    && !matches!(status.as_u16(), 100..=199 | 204 | 304))
+                .then(move || ResponseBytes {
+                    active,
+                    minute,
+                    bytes: 0,
+                })
+            },
+        );
+        if disconnect {
+            // Hyper drops an HTTP/1 connection or resets an HTTP/2 stream
+            // when the service future fails before returning response headers.
+            return Err(Disconnect);
+        }
+        Ok(response.map(|inner| ResponseBody { inner, observation }))
     }
 
     async fn forward_request<'a>(
@@ -460,6 +480,14 @@ impl Proxy {
                     active: route.observation.as_ref().map(ActiveSite::new),
                 });
             }
+            if matches!(route.action, RouteAction::Close) {
+                // The response type carries the recorded status internally.
+                // Only an explicit marker requests a disconnect. Configured
+                // responses and upstream responses may also carry status 444.
+                let mut response = reply(DISCONNECT_STATUS);
+                response.extensions_mut().insert(Disconnect);
+                return response;
+            }
             if let Some(limiter) = &route.limiter
                 && limiter
                     .acquire(peer.ip().to_canonical(), SystemTime::now())
@@ -474,6 +502,7 @@ impl Proxy {
             }
             let error_page = route.error_page.as_deref();
             let options: &config::SiteProxyOptions = match &route.action {
+                RouteAction::Close => unreachable!("handled before site processing"),
                 RouteAction::Proxy(route) => &route.options,
                 RouteAction::Panel(panel) => {
                     if !panel.source.permits(peer.ip()) {

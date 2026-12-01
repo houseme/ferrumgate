@@ -86,6 +86,7 @@ pub(crate) enum RouteAction {
     Proxy(ProxyRoute),
     Response(SiteResponse),
     Panel(Box<PanelRoute>),
+    Close,
 }
 
 pub(crate) struct PanelRoute {

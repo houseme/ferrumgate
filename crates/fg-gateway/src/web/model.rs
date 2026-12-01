@@ -113,7 +113,7 @@ pub struct Site {
     pub group: String,
     /// Domain rules; at most one `*` per entry.
     pub domains: Vec<String>,
-    /// proxy | redirect | static | text | panel.
+    /// proxy | redirect | static | text | panel | close.
     #[serde(alias = "type")]
     pub site_type: String,
     /// The navigation panel key (site_type = panel).

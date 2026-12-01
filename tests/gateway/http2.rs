@@ -87,6 +87,48 @@ async fn h2_client(
     Ok(sender)
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn close_site_resets_http2_stream_without_closing_the_connection() -> Result<()> {
+    use serde_json::json;
+
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let identity = ca.identity("close.test")?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key": "fixture", "enable": true, "source": "upload", "remark": "close-fixture",
+            "certPem": identity.cert.pem(), "keyPem": identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "enable": true, "listenIp": "127.0.0.1", "port": 0, "tls": true,
+                "sites": [{"domains": ["close.test"], "siteType": "close"}]
+            }]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let sender = h2_client(ca.connect(gateway.addr, "close.test", b"h2").await?).await?;
+    for host in ["close.test", "close.test", "other.test"] {
+        let (response, _) = timeout(DEADLINE, sender.clone().ready())
+            .await??
+            .send_request(h2_request(host, false), true)?;
+        let response = timeout(DEADLINE, response).await?;
+        if host == "close.test" {
+            let error = response.expect_err("the site must send a reset before response headers");
+            assert!(error.is_reset() && error.is_remote(), "{error}");
+        } else {
+            assert_eq!(response?.status(), 421);
+        }
+    }
+    Ok(())
+}
+
 fn h2_request(host: &str, grpc: bool) -> Request<()> {
     let request = Request::builder().uri(format!("https://{host}/echo.Service/Chat?name=%2F"));
     if grpc {
