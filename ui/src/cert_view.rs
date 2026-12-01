@@ -1,8 +1,9 @@
 use std::cmp::Ordering;
 
 use leptos::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use wasm_bindgen::JsValue;
+use wasm_bindgen_futures::spawn_local;
 use web_sys::js_sys::Date;
 
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
 };
 
 const DOMAIN_PREVIEW: usize = 6;
+const CERTIFICATES_PATH: &str = "api/ssl/certs";
 const RENEWAL_SETTINGS_PATH: &str = "api/ssl/settings";
 
 #[derive(Deserialize)]
@@ -43,19 +45,25 @@ struct Certificate {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AcmeRenewal {
-    automatic_enabled: bool,
-    issuer_available: bool,
+    automatic_enabled: Option<bool>,
+    issuer_available: Option<bool>,
     reason: Option<RenewalReason>,
 }
 
 impl AcmeRenewal {
     fn automation_status(&self) -> &'static str {
-        if !self.automatic_enabled {
-            "自动续签已停用"
-        } else if !self.issuer_available {
-            "目录签发暂不可用"
-        } else {
-            "自动续签已启用"
+        match self.automatic_enabled {
+            Some(true) => "已配置自动续签",
+            Some(false) => "自动续签已停用",
+            None => "自动续签配置未知",
+        }
+    }
+
+    fn issuer_status(&self) -> &'static str {
+        match self.issuer_available {
+            Some(true) => "目录签发器可用",
+            Some(false) => "目录签发暂不可用",
+            None => "目录签发器状态未知",
         }
     }
 }
@@ -146,62 +154,141 @@ impl Certificate {
     }
 
     fn expiry_status(&self) -> Option<&'static str> {
-        if !self.not_after.is_empty() && self.days_remaining.is_none() {
-            Some("已过期")
-        } else if let Some(reason) = self
-            .acme_renewal
+        (!matches!(
+            self.renewal_reason(),
+            Some(RenewalReason::InvalidValidity | RenewalReason::NotYetValid)
+        ) && expiry_seconds(&self.not_after).is_some()
+            && self.days_remaining.is_none())
+        .then_some("已过期")
+    }
+
+    fn renewal_reason(&self) -> Option<&RenewalReason> {
+        self.acme_renewal
             .as_ref()
             .and_then(|renewal| renewal.reason.as_ref())
-        {
-            Some(reason.label())
-        } else if self.needs_renewal {
-            Some("需续签")
-        } else {
-            None
-        }
+    }
+
+    fn renewal_status(&self) -> Option<&'static str> {
+        self.renewal_reason()
+            .map(RenewalReason::label)
+            .or(self.needs_renewal.then_some("需续签"))
     }
 }
 
-fn expiry_date(seconds: &str) -> Option<String> {
+fn expiry_seconds(seconds: &str) -> Option<u64> {
     // The list API supplies Unix seconds as a string. Zero can also
     // represent a pre-epoch date, and ECMAScript Date has a finite range.
-    let seconds = seconds.parse::<u64>().ok()?;
-    (seconds != 0 && seconds <= 8_640_000_000_000)
-        .then(|| Date::new(&JsValue::from_f64(seconds as f64 * 1000.0)))
-        .and_then(|date| date.to_iso_string().as_string())
+    seconds
+        .parse::<u64>()
+        .ok()
+        .filter(|seconds| (1..=8_640_000_000_000).contains(seconds))
 }
 
-fn notice(error: &Error) -> &'static str {
+fn expiry_date(seconds: &str) -> Option<String> {
+    let seconds = expiry_seconds(seconds)?;
+    Date::new(&JsValue::from_f64(seconds as f64 * 1000.0))
+        .to_iso_string()
+        .as_string()
+}
+
+fn notice(error: &Error, not_found: &'static str) -> &'static str {
     match error {
         Error::Http(401) => "会话已失效。请刷新页面后重新登录。",
         Error::Http(403) => "SSL 模块未启用，或当前会话无读取权限。",
-        Error::Http(404) => "此实例未提供证书条目接口。",
+        Error::Http(404) => not_found,
         Error::Http(503) => "证书配置读取繁忙。请稍后重试。",
         _ => error.notice(),
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadState {
+    Idle,
+    Pending,
+    Ready,
+    Failed(&'static str),
+}
+
+fn read_snapshot<T: DeserializeOwned + Send + Sync + 'static>(
+    snapshot: RwSignal<Option<T>>,
+    read: RwSignal<ReadState>,
+    path: &'static str,
+    not_found: &'static str,
+) {
+    if read.get_untracked() == ReadState::Pending {
+        return;
+    }
+    read.set(ReadState::Pending);
+    spawn_local(async move {
+        finish_snapshot(snapshot, read, api::get(path).await, not_found);
+    });
+}
+
+fn finish_snapshot<T: Send + Sync + 'static>(
+    snapshot: RwSignal<Option<T>>,
+    read: RwSignal<ReadState>,
+    result: Result<T, Error>,
+    not_found: &'static str,
+) {
+    batch(|| {
+        let next = match result {
+            Ok(value) => {
+                let _ = snapshot.try_set(Some(value));
+                ReadState::Ready
+            }
+            Err(error) => {
+                if !matches!(error, Error::Connection | Error::Http(429 | 500..=599)) {
+                    let _ = snapshot.try_set(None);
+                }
+                ReadState::Failed(notice(&error, not_found))
+            }
+        };
+        let _ = read.try_set(next);
+    });
+}
+
+fn snapshot_status(
+    read: ReadState,
+    has_snapshot: bool,
+    loading: &'static str,
+) -> Option<impl IntoView> {
+    let message = match read {
+        ReadState::Pending => loading,
+        ReadState::Failed(reason) => reason,
+        ReadState::Idle | ReadState::Ready => return None,
+    };
+    Some(view! {
+        <p class="configuration-message" role="status">
+            {message}{has_snapshot.then_some(" 当前显示上次成功读取的结果。")}
+        </p>
+    })
+}
+
 #[component]
 pub fn CertView() -> impl IntoView {
-    let certificates =
-        Action::new_local(|_: &()| async { api::get::<CertList>("api/ssl/certs").await });
+    let certificates = RwSignal::new(None::<CertList>);
+    let read = RwSignal::new(ReadState::Idle);
     let query = RwSignal::new(String::new());
     let requested = RwSignal::new(1_usize);
-    certificates.dispatch(());
+    let refresh = move || {
+        read_snapshot(
+            certificates,
+            read,
+            CERTIFICATES_PATH,
+            "此实例未提供证书条目接口。",
+        )
+    };
+    refresh();
 
     view! {
         <section class="overview configuration-view cert-view" aria-labelledby="cert-heading">
             <div class="overview-heading">
                 <h1 id="cert-heading">"SSL 证书"</h1>
-                <button type="button" class="quiet" disabled=move || certificates.pending().get()
-                    on:click=move |_| {
-                        if !certificates.pending().get_untracked() {
-                            certificates.dispatch(());
-                        }
-                    }>"刷新证书"</button>
+                <button type="button" class="quiet" disabled=move || read.get() == ReadState::Pending
+                    on:click=move |_| refresh()>"刷新证书"</button>
             </div>
             <section class="module-panel configuration-panel" aria-labelledby="cert-list-heading"
-                aria-busy=move || if certificates.pending().get() { "true" } else { "false" }>
+                aria-busy=move || (read.get() == ReadState::Pending).to_string()>
                 <h2 id="cert-list-heading">"证书条目"</h2>
                 <div class="configuration-toolbar">
                     <label for="cert-filter">"筛选证书"</label>
@@ -211,12 +298,14 @@ pub fn CertView() -> impl IntoView {
                             requested.set(1);
                         }/>
                 </div>
-                {move || certificates.value().with(|snapshot| match snapshot.as_ref() {
-                    None => status("正在读取证书条目…").into_any(),
-                    Some(Err(error)) => status(notice(error)).into_any(),
-                    Some(Ok(list)) if list.certs.is_empty() => status("暂无证书条目。").into_any(),
-                    Some(Ok(list)) => certificate_table(&list.certs, &query.get(), requested),
-                })}
+                {move || snapshot_status(read.get(), certificates.with(Option::is_some), "正在读取证书条目…")}
+                {move || certificates.with(|snapshot| snapshot.as_ref().map(|list| {
+                    if list.certs.is_empty() {
+                        status("暂无证书条目。").into_any()
+                    } else {
+                        certificate_table(&list.certs, &query.get(), requested)
+                    }
+                }))}
             </section>
             <RenewalPolicyPanel/>
         </section>
@@ -225,33 +314,22 @@ pub fn CertView() -> impl IntoView {
 
 #[component]
 fn RenewalPolicyPanel() -> impl IntoView {
-    let policy = Action::new_local(|_: &()| async {
-        api::get::<RenewalPolicy>(RENEWAL_SETTINGS_PATH).await
-    });
+    let policy = RwSignal::new(None::<RenewalPolicy>);
+    let read = RwSignal::new(ReadState::Idle);
 
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="cert-renewal-heading"
-            aria-busy=move || if policy.pending().get() { "true" } else { "false" }>
+            aria-busy=move || (read.get() == ReadState::Pending).to_string()>
             <div class="overview-heading">
                 <h2 id="cert-renewal-heading">"续签策略"</h2>
-                <button type="button" class="quiet" disabled=move || policy.pending().get()
-                    on:click=move |_| {
-                        if !policy.pending().get_untracked() {
-                            policy.dispatch(());
-                        }
-                    }>"读取续签策略"</button>
+                <button type="button" class="quiet" disabled=move || read.get() == ReadState::Pending
+                    on:click=move |_| read_snapshot(
+                        policy, read, RENEWAL_SETTINGS_PATH, "此实例未提供证书续签策略接口。",
+                    )>"读取续签策略"</button>
             </div>
             <div aria-live="polite">
-                {move || {
-                    if policy.pending().get() {
-                        return Some(status("正在读取续签策略…").into_any());
-                    }
-                    policy.value().with(|value| value.as_ref().map(|result| match result {
-                        Ok(policy) => renewal_details(policy).into_any(),
-                        Err(Error::Http(404)) => status("此实例未提供证书续签策略接口。").into_any(),
-                        Err(error) => status(notice(error)).into_any(),
-                    }))
-                }}
+                {move || snapshot_status(read.get(), policy.with(Option::is_some), "正在读取续签策略…")}
+                {move || policy.with(|value| value.as_ref().map(renewal_details))}
             </div>
         </section>
     }
@@ -296,10 +374,15 @@ fn certificate_table(
             let domains = cert.domain_preview();
             let date = expiry_date(&cert.not_after);
             let expiry_status = cert.expiry_status();
-            let automation_status = cert
-                .acme_renewal
-                .as_ref()
-                .map(AcmeRenewal::automation_status);
+            let renewal_status = cert.renewal_status().filter(|reason| Some(*reason) != expiry_status);
+            let automation = cert.acme_renewal.as_ref().map(|renewal| {
+                let configured = renewal.automation_status();
+                let issuer = renewal.issuer_status();
+                view! {
+                    <div class="help">{configured}</div>
+                    <div class="help">{issuer}</div>
+                }
+            });
             let enabled = cert.enable;
             view! {
                 <tr>
@@ -314,11 +397,12 @@ fn certificate_table(
                             "未提供".into_any()
                         }}
                         {expiry_status.map(|status| view! { <div class="help">{status}</div> })}
+                        {renewal_status.map(|reason| view! { <div class="help">"续签原因 · "{reason}</div> })}
                     </td>
                     <td><span class="module-status" class:enabled=enabled>
                         {if enabled { "已启用" } else { "已停用" }}
                     </span>
-                        {automation_status.map(|status| view! { <div class="help">{status}</div> })}
+                        {automation}
                     </td>
                 </tr>
             }
@@ -391,10 +475,58 @@ mod tests {
         assert_eq!(file.expiry_status(), None);
         assert_eq!(expired.domain_preview(), "certificate.test、192.0.2.8");
         assert_eq!(expired.expiry_status(), Some("已过期"));
-        assert_eq!(same_day.expiry_status(), Some("签发配置档已变更"));
-        assert_eq!(
-            same_day.acme_renewal.as_ref().unwrap().automation_status(),
-            "目录签发暂不可用"
-        );
+        assert_eq!(same_day.expiry_status(), None);
+        assert_eq!(same_day.renewal_status(), Some("签发配置档已变更"));
+        let renewal = same_day.acme_renewal.as_ref().unwrap();
+        assert_eq!(renewal.automation_status(), "已配置自动续签");
+        assert_eq!(renewal.issuer_status(), "目录签发暂不可用");
+    }
+
+    #[test]
+    fn certificate_expiry_does_not_mask_renewal_reason_or_issuer_availability() {
+        let certificate = |reason| -> Certificate {
+            serde_json::from_value(serde_json::json!({
+                "key":"fixture","remark":"","source":"acme","enable":false,
+                "notAfter":"1700000000","daysRemaining":null,"needsRenewal":true,"domains":[],
+                "acmeRenewal":{"automaticEnabled":false,"issuerAvailable":false,"reason":reason}
+            }))
+            .unwrap()
+        };
+        let expired = certificate("identifiersChanged");
+        assert_eq!(expired.expiry_status(), Some("已过期"));
+        assert_eq!(expired.renewal_status(), Some("证书域名或 IP 与配置不一致"));
+        let renewal = expired.acme_renewal.unwrap();
+        assert_eq!(renewal.automation_status(), "自动续签已停用");
+        assert_eq!(renewal.issuer_status(), "目录签发暂不可用");
+        let invalid = certificate("invalidValidity");
+        assert_eq!(invalid.expiry_status(), None);
+        assert_eq!(invalid.renewal_status(), Some("证书有效期无效"));
+        let legacy: AcmeRenewal = serde_json::from_str(r#"{"automaticEnabled":false}"#).unwrap();
+        assert_eq!(legacy.issuer_status(), "目录签发器状态未知");
+    }
+
+    #[test]
+    fn certificate_snapshot_retains_transient_data_and_clears_inaccessible_data() {
+        Owner::new().with(|| {
+            let snapshot = RwSignal::new(Some(10));
+            let read = RwSignal::new(ReadState::Pending);
+            for error in [Error::Connection, Error::Http(429), Error::Http(503)] {
+                finish_snapshot(snapshot, read, Err(error), "fixture");
+                assert_eq!(snapshot.get_untracked(), Some(10));
+                assert!(matches!(read.get_untracked(), ReadState::Failed(_)));
+            }
+            finish_snapshot(snapshot, read, Ok(20), "fixture");
+            assert_eq!(snapshot.get_untracked(), Some(20));
+            for error in [
+                Error::Http(401),
+                Error::Http(403),
+                Error::Http(404),
+                Error::BadResponse,
+            ] {
+                snapshot.set(Some(20));
+                finish_snapshot(snapshot, read, Err(error), "fixture");
+                assert_eq!(snapshot.get_untracked(), None);
+            }
+        });
     }
 }
