@@ -13,6 +13,7 @@ use crate::{
 const MAX_PREFLIGHT_ENTRIES: usize = 256;
 const MAX_PREFLIGHT_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const LOCAL_ARCHIVE_PATH: &str = "api/backup/local/";
+const MANUAL_BACKUP_PATH: &str = "api/backup/run";
 const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview";
 const MAX_RETENTION_CANDIDATES: usize = 4096;
 const MAX_RETENTION_COUNT: u32 = 365;
@@ -23,9 +24,16 @@ const MAX_RETENTION_DAYS: u32 = 3650;
 struct BackupStatus {
     enabled: bool,
     running: bool,
+    target: Option<BackupTarget>,
     schedule: Option<String>,
     next_run_at: Option<String>,
     last_run: Option<BackupRun>,
+}
+
+impl BackupStatus {
+    fn local_idle(&self) -> bool {
+        self.target == Some(BackupTarget::Local) && !self.running
+    }
 }
 
 #[derive(Deserialize)]
@@ -124,6 +132,41 @@ impl BackupRun {
             format!("{trigger}{outcome} · {}", self.finished_at)
         }
     }
+}
+
+#[derive(Deserialize)]
+struct ManualBackupResult {
+    ok: bool,
+    trigger: BackupTrigger,
+    entry: Option<BackupEntry>,
+    pruned: usize,
+}
+
+impl ManualBackupResult {
+    fn into_summary(self) -> Result<String, Error> {
+        let entry = self.entry.filter(|entry| {
+            entry.target == Some(BackupTarget::Local)
+                && canonical_archive_name(&entry.name)
+                && entry.encrypted == entry.name.ends_with(".enc")
+        });
+        let Some(entry) = entry else {
+            return Err(Error::BadResponse);
+        };
+        if !self.ok || !matches!(self.trigger, BackupTrigger::Manual) {
+            return Err(Error::BadResponse);
+        }
+        Ok(format!(
+            "已创建本地备份 {}，清理 {} 份旧归档。",
+            entry.name, self.pruned
+        ))
+    }
+}
+
+enum ManualBackup {
+    Idle,
+    Review,
+    Running,
+    Finished(Result<String, Error>),
 }
 
 #[derive(Deserialize)]
@@ -465,6 +508,17 @@ fn read_notice(error: &Error) -> &'static str {
     }
 }
 
+fn manual_backup_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403) => "当前会话无权创建本地备份。",
+        Error::Http(404 | 405) => "此实例未提供手动备份接口。",
+        Error::Http(409) => "备份服务繁忙，请刷新备份后再试。",
+        Error::Http(429) => "请求过于频繁，请稍后刷新备份。",
+        _ => "未能确认手动备份结果。请刷新备份并核对归档后再试。",
+    }
+}
+
 fn preflight_notice(error: &Error) -> &'static str {
     match error {
         Error::Http(400) => "归档未通过预检。",
@@ -557,6 +611,31 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
         archive: RwSignal::new(None),
         running: RwSignal::new(false),
     };
+    let manual = RwSignal::new(ManualBackup::Idle);
+    let manual_running = move || manual.with(|state| matches!(state, ManualBackup::Running));
+    let manual_blocks_archives = move || {
+        manual.with(|state| {
+            matches!(
+                state,
+                ManualBackup::Running | ManualBackup::Finished(Err(_))
+            )
+        })
+    };
+    let can_create = Memo::new(move |_| {
+        administrator
+            && !status.pending().get()
+            && status.value().with(|outcome| {
+                outcome
+                    .as_ref()
+                    .and_then(|outcome| outcome.as_ref().ok())
+                    .is_some_and(BackupStatus::local_idle)
+            })
+            && !archives.pending().get()
+            && inventory.with(|inventory| inventory.snapshot.is_some() && inventory.error.is_none())
+            && !preflight_running.get()
+            && !verification.running.get()
+            && !manual_blocks_archives()
+    });
     status.dispatch(());
     archives.dispatch(());
 
@@ -565,13 +644,18 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             <div class="overview-heading">
                 <h1 id="backup-heading">"备份"</h1>
                 <button type="button" class="quiet"
-                    disabled=move || status.pending().get() || archives.pending().get()
+                    disabled=move || status.pending().get() || archives.pending().get() || manual_running()
                     on:click=move |_| {
-                        if !status.pending().get_untracked() && !archives.pending().get_untracked() {
+                        if !status.pending().get_untracked() && !archives.pending().get_untracked()
+                            && !manual.with_untracked(|state| matches!(state, ManualBackup::Running))
+                        {
                             selection.set(None);
                             verification.archive.set(None);
                             status.dispatch(());
                             archives.dispatch(());
+                            if manual.with_untracked(|state| matches!(state, ManualBackup::Review | ManualBackup::Finished(Err(_)))) {
+                                manual.set(ManualBackup::Idle);
+                            }
                         }
                     }
                 >"刷新备份"</button>
@@ -581,7 +665,68 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                 Some(Err(error)) => view! {
                     <p class="help" role="status">{read_notice(error)}</p>
                 }.into_any(),
-                Some(Ok(status)) => status_details(status).into_any(),
+                Some(Ok(status)) => status_details(status, manual_running()).into_any(),
+            })}
+
+            {administrator.then(|| view! {
+                <section class="module-panel configuration-panel" aria-labelledby="backup-run-heading"
+                    aria-busy=move || manual_running().to_string()>
+                    <div class="overview-heading">
+                        <h2 id="backup-run-heading">"手动备份"</h2>
+                        <button type="button" class="quiet" disabled=move || !can_create.get()
+                            || manual.with(|state| matches!(state, ManualBackup::Review))
+                            on:click=move |_| {
+                                if can_create.get_untracked() {
+                                    manual.set(ManualBackup::Review);
+                                }
+                            }>"创建本地备份"</button>
+                    </div>
+                    <div aria-live="polite">
+                        {move || manual.with(|state| match state {
+                            ManualBackup::Idle => ().into_any(),
+                            ManualBackup::Review => view! {
+                                <div class="configuration-toolbar">
+                                    <p class="help">"按当前生效的加密与保留策略创建本地归档。保留策略可能清理旧归档。"</p>
+                                    <button type="button" disabled=move || !can_create.get()
+                                        on:click=move |_| {
+                                            if !can_create.get_untracked()
+                                                || !manual.with_untracked(|state| matches!(state, ManualBackup::Review))
+                                            {
+                                                return;
+                                            }
+                                            batch(|| {
+                                                manual.set(ManualBackup::Running);
+                                                selection.set(None);
+                                                verification.archive.set(None);
+                                            });
+                                            spawn_local(async move {
+                                                let outcome = api::post_without_body::<ManualBackupResult>(MANUAL_BACKUP_PATH)
+                                                    .await.and_then(ManualBackupResult::into_summary);
+                                                let succeeded = outcome.is_ok();
+                                                batch(|| {
+                                                    if manual.try_set(ManualBackup::Finished(outcome)).is_none() && succeeded {
+                                                        status.dispatch(());
+                                                        archives.dispatch(());
+                                                    }
+                                                });
+                                            });
+                                        }>"确认创建备份"</button>
+                                    <button type="button" class="quiet"
+                                        on:click=move |_| manual.set(ManualBackup::Idle)>"取消"</button>
+                                </div>
+                            }.into_any(),
+                            ManualBackup::Running => view! {
+                                <p class="help" role="status">"正在创建本地备份…"</p>
+                            }.into_any(),
+                            ManualBackup::Finished(Ok(summary)) => view! {
+                                <p class="help" role="status">{summary.clone()}</p>
+                            }.into_any(),
+                            ManualBackup::Finished(Err(error)) => view! {
+                                <p class="help" role="status">{manual_backup_notice(error)}</p>
+                            }.into_any(),
+                        })}
+                    </div>
+                </section>
             })}
 
             <BackupPolicies active_plan administrator/>
@@ -668,7 +813,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                             view! { <p class="list-empty" role="status">{text}</p> }.into_any()
                         } else {
                             archive_table(
-                                list, archive_query, administrator && fresh, selection, preflight_running,
+                                list, archive_query, administrator && fresh && !manual_blocks_archives(), selection, preflight_running,
                                 archives.pending(), verification,
                             ).into_any()
                         }
@@ -691,7 +836,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
     }
 }
 
-fn status_details(status: &BackupStatus) -> impl IntoView + use<> {
+fn status_details(status: &BackupStatus, manual_running: bool) -> impl IntoView + use<> {
     let enabled = if status.enabled {
         "已启用"
     } else {
@@ -704,7 +849,7 @@ fn status_details(status: &BackupStatus) -> impl IntoView + use<> {
         .filter(|value| !value.is_empty())
         .unwrap_or("未配置")
         .to_owned();
-    let running = if status.running {
+    let running = if status.running || manual_running {
         "备份进行中"
     } else {
         "空闲"
@@ -1376,6 +1521,49 @@ mod tests {
             MAX_PREFLIGHT_UPLOAD_BYTES as f64 + 1.0
         ));
         assert!(!eligible_upload("backup.zip", f64::NAN));
+    }
+
+    #[test]
+    fn manual_creation_requires_active_local_capability_and_a_safe_manual_result() {
+        use serde_json::json;
+
+        let local_idle = |value| {
+            serde_json::from_value::<BackupStatus>(value)
+                .unwrap()
+                .local_idle()
+        };
+        assert!(local_idle(
+            json!({"enabled":false,"running":false,"target":"local"})
+        ));
+        assert!(!local_idle(
+            json!({"enabled":true,"running":true,"target":"local"})
+        ));
+        assert!(!local_idle(
+            json!({"enabled":true,"running":false,"target":"mount"})
+        ));
+        assert!(!local_idle(json!({"enabled":true,"running":false})));
+
+        let mut response = json!({"ok":true,"trigger":"manual","pruned":2,
+            "entry":{"name":"ferrumgate-backup-20261202-000000.zip.enc","encrypted":true,
+            "target":"local","size":42,"createdAt":"2026-12-02T00:00:00Z","sha256":"ignored"}});
+        let summary = |value| {
+            serde_json::from_value::<ManualBackupResult>(value)
+                .unwrap()
+                .into_summary()
+        };
+        assert_eq!(
+            summary(response.clone()).unwrap(),
+            "已创建本地备份 ferrumgate-backup-20261202-000000.zip.enc，清理 2 份旧归档。"
+        );
+        response["trigger"] = json!("scheduled");
+        assert!(matches!(summary(response.clone()), Err(Error::BadResponse)));
+        response["trigger"] = json!("manual");
+        response["entry"]["name"] = json!("/private/ferrumgate-backup-20261202-000000.zip.enc");
+        assert!(matches!(summary(response), Err(Error::BadResponse)));
+        assert_eq!(
+            manual_backup_notice(&Error::Http(500)),
+            "未能确认手动备份结果。请刷新备份并核对归档后再试。"
+        );
     }
 
     #[test]

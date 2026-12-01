@@ -6,5 +6,9 @@
   "配置备份失败": "Configuration backup failed",
   "无法创建配置备份，目标为 {target}。{error}": "Could not create the configuration backup for {target}. {error}",
   "DDNS 同步失败": "DDNS synchronization failed",
-  "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "DDNS task {task} ({taskKey}) could not be synchronized. {error}"
+  "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "DDNS task {task} ({taskKey}) could not be synchronized. {error}",
+  "DDNS 记录同步失败": "DDNS record synchronization failed",
+  "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "DDNS task {task} ({taskKey}) failed to synchronize record {record}. {error}",
+  "性能告警": "Performance alert",
+  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "Performance rule {rule} triggered. Condition: {metric} {op} {threshold}. Current value: {value}."
 }

@@ -64,13 +64,7 @@ enum SourceLevel {
 }
 
 impl SourceLevel {
-    const FILTERS: [Self; 5] = [
-        Self::Debug,
-        Self::Info,
-        Self::Warn,
-        Self::Error,
-        Self::Unknown,
-    ];
+    const FILTERS: [Self; 4] = [Self::Debug, Self::Info, Self::Warn, Self::Error];
 
     fn key(self) -> &'static str {
         match self {
@@ -108,11 +102,14 @@ fn encoded_source(index: usize) -> Option<String> {
     Some(source.replace(':', "%3A"))
 }
 
-fn source_records_path(index: usize) -> Option<String> {
+fn source_records_path(index: usize, level: Option<SourceLevel>) -> Option<String> {
     let source = encoded_source(index)?;
-    Some(format!(
-        "api/logs?source={source}&limit={SOURCE_RECORD_LIMIT}"
-    ))
+    let mut path = format!("api/logs?source={source}&limit={SOURCE_RECORD_LIMIT}");
+    if let Some(level) = level {
+        path.push_str("&exactLevel=");
+        path.push_str(level.key());
+    }
+    Some(path)
 }
 
 fn export_paths(index: usize) -> Option<[(&'static str, String); 2]> {
@@ -155,11 +152,15 @@ fn export_links(index: usize) -> Option<impl IntoView + use<>> {
     })
 }
 
-fn validate_source_records(records: Vec<SourceRecord>) -> Result<Vec<SourceRecord>, Error> {
+fn validate_source_records(
+    records: Vec<SourceRecord>,
+    level: Option<SourceLevel>,
+) -> Result<Vec<SourceRecord>, Error> {
     if records.len() > SOURCE_RECORD_LIMIT
         || records.iter().any(|record| {
             let time = record.time.as_bytes();
-            !(20..=35).contains(&time.len())
+            level.is_some_and(|level| level != record.level)
+                || !(20..=35).contains(&time.len())
                 || time[10] != b'T'
                 || !time
                     .iter()
@@ -208,12 +209,15 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
     });
     let selected = RwSignal::new(None::<usize>);
     let level = RwSignal::new(None::<SourceLevel>);
+    let requested_level = RwSignal::new(None::<SourceLevel>);
     let snapshot = RwSignal::new(None::<Vec<SourceRecord>>);
-    let records = Action::new_local(move |index: &usize| {
-        let path = source_records_path(*index);
+    let records = Action::new_local(move |&(index, filter): &(usize, Option<SourceLevel>)| {
+        let path = source_records_path(index, filter);
         async move {
             let result = match path {
-                Some(path) => api::get(&path).await.and_then(validate_source_records),
+                Some(path) => api::get(&path)
+                    .await
+                    .and_then(|records| validate_source_records(records, filter)),
                 None => Err(Error::BadResponse),
             };
             batch(|| {
@@ -222,6 +226,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                     let _ = sources.value().try_set(Some(Err(Error::Http(*code))));
                     let _ = selected.try_set(None);
                     let _ = level.try_set(None);
+                    let _ = requested_level.try_set(None);
                 }
                 result
             })
@@ -246,8 +251,13 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                 level.set(None);
                 snapshot.set(None);
             }
+            let next_level = level.get_untracked();
+            if requested_level.get_untracked() != next_level {
+                requested_level.set(next_level);
+                snapshot.set(None);
+            }
             records.value().set(None);
-            records.dispatch(index);
+            records.dispatch((index, next_level));
         });
     };
 
@@ -261,6 +271,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                             batch(|| {
                                 selected.set(None);
                                 level.set(None);
+                                requested_level.set(None);
                                 snapshot.set(None);
                                 records.value().set(None);
                                 sources.dispatch(());
@@ -291,9 +302,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                         <div class="list-toolbar">
                             <label for="log-source-level">"日志级别"</label>
                             <select id="log-source-level" prop:value=move || level.get().map_or("", SourceLevel::key)
-                                disabled=move || !snapshot.with(|snapshot| {
-                                    snapshot.as_ref().is_some_and(|records| !records.is_empty())
-                                })
+                                disabled=move || busy.get()
                                 on:change=move |event| {
                                     let value = event_target::<web_sys::HtmlSelectElement>(&event).value();
                                     level.set(SourceLevel::from_filter(&value));
@@ -303,6 +312,10 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                                     <option value=level.key()>{level.label()}</option>
                                 }).collect_view()}
                             </select>
+                            <button id="log-source-read" type="button" class="quiet"
+                                disabled=move || busy.get() on:click=move |_| open(index)>
+                                "读取所选级别"
+                            </button>
                         </div>
                         {move || {
                             let message = if records.pending().get() {
@@ -318,7 +331,9 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                             })
                         }}
                         {move || {
-                            snapshot.with(|records| records.as_ref().map(|records| source_record_table(records, level.get(), stale)))
+                            snapshot.with(|records| records.as_ref().map(|records| {
+                                source_record_table(records, requested_level.get(), stale)
+                            }))
                         }}
                         {move || {
                             (!busy.get() && !stale.get() && snapshot.with(Option::is_some))
@@ -378,43 +393,29 @@ fn source_table(
     .into_any()
 }
 
-fn matching_records(
-    records: &[SourceRecord],
-    level: Option<SourceLevel>,
-) -> impl Iterator<Item = &SourceRecord> {
-    records
-        .iter()
-        .rev()
-        .filter(move |record| level.is_none_or(|level| record.level == level))
-}
-
 fn source_record_table(
     records: &[SourceRecord],
     level: Option<SourceLevel>,
     stale: Memo<bool>,
 ) -> AnyView {
-    let rows = matching_records(records, level).map(|record| {
+    let rows = records.iter().rev().map(|record| {
         let time = record.time.clone();
         let datetime = time.clone();
         view! { <tr><td><time datetime=datetime>{time}</time></td><td>{record.level.label()}</td></tr> }
     }).collect_view();
     let count = rows.len();
-    let total = records.len();
     let summary = move || {
         let read = if stale.get() {
             "上次读取"
         } else {
             "本次读取"
         };
-        format!("显示 {count} 条，{read} {total} 条。")
+        let label = level.map_or("全部级别", |level| level.label());
+        format!("{read}（{label}）{count} 条。")
     };
     view! {
         <p class="help" role="status">
-            {move || (count == 0).then(|| match (total == 0, stale.get()) {
-                (true, true) => "上次读取时没有保留记录。",
-                (true, false) => "该来源暂无保留记录。",
-                (false, _) => "没有匹配此级别的记录。",
-            })} {summary}
+            {summary}
         </p>
         {(count > 0).then(|| view! {
             <div class="table-scroll">
@@ -520,10 +521,14 @@ mod tests {
             .position(|&(id, _)| id == "fg_core::cron")
             .unwrap();
         assert_eq!(
-            source_records_path(chron).as_deref(),
+            source_records_path(chron, None).as_deref(),
             Some("api/logs?source=fg_core%3A%3Acron&limit=25"),
         );
-        assert!(source_records_path(SOURCE_LABELS.len()).is_none());
+        assert_eq!(
+            source_records_path(chron, SourceLevel::from_filter("warn")).as_deref(),
+            Some("api/logs?source=fg_core%3A%3Acron&limit=25&exactLevel=warn"),
+        );
+        assert!(source_records_path(SOURCE_LABELS.len(), None).is_none());
 
         let fixture = serde_json::json!({
             "time":"2026-12-01T12:34:56Z", "level":"warn",
@@ -531,24 +536,33 @@ mod tests {
         });
         let decode = |values| serde_json::from_value::<Vec<SourceRecord>>(values).unwrap();
         let records =
-            validate_source_records(decode(serde_json::json!([fixture.clone()]))).unwrap();
+            validate_source_records(decode(serde_json::json!([fixture.clone()])), None).unwrap();
         assert_eq!(records[0].time, "2026-12-01T12:34:56Z");
         assert_eq!(records[0].level.label(), "警告");
         assert!(
-            validate_source_records(decode(serde_json::Value::Array(vec![
-                fixture;
-                SOURCE_RECORD_LIMIT
-                    + 1
-            ])))
+            validate_source_records(
+                decode(serde_json::Value::Array(vec![
+                    fixture.clone();
+                    SOURCE_RECORD_LIMIT + 1
+                ])),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_source_records(
+                decode(serde_json::json!([fixture])),
+                Some(SourceLevel::Error),
+            )
             .is_err()
         );
         let malformed =
             decode(serde_json::json!([{"time":"https://example.test/private","level":"warn"}]));
-        assert!(validate_source_records(malformed).is_err());
+        assert!(validate_source_records(malformed, None).is_err());
     }
 
     #[test]
-    fn level_filter_is_exact_and_preserves_newest_first_order() {
+    fn unknown_levels_are_displayable_but_are_not_a_server_filter() {
         let records: Vec<SourceRecord> = serde_json::from_str(
             r#"[{"time":"2026-12-01T12:34:51Z","level":"warn"},
                 {"time":"2026-12-01T12:34:52Z","level":"error"},
@@ -556,21 +570,13 @@ mod tests {
                 {"time":"2026-12-01T12:34:54Z","level":"warn"}]"#,
         )
         .unwrap();
-        assert_eq!(matching_records(&records, None).count(), 4);
         assert_eq!(
-            matching_records(&records, SourceLevel::from_filter("warn"))
-                .map(|record| record.time.as_str())
-                .collect::<Vec<_>>(),
-            ["2026-12-01T12:34:54Z", "2026-12-01T12:34:51Z"],
+            validate_source_records(records, None).unwrap()[2]
+                .level
+                .label(),
+            "未知"
         );
-        assert_eq!(
-            matching_records(&records, Some(SourceLevel::Unknown)).count(),
-            1
-        );
-        assert_eq!(
-            matching_records(&records, Some(SourceLevel::Info)).count(),
-            0
-        );
+        assert!(SourceLevel::from_filter("unknown").is_none());
         assert!(SourceLevel::from_filter("warning").is_none());
     }
 }

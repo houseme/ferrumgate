@@ -37,7 +37,7 @@ pub const FNPACK_TOOL: PinnedTool = PinnedTool {
     name: "fnpack",
     version: "1.2.3",
     source: "https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64",
-    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    sha256: "54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93",
     kind: ToolKind::Binary,
 };
 
