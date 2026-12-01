@@ -13,6 +13,7 @@ const CONTAINERS_PATH: &str = "api/docker/containers";
 const CONTAINER_LIST_NOT_FOUND: &str = "此实例未提供 Docker 清单接口。";
 const ENGINE_PATH: &str = "api/docker/info";
 const IMAGES_PATH: &str = "api/docker/images";
+const IMAGE_LIST_NOT_FOUND: &str = "此实例未提供镜像清单接口。";
 const IMAGE_DISK_USAGE_PATH: &str = "api/docker/disk-usage/images";
 const VOLUMES_PATH: &str = "api/docker/volumes";
 const NETWORKS_PATH: &str = "api/docker/networks";
@@ -327,6 +328,20 @@ fn image_history_path(id: &str) -> Option<String> {
         .then(|| format!("{IMAGES_PATH}/sha256:{}/history", id.to_ascii_lowercase()))
 }
 
+fn image_history_matches_row(
+    read: InventoryRead,
+    rows: &[Image],
+    index: usize,
+    path: &str,
+) -> bool {
+    read == InventoryRead::Ready
+        && rows
+            .get(index)
+            .and_then(|row| image_history_path(&row.id))
+            .as_deref()
+            == Some(path)
+}
+
 fn notice(error: Error, not_found: &'static str) -> &'static str {
     match error {
         Error::Http(401) => "会话已失效，请重新登录。",
@@ -468,6 +483,8 @@ fn load_container_selection(
 fn load_image_history(
     history: RwSignal<Option<ImageHistory>>,
     busy: RwSignal<bool>,
+    images: RwSignal<Option<Vec<Image>>>,
+    read: RwSignal<InventoryRead>,
     image_index: usize,
     path: String,
 ) {
@@ -477,19 +494,36 @@ fn load_image_history(
         entries: Load::Pending,
     }));
     spawn_local(async move {
-        let entries = match api::get(&path).await {
-            Ok(entries) => Load::Ready(entries),
-            Err(error) => Load::Failed(notice(error, "镜像不存在或此实例未提供层历史。")),
-        };
-        // Close and refresh may clear the selection while this request finishes.
-        let _ = history.try_update(|history| {
-            if let Some(history) = history
-                && history.image_index == image_index
-            {
-                history.entries = entries;
+        let result = api::get(&path).await;
+        batch(|| {
+            // Closing, filtering or refreshing can invalidate this response.
+            let denied = history
+                .try_update(|selection| {
+                    let item = selection
+                        .as_mut()
+                        .filter(|item| item.image_index == image_index)?;
+                    match result {
+                        Err(error @ Error::Http(401 | 403)) => {
+                            *selection = None;
+                            Some(error)
+                        }
+                        result => {
+                            item.entries = match result {
+                                Ok(entries) => Load::Ready(entries),
+                                Err(error) => {
+                                    Load::Failed(notice(error, "镜像不存在或此实例未提供层历史。"))
+                                }
+                            };
+                            None
+                        }
+                    }
+                })
+                .flatten();
+            if let Some(error) = denied {
+                finish_inventory_read(images, read, Err(error), IMAGE_LIST_NOT_FOUND);
             }
+            let _ = busy.try_set(false);
         });
-        let _ = busy.try_set(false);
     });
 }
 
@@ -678,6 +712,22 @@ fn ImageInventory() -> impl IntoView {
     let history = RwSignal::new(None::<ImageHistory>);
     let history_busy = RwSignal::new(false);
     let history_page = RwSignal::new(1_usize);
+    let can_read_history =
+        Memo::new(move |_| read.get() == InventoryRead::Ready && !history_busy.get());
+    let request_history = Callback::new(move |(index, path): (usize, String)| {
+        if history_busy.get_untracked() {
+            return;
+        }
+        let read_state = read.get_untracked();
+        let current = images.with_untracked(|rows| {
+            rows.as_ref()
+                .is_some_and(|rows| image_history_matches_row(read_state, rows, index, &path))
+        });
+        if current {
+            history_page.set(1);
+            load_image_history(history, history_busy, images, read, index, path);
+        }
+    });
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
@@ -696,7 +746,7 @@ fn ImageInventory() -> impl IntoView {
                 <button type="button" class="quiet" disabled=move || read.get() == InventoryRead::Pending
                     on:click=move |_| {
                         history.set(None);
-                        load_inventory(images, read, IMAGES_PATH, "此实例未提供镜像清单接口。");
+                        load_inventory(images, read, IMAGES_PATH, IMAGE_LIST_NOT_FOUND);
                     }>
                     {move || if read.get() == InventoryRead::Idle { "读取镜像" } else { "刷新镜像" }}
                 </button>
@@ -730,7 +780,7 @@ fn ImageInventory() -> impl IntoView {
             {move || matching.with(|filtered| images.with(|rows| rows.as_ref().map(|rows|
                 image_table(
                     rows, filtered.as_deref().unwrap_or_default(), requested_page,
-                    read, history, history_busy, history_page,
+                    can_read_history, history, request_history, history_page,
                 ),
             )))}
         </section>
@@ -762,9 +812,9 @@ fn image_table(
     rows: &[Image],
     filtered: &[usize],
     requested: RwSignal<usize>,
-    read: RwSignal<InventoryRead>,
+    can_read_history: Memo<bool>,
     history: RwSignal<Option<ImageHistory>>,
-    history_busy: RwSignal<bool>,
+    request_history: Callback<(usize, String)>,
     history_page: RwSignal<usize>,
 ) -> AnyView {
     if rows.is_empty() {
@@ -816,15 +866,12 @@ fn image_table(
                         <button type="button" class="quiet"
                             aria-label=move || format!("{} · {label_id}", action())
                             aria-expanded=move || expanded().to_string()
-                            disabled=move || !valid_id || read.get() == InventoryRead::Pending
-                                || (history_busy.get() && !expanded())
+                            disabled=move || !valid_id || (!expanded() && !can_read_history.get())
                             on:click=move |_| batch(|| {
                                 if expanded() {
                                     history.set(None);
-                                } else if read.get_untracked() != InventoryRead::Pending
-                                    && !history_busy.get_untracked() && let Some(path) = &history_path {
-                                    history_page.set(1);
-                                    load_image_history(history, history_busy, index, path.clone());
+                                } else if let Some(path) = &history_path {
+                                    request_history.run((index, path.clone()));
                                 }
                             })>{action}</button>
                     </td>
@@ -1451,6 +1498,50 @@ mod tests {
         ] {
             assert!(image_history_path(&invalid).is_none());
         }
+    }
+
+    #[test]
+    fn image_history_requires_the_matching_row_of_a_current_snapshot() {
+        let mut rows = ["A", "b"].map(|hex| Image {
+            id: format!("sha256:{}", hex.repeat(64)),
+            repo_tags: None,
+            size: 0,
+            containers: 0,
+            dangling: false,
+        });
+        let path = image_history_path(&rows[0].id).unwrap();
+        assert!(image_history_matches_row(
+            InventoryRead::Ready,
+            &rows,
+            0,
+            &path
+        ));
+        for read in [
+            InventoryRead::Idle,
+            InventoryRead::Pending,
+            InventoryRead::Failed("fixture"),
+        ] {
+            assert!(!image_history_matches_row(read, &rows, 0, &path));
+        }
+        rows.swap(0, 1);
+        assert!(!image_history_matches_row(
+            InventoryRead::Ready,
+            &rows,
+            0,
+            &path
+        ));
+        assert!(image_history_matches_row(
+            InventoryRead::Ready,
+            &rows,
+            1,
+            &path
+        ));
+        assert!(!image_history_matches_row(
+            InventoryRead::Ready,
+            &rows,
+            2,
+            &path
+        ));
     }
 
     #[test]
