@@ -1,13 +1,26 @@
 //! HTTP task execution (WP-62 §3.3): fire the configured request and judge
 //! success by status plus optional `successContent` matching.
 //!
-//! The actual request goes through an injected [`HttpExecutor`]. The
-//! assembler will pass `fg-net`'s outbound client (custom DNS + egress
-//! restrictions, WP-14/WP-40) here; the built-in default uses `reqwest`
-//! with rustls so the module works standalone.
+//! The actual request goes through an injected [`HttpExecutor`]. Directory
+//! deployments use [`configured`] for global DNS and outbound restrictions.
 
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    net::{IpAddr, SocketAddr},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
+use fg_core::settings::Settings;
+use hickory_resolver::{
+    TokioResolver,
+    config::{NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts},
+    net::runtime::TokioRuntimeProvider,
+};
+use reqwest::dns::{Name, Resolve, Resolving};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::{Outcome, truncate_output};
@@ -58,6 +71,96 @@ pub type HttpExecutor = Arc<
         + Send
         + Sync,
 >;
+
+/// Uses the active global policy for each run. DNS results and nameserver
+/// connections are reused while the configured server list stays the same.
+pub fn configured(settings: watch::Receiver<Arc<Settings>>) -> HttpExecutor {
+    let resolver: Mutex<Option<(Vec<String>, Arc<CustomDns>)>> = Mutex::new(None);
+    Arc::new(move |request| {
+        let settings = settings.borrow().clone();
+        let dns = if settings.restrict_outbound || settings.dns_servers.is_empty() {
+            None
+        } else {
+            let mut cache = resolver.lock().expect("cron DNS cache poisoned");
+            if !cache
+                .as_ref()
+                .is_some_and(|(servers, _)| servers == &settings.dns_servers)
+            {
+                *cache = Some((
+                    settings.dns_servers.clone(),
+                    Arc::new(CustomDns::new(&settings.dns_servers)),
+                ));
+            }
+            cache.as_ref().map(|(_, dns)| dns.clone())
+        };
+        Box::pin(async move {
+            anyhow::ensure!(
+                !settings.restrict_outbound,
+                "cron HTTP requires unrestricted outbound access"
+            );
+            execute_with_dns(request, dns).await
+        })
+    })
+}
+
+struct CustomDns(Result<TokioResolver, &'static str>);
+
+impl CustomDns {
+    fn new(servers: &[String]) -> Self {
+        let nameservers = servers
+            .iter()
+            .map(|server| {
+                let address = dns_address(server)
+                    .filter(|address| address.port() != 0)
+                    .ok_or("cron DNS requires nameservers specified as IP addresses or IP:port")?;
+                let mut nameserver = NameServerConfig::udp_and_tcp(address.ip());
+                for connection in &mut nameserver.connections {
+                    connection.port = address.port();
+                }
+                Ok(nameserver)
+            })
+            .collect::<Result<Vec<_>, _>>();
+        Self(nameservers.and_then(|nameservers| {
+            let mut options = ResolverOpts::default();
+            options.use_hosts_file = ResolveHosts::Never;
+            TokioResolver::builder_with_config(
+                ResolverConfig::from_name_servers(nameservers),
+                TokioRuntimeProvider::default(),
+            )
+            .with_options(options)
+            .build()
+            .map_err(|_| "cron DNS resolver could not be initialized")
+        }))
+    }
+}
+
+impl Resolve for CustomDns {
+    fn resolve(&self, name: Name) -> Resolving {
+        let resolver = self.0.clone();
+        Box::pin(async move {
+            let lookup = resolver
+                .map_err(io::Error::other)?
+                .lookup_ip(name.as_str())
+                .await
+                .map_err(|_| io::Error::other("cron DNS lookup failed"))?;
+            let addresses: Vec<_> = lookup.iter().map(|ip| SocketAddr::new(ip, 0)).collect();
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+fn dns_address(server: &str) -> Option<SocketAddr> {
+    if let Ok(address) = server.parse::<SocketAddr>() {
+        return Some(address);
+    }
+    let host = server
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(server);
+    host.parse::<IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, 53))
+}
 
 /// Runs the HTTP task once with the given (or the default) executor.
 pub async fn run(
@@ -136,9 +239,19 @@ fn excerpt(body: &str) -> String {
 
 /// Executes a request with the built-in reqwest client. The response body is bounded.
 pub async fn execute(request: HttpRequest) -> anyhow::Result<HttpResponse> {
+    execute_with_dns(request, None).await
+}
+
+async fn execute_with_dns(
+    request: HttpRequest,
+    dns: Option<Arc<CustomDns>>,
+) -> anyhow::Result<HttpResponse> {
     let method = reqwest::Method::from_bytes(request.method.as_bytes())
         .map_err(|error| anyhow::anyhow!("无效的 HTTP 方法：{error}"))?;
     let mut builder = reqwest::Client::builder().timeout(request.timeout);
+    if let Some(dns) = dns {
+        builder = builder.dns_resolver(dns);
+    }
     if request.insecure_skip_verify {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -173,6 +286,22 @@ pub async fn execute(request: HttpRequest) -> anyhow::Result<HttpResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_dns_address_forms() {
+        for (input, expected) in [
+            ("192.0.2.1", "192.0.2.1:53"),
+            ("192.0.2.1:1053", "192.0.2.1:1053"),
+            ("2001:db8::1", "[2001:db8::1]:53"),
+            ("[2001:db8::1]", "[2001:db8::1]:53"),
+            ("[2001:db8::1]:1053", "[2001:db8::1]:1053"),
+        ] {
+            assert_eq!(dns_address(input), Some(expected.parse().unwrap()));
+        }
+        for input in ["doh@resolver.test", "https://resolver.test/dns-query"] {
+            assert!(dns_address(input).is_none());
+        }
+    }
 
     #[test]
     fn request_from_task_parses_headers_and_timeout() {

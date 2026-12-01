@@ -2,29 +2,39 @@
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     path::Path,
     process::Stdio,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
+use fg_auth::AccountManager;
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
+use hickory_proto::{
+    op::{Message, MessageType, OpCode},
+    rr::{
+        RData, Record, RecordType,
+        rdata::{A, AAAA},
+    },
+};
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, Response, StatusCode, body::Bytes};
+use hyper::{Method, Request, Response, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, UtcOffset};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     process::{Child, Command},
     time::timeout,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const TASK: &str = "012345abcdef";
+// .invalid is answered locally by the resolver as NXDOMAIN.
+const CRON_DNS_HOST: &str = "cron-dns.fixture.test";
 
 async fn start(directory: &Path, extra_args: &[&str]) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -36,6 +46,8 @@ async fn start(directory: &Path, extra_args: &[&str]) -> Result<(Child, SocketAd
         .env_remove("FERRUMGATE_DEMO")
         .env_remove("FERRUMGATE_LOG_LEVEL")
         .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+        .env_remove("no_proxy")
+        .env("NO_PROXY", format!("127.0.0.1,{CRON_DNS_HOST}"))
         .env("TZ", "UTC")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -91,6 +103,26 @@ async fn request_with_body(
     token: Option<&str>,
     body: Bytes,
 ) -> Result<(StatusCode, Value)> {
+    let authorization = token.map(|token| format!("Bearer {token}"));
+    request_with_credentials(
+        address,
+        method,
+        path,
+        authorization
+            .as_deref()
+            .map(|value| (header::AUTHORIZATION, value)),
+        body,
+    )
+    .await
+}
+
+async fn request_with_credentials(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    credentials: Option<(header::HeaderName, &str)>,
+    body: Bytes,
+) -> Result<(StatusCode, Value)> {
     let stream = timeout(DEADLINE, TcpStream::connect(address)).await??;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
@@ -100,8 +132,8 @@ async fn request_with_body(
         .uri(path)
         .header("host", address.to_string())
         .header("connection", "close");
-    if let Some(token) = token {
-        request = request.header("authorization", format!("Bearer {token}"));
+    if let Some((header, value)) = credentials {
+        request = request.header(header, value);
     }
     if !body.is_empty() {
         request = request.header("content-type", "application/json");
@@ -114,6 +146,170 @@ async fn request_with_body(
     let status = response.status();
     let data = timeout(DEADLINE, response.into_body().collect()).await??;
     Ok((status, serde_json::from_slice(&data.to_bytes())?))
+}
+
+#[tokio::test]
+async fn cron_http_uses_live_custom_dns_and_obeys_outbound_policy() -> Result<()> {
+    let dns = UdpSocket::bind("127.0.0.1:0").await?;
+    let replacement = UdpSocket::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let host = format!("{CRON_DNS_HOST}:{}", listener.local_addr()?.port());
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "ferrumgate",
+        &json!({
+            "restrictOutbound": true,
+            "dnsServers": [dns.local_addr()?.to_string()],
+        }),
+    )?;
+    store.save(
+        "cron",
+        &json!({"tasks": [{
+            "key": TASK,
+            "name": "DNS fixture",
+            "spec": "@every 1s",
+            "type": "http",
+            "http": {
+                "method": "GET",
+                "url": format!("http://{host}/callback"),
+                "timeout": 4,
+            },
+        }]}),
+    )?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-cron$123"))?;
+    accounts.change_credentials("Fixture-cron$123", "operator", "Local-cron$Fixture123")?;
+    let session = accounts
+        .login("operator", "Local-cron$Fixture123")?
+        .context("fixture admin session")?;
+    let cookie = format!("gately_token={}", session.token);
+    drop(accounts);
+    let tokens = TokenManager::open(store, ["cron".into()], Instant::now())?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+    let path = format!("/api/cron/tasks/{TASK}/run");
+    let (status, _) = request(admin, Method::POST, &path, Some(&write)).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let mut wire = [0; 512];
+    tokio::select! {
+        packet = dns.recv_from(&mut wire) => anyhow::bail!("restricted task reached DNS: {packet:?}"),
+        connection = listener.accept() => anyhow::bail!("restricted task reached HTTP: {connection:?}"),
+        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+
+    for resolver in [&dns, &replacement] {
+        let (status, response) = request_with_credentials(
+            admin,
+            Method::PUT,
+            "/api/system/settings",
+            Some((header::COOKIE, &cookie)),
+            serde_json::to_vec(&json!({
+                "dnsServers": [resolver.local_addr()?.to_string()],
+                "restrictOutbound": false,
+            }))?
+            .into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let (record, (), ()) = timeout(DEADLINE, async {
+            tokio::try_join!(
+                async {
+                    let (status, record) =
+                        request(admin, Method::POST, &path, Some(&write)).await?;
+                    anyhow::ensure!(
+                        status == StatusCode::OK,
+                        "manual callback returned {status}: {record}"
+                    );
+                    Ok(record)
+                },
+                answer_cron_dns(resolver),
+                serve_cron_callback(&listener, &host),
+            )
+        })
+        .await
+        .context("manual cron DNS and HTTP fixture")??;
+        assert_eq!(record["success"], true);
+        assert_eq!(record["manual"], true);
+    }
+
+    let (status, record) = request_with_body(
+        admin,
+        Method::PUT,
+        &format!("/api/cron/tasks/{TASK}/enable"),
+        Some(&write),
+        Bytes::from_static(br#"{"enable":true}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    // The scheduler reaches the same host using the replacement resolver's
+    // cached answer. Neither UDP fixture responds to queries for this run.
+    timeout(DEADLINE, serve_cron_callback(&listener, &host))
+        .await
+        .context("scheduled HTTP callback with cached DNS")??;
+    timeout(DEADLINE, async {
+        loop {
+            let (status, tasks) =
+                request(admin, Method::GET, "/api/cron/tasks", Some(&write)).await?;
+            assert_eq!(status, StatusCode::OK, "{tasks}");
+            if tasks[0]["history"].as_array().is_some_and(|history| {
+                history
+                    .iter()
+                    .any(|run| run["manual"] == false && run["success"] == true)
+            }) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("scheduled HTTP callback completion record")??;
+    child.kill().await?;
+    Ok(())
+}
+
+async fn answer_cron_dns(socket: &UdpSocket) -> Result<()> {
+    let mut wire = [0; 4096];
+    let mut seen = Vec::with_capacity(2);
+    while seen.len() < 2 {
+        let (size, peer) = socket.recv_from(&mut wire).await?;
+        let request = Message::from_vec(&wire[..size])?;
+        let question = request.queries.first().context("DNS question")?;
+        assert_eq!(question.name.to_utf8(), format!("{CRON_DNS_HOST}."));
+        let record = match question.query_type {
+            RecordType::A => RData::A(A(Ipv4Addr::LOCALHOST)),
+            RecordType::AAAA => RData::AAAA(AAAA(Ipv4Addr::LOCALHOST.to_ipv6_mapped())),
+            kind => anyhow::bail!("unexpected DNS question type {kind}"),
+        };
+        let mut reply = Message::new(request.metadata.id, MessageType::Response, OpCode::Query);
+        reply.metadata.recursion_available = true;
+        reply.add_query(question.clone());
+        reply
+            .answers
+            .push(Record::from_rdata(question.name.clone(), 60, record));
+        socket.send_to(&reply.to_vec()?, peer).await?;
+        if !seen.contains(&question.query_type) {
+            seen.push(question.query_type);
+        }
+    }
+    Ok(())
+}
+
+async fn serve_cron_callback(listener: &TcpListener, host: &str) -> Result<()> {
+    let (stream, _) = listener.accept().await?;
+    hyper::server::conn::http1::Builder::new()
+        .keep_alive(false)
+        .serve_connection(
+            TokioIo::new(stream),
+            hyper::service::service_fn(|request: Request<hyper::body::Incoming>| async move {
+                assert_eq!(request.uri().path(), "/callback");
+                assert_eq!(request.headers()[header::HOST], host);
+                Ok::<_, io::Error>(Response::new(Full::new(Bytes::from_static(b"done"))))
+            }),
+        )
+        .await?;
+    Ok(())
 }
 
 #[tokio::test]

@@ -11,9 +11,8 @@
 //! }
 //! ```
 //!
-//! HTTP 任务的出站请求默认由内置 reqwest 执行；WP-14/WP-40 的
-//! `fg-net::http::OutboundHttp` 就绪后，经 [`Deps::http`] 注入以获得自定义
-//! DNS 与出站请求限制。日历表达式可经 [`Deps::settings`] 订阅全局时区。
+//! 目录模式经 [`Deps::http`] 注入全局出站限制与自定义 DNS。日历表达式可经
+//! [`Deps::settings`] 订阅全局时区。
 
 #![forbid(unsafe_code)]
 
