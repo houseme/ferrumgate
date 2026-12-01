@@ -1138,6 +1138,9 @@ fn release_docker_image_uses_the_verified_management_ui_artifact() {
     assert!(prepare.contains("artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}\n"));
     assert!(prepare.contains("path: ${{ runner.temp }}/release-admin-ui\n"));
     assert!(prepare.contains("digest-mismatch: error\n"));
+    assert!(prepare.contains("flavor: latest=auto\n"));
+    assert!(prepare.contains("type=semver,pattern={{version}},value=${{ env.RELEASE_VERSION }}\n"));
+    assert!(!prepare.contains("type=raw,value=latest"));
     assert!(build.contains("target: runtime-with-ui\n"));
     assert!(build.contains("release-admin-ui=${{ runner.temp }}/release-admin-ui\n"));
     assert!(build.contains("push: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}\n"));

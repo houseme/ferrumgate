@@ -1,8 +1,5 @@
-# Multi-platform release build & packaging workflow (WP-92).
-#
-# Signing, provenance verification, and GitHub Release publishing are wired in
-# WP-93 / WP-94; this workflow builds the unsigned binary/package artifacts and
-# publishes the multi-architecture Docker image with SBOM and max provenance.
+# Build unsigned release archives and packages for WP-92.
+# Publish multi-architecture container images with SBOM and provenance.
 
 name: Release
 
@@ -25,7 +22,7 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
-# Minimal default permissions; write scopes are granted only on jobs that need them.
+# Grant registry write access to the image job.
 permissions:
   contents: read
 
@@ -336,10 +333,15 @@ jobs:
           images: |
             ghcr.io/${{ github.repository }}
             ${{ env.DOCKERHUB_ENABLED == 'true' && format('{0}/ferrumgate', secrets.DOCKERHUB_USERNAME) || '' }}
+          # Use the same version for manual runs, Git tags, and package filenames.
+          flavor: latest=auto
           tags: |
-            type=semver,pattern={{version}}
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=semver,pattern={{version}},value=${{ env.RELEASE_VERSION }}
+      - name: Require versioned image tags before publishing
+        if: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: test -n "$IMAGE_TAGS"
       - name: Build multi-platform image with SBOM and provenance
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:

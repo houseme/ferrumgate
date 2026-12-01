@@ -1,14 +1,6 @@
-# 持续集成（WP-91，docs/plan/WP-91-ci.md）。
-#
-# 原则（WP-91 §3.3 / §8）：工作流只负责「在哪个系统上、装什么工具、按什么顺序
-# 触发」；检查逻辑都在 `cargo xtask ci <job>`，本地用同一条命令即可复现 CI 的
-# 失败。默认特性由 workspace test 覆盖，其他构建组合由 xtask 生成。
-# cross、x86、e2e、msrv、openwrt 随对应工作包
-# （WP-32/65/80/92 等）逐步加入。
-#
-# 平台：全部 job 运行在 ubuntu（部署目标，WP-91 §3.3 job 表）；macOS arm64 是
-# 开发平台，由本地交付检查覆盖；Windows 打包暂缓（WP-92），不设 Windows
-# runner；darwin/freebsd 等目标随后续 cross job 在 Linux 上交叉检查。
+# Continuous integration for WP-91. The workflow provisions Ubuntu runners
+# and invokes reproducible checks through `cargo run --locked -p xtask -- ci <job>`.
+# The workspace test job covers default features. xtask supplies the other variants.
 
 name: CI
 
@@ -17,13 +9,12 @@ on:
   pull_request:
   workflow_dispatch:
 
-# WP-91 §3.3：按分支或标签分组，新提交取消进行中的旧运行。
+# Cancel superseded runs on the same branch, tag, or pull request.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# WP-91 §3.3：持续集成只需要读权限；写权限（发布、镜像、来源证明）属于
-# WP-92～94 的发布流水线。
+# CI needs only read access to the repository.
 permissions:
   contents: read
 
@@ -31,8 +22,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # 交付命令一：cargo fmt --all --check、git diff --check，另加 actionlint
-  # 检查工作流文件本身（WP-91 §3.3 fmt job）。
+  # Check formatting, whitespace introduced by the event, and workflow syntax.
   fmt:
     name: fmt
     runs-on: ubuntu-latest
@@ -41,6 +31,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Check committed whitespace
+        env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git cat-file -e "${DIFF_BASE}^{commit}" 2>/dev/null; then
+            git diff --check "$DIFF_BASE" HEAD --
+          elif git rev-parse --verify -q HEAD^ >/dev/null; then
+            git diff --check HEAD^ HEAD --
+          else
+            git show --format= --check HEAD --
+          fi
       - name: Install Rust stable (rustfmt)
         uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
@@ -48,10 +50,11 @@ jobs:
           build-warnings: warn
           components: rustfmt
           cache: false
-      # WP-91 §3.3：下载的外部二进制固定版本并校验 SHA-256。
+      # Verify the pinned actionlint archive before extracting the executable.
       - name: Install actionlint v1.7.12 (pinned, SHA-256 verified)
         run: |
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/actionlint.tgz" \
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
+            --max-time 60 --retry-max-time 120 -o "$RUNNER_TEMP/actionlint.tgz" \
             "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tgz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/actionlint.tgz" -C "$RUNNER_TEMP" actionlint
@@ -59,7 +62,7 @@ jobs:
       - name: Formatting, whitespace and workflow files
         run: cargo run --locked -p xtask -- ci fmt
 
-  # 交付命令二：cargo clippy --workspace --locked --all-targets -- -D warnings。
+  # Check every workspace target with warnings denied.
   clippy:
     name: clippy
     runs-on: ubuntu-latest
@@ -75,9 +78,7 @@ jobs:
           build-warnings: warn
           components: clippy
           cache: false
-      # WP-91 §3.3：只缓存 Cargo 注册表、git 依赖与 target/；键带工具链版本、
-      # 锁文件哈希与 job 名（本 job 的特性组合固定，job 名即代表）；
-      # 不缓存任何第三方二进制。
+      # Cache Cargo inputs and build outputs by runner, job, and lockfile.
       - name: Cache cargo registry, git deps and target
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -92,8 +93,7 @@ jobs:
       - name: Lint
         run: cargo run --locked -p xtask -- ci clippy
 
-  # 交付命令三：cargo test --workspace --locked。需要外部环境的测试
-  # （ACME 端到端、真实 STUN 等）默认跳过并在输出里说明（WP-91 §3.3）。
+  # Run the locked workspace suite and the configured Pebble loopback fixture.
   test:
     name: test
     runs-on: ubuntu-latest
@@ -209,8 +209,7 @@ jobs:
           CARGO_NET_OFFLINE: 'true'
         run: cargo run --locked -p xtask -- ci ui
 
-  # WP-90：features.toml ↔ 生成物 ↔ 模块 crate 的一致性检查进 CI
-  # （改特性不改生成物、清单与 crate 脱节都会在这里失败）。
+  # Check that the manifest, generated files, and module crates still agree.
   modules:
     name: modules check
     runs-on: ubuntu-latest
@@ -292,9 +291,8 @@ jobs:
       - name: Check optional features
         run: cargo run --locked -p xtask -- ci each-feature
 
-  # WP-91 §3.3 supply-chain：许可证白名单（deny.toml 逐项列出）与来源限制
-  # 经 cargo-deny，RustSec 安全公告经 cargo-audit，重复依赖以
-  # `cargo tree --duplicates` 输出到日志（信息性，不失败）。
+  # Check licenses and sources with cargo-deny and advisories with cargo-audit.
+  # The duplicate dependency tree is printed for inspection.
   supply-chain:
     name: supply-chain
     runs-on: ubuntu-latest
@@ -309,8 +307,7 @@ jobs:
           toolchain: stable
           build-warnings: warn
           cache: false
-      # WP-91 §3.3：下载的工具固定版本；advisory 数据库缓存到
-      # cargo-deny（advisory-dbs）与 cargo-audit（advisory-db）各自的目录。
+      # Pin the audit tools and cache their separate advisory databases.
       - name: Install cargo-deny 0.22.2 and cargo-audit 0.23.0 (pinned)
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
