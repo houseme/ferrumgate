@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+
 use leptos::prelude::*;
 use serde::Deserialize;
 
 use crate::{
-    api::{self, Error},
+    api::{self, Error, Module, ModuleStatus},
     format_uptime,
 };
 
@@ -10,6 +12,7 @@ const PREVIEW_PATH: &str = "api/system/diagnostics?preview=1";
 const DOWNLOAD_PATH: &str = "api/system/diagnostics?preview=0";
 const PREVIEW_FILES: [&str; 3] = ["README.txt", "summary.json", "modules.json"];
 const MAX_CONTENT_BYTES: usize = 16 * 1024;
+const MAX_MODULES: usize = 64;
 
 #[derive(Deserialize)]
 struct DiagnosticsPreview {
@@ -41,7 +44,7 @@ struct FilesystemUsage {
     available_bytes: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize, PartialEq, Eq)]
 struct ModuleCounts {
     enabled: usize,
     disabled: usize,
@@ -52,6 +55,7 @@ struct PreviewSnapshot {
     file_sizes: [usize; PREVIEW_FILES.len()],
     total_file_bytes: usize,
     summary: DiagnosticSummary,
+    modules: Option<Vec<Module>>,
 }
 
 impl DiagnosticsPreview {
@@ -63,6 +67,7 @@ impl DiagnosticsPreview {
         let mut sizes = [None; PREVIEW_FILES.len()];
         let mut total = 0;
         let mut summary = None;
+        let mut modules: Option<Vec<Module>> = None;
         for file in self.files {
             let index = PREVIEW_FILES
                 .iter()
@@ -76,18 +81,54 @@ impl DiagnosticsPreview {
             }
             sizes[index] = Some(file.size);
             total += file.size;
-            if file.name == "summary.json" {
-                summary =
-                    Some(serde_json::from_str(&file.content).map_err(|_| Error::BadResponse)?);
+            match file.name.as_str() {
+                "summary.json" => {
+                    summary =
+                        Some(serde_json::from_str(&file.content).map_err(|_| Error::BadResponse)?);
+                }
+                "modules.json" => modules = serde_json::from_str(&file.content).ok(),
+                _ => {}
             }
         }
 
+        let summary: DiagnosticSummary = summary.ok_or(Error::BadResponse)?;
         Ok(PreviewSnapshot {
             file_sizes: sizes.map(Option::unwrap_or_default),
             total_file_bytes: total,
-            summary: summary.ok_or(Error::BadResponse)?,
+            modules: modules.filter(|modules| valid_modules(modules, &summary.module_counts)),
+            summary,
         })
     }
+}
+
+fn valid_modules(modules: &[Module], summary: &ModuleCounts) -> bool {
+    if modules.len() > MAX_MODULES {
+        return false;
+    }
+    let mut ids = HashSet::with_capacity(modules.len());
+    let mut counts = ModuleCounts::default();
+    for module in modules {
+        if ![module.id.as_str(), module.group.as_str()]
+            .into_iter()
+            .all(|value| {
+                value.len() <= 32
+                    && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                    && value.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    })
+            })
+            || !ids.insert(module.id.as_str())
+        {
+            return false;
+        }
+        match module.status {
+            ModuleStatus::Enabled => counts.enabled += 1,
+            ModuleStatus::Disabled => counts.disabled += 1,
+            ModuleStatus::Absent => counts.absent += 1,
+            ModuleStatus::Unknown => return false,
+        }
+    }
+    &counts == summary
 }
 
 fn notice(error: &Error) -> &'static str {
@@ -177,6 +218,34 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
         </div>
         <p class="help">"预览文件总大小 "{total_file_bytes}" 字节"</p>
         <ul aria-labelledby="system-diagnostics-files-heading">{files}</ul>
+        <details class="system-details">
+            <summary>"本次诊断的模块状态"</summary>
+            {module_details(snapshot.modules.as_deref())}
+        </details>
+    }
+}
+
+fn module_details(modules: Option<&[Module]>) -> impl IntoView + use<> {
+    match modules {
+        None => view! { <p class="help">"本次诊断的模块明细无法校验。"</p> }.into_any(),
+        Some([]) => view! { <p class="help">"本次诊断没有模块条目。"</p> }.into_any(),
+        Some(modules) => {
+            let rows = modules.iter().map(|module| view! {
+                <tr>
+                    <th scope="row"><code>{module.id.clone()}</code></th>
+                    <td>{module.group.clone()}</td>
+                    <td><span class=module.status.class()>{module.status.label()}</span></td>
+                </tr>
+            }).collect_view();
+            view! {
+                <div class="table-scroll">
+                    <table aria-label="诊断包模块状态">
+                        <thead><tr><th scope="col">"模块"</th><th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
+                        <tbody>{rows}</tbody>
+                    </table>
+                </div>
+            }.into_any()
+        }
     }
 }
 
@@ -209,6 +278,7 @@ mod tests {
         assert_eq!(snapshot.total_file_bytes, 6 + summary.len() + 2);
         assert_eq!(snapshot.summary.uptime_seconds, 300);
         assert_eq!(snapshot.summary.module_counts.disabled, 1);
+        assert!(snapshot.modules.is_none());
         assert!(snapshot.summary.proc_open_fds.is_none());
         let filesystem = snapshot.summary.config_filesystem.unwrap();
         assert_eq!(filesystem.total_bytes, 1048576);
@@ -242,5 +312,67 @@ mod tests {
             sized(MAX_CONTENT_BYTES + 1).snapshot(),
             Err(Error::BadResponse)
         ));
+    }
+
+    #[test]
+    fn diagnostic_modules_require_valid_ids_groups_and_matching_status_totals() {
+        let summary = r#"{"uptimeSeconds":300,"procRssBytes":4096,
+            "moduleCounts":{"enabled":1,"disabled":1,"absent":0}}"#;
+        let manifest = r#"[
+            {"id":"notify","group":"system","status":"enabled","path":"/private/fixture"},
+            {"id":"frpc","group":"tunnel","status":"disabled"}
+        ]"#;
+        let fixture = |summary: &str, modules: &str| DiagnosticsPreview {
+            files: [
+                ("README.txt", "说明"),
+                ("summary.json", summary),
+                ("modules.json", modules),
+            ]
+            .into_iter()
+            .map(|(name, content)| DiagnosticFile {
+                name: name.into(),
+                size: content.len(),
+                content: content.into(),
+            })
+            .collect(),
+        };
+        let snapshot = fixture(summary, manifest).snapshot().unwrap();
+        let modules = snapshot.modules.unwrap();
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[0].id, "notify");
+        assert_eq!(modules[1].group, "tunnel");
+        assert!(modules[1].status == ModuleStatus::Disabled);
+
+        for bad in [
+            manifest.replace("frpc", "notify"),
+            manifest.replace("frpc", "../private"),
+            manifest.replace("tunnel", "https://private.invalid"),
+            manifest.replace("disabled", "absent"),
+            manifest.replace("disabled", "custom"),
+        ] {
+            let snapshot = fixture(summary, &bad).snapshot().unwrap();
+            assert!(snapshot.modules.is_none());
+            assert_eq!(snapshot.summary.uptime_seconds, 300);
+        }
+        for count in [MAX_MODULES, MAX_MODULES + 1] {
+            let modules = serde_json::Value::Array(
+                (0..count)
+                    .map(|index| {
+                        serde_json::json!({
+                            "id": format!("module-{index}"), "group": "system", "status": "enabled"
+                        })
+                    })
+                    .collect(),
+            );
+            let summary = serde_json::json!({
+                "uptimeSeconds": 300,
+                "procRssBytes": 4096,
+                "moduleCounts": {"enabled": count, "disabled": 0, "absent": 0},
+            });
+            let snapshot = fixture(&summary.to_string(), &modules.to_string())
+                .snapshot()
+                .unwrap();
+            assert_eq!(snapshot.modules.is_some(), count == MAX_MODULES);
+        }
     }
 }
