@@ -19,10 +19,10 @@
 //! missing fields — and the problem clears on the next save.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     net::IpAddr,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -32,7 +32,7 @@ use fg_core::events::{Event, EventBus, Kind};
 use fg_dns::{ProviderError, UpsertAction, http::OutboundHttp};
 use time::OffsetDateTime;
 use tokio::{
-    sync::{RwLock as AsyncRwLock, watch},
+    sync::{Notify, RwLock as AsyncRwLock, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -620,7 +620,7 @@ fn publish(
 pub struct Scheduler {
     config: Arc<AsyncRwLock<FileConfig>>,
     states: RwLock<BTreeMap<String, TaskState>>,
-    running: Arc<RwLock<HashSet<String>>>,
+    activity: Arc<Mutex<HashMap<String, TaskActivity>>>,
     load_errors: RwLock<BTreeMap<String, Vec<String>>>,
     inflight: Arc<AtomicUsize>,
     exec_root: CancellationToken,
@@ -651,7 +651,7 @@ impl Scheduler {
         Self {
             config,
             states: RwLock::new(BTreeMap::new()),
-            running: Arc::new(RwLock::new(HashSet::new())),
+            activity: Arc::new(Mutex::new(HashMap::new())),
             load_errors: RwLock::new(load_errors),
             inflight: Arc::new(AtomicUsize::new(0)),
             exec_root: CancellationToken::new(),
@@ -755,7 +755,6 @@ impl Scheduler {
     /// Drops a task's state (the task is gone).
     pub fn forget(&self, key: &str) {
         self.states.write().expect("states lock").remove(key);
-        self.running.write().expect("running lock").remove(key);
     }
 
     /// Runs the module: spawns a loop per enabled task and restarts them
@@ -848,10 +847,10 @@ impl Scheduler {
 
     async fn sync_stun_tasks(self: &Arc<Self>, rule: &str, key: Option<&str>) {
         let config = self.config.read().await;
-        if !config.settings.enable {
+        if !config.settings.enable || self.exec_root.is_cancelled() {
             return;
         }
-        let tasks: Vec<Task> = {
+        let tasks: Vec<String> = {
             let load_errors = self.load_errors.read().expect("load errors lock");
             config
                 .tasks
@@ -859,9 +858,11 @@ impl Scheduler {
                 .filter(|task| {
                     task.enable
                         && !load_errors.contains_key(&task.key)
-                        && task_references_stun(task, rule, key)
+                        && task_uses_stun(task, |template| {
+                            vars::references_stun_rule(template, rule, key)
+                        })
                 })
-                .cloned()
+                .map(|task| task.key.clone())
                 .collect()
         };
         drop(config);
@@ -869,18 +870,108 @@ impl Scheduler {
             return;
         }
         tracing::debug!(rule = %rule, tasks = tasks.len(), "stun.changed 触发 DDNS 立即同步");
-        for task in tasks {
-            let Some(_guard) = self.try_start(&task.key) else {
-                continue; // a round is already running; the change guard covers it
+        for key in tasks {
+            let idle = {
+                let mut tasks = self.activity.lock().expect("activity lock");
+                let activity = tasks.entry(key.clone()).or_default();
+                if let Some(stun) = &mut activity.stun
+                    && stun.idle.strong_count() != 0
+                {
+                    stun.pending = true;
+                    continue;
+                }
+                let idle = Arc::new(Notify::new());
+                activity.stun = Some(StunActivity {
+                    pending: true,
+                    idle: Arc::downgrade(&idle),
+                });
+                idle
             };
             let scheduler = Arc::clone(self);
-            tokio::spawn(async move {
-                let outcome = scheduler.execute_round(&task).await;
-                tracing::debug!(task = %task.name, changed = outcome.changed, failed = outcome.failed, "stun-triggered round finished");
-                drop(_guard);
-                scheduler.kick_tx.send_modify(|generation| *generation += 1);
-            });
+            tokio::spawn(async move { scheduler.run_stun_rounds(&key, &idle).await });
         }
+    }
+
+    async fn run_stun_rounds(&self, key: &str, idle: &Notify) {
+        loop {
+            let guard = match self.next_stun_round(key) {
+                StunRound::Finished => return,
+                StunRound::Busy => {
+                    tokio::select! {
+                        () = idle.notified() => {}
+                        () = self.exec_root.cancelled() => {}
+                    }
+                    continue;
+                }
+                StunRound::Ready(guard) => guard,
+            };
+            // Re-read the active task after the previous round. This also drops
+            // queued work for a task disabled or removed during that round.
+            let task = {
+                let config = self.config.read().await;
+                if config.settings.enable {
+                    config
+                        .tasks
+                        .iter()
+                        .find(|task| {
+                            task.key == key
+                                && task.enable
+                                && task_uses_stun(task, vars::references_stun)
+                        })
+                        .cloned()
+                } else {
+                    None
+                }
+            };
+            if let Some(task) = task
+                && self.load_errors(key).is_empty()
+                && !self.in_failure_backoff(key)
+            {
+                let outcome = self.execute_round(&task).await;
+                tracing::debug!(task = %task.name, changed = outcome.changed, failed = outcome.failed, "stun-triggered round finished");
+            }
+            drop(guard);
+            self.kick_tx.send_modify(|generation| *generation += 1);
+        }
+    }
+
+    fn next_stun_round(&self, key: &str) -> StunRound {
+        let mut tasks = self.activity.lock().expect("activity lock");
+        let activity = tasks.get_mut(key).expect("registered STUN worker");
+        if self.exec_root.is_cancelled() || !activity.stun.as_ref().is_some_and(|stun| stun.pending)
+        {
+            activity.stun = None;
+            if !activity.running {
+                tasks.remove(key);
+            }
+            return StunRound::Finished;
+        }
+        if activity.running {
+            return StunRound::Busy;
+        }
+        activity
+            .stun
+            .as_mut()
+            .expect("registered STUN worker")
+            .pending = false;
+        StunRound::Ready(self.start_round(key, activity))
+    }
+
+    fn in_failure_backoff(&self, key: &str) -> bool {
+        let next = self
+            .states
+            .read()
+            .expect("states lock")
+            .get(key)
+            .filter(|state| state.fail_streak > 0)
+            .and_then(|state| state.next_check);
+        next.is_some_and(|next| {
+            next > self
+                .deps
+                .clock
+                .as_ref()
+                .map_or_else(OffsetDateTime::now_utc, |clock| clock())
+        })
     }
 
     /// Runs one round immediately (management route): bypasses the
@@ -921,17 +1012,25 @@ impl Scheduler {
     /// Marks a task as running (single round per task); the guard
     /// releases the flag on drop.
     fn try_start(&self, key: &str) -> Option<RunningGuard> {
-        let mut running = self.running.write().expect("running lock");
-        if self.exec_root.is_cancelled() || running.contains(key) {
+        let mut tasks = self.activity.lock().expect("activity lock");
+        if self.exec_root.is_cancelled() {
             return None;
         }
-        running.insert(key.to_owned());
+        let activity = tasks.entry(key.to_owned()).or_default();
+        if activity.running {
+            return None;
+        }
+        Some(self.start_round(key, activity))
+    }
+
+    fn start_round(&self, key: &str, activity: &mut TaskActivity) -> RunningGuard {
+        activity.running = true;
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        Some(RunningGuard {
+        RunningGuard {
             key: key.to_owned(),
-            running: Arc::clone(&self.running),
+            activity: Arc::clone(&self.activity),
             inflight: Arc::clone(&self.inflight),
-        })
+        }
     }
 
     /// Runs a round with the scheduler's deps, swapping the task state in
@@ -1039,25 +1138,49 @@ impl Scheduler {
     }
 }
 
+#[derive(Default)]
+struct TaskActivity {
+    running: bool,
+    stun: Option<StunActivity>,
+}
+
+struct StunActivity {
+    // A worker consumes this before its round, so later changes coalesce once.
+    pending: bool,
+    idle: Weak<Notify>,
+}
+
+enum StunRound {
+    Finished,
+    Busy,
+    Ready(RunningGuard),
+}
+
 struct RunningGuard {
     key: String,
-    running: Arc<RwLock<HashSet<String>>>,
+    activity: Arc<Mutex<HashMap<String, TaskActivity>>>,
     inflight: Arc<AtomicUsize>,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.running
-            .write()
-            .expect("running lock")
-            .remove(&self.key);
+        let mut tasks = self.activity.lock().expect("activity lock");
+        let activity = tasks.get_mut(&self.key).expect("registered running round");
+        activity.running = false;
+        let notify_idle = activity.stun.as_ref().and_then(|stun| stun.idle.upgrade());
+        if notify_idle.is_none() {
+            tasks.remove(&self.key);
+        }
+        drop(tasks);
         self.inflight.fetch_sub(1, Ordering::SeqCst);
+        if let Some(idle) = notify_idle {
+            idle.notify_one();
+        }
     }
 }
 
 /// Whether an enabled record or webhook uses the changed rule.
-fn task_references_stun(task: &Task, rule: &str, key: Option<&str>) -> bool {
-    let references = |template: &str| vars::references_stun_rule(template, rule, key);
+fn task_uses_stun(task: &Task, references: impl Fn(&str) -> bool) -> bool {
     task.records
         .iter()
         .any(|record| record.enable && references(&record.value))

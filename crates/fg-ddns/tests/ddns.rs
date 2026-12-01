@@ -5,7 +5,10 @@
 
 use std::{
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU16, Ordering},
+    },
     time::Duration,
 };
 
@@ -13,12 +16,25 @@ use fg_config::ConfigStore;
 use fg_ddns::model::{Credentials, IpSource, IpSourceKind, Record, RecordType, Settings, Task};
 use fg_ddns::runtime::{Deps, ProviderNew, Scheduler, StunLookup, SyncNow};
 use fg_ddns::vars::StunValue;
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Notify, RwLock, watch};
 
 /// A fake provider whose upsert behavior mirrors the real adapters:
 /// Created for the first value, Updated on change, Unchanged when the
 /// stored value matches.
 fn fake_provider_new() -> (ProviderNew, Arc<Mutex<Vec<String>>>) {
+    fake_provider_with_gate(None)
+}
+
+#[derive(Default)]
+struct FirstUpsertGate {
+    claimed: AtomicBool,
+    started: Notify,
+    released: Notify,
+}
+
+fn fake_provider_with_gate(
+    gate: Option<Arc<FirstUpsertGate>>,
+) -> (ProviderNew, Arc<Mutex<Vec<String>>>) {
     #[derive(Default)]
     struct FakeLog {
         stored: Option<String>,
@@ -32,6 +48,7 @@ fn fake_provider_new() -> (ProviderNew, Arc<Mutex<Vec<String>>>) {
             struct Fake {
                 log: Arc<Mutex<FakeLog>>,
                 calls: Arc<Mutex<Vec<String>>>,
+                gate: Option<Arc<FirstUpsertGate>>,
             }
             static META: fg_dns::Meta = fg_dns::Meta::new("fake", "Fake");
             impl fg_dns::DnsProvider for Fake {
@@ -50,6 +67,12 @@ fn fake_provider_new() -> (ProviderNew, Arc<Mutex<Vec<String>>>) {
                             rec.typ.as_str(),
                             rec.value
                         ));
+                        if let Some(gate) = &self.gate
+                            && !gate.claimed.swap(true, Ordering::Relaxed)
+                        {
+                            gate.started.notify_one();
+                            gate.released.notified().await;
+                        }
                         let mut log = self.log.lock().expect("log");
                         if log.stored.as_deref() == Some(rec.value.as_str()) {
                             return Ok(fg_dns::UpsertAction::Unchanged);
@@ -67,6 +90,7 @@ fn fake_provider_new() -> (ProviderNew, Arc<Mutex<Vec<String>>>) {
             Ok(Box::new(Fake {
                 log: Arc::clone(&log),
                 calls: Arc::clone(&calls),
+                gate: gate.clone(),
             }))
         })
     };
@@ -362,6 +386,67 @@ async fn stun_change_triggers_immediate_sync() {
     })
     .await;
     assert!(skipped);
+}
+
+#[tokio::test]
+async fn stun_changes_during_manual_round_sync_only_the_latest_mapping() {
+    let gate = Arc::new(FirstUpsertGate::default());
+    let (provider_new, calls) = fake_provider_with_gate(Some(gate.clone()));
+    let port = Arc::new(AtomicU16::new(4500));
+    let lookup: StunLookup = {
+        let port = port.clone();
+        Arc::new(move |name, part| {
+            (name == "video" && part == fg_ddns::StunPart::Port)
+                .then(|| StunValue::Port(port.load(Ordering::Relaxed)))
+        })
+    };
+    let mut task = base_task("unused");
+    task.ipv4 = IpSource::default();
+    task.force_interval = 0;
+    task.records[0].typ = RecordType::TXT;
+    task.records[0].value = "{STUN_video_PORT}".into();
+    let scheduler = Arc::new(Scheduler::new(
+        Arc::new(RwLock::new(config_with(vec![task], true))),
+        Deps {
+            provider_new,
+            stun: Some(lookup),
+            ..deps_with_fake_startup()
+        },
+    ));
+    let manual = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.sync_now("task00000001").await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), gate.started.notified())
+        .await
+        .expect("initial provider upsert");
+
+    for value in [4501, 4502, 4503] {
+        port.store(value, Ordering::Relaxed);
+        scheduler.notify_stun_change("video").await;
+    }
+    assert_eq!(scheduler.inflight(), 1);
+    assert_eq!(calls.lock().expect("calls").as_slice(), ["home TXT 4500"]);
+    gate.released.notify_one();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), manual)
+            .await
+            .expect("manual sync deadline")
+            .expect("manual sync task"),
+        SyncNow::Done(_)
+    ));
+    assert!(
+        wait_until(|| {
+            scheduler
+                .status("task00000001")
+                .is_some_and(|state| state.records["rec000000001"].value == "4503")
+        })
+        .await
+    );
+    assert_eq!(
+        calls.lock().expect("calls").as_slice(),
+        ["home TXT 4500", "home TXT 4503"],
+    );
 }
 
 fn deps_with_fake_startup() -> Deps {
