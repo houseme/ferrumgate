@@ -76,13 +76,70 @@ fn display_path(path: &str) -> String {
     }
 }
 
-fn audit_path(category: Option<Category>) -> String {
-    let mut path = format!("api/audit?limit={AUDIT_LIMIT}");
-    if let Some(category) = category.and_then(Category::query_value) {
-        path.push_str("&category=");
-        path.push_str(category);
+#[derive(Clone, Default)]
+struct AuditFilters {
+    category: Option<Category>,
+    from: String,
+    to: String,
+}
+
+impl AuditFilters {
+    fn path(&self) -> String {
+        let mut path = format!("api/audit?limit={AUDIT_LIMIT}");
+        if let Some(category) = self.category.and_then(Category::query_value) {
+            path.push_str("&category=");
+            path.push_str(category);
+        }
+        if !self.from.is_empty() {
+            path.push_str("&from=");
+            path.push_str(&self.from);
+            path.push_str("T00:00:00Z");
+        }
+        if !self.to.is_empty() {
+            path.push_str("&to=");
+            path.push_str(&self.to);
+            path.push_str("T23:59:59.999999999Z");
+        }
+        path
     }
-    path
+
+    fn date_notice(&self) -> Option<&'static str> {
+        if !valid_date(&self.from) || !valid_date(&self.to) {
+            Some("请输入有效的 UTC 日期。")
+        } else if !self.from.is_empty() && !self.to.is_empty() && self.from > self.to {
+            Some("结束日期必须等于或晚于起始日期。")
+        } else {
+            None
+        }
+    }
+}
+
+fn valid_date(date: &str) -> bool {
+    if date.is_empty() {
+        return true;
+    }
+    let bytes = date.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let year = date[..4].parse::<u16>().unwrap_or(0);
+    let month = date[5..7].parse::<u8>().unwrap_or(0);
+    let day = date[8..].parse::<u8>().unwrap_or(0);
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let max_day = match month {
+        2 => 28 + u8::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    };
+    year != 0 && (1..=max_day).contains(&day)
 }
 
 fn notice(error: &Error) -> &'static str {
@@ -97,8 +154,8 @@ fn notice(error: &Error) -> &'static str {
 
 #[component]
 pub fn AuditView() -> impl IntoView {
-    let records = Action::new_local(|category: &Option<Category>| {
-        let path = audit_path(*category);
+    let records = Action::new_local(|filters: &AuditFilters| {
+        let path = filters.path();
         async move {
             api::get::<AuditPage>(&path).await.map(|mut page| {
                 page.entries.truncate(AUDIT_LIMIT);
@@ -107,10 +164,11 @@ pub fn AuditView() -> impl IntoView {
         }
     });
     let query = RwSignal::new(String::new());
-    let category = RwSignal::new(None);
-    let applied_category = RwSignal::new(None);
+    let filters = RwSignal::new(AuditFilters::default());
+    let applied = RwSignal::new(AuditFilters::default());
+    let validation = RwSignal::new(None::<&'static str>);
     let page = RwSignal::new(1_usize);
-    records.dispatch(None);
+    records.dispatch(AuditFilters::default());
 
     view! {
         <section class="overview" aria-labelledby="audit-heading">
@@ -120,7 +178,7 @@ pub fn AuditView() -> impl IntoView {
                     on:click=move |_| {
                         if !records.pending().get_untracked() {
                             page.set(1);
-                            records.dispatch(applied_category.get_untracked());
+                            records.dispatch(applied.get_untracked());
                         }
                     }>"刷新审计"</button>
             </div>
@@ -133,14 +191,31 @@ pub fn AuditView() -> impl IntoView {
                             query.set(event_target_value(&event));
                             page.set(1);
                         }/>
+                </div>
+                <form class="list-toolbar" on:submit=move |event: leptos::ev::SubmitEvent| {
+                    event.prevent_default();
+                    if !records.pending().get_untracked() {
+                        let chosen = filters.get_untracked();
+                        let message = chosen.date_notice();
+                        validation.set(message);
+                        if message.is_some() {
+                            return;
+                        }
+                        applied.set(chosen.clone());
+                        page.set(1);
+                        records.dispatch(chosen);
+                    }
+                }>
                     <label for="audit-category">"类别"</label>
                     <select id="audit-category" disabled=move || records.pending().get()
                         on:change=move |event| {
-                            category.set(match event_target_value(&event).as_str() {
-                                "login" => Some(Category::Login),
-                                "change" => Some(Category::Change),
-                                "access" => Some(Category::Access),
-                                _ => None,
+                            filters.update(|filters| {
+                                filters.category = match event_target_value(&event).as_str() {
+                                    "login" => Some(Category::Login),
+                                    "change" => Some(Category::Change),
+                                    "access" => Some(Category::Access),
+                                    _ => None,
+                                };
                             });
                         }>
                         <option value="">"全部"</option>
@@ -148,16 +223,26 @@ pub fn AuditView() -> impl IntoView {
                         <option value="change">"修改"</option>
                         <option value="access">"访问"</option>
                     </select>
-                    <button type="button" class="quiet" disabled=move || records.pending().get()
-                        on:click=move |_| {
-                            if !records.pending().get_untracked() {
-                                let category = category.get_untracked();
-                                applied_category.set(category);
-                                page.set(1);
-                                records.dispatch(category);
-                            }
-                        }>"应用筛选"</button>
-                </div>
+                    <label for="audit-from">"起始日期（UTC）"</label>
+                    <input id="audit-from" type="date" min="0001-01-01" max="9999-12-31"
+                        disabled=move || records.pending().get()
+                        on:input=move |event| {
+                            filters.update(|filters| filters.from = event_target_value(&event));
+                            validation.set(None);
+                        }/>
+                    <label for="audit-to">"结束日期（UTC）"</label>
+                    <input id="audit-to" type="date" min="0001-01-01" max="9999-12-31"
+                        disabled=move || records.pending().get()
+                        on:input=move |event| {
+                            filters.update(|filters| filters.to = event_target_value(&event));
+                            validation.set(None);
+                        }/>
+                    <button type="submit" class="quiet"
+                        disabled=move || records.pending().get()>"应用筛选"</button>
+                </form>
+                {move || validation.get().map(|message| view! {
+                    <p class="list-empty" role="status">{message}</p>
+                })}
                 {move || {
                     if records.pending().get() {
                         return view! { <p class="list-empty" role="status">"正在读取审计记录…"</p> }.into_any();
@@ -165,7 +250,10 @@ pub fn AuditView() -> impl IntoView {
                     records.value().with(|result| match result {
                         None => view! { <p class="list-empty" role="status">"正在读取审计记录…"</p> }.into_any(),
                         Some(Err(error)) => view! { <p class="list-empty" role="status">{notice(error)}</p> }.into_any(),
-                        Some(Ok(result)) => audit_table(result, &query.get(), applied_category.get(), page).into_any(),
+                        Some(Ok(result)) => {
+                            applied.with(|filters| audit_table(result, &query.get(), filters.category, page))
+                                .into_any()
+                        }
                     })
                 }}
             </section>
@@ -277,17 +365,55 @@ mod tests {
 
     #[test]
     fn audit_query_only_sends_fixed_categories_and_keeps_the_limit() {
-        assert_eq!(audit_path(None), "api/audit?limit=50");
-        assert_eq!(audit_path(Some(Category::Unknown)), audit_path(None));
+        let filters = |category| AuditFilters {
+            category,
+            ..AuditFilters::default()
+        };
+        assert_eq!(filters(None).path(), "api/audit?limit=50");
+        assert_eq!(
+            filters(Some(Category::Unknown)).path(),
+            filters(None).path()
+        );
         for (category, value) in [
             (Category::Login, "login"),
             (Category::Change, "change"),
             (Category::Access, "access"),
         ] {
             assert_eq!(
-                audit_path(Some(category)),
+                filters(Some(category)).path(),
                 format!("api/audit?limit=50&category={value}")
             );
         }
+    }
+
+    #[test]
+    fn audit_dates_use_inclusive_utc_days_and_reject_invalid_ranges() {
+        let mut filters = AuditFilters {
+            category: Some(Category::Login),
+            from: "2024-02-29".into(),
+            to: "2024-02-29".into(),
+        };
+        assert_eq!(filters.date_notice(), None);
+        assert_eq!(
+            filters.path(),
+            "api/audit?limit=50&category=login&from=2024-02-29T00:00:00Z&to=2024-02-29T23:59:59.999999999Z"
+        );
+        filters.from.clear();
+        assert_eq!(filters.date_notice(), None);
+        assert!(!filters.path().contains("&from="));
+        filters.from = "2024-03-01".into();
+        assert!(filters.date_notice().is_some());
+        for date in [
+            "2025-02-29",
+            "2100-02-29",
+            "2026-04-31",
+            "2026-99-01",
+            "2026-07-&x",
+            "0000-01-01",
+            "٢٠٢٦-١٢-٠١",
+        ] {
+            assert!(!valid_date(date), "{date}");
+        }
+        assert!(valid_date("2000-02-29"));
     }
 }
