@@ -1,5 +1,6 @@
 use std::{
     fs::{File, Metadata},
+    future::Future,
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::Path,
@@ -69,15 +70,24 @@ impl LocalDownloads {
         let permit = self.try_slot()?;
         let config_dir = self.config_dir.clone();
         let name = name.to_owned();
-        let (file, size, permit) = tokio::task::spawn_blocking(move || {
-            let (file, metadata) = open_archive(&config_dir, &name)?;
-            Ok::<_, ManagerError>((file, metadata.len(), permit))
+        let (file, before, permit) = tokio::task::spawn_blocking(move || {
+            let (file, before) = open_archive(&config_dir, &name)?;
+            Ok::<_, ManagerError>((file, before, permit))
         })
         .await
         .map_err(|_| ManagerError::Io("backup download failed".into()))??;
+        let size = before.size;
+        let state = if size == 0 {
+            ArchiveRead::Done
+        } else {
+            ArchiveRead::Prefix {
+                file: tokio::fs::File::from_std(file).take(size - 1),
+                before,
+            }
+        };
         Ok((
             ArchiveReader {
-                file: tokio::fs::File::from_std(file).take(size),
+                state,
                 _permit: permit,
             },
             size,
@@ -105,7 +115,7 @@ impl LocalDownloads {
             let (mut file, before) = open_archive(&config_dir, &name)?;
             let mut hash = Sha256::new();
             let mut buffer = [0; ARCHIVE_READ_CHUNK];
-            let mut remaining = before.len();
+            let mut remaining = before.size;
             while remaining != 0 {
                 if cancel.is_cancelled() {
                     return Err(verification_canceled());
@@ -350,15 +360,15 @@ fn ensure_preflight_running(cancel: &CancellationToken) -> Result<(), ManagerErr
 
 fn read_preflight_snapshot(
     file: &mut File,
-    before: &Metadata,
+    before: &ArchiveSnapshot,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, ManagerError> {
     ensure_preflight_running(cancel)?;
     let limit = limits::MAX_UPLOAD_BYTES;
-    if before.len() > limit as u64 {
+    if before.size > limit as u64 {
         return Err(RestoreError::PayloadTooLarge { max: limit }.into());
     }
-    let mut data = vec![0; before.len() as usize];
+    let mut data = vec![0; before.size as usize];
     for chunk in data.chunks_mut(ARCHIVE_READ_CHUNK) {
         ensure_preflight_running(cancel)?;
         file.read_exact(chunk).map_err(|error| {
@@ -376,11 +386,25 @@ fn read_preflight_snapshot(
     Ok(data)
 }
 
-fn archive_metadata_matches(file: &File, before: &Metadata) -> Result<bool, ManagerError> {
+fn archive_metadata_matches(file: &File, before: &ArchiveSnapshot) -> Result<bool, ManagerError> {
     let after = file.metadata().map_err(io_error)?;
-    Ok(before.len() == after.len()
-        && (before.mtime(), before.mtime_nsec()) == (after.mtime(), after.mtime_nsec())
-        && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec()))
+    Ok(before.matches(&after, false))
+}
+
+struct ArchiveSnapshot {
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl ArchiveSnapshot {
+    fn matches(&self, after: &Metadata, allow_unlinked: bool) -> bool {
+        self.size == after.len()
+            && self.mtime == (after.mtime(), after.mtime_nsec())
+            // A stream may finish reading a pinned archive pruned after it opened.
+            && ((allow_unlinked && after.nlink() == 0)
+                || self.ctime == (after.ctime(), after.ctime_nsec()))
+    }
 }
 
 fn compare_current(
@@ -441,7 +465,7 @@ fn open_local_directory(config_dir: &File, owner: u32) -> Result<Option<File>, M
     Ok(Some(directory))
 }
 
-fn open_archive(config_dir: &File, name: &str) -> Result<(File, Metadata), ManagerError> {
+fn open_archive(config_dir: &File, name: &str) -> Result<(File, ArchiveSnapshot), ManagerError> {
     let owner = config_dir.metadata().map_err(io_error)?.uid();
     let directory = open_local_directory(config_dir, owner)?
         .ok_or_else(|| ManagerError::NotFound("backup not found".into()))?;
@@ -462,7 +486,14 @@ fn open_archive(config_dir: &File, name: &str) -> Result<(File, Metadata), Manag
             "backup exceeds download size limit".into(),
         ));
     }
-    Ok((file, meta))
+    Ok((
+        file,
+        ArchiveSnapshot {
+            size: meta.len(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        },
+    ))
 }
 
 fn open_error(error: Errno) -> ManagerError {
@@ -497,8 +528,30 @@ fn export_invalid() -> ManagerError {
 
 /// A download retains its slot and original file until the response body is dropped.
 struct ArchiveReader {
-    file: Take<tokio::fs::File>,
+    state: ArchiveRead,
     _permit: OwnedSemaphorePermit,
+}
+
+enum ArchiveRead {
+    Prefix {
+        file: Take<tokio::fs::File>,
+        before: ArchiveSnapshot,
+    },
+    LastByte(Pin<Box<dyn Future<Output = io::Result<u8>> + Send>>),
+    Done,
+}
+
+async fn checked_last_byte(mut file: tokio::fs::File, before: ArchiveSnapshot) -> io::Result<u8> {
+    let mut byte = [0];
+    file.read_exact(&mut byte).await?;
+    let after = file.metadata().await?;
+    if !before.matches(&after, true) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup archive changed during download",
+        ));
+    }
+    Ok(byte[0])
 }
 
 impl AsyncRead for ArchiveReader {
@@ -507,7 +560,46 @@ impl AsyncRead for ArchiveReader {
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().file).poll_read(context, buffer)
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let state = &mut self.get_mut().state;
+        loop {
+            match state {
+                ArchiveRead::Prefix { file, .. } if file.limit() > 0 => {
+                    let filled = buffer.filled().len();
+                    std::task::ready!(Pin::new(file).poll_read(context, buffer))?;
+                    if buffer.filled().len() == filled {
+                        *state = ArchiveRead::Done;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "backup archive ended before its declared length",
+                        )));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                ArchiveRead::Prefix { .. } => {
+                    let ArchiveRead::Prefix { file, before } =
+                        std::mem::replace(state, ArchiveRead::Done)
+                    else {
+                        unreachable!("only the download prefix reaches this branch")
+                    };
+                    // HTTP may stop polling after Content-Length bytes. Verify
+                    // the opened file before yielding the last byte.
+                    *state = ArchiveRead::LastByte(Box::pin(checked_last_byte(
+                        file.into_inner(),
+                        before,
+                    )));
+                }
+                ArchiveRead::LastByte(check) => {
+                    let result = std::task::ready!(check.as_mut().poll(context));
+                    *state = ArchiveRead::Done;
+                    buffer.put_slice(&[result?]);
+                    return Poll::Ready(Ok(()));
+                }
+                ArchiveRead::Done => return Poll::Ready(Ok(())),
+            }
+        }
     }
 }
 
@@ -565,6 +657,43 @@ mod tests {
         current.read_to_end(&mut replaced).await?;
         assert_eq!(original, b"first archive");
         assert_eq!(replaced, b"replacement");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_download_withholds_completion_on_changes_or_short_reads() -> anyhow::Result<()>
+    {
+        let config = tempfile::tempdir()?;
+        let directory = config.path().join(limits::LOCAL_BACKUP_DIR);
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        let path = directory.join(NAME);
+        write_private(&path, b"first archive")?;
+        let downloads = LocalDownloads::open(config.path())?;
+
+        let (mut reader, size) = downloads.open_archive(NAME).await?;
+        let mut prefix = vec![0; size as usize - 1];
+        reader.read_exact(&mut prefix).await?;
+        assert_eq!(prefix, b"first archiv");
+        let mut writer = OpenOptions::new().write(true).open(path)?;
+        writer.write_all(b"other archive")?;
+        writer.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(900))?;
+        let mut last = [0];
+        assert_eq!(
+            reader.read_exact(&mut last).await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(last, [0]);
+        drop(reader);
+
+        let (mut reader, size) = downloads.open_archive(NAME).await?;
+        writer.set_len(3)?;
+        let mut bytes = Vec::new();
+        assert_eq!(
+            reader.read_to_end(&mut bytes).await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(bytes, b"oth");
+        assert!(bytes.len() < size as usize);
         Ok(())
     }
 
