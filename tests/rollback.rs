@@ -278,6 +278,7 @@ async fn rollback_list_reports_only_current_guarded_settings_without_writing_sta
     let scheduled = list().await?;
     assert!(scheduled.contains("守护设置候选：尚未重启生效"));
     assert!(scheduled.contains("下次启动回滚：已登记"));
+    assert!(!scheduled.contains("运行实例重启请求"));
     assert!(!scheduled.contains(&id));
     assert_eq!(fs::read(&pending)?, scheduled_before);
     assert_eq!(fs::read(&lock_path)?, lock_before);
@@ -313,6 +314,30 @@ async fn rollback_list_reports_only_current_guarded_settings_without_writing_sta
         );
         assert!(listing.contains("下次启动回滚：未登记"));
         assert_eq!(fs::read(&pending)?, active_before);
+    }
+
+    #[cfg(unix)]
+    {
+        activated["deadline"] = json!(SystemTime::now() + DEADLINE);
+        fs::write(&pending, serde_json::to_vec(&activated)?)?;
+        let generation = store.pending_generation()?.unwrap();
+        assert!(store.schedule_guarded_rollback(&generation)?);
+        let startup_only = list().await?;
+        assert!(startup_only.contains("下次启动回滚：已登记"));
+        assert!(!startup_only.contains("运行实例重启请求"));
+
+        let generation = store.pending_generation()?.unwrap();
+        assert!(store.schedule_guarded_restart(&generation)?);
+        let requested = fs::read(&pending)?;
+        let listing = list().await?;
+        assert!(listing.contains("下次启动回滚：已登记"));
+        assert!(listing.contains("运行实例重启请求：已登记"));
+        assert!(!listing.contains(&id));
+        assert_eq!(fs::read(&pending)?, requested);
+        assert_eq!(
+            store.load_raw("ferrumgate")?.as_deref(),
+            Some(candidate.as_slice())
+        );
     }
 
     activated["hold"] = json!(true);

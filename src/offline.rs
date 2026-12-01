@@ -213,6 +213,9 @@ fn list_guarded_candidate(store: &ConfigStore) {
             };
             println!("守护设置候选：{phase}");
             println!("下次启动回滚：{scheduled}");
+            if summary.restart_requested {
+                println!("运行实例重启请求：已登记");
+            }
         }
         Ok(None) => {}
         Err(_) => eprintln!("无法核对守护设置候选状态。"),

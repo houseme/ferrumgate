@@ -127,6 +127,8 @@ pub enum GuardedRollbackPhase {
 pub struct GuardedRollbackSummary {
     pub phase: GuardedRollbackPhase,
     pub scheduled: bool,
+    /// A restart was requested in the recorded state, regardless of daemon availability.
+    pub restart_requested: bool,
 }
 
 impl ConfirmResult {
@@ -851,6 +853,10 @@ pub struct PendingStatus {
     #[serde(default)]
     pub rollback: bool,
     #[serde(default)]
+    manual_rollback: bool,
+    #[serde(default)]
+    restart_requested: bool,
+    #[serde(default)]
     pub hold: bool,
     #[serde(default = "default_applied")]
     applied: SystemTime,
@@ -1008,9 +1014,10 @@ impl ConfigStore {
         if !status.is_standalone_guarded() {
             return Ok(None);
         }
+        let active = status.guarded_active_id().is_some();
         let phase = if status.wait_restart && is_zero_time(&status.applied) {
             GuardedRollbackPhase::AwaitingRestart
-        } else if status.guarded_active_id().is_some() {
+        } else if active {
             if now >= status.deadline {
                 GuardedRollbackPhase::Expired
             } else {
@@ -1024,6 +1031,11 @@ impl ConfigStore {
             .then_some(GuardedRollbackSummary {
                 phase,
                 scheduled: status.rollback,
+                restart_requested: cfg!(unix)
+                    && active
+                    && status.rollback
+                    && status.manual_rollback
+                    && status.restart_requested,
             }))
     }
 
