@@ -559,6 +559,21 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         .0,
         StatusCode::FORBIDDEN,
     );
+    for method in ["POST", "PATCH", "DELETE"] {
+        for (mut candidate, message) in [
+            (preview(&["probe-occupied"], true), "batch listener preflight requires PUT"),
+            (
+                single("probe-occupied", json!({"enable":true})),
+                "single-rule listener preflight requires PUT",
+            ),
+        ] {
+            candidate["method"] = json!(method);
+            assert_eq!(
+                access_check(candidate).await?,
+                (StatusCode::BAD_REQUEST, json!({"error": message}))
+            );
+        }
+    }
     let (status, findings) = access_check(single("probe-occupied", json!({"enable":true}))).await?;
     assert_eq!(status, StatusCode::OK);
     let findings = findings
