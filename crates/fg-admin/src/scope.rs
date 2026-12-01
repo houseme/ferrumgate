@@ -243,6 +243,15 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
         return Access::Public;
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
+    if read
+        && module == "webservice"
+        && tail
+            .strip_prefix("panels/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(key, action)| !key.is_empty() && action == "links")
+    {
+        return Access::SessionOnly;
+    }
     if !read && tail == "shared-users" && matches!(module, "webdav" | "ftp" | "smb") {
         return Access::All(FILE_USERS);
     }

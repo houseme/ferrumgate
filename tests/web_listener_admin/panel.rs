@@ -111,6 +111,180 @@ async fn panel_preview_only_renders_an_unsaved_plain_draft() -> Result<()> {
 }
 
 #[tokio::test]
+async fn panel_links_read_requires_admin_session_and_preserves_plain_draft() -> Result<()> {
+    use fg_auth::AccountManager;
+    use fg_gateway::web::panel::limits::{MAX_LINKS_PER_PANEL, MAX_NAME_CHARS, MAX_URL_BYTES};
+
+    async fn read(
+        address: SocketAddr,
+        path: &str,
+        cookie: Option<&str>,
+        token: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
+        let mut client = http_client(connect(address).await?).await?;
+        let mut req = request(Method::GET, path, "localhost", full(""));
+        if let Some(cookie) = cookie {
+            req.headers_mut().insert(header::COOKIE, cookie.parse()?);
+        }
+        if let Some(token) = token {
+            req.headers_mut()
+                .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        }
+        let response = send(&mut client, req).await?;
+        let status = response.status();
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(!response.headers().contains_key(ACTIVATION));
+        let raw = response.into_body().collect().await?.to_bytes();
+        Ok((status, serde_json::from_slice(&raw)?))
+    }
+
+    const LINKS: &str = "/api/webservice/panels/plain/links";
+    const APPEARANCE: &str = "/api/webservice/panels/plain/appearance";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let reader = token(&tokens, "read")?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-panel$123"))?;
+    accounts.change_credentials("Fixture-panel$123", "operator", "Local-panel$Fixture123")?;
+    let session = accounts
+        .login("operator", "Local-panel$Fixture123")?
+        .context("administrator session")?;
+    accounts.add_readonly_user(&session.token, "viewer", "Local-snapshot$Fixture123")?;
+    let readonly = accounts
+        .login("viewer", "Local-snapshot$Fixture123")?
+        .context("read-only session")?;
+    let admin_cookie = format!("gately_token={}", session.token);
+    let viewer_cookie = format!("gately_token={}", readonly.token);
+    drop(accounts);
+
+    let port = free_tcp_ports(1)?[0];
+    let edge = "https://docs.invalid/";
+    let ordered = json!([
+        {"name":"Zulu","url":"https://docs.invalid/zulu"},
+        {"name":"工".repeat(MAX_NAME_CHARS),"url":format!("{edge}{}", "a".repeat(MAX_URL_BYTES - edge.len()))}
+    ]);
+    let mut config = json!({
+        "settings":{"enable":true},
+        "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1","port":port,
+            "sites":[{"key":"fixture","domains":["panel-links.test"],"siteType":"text","textBody":"fixture"}]}],
+        "panels":[
+            {"key":"plain","name":"Plain","enable":false,"links":ordered.clone()},
+            {"key":"empty","name":"Empty","enable":false},
+            {"key":"active","name":"Active","enable":true,"links":ordered.clone()},
+            {"key":"rich","name":"Rich","enable":false,"links":[
+                {"name":"Visible","url":"https://visible.invalid/"},
+                {"name":"Restricted","url":"https://restricted.invalid/?token=fixture",
+                 "lanUrl":"http://10.0.0.1/fixture-private","authOnly":true}
+            ]},
+            {"key":"grouped","name":"Grouped","enable":false,"groups":[
+                {"name":"Tools","items":[{"name":"Group link","url":"https://grouped.invalid/"}]}
+            ]}
+        ]
+    });
+    store.save("webservice", &config)?;
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    config["panels"]
+        .as_array_mut()
+        .context("fixture panels")?
+        .extend([
+            json!({"key":"padded","name":"Padded","enable":false,
+                "links":[{"name":" Trimmed by writes ","url":"https://legacy.invalid/"}]}),
+            json!({"key":"bad-name","name":"Bad name","enable":false,
+                "links":[{"name":"工".repeat(MAX_NAME_CHARS + 1),"url":"https://legacy.invalid/"}]}),
+            json!({"key":"oversized","name":"Oversized","enable":false,
+                "links":vec![json!({"name":"Repeated","url":"https://legacy.invalid/"});MAX_LINKS_PER_PANEL + 1]}),
+        ]);
+    store.save("webservice", &config)?;
+    let before = store.load_raw("webservice")?;
+    let history_len = store.versions("webservice")?.len();
+
+    for (cookie, token, expected) in [
+        (None, None, StatusCode::UNAUTHORIZED),
+        (Some(viewer_cookie.as_str()), None, StatusCode::FORBIDDEN),
+        (None, Some(reader.as_str()), StatusCode::FORBIDDEN),
+        (None, Some(writer.as_str()), StatusCode::FORBIDDEN),
+        (
+            Some(admin_cookie.as_str()),
+            Some(writer.as_str()),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, body) = read(address, LINKS, cookie, token).await?;
+        assert_eq!(status, expected);
+        assert!(body.get("links").is_none());
+    }
+    for (key, expected) in [
+        ("preview", StatusCode::BAD_REQUEST),
+        ("missing", StatusCode::NOT_FOUND),
+        ("active", StatusCode::CONFLICT),
+        ("rich", StatusCode::CONFLICT),
+        ("grouped", StatusCode::CONFLICT),
+        ("padded", StatusCode::CONFLICT),
+        ("bad-name", StatusCode::CONFLICT),
+        ("oversized", StatusCode::CONFLICT),
+    ] {
+        let path = format!("/api/webservice/panels/{key}/links");
+        let (status, body) = read(address, &path, Some(&admin_cookie), None).await?;
+        assert_eq!(status, expected, "{key}: {body}");
+        assert!(body.get("links").is_none());
+        let body = body.to_string();
+        assert!(!body.contains(".invalid"));
+        assert!(!body.contains("fixture-private"));
+    }
+    let (status, links) = read(address, LINKS, Some(&admin_cookie), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(links, json!({"links":ordered}));
+    let (status, body) = read(
+        address,
+        "/api/webservice/panels/empty/links",
+        Some(&admin_cookie),
+        None,
+    )
+    .await?;
+    assert_eq!((status, body), (StatusCode::OK, json!({"links":[]})));
+
+    for (path, cookie, token, eligible) in [
+        (APPEARANCE, Some(admin_cookie.as_str()), None, Some(true)),
+        (
+            "/api/webservice/panels/rich/appearance",
+            Some(admin_cookie.as_str()),
+            None,
+            Some(false),
+        ),
+        (
+            "/api/webservice/panels/padded/appearance",
+            Some(admin_cookie.as_str()),
+            None,
+            Some(false),
+        ),
+        (APPEARANCE, Some(viewer_cookie.as_str()), None, None),
+        (APPEARANCE, None, Some(writer.as_str()), None),
+    ] {
+        let (status, body) = read(address, path, cookie, token).await?;
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        assert_eq!(
+            body.get("plainLinksEditable").cloned(),
+            eligible.map(Value::Bool)
+        );
+        assert!(body.get("links").is_none());
+    }
+    assert_eq!(store.load_raw("webservice")?, before);
+    assert_eq!(store.versions("webservice")?.len(), history_len);
+
+    let mut client = http_client(connect(address).await?).await?;
+    let (status, activation, _) =
+        api(&mut client, Method::PUT, LINKS, Some(&writer), links).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activation);
+    assert_eq!(store.load_raw("webservice")?, before);
+    assert_eq!(store.versions("webservice")?.len(), history_len);
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn panel_delete_requires_disabled_unreferenced_draft() -> Result<()> {
     use fg_gateway::web::FileConfig;
 
@@ -727,10 +901,13 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
         manifest["paths"][PANELS]["post"]["x-required-scope"],
         "webservice:write"
     );
+    let link_routes = &manifest["paths"]["/api/webservice/panels/{key}/links"];
     assert_eq!(
-        manifest["paths"]["/api/webservice/panels/{key}/links"]["put"]["x-required-scope"],
-        "webservice:write"
+        link_routes["get"]["security"],
+        json!([{"sessionCookie":[]}])
     );
+    assert_eq!(link_routes["get"]["x-token-allowed"], false);
+    assert_eq!(link_routes["put"]["x-required-scope"], "webservice:write");
     assert_eq!(
         manifest["paths"]["/api/webservice/panels/{key}/appearance"]["put"]["x-required-scope"],
         "webservice:write"

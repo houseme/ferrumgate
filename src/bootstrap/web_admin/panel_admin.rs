@@ -4,13 +4,14 @@ use std::{
 };
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::Path,
     http::{Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter};
+use fg_auth::{Identity, Role};
 use fg_gateway::web::{
     FileConfig,
     identity::Visitor,
@@ -22,7 +23,7 @@ use fg_gateway::web::{
         },
         normalize_panel,
         render::{RenderCtx, render_html},
-        validate_panel, validate_panels,
+        validate_panel, validate_panels, validate_safe_url,
     },
     routes::{Change, Enable, Failure, Keys},
 };
@@ -33,6 +34,7 @@ use super::{ConfigChange, WebAdmin, busy, change_config, edit_config, internal, 
 
 const PANELS: &str = "/api/webservice/panels";
 const APPEARANCE: &str = "/api/webservice/panels/{key}/appearance";
+const LINKS: &str = "/api/webservice/panels/{key}/links";
 const PANEL_PREVIEW_LIMIT: u64 = 128 * 1024;
 const PANEL_APPEARANCE_LIMIT: u64 = 8 * 1024;
 const PANEL_COPY_LIMIT: u64 = 1024;
@@ -72,14 +74,14 @@ struct PanelCreate {
     links: Vec<PlainLink>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PlainLink {
     name: String,
     url: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PanelLinks {
     links: Vec<PlainLink>,
@@ -115,7 +117,7 @@ struct PanelAppearance {
     mobile_columns: Option<u8>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct PanelAppearanceView<'a> {
     title: &'a str,
@@ -123,6 +125,8 @@ struct PanelAppearanceView<'a> {
     description: &'a str,
     columns: u8,
     mobile_columns: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plain_links_editable: Option<bool>,
 }
 
 pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
@@ -131,6 +135,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
     let copy = state.clone();
     let delete = state.clone();
     let metadata = state.clone();
+    let links_read = state.clone();
     let links = state.clone();
     let preview = state.clone();
     let order = state.clone();
@@ -219,9 +224,22 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
                 change_config(delete, move |file| delete_panel(file, &key)).await
             },
         )
+        .modeled_route(
+            Method::GET,
+            LINKS,
+            "Read plain links on a disabled navigation panel (administrator session)",
+            fg_admin::RouteModels::default().response::<PanelLinks>(),
+            move |Path(key): Path<String>, identity: Option<Extension<Identity>>| async move {
+                if !writable_admin(identity) {
+                    return ApiError::new(StatusCode::FORBIDDEN, "administrator session required")
+                        .into_response();
+                }
+                read_plain_links(links_read, key).await
+            },
+        )
         .route(
             Method::PUT,
-            "/api/webservice/panels/{key}/links",
+            LINKS,
             "Replace plain links on a disabled navigation panel",
             move |Path(key): Path<String>, ApiJson(PanelLinks { links: replacement })| {
                 edit_config(links, move |file| {
@@ -229,11 +247,14 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
                 })
             },
         )
-        .route(
+        .modeled_route(
             Method::GET,
             APPEARANCE,
             "Read navigation panel appearance",
-            move |Path(key): Path<String>| read_appearance(appearance_read, key),
+            fg_admin::RouteModels::default().response::<PanelAppearanceView<'static>>(),
+            move |Path(key): Path<String>, identity: Option<Extension<Identity>>| {
+                read_appearance(appearance_read, key, writable_admin(identity))
+            },
         )
         .upload_route(
             Method::PUT,
@@ -254,7 +275,13 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
         )
 }
 
-async fn read_appearance(state: Arc<WebAdmin>, key: String) -> Response {
+fn writable_admin(identity: Option<Extension<Identity>>) -> bool {
+    identity.is_some_and(|Extension(identity)| {
+        identity.role == Role::Admin && identity.password_issue().is_empty()
+    })
+}
+
+async fn read_appearance(state: Arc<WebAdmin>, key: String, writable_admin: bool) -> Response {
     if let Err(error) = validate_panel_key(&key) {
         return error.into_response();
     }
@@ -280,6 +307,40 @@ async fn read_appearance(state: Arc<WebAdmin>, key: String) -> Response {
         description: &panel.description,
         columns: panel.columns,
         mobile_columns: panel.mobile_columns,
+        plain_links_editable: writable_admin.then(|| plain_links_editable(panel)),
+    })
+    .into_response()
+}
+
+async fn read_plain_links(state: Arc<WebAdmin>, key: String) -> Response {
+    if let Err(error) = validate_panel_key(&key) {
+        return error.into_response();
+    }
+    let mut file = match read_config(state).await {
+        Ok(file) => file,
+        Err(error) => return error.into_response(),
+    };
+    let index = match panel_index(&file.panels, &key) {
+        Ok(index) => index,
+        Err(error) => return error.into_response(),
+    };
+    let panel = file.panels.swap_remove(index);
+    if !plain_links_editable(&panel) {
+        return ApiError::new(
+            StatusCode::CONFLICT,
+            "panel cannot be edited as a disabled plain-link draft",
+        )
+        .into_response();
+    }
+    Json(PanelLinks {
+        links: panel
+            .links
+            .into_iter()
+            .map(|link| PlainLink {
+                name: link.name,
+                url: link.url,
+            })
+            .collect(),
     })
     .into_response()
 }
@@ -420,17 +481,7 @@ fn replace_plain_links(
             "disable the panel before replacing its links",
         ));
     }
-    if !panel.groups.is_empty()
-        || panel.links.iter().any(|link| {
-            !is_plain_link_url(&link.url)
-                || *link
-                    != (PanelLink {
-                        name: link.name.clone(),
-                        url: link.url.clone(),
-                        ..PanelLink::default()
-                    })
-        })
-    {
+    if !has_plain_links(panel) {
         return Err(Failure::Api(
             StatusCode::CONFLICT,
             "panel contains links outside the plain draft format",
@@ -443,6 +494,34 @@ fn replace_plain_links(
     }
     panel.links = links;
     Ok((summary, ConfigChange::Runtime))
+}
+
+fn has_plain_links(panel: &Panel) -> bool {
+    panel.groups.is_empty()
+        && panel.links.iter().all(|link| {
+            is_plain_link_url(&link.url)
+                && *link
+                    == (PanelLink {
+                        name: link.name.clone(),
+                        url: link.url.clone(),
+                        ..PanelLink::default()
+                    })
+        })
+}
+
+fn plain_links_editable(panel: &Panel) -> bool {
+    !panel.enable
+        && panel.links.len() <= MAX_LINKS_PER_PANEL
+        && panel.links.iter().all(|link| {
+            !link.name.is_empty()
+                && link.name.len() <= 4 * MAX_NAME_CHARS
+                && link.name == link.name.trim()
+                && link.name.chars().count() <= MAX_NAME_CHARS
+                && link.url.len() <= MAX_URL_BYTES
+                && link.url == link.url.trim()
+                && validate_safe_url(&link.url, false).is_ok()
+        })
+        && has_plain_links(panel)
 }
 
 fn set_appearance(

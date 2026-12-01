@@ -11,6 +11,7 @@ const LISTENERS_PATH: &str = "api/webservice/listeners";
 const DISPLAY_DOMAINS: usize = 6;
 const PANELS_PATH: &str = "api/webservice/panels";
 const MAX_PANELS: usize = 50;
+const MAX_PANEL_LINKS: usize = 500;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +64,35 @@ struct PanelAppearance {
     description: String,
     columns: u8,
     mobile_columns: u8,
+    #[serde(default)]
+    plain_links_editable: bool,
+}
+
+#[derive(Deserialize)]
+struct PanelLinkList {
+    links: Vec<PanelLink>,
+}
+
+#[derive(Deserialize)]
+struct PanelLink {
+    name: String,
+    url: String,
+}
+
+impl PanelLinkList {
+    fn validate(self) -> Result<Self, Error> {
+        if self.links.len() > MAX_PANEL_LINKS
+            || self.links.iter().any(|link| {
+                link.name.trim().is_empty()
+                    || link.name.chars().count() > 64
+                    || link.url.is_empty()
+                    || link.url.len() > 2048
+            })
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Default, PartialEq, Serialize)]
@@ -550,7 +580,10 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                             }
                                         }>{text}</button>
                                 }).collect_view();
-                            let can_edit = disabled_panel && appearance.with(|result| matches!(result, Load::Ready(_)));
+                            let (can_edit, can_read_links) = appearance.with(|result| match result {
+                                Load::Ready(appearance) if disabled_panel => (true, appearance.plain_links_editable),
+                                _ => (false, false),
+                            });
                             view! {
                                 <div class="configuration-toolbar">
                                     {can_edit.then(|| view! {
@@ -564,6 +597,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                     })}
                                     {buttons}
                                 </div>
+                                {can_read_links.then(|| view! { <PanelLinksView path=format!("{path}/links") busy/> })}
                             }.into_any()
                         }}
                     })}
@@ -596,6 +630,75 @@ async fn apply_panel_action(path: &str, action: PanelAction) -> Result<String, E
             }
             Ok("停用面板已删除。".into())
         }
+    }
+}
+
+#[component]
+fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
+    let result = RwSignal::new(None::<Load<PanelLinkList>>);
+    let page = RwSignal::new(1_usize);
+    let load = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let path = path.clone();
+        let requested = page.get_untracked();
+        batch(|| {
+            busy.set(true);
+            result.set(Some(Load::Pending));
+        });
+        spawn_local(async move {
+            let outcome = api::get(&path).await.and_then(PanelLinkList::validate);
+            let response = match outcome {
+                Ok(list) => Load::Ready(list),
+                Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
+                Err(Error::Http(404)) => Load::Failed("面板不存在，或此实例未提供链接查看。"),
+                Err(Error::Http(409)) => {
+                    Load::Failed("面板当前不支持查看普通链接。请刷新面板列表。")
+                }
+                Err(error) => Load::Failed(error.notice()),
+            };
+            batch(|| {
+                if let Load::Ready(list) = &response {
+                    let current = paginate(&list.links, requested, DEFAULT_PAGE_SIZE).number;
+                    if current != requested {
+                        let _ = page.try_set(current);
+                    }
+                }
+                let _ = result.try_set(Some(response));
+                let _ = busy.try_set(false);
+            });
+        });
+    };
+
+    view! {
+        <section aria-labelledby="panel-plain-links-heading">
+            <h4 id="panel-plain-links-heading">"普通导航链接"</h4>
+            <button type="button" class="quiet" disabled=move || busy.get() on:click=load>
+                {move || if result.with(Option::is_none) { "读取普通链接" } else { "刷新普通链接" }}
+            </button>
+            {move || result.with(|result| match result {
+                None => ().into_any(),
+                Some(Load::Pending) => status("正在读取普通导航链接…").into_any(),
+                Some(Load::Failed(reason)) => status(reason).into_any(),
+                Some(Load::Ready(list)) if list.links.is_empty() => status("此草稿暂无普通导航链接。").into_any(),
+                Some(Load::Ready(list)) => {
+                    let window = paginate(&list.links, page.get(), DEFAULT_PAGE_SIZE);
+                    let rows = window.rows.iter().map(|link| view! {
+                        <tr><th scope="row">{link.name.clone()}</th><td>{link.url.clone()}</td></tr>
+                    }).collect_view();
+                    view! {
+                        <div class="configuration-table">
+                            <table aria-label="普通导航链接">
+                                <thead><tr><th scope="col">"名称"</th><th scope="col">"地址"</th></tr></thead>
+                                <tbody>{rows}</tbody>
+                            </table>
+                        </div>
+                        {page_controls("普通导航链接分页", window.number, window.count, page)}
+                    }.into_any()
+                }
+            })}
+        </section>
     }
 }
 
@@ -949,6 +1052,10 @@ mod tests {
             Some("api/webservice/panels/panel-1/copy".into())
         );
         assert_eq!(
+            panel_path("panel-1", "/links"),
+            Some("api/webservice/panels/panel-1/links".into())
+        );
+        assert_eq!(
             panel_path("panel-1", ""),
             Some("api/webservice/panels/panel-1".into())
         );
@@ -965,9 +1072,44 @@ mod tests {
         ] {
             assert_eq!(panel_path(invalid, "/appearance"), None);
             assert_eq!(panel_path(invalid, "/copy"), None);
+            assert_eq!(panel_path(invalid, "/links"), None);
             assert_eq!(panel_path(invalid, ""), None);
         }
         assert_eq!(panel_path(&"x".repeat(65), ""), None);
+    }
+
+    #[test]
+    fn panel_link_capability_defaults_to_denied_and_rows_keep_saved_order() {
+        let mut appearance = serde_json::json!({
+            "title":"", "subtitle":"", "description":"", "columns":5, "mobileColumns":2,
+        });
+        let decode = |appearance: &serde_json::Value| {
+            serde_json::from_value::<PanelAppearance>(appearance.clone()).unwrap()
+        };
+        assert!(!decode(&appearance).plain_links_editable);
+        appearance["plainLinksEditable"] = serde_json::json!(true);
+        assert!(decode(&appearance).plain_links_editable);
+
+        let mut list: PanelLinkList = serde_json::from_str(
+            r#"{"links":[{"name":"Zeta","url":"https://example.test/z"},
+                {"name":"Alpha","url":"http://example.test/a"}]}"#,
+        )
+        .unwrap();
+        list = list.validate().unwrap();
+        assert_eq!(list.links[0].name, "Zeta");
+        assert_eq!(list.links[1].url, "http://example.test/a");
+
+        list.links[0].name = "工".repeat(65);
+        assert!(list.validate().is_err());
+        let oversized = PanelLinkList {
+            links: (0..=MAX_PANEL_LINKS)
+                .map(|_| PanelLink {
+                    name: "Draft link".into(),
+                    url: "https://example.test/".into(),
+                })
+                .collect(),
+        };
+        assert!(oversized.validate().is_err());
     }
 
     #[test]
@@ -978,6 +1120,7 @@ mod tests {
             description: "Keep this".into(),
             columns: 6,
             mobile_columns: 2,
+            plain_links_editable: false,
         };
         let update = |title: &str, subtitle: &str, columns: &str, mobile: &str| {
             panel_appearance_update(
@@ -1016,6 +1159,7 @@ mod tests {
             description: " First\r\nSecond ".into(),
             columns: 6,
             mobile_columns: 2,
+            plain_links_editable: false,
         };
         let update = |description: &str| {
             panel_appearance_update(&current, "Draft", "", description, "6", "2")
