@@ -516,6 +516,12 @@ fn ChangePassword(app: AppState, username: String) -> impl IntoView {
 #[component]
 fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoView {
     let status = StoredValue::new(status);
+    let on_enrolled = Callback::new(move |()| {
+        app.totp.set(true);
+        app.notice
+            .set(Some("两步验证已启用。现有会话已失效，请重新登录。"));
+        app.transition(Screen::SignIn);
+    });
     let links = Route::ALL
         .into_iter()
         .filter(|route| administrator || !route.requires_admin())
@@ -551,7 +557,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Stun => view! { <stun_view::StunView/> }.into_any(),
             Route::Mesh => view! { <mesh_view::MeshView/> }.into_any(),
             Route::Tunnels => view! { <tunnel_status_view::TunnelStatusView/> }.into_any(),
-            Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
+            Route::System => view! { <system_view::SystemView administrator on_enrolled/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
             Route::ApiDocs => view! { <openapi_view::OpenApiView/> }.into_any(),
         }}

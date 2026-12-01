@@ -138,6 +138,10 @@ pub(crate) async fn post_if_match<T: DeserializeOwned>(path: &str, id: &str) -> 
     json(&checked("POST", path, None, Some(id)).await?).await
 }
 
+pub(crate) async fn post_without_body<T: DeserializeOwned>(path: &str) -> Result<T, Error> {
+    json(&checked("POST", path, None, None).await?).await
+}
+
 pub(crate) async fn post<T: DeserializeOwned>(
     path: &str,
     data: &impl Serialize,
