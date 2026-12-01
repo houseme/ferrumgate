@@ -11,6 +11,7 @@ use crate::{
 
 const CONTAINERS_PATH: &str = "api/docker/containers";
 const CONTAINER_LIST_NOT_FOUND: &str = "此实例未提供 Docker 清单接口。";
+const ENGINE_PATH: &str = "api/docker/info";
 const IMAGES_PATH: &str = "api/docker/images";
 const IMAGE_DISK_USAGE_PATH: &str = "api/docker/disk-usage/images";
 const VOLUMES_PATH: &str = "api/docker/volumes";
@@ -216,6 +217,29 @@ struct ImageHistory {
 struct ImageDiskUsage {
     total_bytes: u64,
     image_count: u64,
+}
+
+#[derive(Deserialize)]
+struct EngineSnapshot {
+    info: EngineCounts,
+    version: EngineVersion,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineCounts {
+    containers: u64,
+    containers_running: u64,
+    containers_paused: u64,
+    containers_stopped: u64,
+    images: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineVersion {
+    version: String,
+    api_version: String,
 }
 
 fn valid_container_id(id: &str) -> bool {
@@ -461,6 +485,7 @@ pub fn DockerView() -> impl IntoView {
                         }
                     }>"刷新容器"</button>
             </div>
+            <EngineOverview/>
             <section class="module-panel configuration-panel">
                 <h2>"容器"</h2>
                 <div class="list-toolbar">
@@ -508,6 +533,68 @@ pub fn DockerView() -> impl IntoView {
             <VolumeInventory/>
             <NetworkInventory/>
         </section>
+    }
+}
+
+#[component]
+fn EngineOverview() -> impl IntoView {
+    let snapshot = RwSignal::new(None::<EngineSnapshot>);
+    let read = RwSignal::new(InventoryRead::Idle);
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="docker-engine-heading">
+            <h2 id="docker-engine-heading">"Docker Engine"</h2>
+            <div class="list-toolbar">
+                <button type="button" class="quiet"
+                    disabled=move || read.get() == InventoryRead::Pending
+                    on:click=move |_| load_inventory(
+                        snapshot, read, ENGINE_PATH, "此实例未配置本地 Docker Engine，或未提供概要接口。",
+                    )>
+                    {move || if read.get() == InventoryRead::Idle { "读取 Engine 概要" } else { "刷新 Engine 概要" }}
+                </button>
+            </div>
+            <div role="status">
+                {move || inventory_status(read.get(), snapshot.with(Option::is_some), "正在读取 Engine 概要…")}
+                {move || snapshot.with(|value| value.as_ref().map(engine_summary))}
+            </div>
+        </section>
+    }
+}
+
+fn engine_version_label(value: &str) -> &str {
+    let value = value.trim();
+    if !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_'))
+    {
+        value
+    } else {
+        "未知"
+    }
+}
+
+fn engine_summary(snapshot: &EngineSnapshot) -> impl IntoView + use<> {
+    let version = engine_version_label(&snapshot.version.version).to_owned();
+    let api_version = engine_version_label(&snapshot.version.api_version).to_owned();
+    let containers = snapshot.info.containers;
+    let images = snapshot.info.images;
+    let status = format!(
+        "运行 {} · 暂停 {} · 停止 {}",
+        snapshot.info.containers_running,
+        snapshot.info.containers_paused,
+        snapshot.info.containers_stopped,
+    );
+    view! {
+        <div class="perf-card-body">
+            <dl class="perf-readings">
+                <div><dt>"Engine 版本"</dt><dd>{version}</dd></div>
+                <div><dt>"Engine API 版本"</dt><dd>{api_version}</dd></div>
+                <div><dt>"容器"</dt><dd>{containers}<br/>{status}</dd></div>
+                <div><dt>"镜像"</dt><dd>{images}</dd></div>
+            </dl>
+        </div>
     }
 }
 
@@ -1241,6 +1328,33 @@ mod tests {
         .unwrap();
         assert_eq!(bytes_label(usage.total_bytes), "48.0 KiB");
         assert_eq!(usage.image_count, 2);
+    }
+
+    #[test]
+    fn engine_summary_uses_the_existing_version_and_counts() {
+        let snapshot: EngineSnapshot = serde_json::from_str(
+            r#"{
+                "info":{"containers":5,"containersRunning":2,"containersPaused":1,
+                    "containersStopped":2,"images":3,"id":"private-daemon","name":"private-host"},
+                "version":{"version":"29.0.0-rc.1","apiVersion":"1.52","os":"linux"}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            engine_version_label(&snapshot.version.version),
+            "29.0.0-rc.1"
+        );
+        assert_eq!(engine_version_label(&snapshot.version.api_version), "1.52");
+        assert_eq!(snapshot.info.containers, 5);
+        assert_eq!(snapshot.info.images, 3);
+        for invalid in [
+            "",
+            "unix:///private/socket",
+            "1.52\nprivate",
+            &"1".repeat(65),
+        ] {
+            assert_eq!(engine_version_label(invalid), "未知");
+        }
     }
 
     #[test]
