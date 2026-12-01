@@ -10,6 +10,7 @@ use crate::{
 
 const MAX_PREFLIGHT_ENTRIES: usize = 256;
 const PREFLIGHT_NAMES_PER_GROUP: usize = 12;
+const LOCAL_ARCHIVE_PATH: &str = "api/backup/local/";
 const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview";
 const MAX_RETENTION_CANDIDATES: usize = 4096;
 const MAX_RETENTION_COUNT: u32 = 365;
@@ -271,13 +272,30 @@ fn canonical_plain_archive_name(name: &str) -> bool {
 
 fn preflight_path(entry: &BackupEntry) -> Option<String> {
     (!entry.encrypted && canonical_plain_archive_name(&entry.name))
-        .then(|| format!("api/backup/local/{}/preflight", entry.name))
+        .then(|| format!("{LOCAL_ARCHIVE_PATH}{}/preflight", entry.name))
+}
+
+fn canonical_archive_name(name: &str) -> bool {
+    // Canonical archive names comprise only unreserved URL segment characters.
+    canonical_plain_archive_name(name.strip_suffix(".enc").unwrap_or(name))
 }
 
 fn verification_path(name: &str) -> Option<String> {
-    // Canonical archive names comprise only unreserved URL segment characters.
-    canonical_plain_archive_name(name.strip_suffix(".enc").unwrap_or(name))
-        .then(|| format!("api/backup/local/{name}/verify"))
+    canonical_archive_name(name).then(|| format!("{LOCAL_ARCHIVE_PATH}{name}/verify"))
+}
+
+fn local_download_base() -> Option<String> {
+    let window = web_sys::window()?;
+    let base = window.document()?.base_uri().ok()??;
+    let url = web_sys::Url::new_with_base(LOCAL_ARCHIVE_PATH, &base).ok()?;
+    (url.origin() == window.location().origin().ok()?
+        && url.username().is_empty()
+        && url.password().is_empty())
+    .then(|| url.href())
+}
+
+fn local_download_href(base: &str, name: &str) -> Option<String> {
+    canonical_archive_name(name).then(|| format!("{base}{name}"))
 }
 
 fn valid_sha256(digest: &str) -> bool {
@@ -586,7 +604,7 @@ fn BackupPolicies(
                                     proposed.value().with(|result| match result {
                                         None => ().into_any(),
                                         Some(Ok(result)) => retention_details(
-                                            result, proposed_page, "已保存策略的清理候选"
+                                            result, proposed_page, "已保存策略的清理候选", administrator
                                         ).into_any(),
                                         Some(Err(error)) => view! {
                                             <p class="list-empty" role="status">{retention_notice(error)}</p>
@@ -618,7 +636,7 @@ fn BackupPolicies(
                 preview.value().with(|result| match result {
                     None => ().into_any(),
                     Some(Ok(result)) => retention_details(
-                        result, page, "生效策略的清理候选"
+                        result, page, "生效策略的清理候选", administrator
                     ).into_any(),
                     Some(Err(error)) => view! {
                         <p class="list-empty" role="status">{retention_notice(error)}</p>
@@ -719,6 +737,7 @@ fn retention_details(
     result: &RetentionPreview,
     page: RwSignal<usize>,
     label: &'static str,
+    administrator: bool,
 ) -> impl IntoView + use<> {
     let at = result.evaluated_at.clone();
     let keep_count = retention_value(result.keep_count, "份");
@@ -733,11 +752,29 @@ fn retention_details(
         "第 {current} / {pages} 页，共 {} 项",
         result.candidates.len()
     );
+    let download_base = administrator.then(local_download_base).flatten();
+    let can_download = download_base.is_some();
     let rows = window
         .rows
         .iter()
         .map(|name| {
-            view! { <tr><td>{name.clone()}</td></tr> }
+            let download = download_base
+                .as_deref()
+                .and_then(|base| local_download_href(base, name))
+                .map(|href| {
+                    let label = format!("下载归档 · {name}");
+                    view! {
+                        <a href=href rel="noopener noreferrer" target="_blank" aria-label=label>
+                            "下载归档"
+                        </a>
+                    }
+                });
+            view! {
+                <tr>
+                    <td>{name.clone()}</td>
+                    {can_download.then(|| view! { <td>{download}</td> })}
+                </tr>
+            }
         })
         .collect_view();
     let time_text = at.clone();
@@ -754,7 +791,10 @@ fn retention_details(
             view! {
                 <div class="configuration-table">
                     <table aria-label=label>
-                        <thead><tr><th scope="col">"候选归档（最旧优先）"</th></tr></thead>
+                        <thead><tr>
+                            <th scope="col">"候选归档（最旧优先）"</th>
+                            {can_download.then(|| view! { <th scope="col">"下载"</th> })}
+                        </tr></thead>
                         <tbody>{rows}</tbody>
                     </table>
                 </div>
@@ -880,6 +920,30 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_download_links_keep_candidates_inside_the_local_archive_route() {
+        let base = "https://example.test/management/api/backup/local/";
+        for name in [
+            "ferrumgate-backup-20261201-000000.zip",
+            "ferrumgate-backup-20261201-000001.zip.enc",
+        ] {
+            assert_eq!(
+                local_download_href(base, name),
+                Some(format!("{base}{name}"))
+            );
+        }
+        for name in [
+            "legacy.zip",
+            "../ferrumgate-backup-20261201-000001.zip",
+            "//example.test/ferrumgate-backup-20261201-000001.zip",
+            "ferrumgate-backup-20261201-000001%2f.zip",
+            "ferrumgate-backup-20261201-000001.zip?token=x",
+            "ferrumgate-backup-20261201-000001.zip#other",
+        ] {
+            assert!(local_download_href(base, name).is_none(), "{name}");
+        }
+    }
 
     #[test]
     fn detects_only_changes_in_loaded_backup_policy_snapshots() {
