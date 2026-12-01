@@ -10,7 +10,7 @@ use super::{
 use crate::api::{self, Error};
 
 #[derive(Clone, Default, Serialize)]
-struct TaskDraft {
+pub(super) struct TaskDraft {
     key: String,
     name: String,
     provider: String,
@@ -29,6 +29,44 @@ impl TaskDraft {
             return Err("请选择 DNS 提供商。");
         }
         Ok(self)
+    }
+
+    fn saved_differences(&self, task: &Task) -> Option<Vec<&'static str>> {
+        if task.key != self.key {
+            return None;
+        }
+        Some(
+            [
+                (task.name != self.name, "名称"),
+                (task.provider != self.provider, "DNS 提供商"),
+                (task.enable, "停用状态"),
+                (task.record_count != 0, "记录数"),
+            ]
+            .into_iter()
+            .filter_map(|(differs, label)| differs.then_some(label))
+            .collect(),
+        )
+    }
+
+    pub(super) fn verification_view(&self, task: &Task) -> AnyView {
+        let Some(differences) = self.saved_differences(task) else {
+            return ().into_any();
+        };
+        view! {
+            <section aria-labelledby="ddns-draft-verification-heading">
+                <h4 id="ddns-draft-verification-heading">"草稿公开配置核对"</h4>
+                {if differences.is_empty() {
+                    status("已保存的名称、提供商、停用状态和记录数与提交一致。")
+                } else {
+                    view! {
+                        <p class="configuration-message" role="status">"已保存的公开配置与本次提交不同。"</p>
+                        <ul aria-label="与草稿提交不同的字段">
+                            {differences.into_iter().map(|label| view! { <li>{label}</li> }).collect_view()}
+                        </ul>
+                    }.into_any()
+                }}
+            </section>
+        }.into_any()
     }
 }
 
@@ -61,6 +99,7 @@ pub(super) fn TaskDraftView(
     list: RwSignal<Option<Load<SavedTasksPage>>>,
     loaded: RwSignal<Option<Load<Task>>>,
     notice: RwSignal<Option<(String, &'static str)>>,
+    verification: RwSignal<Option<TaskDraft>>,
 ) -> impl IntoView {
     let edit = RwSignal::new(DraftEdit::Closed);
     let draft = RwSignal::new(TaskDraft::default());
@@ -95,6 +134,10 @@ pub(super) fn TaskDraftView(
             let outcome = api::post::<DraftReceipt>(TASKS_PATH, &request)
                 .await
                 .and_then(|receipt| receipt.confirm(&request.key));
+            let can_verify = matches!(
+                outcome,
+                Ok(()) | Err(Error::Connection | Error::BadResponse | Error::Http(409 | 500..=599))
+            );
             let message = match outcome {
                 Ok(()) => "停用草稿已保存。请按同一任务标识读取核对。",
                 Err(Error::Http(409)) => "任务标识已占用，或配置已变更。请先按该标识读取核对。",
@@ -108,7 +151,9 @@ pub(super) fn TaskDraftView(
             batch(|| {
                 let _ = loaded.try_set(None);
                 let _ = list.try_set(None);
-                let _ = notice.try_set(Some((request.key, message)));
+                let key = request.key.clone();
+                let _ = verification.try_set(can_verify.then_some(request));
+                let _ = notice.try_set(Some((key, message)));
                 let _ = edit.try_set(DraftEdit::Closed);
                 let _ = saving.try_set(false);
             });
@@ -220,5 +265,32 @@ mod tests {
             receipt("other").confirm("wan-backup"),
             Err(Error::BadResponse)
         ));
+    }
+
+    #[test]
+    fn draft_readback_compares_only_visible_fields_for_the_exact_key() {
+        let draft = TaskDraft {
+            key: "wan-backup".into(),
+            name: "备用网关".into(),
+            provider: "cloudflare".into(),
+        };
+        let mut response = json!({
+            "key":"wan-backup","name":"备用网关","provider":"cloudflare","group":"",
+            "enable":false,"recordCount":0,
+        });
+        let decode =
+            |value: &serde_json::Value| -> Task { serde_json::from_value(value.clone()).unwrap() };
+        assert_eq!(draft.saved_differences(&decode(&response)), Some(vec![]));
+
+        response["name"] = json!("Another gateway");
+        response["provider"] = json!("dynv6");
+        response["enable"] = json!(true);
+        response["recordCount"] = json!(1);
+        assert_eq!(
+            draft.saved_differences(&decode(&response)),
+            Some(vec!["名称", "DNS 提供商", "停用状态", "记录数"])
+        );
+        response["key"] = json!("other");
+        assert_eq!(draft.saved_differences(&decode(&response)), None);
     }
 }

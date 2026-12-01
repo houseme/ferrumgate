@@ -922,6 +922,7 @@ fn SavedTasksView(administrator: bool, group_edit: GroupEditState) -> impl IntoV
     let detail_pending = RwSignal::new(false);
     let saving_metadata = RwSignal::new(false);
     let metadata_notice = RwSignal::new(None::<(String, &'static str)>);
+    let draft_verification = RwSignal::new(None::<task_draft::TaskDraft>);
     let busy = Memo::new(move |_| {
         list.with(|state| matches!(state, Some(Load::Pending)))
             || result.with(|state| matches!(state, Some(Load::Pending)))
@@ -1033,7 +1034,7 @@ fn SavedTasksView(administrator: bool, group_edit: GroupEditState) -> impl IntoV
         <section class="module-panel configuration-panel" aria-labelledby="ddns-saved-heading">
             <h2 id="ddns-saved-heading">"已保存的 DDNS 任务"</h2>
             {administrator.then(|| view! {
-                <task_draft::TaskDraftView busy saving=saving_metadata list loaded=result notice=metadata_notice/>
+                <task_draft::TaskDraftView busy saving=saving_metadata list loaded=result notice=metadata_notice verification=draft_verification/>
             })}
             <form class="configuration-toolbar" method="get" on:submit=submit_search>
                 <label for="ddns-saved-search">"筛选已保存任务"</label>
@@ -1093,6 +1094,9 @@ fn SavedTasksView(administrator: bool, group_edit: GroupEditState) -> impl IntoV
                         <div><dt>"记录 STUN 引用"</dt><dd>{stun_reference_label(task.records_reference_stun)}</dd></div>
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
+                    {draft_verification.with(|draft| {
+                        draft.as_ref().map(|draft| draft.verification_view(task))
+                    })}
                     {task_timing_details(task.timing(), "已保存时间选项", "自动")}
                     {administrator.then(|| saved_metadata_editor(task, busy, saving_metadata, result, list, metadata_notice, group_edit))}
                     <SavedTaskComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
