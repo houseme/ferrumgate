@@ -21,7 +21,7 @@ wasm-bindgen-futures = "=0.4.80"
 web-sys = { version = "=0.3.107", features = [
     "CredentialCreationOptions", "CredentialRequestOptions", "CredentialsContainer", "Document",
     "Element", "Headers",
-    "HtmlElement", "HtmlInputElement", "Location", "MessageEvent", "Navigator",
+    "HtmlElement", "HtmlInputElement", "Location", "MessageEvent", "Navigator", "Performance",
     "PublicKeyCredentialCreationOptions", "PublicKeyCredentialRequestOptions", "Request",
     "RequestCredentials", "RequestInit", "RequestMode", "RequestRedirect", "Response", "Storage", "SubmitEvent",
     "Url", "WebSocket", "Window",
