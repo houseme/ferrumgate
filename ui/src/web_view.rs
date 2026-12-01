@@ -637,12 +637,14 @@ async fn apply_panel_action(path: &str, action: PanelAction) -> Result<String, E
 fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
     let result = RwSignal::new(None::<Load<PanelLinkList>>);
     let page = RwSignal::new(1_usize);
+    let query = RwSignal::new(String::new());
     let load = move |_| {
         if busy.get_untracked() {
             return;
         }
         let path = path.clone();
         let requested = page.get_untracked();
+        let requested_query = query.get_untracked();
         batch(|| {
             busy.set(true);
             result.set(Some(Load::Pending));
@@ -659,8 +661,11 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                 Err(error) => Load::Failed(error.notice()),
             };
             batch(|| {
-                if let Load::Ready(list) = &response {
-                    let current = paginate(&list.links, requested, DEFAULT_PAGE_SIZE).number;
+                if requested > 1
+                    && let Load::Ready(list) = &response
+                {
+                    let matches = matching_panel_links(&list.links, &requested_query);
+                    let current = paginate(&matches, requested, DEFAULT_PAGE_SIZE).number;
                     if current != requested {
                         let _ = page.try_set(current);
                     }
@@ -677,20 +682,53 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
             <button type="button" class="quiet" disabled=move || busy.get() on:click=load>
                 {move || if result.with(Option::is_none) { "读取普通链接" } else { "刷新普通链接" }}
             </button>
+            {move || result.with(|result| matches!(result, Some(Load::Ready(list)) if !list.links.is_empty()))
+                .then(|| view! {
+                    <div class="configuration-toolbar">
+                        <label for="panel-link-filter">"按名称或地址筛选普通链接"</label>
+                        <input id="panel-link-filter" type="search" maxlength="2048"
+                            prop:value=move || query.get()
+                            on:input=move |event| {
+                                batch(|| {
+                                    query.set(event_target_value(&event));
+                                    page.set(1);
+                                });
+                            }/>
+                    </div>
+                })}
             {move || result.with(|result| match result {
                 None => ().into_any(),
                 Some(Load::Pending) => status("正在读取普通导航链接…").into_any(),
                 Some(Load::Failed(reason)) => status(reason).into_any(),
                 Some(Load::Ready(list)) if list.links.is_empty() => status("此草稿暂无普通导航链接。").into_any(),
                 Some(Load::Ready(list)) => {
-                    let window = paginate(&list.links, page.get(), DEFAULT_PAGE_SIZE);
-                    let rows = window.rows.iter().map(|link| view! {
-                        <tr><th scope="row">{link.name.clone()}</th><td>{link.url.clone()}</td></tr>
+                    let query = query.get();
+                    let matching = matching_panel_links(&list.links, &query);
+                    let window = paginate(&matching, page.get(), DEFAULT_PAGE_SIZE);
+                    if window.rows.is_empty() {
+                        return status("没有匹配的普通导航链接。").into_any();
+                    }
+                    let first = (window.number - 1) * DEFAULT_PAGE_SIZE + 1;
+                    let last = first + window.rows.len() - 1;
+                    let total = list.links.len();
+                    let summary = if query.trim().is_empty() {
+                        format!("第 {first} 至 {last} 条，共 {total} 条。")
+                    } else {
+                        format!("显示匹配结果 {first} 至 {last}，共 {} 条匹配，已保存 {total} 条。", matching.len())
+                    };
+                    let rows = window.rows.iter().map(|&(position, link)| view! {
+                        <tr>
+                            <td>{position}</td>
+                            <th scope="row">{link.name.clone()}</th>
+                            <td><bdi dir="ltr"><code>{link.url.clone()}</code></bdi></td>
+                        </tr>
                     }).collect_view();
                     view! {
+                        <p class="configuration-message" role="status">{summary}</p>
                         <div class="configuration-table">
                             <table aria-label="普通导航链接">
-                                <thead><tr><th scope="col">"名称"</th><th scope="col">"地址"</th></tr></thead>
+                                <thead><tr><th scope="col">"保存序号"</th>
+                                    <th scope="col">"名称"</th><th scope="col">"地址"</th></tr></thead>
                                 <tbody>{rows}</tbody>
                             </table>
                         </div>
@@ -700,6 +738,21 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
             })}
         </section>
     }
+}
+
+fn matching_panel_links<'a>(links: &'a [PanelLink], query: &str) -> Vec<(usize, &'a PanelLink)> {
+    let query = query.trim();
+    let name_query = query.to_lowercase();
+    links
+        .iter()
+        .enumerate()
+        .filter(|(_, link)| {
+            query.is_empty()
+                || link.url.contains(query)
+                || link.name.to_lowercase().contains(&name_query)
+        })
+        .map(|(index, link)| (index + 1, link))
+        .collect()
 }
 
 fn panel_action_error(action: PanelAction, error: Error) -> &'static str {
@@ -1110,6 +1163,40 @@ mod tests {
                 .collect(),
         };
         assert!(oversized.validate().is_err());
+    }
+
+    #[test]
+    fn plain_link_search_keeps_saved_positions_and_matches_complete_urls() {
+        let prefix = "https://example.test/Case";
+        let long_url = format!("{prefix}{}", "x".repeat(2048 - prefix.len()));
+        let links = [
+            PanelLink {
+                name: "Étage".into(),
+                url: long_url.clone(),
+            },
+            PanelLink {
+                name: "Operations".into(),
+                url: "https://example.test/case".into(),
+            },
+            PanelLink {
+                name: "ÉTAGE".into(),
+                url: "https://example.test/other".into(),
+            },
+        ];
+        let positions = |query: &str| {
+            matching_panel_links(&links, query)
+                .into_iter()
+                .map(|(position, _)| position)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(positions("   "), [1, 2, 3]);
+        assert_eq!(positions(" étage "), [1, 3]);
+        assert_eq!(positions("/case"), [2]);
+        assert_eq!(positions("/Case"), [1]);
+        assert!(positions("/CASE").is_empty());
+        let matches = matching_panel_links(&links, &long_url);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].1.url, long_url);
     }
 
     #[test]
