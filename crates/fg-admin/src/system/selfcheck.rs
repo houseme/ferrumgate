@@ -132,13 +132,15 @@ fn is_overlay_name(name: &str) -> bool {
 }
 
 fn is_public_v4(address: IpAddr) -> bool {
-    matches!(
-        address,
-        IpAddr::V4(ip)
-            if !fg_net::client_addr::is_internal(address)
-                && !ip.is_multicast()
-                && !ip.is_documentation()
-    )
+    let IpAddr::V4(ip) = address else {
+        return false;
+    };
+    let [first, second, ..] = ip.octets();
+    // Exclude this-network, multicast, reserved and benchmarking space.
+    (1..224).contains(&first)
+        && !matches!((first, second), (198, 18 | 19))
+        && !fg_net::client_addr::is_internal(address)
+        && !ip.is_documentation()
 }
 
 /// Carrier-grade NAT range 100.64.0.0/10.
@@ -147,13 +149,17 @@ fn is_cgnat(address: IpAddr) -> bool {
 }
 
 fn is_public_v6(address: IpAddr) -> bool {
-    matches!(
-        address,
-        IpAddr::V6(ip)
-            if !fg_net::client_addr::is_internal(address)
-                && !ip.is_multicast()
-                && ip.to_ipv4_mapped().is_none()
-    )
+    let IpAddr::V6(ip) = address else {
+        return false;
+    };
+    let segments = ip.segments();
+    // IANA currently allocates global unicast in 2000::/3. Exclude
+    // the documentation and benchmarking allocations inside that block.
+    (0x2000..0x4000).contains(&segments[0])
+        && !matches!(
+            segments,
+            [0x2001, 0xdb8, ..] | [0x3fff, 0..=0x0fff, ..] | [0x2001, 2, 0, ..]
+        )
 }
 
 fn clock_check(skew: Option<Duration>) -> CheckResult {
@@ -268,8 +274,12 @@ mod tests {
         // A non-overlay CGNAT address is reported.
         let cgnat = interfaces(&[
             ("eth0", "100.64.1.2".parse().unwrap()),
+            ("eth1", "0.0.1.2".parse().unwrap()),
+            ("eth1", "198.18.0.0".parse().unwrap()),
+            ("eth1", "198.19.255.255".parse().unwrap()),
             ("eth1", "203.0.113.7".parse().unwrap()),
             ("eth1", "224.0.0.10".parse().unwrap()),
+            ("eth1", "240.0.0.1".parse().unwrap()),
         ]);
         let results = address_checks(&cgnat, &CheckEnv::default());
         assert!(
@@ -287,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_ipv6_check_excludes_local_multicast_mapped_and_overlay_addresses() {
+    fn direct_ipv6_check_excludes_special_use_and_overlay_addresses() {
         let mut interfaces: Vec<_> = [
             "::",
             "::1",
@@ -295,6 +305,13 @@ mod tests {
             "fd00::1",
             "ff02::1",
             "::ffff:10.0.0.1",
+            "::192.0.2.1",
+            "100::1",
+            "2001:2::1",
+            "2001:db8::1",
+            "3fff:fff:ffff::1",
+            "5f00::1",
+            "fec0::1",
         ]
         .into_iter()
         .map(|address| InterfaceAddress {
