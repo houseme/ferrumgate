@@ -26,7 +26,7 @@ enum ServiceAction {
         /// Register automatic startup without starting immediately.
         #[arg(long)]
         no_start: bool,
-        /// Print the registration descriptor without installing (Linux and macOS).
+        /// Print the registration descriptor without installing (Linux, macOS, Windows).
         #[arg(long)]
         dry_run: bool,
     },
