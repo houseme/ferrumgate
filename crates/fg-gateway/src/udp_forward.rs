@@ -24,6 +24,7 @@ use crate::{
 };
 
 const MAX_DATAGRAM: usize = 65_535;
+pub(crate) const MAX_SESSIONS: usize = 4096;
 static QUEUED_PACKETS: Semaphore = Semaphore::const_new(1024);
 
 thread_local! {
@@ -61,6 +62,25 @@ pub(crate) struct UdpForward {
     pub max_sessions: usize,
     pub(crate) idle: Duration,
     pub source: SourcePolicy,
+    pub shared_sessions: Option<SharedSessionBudget>,
+    pub limit_listener_sessions: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedSessionBudget {
+    #[cfg(unix)]
+    limit: usize,
+    permits: Arc<Semaphore>,
+}
+
+impl SharedSessionBudget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            #[cfg(unix)]
+            limit,
+            permits: Arc::new(Semaphore::new(limit)),
+        }
+    }
 }
 
 struct Packet {
@@ -96,8 +116,8 @@ impl UdpForward {
             .collect::<Result<Vec<_>>>()
             .context("invalid udp_forward targets")?;
         ensure!(
-            (1..=4096).contains(&raw.max_sessions),
-            "udp_forward.max_sessions must be in 1..=4096"
+            (1..=MAX_SESSIONS).contains(&raw.max_sessions),
+            "udp_forward.max_sessions must be in 1..={MAX_SESSIONS}"
         );
         ensure!(
             (100..=3_600_000).contains(&raw.idle_timeout_ms),
@@ -127,6 +147,8 @@ impl UdpForward {
                     max_sessions: raw.max_sessions,
                     idle: Duration::from_millis(raw.idle_timeout_ms),
                     source: source.clone(),
+                    shared_sessions: None,
+                    limit_listener_sessions: true,
                 })
             })
             .collect()
@@ -136,8 +158,14 @@ impl UdpForward {
     pub fn same_startup(&self, other: &Self) -> bool {
         self.listen == other.listen
             && self.targets == other.targets
-            && self.max_sessions == other.max_sessions
+            && self.listener_session_limit() == other.listener_session_limit()
+            && self.shared_sessions.as_ref().map(|budget| budget.limit)
+                == other.shared_sessions.as_ref().map(|budget| budget.limit)
             && self.idle == other.idle
+    }
+
+    fn listener_session_limit(&self) -> Option<usize> {
+        self.limit_listener_sessions.then_some(self.max_sessions)
     }
 
     pub async fn serve(
@@ -149,6 +177,7 @@ impl UdpForward {
     ) {
         let socket = Arc::new(socket);
         let rule = Arc::new(self);
+        let listener_limit = rule.listener_session_limit();
         let mut tasks = JoinSet::new();
         let mut sessions = HashMap::<SocketAddr, (Id, mpsc::Sender<Packet>)>::new();
         let mut buffer = vec![0; MAX_DATAGRAM];
@@ -182,10 +211,14 @@ impl UdpForward {
                         continue;
                     }
                     let Ok(reservation) = QUEUED_PACKETS.try_acquire() else { continue };
-                    let can_start = sessions.len() < rule.max_sessions;
+                    let can_start = listener_limit.is_none_or(|limit| sessions.len() < limit);
                     let (_, queue) = match sessions.entry(peer) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) if can_start => {
+                            let slot = rule.shared_sessions.as_ref()
+                                .map(|budget| Arc::clone(&budget.permits).try_acquire_owned())
+                                .transpose();
+                            let Ok(slot) = slot else { continue };
                             let (send, receive) = mpsc::channel(4);
                             let socket = socket.clone();
                             let permits = permits.clone();
@@ -194,6 +227,7 @@ impl UdpForward {
                             let start = next_target;
                             next_target = (start + 1) % rule.targets.len();
                             let task = tasks.spawn(async move {
+                                let _slot = slot;
                                 if let Err(error) = relay(socket, peer, receive, &rule, start, stats.as_deref(), permits).await {
                                     tracing::debug!(kind = ?error.kind(), "UDP relay ended");
                                 }
