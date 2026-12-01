@@ -10,7 +10,10 @@ use crate::{
 
 const MAX_PREFLIGHT_ENTRIES: usize = 256;
 const PREFLIGHT_NAMES_PER_GROUP: usize = 12;
+const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview";
 const MAX_RETENTION_CANDIDATES: usize = 4096;
+const MAX_RETENTION_COUNT: u32 = 365;
+const MAX_RETENTION_DAYS: u32 = 3650;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,9 +32,35 @@ struct SavedBackupSettings {
     schedule: String,
     keep_count: u32,
     keep_days: u32,
+    target: Option<BackupTarget>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum BackupTarget {
+    Local,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RetentionPolicy {
+    keep_count: u32,
+    keep_days: u32,
 }
 
 impl SavedBackupSettings {
+    fn local_retention_policy(&self) -> Option<RetentionPolicy> {
+        (self.target == Some(BackupTarget::Local)
+            && (1..=MAX_RETENTION_COUNT).contains(&self.keep_count)
+            && self.keep_days <= MAX_RETENTION_DAYS)
+            .then_some(RetentionPolicy {
+                keep_count: self.keep_count,
+                keep_days: self.keep_days,
+            })
+    }
+
     fn differing_fields(
         &self,
         active_plan: Option<(bool, Option<&str>)>,
@@ -118,6 +147,13 @@ struct RetentionPreview {
 }
 
 impl RetentionPreview {
+    fn validate_policy(self, policy: RetentionPolicy) -> Result<Self, Error> {
+        if self.keep_count != policy.keep_count || self.keep_days != policy.keep_days {
+            return Err(Error::BadResponse);
+        }
+        self.validate()
+    }
+
     fn validate(self) -> Result<Self, Error> {
         if self.candidates.len() > MAX_RETENTION_CANDIDATES
             || !self.candidates.iter().all(|name| {
@@ -290,6 +326,17 @@ fn verification_notice(error: &Error) -> &'static str {
     }
 }
 
+fn retention_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(400) => "保留份数或天数无效。",
+        Error::Http(403) => "当前会话无预览权限，或备份目录无法读取。",
+        Error::Http(404) => "此实例未提供本地保留策略预览。",
+        Error::Http(409) => "备份服务繁忙，请稍后重试。",
+        Error::Http(503) => "备份目录条目超过预览上限。",
+        other => read_notice(other),
+    }
+}
+
 fn load_preflight(
     selection: RwSignal<Option<ArchivePreflight>>,
     running: RwSignal<bool>,
@@ -364,7 +411,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                 Some(Ok(status)) => status_details(status).into_any(),
             })}
 
-            <BackupPolicies active_plan/>
+            <BackupPolicies active_plan administrator/>
             <section class="module-panel configuration-panel" aria-labelledby="backup-archive-heading"
                 aria-busy=move || if archives.pending().get() { "true" } else { "false" }>
                 <h2 id="backup-archive-heading">"本地归档"</h2>
@@ -428,24 +475,39 @@ fn status_details(status: &BackupStatus) -> impl IntoView + use<> {
 }
 
 #[component]
-fn BackupPolicies(active_plan: Memo<Option<(bool, Option<String>)>>) -> impl IntoView {
+fn BackupPolicies(
+    active_plan: Memo<Option<(bool, Option<String>)>>,
+    administrator: bool,
+) -> impl IntoView {
     let settings =
         Action::new_local(|_: &()| api::get::<SavedBackupSettings>("api/backup/settings"));
     let preview = Action::new_local(|_: &()| async {
-        api::get::<RetentionPreview>("api/backup/retention-preview")
+        api::get::<RetentionPreview>(RETENTION_PREVIEW_PATH)
             .await?
             .validate()
     });
+    let proposed = Action::new_local(|policy: &RetentionPolicy| {
+        let policy = *policy;
+        async move {
+            api::post::<RetentionPreview>(RETENTION_PREVIEW_PATH, &policy)
+                .await?
+                .validate_policy(policy)
+        }
+    });
     let page = RwSignal::new(1_usize);
+    let proposed_page = RwSignal::new(1_usize);
     let settings_busy = move || settings.pending().get();
     let preview_busy = move || preview.pending().get();
+    let proposed_busy = move || proposed.pending().get();
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="backup-saved-heading"
             aria-busy=move || if settings_busy() { "true" } else { "false" }>
             <div class="overview-heading">
                 <h2 id="backup-saved-heading">"已保存设置（下次启动读取）"</h2>
-                <button class="quiet" type="button" disabled=settings_busy on:click=move |_| {
-                    if !settings.pending().get_untracked() {
+                <button class="quiet" type="button"
+                    disabled=move || settings_busy() || proposed_busy() on:click=move |_| {
+                    if !settings.pending().get_untracked() && !proposed.pending().get_untracked() {
+                        proposed.value().set(None);
                         settings.dispatch(());
                     }
                 }>"读取已保存设置"</button>
@@ -471,6 +533,7 @@ fn BackupPolicies(active_plan: Memo<Option<(bool, Option<String>)>>) -> impl Int
                         let schedule = saved.schedule.clone();
                         let count = retention_value(saved.keep_count, "份");
                         let days = retention_value(saved.keep_days, "天");
+                        let policy = saved.local_retention_policy().filter(|_| administrator);
                         let active_retention = if preview_busy() {
                             None
                         } else {
@@ -501,6 +564,35 @@ fn BackupPolicies(active_plan: Memo<Option<(bool, Option<String>)>>) -> impl Int
                                     {changes}"与当前生效设置不同，下次启动加载已保存值。"
                                 </p>
                             })}
+                            {policy.map(|policy| view! {
+                                <div class="configuration-toolbar">
+                                    <button class="quiet" type="button"
+                                        disabled=move || proposed_busy() || preview_busy() || settings_busy()
+                                        on:click=move |_| {
+                                            if !proposed.pending().get_untracked()
+                                                && !preview.pending().get_untracked()
+                                                && !settings.pending().get_untracked()
+                                            {
+                                                proposed_page.set(1);
+                                                proposed.dispatch(policy);
+                                            }
+                                        }>"按已保存策略预览清理候选"</button>
+                                </div>
+                                {move || {
+                                    if proposed_busy() {
+                                        return view! { <p class="list-empty" role="status">"正在按已保存策略计算…"</p> }.into_any();
+                                    }
+                                    proposed.value().with(|result| match result {
+                                        None => ().into_any(),
+                                        Some(Ok(result)) => retention_details(
+                                            result, proposed_page, "已保存策略的清理候选"
+                                        ).into_any(),
+                                        Some(Err(error)) => view! {
+                                            <p class="list-empty" role="status">{retention_notice(error)}</p>
+                                        }.into_any(),
+                                    })
+                                }}
+                            })}
                         }.into_any()
                     }
                 })
@@ -510,8 +602,9 @@ fn BackupPolicies(active_plan: Memo<Option<(bool, Option<String>)>>) -> impl Int
             aria-busy=move || if preview_busy() { "true" } else { "false" }>
             <div class="overview-heading">
                 <h2 id="backup-retention-heading">"生效的本地保留策略"</h2>
-                <button class="quiet" type="button" disabled=preview_busy on:click=move |_| {
-                    if !preview.pending().get_untracked() {
+                <button class="quiet" type="button"
+                    disabled=move || preview_busy() || proposed_busy() on:click=move |_| {
+                    if !preview.pending().get_untracked() && !proposed.pending().get_untracked() {
                         page.set(1);
                         preview.dispatch(());
                     }
@@ -523,17 +616,12 @@ fn BackupPolicies(active_plan: Memo<Option<(bool, Option<String>)>>) -> impl Int
                 }
                 preview.value().with(|result| match result {
                     None => ().into_any(),
-                    Some(Ok(result)) => retention_details(result, page).into_any(),
-                    Some(Err(error)) => {
-                        let message = match error {
-                            Error::Http(403) => "当前会话无预览权限，或备份目录无法读取。",
-                            Error::Http(404) => "此实例未提供本地保留策略预览。",
-                            Error::Http(409) => "备份服务繁忙，请稍后重试。",
-                            Error::Http(503) => "备份目录条目超过预览上限。",
-                            other => read_notice(other),
-                        };
-                        view! { <p class="list-empty" role="status">{message}</p> }.into_any()
-                    }
+                    Some(Ok(result)) => retention_details(
+                        result, page, "生效策略的清理候选"
+                    ).into_any(),
+                    Some(Err(error)) => view! {
+                        <p class="list-empty" role="status">{retention_notice(error)}</p>
+                    }.into_any(),
                 })
             }}
         </section>
@@ -626,7 +714,11 @@ fn retention_value(limit: u32, unit: &str) -> String {
     }
 }
 
-fn retention_details(result: &RetentionPreview, page: RwSignal<usize>) -> impl IntoView + use<> {
+fn retention_details(
+    result: &RetentionPreview,
+    page: RwSignal<usize>,
+    label: &'static str,
+) -> impl IntoView + use<> {
     let at = result.evaluated_at.clone();
     let keep_count = retention_value(result.keep_count, "份");
     let keep_days = retention_value(result.keep_days, "天");
@@ -656,7 +748,7 @@ fn retention_details(result: &RetentionPreview, page: RwSignal<usize>) -> impl I
         } else {
             view! {
                 <div class="configuration-table">
-                    <table aria-label="本地备份清理候选">
+                    <table aria-label=label>
                         <thead><tr><th scope="col">"候选归档（最旧优先）"</th></tr></thead>
                         <tbody>{rows}</tbody>
                     </table>
@@ -791,6 +883,7 @@ mod tests {
             schedule: "9 3 * * *".into(),
             keep_count: 4,
             keep_days: 14,
+            target: None,
         };
         assert_eq!(saved.differing_fields(None, None), [None; 4]);
         assert_eq!(
@@ -819,6 +912,7 @@ mod tests {
             schedule,
             keep_count,
             keep_days,
+            ..
         } = serde_json::from_str(
             r#"{
                 "enable":true,"schedule":"17 4 * * *","keepCount":3,"keepDays":0,
@@ -831,6 +925,43 @@ mod tests {
         assert_eq!(schedule, "17 4 * * *");
         assert_eq!(retention_value(keep_count, "份"), "3 份");
         assert_eq!(retention_value(keep_days, "天"), "不限");
+    }
+
+    #[test]
+    fn local_retention_proposal_uses_only_bounds_checked_keep_values() {
+        let mut saved: SavedBackupSettings = serde_json::from_str(
+            r#"{
+                "enable":true,"schedule":"0 3 * * *","keepCount":365,"keepDays":3650,
+                "target":"local","password":"********","mountKey":"private"
+            }"#,
+        )
+        .unwrap();
+        let policy = saved.local_retention_policy().unwrap();
+        assert_eq!(
+            serde_json::to_value(policy).unwrap(),
+            serde_json::json!({"keepCount":365,"keepDays":3650})
+        );
+        let preview = |count| RetentionPreview {
+            evaluated_at: "2026-12-01T00:00:00Z".into(),
+            keep_count: count,
+            keep_days: 3650,
+            candidates: Vec::new(),
+        };
+        assert!(preview(365).validate_policy(policy).is_ok());
+        assert!(matches!(
+            preview(7).validate_policy(policy),
+            Err(Error::BadResponse)
+        ));
+        saved.keep_days += 1;
+        assert!(saved.local_retention_policy().is_none());
+        saved.keep_days = 0;
+        saved.keep_count = 0;
+        assert!(saved.local_retention_policy().is_none());
+        saved.keep_count = 365;
+        saved.target = Some(BackupTarget::Other);
+        assert!(saved.local_retention_policy().is_none());
+        saved.target = None;
+        assert!(saved.local_retention_policy().is_none());
     }
 
     #[test]
