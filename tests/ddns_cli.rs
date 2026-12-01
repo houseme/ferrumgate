@@ -274,6 +274,30 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         {"key":"312345abcdef","enable":false,"zone":"example.test","sub":"lab","typ":"A","ttl":120,"group":"leave-me"}
     ]);
     assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
+    let saved_records_path = "/api/ddns/tasks/012345abcdef/saved/records";
+    for (path, credential, expected_status) in [
+        (saved_records_path, None, StatusCode::UNAUTHORIZED),
+        (
+            "/api/ddns/tasks/missing/saved/records",
+            Some(token.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/ddns/tasks/invalid.key/saved/records",
+            Some(token.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, bytes) = request(address, Method::GET, path, credential).await?;
+        assert_eq!(status, expected_status);
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-"));
+    }
+    let (status, headers, records) =
+        request_with_body(address, Method::GET, saved_records_path, Some(&token), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
+
     let (status, empty_records) = request(
         address,
         Method::GET,
@@ -843,6 +867,19 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let (status, records) = request(address, Method::GET, records_path, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
+    let saved_layout = vec![
+        json!({"key":"312345abcdef","enable":false,"zone":"example.test","sub":"lab","typ":"A","ttl":120,"group":"leave-me"}),
+        json!({"key":"112345abcdef","enable":true,"zone":"example.test","sub":"@","typ":"A","ttl":0,"group":"家庭"}),
+    ];
+    let mut with_draft = saved_layout.clone();
+    with_draft.push(json!({
+        "key":"desk-draft","enable":false,"zone":"example.test","sub":"desk","typ":"AAAA","ttl":60,"group":"racks",
+    }));
+    let (status, records) = request(address, Method::GET, saved_records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Vec<Value>>(&records)?, with_draft);
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(drafted.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 8);
 
     let (status, headers, bytes) = request_with_body(
         address,
@@ -992,6 +1029,12 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let (status, records) = request(address, Method::GET, records_path, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
+    let (status, records) = request(address, Method::GET, saved_records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&records)?,
+        saved_layout
+    );
 
     let tasks_path = "/api/ddns/tasks";
     let task_draft = r#"{"key":"spare","name":" Backup DNS ","provider":" cloudflare ","group":" Lab ","remark":" Awaiting configuration "}"#;
@@ -1115,6 +1158,15 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
             "interval":0, "forceInterval":3600, "httpTimeout":0,
         })
     );
+    let (status, records) = request(
+        address,
+        Method::GET,
+        "/api/ddns/tasks/spare/saved/records",
+        Some(&token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&records)?, json!([]));
     let last_page = "/api/ddns/tasks-saved?offset=2";
     let (status, bytes) = request(address, Method::GET, last_page, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);

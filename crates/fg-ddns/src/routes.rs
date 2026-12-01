@@ -17,6 +17,7 @@
 //! | POST | `/api/ddns/tasks` | task draft in production, `Task` in the component router | staged `{"key":"…"}` in production, created `TaskView` in the component router |
 //! | GET | `/api/ddns/tasks-saved` | optional `offset` and `limit` query | page of redacted task metadata in saved order |
 //! | GET | `/api/ddns/tasks/{key}/saved` | — | redacted task metadata from the managed configuration file |
+//! | GET | `/api/ddns/tasks/{key}/saved/records` | — | redacted record inventory in saved order |
 //! | POST | `/api/ddns/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, secrets filled from the source) |
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
 //! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` — managed staging only supports unused, disabled task drafts |
@@ -139,6 +140,8 @@ pub(crate) fn mount_admin(
     let task_draft_worker = worker.clone();
     let saved_task_store = store.clone();
     let saved_task_worker = worker.clone();
+    let saved_records_store = store.clone();
+    let saved_records_worker = worker.clone();
     let saved_tasks_store = store.clone();
     let saved_tasks_worker = worker.clone();
     let task_delete_store = store.clone();
@@ -252,6 +255,25 @@ pub(crate) fn mount_admin(
                 with_managed_config(saved_task_store, saved_task_worker, move |_, _, config| {
                     Ok((saved_task_summary(config.tasks, &key)?, false))
                 })
+                .await
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/tasks/{key}/saved/records",
+            "List saved DDNS record metadata without record values",
+            move |Path(key): Path<String>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(
+                    saved_records_store,
+                    saved_records_worker,
+                    move |_, _, config| {
+                        let (_, task) = unique_managed_task(config.tasks, &key)?;
+                        Ok((redacted_record_inventory(&task.records, true)?, false))
+                    },
+                )
                 .await
             },
         )
@@ -623,24 +645,47 @@ fn managed_record_inventory(tasks: &[Task], key: &str) -> Result<Vec<ManagedReco
             "ambiguous DDNS task key",
         ));
     }
-    if task.records.len() > limits::RECORDS_MAX {
+    redacted_record_inventory(&task.records, false)
+}
+
+fn redacted_record_inventory(
+    configured: &[Record],
+    normalize_saved: bool,
+) -> Result<Vec<ManagedRecord>, ApiError> {
+    if configured.len() > limits::RECORDS_MAX {
         return Err(ApiError::new(StatusCode::CONFLICT, "too many DDNS records"));
     }
 
-    let mut seen = HashSet::with_capacity(task.records.len());
-    let mut records = Vec::with_capacity(task.records.len());
-    for record in &task.records {
+    let mut seen = HashSet::with_capacity(configured.len());
+    let mut records = Vec::with_capacity(configured.len());
+    for record in configured {
+        let (key, zone, sub, group) = if normalize_saved {
+            // Match the runtime display without copying non-display fields.
+            (
+                record.key.trim(),
+                record.zone.trim().trim_end_matches('.'),
+                record.sub.trim().trim_end_matches('.').trim(),
+                record.group.trim(),
+            )
+        } else {
+            (
+                record.key.as_str(),
+                record.zone.as_str(),
+                record.sub.as_str(),
+                record.group.as_str(),
+            )
+        };
         // Saved files may retain invalid records so the task can be inspected.
         // Bound the inventory separately and only expose addressable keys.
-        if !valid_key(&record.key)
-            || !seen.insert(record.key.as_str())
-            || record.zone.len() > 253
-            || record.zone.chars().any(char::is_control)
-            || record.sub.len() > 253
-            || record.sub.chars().any(char::is_control)
-            || record.group.len() > 4 * limits::GROUP_MAX_CHARS
-            || record.group.chars().count() > limits::GROUP_MAX_CHARS
-            || record.group.chars().any(char::is_control)
+        if !valid_key(key)
+            || !seen.insert(key)
+            || zone.len() > 253
+            || zone.chars().any(char::is_control)
+            || sub.len() > 253
+            || sub.chars().any(char::is_control)
+            || group.len() > 4 * limits::GROUP_MAX_CHARS
+            || group.chars().count() > limits::GROUP_MAX_CHARS
+            || group.chars().any(char::is_control)
         {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -648,13 +693,17 @@ fn managed_record_inventory(tasks: &[Task], key: &str) -> Result<Vec<ManagedReco
             ));
         }
         records.push(ManagedRecord {
-            key: record.key.clone(),
+            key: key.to_owned(),
             enable: record.enable,
-            zone: record.zone.clone(),
-            sub: record.sub.clone(),
+            zone: zone.to_owned(),
+            sub: if normalize_saved {
+                crate::remote::normalized_sub(sub)
+            } else {
+                sub.to_owned()
+            },
             typ: record.typ,
             ttl: record.ttl,
-            group: record.group.clone(),
+            group: group.to_owned(),
         });
     }
     Ok(records)
@@ -2603,6 +2652,10 @@ mod tests {
             }],
             vec![record; limits::RECORDS_MAX + 1],
         ] {
+            assert!(matches!(
+                redacted_record_inventory(&records, true),
+                Err(error) if error.status == StatusCode::CONFLICT
+            ));
             let task = Task {
                 key: "home".into(),
                 records,
@@ -2619,6 +2672,24 @@ mod tests {
         };
         assert!(matches!(
             managed_record_inventory(&[task.clone(), task], "home"),
+            Err(error) if error.status == StatusCode::CONFLICT
+        ));
+    }
+
+    #[test]
+    fn saved_record_inventory_rejects_duplicate_trimmed_keys() {
+        let records = [
+            Record {
+                key: "record1".into(),
+                ..Record::default()
+            },
+            Record {
+                key: " record1 ".into(),
+                ..Record::default()
+            },
+        ];
+        assert!(matches!(
+            redacted_record_inventory(&records, true),
             Err(error) if error.status == StatusCode::CONFLICT
         ));
     }

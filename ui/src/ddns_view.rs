@@ -9,6 +9,7 @@ use crate::{
 };
 
 const TASKS_PATH: &str = "api/ddns/tasks";
+const SAVED_RECORD_LIMIT: usize = 1_000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +93,10 @@ fn records_path(key: &str) -> Option<String> {
 
 fn saved_task_path(key: &str) -> Option<String> {
     valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/saved"))
+}
+
+fn saved_records_path(key: &str) -> Option<String> {
+    valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/saved/records"))
 }
 
 fn ddns_notice(error: Error, not_found: &'static str) -> &'static str {
@@ -295,6 +300,7 @@ fn SavedTasksView() -> impl IntoView {
     let requested_page = RwSignal::new(1_usize);
     let input = NodeRef::<html::Input>::new();
     let result = RwSignal::new(None::<Load<Task>>);
+    let saved_records_pending = RwSignal::new(false);
     let busy = Memo::new(move |_| {
         list.with(|state| matches!(state, Some(Load::Pending)))
             || result.with(|state| matches!(state, Some(Load::Pending)))
@@ -398,7 +404,76 @@ fn SavedTasksView() -> impl IntoView {
                         <div><dt>"记录数"</dt><dd>{task.record_count}</dd></div>
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
+                    <SavedRecords task_key=task.key.clone() summary_busy=busy pending=saved_records_pending/>
                 }.into_any(),
+            })}
+        </section>
+    }
+}
+
+#[component]
+fn SavedRecords(
+    task_key: String,
+    summary_busy: Memo<bool>,
+    pending: RwSignal<bool>,
+) -> impl IntoView {
+    let rows = RwSignal::new(None::<Load<Vec<Record>>>);
+    let page = RwSignal::new(1_usize);
+    let path = saved_records_path(&task_key);
+    let has_path = path.is_some();
+    let load = move |_| {
+        if summary_busy.get_untracked() || pending.get_untracked() {
+            return;
+        }
+        let Some(path) = path.clone() else { return };
+        let requested = page.get_untracked();
+        batch(|| {
+            pending.set(true);
+            rows.set(Some(Load::Pending));
+        });
+        spawn_local(async move {
+            let response = match api::get::<Vec<Record>>(&path).await {
+                Ok(records) if records.len() <= SAVED_RECORD_LIMIT => Load::Ready(records),
+                Ok(_) => Load::Failed(Error::BadResponse.notice()),
+                Err(Error::Http(409)) => Load::Failed("已保存记录超限，或任务及记录配置无效。"),
+                Err(Error::Http(503)) => Load::Failed("已保存配置读取繁忙，请稍后重试。"),
+                Err(error) => Load::Failed(ddns_notice(
+                    error,
+                    "找不到已保存任务，或此实例未提供记录检视接口。",
+                )),
+            };
+            batch(|| {
+                if let Load::Ready(records) = &response {
+                    let current = paginate(records, requested, DEFAULT_PAGE_SIZE).number;
+                    if current != requested {
+                        let _ = page.try_set(current);
+                    }
+                }
+                let _ = rows.try_set(Some(response));
+                let _ = pending.try_set(false);
+            });
+        });
+    };
+
+    view! {
+        <section aria-labelledby="ddns-saved-records-heading">
+            <h3 id="ddns-saved-records-heading">"已保存 DNS 记录"</h3>
+            <button type="button" class="quiet" disabled=move || !has_path || summary_busy.get() || pending.get()
+                on:click=load>
+                {move || if rows.with(Option::is_none) { "读取已保存记录" } else { "刷新已保存记录" }}
+            </button>
+            {move || rows.with(|rows| match rows {
+                None => ().into_any(),
+                Some(Load::Pending) => status("正在读取已保存的 DNS 记录…"),
+                Some(Load::Failed(reason)) => status(reason),
+                Some(Load::Ready(records)) if records.is_empty() => status("此任务尚无已保存的 DNS 记录。"),
+                Some(Load::Ready(records)) => {
+                    let window = paginate(records, page.get(), DEFAULT_PAGE_SIZE);
+                    view! {
+                        {record_grid(window.rows.iter(), "已保存 DNS 记录")}
+                        {page_controls("已保存记录分页", window.number, window.count, None, move |number| page.set(number))}
+                    }.into_any()
+                }
             })}
         </section>
     }
@@ -509,7 +584,14 @@ fn records_table(result: &Load<Vec<Record>>, query: &str, requested: RwSignal<us
     if page.rows.is_empty() {
         return status("没有匹配的 DNS 记录。");
     }
-    let rendered = page.rows.iter().map(|record| {
+    view! {
+        {record_grid(page.rows.iter().copied(), "当前 DNS 记录")}
+        {page_controls("记录分页", page.number, page.count, None, move |number| requested.set(number))}
+    }.into_any()
+}
+
+fn record_grid<'a>(rows: impl Iterator<Item = &'a Record>, label: &'static str) -> AnyView {
+    let rendered = rows.map(|record| {
         view! {
             <tr>
                 <th scope="row">{record.zone.clone()}</th>
@@ -523,14 +605,13 @@ fn records_table(result: &Load<Vec<Record>>, query: &str, requested: RwSignal<us
     }).collect_view();
     view! {
         <div class="configuration-table">
-            <table>
+            <table aria-label=label>
                 <thead><tr><th scope="col">"区域"</th><th scope="col">"主机记录"</th>
                     <th scope="col">"类型"</th><th scope="col">"TTL（秒）"</th>
                     <th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
-        {page_controls("记录分页", page.number, page.count, None, move |number| requested.set(number))}
     }
     .into_any()
 }
@@ -587,7 +668,7 @@ fn page_controls(
 
 #[cfg(test)]
 mod tests {
-    use super::{SavedTasksPage, Task, records_path, saved_task_path};
+    use super::{SavedTasksPage, Task, records_path, saved_records_path, saved_task_path};
     use serde_json::json;
 
     #[test]
@@ -600,8 +681,13 @@ mod tests {
             saved_task_path("wan_1-edge").as_deref(),
             Some("api/ddns/tasks/wan_1-edge/saved")
         );
+        assert_eq!(
+            saved_records_path("wan_1-edge").as_deref(),
+            Some("api/ddns/tasks/wan_1-edge/saved/records")
+        );
         assert!(records_path(&"a".repeat(64)).is_some());
         assert!(saved_task_path(&"a".repeat(64)).is_some());
+        assert!(saved_records_path(&"a".repeat(64)).is_some());
         for key in [
             "",
             "batch-delete",
@@ -621,9 +707,14 @@ mod tests {
                 saved_task_path(key).is_none(),
                 "unexpected accepted key {key:?}"
             );
+            assert!(
+                saved_records_path(key).is_none(),
+                "unexpected accepted key {key:?}"
+            );
         }
         assert!(records_path(&"a".repeat(65)).is_none());
         assert!(saved_task_path(&"a".repeat(65)).is_none());
+        assert!(saved_records_path(&"a".repeat(65)).is_none());
     }
 
     #[test]
