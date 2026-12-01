@@ -239,7 +239,7 @@ struct EntryRead {
     key: String,
     index: usize,
     name: String,
-    in_child: bool,
+    parent: Option<String>,
     operation: RootOperation,
     outcome: Option<Result<EntryResult, Error>>,
 }
@@ -881,7 +881,7 @@ fn current_child_entry(
     target: &str,
     is_dir: bool,
 ) -> bool {
-    !listing.in_child
+    listing.parent.is_none()
         && listing.key == key
         && listing.name == parent
         && current_entry(root, key, listing.index, parent, true)
@@ -934,7 +934,7 @@ fn entry_read_button(
                     }
                 };
                 selected.set(Some(EntryRead {
-                    key: key.clone(), index, name: name.clone(), in_child: parent.is_some(), operation, outcome: None,
+                    key: key.clone(), index, name: name.clone(), parent: parent.clone(), operation, outcome: None,
                 }));
                 spawn_local(async move {
                     let outcome = operation.load_entry(&path, &name, &target, is_dir).await;
@@ -948,18 +948,66 @@ fn entry_read_button(
     })
 }
 
-fn visible_download_file(read: &EntryRead, current: &RootRead, page: usize) -> bool {
-    !read.in_child
-        && matches!(read.outcome.as_ref(), Some(Ok(EntryResult::File(_))))
-        && read.index / DEFAULT_PAGE_SIZE + 1 == page
-        && current_entry(current, &read.key, read.index, &read.name, false)
+fn visible_download_target<'a>(
+    read: &EntryRead,
+    current: &'a RootRead,
+    page: usize,
+    child: Option<(&'a EntryRead, usize)>,
+) -> Option<&'a str> {
+    if read.key != current.key || !matches!(read.outcome.as_ref(), Some(Ok(EntryResult::File(_)))) {
+        return None;
+    }
+    let row_page = read.index / DEFAULT_PAGE_SIZE + 1;
+    let Some(parent) = read.parent.as_deref() else {
+        let Some(Ok(RootResult::Entries(entries))) = current.outcome.as_ref() else {
+            return None;
+        };
+        let entry = entries.get(read.index)?;
+        return if row_page == page && !entry.is_dir && entry.name == read.name {
+            entry.read_target(None)
+        } else {
+            None
+        };
+    };
+    let (listing, child_page) = child?;
+    if row_page != child_page || listing.index / DEFAULT_PAGE_SIZE + 1 != page {
+        return None;
+    }
+    let Some(Ok(EntryResult::Entries(entries))) = listing.outcome.as_ref() else {
+        return None;
+    };
+    let entry = entries.get(read.index)?;
+    let path = entry.read_target(Some(parent))?;
+    (entry.name == read.name
+        && current_child_entry(current, listing, &read.key, parent, read.index, path, false))
+    .then_some(path)
 }
 
-fn entry_download_href(key: &str, name: &str) -> Option<String> {
+fn current_download_target(read: &EntryRead, root: RootPanel) -> Option<String> {
+    root.read.with(|current| {
+        let current = current.as_ref()?;
+        let page = root.page.get();
+        if read.parent.is_some() {
+            root.child.with(|child| {
+                visible_download_target(
+                    read,
+                    current,
+                    page,
+                    child.as_ref().map(|child| (child, root.child_page.get())),
+                )
+                .map(str::to_owned)
+            })
+        } else {
+            visible_download_target(read, current, page, None).map(str::to_owned)
+        }
+    })
+}
+
+fn entry_download_href(key: &str, target: &str) -> Option<String> {
     if !valid_mount_key(key) {
         return None;
     }
-    let encoded = String::from(web_sys::js_sys::encode_uri_component(name));
+    let encoded = String::from(web_sys::js_sys::encode_uri_component(target));
     let path = format!("api/storage/files/{key}/download?path={encoded}");
     let window = web_sys::window()?;
     let base = window.document()?.base_uri().ok()??;
@@ -976,23 +1024,27 @@ fn entry_download_link(
     root: RootPanel,
     pending: Memo<bool>,
 ) -> Option<impl IntoView + use<>> {
-    let href = entry_download_href(&read.key, &read.name)?;
+    let target = current_download_target(read, root)?;
+    let href = entry_download_href(&read.key, &target)?;
     let key = read.key.clone();
     let index = read.index;
     let name = read.name.clone();
+    let parent = read.parent.clone();
+    let selected = if parent.is_some() {
+        root.child_entry
+    } else {
+        root.entry
+    };
     let label = format!("下载文件 · {name}");
     let ready = Memo::new(move |_| {
         !pending.get()
-            && root.entry.with(|selection| {
+            && selected.with(|selection| {
                 selection.as_ref().is_some_and(|entry| {
                     entry.key == key
                         && entry.index == index
                         && entry.name == name
-                        && root.read.with(|current| {
-                            current.as_ref().is_some_and(|current| {
-                                visible_download_file(entry, current, root.page.get())
-                            })
-                        })
+                        && entry.parent == parent
+                        && current_download_target(entry, root).as_deref() == Some(target.as_str())
                 })
             })
     });
@@ -1013,7 +1065,7 @@ fn entry_read_view(
     root: RootPanel,
     pending: Memo<bool>,
 ) -> impl IntoView + use<> {
-    let (heading, title, loading, forbidden) = match (read.operation, read.in_child) {
+    let (heading, title, loading, forbidden) = match (read.operation, read.parent.is_some()) {
         (RootOperation::Stat, false) => (
             "mount-root-entry-heading",
             "条目元数据",
@@ -1053,7 +1105,7 @@ fn entry_read_view(
                 <div><dt>"类型"</dt><dd>"普通文件"</dd></div>
                 <div><dt>"逻辑大小"</dt><dd>{format!("{bytes} 字节")}</dd></div>
             </dl>
-            {if read.in_child { None } else { entry_download_link(read, root, pending) }}
+            {entry_download_link(read, root, pending)}
         }
         .into_any(),
         Some(Ok(EntryResult::Entries(entries))) => directory_list_view(
@@ -1459,7 +1511,7 @@ mod tests {
             key: "Local_1".into(),
             index: DEFAULT_PAGE_SIZE,
             name: entries[DEFAULT_PAGE_SIZE].name.clone(),
-            in_child: false,
+            parent: None,
             operation: RootOperation::Stat,
             outcome: Some(Ok(EntryResult::File(7))),
         };
@@ -1469,18 +1521,89 @@ mod tests {
             operation: RootOperation::List,
             outcome: Some(Ok(RootResult::Entries(entries))),
         };
-        assert!(visible_download_file(&selected, &current, 2));
-        assert!(!visible_download_file(&selected, &current, 1));
+        assert_eq!(
+            visible_download_target(&selected, &current, 2, None),
+            Some("报告 +?= #.txt")
+        );
+        assert!(visible_download_target(&selected, &current, 1, None).is_none());
         selected.key = "other-mount".into();
-        assert!(!visible_download_file(&selected, &current, 2));
+        assert!(visible_download_target(&selected, &current, 2, None).is_none());
         selected.key = "Local_1".into();
         selected.name = "another-file.txt".into();
-        assert!(!visible_download_file(&selected, &current, 2));
+        assert!(visible_download_target(&selected, &current, 2, None).is_none());
         selected.name = "报告 +?= #.txt".into();
         selected.outcome = Some(Ok(EntryResult::Directory));
-        assert!(!visible_download_file(&selected, &current, 2));
+        assert!(visible_download_target(&selected, &current, 2, None).is_none());
         selected.outcome = None;
-        assert!(!visible_download_file(&selected, &current, 2));
+        assert!(visible_download_target(&selected, &current, 2, None).is_none());
+    }
+
+    #[test]
+    fn child_downloads_require_a_verified_file_and_both_current_pages() {
+        let parent = "档案 + ?";
+        let name = "报告.txt";
+        let path = format!("{parent}/{name}");
+        let page_entries = |name: &str, path: &str, is_dir| {
+            (0..=DEFAULT_PAGE_SIZE)
+                .map(|index| {
+                    if index == DEFAULT_PAGE_SIZE {
+                        MountRootListEntry {
+                            name: name.into(),
+                            path: path.into(),
+                            is_dir,
+                        }
+                    } else {
+                        let name = format!("row-{index}");
+                        MountRootListEntry {
+                            path: name.clone(),
+                            name,
+                            is_dir: false,
+                        }
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut root = RootRead {
+            key: "local".into(),
+            name: "Mount".into(),
+            operation: RootOperation::List,
+            outcome: Some(Ok(RootResult::Entries(page_entries(parent, parent, true)))),
+        };
+        let listing = EntryRead {
+            key: "local".into(),
+            index: DEFAULT_PAGE_SIZE,
+            parent: None,
+            name: parent.into(),
+            operation: RootOperation::List,
+            outcome: Some(Ok(EntryResult::Entries(page_entries(name, &path, false)))),
+        };
+        let mut verified = EntryRead {
+            key: "local".into(),
+            index: DEFAULT_PAGE_SIZE,
+            name: name.into(),
+            parent: Some(parent.into()),
+            operation: RootOperation::Stat,
+            outcome: Some(Ok(EntryResult::File(5))),
+        };
+        assert_eq!(
+            visible_download_target(&verified, &root, 2, Some((&listing, 2))),
+            Some(path.as_str())
+        );
+        assert!(visible_download_target(&verified, &root, 1, Some((&listing, 2))).is_none());
+        assert!(visible_download_target(&verified, &root, 2, Some((&listing, 1))).is_none());
+        assert!(visible_download_target(&verified, &root, 2, None).is_none());
+        verified.parent = Some("other".into());
+        assert!(visible_download_target(&verified, &root, 2, Some((&listing, 2))).is_none());
+        verified.parent = Some(parent.into());
+        verified.outcome = Some(Ok(EntryResult::Directory));
+        assert!(visible_download_target(&verified, &root, 2, Some((&listing, 2))).is_none());
+        verified.outcome = Some(Ok(EntryResult::File(5)));
+        root.outcome = Some(Ok(RootResult::Entries(page_entries(
+            "elsewhere",
+            "elsewhere",
+            true,
+        ))));
+        assert!(visible_download_target(&verified, &root, 2, Some((&listing, 2))).is_none());
     }
 
     #[test]
@@ -1586,7 +1709,7 @@ mod tests {
             key: "local".into(),
             index: 0,
             name: parent.into(),
-            in_child: false,
+            parent: None,
             operation: RootOperation::List,
             outcome: Some(Ok(EntryResult::Entries(vec![entry]))),
         };

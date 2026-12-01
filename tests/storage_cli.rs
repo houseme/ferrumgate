@@ -314,7 +314,9 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     std::fs::remove_file(&encoded_file)?;
 
     std::fs::create_dir(&encoded_file)?;
-    let child_file = encoded_file.join("entry.txt");
+    let child_name = "项目 +?.txt";
+    let encoded_child_name = "%E9%A1%B9%E7%9B%AE%20%2B%3F.txt";
+    let child_file = encoded_file.join(child_name);
     std::fs::write(&child_file, "child")?;
     let child_alias = encoded_file.join("protected-alias");
     std::os::unix::fs::symlink(&directory, &child_alias)?;
@@ -329,9 +331,10 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(child["path"], encoded_name);
     let entries = child["entries"].as_array().context("child entries")?;
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["name"], "entry.txt");
-    assert_eq!(entries[0]["path"], format!("{encoded_name}/entry.txt"));
-    let child_stat = format!("{stat}?path={encoded_target}%2Fentry.txt");
+    assert_eq!(entries[0]["name"], child_name);
+    assert_eq!(entries[0]["path"], format!("{encoded_name}/{child_name}"));
+    let encoded_child = format!("{encoded_target}%2F{encoded_child_name}");
+    let child_stat = format!("{stat}?path={encoded_child}");
     assert_eq!(
         get(admin, &child_stat, Some(&reader), None).await?.0,
         StatusCode::FORBIDDEN
@@ -339,15 +342,36 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let (status, _, data) = get(admin, &child_stat, Some(&writer), None).await?;
     assert_eq!(status, StatusCode::OK);
     let entry: Value = serde_json::from_slice(&data)?;
-    assert_eq!(entry["entry"]["name"], "entry.txt");
-    assert_eq!(entry["entry"]["path"], format!("{encoded_name}/entry.txt"));
+    assert_eq!(entry["entry"]["name"], child_name);
+    assert_eq!(
+        entry["entry"]["path"],
+        format!("{encoded_name}/{child_name}")
+    );
     assert_eq!(entry["entry"]["size"], 5);
+    let child_download = format!("{LOCAL_FILES}/download?path={encoded_child}");
+    assert_eq!(
+        get(admin, &child_download, Some(&reader), None).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, headers, data) = get(admin, &child_download, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_LENGTH], "5");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION].to_str()?,
+        format!("attachment; filename=\"__ +?.txt\"; filename*=UTF-8''{encoded_child_name}")
+    );
+    assert_eq!(data, "child");
+    let protected_download =
+        format!("{LOCAL_FILES}/download?path={encoded_target}%2Fprotected-alias%2Fhidden.txt");
+    let (status, _, data) = get(admin, &protected_download, Some(&writer), None).await?;
+    assert!(!status.is_success());
+    assert!(!String::from_utf8_lossy(&data).contains("protected fixture"));
     let parent_alias = fixture.path().join("parent-alias");
     std::os::unix::fs::symlink(&encoded_file, &parent_alias)?;
     assert!(
         !get(
             admin,
-            &format!("{stat}?path=parent-alias%2Fentry.txt"),
+            &format!("{stat}?path=parent-alias%2F{encoded_child_name}"),
             Some(&writer),
             None
         )
