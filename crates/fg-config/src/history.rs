@@ -195,6 +195,24 @@ impl ConfigStore {
         Ok(newest)
     }
 
+    /// Checks an explicitly named snapshot without enumerating or reading history.
+    pub fn history_version_exists(&self, name: &str, id: &VersionId) -> Result<bool> {
+        validate_name(name)?;
+        if SKIP.contains(&name) {
+            return Ok(false);
+        }
+        let _history = self.lock.lock().expect("config store lock poisoned");
+        let dir = self.version_dir(name);
+        if !check_dir(&self.dir.join("history"))? || !check_dir(&dir)? {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(dir.join(id.filename())) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).context("inspect history version"),
+        }
+    }
+
     /// Lists configuration names with history within the management read budget.
     pub fn history_catalog(&self) -> Result<Vec<String>> {
         let history = self.lock.lock().expect("config store lock poisoned");
@@ -295,7 +313,11 @@ impl ConfigStore {
     pub(super) fn newest_version(&self) -> Result<Option<(String, VersionId)>> {
         let mut latest: Option<(String, VersionId)> = None;
         for name in self.history_dirs()? {
-            if let Some(id) = version_ids(&self.version_dir(&name))?.pop()
+            let newest = scan_version_ids(&self.version_dir(&name))?
+                .try_fold(None, |latest: Option<VersionId>, id| {
+                    id.map(|id| latest.max(Some(id)))
+                })?;
+            if let Some(id) = newest
                 && latest.as_ref().is_none_or(|(_, old)| id > *old)
             {
                 latest = Some((name, id));

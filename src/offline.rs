@@ -20,13 +20,6 @@ const CLAIM_WAIT: Duration = Duration::from_secs(6);
 const CLAIM_POLL: Duration = Duration::from_millis(200);
 const REQUEST_FILE: &str = "rollback-request.state";
 
-/// One rollback candidate: the newest archived version of a configuration.
-#[derive(Clone)]
-struct Candidate {
-    name: String,
-    request: RollbackRequest,
-}
-
 pub struct RollbackOptions {
     pub config_dir: PathBuf,
     pub list: bool,
@@ -88,9 +81,8 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
     };
     let name = format!(
         "配置 {} 到 {}",
-        candidate.name,
+        candidate.config,
         candidate
-            .request
             .version
             .as_ref()
             .map(ToString::to_string)
@@ -100,7 +92,7 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
         println!("已取消");
         return Ok(0);
     }
-    rollback::write_request(store.dir(), &candidate.request)?;
+    rollback::write_request(store.dir(), &candidate)?;
     copy_account_owner(store.dir());
     println!("回滚请求已提交：{name}");
     let request_path = store.dir().join(REQUEST_FILE);
@@ -139,7 +131,7 @@ fn ensure_config_directory(dir: &Path) -> Result<()> {
 
 /// Collects the newest archived version of every top-level configuration,
 /// ordered by name for stable display and selection.
-fn candidates(store: &ConfigStore) -> Result<Vec<Candidate>> {
+fn candidates(store: &ConfigStore) -> Result<Vec<RollbackRequest>> {
     let mut candidates = Vec::new();
     let created = time::OffsetDateTime::now_utc();
     for entry in std::fs::read_dir(store.dir()).context("list the configuration directory")? {
@@ -156,23 +148,20 @@ fn candidates(store: &ConfigStore) -> Result<Vec<Candidate>> {
             continue;
         };
         if let Some(newest) = store.newest_version_id(&name)? {
-            candidates.push(Candidate {
-                request: RollbackRequest {
-                    config: name.clone(),
-                    version: Some(newest),
-                    last: false,
-                    pending: false,
-                    created_at: created,
-                },
-                name,
+            candidates.push(RollbackRequest {
+                config: name,
+                version: Some(newest),
+                last: false,
+                pending: false,
+                created_at: created,
             });
         }
     }
-    candidates.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    candidates.sort_unstable_by(|a, b| a.config.cmp(&b.config));
     Ok(candidates)
 }
 
-fn list_candidates(candidates: &[Candidate]) {
+fn list_candidates(candidates: &[RollbackRequest]) {
     if candidates.is_empty() {
         println!("没有可回滚的配置历史");
         return;
@@ -187,9 +176,8 @@ fn list_candidates(candidates: &[Candidate]) {
         println!(
             "{:<4} {:<24} {}",
             index + 1,
-            candidate.name,
+            candidate.config,
             candidate
-                .request
                 .version
                 .as_ref()
                 .map(ToString::to_string)
@@ -227,13 +215,13 @@ fn select(
     last: bool,
     config: Option<String>,
     version: Option<String>,
-) -> Result<Option<Candidate>> {
+) -> Result<Option<RollbackRequest>> {
     if last {
         // Version ids are timestamp strings, so lexicographic order is time
         // order across configurations as well.
         let newest = candidates(store)?
             .into_iter()
-            .max_by(|a, b| a.request.version.cmp(&b.request.version))
+            .max_by(|a, b| a.version.cmp(&b.version))
             .context("没有可回滚的配置历史")?;
         return Ok(Some(newest));
     }
@@ -243,21 +231,15 @@ fn select(
                 .parse()
                 .with_context(|| format!("无效的版本号 {version}"))?;
             ensure!(
-                store
-                    .versions(&name)?
-                    .iter()
-                    .any(|archived| archived.id == id),
+                store.history_version_exists(&name, &id)?,
                 "配置 {name} 没有版本 {version}"
             );
-            Ok(Some(Candidate {
-                request: RollbackRequest {
-                    config: name,
-                    version: Some(id),
-                    last: false,
-                    pending: false,
-                    created_at: time::OffsetDateTime::now_utc(),
-                },
-                name: String::new(),
+            Ok(Some(RollbackRequest {
+                config: name,
+                version: Some(id),
+                last: false,
+                pending: false,
+                created_at: time::OffsetDateTime::now_utc(),
             }))
         }
         (None, None) => {

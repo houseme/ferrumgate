@@ -32,6 +32,60 @@ fn seed_history(
 }
 
 #[tokio::test]
+async fn rollback_explicit_version_shows_the_config_and_restores_only_that_snapshot() -> Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let dir = directory.path();
+    std::fs::write(dir.join("ferrumgate.json"), "{}\n")?;
+    let store = seed_history(dir, "ddns")?;
+    let history = dir.join("history/ddns");
+    let version = store.versions("ddns")?.remove(0).id;
+    let archived = store.read_version("ddns", &version)?;
+    let version = version.to_string();
+
+    let absent = "20990101T000000.000000001Z";
+    let folder = "20990101T000000.000000002Z";
+    std::fs::create_dir(history.join(format!("{folder}.json")))?;
+    for invalid in [absent, folder] {
+        let output = rollback_command(dir, &["--config", "ddns", "--version", invalid, "--yes"])
+            .output()
+            .await?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("没有版本"));
+    }
+    #[cfg(unix)]
+    {
+        let link = "20990101T000000.000000003Z";
+        std::os::unix::fs::symlink(
+            history.join(format!("{version}.json")),
+            history.join(format!("{link}.json")),
+        )?;
+        let output = rollback_command(dir, &["--config", "ddns", "--version", link, "--yes"])
+            .output()
+            .await?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("没有版本"));
+    }
+
+    let args = ["--config", "ddns", "--version", version.as_str()];
+    let output = rollback_command(dir, &args).output().await?;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(
+        stdout.contains(&format!("配置 ddns 到 {version}")),
+        "{stdout}"
+    );
+    assert!(stdout.contains("已取消"));
+    assert!(!dir.join("rollback-request.state").exists());
+
+    let output = tokio::time::timeout(DEADLINE, rollback_command(dir, &args).arg("--yes").output())
+        .await??;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(store.load_raw("ddns")?, Some(archived));
+    Ok(())
+}
+
+#[tokio::test]
 async fn rollback_last_restores_the_newest_version_across_configurations() -> Result<()> {
     let directory = tempfile::tempdir()?;
     // A marker file proves this is a configuration directory.
