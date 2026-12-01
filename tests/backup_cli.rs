@@ -781,6 +781,26 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_legacy_local_preflight(&archive_dir, address, &admin_cookie).await?;
         assert!(store.load_raw("legacy-example")?.is_none());
 
+        let oversized = "ferrumgate-backup-20210101-000002.zip";
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(archive_dir.join(oversized))?
+            .set_len(fg_backup::model::limits::MAX_LOCAL_DOWNLOAD_BYTES + 1)?;
+        let request = Request::builder()
+            .uri(format!("/api/backup/local/{oversized}/preflight"))
+            .header(header::HOST, address.to_string())
+            .header(header::COOKIE, admin_cookie.as_str())
+            .body(Full::new(Bytes::new()))?;
+        let (parts, body) = send_once(address, request).await?;
+        assert_eq!(parts.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"error": "backup exceeds preflight size limit"})
+        );
+        std::fs::remove_file(archive_dir.join(oversized))?;
+
         let plain = Bytes::from(std::fs::read(&archive)?);
         let compare_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=true");
         let summary_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=false");

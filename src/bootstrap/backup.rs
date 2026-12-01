@@ -296,7 +296,7 @@ fn retention_error(error: ManagerError) -> ApiError {
 
 #[cfg(unix)]
 fn preflight_error(error: ManagerError) -> ApiError {
-    use fg_backup::RestoreError;
+    use fg_backup::{RestoreError, archive::ArchiveError};
 
     let (status, message) = match error {
         ManagerError::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid backup archive request"),
@@ -306,6 +306,24 @@ fn preflight_error(error: ManagerError) -> ApiError {
         ManagerError::Restore(RestoreError::PayloadTooLarge { .. }) => (
             StatusCode::PAYLOAD_TOO_LARGE,
             "backup exceeds preflight size limit",
+        ),
+        ManagerError::Restore(RestoreError::Archive(ArchiveError::EntryCountExceeded {
+            ..
+        })) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "backup exceeds preflight entry count limit",
+        ),
+        ManagerError::Restore(RestoreError::Archive(ArchiveError::SingleFileTooLarge {
+            ..
+        })) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "backup entry exceeds preflight size limit",
+        ),
+        ManagerError::Restore(RestoreError::Archive(ArchiveError::TotalSizeTooLarge {
+            ..
+        })) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "backup exceeds expanded preflight size limit",
         ),
         ManagerError::Restore(RestoreError::PasswordRequired) => (
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -350,5 +368,48 @@ fn api_error(error: ManagerError) -> ApiError {
             StatusCode::INTERNAL_SERVER_ERROR,
             "local backup operation failed",
         ),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use fg_backup::{RestoreError, archive::ArchiveError, model::limits};
+
+    #[test]
+    fn preflight_reports_capacity_without_exposing_archive_details() {
+        for (error, status, message) in [
+            (
+                ArchiveError::EntryCountExceeded {
+                    max: limits::MAX_ARCHIVE_ENTRIES,
+                },
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "backup exceeds preflight entry count limit",
+            ),
+            (
+                ArchiveError::SingleFileTooLarge {
+                    name: "private-entry.json".into(),
+                    max: limits::MAX_SINGLE_FILE_BYTES,
+                },
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "backup entry exceeds preflight size limit",
+            ),
+            (
+                ArchiveError::TotalSizeTooLarge {
+                    max: limits::MAX_ARCHIVE_BYTES,
+                },
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "backup exceeds expanded preflight size limit",
+            ),
+            (
+                ArchiveError::InvalidConfigName("private-entry.json".into()),
+                StatusCode::BAD_REQUEST,
+                "invalid backup archive",
+            ),
+        ] {
+            let response = preflight_error(ManagerError::Restore(RestoreError::Archive(error)));
+            assert_eq!(response.status, status);
+            assert_eq!(response.message, message);
+        }
     }
 }

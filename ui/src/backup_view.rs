@@ -353,7 +353,7 @@ fn preflight_notice(error: &Error) -> &'static str {
         Error::Http(403) => "当前会话无预检权限，或无法读取此归档。",
         Error::Http(404) => "归档不存在，或此实例未提供归档预检。",
         Error::Http(409) => "预检繁忙，或归档、当前配置已变化。请重试。",
-        Error::Http(413) => "归档超过预检大小限制。",
+        Error::Http(413) => "归档超过预检的大小或条目数上限。",
         Error::Http(422) => "此归档需要解密。",
         _ => read_notice(error),
     }

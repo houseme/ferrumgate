@@ -71,7 +71,7 @@ impl LocalDownloads {
         let config_dir = self.config_dir.clone();
         let name = name.to_owned();
         let (file, before, permit) = tokio::task::spawn_blocking(move || {
-            let (file, before) = open_archive(&config_dir, &name)?;
+            let (file, before) = open_download_archive(&config_dir, &name)?;
             Ok::<_, ManagerError>((file, before, permit))
         })
         .await
@@ -112,7 +112,7 @@ impl LocalDownloads {
             if cancel.is_cancelled() {
                 return Err(verification_canceled());
             }
-            let (mut file, before) = open_archive(&config_dir, &name)?;
+            let (mut file, before) = open_download_archive(&config_dir, &name)?;
             let mut hash = Sha256::new();
             let mut buffer = [0; ARCHIVE_READ_CHUNK];
             let mut remaining = before.size;
@@ -515,12 +515,20 @@ fn open_archive(config_dir: &File, name: &str) -> Result<(File, FileSnapshot), M
     if meta.uid() != owner || meta.mode() & 0o077 != 0 {
         return Err(ManagerError::Forbidden("backup file is not private".into()));
     }
-    if meta.len() > limits::MAX_LOCAL_DOWNLOAD_BYTES {
+    Ok((file, FileSnapshot::capture(&meta)))
+}
+
+fn open_download_archive(
+    config_dir: &File,
+    name: &str,
+) -> Result<(File, FileSnapshot), ManagerError> {
+    let (file, before) = open_archive(config_dir, name)?;
+    if before.size > limits::MAX_LOCAL_DOWNLOAD_BYTES {
         return Err(ManagerError::BadRequest(
             "backup exceeds download size limit".into(),
         ));
     }
-    Ok((file, FileSnapshot::capture(&meta)))
+    Ok((file, before))
 }
 
 fn open_error(error: Errno) -> ManagerError {
@@ -938,6 +946,23 @@ mod tests {
         assert!(matches!(
             downloads.preflight_archive(large, None, &cancel),
             Err(ManagerError::Restore(RestoreError::PayloadTooLarge { .. }))
+        ));
+
+        let many = "ferrumgate-backup-20261129-000004.zip";
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for index in 0..limits::MAX_ARCHIVE_ENTRIES + 2 {
+            writer.start_file(
+                format!("fixture-{index}.json"),
+                zip::write::SimpleFileOptions::default(),
+            )?;
+            writer.write_all(b"{}")?;
+        }
+        write_private(&directory.join(many), &writer.finish()?.into_inner())?;
+        assert!(matches!(
+            downloads.preflight_archive(many, None, &cancel),
+            Err(ManagerError::Restore(RestoreError::Archive(
+                archive::ArchiveError::EntryCountExceeded { .. }
+            )))
         ));
         Ok(())
     }
