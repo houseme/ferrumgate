@@ -74,13 +74,43 @@ fn challenge(value: &Value) -> Option<&str> {
         .filter(|challenge| (16..=128).contains(&challenge.len()) && valid_id(challenge))
 }
 
+fn allowed_credentials<'a>(request: &'a Value, host: &str) -> Option<&'a [Value]> {
+    let allowed = request.get("allowCredentials")?.as_array()?;
+    (request.get("rpId")?.as_str()? == host
+        && request.get("userVerification")?.as_str()? == "required"
+        && (1..=180_000).contains(&request.get("timeout")?.as_u64()?)
+        && (1..=10).contains(&allowed.len())
+        && allowed.iter().all(|entry| {
+            entry.get("type").and_then(Value::as_str) == Some("public-key")
+                && entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(valid_id)
+        }))
+    .then_some(allowed.as_slice())
+}
+
 pub(crate) async fn prove(ceremony: Ceremony, request: Value) -> Result<Proof, BrowserError> {
     let window = web_sys::window().ok_or(BrowserError::Unsupported)?;
     let (constructor, parse) = parser(&window, ceremony).ok_or(BrowserError::Unsupported)?;
     let challenge = challenge(&request)
         .ok_or(BrowserError::InvalidOptions)?
         .to_owned();
-    let raw = JSON::parse(&request.to_string()).map_err(|_| BrowserError::InvalidOptions)?;
+    let allowed = match ceremony {
+        Ceremony::Authentication => {
+            let host = window
+                .location()
+                .hostname()
+                .map_err(|_| BrowserError::Unsupported)?;
+            Some(allowed_credentials(&request, &host).ok_or(BrowserError::InvalidOptions)?)
+        }
+        Ceremony::Registration => None,
+    };
+    let json = request.to_string();
+    if json.len() > 32 * 1024 {
+        return Err(BrowserError::InvalidOptions);
+    }
+    let raw = JSON::parse(&json).map_err(|_| BrowserError::InvalidOptions)?;
     let parsed = parse
         .call1(&constructor, &raw)
         .map_err(|_| BrowserError::InvalidOptions)?;
@@ -112,6 +142,13 @@ pub(crate) async fn prove(ceremony: Ceremony, request: Value) -> Result<Proof, B
         .filter(|id| valid_id(id))
         .ok_or(BrowserError::Incomplete)?
         .to_owned();
+    if allowed.is_some_and(|entries| {
+        !entries
+            .iter()
+            .any(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    }) {
+        return Err(BrowserError::Incomplete);
+    }
     Ok(Proof {
         id,
         challenge,
@@ -153,6 +190,34 @@ pub(crate) async fn sign_in() -> Result<(), &'static str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn assertion_options_require_current_host_verified_user_and_bounded_credentials() {
+        let request = json!({
+            "rpId": "management.example.test",
+            "userVerification": "required",
+            "timeout": 180_000,
+            "allowCredentials": [{"type": "public-key", "id": "valid-id"}],
+        });
+        assert!(allowed_credentials(&request, "management.example.test").is_some());
+        assert!(allowed_credentials(&request, "other.management.example.test").is_none());
+        for (field, value) in [
+            ("userVerification", json!("preferred")),
+            ("timeout", json!(180_001)),
+            ("allowCredentials", json!([])),
+            (
+                "allowCredentials",
+                json!([{"type": "password", "id": "valid-id"}]),
+            ),
+        ] {
+            let mut invalid = request.clone();
+            invalid[field] = value;
+            assert!(
+                allowed_credentials(&invalid, "management.example.test").is_none(),
+                "{field}"
+            );
+        }
+    }
 
     #[test]
     fn authentication_sends_only_the_native_assertion_and_original_challenge() {
