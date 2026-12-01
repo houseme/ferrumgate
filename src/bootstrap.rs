@@ -636,6 +636,27 @@ fn mount_api_docs_modules(
     } else {
         router
     };
+    #[cfg(feature = "mod-frp")]
+    let router = if modules.iter().any(|id| id == fg_frp::CONFIG_NAME) {
+        store.save(fg_frp::CONFIG_NAME, &fg_frp::FileConfig::default())?;
+        let inventory = fg_frp::FrpInventory::configured(store)?
+            .context("prepare FRP documentation fixture")?;
+        frp::mount(router, &inventory)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-cloudflared")]
+    let router = if modules.iter().any(|id| id == fg_cloudflared::CONFIG_NAME) {
+        store.save(
+            fg_cloudflared::CONFIG_NAME,
+            &fg_cloudflared::FileConfig::default(),
+        )?;
+        let inventory = fg_cloudflared::CloudflaredInventory::configured(store)?
+            .context("prepare Cloudflare Tunnel documentation fixture")?;
+        cloudflared::mount(router, &inventory)
+    } else {
+        router
+    };
     Ok(router)
 }
 

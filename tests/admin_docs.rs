@@ -1,9 +1,27 @@
-use std::process::Command;
+use std::{path::Path, process::Command};
 
 use anyhow::Result;
 use aws_lc_rs::digest::{SHA256, digest};
 use data_encoding::HEXLOWER;
 use serde_json::Value;
+
+fn export(config: &Path, output: &Path, modules: &[&str]) -> Result<()> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+    command
+        .arg("api-docs")
+        .arg(output)
+        .env("FERRUMGATE_CONFIG_DIR", config);
+    for module in modules {
+        command.args(["--module", module]);
+    }
+    let result = command.output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    Ok(())
+}
 
 #[test]
 fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()> {
@@ -13,16 +31,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
     let unrelated = config.path().join("webservice.json");
     std::fs::write(&unrelated, b"this is deliberately invalid config")?;
     for target in [&directory, &repeat] {
-        let output = Command::new(env!("CARGO_BIN_EXE_fgate"))
-            .arg("api-docs")
-            .arg(target.path())
-            .env("FERRUMGATE_CONFIG_DIR", config.path())
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        export(config.path(), target.path(), &[])?;
     }
     for file in ["openapi.json", "API.md"] {
         assert!(
@@ -92,29 +101,16 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     let output = tempfile::tempdir()?;
     let invalid_config = config.path().join("ddns.json");
     std::fs::write(&invalid_config, b"not valid deployment config")?;
-    let export = |name: &str, modules: &[&str]| -> Result<(Value, String)> {
+    let catalog = |name: &str, modules: &[&str]| -> Result<(Value, String)> {
         let path = output.path().join(name);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
-        command
-            .arg("api-docs")
-            .arg(&path)
-            .env("FERRUMGATE_CONFIG_DIR", config.path());
-        for module in modules {
-            command.args(["--module", module]);
-        }
-        let result = command.output()?;
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        export(config.path(), &path, modules)?;
         Ok((
             serde_json::from_slice(&std::fs::read(path.join("openapi.json"))?)?,
             std::fs::read_to_string(path.join("API.md"))?,
         ))
     };
 
-    let (storage, _) = export("storage", &["storage"])?;
+    let (storage, _) = catalog("storage", &["storage"])?;
     assert!(storage["paths"]["/api/storage/mounts"].is_object());
     for absent in [
         "/api/ddns/tasks-saved",
@@ -124,10 +120,10 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         assert!(storage["paths"][absent].is_null(), "unexpected {absent}");
     }
 
-    let (mut spec, markdown) = export("first", &["ddns", "docker", "storage"])?;
+    let (mut spec, markdown) = catalog("first", &["ddns", "docker", "storage"])?;
     assert_eq!(
         (spec.clone(), markdown.clone()),
-        export("repeat", &["storage", "ddns", "docker", "ddns"])?
+        catalog("repeat", &["storage", "ddns", "docker", "ddns"])?
     );
     assert_eq!(
         std::fs::read(invalid_config)?,
@@ -185,6 +181,72 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             fingerprint,
             include_str!("fixtures/admin-api.optional.openapi.sha256").trim_end(),
             "Optional OpenAPI fingerprint mismatch"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "mod-frp", feature = "mod-cloudflared"))]
+#[test]
+fn api_docs_exports_selected_tunnel_inventory_routes_without_loading_deployment() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    for file in ["frp.json", "cloudflared.json"] {
+        std::fs::write(config.path().join(file), b"invalid deployment config")?;
+    }
+
+    for (modules, expected) in [
+        (&["cloudflared"][..], [false, true]),
+        (&["frp"][..], [true, false]),
+        (&["frp", "cloudflared"][..], [true, true]),
+    ] {
+        let directory = output.path().join(modules.join("-"));
+        export(config.path(), &directory, modules)?;
+        let spec: Value = serde_json::from_slice(&std::fs::read(directory.join("openapi.json"))?)?;
+        let markdown = std::fs::read_to_string(directory.join("API.md"))?;
+        assert_eq!(
+            spec["paths"]["/api/status"]["get"]["x-required-scope"],
+            "status:read"
+        );
+        assert!(spec["paths"]["/api/ddns/tasks-saved"].is_null());
+        for (present, domain, paths) in [
+            (
+                expected[0],
+                "frp",
+                &[
+                    "clients", "servers", "proxies", "settings", "status", "import",
+                ][..],
+            ),
+            (expected[1], "cloudflared", &["status", "tunnels"][..]),
+        ] {
+            for name in paths {
+                let path = format!("/api/{domain}/{name}");
+                assert_eq!(markdown.contains(&path), present, "{path}");
+                if present {
+                    let upload = *name == "import";
+                    let method = if upload { "post" } else { "get" };
+                    let scope = if upload { "write" } else { "read" };
+                    let operation = &spec["paths"][&path][method];
+                    assert_eq!(
+                        operation["x-required-scope"],
+                        format!("{domain}:{scope}"),
+                        "{path}"
+                    );
+                    assert_eq!(operation["x-token-allowed"], true, "{path}");
+                    if upload {
+                        assert_eq!(operation["x-upload-max-bytes"], 1 << 20);
+                    }
+                } else {
+                    assert!(spec["paths"][&path].is_null(), "{path}");
+                }
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(config.path())?.count(), 2);
+    for file in ["frp.json", "cloudflared.json"] {
+        assert_eq!(
+            std::fs::read(config.path().join(file))?,
+            b"invalid deployment config"
         );
     }
     Ok(())
