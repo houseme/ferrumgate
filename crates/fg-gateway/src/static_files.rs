@@ -26,8 +26,9 @@ use hyper::{
     body::{Bytes, Frame},
     header::{
         ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
-        CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
-        LAST_MODIFIED, RANGE, VARY, X_CONTENT_TYPE_OPTIONS,
+        CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, IF_MATCH, IF_MODIFIED_SINCE,
+        IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE, VARY,
+        X_CONTENT_TYPE_OPTIONS,
     },
 };
 use percent_encoding::percent_decode_str;
@@ -242,14 +243,11 @@ impl StaticFiles {
             && size >= compress::MIN_COMPRESS_SIZE as u64
             && compress::compressible(media.as_ref());
         let last_modified = modified.and_then(file_modification_date);
+        let modified = last_modified.as_ref().map(|(date, _)| *date);
         if status == StatusCode::OK
-            && not_modified(
-                headers,
-                last_modified.as_ref().map(|(date, _)| *date),
-                etag.as_ref(),
-            )
+            && let Some(conditional) = conditional_status(headers, modified, etag.as_ref())
         {
-            let mut reply = empty_reply(StatusCode::NOT_MODIFIED);
+            let mut reply = empty_reply(conditional);
             if let Some((_, value)) = last_modified {
                 reply.headers_mut().insert(LAST_MODIFIED, value);
             }
@@ -368,6 +366,20 @@ impl StaticFiles {
         }
         Ok(reply)
     }
+}
+
+fn conditional_status(
+    headers: &HeaderMap,
+    modified: Option<SystemTime>,
+    etag: Option<&HeaderValue>,
+) -> Option<StatusCode> {
+    if let Some(modified) = modified
+        && header_date(headers, IF_UNMODIFIED_SINCE).is_some_and(|since| modified > since)
+        && !headers.contains_key(IF_MATCH)
+    {
+        return Some(StatusCode::PRECONDITION_FAILED);
+    }
+    not_modified(headers, modified, etag).then_some(StatusCode::NOT_MODIFIED)
 }
 
 fn gzip_chunks(file: std::fs::File, size: u64, permit: SemaphorePermit<'static>) -> GzipChunks {
@@ -545,30 +557,29 @@ fn not_modified(
         let Some(etag) = etag else {
             return false;
         };
-        let mut matched =
-            fg_core::http_validators::weak_etag_matches(first.as_bytes(), etag.as_bytes());
-        for value in tags {
-            if value.as_bytes().trim_ascii() == b"*" {
+        let mut matched = false;
+        for value in std::iter::once(first).chain(tags) {
+            let Some(found) =
+                fg_core::http_validators::weak_etag_list_matches(value.as_bytes(), etag.as_bytes())
+            else {
                 return false;
-            }
-            matched |=
-                fg_core::http_validators::weak_etag_matches(value.as_bytes(), etag.as_bytes());
+            };
+            matched |= found;
         }
         return matched;
     }
-    let Some(modified) = modified else {
-        return false;
-    };
-    let mut values = headers.get_all(IF_MODIFIED_SINCE).iter();
-    let Some(value) = values.next() else {
-        return false;
-    };
-    values.next().is_none()
-        && value
-            .to_str()
-            .ok()
-            .and_then(|value| httpdate::parse_http_date(value).ok())
-            .is_some_and(|since| modified <= since)
+    modified.is_some_and(|modified| {
+        header_date(headers, IF_MODIFIED_SINCE).is_some_and(|since| modified <= since)
+    })
+}
+
+fn header_date(headers: &HeaderMap, name: HeaderName) -> Option<SystemTime> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    httpdate::parse_http_date(value.to_str().ok()?).ok()
 }
 
 enum ByteRanges {

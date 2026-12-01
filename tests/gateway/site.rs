@@ -649,7 +649,58 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
         assert_eq!(reply.status(), 304);
         assert_eq!(reply.headers()[ETAG], etag);
         assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+
+        for values in [
+            vec![etag.clone(), "*, \"other\"".parse()?],
+            vec![format!("{strong}, *, \"other\"").parse()?],
+        ] {
+            let mut req = request(Method::GET, path, "app.test", full(""));
+            for value in values {
+                req.headers_mut().append(IF_NONE_MATCH, value);
+            }
+            let reply = send(&mut client, req).await?;
+            assert_eq!(reply.status(), 200);
+            assert_eq!(reply.into_body().collect().await?.to_bytes(), "0123456789");
+        }
     }
+
+    let mut stale_range = request(Method::GET, path, "app.test", full(""));
+    stale_range.headers_mut().insert(
+        "if-unmodified-since",
+        "Mon, 13 Nov 2023 22:13:20 GMT".parse()?,
+    );
+    stale_range
+        .headers_mut()
+        .insert(IF_NONE_MATCH, "*".parse()?);
+    stale_range
+        .headers_mut()
+        .insert("range", "bytes=0-1,8-9".parse()?);
+    let reply = send(&mut client, stale_range).await?;
+    assert_eq!(reply.status(), 412);
+    assert_eq!(reply.headers()[LAST_MODIFIED], last_modified);
+    assert!(!reply.headers().contains_key("content-range"));
+    assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+
+    let mut current_range = request(Method::GET, path, "app.test", full(""));
+    current_range
+        .headers_mut()
+        .insert("if-unmodified-since", last_modified.clone());
+    current_range
+        .headers_mut()
+        .insert("range", "bytes=2-5".parse()?);
+    let reply = send(&mut client, current_range).await?;
+    assert_eq!(reply.status(), 206);
+    assert_eq!(reply.into_body().collect().await?.to_bytes(), "2345");
+
+    let mut tagged = request(Method::GET, path, "app.test", full(""));
+    tagged.headers_mut().insert(
+        "if-unmodified-since",
+        "Mon, 13 Nov 2023 22:13:20 GMT".parse()?,
+    );
+    tagged.headers_mut().insert("if-match", "*".parse()?);
+    let reply = send(&mut client, tagged).await?;
+    assert_eq!(reply.status(), 200);
+    assert_eq!(reply.into_body().collect().await?.to_bytes(), "0123456789");
 
     for method in [Method::GET, Method::HEAD] {
         let mut req = request(method, path, "app.test", full(""));
