@@ -290,14 +290,37 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let encoded_name = "notes +?= # 中文.txt";
     let encoded_file = fixture.path().join(encoded_name);
     std::fs::write(&encoded_file, b"content")?;
-    let encoded_stat = format!("{stat}?path=notes%20%2B%3F%3D%20%23%20%E4%B8%AD%E6%96%87.txt");
+    let encoded_target = "notes%20%2B%3F%3D%20%23%20%E4%B8%AD%E6%96%87.txt";
+    let encoded_stat = format!("{stat}?path={encoded_target}");
     let (status, _, data) = get(admin, &encoded_stat, Some(&writer), None).await?;
     assert_eq!(status, StatusCode::OK);
     let metadata: Value = serde_json::from_slice(&data)?;
     assert_eq!(metadata["entry"]["name"], encoded_name);
     assert_eq!(metadata["entry"]["path"], encoded_name);
     assert_eq!(metadata["entry"]["size"], 7);
-    std::fs::remove_file(encoded_file)?;
+    std::fs::remove_file(&encoded_file)?;
+
+    std::fs::create_dir(&encoded_file)?;
+    let child_file = encoded_file.join("entry.txt");
+    std::fs::write(&child_file, "child")?;
+    let child_alias = encoded_file.join("protected-alias");
+    std::os::unix::fs::symlink(&directory, &child_alias)?;
+    let encoded_list = format!("{list}?path={encoded_target}");
+    assert_eq!(
+        get(admin, &encoded_list, Some(&reader), None).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, data) = get(admin, &encoded_list, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let child: Value = serde_json::from_slice(&data)?;
+    assert_eq!(child["path"], encoded_name);
+    let entries = child["entries"].as_array().context("child entries")?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "entry.txt");
+    assert_eq!(entries[0]["path"], format!("{encoded_name}/entry.txt"));
+    std::fs::remove_file(child_alias)?;
+    std::fs::remove_file(child_file)?;
+    std::fs::remove_dir(encoded_file)?;
 
     std::os::unix::fs::symlink(&directory, fixture.path().join("private-alias"))?;
     std::os::unix::fs::symlink(

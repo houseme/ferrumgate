@@ -12,7 +12,7 @@ use crate::{
 const MOUNTS_PATH: &str = "api/storage/mounts";
 const SAVED_MOUNTS_PATH: &str = "api/storage/mounts/saved";
 const MAX_ROOT_ENTRIES: usize = 10_000;
-const MAX_ENTRY_STAT_PATH_BYTES: usize = 4096;
+const MAX_ENTRY_PATH_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
 struct MountList {
@@ -137,6 +137,7 @@ struct MountRootEntry {
 #[derive(Deserialize)]
 struct MountRootList {
     entries: Vec<MountRootListEntry>,
+    path: Option<String>,
 }
 
 impl MountRootList {
@@ -144,6 +145,13 @@ impl MountRootList {
         (self.entries.len() <= MAX_ROOT_ENTRIES)
             .then_some(self.entries)
             .ok_or(Error::BadResponse)
+    }
+
+    fn for_directory(self, directory: &str) -> Result<Vec<MountRootListEntry>, Error> {
+        if self.path.as_deref() != Some(directory) {
+            return Err(Error::BadResponse);
+        }
+        self.into_entries()
     }
 }
 
@@ -175,11 +183,11 @@ impl MountRootListEntry {
         }
     }
 
-    fn stat_target(&self) -> Option<&str> {
+    fn read_target(&self) -> Option<&str> {
         let name = self.safe_name()?;
         // Check what the URL normalizer and lossy directory listing could otherwise reinterpret.
         (self.path == name
-            && name.len() <= MAX_ENTRY_STAT_PATH_BYTES
+            && name.len() <= MAX_ENTRY_PATH_BYTES
             && !name.contains(['%', '\u{fffd}'])
             && !matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()))
         .then_some(name)
@@ -201,26 +209,28 @@ struct EntryStat {
 }
 
 impl EntryStatResponse {
-    fn for_target(self, target: &str, is_dir: bool) -> Result<EntryMetadata, Error> {
+    fn for_target(self, target: &str, is_dir: bool) -> Result<EntryResult, Error> {
         if self.entry.name != target || self.entry.path != target || self.entry.is_dir != is_dir {
             return Err(Error::BadResponse);
         }
         Ok(if is_dir {
-            EntryMetadata::Directory
+            EntryResult::Directory
         } else {
-            EntryMetadata::File(self.entry.size)
+            EntryResult::File(self.entry.size)
         })
     }
 }
 
-enum EntryMetadata {
+enum EntryResult {
     Directory,
     File(u64),
+    Entries(Vec<MountRootListEntry>),
 }
 
 struct EntryRead {
     name: String,
-    outcome: Option<Result<EntryMetadata, Error>>,
+    operation: RootOperation,
+    outcome: Option<Result<EntryResult, Error>>,
 }
 
 #[derive(Clone, Copy)]
@@ -249,6 +259,30 @@ impl RootOperation {
                 .map(RootResult::Entries),
         }
     }
+
+    fn entry_target(self, entry: &MountRootListEntry) -> Option<&str> {
+        if matches!(self, Self::List) && !entry.is_dir {
+            return None;
+        }
+        entry.read_target()
+    }
+
+    async fn load_entry(
+        self,
+        path: &str,
+        target: &str,
+        is_dir: bool,
+    ) -> Result<EntryResult, Error> {
+        match self {
+            Self::Stat => api::get::<EntryStatResponse>(path)
+                .await
+                .and_then(|response| response.for_target(target, is_dir)),
+            Self::List => api::get::<MountRootList>(path)
+                .await
+                .and_then(|response| response.for_directory(target))
+                .map(EntryResult::Entries),
+        }
+    }
 }
 
 enum RootResult {
@@ -268,6 +302,8 @@ struct RootPanel {
     read: RwSignal<Option<RootRead>>,
     page: RwSignal<usize>,
     entry: RwSignal<Option<EntryRead>>,
+    child: RwSignal<Option<EntryRead>>,
+    child_page: RwSignal<usize>,
 }
 
 fn saved_pending(selection: &Option<Selection>) -> bool {
@@ -380,6 +416,8 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
         read: RwSignal::new(None::<RootRead>),
         page: RwSignal::new(1_usize),
         entry: RwSignal::new(None::<EntryRead>),
+        child: RwSignal::new(None::<EntryRead>),
+        child_page: RwSignal::new(1_usize),
     });
     let pending = Memo::new(move |_| {
         mounts.pending().get()
@@ -391,6 +429,9 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                     .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
                     || root
                         .entry
+                        .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
+                    || root
+                        .child
                         .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
             })
     });
@@ -413,6 +454,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                             if let Some(root) = root_panel {
                                 root.read.set(None);
                                 root.entry.set(None);
+                                root.child.set(None);
                             }
                             mounts.dispatch(());
                         }
@@ -670,6 +712,7 @@ fn root_read_button(
                 }
                 root.page.set(1);
                 root.entry.set(None);
+                root.child.set(None);
                 root.read.set(Some(RootRead { key: key.clone(), name: name.clone(), operation, outcome: None }));
                 let path = path.clone();
                 spawn_local(async move {
@@ -720,29 +763,35 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
             </dl>
         }
         .into_any(),
-        Some(Ok(RootResult::Entries(entries))) => root_list_view(&read.key, entries, root, pending),
+        Some(Ok(RootResult::Entries(entries))) => {
+            directory_list_view(entries, root.page, Some((&read.key, root, pending)))
+        }
     };
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="mount-root-check-heading"
             aria-live="polite">
             <h2 id="mount-root-check-heading">{title}</h2>
             {details}
-            {move || root.entry.with(|entry| entry.as_ref().map(entry_read_view))}
+            {move || root.entry.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root.child_page)))}
+            {move || root.child.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root.child_page)))}
         </section>
     }
 }
 
-fn root_list_view(
-    key: &str,
+fn directory_list_view(
     entries: &[MountRootListEntry],
-    root: RootPanel,
-    pending: Memo<bool>,
+    page: RwSignal<usize>,
+    actions: Option<(&str, RootPanel, Memo<bool>)>,
 ) -> AnyView {
+    let (label, pagination_label, empty) = if actions.is_some() {
+        ("根目录条目", "根目录清单分页", "根目录没有可显示的条目。")
+    } else {
+        ("子目录条目", "子目录清单分页", "子目录没有可显示的条目。")
+    };
     if entries.is_empty() {
-        return view! { <p class="list-empty" role="status">"根目录没有可显示的条目。"</p> }
-            .into_any();
+        return view! { <p class="list-empty" role="status">{empty}</p> }.into_any();
     }
-    let window = paginate(entries, root.page.get(), DEFAULT_PAGE_SIZE);
+    let window = paginate(entries, page.get(), DEFAULT_PAGE_SIZE);
     let offset = (window.number - 1) * DEFAULT_PAGE_SIZE;
     let rows = window
         .rows
@@ -751,18 +800,39 @@ fn root_list_view(
         .map(|(index, entry)| {
             let name = entry.display_name().to_owned();
             let entry_type = if entry.is_dir { "目录" } else { "非目录" };
-            let metadata = entry_stat_button(key, offset + index, entry, root, pending);
-            view! { <tr><th scope="row">{name}</th><td>{entry_type}</td><td>{metadata}</td></tr> }
+            let operations = actions.map(|(key, root, pending)| {
+                let metadata = entry_read_button(
+                    key,
+                    offset + index,
+                    entry,
+                    RootOperation::Stat,
+                    root,
+                    pending,
+                );
+                let directory = entry_read_button(
+                    key,
+                    offset + index,
+                    entry,
+                    RootOperation::List,
+                    root,
+                    pending,
+                );
+                view! { <td>{metadata}{directory}</td> }
+            });
+            view! { <tr><th scope="row">{name}</th><td>{entry_type}</td>{operations}</tr> }
         })
         .collect_view();
     view! {
         <div class="table-scroll">
-            <table aria-label="根目录条目">
-                <thead><tr><th scope="col">"名称"</th><th scope="col">"类型"</th><th scope="col">"元数据"</th></tr></thead>
+            <table aria-label=label>
+                <thead><tr>
+                    <th scope="col">"名称"</th><th scope="col">"类型"</th>
+                    {actions.is_some().then(|| view! { <th scope="col">"条目操作"</th> })}
+                </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
-        {mount_pagination("根目录清单分页", window.number, window.count, entries.len(), root.page)}
+        {mount_pagination(pagination_label, window.number, window.count, entries.len(), page)}
     }
     .into_any()
 }
@@ -770,21 +840,25 @@ fn root_list_view(
 fn current_entry(read: &RootRead, key: &str, index: usize, target: &str, is_dir: bool) -> bool {
     read.key == key
         && matches!(read.outcome.as_ref(), Some(Ok(RootResult::Entries(entries)))
-        if entries.get(index).is_some_and(|entry| entry.stat_target() == Some(target) && entry.is_dir == is_dir))
+        if entries.get(index).is_some_and(|entry| entry.read_target() == Some(target) && entry.is_dir == is_dir))
 }
 
-fn entry_stat_button(
+fn entry_read_button(
     key: &str,
     index: usize,
     entry: &MountRootListEntry,
+    operation: RootOperation,
     root: RootPanel,
     pending: Memo<bool>,
 ) -> Option<impl IntoView + use<>> {
-    let target = entry.stat_target()?.to_owned();
+    let target = operation.entry_target(entry)?.to_owned();
     let is_dir = entry.is_dir;
-    let base = local_file_path(key, RootOperation::Stat)?;
+    let base = local_file_path(key, operation)?;
     let key = key.to_owned();
-    let label = format!("查看条目元数据 · {target}");
+    let (text, label) = match operation {
+        RootOperation::Stat => ("查看元数据", format!("查看条目元数据 · {target}")),
+        RootOperation::List => ("读取子目录", format!("读取子目录 · {target}")),
+    };
     Some(view! {
         <button type="button" class="quiet" aria-label=label disabled=move || pending.get()
             on:click=move |_| {
@@ -796,48 +870,68 @@ fn entry_stat_button(
                 let encoded = String::from(web_sys::js_sys::encode_uri_component(&target));
                 let path = format!("{base}?path={encoded}");
                 let target = target.clone();
-                root.entry.set(Some(EntryRead { name: target.clone(), outcome: None }));
+                let selected = match operation {
+                    RootOperation::Stat => root.entry,
+                    RootOperation::List => {
+                        root.child_page.set(1);
+                        root.child
+                    }
+                };
+                selected.set(Some(EntryRead { name: target.clone(), operation, outcome: None }));
                 spawn_local(async move {
-                    let outcome = api::get::<EntryStatResponse>(&path).await
-                        .and_then(|response| response.for_target(&target, is_dir));
-                    let _ = root.entry.try_update(|read| {
+                    let outcome = operation.load_entry(&path, &target, is_dir).await;
+                    let _ = selected.try_update(|read| {
                         if let Some(read) = read {
                             read.outcome = Some(outcome);
                         }
                     });
                 });
-            }>"查看元数据"</button>
+            }>{text}</button>
     })
 }
 
-fn entry_read_view(read: &EntryRead) -> impl IntoView + use<> {
-    let title = format!("条目元数据 · {}", read.name);
+fn entry_read_view(read: &EntryRead, child_page: RwSignal<usize>) -> impl IntoView + use<> {
+    let (heading, title, loading, forbidden) = match read.operation {
+        RootOperation::Stat => (
+            "mount-root-entry-heading",
+            "条目元数据",
+            "正在读取条目元数据…",
+            "无权读取此条目的元数据。",
+        ),
+        RootOperation::List => (
+            "mount-child-directory-heading",
+            "子目录清单",
+            "正在读取子目录…",
+            "无权读取此子目录。",
+        ),
+    };
+    let title = format!("{title} · {}", read.name);
     let details = match read.outcome.as_ref() {
-        None => view! { <p class="configuration-message" role="status">"正在读取条目元数据…"</p> }
-            .into_any(),
+        None => view! { <p class="configuration-message" role="status">{loading}</p> }.into_any(),
         Some(Err(error)) => {
             let message = match error {
-                Error::Http(403) => "无权读取此条目的元数据。",
+                Error::Http(403) => forbidden,
                 Error::Http(404 | 501) => "此条目不存在或无法检查。",
                 _ => notice(error),
             };
             view! { <p class="configuration-message" role="status">{message}</p> }.into_any()
         }
-        Some(Ok(EntryMetadata::Directory)) => view! {
+        Some(Ok(EntryResult::Directory)) => view! {
             <dl class="perf-card-body perf-readings"><div><dt>"类型"</dt><dd>"目录"</dd></div></dl>
         }
         .into_any(),
-        Some(Ok(EntryMetadata::File(bytes))) => view! {
+        Some(Ok(EntryResult::File(bytes))) => view! {
             <dl class="perf-card-body perf-readings">
                 <div><dt>"类型"</dt><dd>"普通文件"</dd></div>
                 <div><dt>"逻辑大小"</dt><dd>{format!("{bytes} 字节")}</dd></div>
             </dl>
         }
         .into_any(),
+        Some(Ok(EntryResult::Entries(entries))) => directory_list_view(entries, child_page, None),
     };
     view! {
-        <section aria-labelledby="mount-root-entry-heading">
-            <h3 id="mount-root-entry-heading">{title}</h3>
+        <section aria-labelledby=heading>
+            <h3 id=heading>{title}</h3>
             {details}
         </section>
     }
@@ -1109,6 +1203,7 @@ mod tests {
     #[test]
     fn mount_root_listing_limits_result_and_page_size() {
         let list = |count| MountRootList {
+            path: None,
             entries: (0..count)
                 .map(|index| MountRootListEntry {
                     name: format!("entry-{index}"),
@@ -1140,7 +1235,7 @@ mod tests {
             is_dir: false,
             path: name.into(),
         };
-        assert_eq!(entry.stat_target(), Some(name));
+        assert_eq!(entry.read_target(), Some(name));
         let root = RootRead {
             key: "Local_A".into(),
             name: "Mount".into(),
@@ -1172,7 +1267,7 @@ mod tests {
                 path: path.into(),
                 is_dir: false,
             };
-            assert!(entry.stat_target().is_none(), "{name:?} {path:?}");
+            assert!(entry.read_target().is_none(), "{name:?} {path:?}");
         }
     }
 
@@ -1187,7 +1282,7 @@ mod tests {
         };
         assert!(matches!(
             response().for_target("report.txt", false),
-            Ok(EntryMetadata::File(12))
+            Ok(EntryResult::File(12))
         ));
         assert!(matches!(
             response().for_target("Report.txt", false),
@@ -1203,6 +1298,45 @@ mod tests {
         .unwrap();
         assert!(matches!(
             different.for_target("report.txt", false),
+            Err(Error::BadResponse)
+        ));
+    }
+
+    #[test]
+    fn child_directory_requires_a_listed_directory_and_matching_response() {
+        let mut listed = MountRootListEntry {
+            name: "档案 + ?".into(),
+            path: "档案 + ?".into(),
+            is_dir: true,
+        };
+        assert_eq!(RootOperation::List.entry_target(&listed), Some("档案 + ?"));
+        listed.is_dir = false;
+        assert!(RootOperation::List.entry_target(&listed).is_none());
+        listed.is_dir = true;
+        listed.path = "nested/档案 + ?".into();
+        assert!(RootOperation::List.entry_target(&listed).is_none());
+
+        let response = || {
+            serde_json::from_str::<MountRootList>(
+                r#"{"path":"档案 + ?","entries":[
+            {"name":"项目","isDir":true,"path":"档案 + ?/项目"}
+        ]}"#,
+            )
+            .unwrap()
+        };
+        let entries = response().for_directory("档案 + ?").unwrap();
+        assert_eq!(entries[0].display_name(), "项目");
+        assert!(entries[0].is_dir);
+        assert!(matches!(
+            response().for_directory("different"),
+            Err(Error::BadResponse)
+        ));
+        assert!(matches!(
+            MountRootList {
+                path: None,
+                entries: Vec::new()
+            }
+            .for_directory("档案 + ?"),
             Err(Error::BadResponse)
         ));
     }
