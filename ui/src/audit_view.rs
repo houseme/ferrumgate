@@ -22,6 +22,15 @@ enum Category {
 }
 
 impl Category {
+    fn query_value(self) -> Option<&'static str> {
+        match self {
+            Self::Login => Some("login"),
+            Self::Change => Some("change"),
+            Self::Access => Some("access"),
+            Self::Unknown => None,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Login => "登录",
@@ -67,28 +76,41 @@ fn display_path(path: &str) -> String {
     }
 }
 
+fn audit_path(category: Option<Category>) -> String {
+    let mut path = format!("api/audit?limit={AUDIT_LIMIT}");
+    if let Some(category) = category.and_then(Category::query_value) {
+        path.push_str("&category=");
+        path.push_str(category);
+    }
+    path
+}
+
 fn notice(error: &Error) -> &'static str {
     match error {
+        Error::Http(400) => "无法应用审计筛选。",
         Error::Http(401) => "会话已失效，请重新登录。",
         Error::Http(403) => "操作审计需要管理员会话。",
+        Error::Http(503) => "审计读取繁忙，请稍后重试。",
         _ => error.notice(),
     }
 }
 
 #[component]
 pub fn AuditView() -> impl IntoView {
-    let records = Action::new_local(|_: &()| async {
-        api::get::<AuditPage>(&format!("api/audit?limit={AUDIT_LIMIT}"))
-            .await
-            .map(|mut page| {
+    let records = Action::new_local(|category: &Option<Category>| {
+        let path = audit_path(*category);
+        async move {
+            api::get::<AuditPage>(&path).await.map(|mut page| {
                 page.entries.truncate(AUDIT_LIMIT);
                 page
             })
+        }
     });
     let query = RwSignal::new(String::new());
     let category = RwSignal::new(None);
+    let applied_category = RwSignal::new(None);
     let page = RwSignal::new(1_usize);
-    records.dispatch(());
+    records.dispatch(None);
 
     view! {
         <section class="overview" aria-labelledby="audit-heading">
@@ -98,7 +120,7 @@ pub fn AuditView() -> impl IntoView {
                     on:click=move |_| {
                         if !records.pending().get_untracked() {
                             page.set(1);
-                            records.dispatch(());
+                            records.dispatch(applied_category.get_untracked());
                         }
                     }>"刷新审计"</button>
             </div>
@@ -112,26 +134,40 @@ pub fn AuditView() -> impl IntoView {
                             page.set(1);
                         }/>
                     <label for="audit-category">"类别"</label>
-                    <select id="audit-category" on:change=move |event| {
-                        category.set(match event_target_value(&event).as_str() {
-                            "login" => Some(Category::Login),
-                            "change" => Some(Category::Change),
-                            "access" => Some(Category::Access),
-                            _ => None,
-                        });
-                        page.set(1);
-                    }>
+                    <select id="audit-category" disabled=move || records.pending().get()
+                        on:change=move |event| {
+                            category.set(match event_target_value(&event).as_str() {
+                                "login" => Some(Category::Login),
+                                "change" => Some(Category::Change),
+                                "access" => Some(Category::Access),
+                                _ => None,
+                            });
+                        }>
                         <option value="">"全部"</option>
                         <option value="login">"登录"</option>
                         <option value="change">"修改"</option>
                         <option value="access">"访问"</option>
                     </select>
+                    <button type="button" class="quiet" disabled=move || records.pending().get()
+                        on:click=move |_| {
+                            if !records.pending().get_untracked() {
+                                let category = category.get_untracked();
+                                applied_category.set(category);
+                                page.set(1);
+                                records.dispatch(category);
+                            }
+                        }>"应用筛选"</button>
                 </div>
-                {move || records.value().with(|result| match result {
-                    None => view! { <p class="list-empty" role="status">"正在读取审计记录…"</p> }.into_any(),
-                    Some(Err(error)) => view! { <p class="list-empty" role="status">{notice(error)}</p> }.into_any(),
-                    Some(Ok(result)) => audit_table(result, &query.get(), category.get(), page).into_any(),
-                })}
+                {move || {
+                    if records.pending().get() {
+                        return view! { <p class="list-empty" role="status">"正在读取审计记录…"</p> }.into_any();
+                    }
+                    records.value().with(|result| match result {
+                        None => view! { <p class="list-empty" role="status">"正在读取审计记录…"</p> }.into_any(),
+                        Some(Err(error)) => view! { <p class="list-empty" role="status">{notice(error)}</p> }.into_any(),
+                        Some(Ok(result)) => audit_table(result, &query.get(), applied_category.get(), page).into_any(),
+                    })
+                }}
             </section>
         </section>
     }
@@ -157,15 +193,19 @@ fn audit_table(
         },
         |_, _| Ordering::Equal,
     );
-    let matching = matching
-        .into_iter()
-        .filter(|entry| category.is_none_or(|filter| filter == entry.category))
-        .collect::<Vec<_>>();
-    let summary = format!(
-        "最近 {} 条记录，共 {} 条",
-        result.entries.len(),
-        result.total
-    );
+    let summary = match category {
+        Some(category) => format!(
+            "最近 {} 条{}记录，共 {} 条",
+            result.entries.len(),
+            category.label(),
+            result.total
+        ),
+        None => format!(
+            "最近 {} 条记录，共 {} 条",
+            result.entries.len(),
+            result.total
+        ),
+    };
     let window = list::paginate(&matching, page.get(), AUDIT_PAGE_SIZE);
     let current = window.number;
     let pages = window.count;
@@ -233,5 +273,21 @@ mod tests {
         let path = display_path(&format!("/api/{}", "页".repeat(300)));
         assert_eq!(path.chars().count(), 257);
         assert!(path.ends_with('…'));
+    }
+
+    #[test]
+    fn audit_query_only_sends_fixed_categories_and_keeps_the_limit() {
+        assert_eq!(audit_path(None), "api/audit?limit=50");
+        assert_eq!(audit_path(Some(Category::Unknown)), audit_path(None));
+        for (category, value) in [
+            (Category::Login, "login"),
+            (Category::Change, "change"),
+            (Category::Access, "access"),
+        ] {
+            assert_eq!(
+                audit_path(Some(category)),
+                format!("api/audit?limit=50&category={value}")
+            );
+        }
     }
 }
