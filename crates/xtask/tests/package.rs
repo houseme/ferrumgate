@@ -1131,13 +1131,16 @@ fn release_docker_image_uses_the_verified_management_ui_artifact() {
     let root = repo_root();
     let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     let (_, image) = workflow.split_once("\n  image:\n").unwrap();
-    let (prepare, build) = image.split_once("      - name: Build and push ").unwrap();
+    let (prepare, build) = image
+        .split_once("        uses: docker/build-push-action@")
+        .unwrap();
     assert!(prepare.contains("needs: admin-ui\n"));
     assert!(prepare.contains("artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}\n"));
     assert!(prepare.contains("path: ${{ runner.temp }}/release-admin-ui\n"));
     assert!(prepare.contains("digest-mismatch: error\n"));
     assert!(build.contains("target: runtime-with-ui\n"));
     assert!(build.contains("release-admin-ui=${{ runner.temp }}/release-admin-ui\n"));
+    assert!(build.contains("push: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}\n"));
 
     let dockerfile = std::fs::read_to_string(root.join("deploy/Dockerfile")).unwrap();
     let (_, runtime) = dockerfile
