@@ -59,6 +59,16 @@ struct Task {
     record_count: usize,
     remark: Option<String>,
     status: Option<TaskRuntime>,
+    interval: Option<u32>,
+    force_interval: Option<u32>,
+    http_timeout: Option<u32>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct TaskTiming {
+    interval: Option<u32>,
+    force_interval: Option<u32>,
+    http_timeout: Option<u32>,
 }
 
 impl Task {
@@ -67,6 +77,14 @@ impl Task {
             &self.key
         } else {
             &self.name
+        }
+    }
+
+    fn timing(&self) -> TaskTiming {
+        TaskTiming {
+            interval: self.interval,
+            force_interval: self.force_interval,
+            http_timeout: self.http_timeout,
         }
     }
 
@@ -352,6 +370,7 @@ struct SelectedTask {
     name: String,
     path: String,
     runtime: Option<TaskRuntime>,
+    timing: TaskTiming,
 }
 
 impl SelectedTask {
@@ -361,6 +380,7 @@ impl SelectedTask {
             name: task.label().to_owned(),
             path,
             runtime: task.status.clone(),
+            timing: task.timing(),
         }
     }
 }
@@ -616,7 +636,10 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                 let snapshot = tasks.with(|result| match result {
                     Load::Pending => status("正在刷新运行状态…"),
                     Load::Failed(_) => status("当前运行状态无法读取。"),
-                    Load::Ready(_) => task_runtime_summary(item.runtime.as_ref()),
+                    Load::Ready(_) => view! {
+                        {task_timing_details(item.timing, "当前生效的时间选项", "—")}
+                        {task_runtime_summary(item.runtime.as_ref())}
+                    }.into_any(),
                 });
                 view! {
                     <section class="module-panel configuration-panel" aria-labelledby="ddns-runtime-heading">
@@ -893,6 +916,7 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
                         <div><dt>"记录数"</dt><dd>{task.record_count}</dd></div>
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
+                    {task_timing_details(task.timing(), "已保存时间选项", "自动")}
                     {administrator.then(|| saved_metadata_editor(task, busy, saving_metadata, result, list, metadata_notice))}
                     <SavedTaskComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                     <SavedRecords task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
@@ -1630,6 +1654,32 @@ fn enabled_badge(enabled: bool) -> impl IntoView {
     }
 }
 
+fn task_timing_details(
+    timing: TaskTiming,
+    heading: &'static str,
+    automatic: &'static str,
+) -> AnyView {
+    if timing == TaskTiming::default() {
+        return ().into_any();
+    }
+    view! {
+        <h3>{heading}</h3>
+        <dl class="metrics">
+            <div><dt>"检查间隔"</dt><dd>{format_timing_value(timing.interval, automatic)}</dd></div>
+            <div><dt>"强制同步间隔"</dt><dd>{format_timing_value(timing.force_interval, "关闭周期性强制同步")}</dd></div>
+            <div><dt>"HTTP 超时"</dt><dd>{format_timing_value(timing.http_timeout, automatic)}</dd></div>
+        </dl>
+    }.into_any()
+}
+
+fn format_timing_value(seconds: Option<u32>, zero: &'static str) -> String {
+    match seconds {
+        Some(0) => zero.to_owned(),
+        Some(seconds) => format!("{seconds} 秒"),
+        None => "—".to_owned(),
+    }
+}
+
 fn task_runtime_summary(runtime: Option<&TaskRuntime>) -> AnyView {
     let Some(runtime) = runtime else {
         return status("尚无此任务的运行状态。");
@@ -1724,11 +1774,51 @@ mod tests {
     use super::{
         Error, GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate,
         RECORD_LIMIT, Record, RecordComparison, RecordInventory, SavedTasksPage, SelectedTask,
-        Task, TaskComparison, filter_records, matching_saved_records, records_path,
-        saved_records_comparison_path, saved_records_path, saved_task_comparison_path,
-        saved_task_path, task_metadata_path, utc_runtime_time,
+        Task, TaskComparison, TaskTiming, filter_records, format_timing_value,
+        matching_saved_records, records_path, saved_records_comparison_path, saved_records_path,
+        saved_task_comparison_path, saved_task_path, task_metadata_path, utc_runtime_time,
     };
     use serde_json::json;
+
+    #[test]
+    fn saved_timing_keeps_automatic_and_disabled_values_distinct_from_active_timing() {
+        let mut response = json!({
+            "key":"edge","name":"Edge","enable":false,"group":"","provider":"cloudflare",
+            "recordCount":0,"interval":0,"forceInterval":0,"httpTimeout":0,
+        });
+        let saved: Task = serde_json::from_value(response.clone()).unwrap();
+        let timing = saved.timing();
+        assert_eq!(format_timing_value(timing.interval, "自动"), "自动");
+        assert_eq!(format_timing_value(timing.http_timeout, "自动"), "自动");
+        assert_eq!(
+            format_timing_value(timing.force_interval, "关闭周期性强制同步"),
+            "关闭周期性强制同步"
+        );
+
+        response["interval"] = json!(300);
+        response["httpTimeout"] = json!(20);
+        let active: Task = serde_json::from_value(response.clone()).unwrap();
+        let selection = SelectedTask::new(&active, records_path(&active.key).unwrap());
+        assert_eq!(
+            format_timing_value(selection.timing.interval, "—"),
+            "300 秒"
+        );
+        assert_eq!(
+            format_timing_value(selection.timing.http_timeout, "—"),
+            "20 秒"
+        );
+        assert_eq!(selection.timing.force_interval, Some(0));
+
+        response["interval"] = json!(60);
+        let updated: Task = serde_json::from_value(response.clone()).unwrap();
+        assert!(SelectedTask::new(&updated, selection.path.clone()) != selection);
+        for key in ["interval", "forceInterval", "httpTimeout"] {
+            response.as_object_mut().unwrap().remove(key);
+        }
+        let legacy: Task = serde_json::from_value(response).unwrap();
+        assert!(legacy.timing() == TaskTiming::default());
+        assert_eq!(format_timing_value(legacy.interval, "自动"), "—");
+    }
 
     #[test]
     fn record_refresh_retains_only_transient_snapshots() {
