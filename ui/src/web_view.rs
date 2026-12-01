@@ -980,18 +980,23 @@ fn proposed_panel_link(
         return Err("名称应为 1 至 64 个字符。");
     }
     if !current.is_some_and(|current| url == current.url) {
-        let absolute_http = url.split_once("://").is_some_and(|(scheme, tail)| {
-            let authority = tail.split('/').next().unwrap_or_default();
-            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-                && !authority.is_empty()
-                && !authority.contains(['@', '%'])
-        });
+        let authority = url
+            .split_once("://")
+            .filter(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+            })
+            .and_then(|(_, tail)| tail.split('/').next());
         if url.len() > 2048
-            || !absolute_http
+            || authority
+                .is_none_or(|authority| authority.is_empty() || authority.contains(['@', '%']))
             || url.contains(['?', '#', '{', '}', '\\'])
             || url.chars().any(|c| c.is_control() || c.is_whitespace())
         {
             return Err("地址应为最多 2048 字节的 HTTP 或 HTTPS 绝对地址，无凭据、查询或片段。");
+        }
+        // The browser normalizes IDNs during URL parsing, but saving uses the original authority.
+        if authority.is_some_and(|authority| !authority.is_ascii()) {
+            return Err("国际化域名请使用 Punycode 编码。");
         }
     }
     if current.is_some_and(|current| name == current.name && url == current.url) {
@@ -1897,6 +1902,22 @@ mod tests {
             "javascript:alert(1)",
         ] {
             assert!(preview("New", unsafe_url).is_err(), "{unsafe_url}");
+        }
+    }
+
+    #[test]
+    fn plain_link_preview_requires_an_ascii_authority_and_preserves_unicode_path() {
+        assert_eq!(
+            proposed_panel_link(None, "Example", "https://例子.invalid/路径").err(),
+            Some("国际化域名请使用 Punycode 编码。")
+        );
+        for url in [
+            "HTTPS://xn--fsqu00a.invalid/路径",
+            "https://example.invalid/路径",
+            "https://[::1]:8443/路径",
+        ] {
+            let link = proposed_panel_link(None, "Example", url).expect("valid authority");
+            assert_eq!(link.url, url);
         }
     }
 
