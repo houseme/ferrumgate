@@ -149,22 +149,17 @@ mod tests {
         }
     }
 
-    fn temp_config() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("fgnet-feed-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
     #[test]
     fn updated_feed_stores_caches_and_reports_counts() {
-        let dir = temp_config();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
         let registry = Registry::new();
         let body = b"1.2.3.4\nbad-line\n".to_vec();
         let fetch = |_url: &str| Ok(body.clone());
         let store = |key: &str, set: Option<Arc<IpSet>>| {
             registry.store(key, set);
         };
-        let outcome = refresh_once(&feed("http://feed.test/list"), &dir, &fetch, &store);
+        let outcome = refresh_once(&feed("http://feed.test/list"), dir, &fetch, &store);
         match outcome {
             RefreshOutcome::Updated { entries, skipped } => {
                 assert_eq!(entries, 1);
@@ -184,7 +179,8 @@ mod tests {
 
     #[test]
     fn failed_download_serves_the_cached_list() {
-        let dir = temp_config();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
         // Seed the cache from a previous successful run.
         std::fs::write(dir.join("iplist-feeds.cache"), b"1.2.3.4\n").expect("cache seed");
         let registry = Registry::new();
@@ -192,7 +188,7 @@ mod tests {
         let store = |key: &str, set: Option<Arc<IpSet>>| {
             registry.store(key, set);
         };
-        let outcome = refresh_once(&feed("http://feed.test/list"), &dir, &fetch, &store);
+        let outcome = refresh_once(&feed("http://feed.test/list"), dir, &fetch, &store);
         assert!(matches!(outcome, RefreshOutcome::Failed { .. }));
         // The cached list landed in the registry despite the failure.
         assert!(
@@ -207,13 +203,14 @@ mod tests {
 
     #[test]
     fn unparseable_body_reads_as_empty_list() {
-        let dir = temp_config();
+        let temp = tempfile::tempdir().expect("temp dir");
+        let dir = temp.path();
         let registry = Registry::new();
         let fetch = |_url: &str| Ok(b"<html>error page</html>".to_vec());
         let store = |key: &str, set: Option<Arc<IpSet>>| {
             registry.store(key, set);
         };
-        let outcome = refresh_once(&feed("http://feed.test/list"), &dir, &fetch, &store);
+        let outcome = refresh_once(&feed("http://feed.test/list"), dir, &fetch, &store);
         assert!(matches!(outcome, RefreshOutcome::Unparseable { .. }));
         // The empty list took over (a whitelist denies the world now).
         let set = registry.get("feeds").expect("empty list stored");
