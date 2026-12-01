@@ -57,6 +57,7 @@ mod ftp;
 mod guard;
 #[cfg(feature = "mod-knock")]
 mod knock;
+mod listener_preflight;
 mod modules;
 #[cfg(feature = "mod-netbird")]
 mod netbird;
@@ -1134,9 +1135,13 @@ impl ManagementService {
             }
             None => router,
         };
-        let portforward_batch_check = (shared_config_dir
-            && module_status.1.contains("portforward"))
-        .then_some(portforward_admin::check_batch_listeners as fg_admin::PortforwardBatchCheck);
+        let listener_batch_checks = fg_admin::ListenerBatchChecks {
+            portforward: (shared_config_dir && module_status.1.contains("portforward")).then_some(
+                portforward_admin::check_batch_listeners as fg_admin::ListenerBatchCheck,
+            ),
+            webservice: (shared_config_dir && module_status.1.contains("webservice"))
+                .then_some(web_admin::check_batch_listeners as fg_admin::ListenerBatchCheck),
+        };
         let admin = fg_admin::SystemRoutes {
             config_dir: directory.clone(),
             modules: module_status,
@@ -1157,7 +1162,7 @@ impl ManagementService {
             signing_key,
             accounts: accounts.clone(),
         }
-        .register_from_start(router, process_start.1, portforward_batch_check)
+        .register_from_start(router, process_start.1, listener_batch_checks)
         .finish();
         // WP-14 management-entry access control: resolve the posture once
         // from the startup settings snapshot and gate the whole router.
