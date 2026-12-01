@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -13,6 +13,11 @@ const DOWNLOAD_PATH: &str = "api/system/diagnostics?preview=0";
 const PREVIEW_FILES: [&str; 3] = ["README.txt", "summary.json", "modules.json"];
 const MAX_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_MODULES: usize = 64;
+const MODULE_FILTERS: [(&str, ModuleStatus); 3] = [
+    ("enabled", ModuleStatus::Enabled),
+    ("disabled", ModuleStatus::Disabled),
+    ("absent", ModuleStatus::Absent),
+];
 
 #[derive(Deserialize)]
 struct DiagnosticsPreview {
@@ -55,7 +60,7 @@ struct PreviewSnapshot {
     file_sizes: [usize; PREVIEW_FILES.len()],
     total_file_bytes: usize,
     summary: DiagnosticSummary,
-    modules: Option<Vec<Module>>,
+    modules: Option<Arc<Vec<Module>>>,
 }
 
 impl DiagnosticsPreview {
@@ -95,7 +100,9 @@ impl DiagnosticsPreview {
         Ok(PreviewSnapshot {
             file_sizes: sizes.map(Option::unwrap_or_default),
             total_file_bytes: total,
-            modules: modules.filter(|modules| valid_modules(modules, &summary.module_counts)),
+            modules: modules
+                .filter(|modules| valid_modules(modules, &summary.module_counts))
+                .map(Arc::new),
             summary,
         })
     }
@@ -220,33 +227,83 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
         <ul aria-labelledby="system-diagnostics-files-heading">{files}</ul>
         <details class="system-details">
             <summary>"本次诊断的模块状态"</summary>
-            {module_details(snapshot.modules.as_deref())}
+            {module_details(snapshot.modules.clone())}
         </details>
     }
 }
 
-fn module_details(modules: Option<&[Module]>) -> impl IntoView + use<> {
+fn module_filter(value: &str) -> Option<ModuleStatus> {
+    MODULE_FILTERS
+        .iter()
+        .find_map(|&(key, status)| (key == value).then_some(status))
+}
+
+fn matching_modules(
+    modules: &[Module],
+    status: Option<ModuleStatus>,
+) -> impl Iterator<Item = &Module> {
+    modules
+        .iter()
+        .filter(move |module| status.is_none_or(|status| module.status == status))
+}
+
+fn module_details(modules: Option<Arc<Vec<Module>>>) -> AnyView {
     match modules {
         None => view! { <p class="help">"本次诊断的模块明细无法校验。"</p> }.into_any(),
-        Some([]) => view! { <p class="help">"本次诊断没有模块条目。"</p> }.into_any(),
+        Some(modules) if modules.is_empty() => {
+            view! { <p class="help">"本次诊断没有模块条目。"</p> }.into_any()
+        }
         Some(modules) => {
-            let rows = modules.iter().map(|module| view! {
+            let filter = RwSignal::new(None::<ModuleStatus>);
+            let options = MODULE_FILTERS
+                .into_iter()
+                .map(|(value, status)| view! { <option value=value>{status.label()}</option> })
+                .collect_view();
+            view! {
+                <div class="list-toolbar">
+                    <label for="system-diagnostics-module-filter">"筛选模块状态"</label>
+                    <select id="system-diagnostics-module-filter"
+                        on:change=move |event| {
+                            let select = event_target::<web_sys::HtmlSelectElement>(&event);
+                            filter.set(module_filter(&select.value()));
+                        }>
+                        <option value="">"全部状态"</option>
+                        {options}
+                    </select>
+                </div>
+                {move || module_table(&modules, filter.get())}
+            }
+            .into_any()
+        }
+    }
+}
+
+fn module_table(modules: &[Module], filter: Option<ModuleStatus>) -> AnyView {
+    let rows = matching_modules(modules, filter)
+        .map(|module| {
+            view! {
                 <tr>
                     <th scope="row"><code>{module.id.clone()}</code></th>
                     <td>{module.group.clone()}</td>
                     <td><span class=module.status.class()>{module.status.label()}</span></td>
                 </tr>
-            }).collect_view();
-            view! {
-                <div class="table-scroll">
-                    <table aria-label="诊断包模块状态">
-                        <thead><tr><th scope="col">"模块"</th><th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
-                        <tbody>{rows}</tbody>
-                    </table>
-                </div>
-            }.into_any()
-        }
+            }
+        })
+        .collect_view();
+    if rows.is_empty() {
+        return view! { <p class="help" role="status">"当前筛选下没有模块。"</p> }.into_any();
     }
+    let count = rows.len();
+    let total = modules.len();
+    view! {
+        <p class="help" role="status">{format!("显示 {count} / {total} 项。")}</p>
+        <div class="table-scroll">
+            <table aria-label="诊断包模块状态">
+                <thead><tr><th scope="col">"模块"</th><th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }.into_any()
 }
 
 #[cfg(test)]
@@ -374,5 +431,27 @@ mod tests {
                 .unwrap();
             assert_eq!(snapshot.modules.is_some(), count == MAX_MODULES);
         }
+    }
+
+    #[test]
+    fn diagnostic_module_filter_uses_known_states_and_preserves_snapshot_order() {
+        let modules: Vec<Module> = serde_json::from_str(
+            r#"[
+                {"id":"webservice","group":"gateway","status":"enabled"},
+                {"id":"frp","group":"tunnel","status":"disabled"},
+                {"id":"logs","group":"system","status":"enabled"}
+            ]"#,
+        )
+        .unwrap();
+        let ids = |filter: &str| {
+            matching_modules(&modules, module_filter(filter))
+                .map(|module| module.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(""), ["webservice", "frp", "logs"]);
+        assert_eq!(ids("enabled"), ["webservice", "logs"]);
+        assert_eq!(ids("disabled"), ["frp"]);
+        assert!(ids("absent").is_empty());
+        assert!(module_filter("unknown").is_none());
     }
 }
