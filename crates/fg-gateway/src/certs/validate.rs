@@ -61,10 +61,7 @@ pub fn normalize_settings(settings: &mut Settings) {
 /// Checks prerequisites for directory-mode issuers without making an order or
 /// reading credentials. A true result means issuance was requested, even though
 /// the directory signer has not yet been connected.
-pub(crate) fn preflight_acme(
-    config: &FileConfig,
-    business_tls_port: Option<u16>,
-) -> anyhow::Result<bool> {
+pub fn preflight_acme(config: &FileConfig, business_tls_port: Option<u16>) -> anyhow::Result<bool> {
     if !config.settings.enable {
         return Ok(false);
     }

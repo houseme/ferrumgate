@@ -2,9 +2,13 @@
 //! `[acme]` into `ssl.json` (spec: docs/plan/WP-39-migrate-toml.md §3.3).
 #![allow(dead_code)]
 
-use super::report::{DroppedField, FieldMap, MigrateReport};
-use fg_gateway::certs::model::{Cert, CertSource};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use super::report::{DefaultChange, DroppedField, FieldMap, MigrateReport, Warning};
+use fg_gateway::certs::model::{Cert, CertSource, Settings};
+use fg_gateway::certs::validate::preflight_acme;
 use fg_gateway::legacy_config::RawConfig;
+use serde_json::{Value, json};
 
 fn map(from: &str, report: &mut MigrateReport, to: &str) {
     report.mapped.push(FieldMap {
@@ -32,31 +36,29 @@ fn file_entry(host: &str, cert_file: &str, key_file: &str) -> Cert {
     }
 }
 
-/// The ACME entry: ssl.json keeps ACME parameters as a JSON map until
-/// WP-32 gives them their typed shape; legacy names map to the upstream
-/// camelCase keys. RawAcme fields are private — serde is the shared view.
-fn acme_entry(config: &RawConfig, report: &mut MigrateReport) -> Result<Cert, String> {
-    let acme = serde_json::to_value(config.acme.as_ref().expect("acme section exists"))
-        .map_err(|_| "acme 段无法读取".to_owned())?;
+fn acme_entry(
+    acme: &Value,
+    settings: &mut Settings,
+    report: &mut MigrateReport,
+) -> Result<Cert, String> {
     let mut params = serde_json::Map::new();
     params.insert("domains".into(), acme["domains"].clone());
     params.insert("email".into(), acme["email"].clone());
-    match acme.get("directory").and_then(|d| d.as_str()) {
+    match acme["directory"].as_str() {
         Some(url) => {
-            params.insert("ca".into(), serde_json::json!("custom"));
-            params.insert("directoryUrl".into(), serde_json::json!(url));
+            params.insert("ca".into(), json!("custom"));
+            params.insert("directoryUrl".into(), json!(url));
         }
         None => {
-            params.insert("ca".into(), serde_json::json!("letsencrypt"));
+            params.insert("ca".into(), json!("letsencrypt-staging"));
         }
     }
-    if let Some(profile) = acme.get("profile").and_then(|p| p.as_str()) {
-        params.insert("profile".into(), serde_json::json!(profile));
+    let profile = acme["profile"].as_str();
+    if let Some(profile) = profile {
+        params.insert("profile".into(), json!(profile));
     }
-    if let Some(eab) = acme.get("eab") {
-        if let Some(kid) = eab.get("key_id").and_then(|k| k.as_str()) {
-            params.insert("eabKid".into(), serde_json::json!(kid));
-        }
+    if acme["eab"].is_object() {
+        params.insert("eabKid".into(), acme["eab"]["key_id"].clone());
         drop_field(
             report,
             "acme.eab.hmac_key_file",
@@ -64,37 +66,126 @@ fn acme_entry(config: &RawConfig, report: &mut MigrateReport) -> Result<Cert, St
             "迁移后把 HMAC 值直接填入 ssl.json 的 eabHmac",
         );
     }
-    if let Some(dns01) = acme.get("dns01") {
-        params.insert("challenge".into(), serde_json::json!("dns"));
-        params.insert("provider".into(), serde_json::json!("cloudflare"));
-        params.insert("credentials".into(), dns01.clone());
-    }
-    if let Some(port) = acme.get("challenge_listen").and_then(|p| p.as_str()) {
-        params.insert("httpPort".into(), serde_json::json!(port));
-    }
-    if let Some(hours) = acme.get("renew_before_hours").and_then(|h| h.as_u64()) {
-        map(
-            "acme.renew_before_hours",
+    if acme["dns01"].is_object() {
+        if !acme["challenge_listen"].is_null() {
+            return Err("acme.challenge_listen 只适用于 HTTP-01".to_owned());
+        }
+        let dns = &acme["dns01"];
+        params.insert("challenge".into(), json!("dns"));
+        params.insert("provider".into(), json!("cloudflare"));
+        if let Some(zone) = dns["zone"].as_str() {
+            params.insert("zone".into(), json!(zone));
+        }
+        params.insert("resolvers".into(), json!([dns["resolver"]]));
+        let timeout = dns["propagation_timeout_secs"].as_u64().unwrap_or(120);
+        if !(1..=240).contains(&timeout) {
+            return Err("acme.dns01.propagation_timeout_secs 必须在 1..=240 范围内".into());
+        }
+        params.insert("propagationTimeout".into(), json!(timeout));
+        if let Some(follow) = dns["follow_cname"].as_bool() {
+            params.insert("disableCname".into(), json!(!follow));
+        }
+        drop_field(
             report,
-            "settings.renewBeforeDays（向上取整到天）",
+            "acme.dns01.token_file",
+            "旧版从文件读取 Cloudflare 令牌；迁移不复制令牌",
+            "目录签发接入后配置提供方凭据",
         );
-        params.insert(
-            "renewBeforeDays".into(),
-            serde_json::json!((hours / 24).max(1)),
+        for (field, path) in [
+            ("zone_id", "acme.dns01.zone_id"),
+            ("api_base", "acme.dns01.api_base"),
+            ("api_ca_file", "acme.dns01.api_ca_file"),
+        ] {
+            if !dns[field].is_null() {
+                drop_field(
+                    report,
+                    path,
+                    "旧版 Cloudflare 客户端专用设置",
+                    "保留旧配置供核对",
+                );
+            }
+        }
+    } else {
+        params.insert("challenge".into(), json!("http"));
+        if let Some(listen) = acme["challenge_listen"].as_str() {
+            let listen = listen
+                .parse::<SocketAddr>()
+                .map_err(|_| "acme.challenge_listen 地址无效".to_owned())?;
+            if listen.port() == 0 {
+                return Err("acme.challenge_listen 的临时端口无法迁移，请指定固定端口".to_owned());
+            }
+            params.insert("httpPort".into(), json!(listen.port()));
+            if listen.ip() != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+                drop_field(
+                    report,
+                    "acme.challenge_listen",
+                    "目录配置只记录 HTTP-01 端口，无法表达旧监听地址",
+                    "目录签发接入后确认挑战监听地址及可达性",
+                );
+            }
+        }
+    }
+    if let Some(hours) = acme["renew_before_hours"].as_u64() {
+        if !(1..=720).contains(&hours) {
+            return Err("acme.renew_before_hours 必须在 1..=720 范围内".to_owned());
+        }
+        let (field, effective_hours) = if profile == Some("shortlived") {
+            settings.short_lived_renew_hours = hours.min(80) as u32;
+            (
+                "settings.shortLivedRenewHours",
+                u64::from(settings.short_lived_renew_hours),
+            )
+        } else {
+            settings.renew_before_days = hours.div_ceil(24) as u32;
+            (
+                "settings.renewBeforeDays",
+                u64::from(settings.renew_before_days) * 24,
+            )
+        };
+        map("acme.renew_before_hours", report, field);
+        if effective_hours != hours {
+            report.defaults_changed.push(DefaultChange {
+                field: "acme.renew_before_hours".into(),
+                old_effective: format!("{hours}h"),
+                new_effective: format!("{effective_hours}h"),
+            });
+        }
+    }
+    if !acme["ca_file"].is_null() {
+        drop_field(
+            report,
+            "acme.ca_file",
+            "目录证书配置暂无自定义 CA 信任文件字段",
+            "保留旧 CA 信任配置",
+        );
+    }
+    if acme["deploy"]
+        .as_array()
+        .is_some_and(|targets| !targets.is_empty())
+    {
+        drop_field(
+            report,
+            "acme.deploy",
+            "目录证书发布尚未接入",
+            "保留旧部署路径及配置",
         );
     }
     drop_field(
         report,
         "acme.accept_terms",
-        "新模型始终接受服务条款",
-        "无需操作",
+        "目录模式当前不运行 ACME 签发",
+        "保留旧服务条款授权记录",
     );
     drop_field(
         report,
         "acme.state_dir",
-        "新模型的 ACME 状态保存在 ssl.json 内",
-        "无需操作；旧状态目录可归档",
+        "不会复制旧 ACME 账户、订单或证书",
+        "保留旧状态目录，切换前通过上传或文件来源配置现有证书",
     );
+    report.warnings.push(Warning {
+        field: "acme".into(),
+        message: "目录配置仅用于保存 ACME 参数和离线预检，旧证书不会随签发设置转换".into(),
+    });
     let mut cert = Cert {
         enable: true,
         source: CertSource::Acme,
@@ -138,15 +229,15 @@ pub fn convert(
         map("certificates[]", report, "ssl.certs[] source=file");
         file.certs.push(file_entry(host, cert_file, key_file));
     }
-    let acme_view = match &config.acme {
-        Some(acme) => serde_json::to_value(acme).ok(),
-        None => None,
-    };
-    if let Some(acme_value) = acme_view {
+    if let Some(acme) = &config.acme {
+        let acme_value = serde_json::to_value(acme).map_err(|_| "acme 段无法读取".to_owned())?;
         map("[acme]", report, "ssl.certs[] source=acme");
-        let entry = acme_entry(config, report)?;
+        let entry = acme_entry(&acme_value, &mut file.settings, report)?;
         file.settings.default_email = acme_value["email"].as_str().unwrap_or_default().to_owned();
         file.certs.push(entry);
+        let tls_port = (config.server.http_enabled && config.server.tls)
+            .then_some(config.server.listen.port());
+        preflight_acme(&file, tls_port).map_err(|error| format!("{error:#}"))?;
     }
     Ok(file)
 }
@@ -177,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn acme_maps_to_custom_directory_and_days() {
+    fn acme_maps_to_custom_directory_and_short_lived_hours() {
         let mut report = MigrateReport::default();
         let file = convert(&config(FIXTURE), &mut report).expect("converts");
         let entry = file
@@ -188,7 +279,8 @@ mod tests {
         assert_eq!(entry.acme["ca"], "custom");
         assert_eq!(entry.acme["directoryUrl"], "https://acme.example/dir");
         assert_eq!(entry.acme["profile"], "shortlived");
-        assert_eq!(entry.acme["renewBeforeDays"], 2); // integer division 50/24 = 2
+        assert_eq!(file.settings.short_lived_renew_hours, 50);
+        assert!(!entry.acme.contains_key("renewBeforeDays"));
         assert!(file.settings.default_email.contains("@"));
         assert!(
             report
@@ -210,6 +302,20 @@ mod tests {
             .expect("acme entry");
         assert_eq!(entry.acme["challenge"], "dns");
         assert_eq!(entry.acme["provider"], "cloudflare");
-        assert!(entry.acme.get("credentials").is_some());
+        assert_eq!(entry.acme["resolvers"], json!(["127.0.0.1:53"]));
+        assert_eq!(entry.acme["propagationTimeout"], 120);
+        assert!(!entry.acme.contains_key("credentials"));
+        assert!(
+            report
+                .dropped
+                .iter()
+                .any(|d| d.field == "acme.dns01.token_file")
+        );
+        assert!(
+            !report
+                .dropped
+                .iter()
+                .any(|d| d.field == "acme.eab.hmac_key_file")
+        );
     }
 }

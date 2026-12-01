@@ -23,6 +23,117 @@ use super::common::*;
 const EAB_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 #[tokio::test]
+async fn migrates_legacy_http01_into_directory_acme_preflight() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let source_path = source.path().join("legacy.toml");
+    let target = source.path().join("config");
+    let report_path = source.path().join("report.json");
+    let live = r#"
+schema_version = 1
+[server]
+listen = "127.0.0.1:18443"
+tls = true
+[acme]
+domains = ["migration.example.test"]
+email = "operator@example.test"
+accept_terms = true
+state_dir = "fixture-private-state"
+challenge_listen = "127.0.0.1:18080"
+renew_before_hours = 50
+"#;
+    let migrate = async || -> Result<std::process::Output> {
+        Ok(timeout(
+            DEADLINE,
+            Command::new(env!("CARGO_BIN_EXE_fgate"))
+                .args(["migrate", "--config"])
+                .arg(&source_path)
+                .arg("--dir")
+                .arg(&target)
+                .arg("--report")
+                .arg(&report_path)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??)
+    };
+
+    for (replacement, reason) in [
+        ("0", "acme.challenge_listen"),
+        ("18443", "httpPort must be separate"),
+    ] {
+        let invalid = live.replace("18080", replacement);
+        std::fs::write(&source_path, &invalid)?;
+        let rejected = migrate().await?;
+        assert!(!rejected.status.success());
+        assert!(!target.exists() && !report_path.exists());
+        let stderr = String::from_utf8(rejected.stderr)?;
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("fixture-private-state"));
+        assert_eq!(std::fs::read_to_string(&source_path)?, invalid);
+    }
+
+    std::fs::write(&source_path, live)?;
+    let migrated = migrate().await?;
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(source_path)?, live);
+    let ssl_bytes = std::fs::read(target.join("ssl.json"))?;
+    let ssl: Value = serde_json::from_slice(&ssl_bytes)?;
+    let config = &ssl["certs"][0]["acme"];
+    assert_eq!(config["challenge"], "http");
+    assert_eq!(config["httpPort"], 18080);
+    assert_eq!(config["ca"], "letsencrypt-staging");
+    assert!(config.get("credentials").is_none() && config.get("provider").is_none());
+    assert_eq!(ssl["settings"]["renewBeforeDays"], 3);
+    let report = std::fs::read_to_string(report_path)?;
+    let warning: Value = serde_json::from_str(&report)?;
+    let renewal_change = warning["defaultsChanged"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["field"] == "acme.renew_before_hours")
+        .context("missing renewal threshold conversion")?;
+    assert_eq!(renewal_change["oldEffective"], "50h");
+    assert_eq!(renewal_change["newEffective"], "72h");
+    assert!(
+        warning["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["field"] == "acme")
+    );
+    for output in [
+        report.as_str(),
+        std::str::from_utf8(&ssl_bytes)?,
+        std::str::from_utf8(&migrated.stdout)?,
+    ] {
+        assert!(!output.contains("fixture-private-state"));
+    }
+
+    let checked = timeout(
+        DEADLINE,
+        Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["check", "--dir"])
+            .arg(target)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&checked.stderr).contains("directory ACME issuance is unavailable")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_http01_preflight_rejects_invalid_prerequisites_without_secrets() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let web = json!({"settings":{"enable":true},"listeners":[{
