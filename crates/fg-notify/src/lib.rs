@@ -776,14 +776,36 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
         DdnsFailed {
             task: &'a str,
             task_key: &'a str,
+            record: Option<&'a str>,
             error: &'a str,
+        },
+        PerfAlert {
+            rule: &'a str,
+            metric: &'a str,
+            op: &'a str,
+            threshold: &'a str,
+            value: &'a str,
+        },
+        PerfRecovered {
+            rule_and_metric: Option<(&'a str, &'a str)>,
+            reason: String,
+        },
+        UpstreamHealth {
+            site: &'a str,
+            available: bool,
         },
     }
 
     let info = event.kind.info();
     let fallback = if matches!(
         event.kind,
-        Kind::BackupDone | Kind::BackupFailed | Kind::DdnsFailed
+        Kind::BackupDone
+            | Kind::BackupFailed
+            | Kind::DdnsFailed
+            | Kind::PerfAlert
+            | Kind::PerfRecovered
+            | Kind::UpstreamDown
+            | Kind::UpstreamUp
     ) && event.message_key == info.description_key
         && template == limits::DEFAULT_TEMPLATE
     {
@@ -802,16 +824,67 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             Kind::BackupFailed => arg("target")
                 .zip(arg("error"))
                 .map(|(target, error)| DefaultFallback::BackupFailed { target, error }),
-            // A round failure has exactly these three arguments. Record
-            // failures also carry a record name and keep the original fallback.
-            Kind::DdnsFailed if event.module == "ddns" && event.args.len() == 3 => arg("task")
-                .zip(arg("taskKey"))
-                .zip(arg("error"))
-                .map(|((task, task_key), error)| DefaultFallback::DdnsFailed {
-                    task,
-                    task_key,
-                    error,
-                }),
+            Kind::DdnsFailed if event.module == "ddns" => {
+                // The producer includes the record name only for record failures.
+                let record = arg("record");
+                arg("task")
+                    .zip(arg("taskKey"))
+                    .zip(arg("error"))
+                    .filter(|_| event.args.len() == 3 + usize::from(record.is_some()))
+                    .map(|((task, task_key), error)| DefaultFallback::DdnsFailed {
+                        task,
+                        task_key,
+                        record,
+                        error,
+                    })
+            }
+            Kind::PerfAlert if event.module == "perf" => {
+                let expected_args = 6 + usize::from(arg("object").is_some());
+                match ["rule", "metric", "op", "threshold", "ruleKey", "value"].map(arg) {
+                    [
+                        Some(rule),
+                        Some(metric),
+                        Some(op),
+                        Some(threshold),
+                        Some(_),
+                        Some(value),
+                    ] if event.args.len() == expected_args => Some(DefaultFallback::PerfAlert {
+                        rule,
+                        metric,
+                        op,
+                        threshold,
+                        value,
+                    }),
+                    _ => None,
+                }
+            }
+            Kind::PerfRecovered if event.module == "perf" => {
+                let metric = arg("metric");
+                let expected_args =
+                    3 + usize::from(metric.is_some()) + usize::from(arg("object").is_some());
+                match ["rule", "ruleKey", "reason"].map(arg) {
+                    [Some(rule), Some(_), Some(reason)] if event.args.len() == expected_args => {
+                        perf_recovery_reason(lang, reason).map(|reason| {
+                            DefaultFallback::PerfRecovered {
+                                // Without metadata the producer uses the internal key as `rule`.
+                                rule_and_metric: metric.map(|metric| (rule, metric)),
+                                reason,
+                            }
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            Kind::UpstreamDown | Kind::UpstreamUp
+                if event.module == "webservice" && event.args.len() == 2 =>
+            {
+                arg("site")
+                    .zip(arg("upstream"))
+                    .map(|(site, _)| DefaultFallback::UpstreamHealth {
+                        site,
+                        available: event.kind == Kind::UpstreamUp,
+                    })
+            }
             _ => None,
         }
     } else {
@@ -822,7 +895,19 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
         title = match &fallback {
             Some(DefaultFallback::BackupDone { .. }) => fg_i18n::tr!(lang, "配置备份完成"),
             Some(DefaultFallback::BackupFailed { .. }) => fg_i18n::tr!(lang, "配置备份失败"),
+            Some(DefaultFallback::DdnsFailed {
+                record: Some(_), ..
+            }) => fg_i18n::tr!(lang, "DDNS 记录同步失败"),
             Some(DefaultFallback::DdnsFailed { .. }) => fg_i18n::tr!(lang, "DDNS 同步失败"),
+            Some(DefaultFallback::PerfAlert { .. }) => fg_i18n::tr!(lang, "性能告警"),
+            Some(DefaultFallback::PerfRecovered { .. }) => fg_i18n::tr!(lang, "性能告警已结束"),
+            Some(DefaultFallback::UpstreamHealth { available, .. }) => {
+                if *available {
+                    fg_i18n::tr!(lang, "站点上游恢复可用")
+                } else {
+                    fg_i18n::tr!(lang, "站点上游健康检查失败")
+                }
+            }
             None => info.name.to_owned(),
         };
     }
@@ -847,6 +932,20 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             Some(DefaultFallback::DdnsFailed {
                 task,
                 task_key,
+                record: Some(record),
+                error,
+            }) => fg_i18n::tr!(
+                lang,
+                "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}",
+                task = task,
+                taskKey = task_key,
+                record = record,
+                error = error,
+            ),
+            Some(DefaultFallback::DdnsFailed {
+                task,
+                task_key,
+                record: None,
                 error,
             }) => fg_i18n::tr!(
                 lang,
@@ -855,6 +954,46 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                 taskKey = task_key,
                 error = error,
             ),
+            Some(DefaultFallback::PerfAlert {
+                rule,
+                metric,
+                op,
+                threshold,
+                value,
+            }) => fg_i18n::tr!(
+                lang,
+                "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。",
+                rule = rule,
+                metric = metric,
+                op = op,
+                threshold = threshold,
+                value = value,
+            ),
+            Some(DefaultFallback::PerfRecovered {
+                rule_and_metric: Some((rule, metric)),
+                reason,
+            }) => fg_i18n::tr!(
+                lang,
+                "性能规则 {rule} 的告警已结束，指标为 {metric}。原因是{reason}。",
+                rule = rule,
+                metric = metric,
+                reason = reason,
+            ),
+            Some(DefaultFallback::PerfRecovered {
+                rule_and_metric: None,
+                reason,
+            }) => fg_i18n::tr!(lang, "性能告警已结束。原因是{reason}。", reason = reason),
+            Some(DefaultFallback::UpstreamHealth { site, available }) => {
+                if available {
+                    fg_i18n::tr!(lang, "站点 {site} 的一个上游节点已恢复可用。", site = site,)
+                } else {
+                    fg_i18n::tr!(
+                        lang,
+                        "站点 {site} 的一个上游节点未通过健康检查。",
+                        site = site,
+                    )
+                }
+            }
             None if event.args.is_empty() => info.name.to_owned(),
             None => event
                 .args
@@ -881,6 +1020,17 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
         server: settings.server_name.clone(),
         vars,
     }
+}
+
+fn perf_recovery_reason(lang: &str, reason: &str) -> Option<String> {
+    Some(match reason {
+        "conditionCleared" => fg_i18n::tr!(lang, "触发条件已解除"),
+        "insufficientRequests" => fg_i18n::tr!(lang, "请求量不足"),
+        "ruleEdited" => fg_i18n::tr!(lang, "规则已修改"),
+        "ruleDisabled" => fg_i18n::tr!(lang, "规则已停用"),
+        "ruleDeleted" => fg_i18n::tr!(lang, "规则已删除"),
+        _ => return None,
+    })
 }
 
 /// A queued message renders with the stored title/body as-is.
@@ -1292,7 +1442,7 @@ mod tests {
     }
 
     #[test]
-    fn ddns_failure_localizes_only_the_complete_round_event() {
+    fn ddns_round_failure_localizes_only_the_complete_default_event() {
         let settings = Settings::default();
         let mut event = Event::new(Kind::DdnsFailed, "ddns");
         event.args = vec![
@@ -1334,21 +1484,290 @@ mod tests {
         assert_eq!(overridden.body, "Custom failure for Fixture DDNS");
 
         event.message_key = Kind::DdnsFailed.info().description_key;
-        event
-            .args
-            .insert(2, ("record", "fixture.example.test".into()));
-        event.args[3].1 = "RateLimited".into();
-        let record = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
-        assert_eq!(record.title, "ddns.failed");
-        assert_eq!(
-            record.body,
-            "task=Fixture DDNS、taskKey=fixture-key、record=fixture.example.test、error=RateLimited"
-        );
-
         event.args.truncate(2);
         let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
         assert_eq!(incomplete.title, "ddns.failed");
         assert_eq!(incomplete.body, "task=Fixture DDNS、taskKey=fixture-key");
+    }
+
+    #[test]
+    fn ddns_record_failure_localizes_only_the_complete_default_event() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::DdnsFailed, "ddns");
+        event.args = vec![
+            ("task", "Fixture DDNS".into()),
+            ("taskKey", "fixture-key".into()),
+            ("record", "fixture.example.test".into()),
+            ("error", "RateLimited".into()),
+        ];
+        event.fields.push(("value", "private-marker".into()));
+        let source = build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+        assert_eq!(source.title, "DDNS 记录同步失败");
+        assert_eq!(
+            source.body,
+            "DDNS 任务 Fixture DDNS（fixture-key）的记录 fixture.example.test 同步失败。RateLimited"
+        );
+        let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        if fg_i18n::BUILT.contains(&"en") {
+            assert_eq!(english.title, "DDNS record synchronization failed");
+            assert_eq!(
+                english.body,
+                "DDNS task Fixture DDNS (fixture-key) failed to synchronize record fixture.example.test. RateLimited"
+            );
+        } else {
+            assert_eq!(english.title, source.title);
+            assert_eq!(english.body, source.body);
+        }
+        assert!(!english.body.contains("private-marker"));
+
+        let template = "Own message {message}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "ddns.failed");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message task=Fixture DDNS、taskKey=fixture-key、record=fixture.example.test、error=RateLimited"
+        );
+
+        event.message_key = "Custom failure for {record}";
+        let overridden = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(overridden.title, "ddns.failed");
+        assert_eq!(overridden.body, "Custom failure for fixture.example.test");
+
+        event.message_key = Kind::DdnsFailed.info().description_key;
+        event.args[2].1.clear();
+        let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(incomplete.title, "ddns.failed");
+        assert_eq!(
+            incomplete.body,
+            "task=Fixture DDNS、taskKey=fixture-key、record=、error=RateLimited"
+        );
+    }
+
+    #[test]
+    fn perf_alert_localizes_only_the_complete_default_event() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::PerfAlert, "perf");
+        event.args = vec![
+            ("rule", "CPU limit".into()),
+            ("metric", "hostCpu".into()),
+            ("op", ">".into()),
+            ("threshold", "80".into()),
+            ("ruleKey", "internal-rule-key".into()),
+            ("value", "91".into()),
+        ];
+        event.fields.push(("context", "private-field".into()));
+        let source = build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+        assert_eq!(source.title, "性能告警");
+        assert_eq!(
+            source.body,
+            "性能规则 CPU limit 已触发。条件为 hostCpu > 80，当前值为 91。"
+        );
+
+        event.args[0].1 = "Site traffic".into();
+        event.args[1].1 = "siteQps".into();
+        event.args.push(("object", "internal-object".into()));
+        let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        if fg_i18n::BUILT.contains(&"en") {
+            assert_eq!(english.title, "Performance alert");
+            assert_eq!(
+                english.body,
+                "Performance rule Site traffic triggered. Condition: siteQps > 80. Current value: 91."
+            );
+        } else {
+            assert_eq!(english.title, source.title);
+            assert_eq!(
+                english.body,
+                "性能规则 Site traffic 已触发。条件为 siteQps > 80，当前值为 91。"
+            );
+        }
+        for internal in ["internal-rule-key", "internal-object", "private-field"] {
+            assert!(!english.body.contains(internal));
+        }
+
+        let template = "Own message {ruleKey} {object}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "perf.alert");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message internal-rule-key internal-object"
+        );
+
+        event.message_key = "Rule {rule} triggered";
+        let overridden = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(overridden.title, "perf.alert");
+        assert_eq!(overridden.body, "Rule Site traffic triggered");
+
+        event.message_key = Kind::PerfAlert.info().description_key;
+        event.args[6].0 = "threshold";
+        let duplicate = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(duplicate.title, "perf.alert");
+
+        event
+            .args
+            .retain(|(name, _)| matches!(*name, "rule" | "ruleKey" | "value"));
+        let legacy = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(legacy.title, "perf.alert");
+        assert_eq!(
+            legacy.body,
+            "rule=Site traffic、ruleKey=internal-rule-key、value=91"
+        );
+    }
+
+    #[test]
+    fn perf_recovery_localizes_each_production_reason_without_identifiers() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::PerfRecovered, "perf");
+        event.args = vec![
+            ("rule", "Site traffic".into()),
+            ("ruleKey", "private-rule-key".into()),
+            ("reason", String::new()),
+            ("metric", "siteQps".into()),
+            ("object", "private-object".into()),
+        ];
+        event.fields.push(("context", "private-field".into()));
+        for (reason, expected) in [
+            ("conditionCleared", "触发条件已解除"),
+            ("insufficientRequests", "请求量不足"),
+            ("ruleEdited", "规则已修改"),
+            ("ruleDisabled", "规则已停用"),
+            ("ruleDeleted", "规则已删除"),
+        ] {
+            event.args[2].1 = reason.into();
+            let source =
+                build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+            assert_eq!(source.title, "性能告警已结束");
+            assert_eq!(
+                source.body,
+                format!("性能规则 Site traffic 的告警已结束，指标为 siteQps。原因是{expected}。")
+            );
+        }
+
+        let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        if fg_i18n::BUILT.contains(&"en") {
+            assert_eq!(english.title, "Performance alert ended");
+            assert_eq!(
+                english.body,
+                "The alert for performance rule Site traffic monitoring siteQps ended because the rule was deleted."
+            );
+        }
+
+        event.args[0].1 = "private-rule-key".into();
+        event.args.remove(3);
+        let plain = build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+        assert_eq!(plain.title, "性能告警已结束");
+        assert_eq!(plain.body, "性能告警已结束。原因是规则已删除。");
+    }
+
+    #[test]
+    fn perf_recovery_preserves_custom_and_unknown_event_templates() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::PerfRecovered, "perf");
+        event.args = vec![
+            ("rule", "CPU limit".into()),
+            ("ruleKey", "private-rule-key".into()),
+            ("reason", "ruleDisabled".into()),
+            ("metric", "hostCpu".into()),
+        ];
+        let template = "Own message {ruleKey} {reason}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "perf.recovered");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message private-rule-key ruleDisabled"
+        );
+
+        event.message_key = "Recovery for {rule}";
+        let overridden = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(overridden.title, "perf.recovered");
+        assert_eq!(overridden.body, "Recovery for CPU limit");
+
+        event.message_key = Kind::PerfRecovered.info().description_key;
+        event.args[2].1 = "legacyReason".into();
+        let legacy = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(legacy.title, "perf.recovered");
+        assert!(legacy.body.contains("reason=legacyReason"));
+
+        event.args[2].1 = "ruleDisabled".into();
+        event.args.push(("reason", "ruleDeleted".into()));
+        let duplicate = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(duplicate.title, "perf.recovered");
+    }
+
+    #[test]
+    fn upstream_health_transitions_localize_without_backend_addresses() {
+        let settings = Settings::default();
+        for (kind, source_title, source_body, english_title, english_body) in [
+            (
+                Kind::UpstreamDown,
+                "站点上游健康检查失败",
+                "站点 app.test 的一个上游节点未通过健康检查。",
+                "Site upstream health check failed",
+                "An upstream for app.test failed its health check.",
+            ),
+            (
+                Kind::UpstreamUp,
+                "站点上游恢复可用",
+                "站点 app.test 的一个上游节点已恢复可用。",
+                "Site upstream available again",
+                "An upstream for app.test is available again.",
+            ),
+        ] {
+            let mut event = Event::new(kind, "webservice");
+            event.args = vec![
+                ("upstream", "private-backend.test:8443".into()),
+                ("site", "app.test".into()),
+            ];
+            event.fields.push(("extra", "private-field".into()));
+            let source =
+                build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+            assert_eq!(source.title, source_title);
+            assert_eq!(source.body, source_body);
+            let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+            if fg_i18n::BUILT.contains(&"en") {
+                assert_eq!(english.title, english_title);
+                assert_eq!(english.body, english_body);
+            } else {
+                assert_eq!(english.title, source.title);
+                assert_eq!(english.body, source.body);
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_health_preserves_custom_and_unrecognized_events() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::UpstreamDown, "webservice");
+        event.args = vec![
+            ("site", "app.test".into()),
+            ("upstream", "private-backend.test:8443".into()),
+        ];
+        let template = "Own message {site} {upstream}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "upstream.down");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message app.test private-backend.test:8443"
+        );
+
+        event.message_key = "Custom health for {site}";
+        let overridden = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(overridden.title, "upstream.down");
+        assert_eq!(overridden.body, "Custom health for app.test");
+
+        event.message_key = Kind::UpstreamDown.info().description_key;
+        event.module = "other";
+        let other = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(other.title, "upstream.down");
+
+        event.module = "webservice";
+        event.args[1].0 = "site";
+        let duplicate = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(duplicate.title, "upstream.down");
+
+        event.args[1].0 = "upstream";
+        event.args[0].1.clear();
+        let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(incomplete.title, "upstream.down");
     }
 
     #[test]

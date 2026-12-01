@@ -167,6 +167,9 @@ jobs:
           esac
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           cargo run --locked -p xtask -- package targets
+      - name: Verify release signing with temporary fixture keys
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.validate_only }}
+        run: cargo test --locked --offline -p xtask --test sign
       - name: Build Linux, Windows and FreeBSD binaries
         run: |
           cargo run --locked -p xtask -- package build \

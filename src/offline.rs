@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use fg_config::{
-    ConfigStore,
+    ConfigStore, DEFAULT_HISTORY_KEEP,
     confirm::GuardedRollbackPhase,
     rollback::{self, RollbackRequest},
 };
@@ -23,6 +23,7 @@ const REQUEST_FILE: &str = "rollback-request.state";
 pub struct RollbackOptions {
     pub config_dir: PathBuf,
     pub list: bool,
+    pub list_config: Option<String>,
     pub pending: bool,
     pub restart: bool,
     pub last: bool,
@@ -36,6 +37,7 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
     let RollbackOptions {
         config_dir,
         list,
+        list_config,
         pending,
         restart,
         last,
@@ -44,6 +46,22 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
         yes,
     } = options;
     ensure_config_directory(&config_dir)?;
+    if let Some(name) = list_config {
+        let (versions, truncated) = ConfigStore::recent_history_versions_at(&config_dir, &name)?;
+        if versions.is_empty() {
+            println!("配置 {name} 没有可回滚的配置历史");
+        } else {
+            println!("配置 {name}");
+            println!("{:<28} 字节", "版本");
+            for version in versions {
+                println!("{:<28} {}", version.id, version.size);
+            }
+            if truncated {
+                println!("仅显示最近 {DEFAULT_HISTORY_KEEP} 条，另有更早版本。");
+            }
+        }
+        return Ok(0);
+    }
     let store = ConfigStore::open(&config_dir)?;
     if list {
         list_candidates(&candidates(&store)?);

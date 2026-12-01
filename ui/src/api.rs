@@ -42,7 +42,7 @@ impl Role {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub version: String,
-    #[serde(default, deserialize_with = "read_started_at")]
+    #[serde(default, deserialize_with = "read_utc_timestamp")]
     pub started_at: Option<String>,
     pub uptime_seconds: u64,
     pub proc_rss_bytes: Option<u64>,
@@ -52,14 +52,16 @@ pub struct Status {
     pub modules: Vec<Module>,
 }
 
-fn read_started_at<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+pub(crate) fn read_utc_timestamp<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
     match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::String(value) => Ok(utc_started_at(&value).is_some().then_some(value)),
+        serde_json::Value::String(value) => Ok(utc_timestamp(&value).is_some().then_some(value)),
         _ => Ok(None),
     }
 }
 
-fn utc_started_at(value: &str) -> Option<&str> {
+fn utc_timestamp(value: &str) -> Option<&str> {
     if !(20..=35).contains(&value.len()) {
         return None;
     }

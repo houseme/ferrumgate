@@ -7,6 +7,8 @@ use axum::{
     Json,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
 };
+#[cfg(unix)]
+use fg_admin::RouteModels;
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_backup::{ManagerError, Module, model::LocalSettingsUpdate};
 use fg_config::ConfigStore;
@@ -47,6 +49,14 @@ struct UploadPreflightQuery {
     compare: bool,
 }
 
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+struct RetentionPreviewQuery {
+    /// Include metadata and the policy limits exceeded by each selected archive.
+    #[serde(default)]
+    details: bool,
+}
+
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
     settings: &SettingsState,
@@ -84,16 +94,21 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                         .map_err(api_error)
                 },
             )
-            .route(
+            .modeled_route(
                 Method::GET,
                 RETENTION_PATH,
                 "Preview local backup retention",
-                move || async move {
-                    preview
-                        .local_retention_preview()
-                        .await
-                        .map(Json)
-                        .map_err(retention_error)
+                RouteModels::default().query::<RetentionPreviewQuery>(),
+                move |query: Result<Query<RetentionPreviewQuery>, QueryRejection>| async move {
+                    let Query(query) = query.map_err(|_| {
+                        ApiError::new(StatusCode::BAD_REQUEST, "invalid retention preview query")
+                    })?;
+                    let result = if query.details {
+                        preview.detailed_local_retention_preview().await
+                    } else {
+                        preview.local_retention_preview().await
+                    };
+                    result.map(Json).map_err(retention_error)
                 },
             )
             .upload_route(

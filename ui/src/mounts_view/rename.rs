@@ -3,9 +3,9 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{
-    DirectoryCreation, EntryRead, EntryResult, MAX_BASENAME_BYTES, RootOperation, RootPanel,
-    RootRead, api, api::Error, begin_root_read, current_entry, load_root, local_file_path,
-    valid_entry_segment, valid_mount_key,
+    DirectoryCreation, EntryRead, EntryResult, FileMetadata, MAX_BASENAME_BYTES, RootOperation,
+    RootPanel, RootRead, api, api::Error, begin_root_read, current_entry, load_root,
+    local_file_path, valid_entry_segment, valid_mount_key,
 };
 
 pub(super) enum State {
@@ -40,7 +40,13 @@ struct Source {
     key: String,
     index: usize,
     name: String,
-    is_dir: bool,
+    kind: SourceKind,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SourceKind {
+    Directory,
+    File(FileMetadata),
 }
 
 impl Source {
@@ -52,7 +58,7 @@ impl Source {
             key: read.key.clone(),
             index: read.index,
             name: read.name.clone(),
-            is_dir: verified_kind(read)?,
+            kind: verified_kind(read)?,
         })
     }
 
@@ -60,23 +66,50 @@ impl Source {
         read.key == self.key
             && read.index == self.index
             && read.name == self.name
-            && verified_kind(read) == Some(self.is_dir)
+            && verified_kind(read).as_ref() == Some(&self.kind)
     }
 
     fn in_current_rows(&self, root: &RootRead, rows: &[usize]) -> bool {
         root.can_rename(&self.key)
             && rows.contains(&self.index)
-            && current_entry(root, &self.key, self.index, &self.name, self.is_dir)
+            && current_entry(
+                root,
+                &self.key,
+                self.index,
+                &self.name,
+                matches!(self.kind, SourceKind::Directory),
+            )
+    }
+
+    async fn recheck_file(&self) -> bool {
+        let Some(base) = local_file_path(&self.key, RootOperation::Stat) else {
+            return false;
+        };
+        let encoded = String::from(web_sys::js_sys::encode_uri_component(&self.name));
+        let path = format!("{base}?path={encoded}");
+        let result = RootOperation::Stat
+            .load_entry(&path, &self.name, &self.name, false)
+            .await;
+        self.matches_file(result)
+    }
+
+    fn matches_file(&self, result: Result<EntryResult, Error>) -> bool {
+        match (&self.kind, result) {
+            (SourceKind::File(previous), Ok(EntryResult::File(current))) => *previous == current,
+            _ => false,
+        }
     }
 }
 
-fn verified_kind(read: &EntryRead) -> Option<bool> {
+fn verified_kind(read: &EntryRead) -> Option<SourceKind> {
     if read.parent.is_some() || !matches!(read.operation, RootOperation::Stat) {
         return None;
     }
     match read.outcome.as_ref()? {
-        Ok(EntryResult::Directory) => Some(true),
-        Ok(EntryResult::File(_)) => Some(false),
+        Ok(EntryResult::Directory) => Some(SourceKind::Directory),
+        Ok(EntryResult::File(file)) if file.writable_modified.is_some() => {
+            Some(SourceKind::File(file.clone()))
+        }
         _ => None,
     }
 }
@@ -186,6 +219,23 @@ fn confirm(proposal: Proposal, root: RootPanel, pending: Memo<bool>) {
         root.rename.set(State::Pending);
     });
     spawn_local(async move {
+        if matches!(proposal.source.kind, SourceKind::File(_)) {
+            let verified = proposal.source.recheck_file().await;
+            if root.rename.try_with_untracked(State::pending) != Some(true) {
+                return;
+            }
+            if !verified || proposal.validate(root).is_err() {
+                batch(|| {
+                    root.entry.set(None);
+                    root.child.set(None);
+                    root.child_entry.set(None);
+                    root.rename.set(State::NeedsRefresh(
+                        "源文件已变化或无法核对。请重新读取根目录清单。",
+                    ));
+                });
+                return;
+            }
+        }
         let result = api::post::<RenameResponse>(
             &path,
             &RenameRequest {
@@ -287,7 +337,7 @@ pub(super) fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mounts_view::MountRootList;
+    use crate::mounts_view::{EntryStatResponse, MountRootList};
 
     fn listed(writable: bool, payload: &str) -> RootRead {
         let mut root = RootRead::start(None, "local", "Mount", RootOperation::List);
@@ -301,8 +351,22 @@ mod tests {
 
     fn stat() -> EntryRead {
         let mut read = EntryRead::start(None, "local", 0, "报告.txt", None, RootOperation::Stat);
-        read.finish(Ok(EntryResult::File(5)));
+        read.finish(file_stat(false, 5, SOME_MODIFIED));
         read
+    }
+
+    const SOME_MODIFIED: &str = "2026-12-01T10:09:08.123456789Z";
+
+    fn file_stat(read_only: bool, size: u64, modified: &str) -> Result<EntryResult, Error> {
+        serde_json::from_value::<EntryStatResponse>(serde_json::json!({
+            "readOnly": read_only,
+            "entry": {
+                "name": "报告.txt", "path": "报告.txt", "isDir": false,
+                "size": size, "modified": modified,
+            }
+        }))
+        .unwrap()
+        .for_target("报告.txt", "报告.txt", false)
     }
 
     const READY: &str = r#"{"path":"","readOnly":false,"renameAvailable":true,"entries":[
@@ -390,5 +454,29 @@ mod tests {
         ] {
             assert!(failure(error).needs_refresh());
         }
+    }
+
+    #[test]
+    fn file_rename_rechecks_the_observed_size_mtime_and_write_policy() {
+        let mut entry = stat();
+        let source = Source::for_entry(&entry).unwrap();
+        assert!(source.matches_file(file_stat(false, 5, SOME_MODIFIED)));
+        for changed in [
+            file_stat(false, 6, SOME_MODIFIED),
+            file_stat(false, 5, "2026-12-01T10:09:08.123456788Z"),
+            file_stat(true, 5, SOME_MODIFIED),
+            file_stat(false, 5, ""),
+            Ok(EntryResult::Directory),
+            Err(Error::Http(404)),
+        ] {
+            assert!(!source.matches_file(changed));
+        }
+        entry.finish(file_stat(true, 5, SOME_MODIFIED));
+        assert!(Source::for_entry(&entry).is_none());
+        entry.finish(Ok(EntryResult::Directory));
+        assert!(matches!(
+            Source::for_entry(&entry).unwrap().kind,
+            SourceKind::Directory
+        ));
     }
 }

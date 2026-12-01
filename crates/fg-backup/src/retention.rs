@@ -70,7 +70,7 @@ pub fn select_to_prune(
         candidates.iter().map(|candidate| (candidate, ())),
         policy,
         now,
-        |()| {},
+        |_, (), _, _| {},
     )
 }
 
@@ -79,7 +79,7 @@ pub(crate) fn select_prune_entries<'a, T>(
     candidates: impl Iterator<Item = (&'a RetentionCandidate, T)>,
     policy: RetentionPolicy,
     now: OffsetDateTime,
-    mut observe: impl FnMut(T),
+    mut observe: impl FnMut(&RetentionCandidate, T, bool, bool),
 ) -> Vec<String> {
     let mut own: Vec<_> = candidates
         .filter(|(candidate, _)| archive::is_own_backup_name(&candidate.name))
@@ -106,7 +106,7 @@ pub(crate) fn select_prune_entries<'a, T>(
         let over_count = policy.keep_count > 0 && idx >= policy.keep_count as usize;
         let over_age = cutoff.is_some_and(|c| candidate.created_at < c);
         if (over_count || over_age) && seen.insert(candidate.name.as_str()) {
-            observe(metadata);
+            observe(candidate, metadata, over_count, over_age);
             to_prune.push(candidate.name.clone());
         }
     }
@@ -188,6 +188,48 @@ mod tests {
                 "ferrumgate-backup-20261126-030000.zip",
             ]
         );
+    }
+
+    #[test]
+    fn retention_observer_reports_each_exceeded_limit_and_the_strict_age_cutoff() {
+        let now = utc(2026, Month::November, 29, 12);
+        let fixtures: Vec<_> = [10, 20, 22, 27, 29]
+            .into_iter()
+            .map(|day| {
+                let created_at = utc(2026, Month::November, day, 12);
+                RetentionCandidate {
+                    name: archive::format_backup_filename(created_at, false),
+                    created_at,
+                }
+            })
+            .collect();
+        for (keep_count, expected) in [
+            (2, &[(4, true, false), (3, true, true), (2, true, true)][..]),
+            (4, &[(3, false, true), (2, true, true)][..]),
+        ] {
+            let mut observed = Vec::new();
+            let names = select_prune_entries(
+                fixtures
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| (entry, index + 2)),
+                RetentionPolicy {
+                    keep_count,
+                    keep_days: 7,
+                },
+                now,
+                |_, metadata, over_count, over_age| observed.push((metadata, over_count, over_age)),
+            );
+            assert_eq!(observed, expected);
+            assert_eq!(
+                names,
+                expected
+                    .iter()
+                    .rev()
+                    .map(|(metadata, _, _)| fixtures[metadata - 2].name.clone())
+                    .collect::<Vec<_>>(),
+            );
+        }
     }
 
     #[test]

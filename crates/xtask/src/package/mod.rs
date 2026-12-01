@@ -29,7 +29,7 @@ use crate::package::build::{BuildSpec, build_binary, choose_driver, detect_host_
 use crate::package::docker::{
     DockerBuildArgs, DockerBuildSpec, docker_buildx_args, run_docker_buildx,
 };
-use crate::package::fpk::{FpkPlatform, build_fpk, fpk_filename, stage_fpk_project};
+use crate::package::fpk::{APP_NAME, FpkPlatform, build_fpk, fpk_filename, stage_fpk_project};
 use crate::package::luci::stage_luci_tree;
 use crate::package::openwrt::{build_openwrt_packages, find_openwrt_arch, stage_openwrt_tree};
 use crate::package::tar::{ArchiveOptions, build_tar_gz};
@@ -236,6 +236,7 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
     let mut target_id: Option<String> = None;
     let mut out_dir = root.join("dist");
     let mut fnpack_bin: Option<PathBuf> = None;
+    let mut admin_ui_dir: Option<PathBuf> = None;
     let mut stage_only = false;
 
     let mut i = 0;
@@ -255,6 +256,7 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
                     "--target" => target_id = Some(value.clone()),
                     "--out" => out_dir = PathBuf::from(value),
                     "--fnpack" => fnpack_bin = Some(PathBuf::from(value)),
+                    "--admin-ui-dir" => admin_ui_dir = Some(PathBuf::from(value)),
                     other => bail!("package fpk: unknown flag `{other}`"),
                 }
                 i += 2;
@@ -266,7 +268,20 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
     let version = version.context("package fpk: --version is required")?;
     let target_id = target_id.context("package fpk: --target is required")?;
     let platform = FpkPlatform::from_target_id(&target_id)?;
-    let stage_dir = out_dir.join(format!("stage-{}", platform.target_id()));
+    let workspace = if stage_only {
+        None
+    } else {
+        std::fs::create_dir_all(&out_dir)?;
+        Some(
+            tempfile::Builder::new()
+                .prefix(".fnpack-")
+                .tempdir_in(&out_dir)?,
+        )
+    };
+    let stage_dir = workspace.as_ref().map_or_else(
+        || out_dir.join(format!("stage-{}", platform.target_id())),
+        |dir| dir.path().join(APP_NAME),
+    );
     let template = root.join("deploy/fnos");
     stage_fpk_project(
         template.is_dir().then_some(template.as_path()),
@@ -274,6 +289,7 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
         &version,
         platform,
         &stage_dir,
+        admin_ui_dir.as_deref(),
     )?;
 
     if stage_only {
@@ -437,6 +453,7 @@ fn print_help() {
     println!("  tar [flags]               create deterministic .tar.gz release archive");
     println!("    --admin-ui-dir <path>   add a published xtask ui-build bundle to a Unix tar");
     println!("  fpk [flags]               stage and build fnOS .fpk package");
+    println!("    --admin-ui-dir <path>   add a published xtask ui-build bundle to a fnOS package");
     println!("  openwrt [flags]           stage and build OpenWrt .ipk/.apk packages");
     println!(
         "    --admin-ui-dir <path>   add a published xtask ui-build bundle to an OpenWrt package"

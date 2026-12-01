@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter};
+use fg_admin::{ApiError, ApiJson, ApiRouter, PortforwardEnableTarget};
 use fg_config::ConfigStore;
 use fg_core::access_path::{PathRisk, RiskKind};
 use fg_gateway::l4::portforward::{
@@ -23,27 +23,42 @@ const MAX_CONFIG_WORKERS: usize = 2;
 // The data-plane loader rejects portforward.json above 1 MiB.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
-/// Runs the saved batch-enable edit and validation on a private candidate.
-/// Tentative binds are held together to catch overlapping listen addresses
-/// in the same batch, with at most the compiler's 64 listeners per transport.
-pub(super) fn check_batch_listeners(
+/// Runs the saved enable edit and validation on a private candidate.
+/// Tentative binds are held together to catch overlapping listen addresses,
+/// with at most the compiler's 64 listeners per transport.
+pub(super) fn check_enable_listeners(
     store: &ConfigStore,
+    target: PortforwardEnableTarget,
     body: &Value,
 ) -> Result<Vec<PathRisk>, ApiError> {
-    check_batch_listeners_with(store, body, probe_batch_listeners)
+    let invalid = |message| ApiError::new(StatusCode::BAD_REQUEST, message);
+    match target {
+        PortforwardEnableTarget::Batch => {
+            let batch = BatchEnable::deserialize(body)
+                .map_err(|_| invalid("invalid port forwarding batch candidate"))?;
+            check_enable_listeners_with(
+                store,
+                |config| routes::batch_enable_listeners(config, batch),
+                probe_listeners,
+            )
+        }
+        PortforwardEnableTarget::Rule(key) => {
+            let Enable { enable } = Enable::deserialize(body)
+                .map_err(|_| invalid("invalid port forwarding rule candidate"))?;
+            check_enable_listeners_with(
+                store,
+                |config| routes::rule_enable_listeners(config, key, enable),
+                probe_listeners,
+            )
+        }
+    }
 }
 
-fn check_batch_listeners_with(
+fn check_enable_listeners_with(
     store: &ConfigStore,
-    body: &Value,
+    listeners: impl FnOnce(FileConfig) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure>,
     probe: impl FnOnce(Vec<SocketAddr>, Vec<SocketAddr>) -> Vec<PathRisk>,
 ) -> Result<Vec<PathRisk>, ApiError> {
-    let batch = BatchEnable::deserialize(body).map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid port forwarding batch candidate",
-        )
-    })?;
     let error = |failure| match failure {
         Failure::Api(status, message) => ApiError::new(status, message),
         Failure::Problems(_) => {
@@ -51,7 +66,7 @@ fn check_batch_listeners_with(
         }
     };
     let (raw, config) = load_config(store).map_err(error)?;
-    let findings = routes::batch_enable_listeners(config, batch)
+    let findings = listeners(config)
         .map(|(tcp, udp)| probe(tcp, udp))
         .map_err(error);
     if !store.raw_matches(CONFIG, raw.as_deref()).map_err(|_| {
@@ -68,7 +83,7 @@ fn check_batch_listeners_with(
     findings
 }
 
-fn probe_batch_listeners(tcp: Vec<SocketAddr>, udp: Vec<SocketAddr>) -> Vec<PathRisk> {
+fn probe_listeners(tcp: Vec<SocketAddr>, udp: Vec<SocketAddr>) -> Vec<PathRisk> {
     let mut held = Vec::with_capacity(tcp.len() + udp.len());
     let mut findings = Vec::new();
     for (addresses, kind, protocol, name) in [
@@ -402,10 +417,18 @@ mod tests {
         };
         store.save(CONFIG, &saved("before"))?;
         let before = store.load_raw(CONFIG)?.expect("saved configuration");
-        let probe = json!({"keys": ["probe"], "enable": true});
+        let enable = |config| {
+            routes::batch_enable_listeners(
+                config,
+                BatchEnable {
+                    keys: vec!["probe".to_owned()],
+                    enable: true,
+                },
+            )
+        };
         let listener: SocketAddr = "127.0.0.1:16443".parse()?;
 
-        let unchanged = check_batch_listeners_with(&store, &probe, |tcp, udp| {
+        let unchanged = check_enable_listeners_with(&store, enable, |tcp, udp| {
             assert_eq!(tcp, [listener]);
             assert!(udp.is_empty());
             Vec::new()
@@ -414,7 +437,7 @@ mod tests {
         assert!(unchanged.is_empty());
         assert!(store.raw_matches(CONFIG, Some(&before))?);
 
-        let changed = check_batch_listeners_with(&store, &probe, |_, _| {
+        let changed = check_enable_listeners_with(&store, enable, |_, _| {
             store
                 .save(CONFIG, &saved("afterx"))
                 .expect("replace the saved configuration");

@@ -123,6 +123,31 @@ struct Job {
     id: String,
     record: RecordKind,
     snapshot: Option<JobSnapshot>,
+    delete_requested: bool,
+}
+
+impl Job {
+    fn finished(&self) -> bool {
+        matches!(
+            self.snapshot.as_ref().map(|snapshot| &snapshot.status),
+            Some(TaskStatus::Done | TaskStatus::Failed | TaskStatus::Cancelled)
+        )
+    }
+
+    fn can_delete(&self) -> bool {
+        !self.delete_requested || self.finished()
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteAck {
+    ok: bool,
+}
+
+impl DeleteAck {
+    fn accepted(self) -> Result<(), Error> {
+        self.ok.then_some(()).ok_or(Error::BadResponse)
+    }
 }
 
 async fn start_query(query: Query) -> Result<Job, Error> {
@@ -134,6 +159,7 @@ async fn start_query(query: Query) -> Result<Job, Error> {
         id: result.id,
         record: query.record,
         snapshot: None,
+        delete_requested: false,
     })
 }
 
@@ -154,9 +180,11 @@ pub(super) fn DnsQueryView() -> impl IntoView {
     let job = RwSignal::new(None::<Job>);
     let notice = RwSignal::new(None::<&'static str>);
     let pending = RwSignal::new(false);
+    let confirmation = RwSignal::new(None::<String>);
+    let busy = move || pending.get() || confirmation.with(Option::is_some);
     let submit = move |event: SubmitEvent| {
         event.prevent_default();
-        if pending.get_untracked() {
+        if pending.get_untracked() || confirmation.with_untracked(Option::is_some) {
             return;
         }
         let name = input
@@ -188,7 +216,7 @@ pub(super) fn DnsQueryView() -> impl IntoView {
         });
     };
     let read = move |_| {
-        if pending.get_untracked() {
+        if pending.get_untracked() || confirmation.with_untracked(Option::is_some) {
             return;
         }
         let current = job.with_untracked(|value| {
@@ -213,6 +241,69 @@ pub(super) fn DnsQueryView() -> impl IntoView {
                     });
                 }
                 Err(error) => {
+                    if matches!(error, Error::Http(404)) {
+                        let _ = job.try_set(None);
+                    }
+                    let _ = notice.try_set(Some(query_notice(&error)));
+                }
+            }
+            let _ = pending.try_set(false);
+        });
+    };
+    let prepare_delete = move |_| {
+        if !pending.get_untracked() && !confirmation.with_untracked(Option::is_some) {
+            let target = job.with_untracked(|job| {
+                job.as_ref()
+                    .filter(|job| job.can_delete())
+                    .map(|job| job.id.clone())
+            });
+            confirmation.set(target);
+        }
+    };
+    let confirm_delete = move |_| {
+        if pending.get_untracked() {
+            return;
+        }
+        let Some(id) = confirmation.get_untracked() else {
+            return;
+        };
+        let request = job.with_untracked(|job| {
+            let current = job
+                .as_ref()
+                .filter(|job| job.id == id && job.can_delete())?;
+            Some((job_path(&id)?, current.finished()))
+        });
+        let Some((path, finished)) = request else {
+            confirmation.set(None);
+            return;
+        };
+        pending.set(true);
+        confirmation.set(None);
+        notice.set(None);
+        spawn_local(async move {
+            match api::delete::<DeleteAck>(&path)
+                .await
+                .and_then(DeleteAck::accepted)
+            {
+                Ok(()) if finished => {
+                    let _ = job.try_set(None);
+                    let _ = notice.try_set(Some("已移除当前查询记录。"));
+                }
+                Ok(()) => {
+                    // The same acknowledgment may mean cancellation was
+                    // requested or that a just-finished record was removed.
+                    let _ = job.try_update(|job| {
+                        if let Some(job) = job {
+                            job.snapshot = None;
+                            job.delete_requested = true;
+                        }
+                    });
+                    let _ = notice.try_set(Some("处理请求已受理，请手动读取结果确认。"));
+                }
+                Err(error) => {
+                    if matches!(error, Error::Http(404)) {
+                        let _ = job.try_set(None);
+                    }
                     let _ = notice.try_set(Some(query_notice(&error)));
                 }
             }
@@ -227,9 +318,9 @@ pub(super) fn DnsQueryView() -> impl IntoView {
                 <h3 id="nettools-dns-heading">"DNS 查询"</h3>
                 <label for="nettools-dns-name">"域名"</label>
                 <input id="nettools-dns-name" type="text" maxlength="254"
-                    autocomplete="off" spellcheck="false" node_ref=input disabled=move || pending.get()/>
+                    autocomplete="off" spellcheck="false" node_ref=input disabled=busy/>
                 <label for="nettools-dns-record">"记录类型"</label>
-                <select id="nettools-dns-record" disabled=move || pending.get()
+                <select id="nettools-dns-record" disabled=busy
                     on:change=move |event| {
                         record.set(if event_target_value(&event) == "AAAA" { RecordKind::Aaaa } else { RecordKind::A });
                     }>
@@ -237,12 +328,33 @@ pub(super) fn DnsQueryView() -> impl IntoView {
                     <option value="AAAA">"AAAA"</option>
                 </select>
                 <button id="nettools-dns-run" type="submit" class="quiet"
-                    disabled=move || pending.get()>"执行一次 DNS 查询"</button>
+                    disabled=busy>"执行一次 DNS 查询"</button>
                 {move || job.with(Option::is_some).then(|| view! {
                     <button id="nettools-dns-read" type="button" class="quiet"
-                        disabled=move || pending.get() on:click=read>"读取查询结果"</button>
+                        disabled=busy on:click=read>"读取查询结果"</button>
+                })}
+                {move || job.with(|job| {
+                    job.as_ref().filter(|job| job.can_delete()).map(|job| {
+                        let label = if job.finished() { "移除查询记录" } else { "取消或移除查询" };
+                        view! {
+                            <button id="nettools-dns-delete" type="button" class="quiet"
+                                disabled=busy on:click=prepare_delete>{label}</button>
+                        }
+                    })
                 })}
             </form>
+            {move || confirmation.with(Option::is_some).then(|| view! {
+                <div id="nettools-dns-delete-confirmation" class="configuration-panel">
+                    <p class="help">"处理当前提交的 DNS 查询。正在运行时请求取消，已结束时移除历史记录。"</p>
+                    <div class="configuration-toolbar">
+                        <button id="nettools-dns-delete-confirm" type="button" class="quiet"
+                            disabled=move || pending.get()
+                            on:click=confirm_delete>"确认处理当前查询"</button>
+                        <button id="nettools-dns-delete-dismiss" type="button" class="quiet"
+                            on:click=move |_| confirmation.set(None)>"返回查询"</button>
+                    </div>
+                </div>
+            })}
             <div id="nettools-dns-result" aria-live="polite">
                 {move || {
                     if pending.get() {
@@ -295,6 +407,33 @@ fn result_view(snapshot: &JobSnapshot, record: RecordKind) -> impl IntoView + us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_for_an_observed_terminal_state_before_allowing_history_removal() {
+        let mut job = Job {
+            id: "012345abcdef".into(),
+            record: RecordKind::A,
+            snapshot: None,
+            delete_requested: false,
+        };
+        assert!(job.can_delete());
+        assert!(!job.finished());
+        assert!(DeleteAck { ok: true }.accepted().is_ok());
+        assert!(DeleteAck { ok: false }.accepted().is_err());
+        job.delete_requested = true;
+        assert!(!job.can_delete());
+        job.snapshot = Some(JobSnapshot {
+            status: TaskStatus::Running,
+            records: Vec::new(),
+        });
+        assert!(!job.can_delete());
+        job.snapshot = Some(JobSnapshot {
+            status: TaskStatus::Cancelled,
+            records: Vec::new(),
+        });
+        assert!(job.finished());
+        assert!(job.can_delete());
+    }
 
     #[test]
     fn accepts_one_ascii_dns_name_and_the_two_record_types() {

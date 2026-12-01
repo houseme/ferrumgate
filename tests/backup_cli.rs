@@ -128,6 +128,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             }
             request.body(Full::new(Bytes::new()))
         };
+        let detailed_retention = format!("{RETENTION_PATH}?details=true");
         for (method, path, token, expected) in [
             (
                 Method::GET,
@@ -136,6 +137,12 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 StatusCode::UNAUTHORIZED,
             ),
             (Method::GET, RETENTION_PATH, None, StatusCode::UNAUTHORIZED),
+            (
+                Method::GET,
+                detailed_retention.as_str(),
+                None,
+                StatusCode::UNAUTHORIZED,
+            ),
             (
                 Method::POST,
                 "/api/backup/run",
@@ -530,6 +537,53 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(preview["candidates"], json!(&older[..2]));
         let fixture_size = b"fixture-archived-content".len();
         assert_eq!(preview["candidateBytes"], fixture_size * 2);
+        assert!(preview.get("candidateDetails").is_none());
+
+        let response = sender
+            .send_request(request(Method::GET, &detailed_retention, Some(&reader))?)
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let bytes = response.into_body().collect().await?.to_bytes();
+        let text = std::str::from_utf8(&bytes)?;
+        assert!(!text.contains("fixture-"));
+        assert!(!text.contains(dir.path().to_str().context("fixture path")?));
+        let detailed: Value = serde_json::from_slice(&bytes)?;
+        assert_eq!(detailed["candidates"], preview["candidates"]);
+        assert_eq!(detailed["candidateBytes"], preview["candidateBytes"]);
+        assert_eq!(
+            detailed["candidateDetails"],
+            json!([
+                {
+                    "name": older[0], "createdAt": "2001-01-01T00:00:00Z",
+                    "size": fixture_size, "overCount": true, "overAge": false,
+                },
+                {
+                    "name": older[1], "createdAt": "2001-01-02T00:00:00Z",
+                    "size": fixture_size, "overCount": true, "overAge": false,
+                },
+            ])
+        );
+        for query in [
+            "details=false",
+            "details=maybe",
+            "details=true&details=false",
+        ] {
+            let path = format!("{RETENTION_PATH}?{query}");
+            let response = sender
+                .send_request(request(Method::GET, &path, Some(&reader))?)
+                .await?;
+            let status = response.status();
+            let body: Value =
+                serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+            if query == "details=false" {
+                assert_eq!(status, StatusCode::OK);
+                assert!(body.get("candidateDetails").is_none());
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(body, json!({"error": "invalid retention preview query"}));
+            }
+        }
 
         let proposal = |token: Option<&str>, cookie: Option<&str>, body: Value| -> Result<_> {
             let mut req = request(Method::POST, RETENTION_PATH, token)?;
@@ -590,6 +644,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             assert_eq!(result["keepDays"], policy["keepDays"]);
             assert_eq!(result["candidates"], json!(candidates));
             assert_eq!(result["candidateBytes"], fixture_size * candidates.len());
+            assert!(result.get("candidateDetails").is_none());
         }
         assert_eq!(
             store.load_raw("backup")?.as_deref(),
@@ -619,6 +674,15 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(
             doc["paths"][RETENTION_PATH]["get"]["x-required-scope"],
             "backup:read"
+        );
+        assert!(
+            doc["paths"][RETENTION_PATH]["get"]["parameters"]
+                .as_array()
+                .is_some_and(|parameters| parameters.iter().any(|parameter| {
+                    parameter["name"] == "details"
+                        && parameter["in"] == "query"
+                        && parameter["schema"]["type"] == "boolean"
+                }))
         );
         assert_eq!(
             doc["paths"][RETENTION_PATH]["post"]["x-token-allowed"],

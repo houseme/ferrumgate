@@ -401,6 +401,45 @@ async fn overview_sites_processes_and_ranges() {
 }
 
 #[tokio::test]
+async fn overview_returns_only_the_requested_existing_series() {
+    let h = harness().await;
+    h.service.sample_once().await;
+    let (status, full) = h.send("GET", "/api/perf/overview?range=24h", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let full_series = full["series"].as_object().unwrap();
+    assert_eq!(full_series.len(), 15);
+
+    for (key, expected) in full_series {
+        let path = format!("/api/perf/overview?range=24h&metric={key}");
+        let (status, body) = h.send("GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "series {key}");
+        assert_eq!(body["range"], full["range"]);
+        assert_eq!(body["step"], full["step"]);
+        assert_eq!(body["alerts"], full["alerts"]);
+        let returned = body["series"].as_object().unwrap();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned.get(key), Some(expected));
+    }
+
+    for query in [
+        "metric",
+        "metric=",
+        "metric=host",
+        "metric=HostCpu",
+        "metric=hostCpu,hostMem",
+        "metric=hostCpu&metric=hostMem",
+    ] {
+        let path = format!("/api/perf/overview?{query}");
+        let (status, body) = h.send("GET", &path, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "query {query}");
+        assert_eq!(
+            body["error"],
+            "invalid metric; expected one declared performance series key"
+        );
+    }
+}
+
+#[tokio::test]
 async fn overview_network_rates_preserve_byte_units_and_missing_samples() {
     let h = harness().await;
     // Start on a five-minute boundary so each fixture bucket is explicit.
@@ -480,6 +519,63 @@ async fn overview_network_rates_preserve_byte_units_and_missing_samples() {
         }
         assert!(!overview.to_string().contains("fixture-private-interface"));
     }
+}
+
+#[tokio::test]
+async fn overview_network_rebases_when_interfaces_change_or_one_counter_resets() {
+    const A: &str = "fixture-private-interface-a";
+    const B: &str = "fixture-private-interface-b";
+    const C: &str = "fixture-private-interface-c";
+    type NetworkSample = (&'static [(&'static str, u64, u64)], Option<(f64, f64)>);
+    let samples: [NetworkSample; 12] = [
+        (&[(A, 100, 100), (B, 1000, 1000)], None),
+        (&[(B, 1050, 1060), (A, 150, 140)], Some((20.0, 20.0))),
+        // A resets even though growth on B hides the drop in the total.
+        (&[(A, 20, 160), (B, 2000, 2100)], None),
+        (&[(A, 45, 210), (B, 2025, 2150)], Some((10.0, 20.0))),
+        (&[(A, 70, 260), (C, 3000, 3100)], None),
+        (&[(A, 95, 310)], None),
+        (&[(A, 120, 360), (B, 5000, 6000)], None),
+        (&[(B, 5000, 6000), (A, 120, 360)], Some((0.0, 0.0))),
+        (&[("lo", 400, 600)], None),
+        (&[("lo", 450, 650)], Some((10.0, 10.0))),
+        (&[], None),
+        (&[("lo", 550, 850)], Some((10.0, 20.0))),
+    ];
+    let h = harness().await;
+    for (interfaces, _) in samples {
+        *h.sysstat.net.lock().unwrap() = interfaces
+            .iter()
+            .map(|&(interface, received, sent)| NetRate {
+                interface: interface.to_owned(),
+                received,
+                sent,
+            })
+            .collect();
+        h.service.sample_once().await;
+        h.clock.fetch_add(5, Ordering::SeqCst);
+    }
+
+    let (status, overview) = h.send("GET", "/api/perf/overview?range=60s", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let readings = |key| {
+        overview["series"][key]["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["value"].as_f64())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        readings("netRxBps"),
+        samples.map(|(_, expected)| expected.map(|(rx, _)| rx))
+    );
+    assert_eq!(
+        readings("netTxBps"),
+        samples.map(|(_, expected)| expected.map(|(_, tx)| tx))
+    );
+    let body = overview.to_string();
+    assert!([A, B, C].iter().all(|&interface| !body.contains(interface)));
 }
 
 #[tokio::test]

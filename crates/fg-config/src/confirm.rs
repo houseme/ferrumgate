@@ -416,6 +416,7 @@ impl ConfigStore {
         }
         if !stored.pending.rollback {
             stored.pending.rollback = true;
+            stored.manual_rollback = true;
             write_state_locked(dir, &stored).context("persist guarded settings rollback")?;
         }
         if candidate_matches {
@@ -1240,6 +1241,14 @@ fn remove_state(dir: &Path) -> Result<bool> {
 /// expired active deadline, or `boots` reaching the cap each restore the
 /// archived contents. A deferred window starts on this boot.
 pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
+    recover_with_sync(dir, now, sync_directory)
+}
+
+fn recover_with_sync(
+    dir: &Path,
+    now: SystemTime,
+    sync: impl Fn(&Path) -> io::Result<()>,
+) -> Result<Recovery> {
     let _transaction = lock_state(dir, true)?;
     let empty = || Recovery {
         restore: BTreeMap::new(),
@@ -1252,13 +1261,21 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
     let Some(mut stored) = read_state_checked(dir)? else {
         return Ok(empty());
     };
-    if let Some(candidate) = stored.guarded_settings.as_deref()
+    let guarded_already_restored = if let Some(candidate) = stored.guarded_settings.as_deref()
         && !matches_settings(dir, Some(candidate.as_bytes()))?
     {
-        fs::remove_file(dir.join(STATE_FILE)).context("discard superseded guarded settings")?;
-        sync_directory(dir)?;
-        return Ok(empty());
-    }
+        // A previous recovery may have restored the exact archive before
+        // syncing the directory. Keep the rollback record until that is durable.
+        let original = stored.pending.files[SETTINGS].as_deref().map(str::as_bytes);
+        if !stored.pending.rollback || !matches_settings(dir, original)? {
+            fs::remove_file(dir.join(STATE_FILE)).context("discard superseded guarded settings")?;
+            sync_directory(dir)?;
+            return Ok(empty());
+        }
+        true
+    } else {
+        false
+    };
     let pending = &mut stored.pending;
     let deferred = pending.wait_restart || pending.hold;
     let activation = if pending.wait_restart {
@@ -1329,31 +1346,33 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         write_state_locked(dir, &stored).context("persist startup confirmation rollback")?;
     }
     let pending = stored.pending;
-    for (name, contents) in &pending.files {
-        let path = dir.join(format!("{name}.json"));
-        match contents {
-            Some(contents) => {
-                check_size(name, contents.len())?;
-                let staged = stage(dir, name, |file| file.write_all(contents.as_bytes()))
-                    .with_context(|| format!("stage rollback configuration {name}"))?;
-                staged
-                    .persist(&path)
-                    .with_context(|| format!("restore configuration {name}"))?;
-            }
-            None => {
-                if let Err(error) = fs::remove_file(&path)
-                    && error.kind() != io::ErrorKind::NotFound
-                {
-                    return Err(error).with_context(|| format!("remove configuration {name}"));
+    if !guarded_already_restored {
+        for (name, contents) in &pending.files {
+            let path = dir.join(format!("{name}.json"));
+            match contents {
+                Some(contents) => {
+                    check_size(name, contents.len())?;
+                    let staged = stage(dir, name, |file| file.write_all(contents.as_bytes()))
+                        .with_context(|| format!("stage rollback configuration {name}"))?;
+                    staged
+                        .persist(&path)
+                        .with_context(|| format!("restore configuration {name}"))?;
+                }
+                None => {
+                    if let Err(error) = fs::remove_file(&path)
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(error).with_context(|| format!("remove configuration {name}"));
+                    }
                 }
             }
         }
     }
     // Keep the rollback state until all per-file replacements and deletions
     // are durable. A failed recovery can safely repeat them on the next boot.
-    sync_directory(dir).context("sync recovered configuration files")?;
+    sync(dir).context("sync recovered configuration files")?;
     fs::remove_file(dir.join(STATE_FILE)).context("remove recovered pending state")?;
-    sync_directory(dir).context("sync recovered pending state removal")?;
+    sync(dir).context("sync recovered pending state removal")?;
     Ok(Recovery {
         restore: BTreeMap::new(),
         rolled_back: pending.files.into_keys().collect(),
@@ -2134,6 +2153,102 @@ mod tests {
             store.rollback_settings_wait_restart(None, |_| panic!("nothing was pending"))?,
             GuardedRollback::None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_startup_recovery_resyncs_restored_bytes() -> Result<()> {
+        for original in [Some(b"{ \"disabledModules\" : [] }\n".as_slice()), None] {
+            let dir = tempfile::tempdir()?;
+            let store = ConfigStore::open(dir.path())?;
+            let candidate = b"{\"disabledModules\":[\"ddns\"]}\n";
+            if let Some(original) = original {
+                store.write_raw(SETTINGS, original)?;
+            }
+            store
+                .save_settings_wait_restart(original, candidate, DEFAULT_TIMEOUT)?
+                .context("guarded settings staged")?;
+            let staged = read_state(dir.path()).context("guarded settings staged")?;
+            let active = recover(dir.path(), staged.created)?
+                .resume
+                .context("activated guarded settings")?;
+            assert!(!active.wait_restart);
+            let generation = store.pending_generation()?.context("active generation")?;
+            assert!(store.schedule_guarded_rollback(&generation)?);
+            let state = dir.path().join(STATE_FILE);
+            let bytes = fs::read(&state)?;
+
+            // The first attempt restores the archive. The second starts with those
+            // bytes already visible. Neither can remove the unsynced rollback record.
+            for _ in 0..2 {
+                let result = recover_with_sync(dir.path(), SystemTime::now(), |directory| {
+                    assert_eq!(fs::read(&state)?, bytes);
+                    assert_eq!(
+                        fs::read(directory.join("ferrumgate.json")).ok().as_deref(),
+                        original
+                    );
+                    Err(io::Error::other("injected recovery sync failure"))
+                });
+                assert!(result.is_err());
+                assert_eq!(fs::read(&state)?, bytes);
+            }
+
+            let recovered = recover(dir.path(), SystemTime::now())?;
+            assert_eq!(recovered.reason, Some(RollbackReason::Manual));
+            assert_eq!(recovered.rolled_back, [SETTINGS]);
+            assert_eq!(store.load_raw(SETTINGS)?.as_deref(), original);
+            assert!(!state.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_startup_recovery_keeps_cancel_reason() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let candidate = b"{\"disabledModules\":[\"ddns\"]}\n";
+        store
+            .save_settings_wait_restart(None, candidate, DEFAULT_TIMEOUT)?
+            .context("guarded settings staged")?;
+        let pending = read_state_checked(dir.path())?.context("staged settings state")?;
+        assert!(
+            store
+                .rollback_settings_wait_restart(Some(&pending.pending.id), |_| {
+                    bail!("injected in-memory publication failure")
+                })
+                .is_err()
+        );
+        let recovery = recover(dir.path(), SystemTime::now())?;
+        assert_eq!(recovery.reason, Some(RollbackReason::Manual));
+        assert_eq!(recovery.rolled_back, [SETTINGS]);
+        assert!(store.load_raw(SETTINGS)?.is_none());
+        assert!(read_state_checked(dir.path())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_startup_recovery_preserves_a_different_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let original = b"{ }\n";
+        let candidate = b"{\"disabledModules\":[\"ddns\"]}\n";
+        store.write_raw(SETTINGS, original)?;
+        store
+            .save_settings_wait_restart(Some(original), candidate, DEFAULT_TIMEOUT)?
+            .context("guarded settings staged")?;
+        let generation = store.pending_generation()?.context("staged generation")?;
+        assert!(store.schedule_guarded_rollback(&generation)?);
+        let replacement = b"{}\n";
+        store.write_raw(SETTINGS, replacement)?;
+
+        let outcome = recover(dir.path(), SystemTime::now())?;
+        assert!(outcome.rolled_back.is_empty());
+        assert!(outcome.reason.is_none());
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(replacement.as_slice())
+        );
+        assert!(read_state_checked(dir.path())?.is_none());
         Ok(())
     }
 

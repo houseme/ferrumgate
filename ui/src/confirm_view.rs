@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{net::IpAddr, time::Duration};
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -9,6 +9,8 @@ use web_sys::{MessageEvent, Url, WebSocket, Window};
 use crate::api::{self, Error};
 
 const CONFIRM_TIMEOUT_MS: i32 = 10_000;
+const MAX_OFFER_SECONDS: u64 = 600;
+const OFFER_EXPIRED: &str = "待确认候选的时限已到，请重新准备确认。";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,6 +111,20 @@ impl Offer {
     }
 }
 
+fn monotonic_now() -> Option<f64> {
+    Some(web_sys::window()?.performance()?.now())
+}
+
+fn offer_expiry(requested_at: f64, seconds_left: u64) -> f64 {
+    requested_at + seconds_left.min(MAX_OFFER_SECONDS) as f64 * 1_000.0
+}
+
+fn offer_remaining(expires_at: f64, now: Option<f64>) -> Option<Duration> {
+    let remaining = expires_at - now?;
+    (remaining.is_finite() && remaining > 0.0)
+        .then(|| Duration::from_millis(remaining.ceil() as u64))
+}
+
 #[derive(Deserialize)]
 struct ConfirmationReply {
     result: ConfirmationOutcome,
@@ -149,10 +165,31 @@ impl ConfirmationOutcome {
 
 #[component]
 pub fn ConfirmView() -> impl IntoView {
-    let read = Action::new_local(|_: &()| api::get::<Confirmation>("api/system/confirm"));
-    let rollback = Action::new_local(|id: &String| {
+    let scheduled_rollback = RwSignal::new(None::<String>);
+    let read = Action::new_local(move |_: &()| async move {
+        let result = api::get::<Confirmation>("api/system/confirm").await;
+        if matches!(&result, Err(Error::Http(401 | 403))) {
+            let _ = scheduled_rollback.try_set(None);
+        }
+        result
+    });
+    let rollback = Action::new_local(move |id: &String| {
         let id = id.clone();
-        async move { api::post_if_match::<Rollback>("api/system/confirm/rollback", &id).await }
+        async move {
+            let result = api::post_if_match::<Rollback>("api/system/confirm/rollback", &id).await;
+            match &result {
+                Ok(Rollback {
+                    result: RollbackResult::RestartScheduled,
+                }) => {
+                    let _ = scheduled_rollback.try_set(Some(id));
+                }
+                Err(Error::Http(401 | 403)) => {
+                    let _ = scheduled_rollback.try_set(None);
+                }
+                _ => {}
+            }
+            result
+        }
     });
     let armed = RwSignal::new(false);
     let active_busy = RwSignal::new(false);
@@ -200,9 +237,13 @@ pub fn ConfirmView() -> impl IntoView {
                         <p class="help" role="status">{read_notice(error)}</p>
                     }.into_any(),
                     Some(Ok(confirmation)) => {
-                        let rollback_id = confirmation
+                        let eligible_id = confirmation
                             .rollback_version()
-                            .filter(|_| confirmation.rollback_origin.as_deref().is_some_and(is_direct_origin))
+                            .filter(|_| confirmation.rollback_origin.as_deref().is_some_and(is_direct_origin));
+                        let scheduled_id = scheduled_rollback.get();
+                        let review = scheduled_id.as_deref().map(|id| rollback_review(confirmation, eligible_id, id));
+                        let rollback_id = eligible_id
+                            .filter(|id| Some(*id) != scheduled_id.as_deref())
                             .map(str::to_owned);
                         let before_restart = confirmation.status == Phase::WaitRestart;
                         let rollback_label = if before_restart { "撤销待重启变更" } else { "回退并重启" };
@@ -214,6 +255,7 @@ pub fn ConfirmView() -> impl IntoView {
                         let active_origin = confirmation.direct_confirmation_origin().map(str::to_owned);
                         view! {
                             {confirmation_details(confirmation)}
+                            {review.map(|notice| view! { <p id="confirm-rollback-review" class="help" role="status">{notice}</p> })}
                             {move || (!armed.get()).then(|| active_origin.clone()).flatten().map(|origin| view! {
                                 <ActiveConfirmation origin busy=active_busy notice=active_notice reread/>
                             })}
@@ -267,25 +309,63 @@ fn ActiveConfirmation(
     let offer = Action::new_local(move |_: &()| {
         let origin = eligible_origin.get_value();
         async move {
-            let result = api::get::<Offer>("api/system/confirm/offer")
-                .await
-                .and_then(|offer| {
-                    if offer.confirmation.direct_confirmation_origin() == Some(origin.as_str())
-                        && offer.presents_candidate()
-                    {
-                        Ok(offer)
-                    } else {
-                        Err(Error::BadResponse)
-                    }
-                });
+            let result = async {
+                let requested_at = monotonic_now().ok_or(Error::BadResponse)?;
+                let offer = api::get::<Offer>("api/system/confirm/offer").await?;
+                if offer.confirmation.direct_confirmation_origin() == Some(origin.as_str())
+                    && offer.presents_candidate()
+                {
+                    // Start with the server's whole-second budget and include
+                    // request latency so the review never extends that budget.
+                    let expires_at = offer_expiry(requested_at, offer.confirmation.seconds_left);
+                    Ok((offer, expires_at))
+                } else {
+                    Err(Error::BadResponse)
+                }
+            }
+            .await;
             let _ = busy.try_set(false);
             result
         }
     });
     let offer_version = offer.version();
+    let expiry_timer = StoredValue::new(None::<TimeoutHandle>);
+    let expire = move |version| {
+        if offer_version.try_get_untracked() == Some(version)
+            && offer
+                .value()
+                .try_update(|value| value.take_if(|result| result.is_ok()).is_some())
+                == Some(true)
+        {
+            let _ = notice.try_set(Some(OFFER_EXPIRED));
+        }
+    };
+    Effect::new(move |_| {
+        if let Some(timer) = expiry_timer.try_update_value(Option::take).flatten() {
+            timer.clear();
+        }
+        let Some(expires_at) = offer.value().with(|value| match value.as_ref() {
+            Some(Ok((_, expires_at))) => Some(*expires_at),
+            _ => None,
+        }) else {
+            return;
+        };
+        let version = offer_version.get_untracked();
+        let clear = move || expire(version);
+        if let Some(remaining) = offer_remaining(expires_at, monotonic_now())
+            && let Ok(timer) = set_timeout_with_handle(clear, remaining)
+        {
+            expiry_timer.set_value(Some(timer));
+        } else {
+            queue_microtask(clear);
+        }
+    });
     let socket = StoredValue::new_local(None::<ConfirmationSocket>);
     let submitting = RwSignal::new(false);
     on_cleanup(move || {
+        if let Some(timer) = expiry_timer.try_update_value(Option::take).flatten() {
+            timer.clear();
+        }
         drop(socket.try_update_value(Option::take));
     });
 
@@ -328,8 +408,9 @@ fn ActiveConfirmation(
                 return view! { <p class="help" role="status">"正在读取待确认候选…"</p> }.into_any();
             }
             offer.value().with(|value| match value.as_ref() {
-                Some(Ok(candidate)) => {
+                Some(Ok((candidate, expires_at))) => {
                     let seen = offer_version.get_untracked();
+                    let expires_at = *expires_at;
                     view! {
                         <div id="confirmation-offer" class="configuration-panel">
                             <h3>"待确认候选"</h3>
@@ -348,7 +429,12 @@ fn ActiveConfirmation(
                                     {
                                         return;
                                     }
-                                    if let Some(Ok(selected)) = offer.value().try_update(Option::take).flatten() {
+                                    // A background tab can delay the timeout callback.
+                                    if offer_remaining(expires_at, monotonic_now()).is_none() {
+                                        expire(seen);
+                                        return;
+                                    }
+                                    if let Some(Ok((selected, _))) = offer.value().try_update(Option::take).flatten() {
                                         submit(selected);
                                     }
                                 }>"确认保留此配置"</button>
@@ -562,7 +648,7 @@ fn rollback_notice(result: &Result<Rollback, Error>) -> &'static str {
         }) => "已撤销待重启的配置变更。",
         Ok(Rollback {
             result: RollbackResult::RestartScheduled,
-        }) => "已安排重启并恢复保存前的设置。",
+        }) => "已安排重启以回退此次配置变更。重启后可刷新确认状态。",
         Ok(Rollback {
             result: RollbackResult::None,
         }) => "这项变更已不存在，请刷新确认状态。",
@@ -571,9 +657,47 @@ fn rollback_notice(result: &Result<Rollback, Error>) -> &'static str {
     }
 }
 
+fn rollback_review(
+    confirmation: &Confirmation,
+    eligible_id: Option<&str>,
+    scheduled_id: &str,
+) -> &'static str {
+    match eligible_id {
+        Some(id) if id == scheduled_id && confirmation.status == Phase::RollingBack => {
+            "本次回退仍在等待重启恢复。"
+        }
+        Some(id) if id == scheduled_id => "原候选仍处于待确认状态，请稍后刷新确认状态。",
+        Some(_) => "当前有另一项待确认的配置变更，本页无法核实上一次回退是否完成。",
+        None if !confirmation.active && confirmation.status == Phase::None => {
+            "当前没有待确认的配置变更，本页无法核实本次回退是否完成。"
+        }
+        None => "当前状态无法与本次回退关联。",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offer_review_budget_includes_request_latency_and_uses_a_bounded_deadline() {
+        let expires_at = offer_expiry(1_000.0, 3);
+        assert_eq!(
+            offer_remaining(expires_at, Some(1_750.0)),
+            Some(Duration::from_millis(2_250))
+        );
+        assert_eq!(
+            offer_remaining(expires_at, Some(3_999.5)),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(offer_remaining(expires_at, Some(4_000.0)), None);
+        assert_eq!(
+            offer_remaining(offer_expiry(1_000.0, 0), Some(1_000.0)),
+            None
+        );
+        assert_eq!(offer_expiry(1_000.0, u64::MAX), 601_000.0);
+        assert_eq!(offer_remaining(expires_at, None), None);
+    }
 
     #[test]
     fn offer_uses_only_bounded_candidate_details_and_exact_proof_format() {
@@ -632,7 +756,47 @@ mod tests {
         let response = serde_json::from_str::<Rollback>(r#"{"result":"restartScheduled"}"#);
         assert_eq!(
             rollback_notice(&response.map_err(|_| Error::BadResponse)),
-            "已安排重启并恢复保存前的设置。"
+            "已安排重启以回退此次配置变更。重启后可刷新确认状态。"
+        );
+    }
+
+    #[test]
+    fn scheduled_rollback_review_never_infers_recovery_from_disappearance() {
+        let mut confirmation: Confirmation = serde_json::from_str(
+            r#"{"active":true,"status":"rollingBack","id":"active-1234567890abcdef","deadline":"","secondsLeft":0,"modules":["ferrumgate"]}"#,
+        )
+        .unwrap();
+        let scheduled_id = confirmation.id.clone();
+        assert_eq!(
+            rollback_review(
+                &confirmation,
+                confirmation.rollback_version(),
+                &scheduled_id
+            ),
+            "本次回退仍在等待重启恢复。"
+        );
+        assert_eq!(
+            rollback_review(&confirmation, None, &scheduled_id),
+            "当前状态无法与本次回退关联。"
+        );
+        confirmation.id = "active-fedcba0987654321".to_owned();
+        assert_eq!(
+            rollback_review(
+                &confirmation,
+                confirmation.rollback_version(),
+                &scheduled_id
+            ),
+            "当前有另一项待确认的配置变更，本页无法核实上一次回退是否完成。"
+        );
+        confirmation.active = false;
+        confirmation.status = Phase::None;
+        assert_eq!(
+            rollback_review(
+                &confirmation,
+                confirmation.rollback_version(),
+                &scheduled_id
+            ),
+            "当前没有待确认的配置变更，本页无法核实本次回退是否完成。"
         );
     }
 }
