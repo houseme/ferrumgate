@@ -127,6 +127,24 @@ fn validate_source_records(records: Vec<SourceRecord>) -> Result<Vec<SourceRecor
     Ok(records)
 }
 
+fn finish_source_read(
+    snapshot: RwSignal<Option<Vec<SourceRecord>>>,
+    result: Result<Vec<SourceRecord>, Error>,
+) -> Result<(), Error> {
+    match result {
+        Ok(records) => {
+            let _ = snapshot.try_set(Some(records));
+            Ok(())
+        }
+        Err(error) => {
+            if !matches!(error, Error::Connection | Error::Http(429 | 500..=599)) {
+                let _ = snapshot.try_set(None);
+            }
+            Err(error)
+        }
+    }
+}
+
 fn notice(error: &Error) -> &'static str {
     match error {
         Error::Http(401) => "会话已失效，请重新登录。",
@@ -146,14 +164,32 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
     });
     let selected = RwSignal::new(None::<usize>);
     let level = RwSignal::new(None::<SourceLevel>);
-    let records = Action::new_local(|index: &usize| {
+    let snapshot = RwSignal::new(None::<Vec<SourceRecord>>);
+    let records = Action::new_local(move |index: &usize| {
         let path = source_records_path(*index);
         async move {
-            let path = path.ok_or(Error::BadResponse)?;
-            api::get(&path).await.and_then(validate_source_records)
+            let result = match path {
+                Some(path) => api::get(&path).await.and_then(validate_source_records),
+                None => Err(Error::BadResponse),
+            };
+            batch(|| {
+                let result = finish_source_read(snapshot, result);
+                if let Err(Error::Http(code @ (401 | 403))) = &result {
+                    let _ = sources.value().try_set(Some(Err(Error::Http(*code))));
+                    let _ = selected.try_set(None);
+                    let _ = level.try_set(None);
+                }
+                result
+            })
         }
     });
     let busy = Memo::new(move |_| sources.pending().get() || records.pending().get());
+    let stale = Memo::new(move |_| {
+        records.pending().get()
+            || records
+                .value()
+                .with(|result| matches!(result, Some(Err(_))))
+    });
     let open = move |index: usize| {
         if !administrator || busy.get_untracked() || !sources.value().with_untracked(|result| {
             matches!(result, Some(Ok(sources)) if sources.known.get(index) == Some(&true))
@@ -164,6 +200,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
             if selected.get_untracked() != Some(index) {
                 selected.set(Some(index));
                 level.set(None);
+                snapshot.set(None);
             }
             records.value().set(None);
             records.dispatch(index);
@@ -180,6 +217,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                             batch(|| {
                                 selected.set(None);
                                 level.set(None);
+                                snapshot.set(None);
                                 records.value().set(None);
                                 sources.dispatch(());
                             });
@@ -209,8 +247,8 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                         <div class="list-toolbar">
                             <label for="log-source-level">"日志级别"</label>
                             <select id="log-source-level" prop:value=move || level.get().map_or("", SourceLevel::key)
-                                disabled=move || records.pending().get() || !records.value().with(|result| {
-                                    matches!(result, Some(Ok(records)) if !records.is_empty())
+                                disabled=move || !snapshot.with(|snapshot| {
+                                    snapshot.as_ref().is_some_and(|records| !records.is_empty())
                                 })
                                 on:change=move |event| {
                                     let value = event_target::<web_sys::HtmlSelectElement>(&event).value();
@@ -223,14 +261,20 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                             </select>
                         </div>
                         {move || {
-                            if records.pending().get() {
-                                return status("正在读取所选来源的最近记录…").into_any();
-                            }
-                            records.value().with(|result| match result.as_ref() {
-                                None => ().into_any(),
-                                Some(Err(error)) => status(notice(error)).into_any(),
-                                Some(Ok(records)) => source_record_table(records, level.get()),
+                            let message = if records.pending().get() {
+                                Some("正在读取所选来源的最近记录…")
+                            } else {
+                                records.value().with(|result| result.as_ref().and_then(|result| result.as_ref().err()).map(notice))
+                            };
+                            let has_snapshot = snapshot.with(Option::is_some);
+                            message.map(|message| view! {
+                                <p class="help" role="status">{message}
+                                    {has_snapshot.then_some(" 当前显示上次成功读取的记录。")}
+                                </p>
                             })
+                        }}
+                        {move || {
+                            snapshot.with(|records| records.as_ref().map(|records| source_record_table(records, level.get(), stale)))
                         }}
                     })}
                 </div>
@@ -295,22 +339,33 @@ fn matching_records(
         .filter(move |record| level.is_none_or(|level| record.level == level))
 }
 
-fn source_record_table(records: &[SourceRecord], level: Option<SourceLevel>) -> AnyView {
+fn source_record_table(
+    records: &[SourceRecord],
+    level: Option<SourceLevel>,
+    stale: Memo<bool>,
+) -> AnyView {
     let rows = matching_records(records, level).map(|record| {
         let time = record.time.clone();
         let datetime = time.clone();
         view! { <tr><td><time datetime=datetime>{time}</time></td><td>{record.level.label()}</td></tr> }
     }).collect_view();
     let count = rows.len();
-    let missing = if records.is_empty() {
-        "该来源暂无保留记录。"
-    } else {
-        "没有匹配此级别的记录。"
+    let total = records.len();
+    let summary = move || {
+        let read = if stale.get() {
+            "上次读取"
+        } else {
+            "本次读取"
+        };
+        format!("显示 {count} 条，{read} {total} 条。")
     };
-    let summary = format!("显示 {count} 条，本次读取 {} 条。", records.len());
     view! {
         <p class="help" role="status">
-            {(count == 0).then_some(missing)} {summary}
+            {move || (count == 0).then(|| match (total == 0, stale.get()) {
+                (true, true) => "上次读取时没有保留记录。",
+                (true, false) => "该来源暂无保留记录。",
+                (false, _) => "没有匹配此级别的记录。",
+            })} {summary}
         </p>
         {(count > 0).then(|| view! {
             <div class="table-scroll">
@@ -331,6 +386,43 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_reads_keep_a_valid_snapshot_only_on_transient_errors() {
+        let sample = |time: &str| {
+            vec![SourceRecord {
+                time: time.into(),
+                level: SourceLevel::Warn,
+            }]
+        };
+        Owner::new().with(|| {
+            let snapshot = RwSignal::new(Some(sample("2026-12-01T12:34:51Z")));
+            for error in [Error::Connection, Error::Http(429), Error::Http(503)] {
+                assert!(finish_source_read(snapshot, Err(error)).is_err());
+                assert!(snapshot.with_untracked(|records| {
+                    records
+                        .as_ref()
+                        .is_some_and(|records| records[0].time == "2026-12-01T12:34:51Z")
+                }));
+            }
+            assert!(finish_source_read(snapshot, Ok(sample("2026-12-01T12:34:52Z"))).is_ok());
+            assert!(snapshot.with_untracked(|records| {
+                records
+                    .as_ref()
+                    .is_some_and(|records| records[0].time == "2026-12-01T12:34:52Z")
+            }));
+            for error in [
+                Error::Http(401),
+                Error::Http(403),
+                Error::Http(404),
+                Error::BadResponse,
+            ] {
+                snapshot.set(Some(sample("2026-12-01T12:34:51Z")));
+                assert!(finish_source_read(snapshot, Err(error)).is_err());
+                assert!(snapshot.with_untracked(Option::is_none));
+            }
+        });
+    }
 
     #[test]
     fn display_contains_only_fixed_labels_and_a_count_of_other_sources() {
