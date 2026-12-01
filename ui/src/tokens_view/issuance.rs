@@ -6,7 +6,7 @@ use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::js_sys::Date;
 
-use super::{TokenRow, valid_scope_domain, valid_timestamp, valid_token_name};
+use super::{TokenRow, TokenScopes, valid_scope_domain, valid_timestamp, valid_token_name};
 use crate::api::{self, Error};
 
 const DAY_MS: f64 = 86_400_000.0;
@@ -16,14 +16,19 @@ pub(super) enum State {
     Closed,
     Editing,
     Review(Plan),
-    Submitting(Arc<()>),
+    Rotate(Rotation),
+    Submitting(Arc<()>, Mutation),
     Revealed(Secret),
     Failed(&'static str),
 }
 
 impl State {
+    pub(super) fn idle(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
+
     pub(super) fn submitting(&self) -> bool {
-        matches!(self, Self::Submitting(_))
+        matches!(self, Self::Submitting(..))
     }
 }
 
@@ -38,6 +43,84 @@ pub(super) struct Secret {
     value: String,
     marker: Arc<()>,
     lifetime: Duration,
+    operation: Mutation,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Mutation {
+    Issue,
+    Rotate,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Clock {
+    server_ms: f64,
+    loaded_ms: f64,
+}
+
+impl Clock {
+    pub(super) fn from_date(date: &str) -> Option<Self> {
+        let server_ms = parse_http_date(date)?;
+        Some(Self {
+            server_ms,
+            loaded_ms: Date::now(),
+        })
+    }
+
+    pub(super) fn now(self) -> Option<f64> {
+        let elapsed = Date::now() - self.loaded_ms;
+        (elapsed.is_finite() && elapsed >= 0.0).then_some(self.server_ms + elapsed)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Rotation {
+    id: String,
+    name: String,
+    scope: String,
+    created: String,
+    expiry: String,
+    revision: String,
+}
+
+impl Rotation {
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(super) fn eligible(row: &TokenRow, now: f64) -> Option<Self> {
+        if row.disabled || row.expired || row.legacy != Some(false) {
+            return None;
+        }
+        let id = row.id.as_deref().filter(|id| valid_id(id))?;
+        let name = row.name.as_deref()?;
+        let scope = row
+            .scopes
+            .readonly
+            .as_deref()
+            .filter(|scope| read_scope(scope))?;
+        let created = row
+            .created_at
+            .as_deref()
+            .filter(|date| valid_timestamp(date))?;
+        let expiry = row
+            .expires_at
+            .as_deref()
+            .filter(|date| valid_timestamp(date))?;
+        let revision = row
+            .rotation_revision
+            .as_deref()
+            .filter(|value| lower_hex(value, 64))?;
+        reveal_lifetime(now, Date::parse(expiry))?;
+        Some(Self {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            scope: scope.to_owned(),
+            created: created.to_owned(),
+            expiry: expiry.to_owned(),
+            revision: revision.to_owned(),
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -58,6 +141,7 @@ struct Issued {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IssuedToken {
+    id: Option<String>,
     name: String,
     scopes: Vec<String>,
     created_at: String,
@@ -65,23 +149,37 @@ struct IssuedToken {
     disabled: bool,
     expired: bool,
     legacy: bool,
+    rotation_revision: Option<String>,
 }
 
 impl Issued {
     fn matches(&self, plan: &Plan) -> bool {
-        self.token.name == plan.name
-            && self.token.scopes.as_slice() == [plan.scope.as_str()]
-            && self.token.expires_at.as_deref() == Some(plan.expiry.as_str())
+        self.matches_claims(&plan.name, &plan.scope, &plan.expiry)
+    }
+
+    fn matches_claims(&self, name: &str, scope: &str, expiry: &str) -> bool {
+        self.token.name == name
+            && self.token.scopes.as_slice() == [scope]
+            && self.token.expires_at.as_deref() == Some(expiry)
             && valid_timestamp(&self.token.created_at)
             && !self.token.disabled
             && !self.token.expired
             && !self.token.legacy
-            && self.secret.strip_prefix("gtl_").is_some_and(|hex| {
-                hex.len() == 48
-                    && hex
-                        .bytes()
-                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            })
+            && self
+                .secret
+                .strip_prefix("gtl_")
+                .is_some_and(|hex| lower_hex(hex, 48))
+    }
+
+    fn matches_rotation(&self, plan: &Rotation) -> bool {
+        self.matches_claims(&plan.name, &plan.scope, &plan.expiry)
+            && self.token.id.as_deref() == Some(plan.id.as_str())
+            && self.token.created_at == plan.created
+            && self
+                .token
+                .rotation_revision
+                .as_deref()
+                .is_some_and(|revision| lower_hex(revision, 64) && revision != plan.revision)
     }
 
     fn take_secret(self, plan: &Plan, marker: Arc<()>) -> Result<(TokenRow, Secret), Error> {
@@ -93,37 +191,60 @@ impl Issued {
             Date::parse(&plan.expiry),
         )
         .ok_or(Error::BadResponse)?;
+        Ok(self.reveal(&plan.scope, marker, lifetime, Mutation::Issue))
+    }
+
+    fn reveal(
+        self,
+        scope: &str,
+        marker: Arc<()>,
+        lifetime: Duration,
+        operation: Mutation,
+    ) -> (TokenRow, Secret) {
         let row = TokenRow {
-            name: self.token.name,
-            scopes: plan.scope.clone(),
+            id: self.token.id,
+            name: Some(self.token.name),
+            scopes: TokenScopes {
+                display: scope.to_owned(),
+                readonly: Some(scope.to_owned()),
+            },
             disabled: false,
             expired: false,
+            legacy: Some(false),
+            created_at: Some(self.token.created_at),
             expires_at: self.token.expires_at,
             last_used_at: None,
+            rotation_revision: self.token.rotation_revision,
         };
-        Ok((
+        (
             row,
             Secret {
                 value: self.secret,
                 marker,
                 lifetime,
+                operation,
             },
-        ))
+        )
     }
 }
 
-fn read_scope(scope: &str) -> bool {
+fn lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(super) fn read_scope(scope: &str) -> bool {
     scope.strip_suffix(":read").is_some_and(valid_scope_domain)
 }
 
 pub(super) fn expiry_from_date(date: &str) -> Option<String> {
-    if date.len() != 29 || !date.ends_with(" GMT") {
-        return None;
-    }
-    let expiry = Date::parse(date) + DAY_MS;
-    if !expiry.is_finite() || expiry <= 0.0 {
-        return None;
-    }
+    let expiry = parse_http_date(date)? + DAY_MS;
     let iso = Date::new(&JsValue::from_f64(expiry))
         .to_iso_string()
         .as_string()?;
@@ -131,11 +252,65 @@ pub(super) fn expiry_from_date(date: &str) -> Option<String> {
     Some(format!("{seconds}Z"))
 }
 
+fn parse_http_date(date: &str) -> Option<f64> {
+    if date.len() != 29 || !date.ends_with(" GMT") {
+        return None;
+    }
+    let millis = Date::parse(date);
+    (millis.is_finite() && millis > 0.0).then_some(millis)
+}
+
 fn reveal_lifetime(created: f64, expiry: f64) -> Option<Duration> {
     let duration = expiry - created;
     (1.0..=DAY_MS)
         .contains(&duration)
         .then(|| Duration::from_millis(duration.min(DISPLAY_MS) as u64))
+}
+
+pub(super) fn rotate_token(
+    plan: Rotation,
+    clock: Clock,
+    state: RwSignal<State>,
+    rotated: Callback<TokenRow>,
+) {
+    let marker = Arc::new(());
+    state.set(State::Submitting(marker.clone(), Mutation::Rotate));
+    spawn_local(async move {
+        let path = format!("api/tokens/{}/regenerate", plan.id);
+        let result = api::post_if_match::<Issued>(&path, &plan.revision).await;
+        if state.try_with_untracked(|state| {
+            matches!(state, State::Submitting(current, Mutation::Rotate) if Arc::ptr_eq(current, &marker))
+        }) != Some(true) {
+            return;
+        }
+        let result = result.and_then(|reply| {
+            if !reply.matches_rotation(&plan) {
+                return Err(Error::BadResponse);
+            }
+            let lifetime = reveal_lifetime(
+                clock.now().ok_or(Error::BadResponse)?,
+                Date::parse(&plan.expiry),
+            )
+            .ok_or(Error::BadResponse)?;
+            Ok(reply.reveal(&plan.scope, marker, lifetime, Mutation::Rotate))
+        });
+        match result {
+            Ok((row, secret)) => {
+                let _ = rotated.try_run(row);
+                let _ = state.try_set(State::Revealed(secret));
+            }
+            Err(error) => {
+                let message = match error {
+                    Error::Http(401) => "会话已失效，请重新登录。",
+                    Error::Http(403) => "当前会话或管理入口不允许轮换 API 令牌。",
+                    Error::Http(412) => "令牌状态或版本已变化，请刷新清单后重新核对。",
+                    Error::Http(400) => "轮换条件无效，请刷新令牌清单。",
+                    _ => "无法确认轮换结果，请刷新令牌列表核对。",
+                };
+                let _ = state.try_set(State::Failed(message));
+            }
+        }
+    });
 }
 
 #[component]
@@ -188,7 +363,7 @@ pub(super) fn TokenIssuer(
             return;
         }
         let marker = Arc::new(());
-        state.set(State::Submitting(marker.clone()));
+        state.set(State::Submitting(marker.clone(), Mutation::Issue));
         spawn_local(async move {
             let result = api::post::<Issued>(
                 "api/tokens",
@@ -200,7 +375,7 @@ pub(super) fn TokenIssuer(
             )
             .await;
             if state.try_with_untracked(|state| {
-                matches!(state, State::Submitting(current) if Arc::ptr_eq(current, &marker))
+                matches!(state, State::Submitting(current, Mutation::Issue) if Arc::ptr_eq(current, &marker))
             }) != Some(true) {
                 return;
             }
@@ -289,21 +464,74 @@ pub(super) fn TokenIssuer(
                         </section>
                     }.into_any()
                 }
-                State::Submitting(_) => view! {
-                    <p class="help" role="status">"正在签发只读令牌…"</p>
-                }.into_any(),
-                State::Revealed(secret) => {
-                    let value = secret.value.clone();
-                    let lifetime = secret.lifetime;
-                    let marker = secret.marker.clone();
-                    view! { <SecretView value lifetime marker state/> }.into_any()
-                }
-                State::Failed(message) => {
-                    let message = *message;
-                    view! { <p class="help" role="status">{message}</p> }.into_any()
-                }
+                _ => ().into_any(),
             })}
         </div>
+    }
+}
+
+#[component]
+pub(super) fn RotationView(state: RwSignal<State>, rotate: Callback<Rotation>) -> impl IntoView {
+    view! {
+        {move || state.with(|current| {
+            let State::Rotate(plan) = current else { return None; };
+            let name = plan.name.clone();
+            let id = plan.id.clone();
+            let scope = plan.scope.clone();
+            let expiry = plan.expiry.clone();
+            let datetime = expiry.clone();
+            let plan = plan.clone();
+            Some(view! {
+                <section id="token-rotate-review" class="module-panel configuration-panel"
+                    aria-labelledby="token-rotate-review-heading">
+                    <h2 id="token-rotate-review-heading">"核对轮换信息"</h2>
+                    <dl class="metrics system-details">
+                        <div><dt>"名称"</dt><dd>{name}</dd></div>
+                        <div><dt>"令牌标识"</dt><dd><code id="token-rotate-id">{id}</code></dd></div>
+                        <div><dt>"只读权限"</dt><dd><code>{scope}</code></dd></div>
+                        <div><dt>"原到期时间"</dt><dd>
+                            <time id="token-rotate-expiry" datetime=datetime>{expiry}</time>
+                        </dd></div>
+                    </dl>
+                    <p class="help">"轮换后旧令牌立即失效，权限与到期时间保持原值。"</p>
+                    <div class="overview-heading">
+                        <button type="button" on:click=move |_| rotate.run(plan.clone())>"确认轮换令牌"</button>
+                        <button type="button" class="quiet" on:click=move |_| {
+                            if state.with_untracked(|state| matches!(state, State::Rotate(_))) {
+                                state.set(State::Closed);
+                            }
+                        }>"取消轮换"</button>
+                    </div>
+                </section>
+            })
+        })}
+    }
+}
+
+#[component]
+pub(super) fn TokenResult(state: RwSignal<State>) -> impl IntoView {
+    view! {
+        {move || state.with(|current| match current {
+            State::Submitting(_, operation) => {
+                let pending = match operation {
+                    Mutation::Issue => "正在签发只读令牌…",
+                    Mutation::Rotate => "正在轮换只读令牌…",
+                };
+                view! { <p class="help" role="status">{pending}</p> }.into_any()
+            }
+            State::Revealed(secret) => {
+                let value = secret.value.clone();
+                let lifetime = secret.lifetime;
+                let marker = secret.marker.clone();
+                let operation = secret.operation;
+                view! { <SecretView value lifetime marker operation state/> }.into_any()
+            }
+            State::Failed(message) => {
+                let message = *message;
+                view! { <p class="help" role="status">{message}</p> }.into_any()
+            }
+            _ => ().into_any(),
+        })}
     }
 }
 
@@ -312,6 +540,7 @@ fn SecretView(
     value: String,
     lifetime: Duration,
     marker: Arc<()>,
+    operation: Mutation,
     state: RwSignal<State>,
 ) -> impl IntoView {
     let clear = move || {
@@ -327,9 +556,13 @@ fn SecretView(
         return ().into_any();
     };
     on_cleanup(move || timer.clear());
+    let title = match operation {
+        Mutation::Issue => "只读令牌已签发",
+        Mutation::Rotate => "只读令牌已轮换",
+    };
     view! {
-        <section id="issued-token-panel" aria-labelledby="issued-token-heading">
-            <h3 id="issued-token-heading">"只读令牌已签发"</h3>
+        <section id="issued-token-panel" class="module-panel configuration-panel" aria-labelledby="issued-token-heading">
+            <h3 id="issued-token-heading">{title}</h3>
             <p class="help">"令牌明文仅在此显示一次，最多保留 60 秒。"</p>
             <p class="help"><code id="issued-token-secret">{value}</code></p>
             <button type="button" class="quiet" on:click=move |_| clear()>"关闭令牌明文"</button>
@@ -414,5 +647,40 @@ mod tests {
         assert_eq!(reveal_lifetime(1.0, DAY_MS + 2.0), None);
         assert_eq!(reveal_lifetime(1.0, 1.0), None);
         assert_eq!(reveal_lifetime(f64::NAN, 1.0), None);
+    }
+
+    #[test]
+    fn rotation_acknowledges_the_exact_target_and_a_new_revision() {
+        let target = Rotation {
+            id: "aabbCCDDee01".into(),
+            name: "监控".into(),
+            scope: "cron:read".into(),
+            created: "2026-11-20T12:00:00Z".into(),
+            expiry: "2026-12-02T12:00:00Z".into(),
+            revision: "a".repeat(64),
+        };
+        assert!(valid_id(&target.id));
+        assert!(!valid_id("abc%2F012345"));
+        let mut response = serde_json::json!({"token":{
+            "id":target.id,"name":target.name,"scopes":[target.scope],
+            "createdAt":target.created,"expiresAt":target.expiry,
+            "disabled":false,"expired":false,"legacy":false,
+            "rotationRevision":"b".repeat(64)
+        },"secret":format!("gtl_{}", "a".repeat(48))});
+        let accepts = |body: &serde_json::Value| {
+            serde_json::from_value::<Issued>(body.clone())
+                .unwrap()
+                .matches_rotation(&target)
+        };
+        assert!(accepts(&response));
+        let new_revision = response["token"]["rotationRevision"].clone();
+        response["token"]["rotationRevision"] = serde_json::json!(target.revision);
+        assert!(!accepts(&response));
+        response["token"]["rotationRevision"] = new_revision;
+        response["token"]["id"] = serde_json::json!(target.id.to_lowercase());
+        assert!(!accepts(&response));
+        response["token"]["id"] = serde_json::json!(target.id);
+        response["token"]["scopes"] = serde_json::json!(["cron:read", "logs:read"]);
+        assert!(!accepts(&response));
     }
 }

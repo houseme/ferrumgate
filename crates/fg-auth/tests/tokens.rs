@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use aws_lc_rs::digest;
-use fg_auth::token::{TokenError, TokenInput, TokenManager};
+use fg_auth::token::{TokenChangeError, TokenError, TokenInput, TokenManager};
 use fg_config::ConfigStore;
 use serde_json::{Value, json};
 use time::{OffsetDateTime, macros::datetime};
@@ -77,6 +77,139 @@ fn token_signing_keeps_plaintext_one_time_and_rotation_invalidates_old_value() -
         Err(TokenError::Invalid)
     ));
     assert!(store.versions("tokens")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn conditional_rotation_serializes_concurrent_requests_for_the_same_revision() -> Result<()> {
+    use std::{sync::Barrier, thread};
+
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    let tokens = TokenManager::open(store.clone(), domains(), Instant::now())?;
+    let now = OffsetDateTime::now_utc();
+    let expires = now + time::Duration::hours(1);
+    let (view, original) = tokens.create(
+        TokenInput {
+            scopes: vec!["logs:read".into()],
+            expires_at: Some(expires),
+            ..input()
+        },
+        now,
+    )?;
+    let revision = view
+        .rotation_revision
+        .as_deref()
+        .context("rotation revision")?;
+    assert_eq!(revision.len(), 64);
+    assert!(
+        revision
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    let stored: Value =
+        serde_json::from_slice(&store.load_raw("tokens")?.context("stored token")?)?;
+    assert_ne!(stored["tokens"][0]["hash"], revision);
+    assert!(stored["tokens"][0].get("rotationRevision").is_none());
+    let day_before = expires - time::Duration::hours(24);
+    assert!(
+        tokens.list(day_before - time::Duration::nanoseconds(1))[0]
+            .rotation_revision
+            .is_none()
+    );
+    assert_eq!(
+        tokens.list(day_before)[0].rotation_revision.as_deref(),
+        Some(revision)
+    );
+    assert!(tokens.list(expires)[0].rotation_revision.is_none());
+
+    tokens.authenticate(&original, now, Some("192.0.2.5".parse()?))?;
+    assert!(tokens.flush_usage_on_shutdown()?);
+    assert_eq!(
+        tokens.list(now)[0].rotation_revision.as_deref(),
+        Some(revision)
+    );
+    let start = Barrier::new(2);
+    let rotate = || {
+        start.wait();
+        tokens.regenerate_if_revision(&view.id, revision)
+    };
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(rotate);
+        let second = scope.spawn(rotate);
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let ((rotated, fresh), stale) = match (first, second) {
+        (Ok(success), Err(stale)) | (Err(stale), Ok(success)) => (success, stale),
+        _ => anyhow::bail!("one conditional rotation should commit"),
+    };
+    assert!(matches!(
+        stale.downcast_ref::<TokenChangeError>(),
+        Some(TokenChangeError::RotationPrecondition)
+    ));
+    let fresh_revision = rotated
+        .rotation_revision
+        .as_deref()
+        .context("new rotation revision")?;
+    assert_ne!(revision, fresh_revision);
+    assert_eq!(rotated.created_at, view.created_at);
+    assert_eq!(rotated.expires_at, view.expires_at);
+    assert_eq!(rotated.scopes, view.scopes);
+    assert_eq!(rotated.last_used_at, None);
+    assert!(matches!(
+        tokens.authenticate(&original, now, None),
+        Err(TokenError::Invalid)
+    ));
+    assert!(tokens.authenticate(&fresh, now, None).is_ok());
+
+    tokens.set_group(std::slice::from_ref(&view.id), "changed")?;
+    let bytes = store.load_raw("tokens")?.context("changed token")?;
+    assert!(matches!(
+        tokens
+            .regenerate_if_revision(&view.id, fresh_revision)
+            .err()
+            .and_then(|error| error.downcast::<TokenChangeError>().ok()),
+        Some(TokenChangeError::RotationPrecondition)
+    ));
+    assert_eq!(store.load_raw("tokens")?.as_deref(), Some(bytes.as_slice()));
+    Ok(())
+}
+
+#[test]
+fn conditional_rotation_omits_revisions_for_ineligible_tokens() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    let tokens = TokenManager::open(store, domains(), Instant::now())?;
+    let now = OffsetDateTime::now_utc();
+    let soon = Some(now + time::Duration::hours(1));
+    for (scopes, expires_at, disabled) in [
+        (vec!["*:read"], soon, false),
+        (vec!["logs:write"], soon, false),
+        (vec!["logs:read", "webservice:read"], soon, false),
+        (vec!["logs:read"], None, false),
+        (vec!["logs:read"], soon, true),
+        (
+            vec!["logs:read"],
+            Some(now + time::Duration::hours(25)),
+            false,
+        ),
+    ] {
+        let (view, _) = tokens.create(
+            TokenInput {
+                scopes: scopes.into_iter().map(str::to_owned).collect(),
+                expires_at,
+                disabled,
+                ..input()
+            },
+            now,
+        )?;
+        assert!(view.rotation_revision.is_none());
+        assert!(
+            serde_json::to_value(view)?
+                .get("rotationRevision")
+                .is_none()
+        );
+    }
     Ok(())
 }
 

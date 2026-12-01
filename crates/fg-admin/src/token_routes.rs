@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::Path,
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, header},
 };
 use fg_auth::token::{TokenChangeError, TokenInput, TokenManager, TokenView};
 use fg_core::registry::{CATALOG, Enabled, Registry, Status};
@@ -12,7 +12,11 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
-use crate::{ApiError, ApiJson, ApiRouter, RouteModels, http::run_blocking, models::OkResponse};
+use crate::{
+    ApiError, ApiJson, ApiRouter, RouteModels,
+    http::{run_blocking, single_header},
+    models::OkResponse,
+};
 
 #[derive(Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -120,6 +124,10 @@ impl Writes {
             Some(TokenChangeError::NotFound) => {
                 ApiError::new(StatusCode::NOT_FOUND, "API token was not found")
             }
+            Some(TokenChangeError::RotationPrecondition) => ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "API token rotation candidate no longer matches",
+            ),
             None => ApiError::internal(),
         })
     }
@@ -189,12 +197,22 @@ pub(super) fn mount(
             Method::POST,
             "/api/tokens/{id}/regenerate",
             "Rotate an API token",
-            RouteModels::default().response::<Issued>(),
-            move |Path(id): Path<String>| async move {
+            RouteModels {
+                parameters: vec![serde_json::json!({
+                    "name":"If-Match", "in":"header", "required":false,
+                    "description":"Strong revision for conditional rotation of an eligible short-lived single-scope read token. A stale or ineligible candidate returns 412.",
+                    "schema":{"type":"string", "pattern":"^\"[0-9a-f]{64}\"$"}
+                })],
+                ..RouteModels::default().response::<Issued>()
+            },
+            move |Path(id): Path<String>, headers: HeaderMap| async move {
+                let revision = rotation_precondition(&headers)?.map(str::to_owned);
                 rotate
                     .run(move |tokens| {
-                        let (token, secret) =
-                            tokens.regenerate_with_view(&id, OffsetDateTime::now_utc())?;
+                        let (token, secret) = match revision.as_deref() {
+                            Some(revision) => tokens.regenerate_if_revision(&id, revision)?,
+                            None => tokens.regenerate_with_view(&id, OffsetDateTime::now_utc())?,
+                        };
                         Ok(Issued { token, secret })
                     })
                     .await
@@ -246,6 +264,28 @@ pub(super) fn mount(
                     .await
             },
         )
+}
+
+fn rotation_precondition(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+    single_header(headers, header::IF_MATCH)
+        .map(|header| {
+            header
+                .and_then(|tag| tag.strip_prefix('"'))
+                .and_then(|tag| tag.strip_suffix('"'))
+                .filter(|tag| {
+                    tag.len() == 64
+                        && tag
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                })
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid API token rotation revision",
+                    )
+                })
+        })
+        .transpose()
 }
 
 #[derive(Deserialize, JsonSchema)]
