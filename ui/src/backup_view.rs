@@ -131,6 +131,20 @@ struct BackupList {
     local_download_available: bool,
 }
 
+impl BackupList {
+    fn matching(&self, encrypted: Option<bool>) -> impl Iterator<Item = &BackupEntry> {
+        self.backups
+            .iter()
+            .filter(move |entry| encrypted.is_none_or(|state| entry.encrypted == state))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ArchiveQuery {
+    page: usize,
+    encrypted: Option<bool>,
+}
+
 #[derive(Default)]
 struct ArchiveInventory {
     snapshot: Option<BackupList>,
@@ -138,14 +152,18 @@ struct ArchiveInventory {
 }
 
 impl ArchiveInventory {
-    fn apply(&mut self, result: Result<BackupList, Error>, requested: usize) -> usize {
+    fn apply(&mut self, result: Result<BackupList, Error>, query: ArchiveQuery) -> usize {
         match result {
             Ok(mut list) => {
                 list.backups.retain(|entry| safe_archive_name(&entry.name));
-                let page = paginate(&list.backups, requested, DEFAULT_PAGE_SIZE).number;
+                let pages = list
+                    .matching(query.encrypted)
+                    .count()
+                    .div_ceil(DEFAULT_PAGE_SIZE)
+                    .max(1);
                 self.snapshot = Some(list);
                 self.error = None;
-                page
+                query.page.clamp(1, pages)
             }
             Err(error) => {
                 if !matches!(
@@ -156,7 +174,7 @@ impl ArchiveInventory {
                 }
                 self.error = Some(error);
                 if self.snapshot.is_some() {
-                    requested
+                    query.page
                 } else {
                     1
                 }
@@ -449,16 +467,19 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             Some((status.enabled, status.schedule.clone()))
         })
     });
-    let page = RwSignal::new(1_usize);
+    let archive_query = RwSignal::new(ArchiveQuery {
+        page: 1,
+        encrypted: None,
+    });
     let inventory = RwSignal::new(ArchiveInventory::default());
     let archives = Action::new_local(move |_: &()| async move {
         let result = api::get::<BackupList>("api/backup/list").await;
-        let Some(requested) = page.try_get_untracked() else {
+        let Some(query) = archive_query.try_get_untracked() else {
             return;
         };
         batch(|| {
-            if let Some(next_page) = inventory.try_update(|list| list.apply(result, requested)) {
-                let _ = page.try_set(next_page);
+            if let Some(next_page) = inventory.try_update(|list| list.apply(result, query)) {
+                let _ = archive_query.try_update(|query| query.page = next_page);
             }
         });
     });
@@ -499,6 +520,29 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             <section class="module-panel configuration-panel" aria-labelledby="backup-archive-heading"
                 aria-busy=move || if archives.pending().get() { "true" } else { "false" }>
                 <h2 id="backup-archive-heading">"本地归档"</h2>
+                <div class="configuration-toolbar">
+                    <label for="backup-archive-encryption">"加密状态"</label>
+                    <select id="backup-archive-encryption" prop:value=move || match archive_query.get().encrypted {
+                        Some(true) => "encrypted",
+                        Some(false) => "plain",
+                        None => "",
+                    } on:change=move |event| {
+                        let encrypted = match event_target_value(&event).as_str() {
+                            "encrypted" => Some(true),
+                            "plain" => Some(false),
+                            _ => None,
+                        };
+                        batch(|| {
+                            archive_query.set(ArchiveQuery { page: 1, encrypted });
+                            selection.set(None);
+                            verification.archive.set(None);
+                        });
+                    }>
+                        <option value="">"全部"</option>
+                        <option value="encrypted">"已加密"</option>
+                        <option value="plain">"未加密"</option>
+                    </select>
+                </div>
                 {move || inventory.with(|inventory| {
                     let pending = archives.pending().get();
                     let fresh = !pending && inventory.error.is_none();
@@ -514,7 +558,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                             view! { <p class="list-empty" role="status">{text}</p> }.into_any()
                         } else {
                             archive_table(
-                                list, page, administrator && fresh, selection, preflight_running,
+                                list, archive_query, administrator && fresh, selection, preflight_running,
                                 archives.pending(), verification,
                             ).into_any()
                         }
@@ -730,15 +774,19 @@ fn BackupPolicies(
 
 fn archive_table(
     list: &BackupList,
-    page: RwSignal<usize>,
+    query: RwSignal<ArchiveQuery>,
     administrator: bool,
     selection: RwSignal<Option<ArchivePreflight>>,
     preflight_running: RwSignal<bool>,
     archives_pending: Memo<bool>,
     verification: VerificationState,
 ) -> impl IntoView + use<> {
-    let entries = &list.backups;
-    let window = paginate(entries, page.get(), DEFAULT_PAGE_SIZE);
+    let requested = query.get();
+    let entries = list.matching(requested.encrypted).collect::<Vec<_>>();
+    if entries.is_empty() {
+        return view! { <p class="list-empty" role="status">"暂无匹配的归档。"</p> }.into_any();
+    }
+    let window = paginate(&entries, requested.page, DEFAULT_PAGE_SIZE);
     let current = window.number;
     let count = window.count;
     let page_status = format!("第 {current} / {count} 页，共 {} 项", entries.len());
@@ -810,11 +858,12 @@ fn archive_table(
         <div class="list-pagination">
             <span role="status">{page_status}</span>
             <button class="quiet" type="button" disabled=current == 1
-                on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+                on:click=move |_| query.update(|query| query.page = current.saturating_sub(1))>"上一页"</button>
             <button class="quiet" type="button" disabled={current >= count}
-                on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+                on:click=move |_| query.update(|query| query.page = current.saturating_add(1))>"下一页"</button>
         </div>
     }
+    .into_any()
 }
 
 fn retention_value(limit: u32, unit: &str) -> String {
@@ -1261,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_inventory_keeps_order_and_page_only_for_success_or_transient_errors() {
+    fn archive_inventory_filters_in_order_and_clamps_pages_after_refresh() {
         let list = |length| BackupList {
             backups: (0..length)
                 .rev()
@@ -1269,20 +1318,32 @@ mod tests {
                     name: format!("archive-{index:03}.zip"),
                     size: 32,
                     created_at: "2026-12-01T00:00:00Z".into(),
-                    encrypted: false,
+                    encrypted: index % 2 == 0,
                     target: Some(BackupTarget::Local),
                 })
                 .collect(),
             local_download_available: true,
         };
         let mut inventory = ArchiveInventory::default();
-        assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE * 2)), 2), 2);
-        assert_eq!(inventory.apply(Err(Error::Http(503)), 2), 2);
+        let query = ArchiveQuery {
+            page: 2,
+            encrypted: Some(true),
+        };
+        let size = DEFAULT_PAGE_SIZE * 4;
+        assert_eq!(inventory.apply(Ok(list(size)), query), 2);
+        assert_eq!(inventory.apply(Err(Error::Http(503)), query), 2);
         assert!(matches!(inventory.error, Some(Error::Http(503))));
-        let saved = &inventory.snapshot.as_ref().unwrap().backups;
-        assert_eq!(saved.first().unwrap().name, "archive-099.zip");
-        assert_eq!(saved.last().unwrap().name, "archive-000.zip");
-        assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE)), 2), 1);
+        let saved = inventory.snapshot.as_ref().unwrap();
+        let encrypted = saved.matching(Some(true)).collect::<Vec<_>>();
+        assert_eq!(encrypted.len(), size / 2);
+        assert_eq!(
+            encrypted.first().unwrap().name,
+            format!("archive-{:03}.zip", size - 2)
+        );
+        assert_eq!(encrypted.last().unwrap().name, "archive-000.zip");
+        assert_eq!(saved.matching(Some(false)).count(), size / 2);
+        assert_eq!(saved.matching(None).count(), size);
+        assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE * 2)), query), 1);
         assert!(inventory.error.is_none());
         for error in [
             Error::Http(401),
@@ -1290,8 +1351,8 @@ mod tests {
             Error::Http(404),
             Error::BadResponse,
         ] {
-            assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE * 2)), 2), 2);
-            assert_eq!(inventory.apply(Err(error), 2), 1);
+            assert_eq!(inventory.apply(Ok(list(size)), query), 2);
+            assert_eq!(inventory.apply(Err(error), query), 1);
             assert!(inventory.snapshot.is_none());
         }
     }
