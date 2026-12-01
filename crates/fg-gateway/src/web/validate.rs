@@ -7,6 +7,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use fg_net::source_rule::compile_networks;
 
@@ -28,6 +29,16 @@ pub struct Problem {
 }
 
 const MAX_ACTIVE_LISTENERS: usize = 64;
+
+pub(crate) fn listener_address(listener: &Listener) -> SocketAddr {
+    SocketAddr::new(
+        listener
+            .listen_ip
+            .parse()
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        listener.port,
+    )
+}
 
 pub(crate) fn active_listeners(
     enabled: bool,

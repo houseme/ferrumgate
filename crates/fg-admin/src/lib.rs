@@ -31,7 +31,7 @@ mod upload;
 
 pub use assets::{AdminAssets, Asset};
 pub use audit::{AuditLog, Category, Entry};
-pub use changeset::PortforwardBatchCheck;
+pub use changeset::{ListenerBatchCheck, ListenerBatchChecks};
 pub use collection::{Collection, CollectionPaths, ItemChange, SECRET_MASK, keep_secret};
 pub use fnos::mount_fnos_login;
 pub use http::{ApiError, ApiJson};

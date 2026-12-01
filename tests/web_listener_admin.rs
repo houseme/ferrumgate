@@ -106,6 +106,144 @@ async fn start(
 }
 
 #[tokio::test]
+async fn web_listener_batch_preflight_checks_only_new_bindings_and_leaves_files_intact()
+-> Result<()> {
+    const PREVIEW: &str = "/api/system/access-path/check";
+    const PASSWORD: &str = "Fixture-listener-preview$321";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username":"operator",
+            "passwordHash":bcrypt::hash(PASSWORD, 4)?,
+            "sessionSecret":"fixture-session-secret-for-web-listener-preflight"
+        }),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let busy_port = occupied.local_addr()?.port();
+    let ports = free_tcp_ports(2)?;
+    store.save(
+        "webservice",
+        &json!({
+            "settings": {"enable":true},
+            "listeners": [
+                {"key":"edge","enable":true,"listenIp":"127.0.0.1","port":ports[0],
+                 "sites":[{"key":"keep","enable":true,"domains":["keep.test"],
+                           "siteType":"text","textBody":"still serving"}]},
+                {"key":"busy","enable":false,"listenIp":"","port":busy_port},
+                {"key":"free","enable":false,"listenIp":"127.0.0.1","port":ports[1]}
+            ]
+        }),
+    )?;
+    let (mut child, _logs, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let mut login = request(
+        Method::POST,
+        "/api/login",
+        "localhost",
+        full(json!({"username":"operator","password":PASSWORD}).to_string()),
+    );
+    login
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    let login = send(&mut admin, login).await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let session = login
+        .headers()
+        .get(header::SET_COOKIE)
+        .context("admin cookie")?
+        .to_str()?
+        .split(';')
+        .next()
+        .and_then(|value| value.strip_prefix("gately_token="))
+        .context("admin session")?
+        .to_owned();
+    login.into_body().collect().await?;
+
+    let before = store.load_raw("webservice")?;
+    let history_count = store.versions("webservice")?.len();
+    let preview = |keys: &[&str], enable: bool| {
+        json!({
+            "method":"PUT",
+            "path":"/api/webservice/listeners-enable",
+            "body":{"keys":keys,"enable":enable},
+        })
+    };
+    for (bearer, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(write.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            api(
+                &mut admin,
+                Method::POST,
+                PREVIEW,
+                bearer,
+                preview(&["free"], true)
+            )
+            .await?
+            .0,
+            expected
+        );
+    }
+    let (status, _, findings) = api(
+        &mut admin,
+        Method::POST,
+        PREVIEW,
+        Some(&session),
+        preview(&["edge", "busy", "free"], true),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{findings}");
+    let findings = findings.as_array().context("bind findings")?;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["kind"], "listenUnavailable");
+    assert_eq!(findings[0]["module"], "webservice");
+    assert_eq!(findings[0]["addr"], format!("0.0.0.0:{busy_port}"));
+    assert_eq!(findings[0]["fields"], json!(["listenIp", "port"]));
+    assert_eq!(
+        api(
+            &mut admin,
+            Method::POST,
+            PREVIEW,
+            Some(&session),
+            preview(&["missing"], true)
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        api(
+            &mut admin,
+            Method::POST,
+            PREVIEW,
+            Some(&session),
+            preview(&["edge"], false)
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let _released = std::net::TcpListener::bind(("127.0.0.1", ports[1]))?;
+    let service = SocketAddr::from(([127, 0, 0, 1], ports[0]));
+    let mut client = http_client(connect(service).await?).await?;
+    assert_eq!(
+        get(&mut client, "keep.test", "/").await?,
+        (200, Bytes::from_static(b"still serving"))
+    );
+    assert_eq!(store.load_raw("webservice")?, before);
+    assert_eq!(store.versions("webservice")?.len(), history_count);
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn login_appearance_preview_is_scoped_bounded_and_inert() -> Result<()> {
     const PREVIEW: &str = "/api/webservice/loginpage/preview";
     let directory = tempfile::tempdir()?;

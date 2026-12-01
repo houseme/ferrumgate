@@ -8,14 +8,13 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter};
 use fg_config::ConfigStore;
-use fg_core::access_path::{PathRisk, RiskKind};
+use fg_core::access_path::PathRisk;
 use fg_gateway::l4::portforward::{
     FileConfig, Rule, Settings, normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Semaphore;
 
 const CONFIG: &str = "portforward";
@@ -44,42 +43,12 @@ pub(super) fn check_batch_listeners(
     };
     let (_, config) = load_config(store).map_err(error)?;
     let (tcp, udp) = routes::batch_enable_listeners(config, batch).map_err(error)?;
-    let mut held = Vec::with_capacity(tcp.len() + udp.len());
-    let mut findings = Vec::new();
-    for (addresses, kind, protocol, name) in [
-        (tcp, Type::STREAM, Protocol::TCP, "TCP"),
-        (udp, Type::DGRAM, Protocol::UDP, "UDP"),
-    ] {
-        for address in addresses {
-            let reason = if address.port() == 0 {
-                "port 0 selects a dynamic port and cannot be preflighted".to_owned()
-            } else {
-                let attempt = Socket::new(Domain::for_address(address), kind, Some(protocol))
-                    .and_then(|socket| {
-                        socket.bind(&address.into())?;
-                        Ok(socket)
-                    });
-                match attempt {
-                    Ok(socket) => {
-                        // TCP stays bound without listen(), so this preview
-                        // never accepts connections on a proposed address.
-                        held.push(socket);
-                        continue;
-                    }
-                    Err(error) => error.to_string(),
-                }
-            };
-            findings.push(PathRisk {
-                kind: RiskKind::ListenUnavailable,
-                hop: 0,
-                module: CONFIG.to_owned(),
-                fields: vec!["listen_address".to_owned(), "listen_ports".to_owned()],
-                addr: address.to_string(),
-                error: format!("{name}: {reason}"),
-            });
-        }
-    }
-    Ok(findings)
+    Ok(super::listener_preflight::probe(
+        CONFIG,
+        &["listen_address", "listen_ports"],
+        tcp,
+        udp,
+    ))
 }
 
 fn load_config(store: &ConfigStore) -> Result<(Option<Vec<u8>>, FileConfig), Failure> {
