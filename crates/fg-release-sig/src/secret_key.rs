@@ -287,7 +287,11 @@ impl SecretKey {
         let expected_cksum = &keynum_sk[72..104];
         let actual_cksum = compute_secret_checksum(&id_bytes, sk_64);
 
-        if !bool::from(actual_cksum.ct_eq(expected_cksum)) {
+        // Upstream `minisign -G -W` leaves the checksum zeroed for plaintext
+        // keys. A supplied checksum still has to match, including for scrypt.
+        let missing_plaintext_checksum =
+            kdf_alg == KDF_ALG_NONE && expected_cksum == [0; CHECKSUM_LEN];
+        if !missing_plaintext_checksum && !bool::from(actual_cksum.ct_eq(expected_cksum)) {
             keynum_sk.fill(0);
             bail!("minisign secret key checksum mismatch (wrong password or corrupted key)");
         }
@@ -492,6 +496,23 @@ fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_upstream_plaintext_keys_without_a_checksum() -> Result<()> {
+        let key = SecretKey::from_seed(KeyId([8; 8]), [0x55; 32]);
+        let encoded = key.encode_unencrypted();
+        let mut blob = STANDARD.decode(encoded.lines().nth(1).unwrap())?;
+        blob[SECRET_KEY_BLOB_LEN - CHECKSUM_LEN..].fill(0);
+
+        let imported = SecretKey::parse(&STANDARD.encode(&blob), "")?;
+        assert_eq!(imported.public_key(), key.public_key());
+
+        // The plaintext seed must still derive the stored public key.
+        blob[SECRET_KEY_BLOB_LEN - CHECKSUM_LEN - PUBLIC_KEY_LEN] ^= 1;
+        let error = SecretKey::parse(&STANDARD.encode(&blob), "").unwrap_err();
+        assert!(error.to_string().contains("public component mismatch"));
+        Ok(())
+    }
 
     #[test]
     fn secret_key_parse_rejects_malformed_blobs() {

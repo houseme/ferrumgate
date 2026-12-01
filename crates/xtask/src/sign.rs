@@ -6,6 +6,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+use fg_release_sig::SIGNATURE_FILE;
 use fg_release_sig::{ChecksumEntry, SecretKey, artifact_name_key};
 
 use crate::package::tools::{sha256_file, verify_file_sha256};
@@ -14,6 +16,7 @@ const USAGE: &str = "cargo run -p xtask -- sign <command>\n\
     keygen --dir <dir> --password-file <file>\n\
     checksums --output <file> <artifact>...\n\
     sign --checksums <file> --key <file> --password-file <file> --trusted-comment <text>\n\
+    bundle --out-dir <dir> --key <file> --password-file <file> --public-key <file> --trusted-comment <text> --artifacts <file>...\n\
     verify --checksums <file> --signature <file> --public-key <file> --artifact <file>\n\
     verify-all --checksums <file> --signature <file> --public-key <file> --artifacts <file>...";
 // Use the same checksum and signature limits as the online upgrade path.
@@ -31,6 +34,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             "keygen" => keygen(flags)?,
             "checksums" => checksums(flags)?,
             "sign" => sign(flags)?,
+            "bundle" => bundle(flags)?,
             "verify" => verify(flags)?,
             "verify-all" => verify_all(flags)?,
             _ => bail!("unknown sign subcommand; usage: {USAGE}"),
@@ -92,6 +96,11 @@ fn checksums(args: &[String]) -> Result<()> {
     );
     let output = Path::new(output);
     require_new_file(output)?;
+    let manifest = generate_checksums(artifacts)?;
+    write_new_file(output, manifest.as_bytes())
+}
+
+fn generate_checksums(artifacts: &[String]) -> Result<String> {
     let mut seen = HashSet::new();
     let mut manifest_bytes = 0;
     let mut paths: Vec<_> = artifacts
@@ -122,7 +131,7 @@ fn checksums(args: &[String]) -> Result<()> {
         use std::fmt::Write as _;
         writeln!(candidate, "{hash}  {filename}")?;
     }
-    write_new_file(output, candidate.as_bytes())
+    Ok(candidate)
 }
 
 fn sign(args: &[String]) -> Result<()> {
@@ -142,21 +151,88 @@ fn sign(args: &[String]) -> Result<()> {
     let manifest = std::str::from_utf8(&checksums).context("checksum file is not valid UTF-8")?;
     fg_release_sig::verify_checksums_file(manifest)?;
 
-    let password = read_private_file(Path::new(password_file), "password file")?;
-    let password = parse_password(&password)?;
-    let secret = read_private_file(Path::new(secret), "private key file")?;
-    let secret = std::str::from_utf8(&secret).context("private key file is not valid UTF-8")?;
-    let key = SecretKey::parse(secret, password).context("open release private key")?;
-    let candidate = key.sign(&checksums, "FerrumGate release signature", comment)?;
-    ensure!(
-        candidate.len() as u64 <= MAX_SIGNATURE,
-        "signature exceeds {MAX_SIGNATURE} bytes"
-    );
+    let key = load_signing_key(secret, password_file)?;
+    let candidate = sign_checksums(&key, &checksums, comment)?;
     let public_key = key.public_key().to_pub_file("");
     let key_id = fg_release_sig::verify(&[&public_key], &checksums, &candidate)?;
     write_new_file(output, &candidate)?;
     println!("Wrote {} with minisign key {key_id}", output.display());
     Ok(())
+}
+
+fn load_signing_key(secret: &str, password_file: &str) -> Result<SecretKey> {
+    let password = read_private_file(Path::new(password_file), "password file")?;
+    let password = parse_password(&password)?;
+    let secret = read_private_file(Path::new(secret), "private key file")?;
+    let secret = std::str::from_utf8(&secret).context("private key file is not valid UTF-8")?;
+    SecretKey::parse(secret, password).context("open release private key")
+}
+
+fn sign_checksums(key: &SecretKey, checksums: &[u8], comment: &str) -> Result<Vec<u8>> {
+    let candidate = key.sign(checksums, "FerrumGate release signature", comment)?;
+    ensure!(
+        candidate.len() as u64 <= MAX_SIGNATURE,
+        "signature exceeds {MAX_SIGNATURE} bytes"
+    );
+    Ok(candidate)
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn bundle(args: &[String]) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let (flags, artifacts) = artifact_options(args)?;
+    let [output, secret, password_file, public_key, comment] = options(
+        flags,
+        [
+            "--out-dir",
+            "--key",
+            "--password-file",
+            "--public-key",
+            "--trusted-comment",
+        ],
+    )?;
+    let output = Path::new(output);
+    require_new_file(output)?;
+
+    for artifact in artifacts.iter().map(Path::new) {
+        ensure!(
+            artifact.symlink_metadata()?.is_file(),
+            "artifact must be a regular file: {}",
+            artifact.display()
+        );
+    }
+    let checksums = generate_checksums(artifacts)?;
+    let key = load_signing_key(secret, password_file)?;
+    let signature = sign_checksums(&key, checksums.as_bytes(), comment)?;
+    let (key_id, entries) =
+        verify_manifest_bytes(Path::new(public_key), checksums.as_bytes(), &signature)?;
+    verify_artifacts(&entries, artifacts)?;
+
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staged = tempfile::tempdir_in(parent).context("stage signed release manifest")?;
+    write_new_file(&staged.path().join("checksums.txt"), checksums.as_bytes())?;
+    write_new_file(&staged.path().join(SIGNATURE_FILE), &signature)?;
+    renameat_with(CWD, staged.path(), CWD, output, RenameFlags::NOREPLACE).with_context(|| {
+        format!(
+            "publish signed release manifest to {} without overwriting",
+            output.display()
+        )
+    })?;
+    println!(
+        "Verified and wrote checksums for {} artifacts (minisign key {key_id}) in {}",
+        entries.len(),
+        output.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn bundle(_args: &[String]) -> Result<()> {
+    bail!("preparing a signed release bundle requires Linux or macOS")
 }
 
 fn verify(args: &[String]) -> Result<()> {
@@ -185,6 +261,19 @@ fn verify(args: &[String]) -> Result<()> {
 }
 
 fn verify_all(args: &[String]) -> Result<()> {
+    let (flags, artifacts) = artifact_options(args)?;
+    let [checksums, signature, public_key] =
+        options(flags, ["--checksums", "--signature", "--public-key"])?.map(Path::new);
+    let (key_id, entries) = verify_manifest(checksums, signature, public_key)?;
+    verify_artifacts(&entries, artifacts)?;
+    println!(
+        "Verified all {} signed artifacts (minisign key {key_id})",
+        entries.len()
+    );
+    Ok(())
+}
+
+fn artifact_options(args: &[String]) -> Result<(&[String], &[String])> {
     let artifacts_start = args
         .iter()
         .position(|argument| argument == "--artifacts")
@@ -194,13 +283,10 @@ fn verify_all(args: &[String]) -> Result<()> {
         !artifacts.is_empty(),
         "--artifacts requires at least one file"
     );
-    let [checksums, signature, public_key] = options(
-        &args[..artifacts_start],
-        ["--checksums", "--signature", "--public-key"],
-    )?
-    .map(Path::new);
+    Ok((&args[..artifacts_start], artifacts))
+}
 
-    let (key_id, entries) = verify_manifest(checksums, signature, public_key)?;
+fn verify_artifacts(entries: &[ChecksumEntry], artifacts: &[String]) -> Result<()> {
     let mut signed: HashMap<_, _> = entries
         .iter()
         .map(|entry| (entry.filename.as_str(), None))
@@ -232,10 +318,6 @@ fn verify_all(args: &[String]) -> Result<()> {
         );
         verify_file_sha256(artifact, &entry.sha256)?;
     }
-    println!(
-        "Verified all {} signed artifacts (minisign key {key_id})",
-        entries.len()
-    );
     Ok(())
 }
 
@@ -244,14 +326,22 @@ fn verify_manifest(
     signature: &Path,
     public_key: &Path,
 ) -> Result<(String, Vec<ChecksumEntry>)> {
-    let key = read_metadata(public_key, MAX_PUBLIC_KEY)?;
-    let key = std::str::from_utf8(&key).context("public key is not valid UTF-8")?;
     let checksums = read_metadata(checksums, MAX_CHECKSUMS)?;
     let signature = read_metadata(signature, MAX_SIGNATURE)?;
-    let key_id = fg_release_sig::verify(&[key], &checksums, &signature)
+    verify_manifest_bytes(public_key, &checksums, &signature)
+}
+
+fn verify_manifest_bytes(
+    public_key: &Path,
+    checksums: &[u8],
+    signature: &[u8],
+) -> Result<(String, Vec<ChecksumEntry>)> {
+    let key = read_metadata(public_key, MAX_PUBLIC_KEY)?;
+    let key = std::str::from_utf8(&key).context("public key is not valid UTF-8")?;
+    let key_id = fg_release_sig::verify(&[key], checksums, signature)
         .context("verify release checksum signature")?;
 
-    let checksums = std::str::from_utf8(&checksums).context("checksum file is not valid UTF-8")?;
+    let checksums = std::str::from_utf8(checksums).context("checksum file is not valid UTF-8")?;
     Ok((key_id, fg_release_sig::verify_checksums_file(checksums)?))
 }
 

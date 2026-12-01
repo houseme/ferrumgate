@@ -150,6 +150,108 @@ fn signs_with_private_files_and_rejects_existing_or_invalid_output() {
     assert!(!directory.path().join("fgate.pub").exists());
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn signed_bundle_requires_the_independent_public_key_and_publishes_both_files() -> anyhow::Result<()>
+{
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let output = root.join("signed");
+    let key_path = root.join("fixture.key");
+    let password_path = root.join("password-file");
+    let public_path = root.join("trusted.pub");
+    let first = root.join("a.tar.gz");
+    let second = root.join("b.ipk");
+    let link = root.join("link.ipk");
+    let password = "offline-fixture-only-password";
+    let key_id = KeyId([7; 8]);
+    let key = SecretKey::from_seed(key_id, [8; 32]);
+    // Matching IDs alone cannot authorize a different signing key.
+    let wrong_key = SecretKey::from_seed(key_id, [9; 32]);
+    fs::write(
+        &key_path,
+        key.encode_encrypted(
+            password,
+            fg_release_sig::KDF_OPSLIMIT_MIN,
+            fg_release_sig::KDF_MEMLIMIT_MIN,
+        )?,
+    )?;
+    fs::write(&password_path, format!("{password}\n"))?;
+    for path in [&key_path, &password_path] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    fs::write(
+        &public_path,
+        wrong_key.public_key().to_pub_file("wrong key"),
+    )?;
+    fs::write(&first, b"first artifact")?;
+    fs::write(&second, b"second artifact")?;
+    symlink(&second, &link)?;
+
+    let run = |artifacts: &[&Path]| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "bundle", "--out-dir"])
+            .arg(&output)
+            .arg("--key")
+            .arg(&key_path)
+            .arg("--password-file")
+            .arg(&password_path)
+            .arg("--public-key")
+            .arg(&public_path)
+            .args(["--trusted-comment", "offline test release", "--artifacts"])
+            .args(artifacts)
+            .output()
+    };
+    let mismatched = run(&[&second, &first])?;
+    assert!(!mismatched.status.success());
+    assert!(mismatched.stdout.is_empty());
+    let error = String::from_utf8(mismatched.stderr)?;
+    assert!(error.contains("verify release checksum signature"));
+    assert!(!error.contains(password));
+    assert!(!output.exists());
+    fs::write(&public_path, key.public_key().to_pub_file("trusted key"))?;
+
+    let untrusted_path = run(&[&first, &link])?;
+    assert!(!untrusted_path.status.success());
+    assert!(String::from_utf8(untrusted_path.stderr)?.contains("artifact must be a regular file"));
+    assert!(!output.exists());
+
+    let published = run(&[&second, &first])?;
+    assert!(published.status.success(), "{published:?}");
+    assert_eq!(fs::read_dir(&output)?.count(), 2);
+    let checksums = output.join("checksums.txt");
+    let signature = output.join(fg_release_sig::SIGNATURE_FILE);
+    let manifest = fs::read_to_string(&checksums)?;
+    let signature_bytes = fs::read(&signature)?;
+    assert_eq!(
+        manifest,
+        format!(
+            "{}  a.tar.gz\n{}  b.ipk\n",
+            sha256_bytes(b"first artifact"),
+            sha256_bytes(b"second artifact")
+        )
+    );
+
+    let verified = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["sign", "verify-all", "--public-key"])
+        .arg(&public_path)
+        .arg("--signature")
+        .arg(&signature)
+        .arg("--checksums")
+        .arg(&checksums)
+        .arg("--artifacts")
+        .args([&first, &second])
+        .output()?;
+    assert!(verified.status.success(), "{verified:?}");
+    assert!(!run(&[&first, &second])?.status.success());
+    assert_eq!(fs::read_to_string(&checksums)?, manifest);
+    assert_eq!(fs::read(&signature)?, signature_bytes);
+    Ok(())
+}
+
 #[test]
 fn verifies_explicit_artifact_against_signed_checksums() {
     let directory = tempfile::tempdir().unwrap();
