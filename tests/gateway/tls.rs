@@ -3,6 +3,83 @@ use hyper::{Method, body::Bytes};
 
 use super::common::*;
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_listener_minimum_tls_reloads_without_closing_existing_connections() -> Result<()>
+{
+    use std::path::Path;
+
+    use rustls::version::{TLS12, TLS13};
+    use serde_json::json;
+
+    const HOST: &str = "app.test";
+    const ALPN: &[u8] = b"http/1.1";
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let identity = ca.identity(HOST)?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "remark":"fixture", "enable":true, "source":"upload",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    let write = |dir: &Path, minimum: &str| -> Result<()> {
+        let temporary = dir.join("next-webservice.json");
+        std::fs::write(
+            &temporary,
+            serde_json::to_vec(&json!({
+                "settings": {"enable": true},
+                "listeners": [{
+                    "key": "edge", "enable": true, "listenIp": "127.0.0.1",
+                    "port": 0, "tls": true, "minTls": minimum,
+                    "sites": [{"domains": [HOST], "siteType": "text", "textBody": "secure"}]
+                }]
+            }))?,
+        )?;
+        std::fs::rename(temporary, dir.join("webservice.json"))?;
+        Ok(())
+    };
+    write(directory.path(), "1.0")?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    let mut existing = http_client(
+        ca.connect_with_versions(gateway.addr, HOST, ALPN, &[&TLS12])
+            .await?,
+    )
+    .await?;
+    assert_eq!(get(&mut existing, HOST, "/").await?.1, "secure");
+
+    write(gateway.dir.path(), "2.0")?;
+    gateway.signal("-HUP").await?;
+    let rejected = gateway.wait_log("configuration reload rejected").await?;
+    assert!(rejected.contains("minTls"), "{rejected}");
+    ca.connect_with_versions(gateway.addr, HOST, ALPN, &[&TLS12])
+        .await?;
+
+    write(gateway.dir.path(), "1.3")?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    assert!(
+        ca.connect_with_versions(gateway.addr, HOST, ALPN, &[&TLS12])
+            .await
+            .is_err()
+    );
+    let mut current = http_client(
+        ca.connect_with_versions(gateway.addr, HOST, ALPN, &[&TLS13])
+            .await?,
+    )
+    .await?;
+    assert_eq!(get(&mut current, HOST, "/").await?.1, "secure");
+    assert_eq!(get(&mut existing, HOST, "/").await?.1, "secure");
+
+    write(gateway.dir.path(), "1.1")?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    ca.connect_with_versions(gateway.addr, HOST, ALPN, &[&TLS12])
+        .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn validates_tls_sni_origin_identity_and_trust() -> Result<()> {
     let dir = tempfile::tempdir()?;

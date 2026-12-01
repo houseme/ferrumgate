@@ -165,6 +165,12 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
                 reason: format!("network 只能为空或 tcp，当前为 {:?}", listener.network),
             });
         }
+        if let Err(reason) = crate::tls::MinimumVersion::parse(&listener.min_tls) {
+            problems.push(Problem {
+                field: field("minTls"),
+                reason: reason.to_owned(),
+            });
+        }
         if !seen_keys.insert(listener.key.as_str()) {
             problems.push(Problem {
                 field: field("key"),
@@ -692,6 +698,8 @@ mod tests {
     fn validate_catches_missing_fields() {
         let mut bad_network = listener("a", 8080, vec![proxy_site("s", &["a.test"])]);
         bad_network.network = "udp".to_string();
+        let mut bad_min_tls = listener("a", 8080, vec![]);
+        bad_min_tls.min_tls = "2.0".to_owned();
         let mut bad_sources = listener("a", 8080, vec![proxy_site("s", &["a.test"])]);
         bad_sources.sites[0].access_allow = vec!["not-a-network".to_string()];
         let cases: Vec<(FileConfig, &str)> = vec![
@@ -702,6 +710,7 @@ mod tests {
             ),
             // network is "" or "tcp"
             (config(vec![bad_network]), "listeners[0].network"),
+            (config(vec![bad_min_tls]), "listeners[0].minTls"),
             // listener keys unique across the file
             (
                 config(vec![

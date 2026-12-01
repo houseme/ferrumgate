@@ -84,7 +84,7 @@ pub struct Listener {
     pub listen_ip: String,
     pub port: u16,
     pub tls: bool,
-    /// Minimum TLS version: "" | "1.2" | "1.3".
+    /// Minimum TLS version. Empty, 1.0 and 1.1 select the 1.2 minimum.
     pub min_tls: String,
     /// Serve plain HTTP on the same port alongside TLS.
     pub plain_http: bool,

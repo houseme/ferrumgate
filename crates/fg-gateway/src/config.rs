@@ -549,7 +549,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
     );
     let tls = tls::load(
         dir,
-        settings.tls,
+        settings.tls.then_some(tls::MinimumVersion::Tls12),
         raw.certificates,
         raw.upstream_ca_file.as_deref(),
         by_host.keys(),

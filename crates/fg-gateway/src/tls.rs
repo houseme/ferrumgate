@@ -40,6 +40,32 @@ pub(crate) struct Tls {
     pub client: ClientConfig,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum MinimumVersion {
+    Tls12,
+    Tls13,
+}
+
+impl MinimumVersion {
+    pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
+        match value.trim() {
+            "" | "1.0" | "1.1" | "1.2" => Ok(Self::Tls12),
+            "1.3" => Ok(Self::Tls13),
+            _ => Err("expected an empty value or TLS version 1.0, 1.1, 1.2 or 1.3"),
+        }
+    }
+
+    fn protocols(self) -> &'static [&'static rustls::SupportedProtocolVersion] {
+        const TLS12_AND_LATER: &[&rustls::SupportedProtocolVersion] =
+            &[&rustls::version::TLS13, &rustls::version::TLS12];
+        const TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        match self {
+            Self::Tls12 => TLS12_AND_LATER,
+            Self::Tls13 => TLS13_ONLY,
+        }
+    }
+}
+
 struct Resolver {
     exact: ResolvesServerCertUsingSni,
     wildcard: HashMap<String, Arc<CertifiedKey>>,
@@ -202,7 +228,7 @@ impl ResolvesServerCert for Resolver {
 
 pub(crate) async fn load<'a>(
     dir: &Path,
-    enabled: bool,
+    minimum: Option<MinimumVersion>,
     certificates: Vec<CertificateFiles>,
     upstream_ca_file: Option<&Path>,
     route_hosts: impl Iterator<Item = &'a String>,
@@ -215,12 +241,12 @@ pub(crate) async fn load<'a>(
     let certificates_from_directory = certs.is_some();
     ensure!(
         certificates_from_directory
-            || (enabled == (!certificates.is_empty() || managed.is_some())
+            || (minimum.is_some() == (!certificates.is_empty() || managed.is_some())
                 && certificates.len() <= 1024),
         "server.tls requires manual or managed certificates; HTTP requires an empty certificate list"
     );
     let provider = Arc::new(aws_lc_rs::default_provider());
-    let server = if enabled {
+    let server = if let Some(minimum) = minimum {
         let mut names: HashSet<String> = managed
             .iter()
             .flat_map(|(domains, _)| domains.iter().cloned())
@@ -318,7 +344,7 @@ pub(crate) async fn load<'a>(
         );
         let resolver = Arc::new(resolver);
         let mut server = ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(minimum.protocols())?
             .with_no_client_auth()
             .with_cert_resolver(resolver.clone());
         server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

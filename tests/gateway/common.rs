@@ -546,11 +546,22 @@ impl Ca {
         name: &str,
         alpn: &[u8],
     ) -> Result<TlsStream<TcpStream>> {
+        self.connect_with_versions(addr, name, alpn, rustls::DEFAULT_VERSIONS)
+            .await
+    }
+
+    pub async fn connect_with_versions(
+        &self,
+        addr: SocketAddr,
+        name: &str,
+        alpn: &[u8],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Result<TlsStream<TcpStream>> {
         let mut roots = RootCertStore::empty();
         roots.add(self.0.der().clone())?;
         let mut config =
             ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()?
+                .with_protocol_versions(versions)?
                 .with_root_certificates(roots)
                 .with_no_client_auth();
         config.alpn_protocols = vec![alpn.to_vec()];

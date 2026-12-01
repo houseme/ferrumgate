@@ -85,6 +85,8 @@ async fn load_inner(
     let default_listener = Listener::default();
     let listener = first_enabled_listener(&webservice)?.unwrap_or(&default_listener);
     let legacy_settings = derive_settings(&management, listener, &webservice.settings);
+    let minimum = crate::tls::MinimumVersion::parse(&listener.min_tls)
+        .map_err(|reason| anyhow::anyhow!("webservice.json listener minTls: {reason}"))?;
 
     // The web model owns its certificates in ssl.json (WP-31); the TOML
     // certificate list is gone.
@@ -114,7 +116,7 @@ async fn load_inner(
         .then(|| std::path::PathBuf::from(&management.upstream_ca_file));
     let tls = crate::tls::load(
         dir,
-        listener.tls,
+        listener.tls.then_some(minimum),
         Vec::new(),
         upstream_ca.as_deref(),
         std::iter::empty(),
