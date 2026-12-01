@@ -135,7 +135,7 @@ mime_guess = "2"
 openidconnect = { version = "4.1", default-features = false }
 pem = "4"
 percent-encoding = "2"
-pkcs8 = "0.10"
+pkcs8 = "0.11"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks", "query", "form"] }
 regex = "1"
