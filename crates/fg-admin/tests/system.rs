@@ -1167,6 +1167,109 @@ async fn access_path_preflight_uses_trusted_request_provenance() -> Result<()> {
 }
 
 #[tokio::test]
+async fn access_path_preflight_validates_system_settings_candidate_types() -> Result<()> {
+    use serde_json::json;
+
+    const CHECK: &str = "/api/system/access-path/check";
+    const SETTINGS: &str = "/api/system/settings";
+    let directory = tempfile::tempdir()?;
+    let admin = router_with(directory.path().to_owned(), Settings::default(), |_| {
+        Some(Principal::Session { read_only: false })
+    });
+    let empty = (StatusCode::OK, json!([]));
+    let candidate = |body| json!({"method":"PUT","path":SETTINGS,"body":body});
+
+    assert_eq!(
+        post_json(
+            &admin,
+            CHECK,
+            &json!({"method":"PUT","path":SETTINGS}).to_string()
+        )
+        .await?,
+        empty
+    );
+    for body in [
+        json!(null),
+        json!({}),
+        json!({"lanOnly":false,"forceHTTPS":false}),
+    ] {
+        assert_eq!(
+            post_json(&admin, CHECK, &candidate(body).to_string()).await?,
+            empty
+        );
+    }
+
+    for (body, message) in [
+        (
+            json!("fixture-private"),
+            "system settings candidate body must be an object",
+        ),
+        (
+            json!([]),
+            "system settings candidate body must be an object",
+        ),
+        (
+            json!(false),
+            "system settings candidate body must be an object",
+        ),
+        (json!(1), "system settings candidate body must be an object"),
+        (
+            json!({"lanOnly":"fixture-private"}),
+            "lanOnly must be a boolean",
+        ),
+        (json!({"lanOnly":null}), "lanOnly must be a boolean"),
+        (json!({"forceHTTPS":1}), "forceHTTPS must be a boolean"),
+        (json!({"forceHTTPS":{}}), "forceHTTPS must be a boolean"),
+    ] {
+        assert_eq!(
+            post_json(&admin, CHECK, &candidate(body).to_string()).await?,
+            (StatusCode::BAD_REQUEST, json!({"error":message}))
+        );
+    }
+
+    assert_eq!(
+        post_json(
+            &admin,
+            CHECK,
+            &candidate(json!({"forceHTTPS":true})).to_string()
+        )
+        .await?,
+        (
+            StatusCode::OK,
+            json!([{
+                "kind":"forceHttps","hop":0,"module":"settings",
+                "fields":["forceHTTPS"],"addr":"","error":"",
+            }])
+        )
+    );
+    assert_eq!(
+        post_json(
+            &admin,
+            CHECK,
+            &candidate(json!({"listen":null})).to_string()
+        )
+        .await?,
+        (
+            StatusCode::OK,
+            json!([{
+                "kind":"listenUnavailable","hop":0,"module":"settings",
+                "fields":["listen"],"addr":"","error":"expected :port or an IP socket address",
+            }])
+        )
+    );
+    assert_eq!(
+        post_json(
+            &admin,
+            CHECK,
+            &json!({"method":"PUT","path":"/api/cron/tasks/fixture","body":[]}).to_string()
+        )
+        .await?,
+        empty
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Result<()> {
     use std::{
         sync::atomic::{AtomicU8, Ordering},
