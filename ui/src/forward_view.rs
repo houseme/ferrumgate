@@ -1,19 +1,24 @@
 use std::{
     cmp::Ordering,
+    collections::HashSet,
     fmt::Write,
     net::{IpAddr, SocketAddr},
 };
 
 use leptos::prelude::*;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api::{self, Error},
     list::{Pager, filter_sorted},
+    listen_preview_view::CHECK_PATH,
 };
 
 const SETTINGS_PATH: &str = "api/portforward/settings";
+const MAX_LISTENER_FINDINGS: usize = 128;
+const MAX_PATH_FINDINGS: usize = 8;
 
 #[derive(Deserialize)]
 struct SavedPolicy {
@@ -84,15 +89,37 @@ impl Rule {
 
 enum Load {
     Pending,
-    Ready(Vec<Rule>),
+    Ready {
+        rules: Vec<Rule>,
+        duplicate_keys: HashSet<String>,
+    },
     Failed(&'static str),
 }
 
-fn load_rules(state: RwSignal<Load>) {
+fn duplicate_rule_keys(rules: &[Rule]) -> HashSet<String> {
+    let mut seen = HashSet::with_capacity(rules.len());
+    rules
+        .iter()
+        .filter(|rule| !seen.insert(rule.key.as_str()))
+        .map(|rule| rule.key.clone())
+        .collect()
+}
+
+fn load_rules(state: RwSignal<Load>, administrator: bool) {
     state.set(Load::Pending);
     spawn_local(async move {
-        let result = match api::get("api/portforward/rules").await {
-            Ok(rules) => Load::Ready(rules),
+        let result = match api::get::<Vec<Rule>>("api/portforward/rules").await {
+            Ok(rules) => {
+                let duplicate_keys = if administrator {
+                    duplicate_rule_keys(&rules)
+                } else {
+                    HashSet::new()
+                };
+                Load::Ready {
+                    rules,
+                    duplicate_keys,
+                }
+            }
             Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
             Err(Error::Http(404)) => Load::Failed("此实例未提供端口转发规则接口。"),
             Err(error) => Load::Failed(error.notice()),
@@ -102,28 +129,68 @@ fn load_rules(state: RwSignal<Load>) {
 }
 
 #[component]
-pub fn ForwardView() -> impl IntoView {
+pub fn ForwardView(administrator: bool) -> impl IntoView {
     let state = RwSignal::new(Load::Pending);
     let query = RwSignal::new(String::new());
+    let preview = RwSignal::new(EnablePreview::Idle);
+    let preview_busy = move || preview.with(EnablePreview::pending);
+    let check = Callback::new(move |key: String| {
+        if !administrator || preview.with_untracked(EnablePreview::pending) {
+            return;
+        }
+        let selected = state.with_untracked(|load| {
+            let Load::Ready {
+                rules,
+                duplicate_keys,
+            } = load
+            else {
+                return None;
+            };
+            if duplicate_keys.contains(&key) {
+                return None;
+            }
+            let rule = rules.iter().find(|rule| rule.key == key && !rule.enable)?;
+            let name = rule.label();
+            let label = if name == key {
+                name.to_owned()
+            } else {
+                format!("{name}（{key}）")
+            };
+            Some((label, enable_candidate(&key)?))
+        });
+        let Some((name, candidate)) = selected else {
+            return;
+        };
+        preview.set(EnablePreview::Pending);
+        spawn_local(async move {
+            let result = api::post::<Vec<EnableRisk>>(CHECK_PATH, &candidate)
+                .await
+                .and_then(|risks| EnableFindings::from_risks(&risks));
+            let _ = preview.try_set(EnablePreview::Complete(name, result));
+        });
+    });
     let pager = Pager::new("gately.pageSize.portforward");
     Effect::new(move |_| {
         state.with(|load| {
-            if let Load::Ready(rules) = load {
+            if let Load::Ready { rules, .. } = load {
                 pager.clamp(|| query.with_untracked(|query| filter_rules(rules, query).len()));
             }
         });
     });
-    load_rules(state);
+    load_rules(state, administrator);
 
     view! {
         <section class="overview configuration-view forward-view">
             <div class="overview-heading">
                 <h1>"端口转发"</h1>
                 <button type="button" class="quiet"
-                    disabled=move || state.with(|load| matches!(load, Load::Pending))
+                    disabled=move || state.with(|load| matches!(load, Load::Pending)) || preview_busy()
                     on:click=move |_| {
-                        if state.with_untracked(|load| !matches!(load, Load::Pending)) {
-                            load_rules(state);
+                        if !preview.with_untracked(EnablePreview::pending)
+                            && state.with_untracked(|load| !matches!(load, Load::Pending))
+                        {
+                            preview.set(EnablePreview::Idle);
+                            load_rules(state, administrator);
                         }
                     }>"刷新规则"</button>
             </div>
@@ -142,8 +209,15 @@ pub fn ForwardView() -> impl IntoView {
                 {move || state.with(|load| match load {
                     Load::Pending => status("正在读取转发规则…").into_any(),
                     Load::Failed(reason) => status(reason).into_any(),
-                    Load::Ready(rules) if rules.is_empty() => status("暂无转发规则。").into_any(),
-                    Load::Ready(rules) => rules_table(rules, &query.get(), pager),
+                    Load::Ready { rules, .. } if rules.is_empty() => status("暂无转发规则。").into_any(),
+                    Load::Ready { rules, duplicate_keys } => rules_table(
+                        rules, duplicate_keys, &query.get(), pager, administrator.then_some(check), preview,
+                    ),
+                })}
+                {administrator.then(|| view! {
+                    <div aria-live="polite" aria-busy=move || preview_busy().to_string()>
+                        {move || preview.with(enable_preview_result)}
+                    </div>
                 })}
             </section>
             <SavedPolicyPanel/>
@@ -268,7 +342,14 @@ fn filter_rules<'a>(rules: &'a [Rule], query: &str) -> Vec<&'a Rule> {
     )
 }
 
-fn rules_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
+fn rules_table(
+    rules: &[Rule],
+    duplicate_keys: &HashSet<String>,
+    query: &str,
+    pager: Pager,
+    check: Option<Callback<String>>,
+    preview: RwSignal<EnablePreview>,
+) -> AnyView {
     let matching = filter_rules(rules, query);
     if matching.is_empty() {
         return status("没有匹配的转发规则。").into_any();
@@ -283,6 +364,19 @@ fn rules_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
             let listen = listen_label(&rule.listen_address, &rule.listen_ports)
                 .unwrap_or_else(|| "监听配置无效".into());
             let enabled = rule.enable;
+            let check_button = check
+                .filter(|_| {
+                    !enabled && valid_rule_key(&rule.key) && !duplicate_keys.contains(&rule.key)
+                })
+                .map(|check| {
+                    let key = rule.key.clone();
+                    let label = format!("预检启用 {name}");
+                    view! {
+                        <button class="quiet" type="button" aria-label=label
+                            disabled=move || preview.with(EnablePreview::pending)
+                            on:click=move |_| check.run(key.clone())>"预检启用"</button>
+                    }
+                });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
@@ -291,6 +385,7 @@ fn rules_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
                     <td><span class="module-status" class:enabled=enabled>
                         {if enabled { "已启用" } else { "已停用" }}
                     </span></td>
+                    {check.map(|_| view! { <td>{check_button}</td> })}
                 </tr>
             }
         })
@@ -299,7 +394,8 @@ fn rules_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
         <div class="configuration-table">
             <table>
                 <thead><tr><th scope="col">"名称"</th><th scope="col">"协议"</th>
-                    <th scope="col">"配置监听"</th><th scope="col">"配置状态"</th></tr></thead>
+                    <th scope="col">"配置监听"</th><th scope="col">"配置状态"</th>
+                    {check.map(|_| view! { <th scope="col">"监听预检"</th> })}</tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
@@ -310,6 +406,129 @@ fn rules_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
 
 fn status(message: &'static str) -> impl IntoView {
     view! { <p class="configuration-message" role="status">{message}</p> }
+}
+
+fn valid_rule_key(key: &str) -> bool {
+    !key.is_empty()
+        && key != "batch-delete"
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn enable_candidate(key: &str) -> Option<Value> {
+    valid_rule_key(key).then(|| {
+        json!({
+            "method": "PUT",
+            "path": format!("/api/portforward/rules/{key}/enable"),
+            "body": {"enable": true},
+        })
+    })
+}
+
+#[derive(Deserialize)]
+struct EnableRisk {
+    kind: EnableRiskKind,
+    module: String,
+    hop: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum EnableRiskKind {
+    ListenUnavailable,
+    Edit,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct EnableFindings {
+    unavailable: usize,
+    path_warning: bool,
+}
+
+impl EnableFindings {
+    fn from_risks(risks: &[EnableRisk]) -> Result<Self, Error> {
+        if risks.len() > MAX_LISTENER_FINDINGS + MAX_PATH_FINDINGS {
+            return Err(Error::BadResponse);
+        }
+        let (mut unavailable, mut path) = (0, 0);
+        for risk in risks {
+            if risk.module != "portforward" {
+                return Err(Error::BadResponse);
+            }
+            match risk.kind {
+                EnableRiskKind::ListenUnavailable if risk.hop == 0 => unavailable += 1,
+                EnableRiskKind::Edit if (1..=MAX_PATH_FINDINGS as i32).contains(&risk.hop) => {
+                    path += 1;
+                }
+                _ => return Err(Error::BadResponse),
+            }
+        }
+        if unavailable > MAX_LISTENER_FINDINGS || path > MAX_PATH_FINDINGS {
+            return Err(Error::BadResponse);
+        }
+        Ok(Self {
+            unavailable,
+            path_warning: path != 0,
+        })
+    }
+}
+
+enum EnablePreview {
+    Idle,
+    Pending,
+    Complete(String, Result<EnableFindings, Error>),
+}
+
+impl EnablePreview {
+    fn pending(&self) -> bool {
+        matches!(self, Self::Pending)
+    }
+}
+
+fn enable_preview_result(preview: &EnablePreview) -> AnyView {
+    match preview {
+        EnablePreview::Idle => ().into_any(),
+        EnablePreview::Pending => status("正在预检规则监听…").into_any(),
+        EnablePreview::Complete(name, result) => {
+            let message = match result {
+                Ok(findings) if findings.unavailable == 0 && !findings.path_warning => {
+                    "本次预检未报告风险。".to_owned()
+                }
+                Ok(findings) if findings.unavailable == 0 => {
+                    "启用可能影响当前访问路径。".to_owned()
+                }
+                Ok(findings) => format!(
+                    "{} 个 TCP 或 UDP 监听未通过预检。{}",
+                    findings.unavailable,
+                    if findings.path_warning {
+                        "启用可能影响当前访问路径。"
+                    } else {
+                        ""
+                    },
+                ),
+                Err(error) => match error {
+                    Error::Http(401) => "会话已失效，请重新登录。",
+                    Error::Http(403) => "当前会话无监听预检权限。",
+                    Error::Http(404) => "规则或预检接口不可用。请刷新规则后重试。",
+                    Error::Http(409) => "保存配置在预检期间发生变化。请刷新规则后重试。",
+                    _ => error.notice(),
+                }
+                .to_owned(),
+            };
+            let name = name.clone();
+            view! {
+                <p class="configuration-message">
+                    <strong>{name}</strong>" "{message}
+                </p>
+                {result.is_ok().then(|| view! {
+                    <p class="help">"结果仅代表检查时刻。"</p>
+                })}
+            }
+            .into_any()
+        }
+    }
 }
 
 fn listen_label(address: &str, ports: &str) -> Option<String> {
@@ -408,6 +627,73 @@ mod tests {
             listen_label(&rule.listen_address, &rule.listen_ports).as_deref(),
             Some("127.0.0.1:18080-18081")
         );
+    }
+
+    #[test]
+    fn enable_preview_candidate_is_a_single_fixed_operation() {
+        assert_eq!(
+            enable_candidate("local-TCP_42"),
+            Some(json!({
+                "method": "PUT",
+                "path": "/api/portforward/rules/local-TCP_42/enable",
+                "body": {"enable": true},
+            })),
+        );
+        for key in [
+            "",
+            "batch-delete",
+            "nested/key",
+            "encoded%2Fkey",
+            "a?b",
+            "a#b",
+        ] {
+            assert!(enable_candidate(key).is_none(), "{key}");
+        }
+        assert!(enable_candidate(&"a".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn enable_preview_summarizes_only_bounded_forwarding_findings() {
+        let unavailable = json!({
+            "kind": "listenUnavailable", "module": "portforward", "hop": 0,
+            "addr": "127.0.0.1:8080", "error": "TCP: operating-system message",
+        });
+        let path = json!({"kind": "edit", "module": "portforward", "hop": 2});
+        let risks =
+            serde_json::from_value::<Vec<EnableRisk>>(json!([unavailable, unavailable, path,]))
+                .unwrap();
+        assert_eq!(
+            EnableFindings::from_risks(&risks).unwrap(),
+            EnableFindings {
+                unavailable: 2,
+                path_warning: true,
+            },
+        );
+        assert_eq!(
+            EnableFindings::from_risks(&[]).unwrap(),
+            EnableFindings {
+                unavailable: 0,
+                path_warning: false,
+            },
+        );
+        let too_many = serde_json::from_value::<Vec<EnableRisk>>(Value::Array(vec![
+            unavailable;
+            MAX_LISTENER_FINDINGS
+                + 1
+        ]))
+        .unwrap();
+        assert!(matches!(
+            EnableFindings::from_risks(&too_many),
+            Err(Error::BadResponse)
+        ));
+        let other = serde_json::from_value::<Vec<EnableRisk>>(json!([{
+            "kind": "listenUnavailable", "module": "settings", "hop": 0,
+        }]))
+        .unwrap();
+        assert!(matches!(
+            EnableFindings::from_risks(&other),
+            Err(Error::BadResponse)
+        ));
     }
 
     #[test]

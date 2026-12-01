@@ -8,7 +8,7 @@ use web_sys::SubmitEvent;
 
 use crate::api::{self, Error};
 
-const CHECK_PATH: &str = "api/system/access-path/check";
+pub(crate) const CHECK_PATH: &str = "api/system/access-path/check";
 
 #[derive(Deserialize)]
 struct Risk {
