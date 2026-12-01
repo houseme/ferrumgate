@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
@@ -42,12 +42,63 @@ impl Role {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub version: String,
+    #[serde(default, deserialize_with = "read_started_at")]
+    pub started_at: Option<String>,
     pub uptime_seconds: u64,
     pub proc_rss_bytes: Option<u64>,
     pub os: String,
     pub arch: String,
     pub timezone: String,
     pub modules: Vec<Module>,
+}
+
+fn read_started_at<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(value) => Ok(utc_started_at(&value).is_some().then_some(value)),
+        _ => Ok(None),
+    }
+}
+
+fn utc_started_at(value: &str) -> Option<&str> {
+    if !(20..=35).contains(&value.len()) {
+        return None;
+    }
+    let timestamp = value
+        .strip_suffix('Z')
+        .or_else(|| value.strip_suffix("+00:00"))?;
+    let (whole, fraction) = timestamp
+        .split_once('.')
+        .map_or((timestamp, None), |(whole, fraction)| {
+            (whole, Some(fraction))
+        });
+    if whole.len() != 19
+        || !whole.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            10 => byte == b'T',
+            13 | 16 => byte == b':',
+            _ => byte.is_ascii_digit(),
+        })
+        || fraction.is_some_and(|digits| {
+            !(1..=9).contains(&digits.len()) || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let year = whole[..4].parse::<u16>().ok()?;
+    let month = whole[5..7].parse::<u8>().ok()?;
+    let day = whole[8..10].parse::<u8>().ok()?;
+    let hour = whole[11..13].parse::<u8>().ok()?;
+    let minute = whole[14..16].parse::<u8>().ok()?;
+    let second = whole[17..19].parse::<u8>().ok()?;
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u8::from(leap),
+        _ => return None,
+    };
+    (year != 0 && (1..=days).contains(&day) && hour < 24 && minute < 60 && second < 60)
+        .then_some(value)
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]

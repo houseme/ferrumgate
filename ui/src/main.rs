@@ -583,6 +583,13 @@ fn Overview(app: AppState, status: Status) -> impl IntoView {
         .filter(|module| module.status == ModuleStatus::Enabled)
         .count();
     let platform = format!("{} / {}", status.os, status.arch);
+    let started_at = status.started_at.map_or_else(
+        || "未记录".into_any(),
+        |timestamp| {
+            let text = timestamp[..19].replace('T', " ");
+            view! { <time datetime=timestamp>{text}</time> }.into_any()
+        },
+    );
     view! {
         <section class="overview">
             <div class="overview-heading">
@@ -595,6 +602,7 @@ fn Overview(app: AppState, status: Status) -> impl IntoView {
             <dl class="metrics">
                 <div><dt>"已启用模块"</dt><dd>{enabled}</dd></div>
                 <div><dt>"运行时间"</dt><dd>{format_uptime(status.uptime_seconds)}</dd></div>
+                <div><dt>"进程启动时间（UTC）"</dt><dd id="overview-started-at">{started_at}</dd></div>
                 <div><dt>"进程常驻内存（RSS）"</dt><dd>{format_rss(status.proc_rss_bytes)}</dd></div>
                 <div><dt>"服务版本"</dt><dd>{status.version}</dd></div>
             </dl>
@@ -729,5 +737,42 @@ mod tests {
             let status: Status = serde_json::from_value(payload.clone()).unwrap();
             assert_eq!(format_rss(status.proc_rss_bytes), label);
         }
+    }
+
+    #[test]
+    fn overview_status_accepts_only_bounded_utc_start_times() {
+        let mut payload = serde_json::json!({
+            "version": "0.1.0", "uptimeSeconds": 90, "os": "linux",
+            "arch": "aarch64", "timezone": "UTC", "modules": [],
+            "configDir": "/fixture-private"
+        });
+        let legacy: Status = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(legacy.started_at, None);
+        for (timestamp, expected) in [
+            (
+                "2026-12-02T10:12:40.123456789Z",
+                Some("2026-12-02T10:12:40.123456789Z"),
+            ),
+            ("2024-02-29T00:00:00Z", Some("2024-02-29T00:00:00Z")),
+            (
+                "2026-12-02T10:12:40+00:00",
+                Some("2026-12-02T10:12:40+00:00"),
+            ),
+            ("2026-02-29T00:00:00Z", None),
+            ("2026-12-01T24:00:00Z", None),
+            ("2026-12-01T10:12:40.1234567890Z", None),
+            ("2026-12-01T10:12:40+08:00", None),
+            ("/fixture-private", None),
+            ("", None),
+        ] {
+            payload["startedAt"] = timestamp.into();
+            let status: Status = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(status.started_at.as_deref(), expected);
+            assert_eq!(status.uptime_seconds, 90);
+        }
+        payload["startedAt"] = 42.into();
+        let unsupported: Status = serde_json::from_value(payload).unwrap();
+        assert_eq!(unsupported.started_at, None);
+        assert_eq!(unsupported.uptime_seconds, 90);
     }
 }
