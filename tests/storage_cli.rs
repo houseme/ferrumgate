@@ -233,6 +233,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let listing: Value = serde_json::from_slice(&data)?;
     assert_eq!(listing["readOnly"], true);
     assert_eq!(listing["renameAvailable"], false);
+    assert!(listing["uploadMaxBytes"].is_null());
     let (status, _, data) = get(
         admin,
         "/api/storage/files/writable/list",
@@ -243,6 +244,16 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(status, StatusCode::OK);
     let writable_listing: Value = serde_json::from_slice(&data)?;
     assert_eq!(writable_listing["readOnly"], false);
+    let upload_limit = if cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    )) {
+        Some(65_536_u64)
+    } else {
+        None
+    };
+    assert_eq!(writable_listing["uploadMaxBytes"], json!(upload_limit));
     assert_eq!(
         writable_listing["renameAvailable"],
         cfg!(any(
@@ -350,6 +361,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let child: Value = serde_json::from_slice(&data)?;
     assert_eq!(child["path"], encoded_name);
     assert_eq!(child["renameAvailable"], false);
+    assert!(child["uploadMaxBytes"].is_null());
     let entries = child["entries"].as_array().context("child entries")?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["name"], child_name);

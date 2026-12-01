@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
 mod rename;
+mod upload;
 
 use crate::{
     api::{self, Error},
@@ -148,6 +149,8 @@ struct MountRootList {
     read_only: Option<bool>,
     #[serde(rename = "renameAvailable", default)]
     rename_available: bool,
+    #[serde(rename = "uploadMaxBytes")]
+    upload_max_bytes: Option<u64>,
 }
 
 impl MountRootList {
@@ -168,10 +171,12 @@ impl MountRootList {
         let writable =
             mount_writable && self.path.as_deref() == Some("") && self.read_only == Some(false);
         let rename_available = writable && self.rename_available;
+        let upload_max_bytes = self.upload_max_bytes.filter(|&bytes| writable && bytes > 0);
         Ok(RootResult::Entries {
             entries: self.into_entries()?,
             writable,
             rename_available,
+            upload_max_bytes,
         })
     }
 }
@@ -328,6 +333,7 @@ enum RootResult {
         entries: Vec<MountRootListEntry>,
         writable: bool,
         rename_available: bool,
+        upload_max_bytes: Option<u64>,
     },
 }
 
@@ -398,6 +404,20 @@ impl RootRead {
                     ..
                 }))
             )
+    }
+
+    fn upload_limit(&self, key: &str) -> Option<u64> {
+        if self.key != key {
+            return None;
+        }
+        match self.outcome.as_ref()? {
+            Ok(RootResult::Entries {
+                writable: true,
+                upload_max_bytes,
+                ..
+            }) => *upload_max_bytes,
+            _ => None,
+        }
     }
 }
 
@@ -584,7 +604,8 @@ struct RootPanel {
     child_directory: DirectoryPage,
     creation: RwSignal<DirectoryCreation>,
     rename: RwSignal<rename::State>,
-    rename_refresh_required: Memo<bool>,
+    upload: RwSignal<upload::State>,
+    refresh_required: Memo<bool>,
 }
 
 impl RootPanel {
@@ -592,6 +613,7 @@ impl RootPanel {
         let read = RwSignal::new(None::<RootRead>);
         let child = RwSignal::new(None::<EntryRead>);
         let rename = RwSignal::new(rename::State::Editing(None));
+        let upload = RwSignal::new(upload::State::Idle);
         Self {
             read,
             directory: DirectoryPage::new(read, RootRead::entries),
@@ -601,7 +623,11 @@ impl RootPanel {
             child_directory: DirectoryPage::new(child, EntryRead::entries),
             creation: RwSignal::new(DirectoryCreation::Editing(None)),
             rename,
-            rename_refresh_required: Memo::new(move |_| rename.with(rename::State::needs_refresh)),
+            upload,
+            refresh_required: Memo::new(move |_| {
+                rename.with(rename::State::needs_refresh)
+                    || upload.with(upload::State::needs_refresh)
+            }),
         }
     }
 }
@@ -747,6 +773,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                         .creation
                         .with(|state| matches!(state, DirectoryCreation::Pending))
                     || root.rename.with(rename::State::pending)
+                    || root.upload.with(upload::State::pending)
                     || root
                         .entry
                         .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
@@ -781,6 +808,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                                 root.child_entry.set(None);
                                 root.creation.set(DirectoryCreation::Editing(None));
                                 root.rename.set(rename::State::Editing(None));
+                                root.upload.set(upload::State::Idle);
                             }
                             mounts.dispatch(());
                         }
@@ -1044,6 +1072,7 @@ fn root_read_button(
                 }
                 root.creation.set(DirectoryCreation::Editing(None));
                 root.rename.set(rename::State::Editing(None));
+                root.upload.set(upload::State::Idle);
                 if begin_root_read(root, &key, &name, operation) {
                     let path = path.clone();
                     spawn_local(load_root(root, path, operation, mount_writable));
@@ -1131,14 +1160,14 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
                 parent: None,
                 root,
                 pending,
-                actions: read.current_entries().is_some() && !root.rename_refresh_required.get(),
+                actions: read.current_entries().is_some() && !root.refresh_required.get(),
             },
         )
     });
-    let create_directory = (valid_mount_key(&read.key)
-        && read.writable(&read.key)
-        && !root.rename_refresh_required.get())
-    .then(|| create_directory_view(read.key.clone(), read.name.clone(), root, pending));
+    let create_directory =
+        (valid_mount_key(&read.key) && read.writable(&read.key) && !root.refresh_required.get())
+            .then(|| create_directory_view(read.key.clone(), read.name.clone(), root, pending));
+    let upload_file = upload::view(read, root, pending);
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="mount-root-check-heading"
             aria-live="polite">
@@ -1149,7 +1178,11 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
             })}
             {directory}
             {create_directory}
+            {upload_file}
             {move || root.rename.with(|state| state.notice().map(|message| view! {
+                <p class="configuration-message" role="status">{message}</p>
+            }))}
+            {move || root.upload.with(|state| state.notice().map(|message| view! {
                 <p class="configuration-message" role="status">{message}</p>
             }))}
             {move || root.creation.with(|state| match state {
@@ -1201,7 +1234,7 @@ fn confirm_directory_creation(
     pending: Memo<bool>,
 ) {
     if pending.get_untracked()
-        || root.rename_refresh_required.get_untracked()
+        || root.refresh_required.get_untracked()
         || !root.creation.with_untracked(
             |state| matches!(state, DirectoryCreation::Review(proposal) if proposal == &name),
         )
@@ -1253,7 +1286,7 @@ fn create_directory_view(
     let prepare = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         if pending.get_untracked()
-            || root.rename_refresh_required.get_untracked()
+            || root.refresh_required.get_untracked()
             || !root.creation.with_untracked(|state| {
                 matches!(
                     state,
@@ -1598,7 +1631,7 @@ fn entry_read_button(
         <button type="button" class="quiet" aria-label=label disabled=move || pending.get()
             on:click=move |_| {
                 if pending.get_untracked()
-                    || root.rename_refresh_required.get_untracked()
+                    || root.refresh_required.get_untracked()
                     || !directory.with_visible_rows(|rows| rows.contains(&index))
                     || !root.read.with_untracked(|read| {
                     read.as_ref().is_some_and(|read| match parent.as_deref() {
@@ -1738,7 +1771,7 @@ fn entry_download_link(
     let label = format!("下载文件 · {name}");
     let ready = Memo::new(move |_| {
         !pending.get()
-            && !root.rename_refresh_required.get()
+            && !root.refresh_required.get()
             && selected.with(|selection| {
                 selection.as_ref().is_some_and(|entry| {
                     entry.key == key
@@ -2002,6 +2035,7 @@ mod tests {
             entries: Vec::new(),
             writable: true,
             rename_available: false,
+            upload_max_bytes: None,
         }));
         let mut refreshed = RootRead::start(Some(read), "local", "Mount", RootOperation::List);
         refreshed.finish(Err(Error::Connection));
@@ -2020,6 +2054,7 @@ mod tests {
             }],
             writable: true,
             rename_available: false,
+            upload_max_bytes: None,
         }));
         assert!(validate_directory_creation(&read, "local", "新的 + 目录").is_ok());
         for name in [
@@ -2077,6 +2112,7 @@ mod tests {
             entries,
             writable: false,
             rename_available: false,
+            upload_max_bytes: None,
         }
     }
 
@@ -2459,6 +2495,7 @@ mod tests {
             path: None,
             read_only: None,
             rename_available: false,
+            upload_max_bytes: None,
             entries: (0..count)
                 .map(|index| MountRootListEntry {
                     name: format!("entry-{index}"),
@@ -2843,6 +2880,7 @@ mod tests {
                 path: None,
                 read_only: None,
                 rename_available: false,
+                upload_max_bytes: None,
                 entries: Vec::new()
             }
             .for_directory("档案 + ?"),

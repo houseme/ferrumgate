@@ -494,7 +494,7 @@ impl ConfinedRoot {
     /// filesystem. The destination receives an entry only after publish.
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     pub fn stage_upload(&self, rel: &str, private_dir: &Path) -> Result<StagedUpload, DirError> {
-        use rustix::fs::{Mode, OFlags, fstat, open, openat};
+        use rustix::fs::{Mode, OFlags, openat};
 
         if fsperm::inside(private_dir).is_none() {
             return Err(DirError::Protected);
@@ -508,16 +508,7 @@ impl ConfinedRoot {
             Err(error) => return Err(error.into()),
         }
 
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
-        let fd = open(private_dir, flags, Mode::empty()).map_err(io::Error::from)?;
-        let private_stat = fstat(&fd).map_err(io::Error::from)?;
-        if private_stat.st_mode & 0o077 != 0 {
-            return Err(DirError::Protected);
-        }
-        if private_stat.st_dev != fstat(&target_parent).map_err(io::Error::from)?.st_dev {
-            return Err(DirError::CrossMount);
-        }
-        let staging_dir = Dir::from_std_file(fd.into());
+        let staging_dir = upload_staging_dir(private_dir, &target_parent)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random)
             .map_err(|_| io::Error::other("could not generate upload staging name"))?;
@@ -539,6 +530,12 @@ impl ConfinedRoot {
             target,
             target_parent,
         })
+    }
+
+    /// Checks whether uploads can be staged on the root's filesystem without creating a file.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub fn root_upload_supported(&self, private_dir: &Path) -> bool {
+        fsperm::inside(private_dir).is_some() && upload_staging_dir(private_dir, &self.dir).is_ok()
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
@@ -1067,6 +1064,22 @@ impl MultiRoot {
             (ResolvedMount::VirtualRoot, _) => Err(DirError::Forbidden),
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn upload_staging_dir(private_dir: &Path, target_parent: &Dir) -> Result<Dir, DirError> {
+    use rustix::fs::{Mode, OFlags, fstat, open};
+
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+    let fd = open(private_dir, flags, Mode::empty()).map_err(io::Error::from)?;
+    let private_stat = fstat(&fd).map_err(io::Error::from)?;
+    if private_stat.st_mode & 0o077 != 0 {
+        return Err(DirError::Protected);
+    }
+    if private_stat.st_dev != fstat(target_parent).map_err(io::Error::from)?.st_dev {
+        return Err(DirError::CrossMount);
+    }
+    Ok(Dir::from_std_file(fd.into()))
 }
 
 fn entry_from_meta(name: String, meta: &Metadata) -> EntryInfo {

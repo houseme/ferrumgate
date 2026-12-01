@@ -1312,7 +1312,7 @@ async fn file_list(
     manager: Arc<StorageManager>,
     path: Result<Path<String>, PathRejection>,
     q: PathQuery,
-    atomic_rename: bool,
+    atomic_local_writes: bool,
 ) -> Response {
     let key = match extract_key(path) {
         Ok(k) => k,
@@ -1323,19 +1323,38 @@ async fn file_list(
         Ok(segs) => join_segments(&segs),
         Err(err) => return fs_error_response(err),
     };
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    let upload_probe =
+        (atomic_local_writes && clean.is_empty()).then(|| (manager.clone(), key.clone()));
     let fs = match open_for_read(manager, key).await {
         Ok(fs) => fs,
         Err(err) => return fs_error_response(err),
     };
     let read_only = fs.read_only();
     match fs.list(&clean).await {
-        Ok(entries) => Json(json!({
-            "path": clean,
-            "readOnly": read_only,
-            "renameAvailable": atomic_rename && clean.is_empty() && !read_only,
-            "entries": entries,
-        }))
-        .into_response(),
+        Ok(entries) => {
+            let writable_root = atomic_local_writes && clean.is_empty() && !read_only;
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+            let upload_max_bytes = if let Some((manager, key)) = upload_probe.filter(|_| !read_only)
+            {
+                tokio::task::spawn_blocking(move || manager.root_upload_max_bytes(&key))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+            let upload_max_bytes = Option::<u64>::None;
+            Json(json!({
+                "path": clean,
+                "readOnly": read_only,
+                "renameAvailable": writable_root,
+                "uploadMaxBytes": upload_max_bytes,
+                "entries": entries,
+            }))
+            .into_response()
+        }
         Err(err) => fs_error_response(err),
     }
 }

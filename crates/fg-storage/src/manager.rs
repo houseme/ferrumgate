@@ -625,6 +625,14 @@ impl StorageManager {
             .map_err(local_upload_error)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(crate) fn root_upload_max_bytes(&self, key: &str) -> Option<u64> {
+        let store = self.store.as_deref()?;
+        let root = self.open_writable_local_root(key).ok()?;
+        root.root_upload_supported(store.dir())
+            .then(|| self.snapshot().effective_max_upload_bytes())
+    }
+
     #[cfg(unix)]
     fn open_writable_local_root(&self, key: &str) -> Result<fg_files::ConfinedRoot, FsError> {
         use crate::fs::local::map_dir_error;

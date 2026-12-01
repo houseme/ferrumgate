@@ -220,10 +220,38 @@ pub(crate) async fn upload_backup_preflight<T: DeserializeOwned>(
     let response = checked(
         "POST",
         "api/system/restore/preflight?compare=true",
-        Some(RequestBody::BackupZip(file, signal)),
+        Some(RequestBody::File(file, signal, "application/zip")),
         None,
     )
     .await?;
+    json(&response).await
+}
+
+pub(crate) async fn upload_storage_file<T: DeserializeOwned>(
+    key: &str,
+    file: web_sys::File,
+    signal: web_sys::AbortSignal,
+) -> Result<T, Error> {
+    if key.is_empty()
+        || key.len() > 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(Error::BadResponse);
+    }
+    let name = String::from(web_sys::js_sys::encode_uri_component(&file.name()));
+    let path = format!("api/storage/files/{key}/upload?path={name}");
+    let response = checked(
+        "POST",
+        &path,
+        Some(RequestBody::File(file, signal, "application/octet-stream")),
+        None,
+    )
+    .await?;
+    if response.status() != 201 {
+        return Err(Error::BadResponse);
+    }
     json(&response).await
 }
 
@@ -299,7 +327,7 @@ async fn acknowledgement(response: Response) -> Result<(), Error> {
 
 enum RequestBody {
     Json(String),
-    BackupZip(web_sys::File, web_sys::AbortSignal),
+    File(web_sys::File, web_sys::AbortSignal, &'static str),
 }
 
 fn encode(value: &impl Serialize) -> Result<RequestBody, Error> {
@@ -351,10 +379,10 @@ async fn fetch(
             options.set_body(&JsValue::from(value));
             Some("application/json")
         }
-        Some(RequestBody::BackupZip(file, signal)) => {
+        Some(RequestBody::File(file, signal, content_type)) => {
             options.set_body(&JsValue::from(file));
             options.set_signal(Some(&signal));
-            Some("application/zip")
+            Some(content_type)
         }
         None => None,
     };

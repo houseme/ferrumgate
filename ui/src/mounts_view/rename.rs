@@ -105,7 +105,7 @@ impl Proposal {
     }
 
     fn validate(&self, root: RootPanel) -> Result<String, &'static str> {
-        if root.rename_refresh_required.get_untracked()
+        if root.refresh_required.get_untracked()
             || !root.entry.with_untracked(|entry| {
                 entry
                     .as_ref()
@@ -221,7 +221,7 @@ pub(super) fn view(
     pending: Memo<bool>,
 ) -> Option<impl IntoView + use<>> {
     let source = Source::for_entry(read)?;
-    if root.rename_refresh_required.get()
+    if root.refresh_required.get()
         || !root.directory.with_visible_rows(|rows| {
             root.read.with(|read| {
                 read.as_ref()
