@@ -9,11 +9,12 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
-use fg_core::events::EventBus;
+use fg_core::{check::CheckResult, events::EventBus};
 use fg_guard::{
     ManagedGuard,
     bans::GuardBanError,
     routes::{BansQuery, ban_error_status, bans_view},
+    selfcheck::GuardCheck,
     validate::{MANUAL_DEFAULT_SECONDS, parse_net},
 };
 use schemars::JsonSchema;
@@ -31,6 +32,11 @@ struct UnbanQuery {
 #[derive(Serialize, JsonSchema)]
 struct UnbanResult {
     removed: usize,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct GuardCheckReport {
+    results: Vec<CheckResult>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -74,7 +80,9 @@ pub(super) fn mount(
     let service = guard.engine().service().clone();
     let ban = service.clone();
     let unban = service.clone();
+    let check_service = service.clone();
     let readers = Arc::new(Semaphore::new(2));
+    let check_readers = readers.clone();
     let writer = Arc::new(Semaphore::new(1));
     let ban_writer = writer.clone();
     let protected: Arc<[_]> = trusted_proxies
@@ -135,6 +143,29 @@ pub(super) fn mount(
                         })
                         .collect::<Vec<_>>(),
                 )
+            },
+        )
+        .modeled_route(
+            Method::GET,
+            "/api/guard/selfcheck",
+            "Inspect guard policy, capacity and persistence counters",
+            RouteModels::default().response::<GuardCheckReport>(),
+            move || async move {
+                let permit = check_readers.try_acquire_owned().map_err(|_| {
+                    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "guard query is busy")
+                })?;
+                let results = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    GuardCheck {
+                        service: check_service,
+                    }
+                    .findings()
+                })
+                .await
+                .map_err(|_| {
+                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "guard query failed")
+                })?;
+                Ok::<_, ApiError>(Json(GuardCheckReport { results }))
             },
         )
         .route(

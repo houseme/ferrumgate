@@ -17,56 +17,66 @@ pub struct GuardCheck {
 
 impl SelfCheck for GuardCheck {
     fn check(&self, _env: &CheckEnv) -> BoxFut<'_, Vec<CheckResult>> {
-        Box::pin(async move {
-            let settings = self.service.settings();
-            let counts = self.service.counts();
-            let stats = self.service.stats();
-            let mut results = Vec::new();
-            results.push(
-                CheckResult::info("guard.policy")
-                    .param("enable", settings.enable)
-                    .param("banSeconds", settings.ban_seconds)
-                    .param("maxBanSeconds", settings.max_ban_seconds)
-                    .param("increment", settings.increment)
-                    .param("whitelist", settings.ignore_list.len()),
-            );
-            if settings.enable {
-                results.push(CheckResult::ok("guard.module").param("firewall", settings.firewall));
-            } else {
-                results
-                    .push(CheckResult::info("guard.module").param("firewall", settings.firewall));
-            }
-            if settings.firewall {
-                results.push(firewall_check(self.service.firewall().as_deref()));
-            }
-            let limit = self.service.limit();
-            let fill = if limit == 0 {
-                0.0
-            } else {
-                counts.bans as f64 / limit as f64
-            };
-            results.push(if fill > 0.9 {
-                CheckResult::warn("guard.capacity")
-                    .param("bans", counts.bans)
-                    .param("limit", limit)
-            } else {
-                CheckResult::ok("guard.capacity")
-                    .param("bans", counts.bans)
-                    .param("limit", limit)
-                    .param("offenses", counts.offenses)
-            });
-            if stats.save_errors > 0 {
-                results.push(
-                    CheckResult::fail("guard.persistence").param("errors", stats.save_errors),
-                );
-            } else if fill > 0.9 {
-                results
-                    .push(CheckResult::warn("guard.persistence").param("rejected", stats.rejected));
-            } else {
-                results.push(CheckResult::ok("guard.persistence").param("saves", stats.saves));
-            }
-            results
-        })
+        Box::pin(async move { self.findings() })
+    }
+}
+
+impl GuardCheck {
+    /// Summarizes current settings and counters without inspecting the filesystem.
+    pub fn findings(&self) -> Vec<CheckResult> {
+        let settings = self.service.settings();
+        let counts = self.service.counts();
+        let stats = self.service.stats();
+        let mut results = vec![
+            CheckResult::info("guard.policy")
+                .param("enable", settings.enable)
+                .param("banSeconds", settings.ban_seconds)
+                .param("maxBanSeconds", settings.max_ban_seconds)
+                .param("increment", settings.increment)
+                .param("whitelist", settings.ignore_list.len()),
+            CheckResult::with(
+                "guard.module",
+                if settings.enable {
+                    Status::Ok
+                } else {
+                    Status::Info
+                },
+            )
+            .param("firewall", settings.firewall),
+        ];
+        if settings.firewall {
+            results.push(firewall_check(self.service.firewall().as_deref()));
+        }
+        let limit = self.service.limit();
+        let close_to_limit = counts.bans * 10 > limit * 9;
+        let capacity = if close_to_limit {
+            Status::Warn
+        } else {
+            Status::Ok
+        };
+        results.push(
+            CheckResult::with("guard.capacity", capacity)
+                .param("bans", counts.bans)
+                .param("limit", limit)
+                .param("offenses", counts.offenses)
+                .param("rejected", stats.rejected),
+        );
+        let persistent = self.service.table().persistence_enabled();
+        let persistence = if stats.save_errors > 0 || stats.load_warnings > 0 {
+            Status::Warn
+        } else if persistent && stats.saves > 0 {
+            Status::Ok
+        } else {
+            Status::Info
+        };
+        results.push(
+            CheckResult::with("guard.persistence", persistence)
+                .param("enabled", persistent)
+                .param("saves", stats.saves)
+                .param("writeErrors", stats.save_errors)
+                .param("loadWarnings", stats.load_warnings),
+        );
+        results
     }
 }
 
@@ -168,6 +178,44 @@ mod tests {
         );
         let policy = results.iter().find(|r| r.id == "guard.policy").unwrap();
         assert_eq!(policy.params["banSeconds"], "3600");
+        let persistence = results
+            .iter()
+            .find(|r| r.id == "guard.persistence")
+            .unwrap();
+        assert_eq!(persistence.status, Status::Info);
+        assert_eq!(persistence.params["enabled"], "false");
+    }
+
+    #[tokio::test]
+    async fn persistence_reports_load_warnings_and_writes_without_file_details()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(dir.path())?;
+        let guard = store.data_dir(crate::bans::DATA_DIR)?;
+        std::fs::create_dir(&guard)?;
+        std::fs::write(guard.join(crate::bans::BANS_FILE), b"invalid ban fixture")?;
+        let service = GuardService::open(
+            &store,
+            &crate::model::Settings::default(),
+            EventBus::default(),
+        )?;
+        let report = GuardCheck {
+            service: Arc::clone(&service),
+        };
+        let check = report.findings().pop().unwrap();
+        assert_eq!(check.id, "guard.persistence");
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.params["enabled"], "true");
+        assert_eq!(check.params["loadWarnings"], "1");
+        assert_eq!(check.params["saves"], "0");
+        assert_eq!(check.params["writeErrors"], "0");
+        assert_eq!(check.params.len(), 4);
+        service.ban_manual("203.0.113.42", -1)?;
+        service.flush()?;
+        let check = report.findings().pop().unwrap();
+        assert_eq!(check.params["saves"], "1");
+        assert_eq!(check.params["loadWarnings"], "1");
+        Ok(())
     }
 
     #[tokio::test]

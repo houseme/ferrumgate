@@ -1002,6 +1002,11 @@ impl BanTable {
         }
     }
 
+    /// Whether this table writes its contents to disk.
+    pub fn persistence_enabled(&self) -> bool {
+        self.path.is_some()
+    }
+
     pub fn stats(&self) -> BanStats {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         BanStats {

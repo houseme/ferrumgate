@@ -31,6 +31,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const STDERR_LIMIT: u64 = 16 * 1024;
 const MAX_ERROR_CAUSES: usize = 6;
 const STATUS: &str = "/api/guard/status";
+const SELFCHECK: &str = "/api/guard/selfcheck";
 
 fn non_loopback_ipv4() -> Result<Option<Ipv4Addr>> {
     Ok(if_addrs::get_if_addrs()?.into_iter().find_map(|interface| {
@@ -208,6 +209,7 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     let (mut child, address) = start(&store).await?;
     let (_, spec) = get(address, "/api/openapi.json", Some(&guard_read)).await?;
     assert!(spec["paths"][STATUS].is_null());
+    assert!(spec["paths"][SELFCHECK].is_null());
     child.kill().await?;
 
     store.save("guard", &json!({
@@ -232,6 +234,27 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert_eq!(view["persistent"], false);
     assert_eq!(view["trafficEnforcement"], false);
     assert_eq!(view["jails"]["enabled"], 1);
+    assert_eq!(
+        get(address, SELFCHECK, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        get(address, SELFCHECK, Some(&status_read)).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, checks) = get(address, SELFCHECK, Some(&guard_read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        checks["results"].as_array().context("guard checks")?.len(),
+        4
+    );
+    assert_eq!(checks["results"][2]["id"], "guard.capacity");
+    assert_eq!(checks["results"][2]["params"]["bans"], "0");
+    let persistence = &checks["results"][3];
+    assert_eq!(persistence["id"], "guard.persistence");
+    assert_eq!(persistence["status"], "info");
+    assert_eq!(persistence["params"]["enabled"], "false");
+    assert!(!checks.to_string().contains("fixture-private"));
     let (status, view) = get(address, "/api/guard/bans?limit=1", Some(&guard_read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view, json!({"bans":[],"total":0}));
@@ -241,6 +264,10 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert!(!jails.to_string().contains("fixture-private"));
     let (_, spec) = get(address, "/api/openapi.json", Some(&guard_read)).await?;
     assert!(spec["paths"]["/api/guard/bans"]["get"].is_object());
+    assert_eq!(
+        spec["paths"][SELFCHECK]["get"]["x-required-scope"],
+        "guard:read"
+    );
     let create = &spec["paths"]["/api/guard/bans"]["post"];
     assert_eq!(create["x-required-scope"], "guard:write");
     assert_eq!(
@@ -270,6 +297,13 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert_eq!(view["trafficEnforcement"], false);
     assert_eq!(view["webEnforcement"], false);
     assert_eq!(view["bans"], 0);
+    let (status, checks) = get(address, SELFCHECK, Some(&guard_read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let persistence = &checks["results"][3];
+    assert_eq!(persistence["status"], "info");
+    assert_eq!(persistence["params"]["enabled"], "true");
+    assert_eq!(persistence["params"]["saves"], "0");
+    assert_eq!(persistence["params"]["loadWarnings"], "0");
     assert_eq!(
         create_ban(address, None, json!({"target":"192.0.2.42"}))
             .await?
