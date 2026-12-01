@@ -1156,6 +1156,34 @@ fn release_docker_image_uses_the_verified_management_ui_artifact() {
 }
 
 #[test]
+fn release_openwrt_packages_reuse_built_linux_binaries_and_the_verified_ui() {
+    let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect(".github/workflows/release.yml exists");
+    let (_, linux) = workflow.split_once("\n  binaries:\n").unwrap();
+    let (linux, _) = linux.split_once("\n  binaries-macos:\n").unwrap();
+    let (before_packages, packages) = linux
+        .split_once("      - name: Package OpenWrt IPK and APK")
+        .unwrap();
+    assert!(before_packages.contains("--targets linux-amd64,linux-arm64,linux-arm,"));
+    assert!(before_packages.contains("artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}\n"));
+    assert!(before_packages.contains("path: ${{ runner.temp }}/release-admin-ui\n"));
+    assert!(before_packages.contains("digest-mismatch: error\n"));
+    assert!(before_packages.contains("name: release-artifacts-linux\n"));
+
+    let (build, upload) = packages
+        .split_once("      - name: Upload unsigned OpenWrt release packages")
+        .unwrap();
+    assert!(build.contains("for arch in amd64 arm64 arm; do"));
+    assert!(build.contains("--binary \"dist/bin/linux-${arch}/fgate\""));
+    assert!(build.contains("--target \"openwrt-${arch}\""));
+    assert!(build.contains("--admin-ui-dir \"$RUNNER_TEMP/release-admin-ui\""));
+    assert!(upload.contains("name: release-artifacts-openwrt\n"));
+    assert!(upload.contains("${{ runner.temp }}/openwrt-packages/*.ipk\n"));
+    assert!(upload.contains("${{ runner.temp }}/openwrt-packages/*.apk\n"));
+    assert!(upload.contains("if-no-files-found: error\n"));
+}
+
+#[test]
 fn compose_example_parses() {
     let compose = std::fs::read_to_string(repo_root().join("deploy/docker-compose.yml"))
         .expect("deploy/docker-compose.yml exists");

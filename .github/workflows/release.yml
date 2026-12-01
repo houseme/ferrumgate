@@ -170,7 +170,7 @@ jobs:
           esac
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           cargo run --locked -p xtask -- package targets
-      - name: Build Linux, Windows, FreeBSD, fnOS and OpenWrt artifacts
+      - name: Build Linux, Windows and FreeBSD binaries
         run: |
           cargo run --locked -p xtask -- package build \
             --version "$RELEASE_VERSION" \
@@ -209,6 +209,25 @@ jobs:
         with:
           name: release-artifacts-linux
           path: dist/artifacts
+          if-no-files-found: error
+      - name: Package OpenWrt IPK and APK with the verified management UI
+        shell: bash
+        run: |
+          for arch in amd64 arm64 arm; do
+            cargo run --locked -p xtask -- package openwrt \
+              --binary "dist/bin/linux-${arch}/fgate" \
+              --target "openwrt-${arch}" \
+              --version "$RELEASE_VERSION" \
+              --out "$RUNNER_TEMP/openwrt-packages" \
+              --admin-ui-dir "$RUNNER_TEMP/release-admin-ui"
+          done
+      - name: Upload unsigned OpenWrt release packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-artifacts-openwrt
+          path: |
+            ${{ runner.temp }}/openwrt-packages/*.ipk
+            ${{ runner.temp }}/openwrt-packages/*.apk
           if-no-files-found: error
 
   binaries-macos:
