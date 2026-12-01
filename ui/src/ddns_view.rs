@@ -395,8 +395,12 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
     let selected = RwSignal::new(None::<SelectedTask>);
     let task_query = RwSignal::new(String::new());
     let record_query = RwSignal::new(String::new());
+    let record_type = RwSignal::new(String::new());
     let task_page = RwSignal::new(1_usize);
     let record_page = RwSignal::new(1_usize);
+    let record_type_disabled = Memo::new(move |_| {
+        !records.with(|result| matches!(result, Load::Ready(rows) if !rows.is_empty()))
+    });
 
     Effect::new(move |_| {
         let previous = selected.get_untracked();
@@ -428,6 +432,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                 if next.is_none() {
                     records.set(Load::Pending);
                     record_query.set(String::new());
+                    record_type.set(String::new());
                     record_page.set(1);
                 }
                 selected.set(next);
@@ -438,7 +443,14 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
         let requested = record_page.get_untracked();
         let page = records.with(|result| match result {
             Load::Ready(rows) if requested > 1 => record_query.with_untracked(|query| {
-                paginate(&filter_records(rows, query), requested, DEFAULT_PAGE_SIZE).number
+                record_type.with_untracked(|typ| {
+                    paginate(
+                        &filter_records(rows, query, typ),
+                        requested,
+                        DEFAULT_PAGE_SIZE,
+                    )
+                    .number
+                })
             }),
             _ => requested,
         });
@@ -495,6 +507,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                                                         current.as_ref().is_some_and(|current| current.key == item.key)
                                                     }) {
                                                         record_query.set(String::new());
+                                                        record_type.set(String::new());
                                                         record_page.set(1);
                                                         selected.set(Some(item.clone()));
                                                     }
@@ -550,8 +563,11 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                             <button type="button" class="quiet" disabled=move || busy.get()
                                 on:click=move |_| load_rows(records, busy, path.clone())>"刷新记录"</button>
                             {filter_input("ddns-record-filter", "筛选记录", record_query, record_page)}
+                            {record_type_filter("ddns-active-record-type", "当前记录类型", record_type, record_page, record_type_disabled)}
                         </div>
-                        {move || records.with(|result| records_table(result, &record_query.get(), record_page))}
+                        {move || records.with(|result| record_query.with(|query| record_type.with(|typ| {
+                            records_table(result, query, typ, record_page)
+                        })))}
                     }.into_any()
                 })}
             </section>
@@ -1123,24 +1139,7 @@ fn SavedRecords(
                             });
                         }
                     }/>
-                <label for="ddns-saved-record-type">"已保存记录类型"</label>
-                <select id="ddns-saved-record-type" prop:value=move || record_type.get()
-                    disabled=move || filter_disabled.get()
-                    on:change=move |event| {
-                        if filter_disabled.get_untracked() {
-                            return;
-                        }
-                        let selected = event_target_value(&event);
-                        if selected.is_empty() || DNS_RECORD_TYPES.contains(&selected.as_str()) {
-                            batch(|| {
-                                record_type.set(selected);
-                                page.set(1);
-                            });
-                        }
-                    }>
-                    <option value="">"全部类型"</option>
-                    {DNS_RECORD_TYPES.into_iter().map(|typ| view! { <option value=typ>{typ}</option> }).collect_view()}
-                </select>
+                {record_type_filter("ddns-saved-record-type", "已保存记录类型", record_type, page, filter_disabled)}
             </div>
             {move || rows.with(|rows| match rows {
                 None => ().into_any(),
@@ -1411,8 +1410,8 @@ fn filter_tasks<'a>(rows: &'a [Task], query: &str) -> Vec<&'a Task> {
     )
 }
 
-fn filter_records<'a>(rows: &'a [Record], query: &str) -> Vec<&'a Record> {
-    filter_sorted(
+fn filter_records<'a>(rows: &'a [Record], query: &str, typ: &str) -> Vec<&'a Record> {
+    let mut filtered = filter_sorted(
         rows,
         query,
         |record| {
@@ -1430,17 +1429,26 @@ fn filter_records<'a>(rows: &'a [Record], query: &str) -> Vec<&'a Record> {
                 .then(left.sub.cmp(&right.sub))
                 .then(left.key.cmp(&right.key))
         },
-    )
+    );
+    if !typ.is_empty() {
+        filtered.retain(|record| record.typ == typ);
+    }
+    filtered
 }
 
-fn records_table(result: &Load<Vec<Record>>, query: &str, requested: RwSignal<usize>) -> AnyView {
+fn records_table(
+    result: &Load<Vec<Record>>,
+    query: &str,
+    typ: &str,
+    requested: RwSignal<usize>,
+) -> AnyView {
     let rows = match result {
         Load::Pending => return status("正在读取 DNS 记录…"),
         Load::Failed(reason) => return status(reason),
         Load::Ready(rows) if rows.is_empty() => return status("当前任务暂无 DNS 记录。"),
         Load::Ready(rows) => rows,
     };
-    let filtered = filter_records(rows, query);
+    let filtered = filter_records(rows, query, typ);
     let page = paginate(&filtered, requested.get(), DEFAULT_PAGE_SIZE);
     if page.rows.is_empty() {
         return status("没有匹配的 DNS 记录。");
@@ -1490,6 +1498,38 @@ fn filter_input(
                 query.set(event_target_value(&event));
                 page.set(1);
             })/>
+    }
+}
+
+fn record_type_filter(
+    id: &'static str,
+    label: &'static str,
+    selected: RwSignal<String>,
+    page: RwSignal<usize>,
+    disabled: Memo<bool>,
+) -> impl IntoView {
+    let initial = selected.get_untracked();
+    view! {
+        <label for=id>{label}</label>
+        <select id=id prop:value=move || selected.get() disabled=move || disabled.get()
+            on:change=move |event| {
+                if disabled.get_untracked() {
+                    return;
+                }
+                let typ = event_target_value(&event);
+                if typ.is_empty() || DNS_RECORD_TYPES.contains(&typ.as_str()) {
+                    batch(|| {
+                        selected.set(typ);
+                        page.set(1);
+                    });
+                }
+            }>
+            <option value="" selected=initial.is_empty()>"全部类型"</option>
+            {DNS_RECORD_TYPES.into_iter().map(|typ| {
+                let initially_selected = initial == typ;
+                view! { <option value=typ selected=initially_selected>{typ}</option> }
+            }).collect_view()}
+        </select>
     }
 }
 
@@ -1594,11 +1634,42 @@ fn page_controls(
 mod tests {
     use super::{
         GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate, Record,
-        RecordComparison, SavedTasksPage, SelectedTask, Task, TaskComparison,
+        RecordComparison, SavedTasksPage, SelectedTask, Task, TaskComparison, filter_records,
         matching_saved_records, records_path, saved_records_comparison_path, saved_records_path,
         saved_task_comparison_path, saved_task_path, task_metadata_path, utc_runtime_time,
     };
     use serde_json::json;
+
+    #[test]
+    fn active_record_filter_combines_exact_type_and_existing_text_order() {
+        let record = |key: &str, typ: &str, sub: &str, group: &str| Record {
+            key: key.into(),
+            typ: typ.into(),
+            enable: false,
+            zone: "example.test".into(),
+            sub: sub.into(),
+            ttl: 60,
+            group: group.into(),
+        };
+        let rows = [
+            record("record-z", "A", "zeta", "仓库 Étage"),
+            record("record-middle", "AAAA", "alpha", "仓库 Étage"),
+            record("record-caa", "CAA", "mail", "仓库 Étage"),
+            record("record-a", "A", "alpha", "仓库 Étage"),
+            record("record-other", "A", "spare", "lab"),
+        ];
+        let keys = |query: &str, typ: &str| {
+            filter_records(&rows, query, typ)
+                .into_iter()
+                .map(|record| record.key.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(" étage ", "A"), ["record-a", "record-z"]);
+        assert_eq!(keys("alpha", "AAAA"), ["record-middle"]);
+        assert_eq!(keys("", "CAA"), ["record-caa"]);
+        assert_eq!(keys("alpha", ""), ["record-a", "record-middle"]);
+        assert!(keys("lab", "AAAA").is_empty());
+    }
 
     #[test]
     fn saved_record_filters_combine_type_and_public_name_in_saved_order() {
