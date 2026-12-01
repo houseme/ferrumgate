@@ -38,6 +38,7 @@
 //! | POST | `/api/ddns/tasks/{key}/sync` | — | `{"ok":true,"changed":N,"results":[…]}` or `{"ok":true,"skipped":true}` while a round runs, or `500 {"error":…}` |
 //! | GET | `/api/ddns/tasks/{key}/secrets` | — | `{"credentials.id":…, "credentials.secret":…, "credentials.extra.<k>":…}` |
 //! | GET | `/api/ddns/settings` | — | normalized `Settings` |
+//! | GET | `/api/ddns/settings/compare` | — | saved and active settings with field-level difference flags |
 //! | PUT | `/api/ddns/settings` | `Settings` | normalized `Settings` |
 //! | GET | `/api/ddns/providers` | — | provider list (`fg_dns::Meta` JSON + `available` flag) |
 //! | GET | `/api/ddns/netinterfaces` | — | `{"interfaces":[{"name":…,"ipv4":[…],"ipv6":[…]}]}` |
@@ -138,6 +139,9 @@ pub(crate) fn mount_admin(
     let read_worker = worker.clone();
     let settings_store = store.clone();
     let settings_worker = worker.clone();
+    let compare_settings_store = store.clone();
+    let compare_settings_worker = worker.clone();
+    let compare_settings_config = tasks.config.clone();
     let task_draft_store = store.clone();
     let task_draft_worker = worker.clone();
     let saved_task_store = store.clone();
@@ -382,6 +386,32 @@ pub(crate) fn mount_admin(
                 with_managed_config(read_store, read_worker, |_, _, config| {
                     Ok((config.settings, false))
                 })
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/settings/compare",
+            "Compare saved and active DDNS settings",
+            move || {
+                with_managed_config(
+                    compare_settings_store,
+                    compare_settings_worker,
+                    move |_, _, config| {
+                        let active = compare_settings_config.blocking_read().settings.clone();
+                        let saved = config.settings;
+                        Ok((
+                            json!({
+                                "active": {"enable": active.enable, "deleteRemote": active.delete_remote},
+                                "saved": {"enable": saved.enable, "deleteRemote": saved.delete_remote},
+                                "pendingChanges": {
+                                    "enable": active.enable != saved.enable,
+                                    "deleteRemote": active.delete_remote != saved.delete_remote,
+                                },
+                            }),
+                            false,
+                        ))
+                    },
+                )
             },
         )
         .route(

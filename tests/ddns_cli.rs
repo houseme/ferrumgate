@@ -396,6 +396,32 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let (_, settings) = request(address, Method::GET, "/api/ddns/settings", Some(&token)).await?;
     assert_eq!(serde_json::from_slice::<Value>(&settings)?["enable"], false);
 
+    let settings_compare_path = "/api/ddns/settings/compare";
+    assert_eq!(
+        request(address, Method::GET, settings_compare_path, None)
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let initial_settings = json!({"enable":false,"deleteRemote":false});
+    let original_raw = store.load_raw("ddns")?;
+    let (status, headers, body) = request_with_body(
+        address,
+        Method::GET,
+        settings_compare_path,
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"active":initial_settings,"saved":initial_settings,"pendingChanges":initial_settings})
+    );
+    assert_eq!(store.load_raw("ddns")?, original_raw);
+    assert!(store.versions("ddns")?.is_empty());
+
     let path = "/api/ddns/settings";
     let payload = Some(r#"{"enable":true,"deleteRemote":true}"#);
     for (token, expected) in [
@@ -437,9 +463,23 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         serde_json::from_slice::<Value>(&saved)?,
         serde_json::from_slice::<Value>(&body)?
     );
-    let config: Value =
-        serde_json::from_slice(&store.load_raw("ddns")?.context("saved configuration")?)?;
+    let staged_settings = store.load_raw("ddns")?.context("saved configuration")?;
+    let config: Value = serde_json::from_slice(&staged_settings)?;
     assert_eq!(config["tasks"], original["tasks"]);
+    let (status, body) = request(address, Method::GET, settings_compare_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({
+            "active":initial_settings,
+            "saved":{"enable":true,"deleteRemote":true},
+            "pendingChanges":{"enable":true,"deleteRemote":true},
+        })
+    );
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(staged_settings.as_slice())
+    );
     assert_eq!(store.versions("ddns")?.len(), 1);
     let global: Value =
         serde_json::from_slice(&store.load_raw("ferrumgate")?.context("global settings")?)?;
@@ -1347,6 +1387,28 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let (status, bytes) = request(address, Method::GET, tasks_path, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Vec<Value>>(&bytes)?, active);
+
+    let (status, headers, _) = request_with_body(
+        address,
+        Method::PUT,
+        path,
+        Some(&writer),
+        Some(r#"{"enable":false,"deleteRemote":true}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    let (status, body) = request(address, Method::GET, settings_compare_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({
+            "active":initial_settings,
+            "saved":{"enable":false,"deleteRemote":true},
+            "pendingChanges":{"enable":false,"deleteRemote":true},
+        })
+    );
+    assert_eq!(store.versions("ddns")?.len(), 16);
 
     child.kill().await?;
     Ok(())

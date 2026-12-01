@@ -11,7 +11,35 @@ use crate::{
 };
 
 const TASKS_PATH: &str = "api/ddns/tasks";
+const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
 const SAVED_RECORD_LIMIT: usize = 1_000;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalSettings {
+    enable: bool,
+    delete_remote: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalSettingsComparison {
+    active: GlobalSettings,
+    saved: GlobalSettings,
+    pending_changes: GlobalSettings,
+}
+
+impl GlobalSettingsComparison {
+    fn validate(self) -> Result<Self, Error> {
+        if self.pending_changes.enable != (self.active.enable != self.saved.enable)
+            || self.pending_changes.delete_remote
+                != (self.active.delete_remote != self.saved.delete_remote)
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -311,6 +339,7 @@ pub fn DdnsView() -> impl IntoView {
                     on:click=move |_| load_rows(tasks, busy, TASKS_PATH.to_owned())
                 >"刷新任务"</button>
             </div>
+            <GlobalSettingsView/>
             <section class="module-panel configuration-panel">
                 <h2>"当前 DDNS 任务"</h2>
                 <div class="configuration-toolbar">
@@ -397,6 +426,70 @@ pub fn DdnsView() -> impl IntoView {
                 })}
             </section>
             <SavedTasksView/>
+        </section>
+    }
+}
+
+#[component]
+fn GlobalSettingsView() -> impl IntoView {
+    let result = RwSignal::new(None::<Load<GlobalSettingsComparison>>);
+    let load = move |_| {
+        if result.with_untracked(|result| matches!(result, Some(Load::Pending))) {
+            return;
+        }
+        result.set(Some(Load::Pending));
+        spawn_local(async move {
+            let outcome = api::get(SETTINGS_COMPARISON_PATH)
+                .await
+                .and_then(GlobalSettingsComparison::validate);
+            let response = match outcome {
+                Ok(comparison) => Load::Ready(comparison),
+                Err(Error::Http(503)) => Load::Failed("已保存配置读取繁忙，请稍后重试。"),
+                Err(error) => Load::Failed(ddns_notice(error, "此实例未提供 DDNS 全局设置对比。")),
+            };
+            let _ = result.try_set(Some(response));
+        });
+    };
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="ddns-global-settings-heading">
+            <h2 id="ddns-global-settings-heading">"DDNS 全局设置"</h2>
+            <button type="button" class="quiet"
+                disabled=move || result.with(|result| matches!(result, Some(Load::Pending)))
+                on:click=load>
+                {move || if result.with(Option::is_none) { "读取全局设置" } else { "刷新全局设置" }}
+            </button>
+            {move || result.with(|result| match result {
+                None => ().into_any(),
+                Some(Load::Pending) => status("正在读取 DDNS 全局设置…"),
+                Some(Load::Failed(reason)) => status(reason),
+                Some(Load::Ready(comparison)) => {
+                    let rows = [
+                        ("DDNS 全局开关", comparison.active.enable, comparison.saved.enable,
+                            comparison.pending_changes.enable, ["已停用", "已启用"]),
+                        ("默认勾选删除提供商记录", comparison.active.delete_remote, comparison.saved.delete_remote,
+                            comparison.pending_changes.delete_remote, ["未勾选", "已勾选"]),
+                    ].into_iter().map(|(name, active, saved, pending, labels)| {
+                        view! {
+                            <tr>
+                                <th scope="row">{name}</th>
+                                <td>{labels[usize::from(active)]}</td>
+                                <td>{labels[usize::from(saved)]}</td>
+                                <td>{if pending { "待生效" } else { "一致" }}</td>
+                            </tr>
+                        }
+                    }).collect_view();
+                    view! {
+                        <div class="configuration-table">
+                            <table aria-label="DDNS 全局设置对比">
+                                <thead><tr><th scope="col">"设置"</th><th scope="col">"当前配置"</th>
+                                    <th scope="col">"已保存"</th><th scope="col">"状态"</th></tr></thead>
+                                <tbody>{rows}</tbody>
+                            </table>
+                        </div>
+                    }.into_any()
+                }
+            })}
         </section>
     }
 }
@@ -957,11 +1050,36 @@ fn page_controls(
 #[cfg(test)]
 mod tests {
     use super::{
-        RecordComparison, SavedTasksPage, Task, TaskComparison, records_path,
-        saved_records_comparison_path, saved_records_path, saved_task_comparison_path,
-        saved_task_path,
+        GlobalSettingsComparison, RecordComparison, SavedTasksPage, Task, TaskComparison,
+        records_path, saved_records_comparison_path, saved_records_path,
+        saved_task_comparison_path, saved_task_path,
     };
     use serde_json::json;
+
+    #[test]
+    fn global_settings_comparison_checks_both_flags_against_the_snapshots() {
+        let mut response = json!({
+            "active":{"enable":false,"deleteRemote":true},
+            "saved":{"enable":true,"deleteRemote":true},
+            "pendingChanges":{"enable":true,"deleteRemote":false},
+        });
+        let decode = |response: &serde_json::Value| {
+            serde_json::from_value::<GlobalSettingsComparison>(response.clone())
+                .unwrap()
+                .validate()
+        };
+        let comparison = decode(&response).unwrap();
+        assert!(!comparison.active.enable);
+        assert!(comparison.saved.enable);
+        assert!(!comparison.pending_changes.delete_remote);
+
+        response["pendingChanges"]["deleteRemote"] = json!(true);
+        assert!(decode(&response).is_err());
+        response["saved"]["deleteRemote"] = json!(false);
+        assert!(decode(&response).is_ok());
+        response["pendingChanges"]["enable"] = json!(false);
+        assert!(decode(&response).is_err());
+    }
 
     #[test]
     fn record_requests_require_a_valid_task_key() {
