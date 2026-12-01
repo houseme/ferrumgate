@@ -44,6 +44,7 @@ impl Window {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Metric {
     HostCpu,
+    HostLoad1,
     ProcRss,
 }
 
@@ -51,6 +52,7 @@ impl Metric {
     fn label(self) -> &'static str {
         match self {
             Self::HostCpu => "主机 CPU",
+            Self::HostLoad1 => "主机负载（1 分钟）",
             Self::ProcRss => "进程 RSS",
         }
     }
@@ -58,13 +60,14 @@ impl Metric {
     fn unit(self) -> &'static str {
         match self {
             Self::HostCpu => "%",
+            Self::HostLoad1 => "",
             Self::ProcRss => " MiB",
         }
     }
 
     fn reading(self, value: Option<f64>) -> Option<f64> {
         sample_value(value).map(|value| match self {
-            Self::HostCpu => value,
+            Self::HostCpu | Self::HostLoad1 => value,
             Self::ProcRss => value / 1_048_576.0,
         })
     }
@@ -86,6 +89,8 @@ struct Series {
 struct Metrics {
     #[serde(default)]
     host_cpu: Series,
+    #[serde(default)]
+    host_load1: Series,
     #[serde(default)]
     proc_rss: Series,
 }
@@ -158,6 +163,9 @@ pub(super) fn PerfHistory() -> impl IntoView {
                     aria-pressed=move || (metric.get() == Metric::HostCpu).to_string()
                     on:click=move |_| metric.set(Metric::HostCpu)>{Metric::HostCpu.label()}</button>
                 <button class="quiet" type="button"
+                    aria-pressed=move || (metric.get() == Metric::HostLoad1).to_string()
+                    on:click=move |_| metric.set(Metric::HostLoad1)>{Metric::HostLoad1.label()}</button>
+                <button class="quiet" type="button"
                     aria-pressed=move || (metric.get() == Metric::ProcRss).to_string()
                     on:click=move |_| metric.set(Metric::ProcRss)>{Metric::ProcRss.label()}</button>
             </div>
@@ -172,6 +180,7 @@ pub(super) fn PerfHistory() -> impl IntoView {
                     let selected = metric.get();
                     let series = match selected {
                         Metric::HostCpu => &series.host_cpu,
+                        Metric::HostLoad1 => &series.host_load1,
                         Metric::ProcRss => &series.proc_rss,
                     };
                     render_series(series, selected, window.get()).into_any()
@@ -189,15 +198,21 @@ fn render_series(series: &Series, metric: Metric, window: Window) -> impl IntoVi
         }
         .into_any();
     }
-    let floor = if metric == Metric::HostCpu {
+    let Some(max) = points
+        .iter()
+        .filter_map(|point| metric.reading(point.value))
+        .reduce(f64::max)
+    else {
+        return view! {
+            <p class="list-empty" role="status">"当前窗口暂无有效采样。"</p>
+        }
+        .into_any();
+    };
+    let max = max.max(if metric == Metric::HostCpu {
         100.0
     } else {
         1.0
-    };
-    let max = points
-        .iter()
-        .filter_map(|point| metric.reading(point.value))
-        .fold(floor, f64::max);
+    });
     let scale = format!(
         "{} 量尺上限 {}。",
         metric.label(),
@@ -247,6 +262,11 @@ mod tests {
                     {"at":"2026-12-01T00:00:00Z","value":null},
                     {"at":"2026-12-01T00:00:05Z","value":0}
                 ],"peak":[null,0]},
+                "hostLoad1":{"points":[
+                    {"at":"2026-12-01T00:00:00Z","value":null},
+                    {"at":"2026-12-01T00:00:05Z","value":0},
+                    {"at":"2026-12-01T00:00:10Z","value":2.5}
+                ]},
                 "procRss":{"points":[{"at":"2026-12-01T00:00:05Z","value":2097152}]}
             },"alerts":{"firing":0,"pending":0}}"#,
         )
@@ -255,6 +275,14 @@ mod tests {
         assert_eq!(points[0].at, "2026-12-01T00:00:00Z");
         assert_eq!(Metric::HostCpu.reading(points[0].value), None);
         assert_eq!(Metric::HostCpu.reading(points[1].value), Some(0.0));
+        let load = Metric::HostLoad1;
+        let points = recent_points(&data.series.host_load1, Window::Minute);
+        assert_eq!(load.reading(points[0].value), None);
+        assert_eq!(load.reading(points[1].value), Some(0.0));
+        assert_eq!(
+            format_metric(load.reading(points[2].value), load.unit()),
+            "2.50"
+        );
         assert_eq!(
             Metric::ProcRss.reading(data.series.proc_rss.points[0].value),
             Some(2.0)
