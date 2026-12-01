@@ -1,4 +1,7 @@
-use std::cmp::{Ordering, Reverse};
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::HashSet,
+};
 
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
@@ -257,6 +260,26 @@ impl RetentionPreview {
             return Err(Error::BadResponse);
         }
         Ok(self)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RetentionComparison {
+    active_only: usize,
+    saved_only: usize,
+    common: usize,
+}
+
+impl RetentionComparison {
+    fn by_name(active: &[String], saved: &[String]) -> Self {
+        let active = active.iter().map(String::as_str).collect::<HashSet<_>>();
+        let saved = saved.iter().map(String::as_str).collect::<HashSet<_>>();
+        let common = active.intersection(&saved).count();
+        Self {
+            active_only: active.len() - common,
+            saved_only: saved.len() - common,
+            common,
+        }
     }
 }
 
@@ -879,6 +902,29 @@ fn BackupPolicies(
                 })
             }}
         </section>
+        {move || {
+            if !administrator || settings_busy() || preview_busy() || proposed_busy() {
+                return None;
+            }
+            preview.value().with(|active| {
+                let active = active.as_ref()?.as_ref().ok()?;
+                proposed.value().with(|saved| {
+                    let saved = saved.as_ref()?.as_ref().ok()?;
+                    Some(RetentionComparison::by_name(&active.candidates, &saved.candidates))
+                })
+            }).map(|comparison| view! {
+                <section class="module-panel configuration-panel"
+                    aria-labelledby="backup-retention-comparison-heading">
+                    <h2 id="backup-retention-comparison-heading">"清理候选对照"</h2>
+                    <p class="help">"按归档名称对照两次预览。归档可能在两次读取之间发生变化。"</p>
+                    <dl class="metrics">
+                        <div><dt>"仅在生效预览中"</dt><dd>{comparison.active_only}" 项"</dd></div>
+                        <div><dt>"仅在已保存预览中"</dt><dd>{comparison.saved_only}" 项"</dd></div>
+                        <div><dt>"两份预览共有"</dt><dd>{comparison.common}" 项"</dd></div>
+                    </dl>
+                </section>
+            })
+        }}
     }
 }
 
@@ -1360,6 +1406,34 @@ fn PreflightEntries(changes: RestoreChanges, category_id: &'static str) -> impl 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_retention_candidates_by_distinct_exact_names() {
+        let active = [
+            "prefix-a.zip",
+            "prefix-A.zip",
+            "prefix-b.zip",
+            "prefix-b.zip",
+        ]
+        .map(String::from);
+        let saved = ["prefix-A.zip", "prefix-c.zip", "prefix-A.zip"].map(String::from);
+        assert_eq!(
+            RetentionComparison::by_name(&active, &saved),
+            RetentionComparison {
+                active_only: 2,
+                saved_only: 1,
+                common: 1
+            }
+        );
+        assert_eq!(
+            RetentionComparison::by_name(&[], &saved),
+            RetentionComparison {
+                active_only: 0,
+                saved_only: 2,
+                common: 0
+            }
+        );
+    }
 
     #[test]
     fn upload_selection_accepts_only_bounded_zip_files() {
