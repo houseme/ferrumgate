@@ -21,6 +21,7 @@ const RECORD_CHANGE_LABELS: [&str; 3] = ["新增", "移除", "已修改"];
 const SAVED_TASK_SEARCH_MAX_CHARS: usize = 64;
 const TASK_NAME_MAX_CHARS: usize = 128;
 const TASK_REMARK_MAX_CHARS: usize = 512;
+const TASK_GROUP_MAX_CHARS: usize = 64;
 const INVALID_SAVED_SEARCH: &str = "筛选词限 64 个字符，请移除控制字符后重试。";
 
 #[derive(Deserialize)]
@@ -152,6 +153,7 @@ impl Task {
         Some(MetadataExpectation {
             name: self.name.clone(),
             remark: remark.to_owned(),
+            group: self.group.clone(),
         })
     }
 }
@@ -160,6 +162,8 @@ impl Task {
 struct MetadataExpectation {
     name: String,
     remark: String,
+    #[serde(skip)]
+    group: String,
 }
 
 #[derive(Serialize)]
@@ -181,10 +185,32 @@ struct MetadataAck {
     ok: bool,
 }
 
+#[derive(Serialize)]
+struct TaskGroupUpdate<'a> {
+    keys: [&'a str; 1],
+    group: &'a str,
+    expected: GroupExpectation<'a>,
+}
+
+#[derive(Serialize)]
+struct GroupExpectation<'a> {
+    #[serde(flatten)]
+    metadata: &'a MetadataExpectation,
+    group: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct GroupEditState {
+    current_busy: RwSignal<bool>,
+    saving: RwSignal<bool>,
+    refresh_needed: RwSignal<bool>,
+}
+
 #[derive(Clone, Copy)]
 enum MetadataField {
     Name,
     Remark,
+    Group,
 }
 
 impl MetadataField {
@@ -192,6 +218,7 @@ impl MetadataField {
         match self {
             Self::Name => "名称",
             Self::Remark => "备注",
+            Self::Group => "分组",
         }
     }
 
@@ -199,12 +226,13 @@ impl MetadataField {
         match self {
             Self::Name => TASK_NAME_MAX_CHARS,
             Self::Remark => TASK_REMARK_MAX_CHARS,
+            Self::Group => TASK_GROUP_MAX_CHARS,
         }
     }
 
     fn normalize(self, value: &str) -> Option<&str> {
         let value = value.trim();
-        ((!value.is_empty() || matches!(self, Self::Remark))
+        ((!value.is_empty() || !matches!(self, Self::Name))
             && value.chars().count() <= self.max_chars()
             && !value.chars().any(char::is_control))
         .then_some(value)
@@ -214,6 +242,7 @@ impl MetadataField {
         match self {
             Self::Name => &expected.name,
             Self::Remark => &expected.remark,
+            Self::Group => &expected.group,
         }
     }
 }
@@ -517,6 +546,11 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
     let tasks = RwSignal::new(Load::<Vec<Task>>::Pending);
     let records = RwSignal::new(RecordInventory::default());
     let busy = RwSignal::new(false);
+    let group_edit = GroupEditState {
+        current_busy: busy,
+        saving: RwSignal::new(false),
+        refresh_needed: RwSignal::new(false),
+    };
     let selected = RwSignal::new(None::<SelectedTask>);
     let task_query = RwSignal::new(String::new());
     let task_stun_filter = RwSignal::new(StunReferenceFilter::All);
@@ -550,7 +584,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
         });
     };
     let refresh_tasks = move || {
-        if busy.get_untracked() {
+        if busy.get_untracked() || group_edit.saving.get_untracked() {
             return;
         }
         batch(|| {
@@ -561,7 +595,10 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
             let result = api::get::<Vec<Task>>(TASKS_PATH).await;
             batch(|| {
                 let result = match result {
-                    Ok(tasks) => Load::Ready(tasks),
+                    Ok(tasks) => {
+                        let _ = group_edit.refresh_needed.try_set(false);
+                        Load::Ready(tasks)
+                    }
                     Err(error) => {
                         if matches!(
                             error,
@@ -620,7 +657,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
         <section class="overview configuration-view">
             <div class="overview-heading">
                 <h1>"动态域名"</h1>
-                <button class="quiet" type="button" disabled=move || busy.get()
+                <button class="quiet" type="button" disabled=move || busy.get() || group_edit.saving.get()
                     on:click=move |_| refresh_tasks()
                 >"刷新任务"</button>
             </div>
@@ -628,6 +665,9 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
             <provider_catalog::ProviderCatalog/>
             <section class="module-panel configuration-panel">
                 <h2>"当前 DDNS 任务"</h2>
+                {move || group_edit.refresh_needed.get().then(|| {
+                    status("分组可能已变更。请刷新当前任务列表核对。")
+                })}
                 <div class="configuration-toolbar">
                     {filter_input("ddns-task-filter", "筛选任务", task_query, task_page)}
                     <label for="ddns-task-stun-filter">"记录 STUN 引用"</label>
@@ -751,7 +791,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                     }.into_any()
                 })}
             </section>
-            <SavedTasksView administrator/>
+            <SavedTasksView administrator group_edit/>
         </section>
     }
 }
@@ -871,7 +911,7 @@ fn TimingDefaultsView() -> impl IntoView {
 }
 
 #[component]
-fn SavedTasksView(administrator: bool) -> impl IntoView {
+fn SavedTasksView(administrator: bool, group_edit: GroupEditState) -> impl IntoView {
     let list = RwSignal::new(None::<Load<SavedTasksPage>>);
     let requested_page = RwSignal::new(1_usize);
     let search_input = NodeRef::<html::Input>::new();
@@ -1050,7 +1090,7 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
                     {task_timing_details(task.timing(), "已保存时间选项", "自动")}
-                    {administrator.then(|| saved_metadata_editor(task, busy, saving_metadata, result, list, metadata_notice))}
+                    {administrator.then(|| saved_metadata_editor(task, busy, saving_metadata, result, list, metadata_notice, group_edit))}
                     <SavedTaskComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                     <SavedRecords task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                     <SavedRecordsComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
@@ -1067,11 +1107,14 @@ fn saved_metadata_editor(
     loaded: RwSignal<Option<Load<Task>>>,
     list: RwSignal<Option<Load<SavedTasksPage>>>,
     notice: RwSignal<Option<(String, &'static str)>>,
+    group_edit: GroupEditState,
 ) -> AnyView {
     let (Some(path), Some(expected)) = (task_metadata_path(&task.key), task.metadata_expectation())
     else {
         return ().into_any();
     };
+    let can_edit_group =
+        MetadataField::Group.normalize(&expected.group) == Some(expected.group.as_str());
     let draft = RwSignal::new(String::new());
     let expected = StoredValue::new(expected);
     let key = StoredValue::new(task.key.clone());
@@ -1095,6 +1138,7 @@ fn saved_metadata_editor(
             validation.set(Some(match field {
                 MetadataField::Name => "请输入名称，最多 128 个字符，且不可包含控制字符。",
                 MetadataField::Remark => "备注最多 512 个字符，请移除控制字符。",
+                MetadataField::Group => "分组最多 64 个字符，请移除控制字符。",
             }));
             return;
         };
@@ -1114,43 +1158,77 @@ fn saved_metadata_editor(
         }) else {
             return;
         };
+        let changing_group = matches!(field, MetadataField::Group);
+        if changing_group && group_edit.current_busy.get_untracked() {
+            return;
+        }
         let expected = expected.get_value();
         let key = key.get_value();
         if !loaded.with_untracked(|result| {
             matches!(result, Some(Load::Ready(task)) if task.key == key
-                && task.name == expected.name && task.remark.as_deref() == Some(expected.remark.as_str()))
+                && task.name == expected.name && task.remark.as_deref() == Some(expected.remark.as_str())
+                && (!changing_group || task.group == expected.group))
         }) {
             return;
         }
         let path = path.get_value();
-        saving.set(true);
+        batch(|| {
+            saving.set(true);
+            if changing_group {
+                group_edit.saving.set(true);
+            }
+        });
         spawn_local(async move {
             let change = match field {
-                MetadataField::Name => MetadataChange::Name(&proposed),
-                MetadataField::Remark => MetadataChange::Remark(&proposed),
+                MetadataField::Name => Some(MetadataChange::Name(&proposed)),
+                MetadataField::Remark => Some(MetadataChange::Remark(&proposed)),
+                MetadataField::Group => None,
             };
-            let message = match api::put::<MetadataAck>(
-                &path,
-                &MetadataUpdate {
-                    change,
-                    expected: &expected,
-                },
-            )
-            .await
-            {
+            let outcome = if let Some(change) = change {
+                api::put::<MetadataAck>(
+                    &path,
+                    &MetadataUpdate {
+                        change,
+                        expected: &expected,
+                    },
+                )
+                .await
+            } else {
+                api::put::<MetadataAck>(
+                    "api/ddns/tasks-group",
+                    &TaskGroupUpdate {
+                        keys: [&key],
+                        group: &proposed,
+                        expected: GroupExpectation {
+                            metadata: &expected,
+                            group: &expected.group,
+                        },
+                    },
+                )
+                .await
+            };
+            let message = match outcome {
                 Ok(ack) if ack.ok => match field {
                     MetadataField::Name => "名称已保存，将在重启后生效。请重新读取任务核对。",
                     MetadataField::Remark => "备注已保存，将在重启后生效。请重新读取任务核对。",
+                    MetadataField::Group => "分组已保存，无需重启。请重新读取任务核对。",
                 },
                 Ok(_) => Error::BadResponse.notice(),
+                Err(Error::Http(409)) if changing_group => {
+                    "任务名称、备注或分组已变更，或任务标识不再唯一。请重新读取任务。"
+                }
                 Err(Error::Http(409)) => "任务名称或备注已变更。请重新读取后再编辑。",
                 Err(Error::Http(403)) => "当前会话无权保存任务元数据。",
                 Err(error) => ddns_notice(error, "已保存任务不存在或无法编辑。"),
             };
             batch(|| {
                 let _ = loaded.try_set(None);
-                if matches!(field, MetadataField::Name) {
+                if !matches!(field, MetadataField::Remark) {
                     let _ = list.try_set(None);
+                }
+                if changing_group {
+                    let _ = group_edit.refresh_needed.try_set(true);
+                    let _ = group_edit.saving.try_set(false);
                 }
                 let _ = notice.try_set(Some((key, message)));
                 let _ = saving.try_set(false);
@@ -1160,13 +1238,15 @@ fn saved_metadata_editor(
 
     view! {
         <section aria-labelledby="ddns-metadata-edit-heading">
-            <h3 id="ddns-metadata-edit-heading">"编辑任务名称与备注"</h3>
+            <h3 id="ddns-metadata-edit-heading">"编辑任务元数据"</h3>
             {move || {
                 if saving.get() {
                     return status("正在保存任务…");
                 }
                 edit.with(|state| match state {
-                    MetadataEdit::Closed => [MetadataField::Name, MetadataField::Remark].into_iter().map(|field| {
+                    MetadataEdit::Closed => [MetadataField::Name, MetadataField::Remark, MetadataField::Group].into_iter().filter(|field| {
+                        !matches!(field, MetadataField::Group) || can_edit_group
+                    }).map(|field| {
                         let label = format!("编辑{}", field.label());
                         view! {
                             <button type="button" class="quiet" disabled=move || busy.get()
@@ -1185,6 +1265,7 @@ fn saved_metadata_editor(
                         let id = match field {
                             MetadataField::Name => "ddns-task-name",
                             MetadataField::Remark => "ddns-task-remark",
+                            MetadataField::Group => "ddns-task-group",
                         };
                         view! {
                             <form class="perf-card-body" on:submit=review>
@@ -1214,7 +1295,9 @@ fn saved_metadata_editor(
                                 <div><dt>{before}</dt><dd>{if previous.is_empty() { "—".to_owned() } else { previous }}</dd></div>
                                 <div><dt>{after}</dt><dd>{if proposed.is_empty() { "—".to_owned() } else { proposed }}</dd></div>
                             </dl>
-                            <button type="button" disabled=move || busy.get() on:click=save>{confirm}</button>
+                            <button type="button" disabled=move || busy.get()
+                                || (matches!(field, MetadataField::Group) && group_edit.current_busy.get())
+                                on:click=save>{confirm}</button>
                             <button type="button" class="quiet" disabled=move || busy.get()
                                 on:click=move |_| edit.set(MetadataEdit::Editing(field))>"返回编辑"</button>
                         }.into_any()
@@ -2353,6 +2436,18 @@ mod tests {
         });
         let saved: Task = serde_json::from_value(response.clone()).unwrap();
         let expected = saved.metadata_expectation().unwrap();
+        let regroup = super::TaskGroupUpdate {
+            keys: [&saved.key],
+            group: MetadataField::Group.normalize("  Core  ").unwrap(),
+            expected: super::GroupExpectation {
+                metadata: &expected,
+                group: &expected.group,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(regroup).unwrap(),
+            json!({"keys":["wan"],"group":"Core","expected":{"name":"WAN","remark":"Old remark","group":"ops"}})
+        );
         let rename = MetadataUpdate {
             change: MetadataChange::Name(MetadataField::Name.normalize("  新网关  ").unwrap()),
             expected: &expected,
@@ -2389,6 +2484,10 @@ mod tests {
         );
         assert!(MetadataField::Name.normalize(&"界".repeat(129)).is_none());
         assert!(MetadataField::Name.normalize("name\0name").is_none());
+        assert_eq!(MetadataField::Group.normalize(" "), Some(""));
+        assert!(MetadataField::Group.normalize(&"界".repeat(64)).is_some());
+        assert!(MetadataField::Group.normalize(&"界".repeat(65)).is_none());
+        assert!(MetadataField::Group.normalize("group\0name").is_none());
 
         response["remark"] = json!(null);
         let without_remark: Task = serde_json::from_value(response.clone()).unwrap();
