@@ -4,29 +4,31 @@
 
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
+use anyhow::Context;
 use axum::{
     Extension, Json,
-    extract::{WebSocketUpgrade, ws::Message},
+    extract::{ConnectInfo, WebSocketUpgrade, ws::Message},
     http::{HeaderMap, Method, StatusCode, Uri, header},
 };
 use data_encoding::HEXLOWER;
 use schemars::JsonSchema;
 use serde::Serialize;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     ApiError, ApiRouter, RouteModels,
     access::listener::TcpAcceptedAt,
+    audit::{AuditLog, Category, Entry},
     http::{confirmation_origin_matches, confirmation_page_origin, run_blocking},
     login::{COOKIE_NAME, cookie},
 };
-use fg_auth::{AccountManager, Role};
+use fg_auth::{AccountManager, Identity, Role};
 use fg_config::{ConfigStore, confirm as confirm_state};
 
 /// Configuration names whose saves participate in confirmation.
@@ -246,6 +248,7 @@ fn mount_socket(
     socket_workers: Arc<Semaphore>,
     protocol: SocketProtocol,
 ) -> ApiRouter {
+    let audit = router.audit_log().cloned();
     let (path, summary, max_bytes) = match protocol {
         SocketProtocol::Legacy => (
             "/api/system/confirm/connect",
@@ -264,6 +267,7 @@ fn mount_socket(
         summary,
         move |accepted: Option<Extension<TcpAcceptedAt>>,
               source: Option<Extension<fg_net::ClientAddr>>,
+              peer: Option<Extension<ConnectInfo<SocketAddr>>>,
               uri: Uri,
               headers: HeaderMap,
               upgrade: WebSocketUpgrade| async move {
@@ -299,12 +303,19 @@ fn mount_socket(
             let permit = socket_workers
                 .try_acquire_owned()
                 .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation busy"))?;
+            let audit = audit
+                .zip(peer)
+                .map(|(log, Extension(ConnectInfo(peer)))| SocketAudit {
+                    log,
+                    ip: peer.ip(),
+                    path,
+                });
             Ok::<_, ApiError>(
                 upgrade
                     .max_message_size(max_bytes)
                     .max_frame_size(max_bytes)
                     .on_upgrade(move |socket| {
-                        handle_socket(state, socket, accepted, session, permit, protocol)
+                        handle_socket(state, socket, accepted, session, permit, protocol, audit)
                     }),
             )
         },
@@ -338,11 +349,7 @@ fn status_view(
         .and_then(|duration| {
             OffsetDateTime::from_unix_timestamp_nanos(duration.as_nanos() as i128).ok()
         })
-        .and_then(|deadline| {
-            deadline
-                .format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        })
+        .and_then(|deadline| deadline.format(&Rfc3339).ok())
         .unwrap_or_default();
     let seconds_left = if deadline.is_empty() { 0 } else { seconds_left };
     ConfirmView {
@@ -390,9 +397,39 @@ pub(super) fn forwarded_request(headers: &HeaderMap, source: Option<fg_net::Clie
 }
 
 pub(super) fn writable_session(accounts: &AccountManager, session: &str) -> bool {
-    accounts.identify(session).is_some_and(|identity| {
-        identity.role == Role::Admin && identity.password_issue().is_empty()
-    })
+    writable_identity(accounts, session).is_some()
+}
+
+fn writable_identity(accounts: &AccountManager, session: &str) -> Option<Identity> {
+    accounts
+        .identify(session)
+        .filter(|identity| identity.role == Role::Admin && identity.password_issue().is_empty())
+}
+
+struct SocketAudit {
+    log: Arc<AuditLog>,
+    ip: IpAddr,
+    path: &'static str,
+}
+
+impl SocketAudit {
+    fn record(&self, actor: String) {
+        let Ok(time) = OffsetDateTime::now_utc().format(&Rfc3339) else {
+            return;
+        };
+        self.log.record(Entry {
+            time,
+            actor,
+            ip: self.ip,
+            via: None,
+            category: Category::Change,
+            module: "system".to_owned(),
+            method: Method::GET.as_str().to_owned(),
+            path: self.path.to_owned(),
+            status: StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+            detail: "confirmation.confirmed".to_owned(),
+        });
+    }
 }
 
 async fn handle_socket(
@@ -402,6 +439,7 @@ async fn handle_socket(
     session: String,
     permit: OwnedSemaphorePermit,
     protocol: SocketProtocol,
+    audit: Option<SocketAudit>,
 ) {
     let accepted_at = accepted.system_time();
     let Some(remaining) = SystemTime::now()
@@ -440,17 +478,23 @@ async fn handle_socket(
                     .as_ref()
                     .is_some_and(|generation| generation.matches_proof(session.as_bytes(), &proof))
             });
-            anyhow::ensure!(
-                writable_session(&state.accounts, &session),
-                "administrator session required"
-            );
+            let identity = writable_identity(&state.accounts, &session)
+                .context("administrator session required")?;
             if !matches {
                 return Ok(confirm_state::ConfirmResult::Applying);
             }
-            match generation {
+            let result = match generation {
                 Some(expected) => state.store.confirm_pending(&expected, accepted_at),
                 None => Ok(confirm_state::ConfirmResult::None),
+            }?;
+            // An upgrade can disconnect or time out while the blocking
+            // transaction finishes. Audit the commit before returning to it.
+            if result == confirm_state::ConfirmResult::Confirmed
+                && let Some(audit) = audit
+            {
+                audit.record(identity.username);
             }
+            Ok::<_, anyhow::Error>(result)
         })
         .await
         else {

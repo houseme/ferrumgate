@@ -154,6 +154,10 @@ impl ApiRouter {
         self
     }
 
+    pub(crate) fn audit_log(&self) -> Option<&Arc<AuditLog>> {
+        self.audit.as_ref()
+    }
+
     pub fn with_modules(mut self, registry: Registry, enabled: Enabled) -> Self {
         assert!(
             self.operations.is_empty(),

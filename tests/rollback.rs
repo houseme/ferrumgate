@@ -513,6 +513,7 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
     use http_body_util::{BodyExt, Full};
     use hyper::{Request, StatusCode, body::Bytes, client::conn::http1, header};
     use hyper_util::rt::TokioIo;
+    use serde_json::Value;
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::{TcpStream, UnixStream},
@@ -522,6 +523,36 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         client_async,
         tungstenite::{Error, Message, client::IntoClientRequest},
     };
+
+    const LEGACY_SOCKET: &str = "/api/system/confirm/connect";
+    const VERSIONED_SOCKET: &str = "/api/system/confirm/connect-versioned";
+    const ARCHIVED_MARKER: &str = "/fixture-archived-confirm-config";
+    const AUDIT_DEADLINE: Duration = Duration::from_secs(10);
+
+    fn assert_audit_entries(entries: &[Value], paths: &[&str]) -> Result<()> {
+        assert_eq!(entries.len(), paths.len());
+        for (entry, path) in entries.iter().zip(paths) {
+            let mut fields = entry
+                .as_object()
+                .context("confirmation audit entry")?
+                .clone();
+            let timestamp = fields.remove("time").context("audit timestamp")?;
+            let timestamp = time::OffsetDateTime::parse(
+                timestamp.as_str().context("audit timestamp string")?,
+                &time::format_description::well_known::Rfc3339,
+            )?;
+            assert_eq!(timestamp.offset(), time::UtcOffset::UTC);
+            assert!(
+                Value::Object(fields)
+                    == json!({
+                        "actor":"operator", "ip":"127.0.0.1", "category":"change", "module":"system",
+                        "method":"GET", "path":path, "status":101, "detail":"confirmation.confirmed",
+                    }),
+                "unexpected fields in the confirmation audit entry for {path}"
+            );
+        }
+        Ok(())
+    }
 
     let directory = tempfile::tempdir()?;
     let store = fg_config::ConfigStore::open(directory.path())?;
@@ -640,9 +671,10 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
 
         let pending = fg_config::confirm::begin(
             directory.path(),
-            [("ferrumgate".into(), Some("{\"language\":\"zh\"}\n".into()))]
-                .into_iter()
-                .collect(),
+            BTreeMap::from([(
+                "ferrumgate".into(),
+                Some(json!({"language":"zh","logDir":ARCHIVED_MARKER}).to_string()),
+            )]),
             fg_config::confirm::DEFAULT_TIMEOUT,
             SystemTime::now(),
         )?;
@@ -794,6 +826,42 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
     };
     const ROLLBACK: &str = "/api/system/confirm/rollback";
     const OFFER: &str = "/api/system/confirm/offer";
+    let audit_page = |address: SocketAddr, minimum: u64| {
+        let cookie = admin_cookie.as_str();
+        async move {
+            timeout(AUDIT_DEADLINE, async {
+                loop {
+                    let (status, body) = confirm_http(
+                        address,
+                        hyper::Method::GET,
+                        "/api/audit?q=%2Fapi%2Fsystem%2Fconfirm%2Fconnect&limit=100",
+                        cookie,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                    assert_eq!(status, StatusCode::OK);
+                    let page: Value = serde_json::from_slice(&body)?;
+                    if page["total"].as_u64().context("audit total")? >= minimum {
+                        return Ok::<_, anyhow::Error>(page);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .context("wait for confirmation audit writer")?
+        }
+    };
+    let legacy_audit = audit_page(address, 1).await?;
+    assert_eq!(legacy_audit["total"], 1);
+    assert_audit_entries(
+        legacy_audit["entries"]
+            .as_array()
+            .context("audit entries")?,
+        &[LEGACY_SOCKET],
+    )?;
+
     let fetch_offer = || {
         confirm_http(
             address,
@@ -886,6 +954,10 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         fg_config::confirm::read_state(directory.path()).as_ref(),
         Some(&versioned_pending)
     );
+    assert!(
+        audit_page(address, 1).await? == legacy_audit,
+        "a stale proof must leave the successful confirmation audit unchanged"
+    );
 
     let (status, body) = fetch_offer().await?;
     assert_eq!(status, StatusCode::OK);
@@ -896,6 +968,16 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
     let result = timeout(DEADLINE, send_proof(fresh_proof.to_owned())).await??;
     assert_eq!(result, json!({"result":"confirmed"}));
     assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    // The writer handles entries in submission order. Observing the fresh
+    // success also rules out an audit entry from the earlier stale request.
+    let versioned_audit = audit_page(address, 2).await?;
+    assert_eq!(versioned_audit["total"], 2);
+    assert_audit_entries(
+        versioned_audit["entries"]
+            .as_array()
+            .context("audit entries")?,
+        &[VERSIONED_SOCKET, LEGACY_SOCKET],
+    )?;
 
     let proposal = json!({"language":"en","disabledModules":["ddns"]});
     let originals = std::fs::read(directory.path().join("ferrumgate.json"))?;
@@ -1205,6 +1287,45 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         StatusCode::OK
     );
     assert!(fg_config::confirm::read_state(directory.path()).is_none());
-    restarted.kill().await?;
+    let audit = audit_page(next_address, 3).await?;
+    assert_eq!(audit["total"], 3);
+    assert_audit_entries(
+        audit["entries"]
+            .as_array()
+            .context("audit entries after restart")?,
+        &[LEGACY_SOCKET, VERSIONED_SOCKET, LEGACY_SOCKET],
+    )?;
+    nix_kill(restarted.id().context("restarted fgate PID")?).await?;
+    assert!(timeout(DEADLINE, restarted.wait()).await??.success());
+
+    let audit_log = std::fs::read_to_string(directory.path().join("audit.log"))?;
+    for private in [
+        old_proof,
+        fresh_proof,
+        admin_session.token.as_str(),
+        readonly_session.token.as_str(),
+        api_token.as_str(),
+        versioned_pending.id.as_str(),
+        ARCHIVED_MARKER,
+    ] {
+        assert!(
+            !audit_log.contains(private),
+            "confirmation detail must not expose raw authentication or configuration data"
+        );
+    }
+    let mut persisted = Vec::new();
+    for line in audit_log.lines() {
+        let entry: Value = serde_json::from_str(line)?;
+        if entry["path"]
+            .as_str()
+            .is_some_and(|path| path.starts_with(LEGACY_SOCKET))
+        {
+            persisted.push(entry);
+        }
+    }
+    assert_audit_entries(
+        &persisted,
+        &[LEGACY_SOCKET, VERSIONED_SOCKET, LEGACY_SOCKET],
+    )?;
     Ok(())
 }
