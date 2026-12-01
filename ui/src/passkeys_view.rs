@@ -1,14 +1,25 @@
-use leptos::prelude::*;
-use serde::Deserialize;
+mod registration;
 
-use crate::api::{self, Error};
+use std::sync::Arc;
+
+use leptos::{html, prelude::*};
+use serde::{Deserialize, Serialize};
+use wasm_bindgen_futures::spawn_local;
+
+use crate::{
+    api::{self, Error},
+    take_secret,
+};
 
 const MAX_PASSKEYS: usize = 10;
 const MAX_NAME_CHARS: usize = 40;
+const MAX_PASSWORD_BYTES: usize = 72;
+const PASSKEYS_PATH: &str = "api/account/passkeys";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Passkey {
+    id: String,
     name: String,
     created_at: String,
 }
@@ -16,13 +27,10 @@ struct Passkey {
 impl Passkey {
     fn name(&self) -> &str {
         let name = self.name.trim();
-        if name.is_empty()
-            || name.chars().count() > MAX_NAME_CHARS
-            || name.chars().any(char::is_control)
-        {
-            "名称不可显示"
-        } else {
+        if valid_name(name) {
             name
+        } else {
+            "名称不可显示"
         }
     }
 
@@ -37,10 +45,79 @@ impl Passkey {
     }
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().take(MAX_NAME_CHARS + 1).count() <= MAX_NAME_CHARS
+        && !name.chars().any(char::is_control)
+}
+
+fn valid_id(id: &str) -> bool {
+    // WebAuthn credential IDs contain up to 1023 bytes, encoded without padding.
+    !id.is_empty()
+        && id.len() <= 1364
+        && id.len() % 4 != 1
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn unique_key<'a>(keys: &'a [Passkey], id: &str) -> Option<&'a Passkey> {
+    if !valid_id(id) {
+        return None;
+    }
+    let mut matching = keys.iter().filter(|key| key.id == id);
+    let key = matching.next()?;
+    matching.next().is_none().then_some(key)
+}
+
+fn bounded(keys: Vec<Passkey>) -> Result<Vec<Passkey>, Error> {
+    (keys.len() <= MAX_PASSKEYS)
+        .then_some(keys)
+        .ok_or(Error::BadResponse)
+}
+
 #[derive(Deserialize)]
 struct PasswordStatus {
     disabled: bool,
     passkeys: usize,
+}
+
+#[derive(Clone)]
+enum Edit {
+    Register(Arc<registration::Proof>),
+    Remove(Passkey),
+}
+
+impl Edit {
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Register(first), Self::Register(second)) => Arc::ptr_eq(first, second),
+            (Self::Remove(first), Self::Remove(second)) => first == second,
+            _ => false,
+        }
+    }
+}
+
+struct Submission {
+    edit: Edit,
+    name: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct Password<'a> {
+    password: &'a str,
+}
+
+fn write_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(400) => "请求已拒绝。请核对管理员密码和当前 Passkey 状态后重试。",
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403) => "当前管理入口或会话不允许管理 Passkey。",
+        Error::Http(404) => "此管理入口未提供所请求的 Passkey 操作。",
+        Error::Http(429) => error.notice(),
+        _ => "无法确认 Passkey 操作结果，请刷新状态核对。",
+    }
 }
 
 fn snapshot_notice(
@@ -66,15 +143,147 @@ fn status(message: &'static str) -> impl IntoView {
 
 #[component]
 pub fn PasskeysView() -> impl IntoView {
-    let passkeys = Action::new_local(|_: &()| async {
-        let mut keys = api::get::<Vec<Passkey>>("api/account/passkeys").await?;
-        keys.truncate(MAX_PASSKEYS);
-        Ok::<_, Error>(keys)
-    });
+    let passkeys = Action::new_local(|_: &()| async { bounded(api::get(PASSKEYS_PATH).await?) });
     let password =
         Action::new_local(|_: &()| api::get::<PasswordStatus>("api/account/password-login"));
-    let busy = move || passkeys.pending().get() || password.pending().get();
+    let edit = RwSignal::new(None::<Edit>);
+    let writing = RwSignal::new(false);
+    let notice = RwSignal::new(None::<&'static str>);
+    let busy = move || passkeys.pending().get() || password.pending().get() || writing.get();
+    let action_disabled = Signal::derive(move || busy() || edit.with(Option::is_some));
     let requested = RwSignal::new(false);
+    let offered = registration::available();
+    let can_write = move |candidate: Option<&Edit>| {
+        if passkeys.pending().get_untracked()
+            || password.pending().get_untracked()
+            || writing.get_untracked()
+        {
+            return false;
+        }
+        passkeys.value().with_untracked(|keys| {
+            password.value().with_untracked(|status| {
+                let (Some(Ok(keys)), Some(Ok(status))) = (keys.as_ref(), status.as_ref()) else {
+                    return false;
+                };
+                if keys.len() != status.passkeys {
+                    return false;
+                }
+                match candidate {
+                    Some(Edit::Remove(key)) => {
+                        !status.disabled && unique_key(keys, &key.id) == Some(key)
+                    }
+                    Some(Edit::Register(proof)) => {
+                        keys.len() < MAX_PASSKEYS && !keys.iter().any(|key| key.id == proof.id)
+                    }
+                    None => keys.len() < MAX_PASSKEYS,
+                }
+            })
+        })
+    };
+    let remove = Callback::new(move |key: Passkey| {
+        let next = Edit::Remove(key);
+        if edit.with_untracked(Option::is_none) && can_write(Some(&next)) {
+            notice.set(None);
+            edit.set(Some(next));
+        }
+    });
+    let start = move |_| {
+        if !offered || !edit.with_untracked(Option::is_none) || !can_write(None) {
+            return;
+        }
+        writing.set(true);
+        notice.set(Some("正在等待 Passkey 验证器…"));
+        spawn_local(async move {
+            match registration::begin().await {
+                Ok(proof) => {
+                    let _ = edit.try_set(Some(Edit::Register(Arc::new(proof))));
+                    let _ = notice.try_set(None);
+                }
+                Err(message) => {
+                    let _ = notice.try_set(Some(message));
+                }
+            }
+            let _ = writing.try_set(false);
+        });
+    };
+    let submit = Callback::new(move |submission: Submission| {
+        if !edit.with_untracked(|edit| {
+            edit.as_ref()
+                .is_some_and(|current| current.same_target(&submission.edit))
+        }) || !can_write(Some(&submission.edit))
+        {
+            return;
+        }
+        let Submission {
+            edit: operation,
+            name,
+            password: typed_password,
+        } = submission;
+        let removing = matches!(&operation, Edit::Remove(_));
+        edit.set(None);
+        writing.set(true);
+        notice.set(Some(if removing {
+            "正在删除 Passkey…"
+        } else {
+            "正在保存 Passkey…"
+        }));
+        spawn_local(async move {
+            let result = match operation {
+                Edit::Register(proof) => proof
+                    .save::<Vec<Passkey>>(&name, &typed_password)
+                    .await
+                    .and_then(bounded)
+                    .and_then(|keys| {
+                        unique_key(&keys, &proof.id)
+                            .filter(|key| key.name == name)
+                            .ok_or(Error::BadResponse)?;
+                        Ok(keys)
+                    }),
+                Edit::Remove(key) => {
+                    let path = format!("{PASSKEYS_PATH}/{}", key.id);
+                    api::delete_json::<Vec<Passkey>>(
+                        &path,
+                        &Password {
+                            password: &typed_password,
+                        },
+                    )
+                    .await
+                    .and_then(bounded)
+                    .and_then(|keys| {
+                        (!keys.iter().any(|remaining| remaining.id == key.id))
+                            .then_some(keys)
+                            .ok_or(Error::BadResponse)
+                    })
+                }
+            };
+            drop(typed_password);
+            if writing.try_set(false).is_some() {
+                return;
+            }
+            match result {
+                Ok(_) if removing => {
+                    let _ = passkeys.value().try_set(None);
+                    let _ = password.value().try_set(None);
+                    let _ = notice.try_set(Some("Passkey 已删除，会话已失效。请重新登录。"));
+                    if let Some(window) = web_sys::window() {
+                        let _ = window.location().reload();
+                    }
+                }
+                Ok(keys) => {
+                    let _ = passkeys.value().try_set(Some(Ok(keys)));
+                    let _ = notice.try_set(Some("Passkey 已登记。"));
+                    password.dispatch(());
+                }
+                Err(error) => {
+                    if !matches!(&error, Error::Http(400 | 403 | 429)) {
+                        let _ = passkeys.value().try_set(None);
+                        let _ = password.value().try_set(None);
+                    }
+                    let _ = notice.try_set(Some(write_notice(&error)));
+                }
+            }
+        });
+    });
 
     view! {
         <section id="passkeys-panel" class="module-panel configuration-panel"
@@ -82,15 +291,17 @@ pub fn PasskeysView() -> impl IntoView {
             <div class="overview-heading">
                 <h2 id="passkeys-heading">"管理员 Passkey"</h2>
                 <button type="button" class="quiet" disabled=busy on:click=move |_| {
-                    if !passkeys.pending().get_untracked() && !password.pending().get_untracked() {
+                    if !passkeys.pending().get_untracked() && !password.pending().get_untracked() && !writing.get_untracked() {
                         requested.set(true);
+                        edit.set(None);
+                        notice.set(None);
                         passkeys.dispatch(());
                         password.dispatch(());
                     }
                 }>{move || if requested.get() { "刷新 Passkey 状态" } else { "读取 Passkey 状态" }}</button>
             </div>
             {move || {
-                if busy() {
+                if passkeys.pending().get() || password.pending().get() {
                     return status("正在读取 Passkey 状态…").into_any();
                 }
                 passkeys.value().with(|keys| password.value().with(|password_status| {
@@ -100,6 +311,14 @@ pub fn PasskeysView() -> impl IntoView {
                     if let Some(notice) = snapshot_notice(keys, password_status) {
                         return status(notice).into_any();
                     }
+                    let consistent = match (keys, password_status) {
+                        (Ok(keys), Ok(password)) => keys.len() == password.passkeys,
+                        _ => false,
+                    };
+                    let show_register = consistent
+                        && matches!(keys, Ok(keys) if keys.len() < MAX_PASSKEYS);
+                    let allow_remove = consistent
+                        && matches!(password_status, Ok(status) if !status.disabled);
                     let password_status = match password_status {
                         Ok(password_status) => password_details(password_status).into_any(),
                         Err(Error::Http(404)) => status("密码登录状态不可用。").into_any(),
@@ -107,13 +326,29 @@ pub fn PasskeysView() -> impl IntoView {
                     };
                     let inventory = match keys {
                         Ok(keys) if keys.is_empty() => status("当前管理入口暂无 Passkey。").into_any(),
-                        Ok(keys) => passkey_table(keys).into_any(),
+                        Ok(keys) => passkey_table(keys, allow_remove.then_some(remove), action_disabled).into_any(),
                         Err(Error::Http(404)) => status("Passkey 清单不可用。").into_any(),
                         Err(error) => status(error.notice()).into_any(),
                     };
-                    view! { {password_status} {inventory} }.into_any()
+                    view! {
+                        {password_status}
+                        {inventory}
+                        {(consistent && !allow_remove).then(|| status(
+                            "密码登录已停用。删除会使当前会话失效，请先恢复密码登录。"
+                        ))}
+                        {(show_register && offered).then(|| view! {
+                            <button class="quiet" type="button"
+                                disabled=move || busy() || edit.with(Option::is_some)
+                                on:click=start>"登记 Passkey"</button>
+                        })}
+                        {(show_register && !offered).then(|| status("登记 Passkey 需要支持 WebAuthn 的浏览器和安全地址。"))}
+                    }.into_any()
                 }))
             }}
+            {move || edit.with(|current| current.as_ref().cloned().map(|operation| {
+                credentials_form(operation, submit, Callback::new(move |_| edit.set(None)))
+            }))}
+            {move || notice.get().map(status)}
         </section>
     }
 }
@@ -133,7 +368,70 @@ fn password_details(password: &PasswordStatus) -> impl IntoView + use<> {
     }
 }
 
-fn passkey_table(passkeys: &[Passkey]) -> impl IntoView + use<> {
+fn credentials_form(
+    operation: Edit,
+    submit: Callback<Submission>,
+    cancel: Callback<()>,
+) -> impl IntoView {
+    let name = NodeRef::<html::Input>::new();
+    let password = NodeRef::<html::Input>::new();
+    let notice = RwSignal::new(None);
+    let (heading, button, target) = match &operation {
+        Edit::Register(_) => ("保存新 Passkey", "保存 Passkey", None),
+        Edit::Remove(key) => (
+            "确认删除 Passkey",
+            "删除 Passkey",
+            Some(key.name().to_owned()),
+        ),
+    };
+    let registering = target.is_none();
+    view! {
+        <form class="configuration-panel" method="post" aria-labelledby="passkey-edit-heading"
+            on:submit=move |event: leptos::ev::SubmitEvent| {
+                event.prevent_default();
+                let typed_password = take_secret(password).unwrap_or_default();
+                let name = name.get_untracked().map_or_else(String::new, |field| field.value());
+                let name = name.trim();
+                if registering && !valid_name(name) {
+                    notice.set(Some("请输入最多 40 个字符的 Passkey 名称。"));
+                    return;
+                }
+                if typed_password.is_empty() || typed_password.len() > MAX_PASSWORD_BYTES {
+                    notice.set(Some("请输入当前管理员密码。"));
+                    return;
+                }
+                submit.run(Submission {
+                    edit: operation.clone(),
+                    name: name.to_owned(),
+                    password: typed_password,
+                });
+            }>
+            <h3 id="passkey-edit-heading">{heading}</h3>
+            {target.map(|name| view! {
+                <p>"目标 Passkey "<bdi>{name}</bdi>"。删除后现有会话会失效，需要重新登录。"</p>
+            })}
+            {registering.then(|| view! {
+                <label for="passkey-name">"Passkey 名称"</label>
+                <input id="passkey-name" type="text" maxlength="80" node_ref=name required/>
+            })}
+            <label for="passkey-edit-password">"当前管理员密码"</label>
+            <input id="passkey-edit-password" type="password" maxlength="72"
+                autocomplete="current-password" node_ref=password required/>
+            <div class="overview-heading">
+                <button type="submit">{button}</button>
+                <button type="button" class="quiet" on:click=move |_| cancel.run(())>"取消"</button>
+            </div>
+            {move || notice.get().map(status)}
+        </form>
+    }
+}
+
+fn passkey_table(
+    passkeys: &[Passkey],
+    remove: Option<Callback<Passkey>>,
+    disabled: Signal<bool>,
+) -> impl IntoView + use<> {
+    let actions = remove.is_some();
     let rows = passkeys
         .iter()
         .map(|key| {
@@ -146,13 +444,29 @@ fn passkey_table(passkeys: &[Passkey]) -> impl IntoView + use<> {
                     view! { <time datetime=datetime>{created}</time> }.into_any()
                 },
             );
-            view! { <tr><th scope="row"><bdi>{name}</bdi></th><td>{created}</td></tr> }
+            let action = actions.then(|| {
+                let button = remove
+                    .filter(|_| unique_key(passkeys, &key.id).is_some())
+                    .map(|remove| {
+                        let key = key.clone();
+                        let label = format!("删除 Passkey · {name}");
+                        view! {
+                            <button type="button" class="quiet" aria-label=label
+                                disabled=move || disabled.get()
+                                on:click=move |_| remove.run(key.clone())>"删除"</button>
+                        }
+                    });
+                view! { <td>{button}</td> }
+            });
+            view! { <tr><th scope="row"><bdi>{name}</bdi></th><td>{created}</td>{action}</tr> }
         })
         .collect_view();
     view! {
         <div class="table-scroll">
             <table aria-label="当前管理入口的 Passkey">
-                <thead><tr><th scope="col">"名称"</th><th scope="col">"登记时间"</th></tr></thead>
+                <thead><tr><th scope="col">"名称"</th><th scope="col">"登记时间"</th>
+                    {actions.then(|| view! { <th scope="col">"操作"</th> })}
+                </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
@@ -199,5 +513,21 @@ mod tests {
         assert!(!password.disabled);
         assert_eq!(password.passkeys, 0);
         assert!(snapshot_notice(&keys, &Ok(password)).is_none());
+    }
+
+    #[test]
+    fn privileged_edit_accepts_only_unique_url_safe_passkey_identifiers() {
+        let mut keys = vec![Passkey {
+            id: "tool-encoded_A".to_owned(),
+            name: "钥匙".to_owned(),
+            created_at: "2026-12-02T00:00:00Z".to_owned(),
+        }];
+        assert_eq!(unique_key(&keys, "tool-encoded_A").unwrap().name(), "钥匙");
+        for invalid in ["", "A", "../other", "key/abc", "%61z", "key="] {
+            assert!(!valid_id(invalid), "{invalid}");
+        }
+        keys.push(keys[0].clone());
+        assert!(unique_key(&keys, "tool-encoded_A").is_none());
+        assert!(bounded(vec![keys[0].clone(); MAX_PASSKEYS + 1]).is_err());
     }
 }
