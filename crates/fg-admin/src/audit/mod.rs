@@ -242,8 +242,9 @@ impl AuditLog {
                     return Err(error).with_context(|| format!("read the audit file {name}"));
                 }
             };
-            let mut matched = Vec::new();
-            for line in content.split(|&byte| byte == b'\n') {
+            // Read each file newest-first so the page can be retained directly.
+            // Continue counting after the page fills, without keeping older entries.
+            for line in content.rsplit(|&byte| byte == b'\n') {
                 if line.is_empty() {
                     continue;
                 }
@@ -252,12 +253,9 @@ impl AuditLog {
                 };
                 if matches(&entry, query, text.as_deref()) {
                     total += 1;
-                    matched.push(entry);
-                }
-            }
-            for entry in matched.into_iter().rev() {
-                if entries.len() < query.limit {
-                    entries.push(entry);
+                    if entries.len() < query.limit {
+                        entries.push(entry);
+                    }
                 }
             }
         }
@@ -376,13 +374,9 @@ fn matches(entry: &Entry, query: &Query, text: Option<&str>) -> bool {
         return false;
     }
     if let Some(text) = text
-        && ![
-            entry.actor.to_ascii_lowercase(),
-            entry.path.to_ascii_lowercase(),
-            entry.ip.to_string(),
-        ]
-        .iter()
-        .any(|value| value.to_ascii_lowercase().contains(text))
+        && !entry.actor.to_ascii_lowercase().contains(text)
+        && !entry.path.to_ascii_lowercase().contains(text)
+        && !entry.ip.to_string().contains(text)
     {
         return false;
     }
@@ -577,7 +571,16 @@ mod tests {
             limit: 2,
             ..query()
         };
-        assert_eq!(audit.search(&limited)?.entries.len(), 2);
+        let limited = audit.search(&limited)?;
+        assert_eq!(limited.total, 5);
+        assert_eq!(
+            limited
+                .entries
+                .iter()
+                .map(|entry| entry.detail.as_str())
+                .collect::<Vec<_>>(),
+            ["4", "3"],
+        );
         Ok(())
     }
 
@@ -654,6 +657,19 @@ mod tests {
             .collect();
         assert_eq!(details, expected, "survivors are the newest, gapless run");
         assert_eq!(details[0], "39");
+        let limited = audit.search(&Query {
+            limit: 2,
+            ..query()
+        })?;
+        assert_eq!(limited.total, page.total);
+        assert_eq!(
+            limited
+                .entries
+                .iter()
+                .map(|entry| entry.detail.as_str())
+                .collect::<Vec<_>>(),
+            ["39", "38"],
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
