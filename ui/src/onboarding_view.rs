@@ -9,6 +9,7 @@ use crate::api::{self, Error};
 const MAX_DONE: usize = 32;
 const PATH: &str = "api/system/onboarding";
 const SCENES_PATH: &str = "api/system/onboarding/scenes";
+const DISMISS_PATH: &str = "api/system/onboarding/dismiss";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,36 +111,78 @@ struct Scenes<'a> {
     scenes: &'a [Scene],
 }
 
+enum Change {
+    Scenes(Vec<Scene>),
+    Dismiss,
+}
+
+impl Change {
+    fn applicable(&self, state: &Onboarding) -> bool {
+        match self {
+            Self::Scenes(_) => state.awaiting_scenes(),
+            Self::Dismiss => state.pending,
+        }
+    }
+
+    fn confirmed(&self, state: &Onboarding) -> bool {
+        match self {
+            Self::Scenes(chosen) => state.confirms_scenes(chosen),
+            Self::Dismiss => !state.pending && !state.scene_pending,
+        }
+    }
+
+    async fn apply(&self) -> Result<Onboarding, Error> {
+        let state = match self {
+            Self::Scenes(chosen) => api::post(SCENES_PATH, &Scenes { scenes: chosen }).await?,
+            Self::Dismiss => api::post_without_body(DISMISS_PATH).await?,
+        };
+        self.confirmed(&state)
+            .then_some(state)
+            .ok_or(Error::BadResponse)
+    }
+
+    fn completion(&self, saved: bool) -> &'static str {
+        match self {
+            Self::Dismiss if saved => "已关闭首次运行引导。",
+            Self::Dismiss => "引导已在其他操作中关闭，已刷新当前状态。",
+            Self::Scenes(_) if !saved => "场景选择已在其他操作中结束，已刷新当前引导状态。",
+            Self::Scenes(chosen) if chosen.is_empty() => "已跳过场景选择。",
+            Self::Scenes(_) => "已记录使用场景。",
+        }
+    }
+}
+
 #[component]
 pub fn OnboardingView() -> impl IntoView {
     let load = Action::new_local(|_: &()| api::get::<Onboarding>(PATH));
     let current = load.value();
     let selection = RwSignal::new(Selection::default());
     let saving = RwSignal::new(false);
+    let reviewing_dismiss = RwSignal::new(false);
     let notice = RwSignal::new(None::<&'static str>);
     let busy = move || load.pending().get() || saving.get();
-    let save = Callback::new(move |chosen: Vec<Scene>| {
+    let save = Callback::new(move |change: Change| {
+        let dismissing = matches!(&change, Change::Dismiss);
         if load.pending().get_untracked()
             || saving.get_untracked()
-            || !current
-                .with_untracked(|state| matches!(state, Some(Ok(state)) if state.awaiting_scenes()))
+            || reviewing_dismiss.get_untracked() != dismissing
+            || !current.with_untracked(
+                |state| matches!(state, Some(Ok(state)) if change.applicable(state)),
+            )
         {
             return;
         }
         saving.set(true);
-        notice.set(Some("正在保存场景选择…"));
+        notice.set(Some(if dismissing {
+            "正在关闭首次运行引导…"
+        } else {
+            "正在保存场景选择…"
+        }));
         spawn_local(async move {
             let result = match api::get::<Onboarding>(PATH).await {
-                Ok(state) if !state.awaiting_scenes() => Ok((state, false)),
+                Ok(state) if !change.applicable(&state) => Ok((state, false)),
                 Ok(_) if saving.try_get_untracked() == Some(true) => {
-                    api::post::<Onboarding>(SCENES_PATH, &Scenes { scenes: &chosen })
-                        .await
-                        .and_then(|saved| {
-                            saved
-                                .confirms_scenes(&chosen)
-                                .then_some((saved, true))
-                                .ok_or(Error::BadResponse)
-                        })
+                    change.apply().await.map(|saved| (saved, true))
                 }
                 Ok(_) => return,
                 Err(error) => Err(error),
@@ -147,26 +190,20 @@ pub fn OnboardingView() -> impl IntoView {
             if saving.try_set(false).is_some() {
                 return;
             }
+            let _ = reviewing_dismiss.try_set(false);
             match result {
                 Ok((state, saved)) => {
                     let _ = current.try_set(Some(Ok(state)));
                     let _ = selection.try_set(Selection::default());
-                    let message = if !saved {
-                        "场景选择已在其他操作中结束，已刷新当前引导状态。"
-                    } else if chosen.is_empty() {
-                        "已跳过场景选择。"
-                    } else {
-                        "已记录使用场景。"
-                    };
-                    let _ = notice.try_set(Some(message));
+                    let _ = notice.try_set(Some(change.completion(saved)));
                 }
                 Err(error) => {
                     let _ = current.try_set(None);
                     let message = match error {
                         Error::Http(401) => "会话已失效，请重新登录。",
-                        Error::Http(403) => "当前会话或管理入口不允许保存引导场景。",
+                        Error::Http(403) => "当前会话或管理入口不允许更新引导。",
                         Error::Http(409) => "引导状态已变化，请刷新后再试。",
-                        _ => "无法确认场景选择是否已保存，请刷新引导状态。",
+                        _ => "无法确认引导更新结果，请刷新引导状态。",
                     };
                     let _ = notice.try_set(Some(message));
                 }
@@ -183,6 +220,7 @@ pub fn OnboardingView() -> impl IntoView {
                     on:click=move |_| {
                         if !load.pending().get_untracked() && !saving.get_untracked() {
                             notice.set(None);
+                            reviewing_dismiss.set(false);
                             load.dispatch(());
                         }
                     }>{move || if load.value().with(Option::is_some) {
@@ -199,10 +237,15 @@ pub fn OnboardingView() -> impl IntoView {
                 }
                 load.value().with(|value| match value.as_ref() {
                     None => ().into_any(),
-                    Some(Ok(state)) => view! {
-                        {details(state)}
-                        {state.awaiting_scenes().then(|| scene_picker(selection, saving, save))}
-                    }.into_any(),
+                    Some(Ok(state)) => {
+                        let pending = state.pending;
+                        let awaiting = state.awaiting_scenes();
+                        view! {
+                            {details(state)}
+                            {move || (awaiting && !reviewing_dismiss.get()).then(|| scene_picker(selection, saving, save))}
+                            {pending.then(|| dismiss_controls(reviewing_dismiss, saving, save))}
+                        }.into_any()
+                    },
                     Some(Err(error)) => {
                         let notice = match error {
                             Error::Http(401) => "会话已失效，请重新登录。",
@@ -223,7 +266,7 @@ pub fn OnboardingView() -> impl IntoView {
 fn scene_picker(
     selection: RwSignal<Selection>,
     saving: RwSignal<bool>,
-    save: Callback<Vec<Scene>>,
+    save: Callback<Change>,
 ) -> impl IntoView {
     let options = SCENES.into_iter().enumerate().map(|(index, (_, label))| view! {
         <label>
@@ -242,7 +285,7 @@ fn scene_picker(
             event.prevent_default();
             let chosen = selection.get_untracked().chosen();
             if !chosen.is_empty() {
-                save.run(chosen);
+                save.run(Change::Scenes(chosen));
             }
         }>
             <fieldset disabled=move || saving.get()>
@@ -252,9 +295,39 @@ fn scene_picker(
             <div class="overview-heading">
                 <button type="submit" disabled=move || saving.get() || selection.get().0 == 0>"保存场景"</button>
                 <button type="button" class="quiet" disabled=move || saving.get()
-                    on:click=move |_| save.run(Vec::new())>"跳过场景选择"</button>
+                    on:click=move |_| save.run(Change::Scenes(Vec::new()))>"跳过场景选择"</button>
             </div>
         </form>
+    }
+}
+
+fn dismiss_controls(
+    reviewing: RwSignal<bool>,
+    saving: RwSignal<bool>,
+    save: Callback<Change>,
+) -> impl IntoView {
+    move || {
+        if reviewing.get() {
+            view! {
+                <section class="perf-card-body" aria-labelledby="onboarding-dismiss-heading">
+                    <h3 id="onboarding-dismiss-heading">"确认关闭首次运行引导"</h3>
+                    <p>"关闭后，待选场景和待完成引导项将停止提示。"</p>
+                    <div class="overview-heading">
+                        <button type="button" class="quiet" disabled=move || saving.get()
+                            on:click=move |_| reviewing.set(false)>"取消"</button>
+                        <button type="button" disabled=move || saving.get()
+                            on:click=move |_| save.run(Change::Dismiss)>"确认关闭"</button>
+                    </div>
+                </section>
+            }
+            .into_any()
+        } else {
+            view! {
+                <button type="button" class="quiet" disabled=move || saving.get()
+                    on:click=move |_| reviewing.set(true)>"关闭首次运行引导"</button>
+            }
+            .into_any()
+        }
     }
 }
 
@@ -290,6 +363,26 @@ fn details(state: &Onboarding) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismiss_requires_pending_onboarding_and_confirms_both_flags_are_cleared() {
+        let mut state = Onboarding {
+            pending: true,
+            scene_pending: true,
+            scenes: vec![],
+            done: vec![],
+        };
+        assert!(Change::Dismiss.applicable(&state));
+        assert!(!Change::Dismiss.confirmed(&state));
+        state.scene_pending = false;
+        assert!(Change::Dismiss.applicable(&state));
+        assert!(!Change::Dismiss.confirmed(&state));
+        state.pending = false;
+        assert!(!Change::Dismiss.applicable(&state));
+        assert!(Change::Dismiss.confirmed(&state));
+        state.scene_pending = true;
+        assert!(!Change::Dismiss.confirmed(&state));
+    }
 
     #[test]
     fn scenario_selection_preserves_known_order_and_all_is_exclusive() {
