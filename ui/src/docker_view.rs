@@ -729,11 +729,12 @@ fn ImageInventory() -> impl IntoView {
         }
     });
     let query = RwSignal::new(String::new());
+    let dangling_filter = RwSignal::new(None::<bool>);
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
         images.with(|rows| {
             rows.as_ref()
-                .map(|rows| query.with(|query| matching_images(rows, query)))
+                .map(|rows| query.with(|query| matching_images(rows, query, dangling_filter.get())))
         })
     });
     Effect::new(move |_| {
@@ -766,6 +767,27 @@ fn ImageInventory() -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested_page.set(1);
                         })/>
+                    <label for="docker-image-tag-state">"镜像标签状态"</label>
+                    <select id="docker-image-tag-state" prop:value=move || match dangling_filter.get() {
+                        None => "all",
+                        Some(false) => "tagged",
+                        Some(true) => "untagged",
+                    } on:change=move |event| {
+                        let filter = match event_target_value(&event).as_str() {
+                            "tagged" => Some(false),
+                            "untagged" => Some(true),
+                            _ => None,
+                        };
+                        batch(|| {
+                            dangling_filter.set(filter);
+                            history.set(None);
+                            requested_page.set(1);
+                        });
+                    }>
+                        <option value="all">"全部"</option>
+                        <option value="tagged">"带标签"</option>
+                        <option value="untagged">"悬空（无标签）"</option>
+                    </select>
                 </Show>
             </div>
             <div role="status">
@@ -787,8 +809,12 @@ fn ImageInventory() -> impl IntoView {
     }
 }
 
-fn matching_images(images: &[Image], query: &str) -> Vec<usize> {
-    let indexed = images.iter().enumerate().collect::<Vec<_>>();
+fn matching_images(images: &[Image], query: &str, dangling: Option<bool>) -> Vec<usize> {
+    let indexed = images
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| dangling.is_none_or(|dangling| dangling == row.dangling))
+        .collect::<Vec<_>>();
     filter_sorted(
         &indexed,
         query,
@@ -1651,7 +1677,8 @@ mod tests {
             r#"[
                 {"id":"sha256:b","repoTags":["beta:latest"],"size":5,"containers":2,"dangling":false},
                 {"id":"sha256:a","repoTags":["<none>:<none>","alpha:stable","alpha:latest","alpha:backup","alpha:hidden"],"size":4,"containers":1,"dangling":false},
-                {"id":"sha256:c","repoTags":null,"size":3,"containers":-1,"dangling":true}
+                {"id":"sha256:c","repoTags":null,"size":3,"containers":-1,"dangling":true},
+                {"id":"sha256:d","repoTags":["<none>:<none>","  "],"size":2,"containers":0,"dangling":true}
             ]"#,
         )
         .unwrap();
@@ -1660,11 +1687,14 @@ mod tests {
             ["alpha:stable", "alpha:latest", "alpha:backup"]
         );
         assert!(rows[1].tags().nth(VISIBLE_IMAGE_TAGS).is_some());
-        assert_eq!(matching_images(&rows, ""), [1, 0, 2]);
-        assert_eq!(matching_images(&rows, "LATEST"), [1, 0]);
-        assert_eq!(matching_images(&rows, "sha256:c"), [2]);
-        assert_eq!(matching_images(&rows, "悬空"), [2]);
-        assert!(matching_images(&rows, "hidden").is_empty());
+        assert_eq!(matching_images(&rows, "", None), [1, 0, 2, 3]);
+        assert_eq!(matching_images(&rows, "LATEST", Some(false)), [1, 0]);
+        assert_eq!(matching_images(&rows, "sha256:c", Some(true)), [2]);
+        assert_eq!(matching_images(&rows, "悬空", None), [2, 3]);
+        assert_eq!(matching_images(&rows, "", Some(true)), [2, 3]);
+        assert!(matching_images(&rows, "LATEST", Some(true)).is_empty());
+        assert!(matching_images(&rows, "sha256:c", Some(false)).is_empty());
+        assert!(matching_images(&rows, "hidden", None).is_empty());
     }
 
     #[test]
