@@ -496,7 +496,7 @@ impl ApiRouter {
         registry.status(enabled, module_of(path)?)
     }
 
-    pub fn finish(mut self) -> Admin {
+    fn catalogue_parts(mut self) -> (Self, Operation, Value) {
         if let Some(audit) = self.audit.clone() {
             self = crate::audit::mount_query(self, audit);
         }
@@ -512,18 +512,33 @@ impl ApiRouter {
             RouteModels::default(),
         );
         let document = document(self.operations.iter().chain(std::iter::once(&openapi)));
+        (self, openapi, document)
+    }
+
+    /// Builds the offline catalogue without finalizing the HTTP router or compressing a response.
+    pub fn into_catalogue(self) -> ApiCatalogue {
+        let (mut builder, openapi, document) = self.catalogue_parts();
+        builder.operations.push(openapi);
+        ApiCatalogue {
+            operations: builder.operations,
+            document,
+        }
+    }
+
+    pub fn finish(self) -> Admin {
+        let (mut builder, openapi, document) = self.catalogue_parts();
         let spec = Bytes::from(serde_json::to_vec(&document).expect("OpenAPI document serializes"));
         let gzip = PreparedGzip::new(&spec);
-        self.mount(openapi, move || async move {
+        builder.mount(openapi, move || async move {
             let mut response = ([(header::CONTENT_TYPE, "application/json")], spec).into_response();
             if let Some(gzip) = gzip {
                 response.extensions_mut().insert(gzip);
             }
             response
         });
-        let modules = self.modules;
-        let assets = self.assets;
-        let router = self
+        let modules = builder.modules;
+        let assets = builder.assets;
+        let router = builder
             .router
             .fallback(move |request: Request| async move {
                 let path = request.uri().path();
@@ -564,14 +579,19 @@ impl ApiRouter {
             .method_not_allowed_fallback(|| async {
                 ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
             })
-            .layer(middleware::from_fn_with_state(self.presentation, boundary))
+            .layer(middleware::from_fn_with_state(
+                builder.presentation,
+                boundary,
+            ))
             // The demo guard is outermost so blocked requests never reach
             // authentication or handlers.
             .layer(middleware::from_fn(demo_guard));
         Admin {
             router,
-            operations: self.operations,
-            document,
+            catalogue: ApiCatalogue {
+                operations: builder.operations,
+                document,
+            },
         }
     }
 }
@@ -677,11 +697,30 @@ async fn authorize(State(policy): State<Policy>, mut request: Request, next: Nex
 
 pub struct Admin {
     pub router: Router,
+    catalogue: ApiCatalogue,
+}
+
+/// Management operation metadata shared by live responses and offline export.
+pub struct ApiCatalogue {
     operations: Vec<Operation>,
     document: Value,
 }
 
 impl Admin {
+    pub fn document(&self) -> &Value {
+        self.catalogue.document()
+    }
+
+    pub fn export(&self, directory: &Path) -> Result<()> {
+        self.catalogue.export(directory)
+    }
+
+    pub fn check_export(&self, directory: &Path) -> Result<()> {
+        self.catalogue.check_export(directory)
+    }
+}
+
+impl ApiCatalogue {
     pub fn document(&self) -> &Value {
         &self.document
     }

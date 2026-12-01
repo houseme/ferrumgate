@@ -642,7 +642,7 @@ pub(crate) fn export_api_docs(
         fg_admin::update::UpdateCache::default(),
         env!("CARGO_PKG_VERSION"),
     );
-    let admin = fg_admin::SystemRoutes {
+    let catalogue = fg_admin::SystemRoutes {
         config_dir: store.dir().to_owned(),
         modules: Arc::new((MANAGEMENT_REGISTRY, enabled)),
         started_at: std::time::SystemTime::now(),
@@ -659,11 +659,11 @@ pub(crate) fn export_api_docs(
         accounts,
     }
     .register(router)
-    .finish();
+    .into_catalogue();
     if check {
-        admin.check_export(directory)
+        catalogue.check_export(directory)
     } else {
-        admin.export(directory)
+        catalogue.export(directory)
     }
 }
 

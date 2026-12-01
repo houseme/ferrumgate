@@ -31,6 +31,40 @@ struct Stats {
     count: u64,
 }
 
+#[test]
+fn offline_catalogue_matches_the_live_router_metadata_and_export() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let audit = fg_admin::AuditLog::open(directory.path())?;
+    let builder = || {
+        ApiRouter::new(principal).with_audit(audit.clone()).route(
+            axum::http::Method::GET,
+            "/api/ddns/fixture",
+            "Read fixture metadata",
+            || async { axum::Json(vec!["fixture"]) },
+        )
+    };
+    let live = builder().finish();
+    let offline = builder().into_catalogue();
+    assert_eq!(live.document(), offline.document());
+    for path in ["/api/openapi.json", "/api/audit", "/api/ddns/fixture"] {
+        assert!(
+            offline.document()["paths"][path]["get"].is_object(),
+            "{path}"
+        );
+    }
+    let live_dir = directory.path().join("live");
+    let offline_dir = directory.path().join("offline");
+    live.export(&live_dir)?;
+    offline.export(&offline_dir)?;
+    for file in ["openapi.json", "API.md"] {
+        assert_eq!(
+            fs::read(live_dir.join(file))?,
+            fs::read(offline_dir.join(file))?
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn collection_round_trips_declared_display_fields_with_strict_writable_keys() -> Result<()> {
     let dir = tempfile::tempdir()?;
