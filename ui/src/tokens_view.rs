@@ -1,3 +1,5 @@
+mod issuance;
+
 use std::cmp::Ordering;
 
 use leptos::prelude::*;
@@ -95,11 +97,13 @@ fn bounded_domains(domains: Vec<ScopeDomain>) -> Vec<ScopeRow> {
             }
             let grants = domain.grants();
             let capabilities = domain.capabilities();
+            let can_read = !domain.write_only;
             ScopeRow {
                 id: domain.id,
                 title: domain.title,
                 grants,
                 capabilities,
+                can_read,
             }
         })
         .collect()
@@ -112,13 +116,16 @@ fn contains_token_material(value: &str) -> bool {
         .any(|bytes| bytes.starts_with(b"gtl_") && bytes[4..].iter().all(u8::is_ascii_hexdigit))
 }
 
-fn decode_name<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
-    let name = String::deserialize(decoder)?;
-    let valid = !name.trim().is_empty()
+fn valid_token_name(name: &str) -> bool {
+    !name.trim().is_empty()
         && name.chars().take(65).count() <= 64
         && !name.chars().any(char::is_control)
-        && !contains_token_material(&name);
-    Ok(if valid {
+        && !contains_token_material(name)
+}
+
+fn decode_name<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
+    let name = String::deserialize(decoder)?;
+    Ok(if valid_token_name(&name) {
         name
     } else {
         "名称不可显示".into()
@@ -171,15 +178,37 @@ pub fn TokensView() -> impl IntoView {
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1_usize);
     let usage = RwSignal::new(UsageFilter::default());
+    let issue_state = RwSignal::new(issuance::State::Closed);
+    let busy = move || tokens.pending().get() || issue_state.with(issuance::State::submitting);
+    let token_list = tokens.value();
+    let can_issue = Memo::new(move |_| {
+        !tokens.pending().get() && token_list.with(|list| matches!(list, Some(Ok(_))))
+    });
+    let issued = Callback::new(move |row| {
+        let _ = token_list.try_update(|result| {
+            if let Some(Ok(rows)) = result {
+                rows.insert(0, row);
+                rows.truncate(MAX_TOKENS);
+            }
+        });
+        let _ = page.try_set(1);
+    });
+    let hide_on_leave = window_event_listener_untyped("pagehide", move |_| {
+        let _ = issue_state.try_set(issuance::State::Closed);
+    });
+    on_cleanup(move || hide_on_leave.remove());
     tokens.dispatch(());
 
     view! {
         <section class="overview" aria-labelledby="tokens-heading">
             <div class="overview-heading">
                 <h1 id="tokens-heading">"API 令牌"</h1>
-                <button class="quiet" type="button" disabled=move || tokens.pending().get()
+                <button class="quiet" type="button" disabled=busy
                     on:click=move |_| {
-                        if !tokens.pending().get_untracked() {
+                        if !tokens.pending().get_untracked()
+                            && !issue_state.with_untracked(issuance::State::submitting)
+                        {
+                            issue_state.set(issuance::State::Closed);
                             page.set(1);
                             tokens.dispatch(());
                         }
@@ -223,17 +252,24 @@ pub fn TokensView() -> impl IntoView {
                     })
                 }}
             </section>
-            <ScopeCatalog/>
+            <ScopeCatalog issue_state issued can_issue/>
         </section>
     }
 }
 
 #[component]
-fn ScopeCatalog() -> impl IntoView {
+fn ScopeCatalog(
+    issue_state: RwSignal<issuance::State>,
+    issued: Callback<TokenRow>,
+    can_issue: Memo<bool>,
+) -> impl IntoView {
     let domains = Action::new_local(|_: &()| async {
-        api::get::<Vec<ScopeDomain>>("api/tokens/scopes")
+        api::get_with_header::<Vec<ScopeDomain>>("api/tokens/scopes", "Date")
             .await
-            .map(bounded_domains)
+            .map(|(domains, date)| Catalog {
+                rows: bounded_domains(domains),
+                deadline: date.as_deref().and_then(issuance::expiry_from_date),
+            })
     });
     let query = RwSignal::new(String::new());
     let requested = RwSignal::new(false);
@@ -241,7 +277,7 @@ fn ScopeCatalog() -> impl IntoView {
         !domains.pending().get()
             && domains
                 .value()
-                .with(|result| matches!(result, Some(Ok(domains)) if !domains.is_empty()))
+                .with(|result| matches!(result, Some(Ok(catalog)) if !catalog.rows.is_empty()))
     };
 
     view! {
@@ -249,9 +285,13 @@ fn ScopeCatalog() -> impl IntoView {
             aria-busy=move || domains.pending().get().to_string()>
             <div class="overview-heading">
                 <h2 id="token-scopes-heading">"权限目录"</h2>
-                <button type="button" class="quiet" disabled=move || domains.pending().get()
+                <button type="button" class="quiet"
+                    disabled=move || domains.pending().get() || issue_state.with(issuance::State::submitting)
                     on:click=move |_| {
-                        if !domains.pending().get_untracked() {
+                        if !domains.pending().get_untracked()
+                            && !issue_state.with_untracked(issuance::State::submitting)
+                        {
+                            issue_state.set(issuance::State::Closed);
                             requested.set(true);
                             domains.dispatch(());
                         }
@@ -278,13 +318,43 @@ fn ScopeCatalog() -> impl IntoView {
                     Some(Err(error)) => view! {
                         <p class="list-empty" role="status">{read_notice(error)}</p>
                     }.into_any(),
-                    Some(Ok(domains)) if domains.is_empty() => view! {
+                    Some(Ok(catalog)) if catalog.rows.is_empty() => view! {
                         <p class="list-empty" role="status">"暂无可用的权限域。"</p>
                     }.into_any(),
-                    Some(Ok(domains)) => scope_table(domains, &query.get()),
+                    Some(Ok(catalog)) => scope_table(&catalog.rows, &query.get()),
+                })
+            }}
+            {move || {
+                if !can_issue.get() || domains.pending().get() {
+                    return None;
+                }
+                domains.value().with(|result| {
+                    let catalog = result.as_ref()?.as_ref().ok()?;
+                    let scopes = catalog.readonly_scopes();
+                    let deadline = catalog.deadline.clone()?;
+                    (!scopes.is_empty()).then(|| view! {
+                        <issuance::TokenIssuer scopes deadline state=issue_state issued/>
+                    })
                 })
             }}
         </section>
+    }
+}
+
+struct Catalog {
+    rows: Vec<ScopeRow>,
+    deadline: Option<String>,
+}
+
+impl Catalog {
+    fn readonly_scopes(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| {
+                row.can_read && self.rows.iter().filter(|other| other.id == row.id).count() == 1
+            })
+            .map(|row| format!("{}:read", row.id))
+            .collect()
     }
 }
 
@@ -293,6 +363,7 @@ struct ScopeRow {
     title: String,
     grants: String,
     capabilities: &'static str,
+    can_read: bool,
 }
 
 fn scope_table(domains: &[ScopeRow], query: &str) -> AnyView {
@@ -477,6 +548,14 @@ mod tests {
         assert_eq!(bounded[2].grants, "fileusers:read、fileusers:write");
         assert_eq!(bounded[2].capabilities, "涉及文件操作");
         assert_eq!(bounded[3].capabilities, "涉及命令执行");
+        let catalog = Catalog {
+            rows: bounded,
+            deadline: None,
+        };
+        assert_eq!(
+            catalog.readonly_scopes(),
+            ["status:read", "fileusers:read", "cron:read"]
+        );
     }
 
     #[test]
