@@ -4,5 +4,7 @@
   "配置备份完成": "設定備份完成",
   "已创建配置备份 {filename}，目标为 {target}。": "已建立設定備份 {filename}，目標為 {target}。",
   "配置备份失败": "設定備份失敗",
-  "无法创建配置备份，目标为 {target}。{error}": "無法建立設定備份，目標為 {target}。{error}"
+  "无法创建配置备份，目标为 {target}。{error}": "無法建立設定備份，目標為 {target}。{error}",
+  "DDNS 同步失败": "DDNS 同步失敗",
+  "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "DDNS 工作 {task}（{taskKey}）同步失敗。{error}"
 }

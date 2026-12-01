@@ -165,6 +165,8 @@ pub struct AlertsSummary {
 pub struct OverviewView {
     pub range: &'static str,
     pub step: u32,
+    /// `netRxBps` and `netTxBps` are aggregate host rates in bytes per second.
+    /// The series carry timestamps and numeric samples only.
     pub series: BTreeMap<&'static str, Series>,
     pub alerts: AlertsSummary,
 }
@@ -921,6 +923,8 @@ fn mount_matches(mount: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+// Linux supplies cumulative byte counts. For an interval to yield a sample,
+// both aggregate counters must be monotonic and the elapsed time positive.
 fn compute_net_rates(
     baseline: &mut Option<NetBaseline>,
     host: &HostStats,

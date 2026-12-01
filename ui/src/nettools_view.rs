@@ -1,3 +1,5 @@
+mod dns_query;
+
 use std::fmt;
 
 use leptos::prelude::*;
@@ -120,7 +122,7 @@ fn notice(error: &Error, unavailable: &'static str) -> &'static str {
 }
 
 #[component]
-pub fn NetToolsView() -> impl IntoView {
+pub fn NetToolsView(administrator: bool) -> impl IntoView {
     let capabilities =
         Action::new_local(|_: &()| api::get::<Capabilities>("api/nettools/settings"));
     let tasks = Action::new_local(|_: &()| api::get::<TaskInventory>("api/nettools/tasks"));
@@ -154,6 +156,7 @@ pub fn NetToolsView() -> impl IntoView {
                     })
                 }}
             </div>
+            {administrator.then(|| view! { <dns_query::DnsQueryView/> })}
             <section id="nettools-tasks" class="configuration-panel" aria-labelledby="nettools-tasks-heading"
                 aria-busy=move || tasks.pending().get().to_string()>
                 <div class="configuration-toolbar">

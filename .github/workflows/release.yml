@@ -16,6 +16,10 @@ on:
         description: "Release version tag (e.g. v0.5.4)"
         required: true
         type: string
+      validate_only:
+        description: "Build and archive without pushing the container image"
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -262,12 +266,13 @@ jobs:
           if-no-files-found: error
 
   image:
-    name: Build & push multi-arch Docker image
+    name: Build multi-arch Docker image
     needs: admin-ui
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
       DOCKERHUB_ENABLED: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+      RELEASE_VALIDATE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.validate_only }}
     permissions:
       contents: read
       packages: write
@@ -293,13 +298,14 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GitHub Container Registry (GHCR)
+        if: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Log in to Docker Hub (optional)
-        if: ${{ env.DOCKERHUB_ENABLED == 'true' }}
+        if: ${{ env.RELEASE_VALIDATE_ONLY != 'true' && env.DOCKERHUB_ENABLED == 'true' }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -315,7 +321,7 @@ jobs:
             type=semver,pattern={{version}}
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-      - name: Build and push multi-platform image with SBOM and provenance
+      - name: Build multi-platform image with SBOM and provenance
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -324,7 +330,8 @@ jobs:
           build-contexts: |
             release-admin-ui=${{ runner.temp }}/release-admin-ui
           platforms: linux/amd64,linux/arm64,linux/arm/v7
-          push: true
+          push: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}
+          outputs: ${{ env.RELEASE_VALIDATE_ONLY == 'true' && 'type=cacheonly' || '' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |

@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use fg_config::ConfigStore;
 use fg_core::{
     events::{Event, EventBus, Kind},
-    sysstat::{HostStats, ProcStats, Sysstat},
+    sysstat::{HostStats, NetRate, ProcStats, Sysstat},
 };
 use fg_perf::{
     BackendSnapshot, Deps, Module, PerfService, ProcHandle, RawProc, SiteSnapshot, limits,
@@ -29,6 +29,7 @@ use tokio::{
 
 struct StaticSysstat {
     cpu: Mutex<Option<f64>>,
+    net: Mutex<Vec<NetRate>>,
 }
 
 impl Sysstat for StaticSysstat {
@@ -37,6 +38,7 @@ impl Sysstat for StaticSysstat {
             cpu_percent: *self.cpu.lock().unwrap(),
             mem_used: 2048,
             mem_total: 4096,
+            net: self.net.lock().unwrap().clone(),
             ..HostStats::default()
         }
     }
@@ -158,6 +160,7 @@ impl axum::serve::Listener for PipeListener {
 struct Harness {
     connect: mpsc::UnboundedSender<PipeStream>,
     service: Arc<PerfService>,
+    sysstat: Arc<StaticSysstat>,
     clock: Arc<AtomicU64>,
     events: Arc<Mutex<Vec<Arc<Event>>>>,
     _sub: fg_core::events::Subscription,
@@ -181,10 +184,12 @@ async fn harness() -> Harness {
 
     let clock = Arc::new(AtomicU64::new(1_700_000_000));
     let clock_clone = Arc::clone(&clock);
+    let sysstat = Arc::new(StaticSysstat {
+        cpu: Mutex::new(Some(95.0)),
+        net: Mutex::new(Vec::new()),
+    });
     let deps = Deps {
-        sysstat: Arc::new(StaticSysstat {
-            cpu: Mutex::new(Some(95.0)),
-        }),
+        sysstat: sysstat.clone(),
         config_mount: Some(dir.path().to_path_buf()),
         site_stats: Some(Arc::new(|| {
             vec![SiteSnapshot {
@@ -245,6 +250,7 @@ async fn harness() -> Harness {
     Harness {
         connect,
         service,
+        sysstat,
         clock,
         events,
         _sub: sub,
@@ -392,6 +398,88 @@ async fn overview_sites_processes_and_ranges() {
     assert_eq!(scoped["processes"][0]["key"], "frp:main");
     assert_eq!(scoped["totalCpu"], 1.0);
     assert_eq!(scoped["totalRss"], 1024);
+}
+
+#[tokio::test]
+async fn overview_network_rates_preserve_byte_units_and_missing_samples() {
+    let h = harness().await;
+    // Start on a five-minute boundary so each fixture bucket is explicit.
+    let first = 1_700_000_100;
+    for (elapsed, counters) in [
+        (0, Some((100, 400))),
+        (5, Some((650, 550))),
+        (10, Some((650, 550))),
+        (15, Some((20, 560))),
+        (20, None),
+        (25, Some((120, 860))),
+        (60, None),
+        (300, None),
+    ] {
+        h.clock.store(first + elapsed, Ordering::SeqCst);
+        *h.sysstat.net.lock().unwrap() = counters.map_or_else(Vec::new, |(received, sent)| {
+            vec![
+                NetRate {
+                    interface: "fixture-private-interface".into(),
+                    received,
+                    sent,
+                },
+                NetRate {
+                    interface: "lo".into(),
+                    received: 10_000 + elapsed * 200,
+                    sent: 10_000 + elapsed * 500,
+                },
+            ]
+        });
+        h.service.sample_once().await;
+    }
+
+    for (range, step, received, sent) in [
+        (
+            "60s",
+            5,
+            vec![
+                None,
+                Some(110.0),
+                Some(0.0),
+                None,
+                None,
+                Some(10.0),
+                None,
+                None,
+            ],
+            vec![
+                None,
+                Some(30.0),
+                Some(0.0),
+                None,
+                None,
+                Some(30.0),
+                None,
+                None,
+            ],
+        ),
+        (
+            "1h",
+            60,
+            vec![Some(40.0), None, None],
+            vec![Some(20.0), None, None],
+        ),
+        ("24h", 300, vec![Some(40.0), None], vec![Some(20.0), None]),
+    ] {
+        let path = format!("/api/perf/overview?range={range}");
+        let (status, overview) = h.send("GET", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        for (key, expected) in [("netRxBps", received), ("netTxBps", sent)] {
+            let series = &overview["series"][key];
+            assert_eq!(series["range"], range);
+            assert_eq!(series["step"], step);
+            let points = series["points"].as_array().unwrap();
+            let values: Vec<_> = points.iter().map(|point| point["value"].as_f64()).collect();
+            assert_eq!(values, expected, "{key} ({range})");
+            assert_eq!(series["peak"].as_array().unwrap().len(), points.len());
+        }
+        assert!(!overview.to_string().contains("fixture-private-interface"));
+    }
 }
 
 #[tokio::test]
