@@ -27,6 +27,41 @@ const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 const SETTINGS_PATH: &str = "/api/backup/settings";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-archive-password";
+const LEGACY_FIXTURE_PASSWORD: &str = "fixture-legacy-preflight";
+
+// Public synthetic interoperability vector, generated independently of fg-backup.
+// In a temporary directory, set `umask 077` and create the files with
+// `printf '%s\n' '{}' > account.json` and
+// `printf '%s\n' '{"example":"legacy-envelope"}' > legacy-example.json`.
+// Run `TZ=UTC touch -t 202612010000 account.json legacy-example.json`, then
+// `TZ=UTC zip -q -X -0 fixture.zip account.json legacy-example.json`.
+// Run `node --input-type=module - fixture.zip` with the following stdin:
+// import { createCipheriv, scryptSync } from "node:crypto";
+// import { readFileSync } from "node:fs";
+// const magic = Buffer.from("GATELYBK1");
+// const salt = Buffer.from("000102030405060708090a0b0c0d0e0f", "hex");
+// const nonce = Buffer.from("101112131415161718191a1b", "hex");
+// const key = scryptSync("fixture-legacy-preflight", salt, 32, {
+//     N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024,
+// });
+// const cipher = createCipheriv("aes-256-gcm", key, nonce);
+// cipher.setAAD(magic);
+// const payload = readFileSync(process.argv[2]);
+// console.log(Buffer.concat([
+//     magic, salt, nonce, cipher.update(payload), cipher.final(), cipher.getAuthTag()
+// ]).toString("hex"));
+// Node and ZIP are fixture-generation tools and are unnecessary for the test.
+const LEGACY_FIXTURE_HEX: &str = concat!(
+    "474154454c59424b31000102030405060708090a0b0c0d0e0f101112131415161718191a",
+    "1b6239da27964418734443cddcc63acc671d19df3d6351bd902f2c50a6988aaa5e183a02",
+    "f64b8f106c9cbcb62fa61d27444268bfd3128e42743ce4d1bdb61e390b132016efcf4a49",
+    "6a981aac55fd9b41d7227f17e8f9069c0458cca810f1f861297d65aeb92c73d59bd8d959",
+    "b727e3f52da9d23399e36a6c1193c03f98ebb46cdc51af2b54cffed6f5757df64fb1b97a",
+    "64ae76619939d10b21bf72b832f5563dff1efcdd3d4acea231b710c3e4d1a91005e42fed",
+    "46dd3b57d20eec0ea2cb7783776e0d8fc6e16deb28d481f70c95d850a3850ba592ab7f4e",
+    "29eb00f636a7a34839744933959b8ea069f1a629c5f0e2338253de692364a7ddcf5ead7b",
+    "f94b66e8e7489b9b558f83999c3a3e999814b06e791aa91df17e05d968e520c11589",
+);
 
 #[tokio::test]
 async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() -> Result<()> {
@@ -743,6 +778,9 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             }
         }
 
+        assert_legacy_local_preflight(&archive_dir, address, &admin_cookie).await?;
+        assert!(store.load_raw("legacy-example")?.is_none());
+
         let plain = Bytes::from(std::fs::read(&archive)?);
         let compare_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=true");
         let summary_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=false");
@@ -899,6 +937,67 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
     })
     .await??;
     stop_backup(&mut restarted).await
+}
+
+async fn assert_legacy_local_preflight(
+    archive_dir: &Path,
+    address: SocketAddr,
+    admin_cookie: &str,
+) -> Result<()> {
+    use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt};
+
+    let fixture = data_encoding::HEXLOWER.decode(LEGACY_FIXTURE_HEX.as_bytes())?;
+    let mut tampered = fixture.clone();
+    *tampered
+        .last_mut()
+        .context("legacy fixture authentication tag")? ^= 1;
+    for (name, archive, status, expected) in [
+        (
+            "ferrumgate-backup-20210101-000000.zip.enc",
+            fixture,
+            StatusCode::OK,
+            json!({
+                "entryCount": 2,
+                "hasAccount": true,
+                "changes": {
+                    "added": ["legacy-example.json"],
+                    "replaced": [],
+                    "unchanged": [],
+                    "preserved": ["account.json"],
+                },
+            }),
+        ),
+        (
+            "ferrumgate-backup-20210101-000001.zip.enc",
+            tampered,
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid backup archive"}),
+        ),
+    ] {
+        let path = archive_dir.join(name);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(&archive)?;
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/backup/local/{name}/preflight"))
+            .header(header::HOST, address.to_string())
+            .header(header::COOKIE, admin_cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(
+                serde_json::to_vec(&json!({"password": LEGACY_FIXTURE_PASSWORD}))?.into(),
+            ))?;
+        let (parts, response) = send_once(address, request).await?;
+        assert_eq!(parts.status, status);
+        assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(serde_json::from_slice::<Value>(&response)?, expected);
+        assert_eq!(std::fs::read(&path)?, archive);
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 async fn send_once(
