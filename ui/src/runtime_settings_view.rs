@@ -15,6 +15,11 @@ struct RuntimeSettings {
     access_log_mb: i64,
     disable_log_persist: bool,
     confirm_timeout: i64,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    ui_language: String,
+    restart_required: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +64,22 @@ fn confirmation_label(timeout: i64) -> String {
     }
 }
 
+fn language_label(value: &str) -> &str {
+    match value {
+        "zh-CN" | "zh-TW" | "en" | "ja" | "ko" | "es" | "fr" | "de" | "ru" | "pt-BR" => value,
+        "" => "未设置",
+        _ => "未识别",
+    }
+}
+
+fn restart_label(required: Option<bool>) -> &'static str {
+    match required {
+        Some(true) => "有变更待重启",
+        Some(false) => "无待重启变更",
+        None => "未提供状态",
+    }
+}
+
 fn notice(error: &Error) -> &'static str {
     match error {
         Error::Http(401) => "会话已失效，请重新登录。",
@@ -75,7 +96,7 @@ pub fn RuntimeSettingsView() -> impl IntoView {
         <section class="module-panel runtime-settings" aria-labelledby="runtime-settings-heading"
             aria-busy=move || settings.pending().get().to_string()>
             <div class="overview-heading">
-                <h2 id="runtime-settings-heading">"运行参数"</h2>
+                <h2 id="runtime-settings-heading">"已配置的运行参数"</h2>
                 <button type="button" class="quiet" disabled=move || settings.pending().get()
                     on:click=move |_| {
                         if !settings.pending().get_untracked() {
@@ -109,6 +130,9 @@ fn details(settings: &RuntimeSettings) -> impl IntoView + use<> {
     } else {
         "已启用"
     };
+    let language = language_label(&settings.language).to_owned();
+    let ui_language = language_label(&settings.ui_language).to_owned();
+    let restart = restart_label(settings.restart_required);
     view! {
         <dl class="metrics system-details">
             <div><dt>"日志级别"</dt><dd>{settings.log_level.label()}</dd></div>
@@ -118,6 +142,9 @@ fn details(settings: &RuntimeSettings) -> impl IntoView + use<> {
             <div><dt>"访问日志容量上限"</dt><dd>{configured_limit(settings.access_log_mb, "MiB")}</dd></div>
             <div><dt>"日志持久化"</dt><dd>{persist}</dd></div>
             <div><dt>"保存确认超时"</dt><dd>{confirmation_label(settings.confirm_timeout)}</dd></div>
+            <div><dt>"服务端语言配置"</dt><dd>{language}</dd></div>
+            <div><dt>"界面语言偏好"</dt><dd>{ui_language}</dd></div>
+            <div><dt>"监听与模块设置"</dt><dd>{restart}</dd></div>
         </dl>
     }
 }
@@ -150,5 +177,27 @@ mod tests {
         assert_eq!(confirmation_label(parsed.confirm_timeout), "已停用");
         assert_eq!(confirmation_label(0), "默认");
         assert_eq!(confirmation_label(91), "91 秒");
+        assert_eq!(language_label(&parsed.language), "未设置");
+        assert_eq!(language_label(&parsed.ui_language), "未设置");
+        assert_eq!(restart_label(parsed.restart_required), "未提供状态");
+    }
+
+    #[test]
+    fn projects_configured_language_preferences_and_restart_status() {
+        let mut response = serde_json::json!({
+            "logLevel":"info", "logLines":0,"logFileMB":0,"accessLogDays":0,"accessLogMB":0,
+            "disableLogPersist":false,"confirmTimeout":0, "language":"zh-TW", "uiLanguage":"en",
+            "restartRequired":true,"effects":{"language":"immediate"},
+        });
+        let parsed: RuntimeSettings = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(language_label(&parsed.language), "zh-TW");
+        assert_eq!(language_label(&parsed.ui_language), "en");
+        assert_eq!(restart_label(parsed.restart_required), "有变更待重启");
+
+        response["restartRequired"] = serde_json::json!(false);
+        response["language"] = serde_json::json!("/private/fixture");
+        let parsed: RuntimeSettings = serde_json::from_value(response).unwrap();
+        assert_eq!(language_label(&parsed.language), "未识别");
+        assert_eq!(restart_label(parsed.restart_required), "无待重启变更");
     }
 }
