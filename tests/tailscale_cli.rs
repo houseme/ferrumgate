@@ -89,3 +89,117 @@ async fn tailscale_inventory_is_opt_in_scoped_and_secret_free() -> Result<()> {
     child.kill().await?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Result<()> {
+    use std::{os::unix::fs::PermissionsExt as _, process::Stdio, time::Duration};
+
+    use anyhow::Context as _;
+    use hyper::header;
+    use tokio::{io::AsyncReadExt as _, net::UnixStream, process::Command, time::timeout};
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+    let directory = tempfile::tempdir_in("/tmp")?;
+    let store = ConfigStore::open(directory.path())?;
+    let binary = directory.path().join("tailscaled-fixture");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tailscale_managed.rs");
+    assert!(
+        Command::new(rustc)
+            .args(["--edition=2024", "-o"])
+            .arg(&binary)
+            .arg(fixture)
+            .status()
+            .await?
+            .success()
+    );
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-tailscale$321"))?;
+    accounts.change_credentials("Fixture-tailscale$321", "operator", "Managed-Tailscale$321")?;
+    let session = accounts
+        .login("operator", "Managed-Tailscale$321")?
+        .context("fixture admin session")?;
+    let cookie = format!("gately_token={}", session.token);
+    drop(accounts);
+    let tokens = TokenManager::open(
+        store.clone(),
+        ["tailscale".into()],
+        std::time::Instant::now(),
+    )?;
+    let read = token(&tokens, "tailscale-reader", "tailscale:read")?;
+    drop(tokens);
+    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    store.save(
+        "tailscale",
+        &json!({
+            "manageInstance": true,
+            "settings": {"programPath": binary},
+            "instances": [{
+                "key": "012345abcdef", "name": "fixture", "enable": true
+            }]
+        }),
+    )?;
+    let state_dir = store.data_dir("tailscale")?.join("012345abcdef");
+    std::fs::create_dir_all(&state_dir)?;
+    let state = state_dir.join("tailscaled.state");
+    std::fs::write(&state, b"fixture-private-state")?;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o600))?;
+    let socket = state_dir.join("tailscaled.sock");
+
+    let (mut child, admin) = start(&store).await?;
+    let (code, restricted) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(restricted["runtimeAvailable"], true);
+    assert_eq!(restricted["instance"]["running"], false);
+    assert!(!socket.exists());
+
+    let (code, body) = mesh_inventory::request_with_credentials(
+        admin,
+        Method::PUT,
+        "/api/system/settings",
+        Some((header::COOKIE, cookie)),
+        Some(json!({"restrictOutbound": false})),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let mut connection = timeout(DEADLINE, async {
+        loop {
+            match UnixStream::connect(&socket).await {
+                Ok(connection) => return connection,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await?;
+    let mut ready = [0; 5];
+    timeout(DEADLINE, connection.read_exact(&mut ready)).await??;
+    assert_eq!(&ready, b"ready");
+    let (code, running) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(running["instance"]["running"], true);
+    assert!(!running.to_string().contains("fixture-private-state"));
+    let pid = running["instance"]["pid"]
+        .as_u64()
+        .context("managed tailscaled pid")?;
+    assert_eq!(state_dir.metadata()?.permissions().mode() & 0o777, 0o700);
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    assert_eq!(timeout(DEADLINE, connection.read(&mut ready)).await??, 0);
+    assert_eq!(std::fs::read(&state)?, b"fixture-private-state");
+    assert!(
+        !Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .await?
+            .success()
+    );
+    Ok(())
+}

@@ -148,7 +148,7 @@ pub(super) struct ManagementModules {
     #[cfg(feature = "mod-frp")]
     frp: Option<frp::Module>,
     #[cfg(feature = "mod-tailscale")]
-    tailscale: Option<fg_tailscale::TailscaleInventory>,
+    tailscale: Option<tailscale::Module>,
     #[cfg(feature = "mod-netbird")]
     netbird: Option<fg_netbird::NetBirdInventory>,
     #[cfg(feature = "mod-easytier")]
@@ -485,7 +485,7 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-tailscale")]
         let router = match &self.tailscale {
-            Some(module) => tailscale::mount(router, module),
+            Some(module) => module.mount(router),
             None => router,
         };
         #[cfg(feature = "mod-netbird")]
@@ -562,6 +562,10 @@ impl ManagementModules {
         }
         #[cfg(feature = "mod-easytier")]
         if let Some(module) = self.easytier {
+            tasks.spawn(module.run(drain.clone()));
+        }
+        #[cfg(feature = "mod-tailscale")]
+        if let Some(module) = self.tailscale {
             tasks.spawn(module.run(drain.clone()));
         }
         #[cfg(feature = "mod-smb")]

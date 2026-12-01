@@ -3,7 +3,7 @@ use fg_config::ConfigStore;
 use serde::Serialize;
 
 use crate::{
-    CONFIG_NAME,
+    CONFIG_NAME, ManagedInstance,
     model::{FileConfig, Instance, limits},
 };
 
@@ -32,34 +32,33 @@ pub struct InstanceEntry {
 impl TailscaleInventory {
     /// Loads an explicit inventory, bounded to a 1 MiB document and 64 instances.
     pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
-        let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
+        Ok(load_config(store)?.as_ref().map(Self::from_config))
+    }
+
+    /// Prepares an explicitly requested daemon from the inventory snapshot.
+    pub fn prepare(store: &ConfigStore) -> Result<Option<(Self, Option<ManagedInstance>)>> {
+        let Some(config) = load_config(store)? else {
             return Ok(None);
         };
-        ensure!(
-            bytes.len() <= MAX_CONFIG_BYTES,
-            "tailscale.json exceeds the 1 MiB inventory limit"
-        );
-        let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
-            anyhow!(
-                "invalid tailscale.json at line {}, column {}",
-                error.line(),
-                error.column()
-            )
-        })?;
-        ensure!(
-            config.instances.len() <= limits::INSTANCES_MAX,
-            "tailscale.json exceeds the {}-instance inventory limit",
-            limits::INSTANCES_MAX
-        );
+        let inventory = Self::from_config(&config);
+        let managed = if config.manage_instance {
+            Some(ManagedInstance::prepare(store, config)?)
+        } else {
+            None
+        };
+        Ok(Some((inventory, managed)))
+    }
+
+    fn from_config(config: &FileConfig) -> Self {
         let enabled_count = config
             .instances
             .iter()
             .filter(|instance| instance.enable)
             .count();
-        Ok(Some(Self {
+        Self {
             instances: config.instances.iter().map(InstanceEntry::from).collect(),
             enabled_count,
-        }))
+        }
     }
 
     /// Returns the configured instances' public metadata.
@@ -71,6 +70,29 @@ impl TailscaleInventory {
     pub fn enabled_count(&self) -> usize {
         self.enabled_count
     }
+}
+
+fn load_config(store: &ConfigStore) -> Result<Option<FileConfig>> {
+    let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
+        return Ok(None);
+    };
+    ensure!(
+        bytes.len() <= MAX_CONFIG_BYTES,
+        "tailscale.json exceeds the 1 MiB inventory limit"
+    );
+    let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow!(
+            "invalid tailscale.json at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    ensure!(
+        config.instances.len() <= limits::INSTANCES_MAX,
+        "tailscale.json exceeds the {}-instance inventory limit",
+        limits::INSTANCES_MAX
+    );
+    Ok(Some(config))
 }
 
 impl From<&Instance> for InstanceEntry {

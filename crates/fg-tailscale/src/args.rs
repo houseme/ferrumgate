@@ -48,7 +48,7 @@ pub fn daemon_args(instance: &Instance, dir: &Path) -> Vec<OsString> {
     args.push(format!("--state={}", dir.join(STATE_FILE).display()).into());
     args.push(format!("--socket={}", control_socket(instance, dir)).into());
     if instance.userspace {
-        args.push("--tun=userspace".into());
+        args.push("--tun=userspace-networking".into());
         if !instance.socks5.is_empty() {
             args.push(format!("--socks5-server={}", instance.socks5).into());
         }
@@ -172,7 +172,7 @@ mod tests {
             [
                 "--state=/state/main/tailscaled.state",
                 "--socket=/state/main/tailscaled.sock",
-                "--tun=userspace",
+                "--tun=userspace-networking",
                 "--socks5-server=127.0.0.1:1055",
                 "--verbose",
             ]
