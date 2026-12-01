@@ -42,6 +42,8 @@ struct Mount {
     #[serde(default)]
     key: String,
     name: String,
+    #[serde(default)]
+    group: String,
     enable: bool,
     kind: Driver,
     read_only: bool,
@@ -572,9 +574,15 @@ impl Mount {
         ]
     }
 
-    fn fields(&self) -> [&str; 4] {
+    fn fields(&self) -> [&str; 5] {
         let [driver, enabled, policy] = self.labels();
-        [&self.name, driver, enabled, policy]
+        [
+            &self.name,
+            group_label(&self.group),
+            driver,
+            enabled,
+            policy,
+        ]
     }
 
     fn saved_path(&self) -> Option<String> {
@@ -620,6 +628,13 @@ impl SavedLocalMountResponse {
 
 fn enabled_label(enabled: bool) -> &'static str {
     if enabled { "已启用" } else { "已停用" }
+}
+
+fn group_label(group: &str) -> &str {
+    match group.trim() {
+        "" => "未分组",
+        group => group,
+    }
 }
 
 fn policy_label(read_only: bool) -> &'static str {
@@ -794,6 +809,7 @@ fn mount_table(
         .map(|mount| {
             let [driver, enabled, policy] = mount.labels();
             let name = mount.name.clone();
+            let group = group_label(&mount.group).to_owned();
             let saved = mount.saved_path().map(|path| {
                 saved_mount_button(path, &mount.key, &name, selected, comparison, pending)
             });
@@ -808,6 +824,7 @@ fn mount_table(
             view! {
                 <tr>
                     <th scope="row">{name}</th>
+                    <td>{group}</td>
                     <td>{driver}</td><td>{enabled}</td><td>{policy}</td>
                     <td>{saved}</td>
                     {root}
@@ -820,7 +837,7 @@ fn mount_table(
         <div class="table-scroll">
             <table aria-label="当前挂载设置">
                 <thead><tr>
-                    <th scope="col">"名称"</th><th scope="col">"挂载类型"</th>
+                    <th scope="col">"名称"</th><th scope="col">"分组"</th><th scope="col">"挂载类型"</th>
                     <th scope="col">"当前启停"</th><th scope="col">"当前策略"</th>
                     <th scope="col">"已保存设置"</th>
                     {root_panel.is_some().then(|| view! { <th scope="col">"根目录"</th> })}
@@ -859,12 +876,7 @@ fn saved_mount_table(
         .iter()
         .map(|mount| {
             let name = mount.name.clone();
-            let group = if mount.group.is_empty() {
-                "未分组"
-            } else {
-                &mount.group
-            }
-            .to_owned();
+            let group = group_label(&mount.group).to_owned();
             let loaded = if mount.active_local {
                 "已加载"
             } else {
@@ -1606,7 +1618,7 @@ fn saved_view(
         Some(Ok(mount)) => {
             let key = mount.key.clone();
             let name = mount.name.clone();
-            let group = mount.group.clone();
+            let group = group_label(&mount.group).to_owned();
             let remark = mount.remark.clone();
             let enabled = enabled_label(mount.enable);
             let policy = policy_label(mount.read_only);
@@ -1614,7 +1626,7 @@ fn saved_view(
                 <p class="configuration-message">"显示下次启动将加载的设置。"</p>
                 <dl class="perf-card-body perf-readings">
                     <div><dt>"名称"</dt><dd>{name}</dd></div>
-                    <div><dt>"分组"</dt><dd>{if group.is_empty() { "未分组".into() } else { group }}</dd></div>
+                    <div><dt>"分组"</dt><dd>{group}</dd></div>
                     <div><dt>"备注"</dt><dd>{if remark.is_empty() { "—".into() } else { remark }}</dd></div>
                     <div><dt>"启停"</dt><dd>{enabled}</dd></div>
                     <div><dt>"挂载策略"</dt><dd>{policy}</dd></div>
@@ -1920,24 +1932,41 @@ mod tests {
     fn mount_inventory_searches_only_the_displayed_configuration() {
         let list: MountList = serde_json::from_str(
             r#"{"mounts":[
-                {"key":"Private-Key","name":"档案","enable":true,"kind":"local","readOnly":true,
+                {"key":"Private-Key","name":"档案","group":"  Cold backup  ","enable":true,"kind":"local","readOnly":true,
                     "path":"/private/source","remark":"private note"},
                 {"name":"Remote","enable":false,"kind":"webdav","readOnly":false,
                     "username":"private account","password":"********"},
-                {"name":"Future","enable":true,"kind":"unexpected label","readOnly":true}
+                {"name":"Future","group":"   ","enable":true,"kind":"unexpected label","readOnly":true}
             ]}"#,
         )
         .unwrap();
-        assert_eq!(list.mounts[0].fields(), ["档案", "本地", "已启用", "只读"]);
+        assert_eq!(
+            list.mounts[0].fields(),
+            ["档案", "Cold backup", "本地", "已启用", "只读"]
+        );
         assert_eq!(
             list.mounts[1].fields(),
-            ["Remote", "WebDAV", "已停用", "读写"]
+            ["Remote", "未分组", "WebDAV", "已停用", "读写"]
         );
-        assert_eq!(list.mounts[2].fields()[1], "未知");
+        assert_eq!(list.mounts[2].fields()[2], "未知");
 
         let matches =
             |query| filter_sorted(&list.mounts, query, Mount::fields, |_, _| Ordering::Equal);
         assert_eq!(matches("dav").len(), 1);
+        assert_eq!(
+            matches("cold BACKUP")
+                .iter()
+                .map(|mount| mount.name.as_str())
+                .collect::<Vec<_>>(),
+            ["档案"]
+        );
+        assert_eq!(
+            matches("未分组")
+                .iter()
+                .map(|mount| mount.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Remote", "Future"]
+        );
         assert!(matches("private").is_empty());
         assert!(matches("unexpected").is_empty());
     }
@@ -1947,6 +1976,7 @@ mod tests {
         let mut mount = Mount {
             key: "Local-12_A".into(),
             name: "Archive".into(),
+            group: String::new(),
             enable: true,
             kind: Driver::Local,
             read_only: true,
