@@ -17,15 +17,48 @@ const MAX_RETENTION_CANDIDATES: usize = 4096;
 struct BackupStatus {
     enabled: bool,
     running: bool,
+    schedule: Option<String>,
     next_run_at: Option<String>,
     last_run: Option<BackupRun>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BackupTrigger {
+    Manual,
+    Scheduled,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupRun {
     ok: bool,
+    trigger: Option<BackupTrigger>,
     finished_at: String,
+    pruned: Option<usize>,
+}
+
+impl BackupRun {
+    fn summary(&self) -> String {
+        let outcome = if self.ok { "成功" } else { "失败" };
+        let trigger = match self.trigger {
+            Some(BackupTrigger::Manual) => "手动 · ",
+            Some(BackupTrigger::Scheduled) => "定时 · ",
+            _ => "",
+        };
+        if self.ok
+            && let Some(pruned) = self.pruned
+        {
+            format!(
+                "{trigger}{outcome} · {} · 清理 {pruned} 份",
+                self.finished_at
+            )
+        } else {
+            format!("{trigger}{outcome} · {}", self.finished_at)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -316,11 +349,18 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
 }
 
 fn status_details(status: &BackupStatus) -> impl IntoView + use<> {
-    let schedule = if status.enabled {
+    let enabled = if status.enabled {
         "已启用"
     } else {
         "已停用"
     };
+    let schedule = status
+        .schedule
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("未配置")
+        .to_owned();
     let running = if status.running {
         "备份进行中"
     } else {
@@ -330,17 +370,15 @@ fn status_details(status: &BackupStatus) -> impl IntoView + use<> {
         .next_run_at
         .clone()
         .unwrap_or_else(|| "未安排".into());
-    let last = status.last_run.as_ref().map_or_else(
-        || "暂无记录".into(),
-        |last| {
-            let outcome = if last.ok { "成功" } else { "失败" };
-            format!("{outcome} · {}", last.finished_at)
-        },
-    );
+    let last = status
+        .last_run
+        .as_ref()
+        .map_or_else(|| "暂无记录".into(), BackupRun::summary);
     view! {
         <dl class="metrics">
-            <div><dt>"计划备份"</dt><dd>{schedule}</dd></div>
+            <div><dt>"计划备份"</dt><dd>{enabled}</dd></div>
             <div><dt>"运行状态"</dt><dd>{running}</dd></div>
+            <div><dt>"Cron 表达式（UTC）"</dt><dd><code>{schedule}</code></dd></div>
             <div><dt>"下次运行"</dt><dd>{next}</dd></div>
             <div><dt>"最近一次"</dt><dd>{last}</dd></div>
         </dl>
@@ -633,6 +671,30 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_status_summarizes_run_without_details_from_archive_or_error() {
+        let status: BackupStatus = serde_json::from_str(
+            r#"{
+                "enabled":true,"running":false,"schedule":"0 3 * * *","target":"local",
+                "lastRun":{
+                    "ok":true,"trigger":"scheduled","finishedAt":"2026-12-01T03:00:05Z",
+                    "pruned":2,"entry":{"name":"archive-private-detail.zip"},
+                    "error":"private-path"
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(status.schedule.as_deref(), Some("0 3 * * *"));
+        let mut run = status.last_run.unwrap();
+        assert_eq!(
+            run.summary(),
+            "定时 · 成功 · 2026-12-01T03:00:05Z · 清理 2 份"
+        );
+        run.ok = false;
+        run.trigger = Some(BackupTrigger::Manual);
+        assert_eq!(run.summary(), "手动 · 失败 · 2026-12-01T03:00:05Z");
+    }
 
     #[test]
     fn retention_candidates_require_bounded_local_archive_names() {
