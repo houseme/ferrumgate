@@ -573,7 +573,7 @@ pub(crate) fn export_api_docs(directory: &Path, modules: &[String]) -> Result<()
         .with_settings(settings.clone(), accounts.clone());
     let router = mount_restart_route(router, RestartTrigger::default());
     let router = mount_directory_routes(router, &store);
-    let router = mount_api_docs_modules(router, &store, modules)?;
+    let router = mount_api_docs_modules(router, &store, &settings, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
         fg_admin::update::UpdateCache::default(),
@@ -602,10 +602,35 @@ pub(crate) fn export_api_docs(directory: &Path, modules: &[String]) -> Result<()
 fn mount_api_docs_modules(
     router: ApiRouter,
     store: &Arc<ConfigStore>,
+    settings: &SettingsState,
     modules: &[String],
 ) -> Result<ApiRouter> {
     // Mount production routes without launching schedulers or contacting external hosts.
-    let _ = (store, modules);
+    let _ = (store, settings, modules);
+    #[cfg(feature = "mod-nettools")]
+    let router = if modules.iter().any(|id| id == fg_nettools::CONFIG_NAME) {
+        store.save(
+            fg_nettools::CONFIG_NAME,
+            &serde_json::json!({"settings": {"dnsServer": "127.0.0.1:9"}}),
+        )?;
+        let module = nettools::prepare(store.clone(), settings, false)?
+            .context("prepare NetTools documentation fixture")?;
+        nettools::mount(router, &module)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-wol")]
+    let router = if modules.iter().any(|id| id == fg_wol::model::CONFIG_NAME) {
+        store.save(
+            fg_wol::model::CONFIG_NAME,
+            &serde_json::json!({"settings": {"enable": true}, "devices": []}),
+        )?;
+        let module = wol::prepare(store, settings, false)?
+            .context("prepare Wake-on-LAN documentation fixture")?;
+        wol::mount(router, &module)
+    } else {
+        router
+    };
     #[cfg(feature = "mod-ddns")]
     let router = if modules.iter().any(|id| id == "ddns") {
         store.save("ddns", &serde_json::json!({"tasks": []}))?;

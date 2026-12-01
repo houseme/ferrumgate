@@ -3,19 +3,28 @@ use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
 
 use super::{format_metric, perf_notice, sample_value};
-use crate::api::{self, Error};
+use crate::{
+    api::{self, Error},
+    list::Page,
+};
+
+const DAY_POINTS_PER_PAGE: usize = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Window {
     Minute,
     Hour,
+    Day,
 }
 
 impl Window {
+    const ALL: [Self; 3] = [Self::Minute, Self::Hour, Self::Day];
+
     fn tag(self) -> &'static str {
         match self {
             Self::Minute => "60s",
             Self::Hour => "1h",
+            Self::Day => "24h",
         }
     }
 
@@ -23,6 +32,7 @@ impl Window {
         match self {
             Self::Minute => 5,
             Self::Hour => 60,
+            Self::Day => 300,
         }
     }
 
@@ -30,6 +40,15 @@ impl Window {
         match self {
             Self::Minute => 12,
             Self::Hour => 60,
+            Self::Day => 288,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Minute => "最近 60 秒",
+            Self::Hour => "最近 1 小时",
+            Self::Day => "最近 24 小时",
         }
     }
 
@@ -37,6 +56,14 @@ impl Window {
         match self {
             Self::Minute => "最近 60 秒，每 5 秒采样。",
             Self::Hour => "最近 1 小时，每分钟平均值。",
+            Self::Day => "最近 24 小时，每 5 分钟平均值。",
+        }
+    }
+
+    fn page_size(self) -> usize {
+        match self {
+            Self::Day => DAY_POINTS_PER_PAGE,
+            _ => self.limit(),
         }
     }
 }
@@ -112,6 +139,19 @@ fn recent_points(series: &Series, window: Window) -> &[Point] {
     &series.points[series.points.len().saturating_sub(window.limit())..]
 }
 
+fn newest_page(points: &[Point], requested: usize, window: Window) -> Page<'_, Point> {
+    let size = window.page_size();
+    let count = points.len().div_ceil(size).max(1);
+    let number = requested.clamp(1, count);
+    let end = points.len() - (number - 1) * size;
+    let start = end.saturating_sub(size);
+    Page {
+        rows: &points[start..end],
+        number,
+        count,
+    }
+}
+
 fn fetch_history(state: RwSignal<HistoryState>, window: Window) {
     spawn_local(async move {
         let path = format!("api/perf/overview?range={}", window.tag());
@@ -130,44 +170,59 @@ fn fetch_history(state: RwSignal<HistoryState>, window: Window) {
 pub(super) fn PerfHistory() -> impl IntoView {
     let window = RwSignal::new(Window::Minute);
     let metric = RwSignal::new(Metric::HostCpu);
+    let page = RwSignal::new(1_usize);
     let state = RwSignal::new(HistoryState::Loading);
     let busy = move || state.with(|value| matches!(value, HistoryState::Loading));
     let update = move |range| {
         if !state.with_untracked(|value| matches!(value, HistoryState::Loading)) {
-            window.set(range);
-            state.set(HistoryState::Loading);
+            batch(|| {
+                window.set(range);
+                page.set(1);
+                state.set(HistoryState::Loading);
+            });
             fetch_history(state, range);
         }
     };
+    let select_metric = move |next| {
+        if metric.get_untracked() != next {
+            batch(|| {
+                metric.set(next);
+                page.set(1);
+            });
+        }
+    };
     fetch_history(state, Window::Minute);
+    let ranges = Window::ALL
+        .into_iter()
+        .map(|range| {
+            view! {
+                <button class="quiet" type="button" disabled=busy
+                    aria-pressed=move || (window.get() == range).to_string()
+                    on:click=move |_| {
+                        if window.get_untracked() != range { update(range); }
+                    }>{range.label()}</button>
+            }
+        })
+        .collect_view();
 
     view! {
         <section class="module-panel" aria-labelledby="perf-history-heading">
             <h2 id="perf-history-heading">"性能历史"</h2>
             <div class="list-toolbar" role="group" aria-label="历史时间窗口">
-                <button class="quiet" type="button" disabled=busy
-                    aria-pressed=move || (window.get() == Window::Minute).to_string()
-                    on:click=move |_| {
-                        if window.get_untracked() != Window::Minute { update(Window::Minute); }
-                    }>"最近 60 秒"</button>
-                <button class="quiet" type="button" disabled=busy
-                    aria-pressed=move || (window.get() == Window::Hour).to_string()
-                    on:click=move |_| {
-                        if window.get_untracked() != Window::Hour { update(Window::Hour); }
-                    }>"最近 1 小时"</button>
+                {ranges}
                 <button class="quiet" type="button" disabled=busy
                     on:click=move |_| update(window.get_untracked())>"刷新历史"</button>
             </div>
             <div class="list-toolbar" role="group" aria-label="历史指标">
                 <button class="quiet" type="button"
                     aria-pressed=move || (metric.get() == Metric::HostCpu).to_string()
-                    on:click=move |_| metric.set(Metric::HostCpu)>{Metric::HostCpu.label()}</button>
+                    on:click=move |_| select_metric(Metric::HostCpu)>{Metric::HostCpu.label()}</button>
                 <button class="quiet" type="button"
                     aria-pressed=move || (metric.get() == Metric::HostLoad1).to_string()
-                    on:click=move |_| metric.set(Metric::HostLoad1)>{Metric::HostLoad1.label()}</button>
+                    on:click=move |_| select_metric(Metric::HostLoad1)>{Metric::HostLoad1.label()}</button>
                 <button class="quiet" type="button"
                     aria-pressed=move || (metric.get() == Metric::ProcRss).to_string()
-                    on:click=move |_| metric.set(Metric::ProcRss)>{Metric::ProcRss.label()}</button>
+                    on:click=move |_| select_metric(Metric::ProcRss)>{Metric::ProcRss.label()}</button>
             </div>
             {move || state.with(|value| match value {
                 HistoryState::Loading => view! {
@@ -183,14 +238,19 @@ pub(super) fn PerfHistory() -> impl IntoView {
                         Metric::HostLoad1 => &series.host_load1,
                         Metric::ProcRss => &series.proc_rss,
                     };
-                    render_series(series, selected, window.get()).into_any()
+                    render_series(series, selected, window.get(), page).into_any()
                 }
             })}
         </section>
     }
 }
 
-fn render_series(series: &Series, metric: Metric, window: Window) -> impl IntoView + use<> {
+fn render_series(
+    series: &Series,
+    metric: Metric,
+    window: Window,
+    page: RwSignal<usize>,
+) -> impl IntoView + use<> {
     let points = recent_points(series, window);
     if points.is_empty() {
         return view! {
@@ -218,7 +278,12 @@ fn render_series(series: &Series, metric: Metric, window: Window) -> impl IntoVi
         metric.label(),
         format_metric(Some(max), metric.unit())
     );
-    let rows = points
+    let visible = newest_page(points, page.get(), window);
+    let current = visible.number;
+    let pages = visible.count;
+    let page_label = format!("第 {current} / {pages} 页，共 {} 个采样点", points.len());
+    let rows = visible
+        .rows
         .iter()
         .rev()
         .map(|point| {
@@ -246,6 +311,15 @@ fn render_series(series: &Series, metric: Metric, window: Window) -> impl IntoVi
                 <tbody>{rows}</tbody>
             </table>
         </div>
+        {(pages > 1).then(|| view! {
+            <div class="list-pagination" role="group" aria-label="历史采样分页">
+                <span role="status">{page_label}</span>
+                <button class="quiet" type="button" disabled={current <= 1}
+                    on:click=move |_| page.set(current.saturating_sub(1))>"较新一页"</button>
+                <button class="quiet" type="button" disabled={current >= pages}
+                    on:click=move |_| page.set(current.saturating_add(1))>"较早一页"</button>
+            </div>
+        })}
     }.into_any()
 }
 
@@ -306,5 +380,37 @@ mod tests {
         assert_eq!(hour.len(), 60);
         assert_eq!(hour[0].at, "10");
         assert_eq!(hour[59].at, "69");
+    }
+
+    #[test]
+    fn day_window_pages_real_points_newest_first_without_filling_gaps() {
+        assert_eq!(Window::Day.tag(), "24h");
+        assert_eq!(Window::Day.step(), 300);
+        let series = Series {
+            points: (0..303)
+                .map(|index| Point {
+                    at: index.to_string(),
+                    value: (index % 2 == 0).then_some(0.0),
+                })
+                .collect(),
+        };
+        let points = recent_points(&series, Window::Day);
+        assert_eq!(points.len(), 288);
+        let newest = newest_page(points, 1, Window::Day);
+        assert_eq!(
+            (newest.number, newest.count, newest.rows.len()),
+            (1, 12, 24)
+        );
+        assert_eq!(newest.rows.last().unwrap().at, "302");
+        assert_eq!(newest.rows[0].at, "279");
+        assert_eq!(newest.rows[0].value, None);
+        assert_eq!(newest.rows[1].value, Some(0.0));
+        let oldest = newest_page(points, usize::MAX, Window::Day);
+        assert_eq!((oldest.number, oldest.rows.len()), (12, 24));
+        assert_eq!(oldest.rows[0].at, "15");
+        let short = &points[..25];
+        assert_eq!(newest_page(short, 1, Window::Day).rows[0].at, "16");
+        assert_eq!(newest_page(short, 2, Window::Day).rows[0].at, "15");
+        assert_eq!(newest_page(short, 2, Window::Day).rows.len(), 1);
     }
 }
