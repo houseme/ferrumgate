@@ -23,6 +23,76 @@ use super::common::{
 
 #[cfg(unix)]
 #[tokio::test]
+async fn management_backend_probe_uses_one_http_connection_and_does_not_redirect() -> Result<()> {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let observed = connections.clone();
+    let backend = Origin::spawn(move |stream| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        serve_http(stream, |request| async move {
+            assert_eq!(request.method(), Method::HEAD);
+            assert_eq!(request.uri().path(), "/");
+            hyper::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, "/would-follow")
+                .body(full(""))
+                .unwrap()
+        })
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    let (accounts, _) = fg_auth::AccountManager::open(store, Some("probe-initial$71"))?;
+    accounts.change_credentials("probe-initial$71", "operator", "probe-password$71")?;
+    drop(accounts);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .arg("run")
+        .arg("-c")
+        .arg(directory.path())
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut logs = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+    let address = wait_listener(&mut logs, "management ready").await?;
+    let mut client = http_client(connect(address).await?).await?;
+    let mut login = request(
+        Method::POST,
+        "/api/login",
+        "localhost",
+        full(json!({"username":"operator","password":"probe-password$71"}).to_string()),
+    );
+    login
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    let response = send(&mut client, login).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
+    let mut probe = request(
+        Method::POST,
+        "/api/system/probe",
+        "localhost",
+        full(json!({"target":format!("http://{}",backend.addr)}).to_string()),
+    );
+    probe.headers_mut().insert(header::COOKIE, cookie.parse()?);
+    probe
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    let response = send(&mut client, probe).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(result["reachable"], true);
+    assert_eq!(result["status"], 302);
+    assert!(result.get("insecure").is_none());
+    assert_eq!(connections.load(Ordering::Relaxed), 1);
+    stop_management(&mut child).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn management_public_ip_uses_only_configured_bounded_sources() -> Result<()> {
     let requests = Arc::new(AtomicUsize::new(0));
     let observed = requests.clone();

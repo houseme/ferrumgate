@@ -19,7 +19,7 @@ const TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_INFLIGHT: usize = 4;
 
 /// Performs one HEAD request for `host:port`, HTTPS when flagged; returns
-/// the status code. Any-certificate acceptance is the caller's choice.
+/// the status code. HTTPS uses the management client's validated TLS.
 pub type HeadFn = dyn Fn(String, bool) -> BoxFut<'static, Result<u16, String>> + Send + Sync;
 pub type HeadLookup = Arc<HeadFn>;
 
@@ -106,68 +106,37 @@ pub fn parse_target(input: &str) -> Result<(&'static str, String), ApiError> {
         .ok()
         .filter(|port| *port > 0)
         .ok_or_else(|| ApiError::new(axum::http::StatusCode::BAD_REQUEST, "端口应为 1-65535"))?;
-    Ok((scheme, format!("{host}:{port}")))
+    let authority = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok((scheme, authority))
 }
 
 async fn probe(target: &str, head: Arc<HeadFn>) -> Result<Json<ProbeResult>, ApiError> {
     let (scheme, hostport) = parse_target(target)?;
     let started = Instant::now();
-    let connect = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&hostport)).await;
-    let reachable_tcp = match connect {
-        Err(_) => return Ok(Json(timeout_result(started))),
-        Ok(Err(error)) => {
-            return Ok(Json(ProbeResult {
-                reachable: false,
-                status: None,
-                insecure: None,
-                reason: Some(classify(&error.to_string())),
-                elapsed_ms: elapsed(started),
-            }));
+    let (status, reason) = if scheme == "tcp" {
+        match tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&hostport)).await {
+            Err(_) => (None, Some("timeout")),
+            Ok(Err(error)) => (None, Some(classify(&error.to_string()))),
+            Ok(Ok(_)) => (None, None),
         }
-        Ok(Ok(stream)) => {
-            let _ = stream.set_nodelay(true);
-            scheme == "tcp"
+    } else {
+        match tokio::time::timeout(TOTAL_TIMEOUT, head(hostport, scheme == "https")).await {
+            Err(_) => (None, Some("timeout")),
+            Ok(Err(error)) => (None, Some(classify(&error))),
+            Ok(Ok(status)) => (Some(status), None),
         }
     };
-    if reachable_tcp {
-        return Ok(Json(ProbeResult {
-            reachable: true,
-            status: None,
-            insecure: None,
-            reason: None,
-            elapsed_ms: elapsed(started),
-        }));
-    }
-    let https = scheme == "https";
-    let head_target = hostport.clone();
-    let outcome = tokio::time::timeout(TOTAL_TIMEOUT, head(head_target, https)).await;
-    match outcome {
-        Err(_) => Ok(Json(timeout_result(started))),
-        Ok(Err(error)) => Ok(Json(ProbeResult {
-            reachable: false,
-            status: None,
-            insecure: None,
-            reason: Some(classify(&error)),
-            elapsed_ms: elapsed(started),
-        })),
-        Ok(Ok(status)) => Ok(Json(ProbeResult {
-            reachable: true,
-            status: Some(status),
-            insecure: Some(true),
-            reason: None,
-            elapsed_ms: elapsed(started),
-        })),
-    }
-}
-
-fn timeout_result(started: Instant) -> ProbeResult {
-    ProbeResult {
-        reachable: false,
-        status: None,
+    Ok(Json(ProbeResult {
+        reachable: reason.is_none(),
+        status,
         insecure: None,
-        reason: Some("timeout"),
+        reason,
         elapsed_ms: elapsed(started),
-    }
+    }))
 }
 
 fn elapsed(started: Instant) -> u64 {
@@ -214,6 +183,14 @@ mod tests {
         assert_eq!(
             parse_target("https://backend.test").unwrap(),
             ("https", "backend.test:443".to_owned())
+        );
+        assert_eq!(
+            parse_target("[::1]:8080").unwrap(),
+            ("tcp", "[::1]:8080".to_owned())
+        );
+        assert_eq!(
+            parse_target("https://[::1]:8443/").unwrap(),
+            ("https", "[::1]:8443".to_owned())
         );
         assert!(parse_target("ftp://x").is_err());
         assert!(parse_target("http://user:pw@host").is_err());
