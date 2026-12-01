@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Write,
     sync::Arc,
 };
 
@@ -27,14 +28,16 @@ use fg_gateway::web::{
     },
     routes::{Change, Enable, Failure, Keys},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{ConfigChange, WebAdmin, busy, change_config, edit_config, internal, read_config};
 
 const PANELS: &str = "/api/webservice/panels";
 const APPEARANCE: &str = "/api/webservice/panels/{key}/appearance";
 const LINKS: &str = "/api/webservice/panels/{key}/links";
+const LINKS_REVISION_HEADER: &str = "x-ferrumgate-panel-links-revision";
 const PANEL_PREVIEW_LIMIT: u64 = 128 * 1024;
 const PANEL_APPEARANCE_LIMIT: u64 = 8 * 1024;
 const PANEL_COPY_LIMIT: u64 = 1024;
@@ -81,10 +84,19 @@ struct PlainLink {
     url: String,
 }
 
-#[derive(Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize, schemars::JsonSchema)]
 struct PanelLinks {
     links: Vec<PlainLink>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PanelLinksUpdate {
+    links: Vec<PlainLink>,
+    /// Optional 64-digit lowercase revision from the link read response header.
+    #[serde(default, deserialize_with = "deserialize_links_revision")]
+    #[schemars(with = "String", regex(pattern = "^[0-9a-f]{64}$"))]
+    revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -237,14 +249,13 @@ pub(super) fn mount(router: ApiRouter, state: Arc<WebAdmin>) -> ApiRouter {
                 read_plain_links(links_read, key).await
             },
         )
-        .route(
+        .modeled_route(
             Method::PUT,
             LINKS,
             "Replace plain links on a disabled navigation panel",
-            move |Path(key): Path<String>, ApiJson(PanelLinks { links: replacement })| {
-                edit_config(links, move |file| {
-                    replace_plain_links(file, &key, replacement)
-                })
+            fg_admin::RouteModels::default().request::<PanelLinksUpdate>(),
+            move |Path(key): Path<String>, ApiJson(update): ApiJson<PanelLinksUpdate>| {
+                edit_config(links, move |file| replace_plain_links(file, &key, update))
             },
         )
         .modeled_route(
@@ -325,24 +336,27 @@ async fn read_plain_links(state: Arc<WebAdmin>, key: String) -> Response {
         Err(error) => return error.into_response(),
     };
     let panel = file.panels.swap_remove(index);
-    if !plain_links_editable(&panel) {
+    let Some(revision) = plain_links_revision(&panel) else {
         return ApiError::new(
             StatusCode::CONFLICT,
             "panel cannot be edited as a disabled plain-link draft",
         )
         .into_response();
-    }
-    Json(PanelLinks {
-        links: panel
-            .links
-            .into_iter()
-            .map(|link| PlainLink {
-                name: link.name,
-                url: link.url,
-            })
-            .collect(),
-    })
-    .into_response()
+    };
+    (
+        [(LINKS_REVISION_HEADER, revision)],
+        Json(PanelLinks {
+            links: panel
+                .links
+                .into_iter()
+                .map(|link| PlainLink {
+                    name: link.name,
+                    url: link.url,
+                })
+                .collect(),
+        }),
+    )
+        .into_response()
 }
 
 async fn preview_panel(state: Arc<WebAdmin>, request: PanelPreview) -> Response {
@@ -472,7 +486,7 @@ fn delete_panel(file: &mut FileConfig, key: &str) -> Change<Json<Value>> {
 fn replace_plain_links(
     file: &mut FileConfig,
     key: &str,
-    inputs: Vec<PlainLink>,
+    update: PanelLinksUpdate,
 ) -> Result<(Json<Summary>, ConfigChange), Failure> {
     let panel = panel_by_key_mut(file, key)?;
     if panel.enable {
@@ -481,13 +495,24 @@ fn replace_plain_links(
             "disable the panel before replacing its links",
         ));
     }
-    if !has_plain_links(panel) {
+    if let Some(expected) = update.revision {
+        let current = plain_links_revision(panel).ok_or(Failure::Api(
+            StatusCode::CONFLICT,
+            "panel cannot be edited as a disabled plain-link draft",
+        ))?;
+        if expected != current {
+            return Err(Failure::Api(
+                StatusCode::PRECONDITION_FAILED,
+                "panel links have changed; read them again",
+            ));
+        }
+    } else if !panel.groups.is_empty() || !panel.links.iter().all(is_plain_link) {
         return Err(Failure::Api(
             StatusCode::CONFLICT,
             "panel contains links outside the plain draft format",
         ));
     }
-    let links = plain_links(inputs)?;
+    let links = plain_links(update.links)?;
     let summary = Json(Summary::from(&*panel));
     if panel.links == links {
         return Ok((summary, ConfigChange::Unchanged));
@@ -496,32 +521,75 @@ fn replace_plain_links(
     Ok((summary, ConfigChange::Runtime))
 }
 
-fn has_plain_links(panel: &Panel) -> bool {
-    panel.groups.is_empty()
-        && panel.links.iter().all(|link| {
-            is_plain_link_url(&link.url)
-                && *link
-                    == (PanelLink {
-                        name: link.name.clone(),
-                        url: link.url.clone(),
-                        ..PanelLink::default()
-                    })
-        })
+fn is_plain_link(link: &PanelLink) -> bool {
+    is_plain_link_url(&link.url)
+        && *link
+            == (PanelLink {
+                name: link.name.clone(),
+                url: link.url.clone(),
+                ..PanelLink::default()
+            })
 }
 
 fn plain_links_editable(panel: &Panel) -> bool {
+    check_editable_plain_links(panel, |_| {})
+}
+
+fn check_editable_plain_links(panel: &Panel, mut visit: impl FnMut(&PanelLink)) -> bool {
     !panel.enable
+        && panel.groups.is_empty()
         && panel.links.len() <= MAX_LINKS_PER_PANEL
         && panel.links.iter().all(|link| {
-            !link.name.is_empty()
+            let valid = !link.name.is_empty()
                 && link.name.len() <= 4 * MAX_NAME_CHARS
                 && link.name == link.name.trim()
                 && link.name.chars().count() <= MAX_NAME_CHARS
                 && link.url.len() <= MAX_URL_BYTES
                 && link.url == link.url.trim()
                 && validate_safe_url(&link.url, false).is_ok()
+                && is_plain_link(link);
+            if valid {
+                visit(link);
+            }
+            valid
         })
-        && has_plain_links(panel)
+}
+
+fn plain_links_revision(panel: &Panel) -> Option<String> {
+    let mut hash = Sha256::new();
+    // Lengths frame the panel key and every name/URL in saved order.
+    hash.update(b"ferrumgate/panel-plain-links/v1\0");
+    hash.update((panel.links.len() as u64).to_be_bytes());
+    let mut field = |value: &str| {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value.as_bytes());
+    };
+    field(&panel.key);
+    if !check_editable_plain_links(panel, |link| {
+        field(&link.name);
+        field(&link.url);
+    }) {
+        return None;
+    }
+    let mut revision = String::with_capacity(64);
+    for byte in hash.finalize() {
+        let _ = write!(revision, "{byte:02x}");
+    }
+    Some(revision)
+}
+
+fn deserialize_links_revision<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let revision = String::deserialize(deserializer)?;
+    if revision.len() != 64
+        || !revision
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(serde::de::Error::custom("invalid panel links revision"));
+    }
+    Ok(Some(revision))
 }
 
 fn set_appearance(

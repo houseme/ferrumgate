@@ -285,6 +285,173 @@ async fn panel_links_read_requires_admin_session_and_preserves_plain_draft() -> 
 }
 
 #[tokio::test]
+async fn panel_links_revision_guards_the_read_and_replace_cycle() -> Result<()> {
+    use fg_auth::AccountManager;
+    use fg_gateway::web::panel::limits::MAX_URL_BYTES;
+
+    const LINKS: &str = "/api/webservice/panels/draft/links";
+    const REVISION: &str = "x-ferrumgate-panel-links-revision";
+
+    async fn read_revision(
+        address: SocketAddr,
+        path: &str,
+        cookie: &str,
+        gzip: bool,
+    ) -> Result<String> {
+        let mut client = http_client(connect(address).await?).await?;
+        let mut req = request(Method::GET, path, "localhost", full(""));
+        req.headers_mut().insert(header::COOKIE, cookie.parse()?);
+        if gzip {
+            req.headers_mut()
+                .insert(header::ACCEPT_ENCODING, "gzip".parse()?);
+        }
+        let response = send(&mut client, req).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|value| value.to_str().ok()),
+            gzip.then_some("gzip")
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let revision = response.headers()[REVISION].to_str()?.to_owned();
+        let _ = response.into_body().collect().await?;
+        Ok(revision)
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-links$123"))?;
+    accounts.change_credentials("Fixture-links$123", "operator", "Local-links$Fixture123")?;
+    let session = accounts
+        .login("operator", "Local-links$Fixture123")?
+        .context("administrator session")?;
+    let cookie = format!("gately_token={}", session.token);
+    drop(accounts);
+    let prefix = "https://docs.invalid/";
+    let first = json!({"name":"工🧪","url":format!("{prefix}{}", "a".repeat(MAX_URL_BYTES - prefix.len()))});
+    let second = json!({"name":"Alpha","url":"https://docs.invalid/alpha"});
+    let ordered = json!([first.clone(), second.clone()]);
+    let reversed = json!([second, first]);
+    store.save(
+        "webservice",
+        &json!({
+            "panels":[
+                {"key":"draft","name":"Draft","enable":false,"links":ordered.clone()},
+                {"key":"other","name":"Other","enable":false,"links":ordered.clone()},
+                {"key":"active","name":"Active","enable":true,"links":ordered.clone()}
+            ]
+        }),
+    )?;
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    let original = read_revision(address, LINKS, &cookie, false).await?;
+    assert_eq!(
+        original,
+        "b2020a3feedb8d8987894c11a5da348876bf82637885e6bbbca9ccc36c2014e7"
+    );
+    assert_eq!(
+        read_revision(address, LINKS, &cookie, true).await?,
+        original
+    );
+    assert_ne!(
+        read_revision(
+            address,
+            "/api/webservice/panels/other/links",
+            &cookie,
+            false
+        )
+        .await?,
+        original
+    );
+
+    let mut client = http_client(connect(address).await?).await?;
+    let (status, _, _) = api(
+        &mut client,
+        Method::PUT,
+        "/api/webservice/panels/draft",
+        Some(&writer),
+        json!({"name":"Renamed"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        read_revision(address, LINKS, &cookie, false).await?,
+        original
+    );
+    let prior = store.load_raw("webservice")?.context("renamed draft")?;
+    let history_len = store.versions("webservice")?.len();
+    let (status, activation, _) = api(
+        &mut client,
+        Method::PUT,
+        LINKS,
+        Some(&writer),
+        json!({"links":reversed,"revision":original}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(activation);
+    let revision = read_revision(address, LINKS, &cookie, false).await?;
+    assert_ne!(revision, original);
+    let saved = store.load_raw("webservice")?.context("reordered draft")?;
+    let config: fg_gateway::web::FileConfig = serde_json::from_slice(&saved)?;
+    assert_eq!(config.panels[0].name, "Renamed");
+    assert_eq!(config.panels[0].links[0].name, "Alpha");
+    assert_eq!(config.panels[0].links[1].name, "工🧪");
+    let versions = store.versions("webservice")?;
+    assert_eq!(versions.len(), history_len + 1);
+    assert!(versions.iter().any(|version| {
+        store
+            .read_version("webservice", &version.id)
+            .is_ok_and(|raw| raw == prior)
+    }));
+
+    for (path, supplied, expected) in [
+        (LINKS, json!(original), StatusCode::PRECONDITION_FAILED),
+        (
+            "/api/webservice/panels/other/links",
+            json!(original),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        (LINKS, json!("ABC123"), StatusCode::BAD_REQUEST),
+        (LINKS, Value::Null, StatusCode::BAD_REQUEST),
+        (
+            "/api/webservice/panels/active/links",
+            json!(revision),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (status, activation, body) = api(
+            &mut client,
+            Method::PUT,
+            path,
+            Some(&writer),
+            json!({"links":ordered,"revision":supplied}),
+        )
+        .await?;
+        assert_eq!(status, expected, "{path}: {body}");
+        assert!(!activation);
+    }
+    let (status, activation, _) = api(
+        &mut client,
+        Method::PUT,
+        LINKS,
+        Some(&writer),
+        json!({"links":reversed,"revision":revision}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!activation);
+    assert_eq!(store.load_raw("webservice")?, Some(saved));
+    assert_eq!(store.versions("webservice")?.len(), versions.len());
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn panel_delete_requires_disabled_unreferenced_draft() -> Result<()> {
     use fg_gateway::web::FileConfig;
 
@@ -908,6 +1075,12 @@ async fn panel_create_accepts_only_plain_links_and_appends_a_disabled_draft() ->
     );
     assert_eq!(link_routes["get"]["x-token-allowed"], false);
     assert_eq!(link_routes["put"]["x-required-scope"], "webservice:write");
+    let link_update = &link_routes["put"]["requestBody"]["content"]["application/json"]["schema"];
+    let revision = &link_update["properties"]["revision"];
+    assert_eq!(link_update["required"], json!(["links"]));
+    assert_eq!(revision["type"], "string");
+    assert_eq!(revision["pattern"], "^[0-9a-f]{64}$");
+    assert!(revision.get("nullable").is_none());
     assert_eq!(
         manifest["paths"]["/api/webservice/panels/{key}/appearance"]["put"]["x-required-scope"],
         "webservice:write"
