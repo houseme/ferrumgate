@@ -231,7 +231,7 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
     {
         problems.push(Problem {
             field: field("rateLimit"),
-            reason: reason.to_owned(),
+            reason: reason.to_string(),
         });
     }
     if let Err(reason) = site.validate_compression() {

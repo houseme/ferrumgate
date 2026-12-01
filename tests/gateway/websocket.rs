@@ -114,6 +114,45 @@ async fn status(address: std::net::SocketAddr, path: &str, malformed_key: bool) 
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_max_conns_holds_websocket_relay_until_disconnect() -> Result<()> {
+    let (origin, closed) = start_echo().await?;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "enable":true, "listenIp":"127.0.0.1", "port":0,
+                "sites":[{"siteType":"proxy", "domains":["app.test"],
+                          "targets":[format!("http://{}", origin.addr)],
+                          "rateLimit":{"enable":true, "maxConns":1}}]
+            }]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let (mut socket, _) = websocket_client(connect(gateway.addr).await?, "/ws", false).await?;
+    assert_eq!(
+        timeout(DEADLINE, socket.next()).await?.transpose()?,
+        Some(Message::text("ready"))
+    );
+    assert_eq!(status(gateway.addr, "/ws", false).await?, 429);
+    drop(socket);
+    timeout(DEADLINE, closed.notified()).await?;
+    timeout(DEADLINE, async {
+        loop {
+            match status(gateway.addr, "/ws", false).await? {
+                101 => return Ok::<_, anyhow::Error>(()),
+                429 => tokio::time::sleep(Duration::from_millis(20)).await,
+                code => anyhow::bail!("unexpected WebSocket handshake status {code}"),
+            }
+        }
+    })
+    .await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn validates_upgrades_and_relays_text_binary_ping_and_close() -> Result<()> {
     let (origin, _) = start_echo().await?;

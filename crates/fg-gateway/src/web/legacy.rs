@@ -173,7 +173,7 @@ async fn serve_http(
         tracing::debug!(%error, "HTTP connection closed");
         return;
     }
-    if let Some(tunnel) = tunnel.into_inner() {
+    if let Some((tunnel, _permit)) = tunnel.into_inner() {
         // Keep the tunnel inside the accepted connection's task and deadline.
         tokio::select! {
             biased;

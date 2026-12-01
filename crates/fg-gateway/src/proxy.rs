@@ -40,6 +40,7 @@ use crate::{
             cors, headers,
             rewrite::{self, Outcome},
         },
+        rate_limit::Permit,
     },
     websocket::{Handshake, Tunnel},
 };
@@ -66,6 +67,7 @@ impl From<Either<DataBody, Empty<Bytes>>> for RequestBody {
 
 type ProxyBody = Either<DataBody, LocalBody>;
 type Reply = Response<ProxyBody>;
+type UpgradedTunnel = (Tunnel, Option<Permit>);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Disconnect;
@@ -86,6 +88,7 @@ const DISCONNECT_STATUS: StatusCode = match StatusCode::from_u16(444) {
 pub(crate) struct ResponseBody {
     inner: ProxyBody,
     observation: Option<ResponseBytes>,
+    permit: Option<Permit>,
 }
 
 struct ActiveSite(Arc<SiteObs>);
@@ -145,10 +148,11 @@ impl Body for ResponseBody {
         {
             observation.bytes = observation.bytes.saturating_add(data.len() as u64);
         }
-        if self.observation.is_some()
+        if (self.observation.is_some() || self.permit.is_some())
             && (frame.as_ref().is_none_or(Result::is_err) || self.inner.is_end_stream())
         {
             drop(self.observation.take());
+            drop(self.permit.take());
         }
         Poll::Ready(frame)
     }
@@ -340,11 +344,12 @@ impl Proxy {
         request: Request<Incoming>,
         peer: SocketAddr,
         tls_identity: Option<&ConnectionIdentity>,
-        tunnel: Option<&OnceLock<Tunnel>>,
+        tunnel: Option<&OnceLock<UpgradedTunnel>>,
     ) -> Result<Response<ResponseBody>, Disconnect> {
         let observe = self.routes.observations.is_some() || self.routes.access_logs;
-        let is_head = observe && request.method() == Method::HEAD;
+        let is_head = request.method() == Method::HEAD;
         let mut observed = None;
+        let mut permit = None;
         let response = self
             .forward_request(
                 request,
@@ -352,11 +357,20 @@ impl Proxy {
                 tls_identity,
                 tunnel,
                 observe.then_some(&mut observed),
+                &mut permit,
             )
             .await;
         let status = response.status();
         let disconnect =
             status == DISCONNECT_STATUS && response.extensions().get::<Disconnect>().is_some();
+        let streaming = (observed.is_some() || permit.is_some())
+            && !disconnect
+            && !is_head
+            && !response.body().is_end_stream()
+            && !matches!(status.as_u16(), 100..=199 | 204 | 304);
+        if !streaming {
+            drop(permit.take());
+        }
         let observation = observed.and_then(
             |ObservedRequest {
                  route,
@@ -369,12 +383,7 @@ impl Proxy {
                 }
                 let active = active?;
                 let minute = passive::record(&active.0, status.as_u16(), elapsed);
-                // A completed HTTP handshake is not an active upgraded tunnel.
-                (!disconnect
-                    && !is_head
-                    && !response.body().is_end_stream()
-                    && !matches!(status.as_u16(), 100..=199 | 204 | 304))
-                .then(move || ResponseBytes {
+                streaming.then(move || ResponseBytes {
                     active,
                     minute,
                     bytes: 0,
@@ -386,7 +395,11 @@ impl Proxy {
             // when the service future fails before returning response headers.
             return Err(Disconnect);
         }
-        Ok(response.map(|inner| ResponseBody { inner, observation }))
+        Ok(response.map(|inner| ResponseBody {
+            inner,
+            observation,
+            permit,
+        }))
     }
 
     async fn forward_request<'a>(
@@ -394,8 +407,9 @@ impl Proxy {
         mut request: Request<Incoming>,
         peer: SocketAddr,
         tls_identity: Option<&ConnectionIdentity>,
-        tunnel: Option<&OnceLock<Tunnel>>,
+        tunnel: Option<&OnceLock<UpgradedTunnel>>,
         observed: Option<&mut Option<ObservedRequest<'a>>>,
+        permit: &mut Option<Permit>,
     ) -> Reply {
         let downstream_version = request.version();
         let downstream_h2 = downstream_version == Version::HTTP_2;
@@ -488,17 +502,17 @@ impl Proxy {
                 response.extensions_mut().insert(Disconnect);
                 return response;
             }
-            if let Some(limiter) = &route.limiter
-                && limiter
-                    .acquire(peer.ip().to_canonical(), SystemTime::now())
-                    .is_err()
-            {
-                let mut response = reply(StatusCode::TOO_MANY_REQUESTS);
-                response.headers_mut().insert(
-                    hyper::header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-store"),
-                );
-                return response;
+            if let Some(limiter) = &route.limiter {
+                let Ok(acquired) = limiter.acquire(peer.ip().to_canonical(), SystemTime::now())
+                else {
+                    let mut response = reply(StatusCode::TOO_MANY_REQUESTS);
+                    response.headers_mut().insert(
+                        hyper::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    );
+                    return response;
+                };
+                *permit = acquired.into_active();
             }
             let error_page = route.error_page.as_deref();
             let options: &config::SiteProxyOptions = match &route.action {
@@ -1083,7 +1097,7 @@ impl Proxy {
                 let Ok(upgraded) = handshake.complete(&mut response) else {
                     return reply(StatusCode::BAD_GATEWAY);
                 };
-                if tunnel.set(upgraded).is_err() {
+                if tunnel.set((upgraded, permit.take())).is_err() {
                     return reply(StatusCode::BAD_GATEWAY);
                 }
                 if let Some(origin) = cors_origin.as_deref()

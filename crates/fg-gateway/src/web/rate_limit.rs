@@ -49,17 +49,12 @@ pub struct RateLimitConfig {
 }
 
 impl RateLimitConfig {
-    pub(crate) fn request_limit(&self) -> Result<Option<RateLimit>, &'static str> {
+    pub(crate) fn request_limit(&self) -> Result<Option<RateLimit>, RateLimitError> {
         if !self.enable {
             return Ok(None);
         }
-        if self.max_conns != 0 {
-            return Err("maxConns is not supported by the request rate limiter");
-        }
         let limit = RateLimit::from(self);
-        limit
-            .validate()
-            .map_err(|_| "rate must be a finite positive number")?;
+        limit.validate()?;
         Ok(Some(limit))
     }
 }
@@ -349,6 +344,12 @@ impl Limiter {
 pub struct Permit {
     inner: Option<Arc<LimiterInner>>,
     ip: IpAddr,
+}
+
+impl Permit {
+    pub(crate) fn into_active(self) -> Option<Self> {
+        self.inner.is_some().then_some(self)
+    }
 }
 
 impl Drop for Permit {
