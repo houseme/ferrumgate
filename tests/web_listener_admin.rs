@@ -193,8 +193,14 @@ async fn web_listener_batch_preflight_checks_only_new_bindings_and_leaves_files_
     }
     let mut wrong_method = preview(&["free"], true);
     wrong_method["method"] = json!("POST");
-    let (status, _, error) =
-        api(&mut admin, Method::POST, PREVIEW, Some(&session), wrong_method).await?;
+    let (status, _, error) = api(
+        &mut admin,
+        Method::POST,
+        PREVIEW,
+        Some(&session),
+        wrong_method,
+    )
+    .await?;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     assert_eq!(
         error,
