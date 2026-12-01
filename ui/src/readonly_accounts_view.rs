@@ -28,7 +28,7 @@ struct CreateAccount<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CreatedAccount {
+struct PublicAccount {
     username: String,
     role: Role,
 }
@@ -44,6 +44,12 @@ struct ResetResult {
     ok: bool,
 }
 
+enum AccountAction {
+    Create,
+    Reset(String),
+    Delete(String),
+}
+
 fn valid_username(username: &str) -> bool {
     username.len() <= MAX_USERNAME_BYTES
         && !username.trim().is_empty()
@@ -56,7 +62,7 @@ fn valid_password(password: &str) -> bool {
         && !password.chars().any(char::is_control)
 }
 
-fn resettable_name(names: &[String], username: &str) -> bool {
+fn valid_account_target(names: &[String], username: &str) -> bool {
     valid_username(username)
         && !matches!(username, "." | "..")
         && !username.contains(['/', '\\', '%'])
@@ -67,8 +73,8 @@ fn resettable_name(names: &[String], username: &str) -> bool {
             == 1
 }
 
-fn reset_path(names: &[String], username: &str) -> Option<String> {
-    if !resettable_name(names, username) {
+fn account_path(names: &[String], username: &str) -> Option<String> {
+    if !valid_account_target(names, username) {
         return None;
     }
     let mut path = format!("{ACCOUNTS_PATH}/");
@@ -94,21 +100,29 @@ fn display_names(accounts: Vec<Account>) -> Vec<String> {
         .collect()
 }
 
-fn created_names(accounts: Vec<CreatedAccount>, username: &str) -> Option<Vec<String>> {
-    if accounts.len() > MAX_ACCOUNTS
-        || accounts
-            .iter()
-            .any(|account| account.role != Role::Readonly || !valid_username(&account.username))
-        || !accounts.iter().any(|account| account.username == username)
-    {
+fn public_names(accounts: Vec<PublicAccount>) -> Option<Vec<String>> {
+    if accounts.len() > MAX_ACCOUNTS {
         return None;
     }
-    Some(
-        accounts
-            .into_iter()
-            .map(|account| account.username)
-            .collect(),
-    )
+    let mut names = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        if account.role != Role::Readonly
+            || !valid_username(&account.username)
+            || names.contains(&account.username)
+        {
+            return None;
+        }
+        names.push(account.username);
+    }
+    Some(names)
+}
+
+fn created_names(accounts: Vec<PublicAccount>, username: &str) -> Option<Vec<String>> {
+    public_names(accounts).filter(|names| names.iter().any(|name| name == username))
+}
+
+fn deleted_names(accounts: Vec<PublicAccount>, username: &str) -> Option<Vec<String>> {
+    public_names(accounts).filter(|names| names.iter().all(|name| name != username))
 }
 
 #[component]
@@ -120,8 +134,7 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
     });
     let account_list = accounts.value();
     let requested = RwSignal::new(false);
-    let create_open = RwSignal::new(false);
-    let reset_for = RwSignal::new(None::<String>);
+    let editor = RwSignal::new(None::<AccountAction>);
     let submitting = RwSignal::new(false);
     let notice = RwSignal::new(None::<&'static str>);
     let username_input = NodeRef::<html::Input>::new();
@@ -129,22 +142,35 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
     let reset_password = NodeRef::<html::Input>::new();
     let reset_confirmation = NodeRef::<html::Input>::new();
     let busy = move || submitting.get() || accounts.pending().get();
-    let disable_reset =
-        Memo::new(move |_| busy() || create_open.get() || reset_for.with(Option::is_some));
-    let select_reset = Callback::new(move |username: String| {
-        if !disable_reset.get_untracked()
-            && account_list.with_untracked(
-                |result| matches!(result, Some(Ok(names)) if resettable_name(names, &username)),
-            )
-        {
+    let disable_actions = Memo::new(move |_| busy() || editor.with(Option::is_some));
+    let selected_account = |action: &Option<AccountAction>| {
+        matches!(
+            action,
+            Some(AccountAction::Reset(_) | AccountAction::Delete(_))
+        )
+    };
+    let select_action = Callback::new(move |action: AccountAction| {
+        if disable_actions.get_untracked() {
+            return;
+        }
+        let allowed = match &action {
+            AccountAction::Create => true,
+            AccountAction::Reset(username) | AccountAction::Delete(username) => {
+                account_list.with_untracked(|result| {
+                    matches!(result, Some(Ok(names)) if valid_account_target(names, username))
+                })
+            }
+        };
+        if allowed {
             notice.set(None);
-            reset_for.set(Some(username));
+            editor.set(Some(action));
         }
     });
 
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
-        if !create_open.get_untracked()
+        if editor.try_with_untracked(|action| matches!(action, Some(AccountAction::Create)))
+            != Some(true)
             || submitting.get_untracked()
             || accounts.pending().get_untracked()
         {
@@ -167,7 +193,7 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
         submitting.set(true);
         notice.set(None);
         spawn_local(async move {
-            let result = api::post::<Vec<CreatedAccount>>(
+            let result = api::post::<Vec<PublicAccount>>(
                 ACCOUNTS_PATH,
                 &CreateAccount {
                     username: &username,
@@ -181,7 +207,7 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
                 Ok(names) => {
                     let _ = account_list.try_set(Some(Ok(names)));
                     let _ = requested.try_set(true);
-                    let _ = create_open.try_set(false);
+                    let _ = editor.try_set(None);
                     "只读账号已创建。"
                 }
                 Err(Error::Http(400)) => "无法创建只读账号。请检查用户名、密码强度和账号数量。",
@@ -201,8 +227,9 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
     let submit_reset = Callback::new(move |username: String| {
         if submitting.get_untracked()
             || accounts.pending().get_untracked()
-            || reset_for.try_with_untracked(|target| target.as_deref() == Some(username.as_str()))
-                != Some(true)
+            || editor.try_with_untracked(|action| {
+                matches!(action, Some(AccountAction::Reset(target)) if *target == username)
+            }) != Some(true)
         {
             return;
         }
@@ -218,11 +245,11 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
         }
         drop(confirmation);
         let path = account_list.with_untracked(|result| match result {
-            Some(Ok(names)) => reset_path(names, &username),
+            Some(Ok(names)) => account_path(names, &username),
             _ => None,
         });
         let Some(path) = path else {
-            reset_for.set(None);
+            editor.set(None);
             notice.set(Some("无法确认重置目标，请刷新只读账号清单。"));
             return;
         };
@@ -239,27 +266,77 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
             drop(password);
             let message = match result {
                 Ok(ResetResult { ok: true }) => {
-                    let _ = reset_for.try_set(None);
+                    let _ = editor.try_set(None);
                     "只读账号密码已重置。该账号的现有会话已失效。"
                 }
                 Err(Error::Http(400)) => "无法重置密码。请检查新密码强度。",
                 Err(Error::Http(401)) => {
                     let _ = account_list.try_set(None);
-                    let _ = reset_for.try_set(None);
+                    let _ = editor.try_set(None);
                     "会话已失效，请重新登录。"
                 }
                 Err(Error::Http(403)) => "当前会话或管理入口不允许重置只读账号密码。",
                 Err(Error::Http(404)) => {
                     let _ = account_list.try_set(None);
-                    let _ = reset_for.try_set(None);
+                    let _ = editor.try_set(None);
                     "该只读账号已不存在，请刷新清单。"
                 }
                 Err(Error::Http(429)) => "请求过于频繁，请稍后再试。",
                 _ => {
-                    let _ = reset_for.try_set(None);
+                    let _ = editor.try_set(None);
                     "无法确认密码重置结果，请让该账号重新登录核对。"
                 }
             };
+            let _ = notice.try_set(Some(message));
+            let _ = submitting.try_set(false);
+        });
+    });
+
+    let submit_delete = Callback::new(move |username: String| {
+        if submitting.get_untracked()
+            || accounts.pending().get_untracked()
+            || editor.try_with_untracked(|action| {
+                matches!(action, Some(AccountAction::Delete(target)) if *target == username)
+            }) != Some(true)
+        {
+            return;
+        }
+        let path = account_list.with_untracked(|result| match result {
+            Some(Ok(names)) => account_path(names, &username),
+            _ => None,
+        });
+        let Some(path) = path else {
+            editor.set(None);
+            notice.set(Some("无法确认删除目标，请刷新只读账号清单。"));
+            return;
+        };
+        submitting.set(true);
+        notice.set(None);
+        spawn_local(async move {
+            let result = api::delete::<Vec<PublicAccount>>(&path)
+                .await
+                .and_then(|accounts| deleted_names(accounts, &username).ok_or(Error::BadResponse));
+            let message = match result {
+                Ok(names) => {
+                    let _ = account_list.try_set(Some(Ok(names)));
+                    "只读账号已删除。该账号的现有会话已失效。"
+                }
+                Err(Error::Http(401)) => {
+                    let _ = account_list.try_set(None);
+                    "会话已失效，请重新登录。"
+                }
+                Err(Error::Http(403)) => "当前会话或管理入口不允许删除只读账号。",
+                Err(Error::Http(404)) => {
+                    let _ = account_list.try_set(None);
+                    "该只读账号已不存在，请刷新清单。"
+                }
+                Err(Error::Http(429)) => "请求过于频繁，请稍后再试。",
+                _ => {
+                    let _ = account_list.try_set(None);
+                    "无法确认删除结果，请刷新只读账号清单。"
+                }
+            };
+            let _ = editor.try_set(None);
             let _ = notice.try_set(Some(message));
             let _ = submitting.try_set(false);
         });
@@ -270,10 +347,10 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
             aria-labelledby="readonly-accounts-heading" aria-busy=move || busy().to_string()>
             <div class="overview-heading">
                 <h2 id="readonly-accounts-heading">"只读账号"</h2>
-                <button type="button" class="quiet" disabled=move || busy() || reset_for.with(Option::is_some)
+                <button type="button" class="quiet" disabled=move || busy() || editor.with(selected_account)
                     on:click=move |_| {
                         if !submitting.get_untracked() && !accounts.pending().get_untracked()
-                            && reset_for.with_untracked(Option::is_none)
+                            && !editor.with_untracked(selected_account)
                         {
                             notice.set(None);
                             requested.set(true);
@@ -281,7 +358,7 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
                         }
                     }>{move || if requested.get() { "刷新只读账号" } else { "查看只读账号" }}</button>
             </div>
-            {move || if create_open.get() {
+            {move || if editor.with(|action| matches!(action, Some(AccountAction::Create))) {
                 view! {
                     <form class="perf-card-body" method="post" autocomplete="off" on:submit=submit>
                         <label for="readonly-account-username">"用户名"</label>
@@ -296,7 +373,7 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
                                 on:click=move |_| {
                                     if !submitting.get_untracked() {
                                         drop(take_secret(password_input));
-                                        create_open.set(false);
+                                        editor.set(None);
                                         notice.set(None);
                                     }
                                 }>"取消创建"</button>
@@ -306,13 +383,8 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
             } else {
                 view! {
                     <div class="list-toolbar">
-                        <button type="button" class="quiet" disabled=move || disable_reset.get()
-                            on:click=move |_| {
-                            if !disable_reset.get_untracked() {
-                                notice.set(None);
-                                create_open.set(true);
-                            }
-                        }>"新建只读账号"</button>
+                        <button type="button" class="quiet" disabled=move || disable_actions.get()
+                            on:click=move |_| select_action.run(AccountAction::Create)>"新建只读账号"</button>
                     </div>
                 }.into_any()
             }}
@@ -331,13 +403,16 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
                     Some(Ok(names)) if names.is_empty() => view! {
                         <p class="list-empty" role="status">"暂无只读账号。"</p>
                     }.into_any(),
-                    Some(Ok(names)) => account_names(names, select_reset, disable_reset).into_any(),
+                    Some(Ok(names)) => account_names(names, select_action, disable_actions).into_any(),
                 })
             }}
-            {move || reset_for.with(|target| target.as_ref().map(|username| {
+            {move || editor.with(|action| {
+                let Some(AccountAction::Reset(username)) = action else {
+                    return None;
+                };
                 let target = username.clone();
                 let submit_name = target.clone();
-                view! {
+                Some(view! {
                     <form id="readonly-account-reset" class="perf-card-body configuration-panel"
                         method="post" autocomplete="off" aria-labelledby="readonly-reset-heading"
                         on:submit=move |event: leptos::ev::SubmitEvent| {
@@ -362,32 +437,64 @@ pub fn ReadonlyAccountsView() -> impl IntoView {
                                     if !submitting.get_untracked() {
                                         drop(take_secret(reset_password));
                                         drop(take_secret(reset_confirmation));
-                                        reset_for.set(None);
+                                        editor.set(None);
                                         notice.set(None);
                                     }
                                 }>"取消重置"</button>
                         </div>
                     </form>
-                }
-            }))}
+                })
+            })}
+            {move || editor.with(|action| {
+                let Some(AccountAction::Delete(username)) = action else {
+                    return None;
+                };
+                let target = username.clone();
+                let submit_name = target.clone();
+                Some(view! {
+                    <section id="readonly-account-delete" class="configuration-panel"
+                        aria-labelledby="readonly-delete-heading">
+                        <h3 id="readonly-delete-heading">"删除只读账号"</h3>
+                        <dl class="metrics">
+                            <div><dt>"目标账号"</dt><dd><pre><bdi id="readonly-delete-target">{target}</bdi></pre></dd></div>
+                        </dl>
+                        <p class="help">"删除后，该账号将从清单中移除，现有会话会失效。"</p>
+                        <div class="overview-heading">
+                            <button type="button" disabled=busy
+                                on:click=move |_| submit_delete.run(submit_name.clone())>"确认删除只读账号"</button>
+                            <button type="button" class="quiet" disabled=move || submitting.get()
+                                on:click=move |_| {
+                                    if !submitting.get_untracked() {
+                                        editor.set(None);
+                                        notice.set(None);
+                                    }
+                                }>"取消删除"</button>
+                        </div>
+                    </section>
+                })
+            })}
         </section>
     }
 }
 
 fn account_names(
     names: &[String],
-    select_reset: Callback<String>,
+    select_action: Callback<AccountAction>,
     disabled: Memo<bool>,
 ) -> impl IntoView + use<> {
     let rows = names
         .iter()
         .map(|name| {
-            let action = resettable_name(names, name).then(|| {
-                let username = name.clone();
-                let label = format!("重置密码 · {username}");
+            let action = valid_account_target(names, name).then(|| {
+                let reset_name = name.clone();
+                let delete_name = name.clone();
+                let reset_label = format!("重置密码 · {name}");
+                let delete_label = format!("删除 · {name}");
                 view! {
-                    <button type="button" class="quiet" aria-label=label disabled=move || disabled.get()
-                        on:click=move |_| select_reset.run(username.clone())>"重置密码"</button>
+                    <button type="button" class="quiet" aria-label=reset_label disabled=move || disabled.get()
+                        on:click=move |_| select_action.run(AccountAction::Reset(reset_name.clone()))>"重置密码"</button>
+                    <button type="button" class="quiet" aria-label=delete_label disabled=move || disabled.get()
+                        on:click=move |_| select_action.run(AccountAction::Delete(delete_name.clone()))>"删除"</button>
                 }
             });
             let name = name.clone();
@@ -448,7 +555,7 @@ mod tests {
             .unwrap(),
             serde_json::json!({"username":"viewer","password":"fixture-password"}),
         );
-        let parse = |json| serde_json::from_value::<Vec<CreatedAccount>>(json).unwrap();
+        let parse = |json| serde_json::from_value::<Vec<PublicAccount>>(json).unwrap();
         let names = created_names(
             parse(serde_json::json!([
                 {"username":"viewer","role":"readonly"}
@@ -467,7 +574,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            serde_json::from_value::<CreatedAccount>(serde_json::json!({
+            serde_json::from_value::<PublicAccount>(serde_json::json!({
                 "username":"viewer","role":"readonly","password":"unexpected",
             }))
             .is_err()
@@ -475,7 +582,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_paths_encode_exact_case_sensitive_unique_names() {
+    fn account_paths_encode_exact_case_sensitive_unique_names() {
         let names = [
             "Viewer",
             "viewer",
@@ -491,23 +598,23 @@ mod tests {
         ]
         .map(str::to_owned);
         assert_eq!(
-            reset_path(&names, "Viewer").as_deref(),
+            account_path(&names, "Viewer").as_deref(),
             Some("api/account/users/Viewer")
         );
         assert_eq!(
-            reset_path(&names, "viewer").as_deref(),
+            account_path(&names, "viewer").as_deref(),
             Some("api/account/users/viewer")
         );
         assert_eq!(
-            reset_path(&names, "QA 监控?#").as_deref(),
+            account_path(&names, "QA 监控?#").as_deref(),
             Some("api/account/users/QA%20%E7%9B%91%E6%8E%A7%3F%23")
         );
         assert_eq!(
-            reset_path(&names, " legacy ").as_deref(),
+            account_path(&names, " legacy ").as_deref(),
             Some("api/account/users/%20legacy%20")
         );
         for unsafe_or_unlisted in [".", "..", "a/b", "a\\b", "a%2Fb", "duplicate", "VIEWER"] {
-            assert_eq!(reset_path(&names, unsafe_or_unlisted), None);
+            assert_eq!(account_path(&names, unsafe_or_unlisted), None);
         }
     }
 
@@ -531,5 +638,42 @@ mod tests {
                 .ok
         );
         assert!(serde_json::from_str::<ResetResult>(r#"{"ok":true,"extra":true}"#).is_err());
+    }
+
+    #[test]
+    fn deletion_requires_the_full_valid_list_and_exact_target_absence() {
+        let parse = |json| serde_json::from_value::<Vec<PublicAccount>>(json).unwrap();
+        let viewer = serde_json::json!({"username":"viewer","role":"readonly"});
+        let same_list = || parse(serde_json::json!([viewer]));
+        assert_eq!(
+            deleted_names(same_list(), "Viewer"),
+            Some(vec!["viewer".to_owned()])
+        );
+        assert_eq!(deleted_names(same_list(), "viewer"), None);
+        assert_eq!(deleted_names(Vec::new(), "viewer"), Some(Vec::new()));
+        assert_eq!(
+            deleted_names(parse(serde_json::json!([viewer, viewer])), "Viewer"),
+            None
+        );
+        assert_eq!(
+            deleted_names(
+                parse(serde_json::json!([{"username":"operator","role":"admin"}])),
+                "viewer"
+            ),
+            None
+        );
+        let too_many = (0..=MAX_ACCOUNTS)
+            .map(|i| PublicAccount {
+                username: format!("viewer-{i}"),
+                role: Role::Readonly,
+            })
+            .collect();
+        assert_eq!(deleted_names(too_many, "viewer"), None);
+        assert!(
+            serde_json::from_value::<Vec<PublicAccount>>(serde_json::json!([
+                {"username":"viewer","role":"readonly","passwordHash":"unexpected"}
+            ]))
+            .is_err()
+        );
     }
 }

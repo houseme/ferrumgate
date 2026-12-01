@@ -23,6 +23,25 @@ struct TokenRow {
     disabled: bool,
     expired: bool,
     expires_at: Option<String>,
+    last_used_at: Option<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum UsageFilter {
+    #[default]
+    All,
+    Recorded,
+    Unrecorded,
+}
+
+impl UsageFilter {
+    fn matches(self, row: &TokenRow) -> bool {
+        match self {
+            Self::All => true,
+            Self::Recorded => row.last_used_at.as_deref().is_some_and(valid_timestamp),
+            Self::Unrecorded => row.last_used_at.is_none(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -134,7 +153,7 @@ fn valid_scope_domain(domain: &str) -> bool {
         && !contains_token_material(domain)
 }
 
-fn valid_expiry(value: &str) -> bool {
+fn valid_timestamp(value: &str) -> bool {
     (20..=35).contains(&value.len())
         && value.as_bytes()[10] == b'T'
         && value
@@ -151,6 +170,7 @@ pub fn TokensView() -> impl IntoView {
     });
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1_usize);
+    let usage = RwSignal::new(UsageFilter::default());
     tokens.dispatch(());
 
     view! {
@@ -173,6 +193,19 @@ pub fn TokensView() -> impl IntoView {
                             query.set(event_target_value(&event).chars().take(128).collect());
                             page.set(1);
                         }/>
+                    <label for="tokens-usage-filter">"最近使用"</label>
+                    <select id="tokens-usage-filter" on:change=move |event| {
+                        usage.set(match event_target_value(&event).as_str() {
+                            "recorded" => UsageFilter::Recorded,
+                            "unrecorded" => UsageFilter::Unrecorded,
+                            _ => UsageFilter::All,
+                        });
+                        page.set(1);
+                    }>
+                        <option value="">"全部"</option>
+                        <option value="recorded">"有使用记录"</option>
+                        <option value="unrecorded">"暂无使用记录"</option>
+                    </select>
                 </div>
                 {move || {
                     if tokens.pending().get() {
@@ -186,7 +219,7 @@ pub fn TokensView() -> impl IntoView {
                         Some(Ok(rows)) if rows.is_empty() => view! {
                             <p class="list-empty" role="status">"暂无 API 令牌。"</p>
                         }.into_any(),
-                        Some(Ok(rows)) => token_table(rows, &query.get(), page).into_any(),
+                        Some(Ok(rows)) => token_table(rows, &query.get(), usage.get(), page).into_any(),
                     })
                 }}
             </section>
@@ -309,13 +342,19 @@ fn scope_table(domains: &[ScopeRow], query: &str) -> AnyView {
     .into_any()
 }
 
-fn token_table(rows: &[TokenRow], query: &str, page: RwSignal<usize>) -> impl IntoView + use<> {
-    let matching = list::filter_sorted(
+fn token_table(
+    rows: &[TokenRow],
+    query: &str,
+    usage: UsageFilter,
+    page: RwSignal<usize>,
+) -> impl IntoView + use<> {
+    let mut matching = list::filter_sorted(
         rows,
         query,
         |row| [row.name.as_str(), row.scopes.as_str()],
         |_, _| Ordering::Equal,
     );
+    matching.retain(|row| usage.matches(row));
     if matching.is_empty() {
         return view! { <p class="list-empty" role="status">"没有匹配的令牌。"</p> }.into_any();
     }
@@ -344,11 +383,13 @@ fn token_table(rows: &[TokenRow], query: &str, page: RwSignal<usize>) -> impl In
                 "module-status enabled"
             };
             let expiry = expiry_view(row);
+            let last_used = last_used_view(row);
             view! {
                 <tr>
                     <th scope="row">{name}</th>
                     <td><span class=class>{enable}</span></td>
                     <td>{expiry}</td>
+                    <td>{last_used}</td>
                     <td>{scopes}</td>
                 </tr>
             }
@@ -359,7 +400,8 @@ fn token_table(rows: &[TokenRow], query: &str, page: RwSignal<usize>) -> impl In
             <table aria-label="API 令牌状态">
                 <thead><tr>
                     <th scope="col">"名称"</th><th scope="col">"启停"</th>
-                    <th scope="col">"有效期"</th><th scope="col">"权限"</th>
+                    <th scope="col">"有效期"</th><th scope="col">"最近使用"</th>
+                    <th scope="col">"权限"</th>
                 </tr></thead>
                 <tbody>{visible}</tbody>
             </table>
@@ -378,7 +420,7 @@ fn token_table(rows: &[TokenRow], query: &str, page: RwSignal<usize>) -> impl In
 fn expiry_view(row: &TokenRow) -> AnyView {
     let expired = row.expired;
     match row.expires_at.as_deref() {
-        Some(value) if valid_expiry(value) => {
+        Some(value) if valid_timestamp(value) => {
             let date = value.to_owned();
             let datetime = date.clone();
             view! {
@@ -390,6 +432,18 @@ fn expiry_view(row: &TokenRow) -> AnyView {
         _ if expired => "已过期".into_any(),
         Some(_) => "到期时间不可用".into_any(),
         None => "长期有效".into_any(),
+    }
+}
+
+fn last_used_view(row: &TokenRow) -> AnyView {
+    match row.last_used_at.as_deref() {
+        Some(value) if valid_timestamp(value) => {
+            let date = value.to_owned();
+            let datetime = date.clone();
+            view! { <time datetime=datetime>{date}</time> }.into_any()
+        }
+        Some(_) => "记录时间不可用".into_any(),
+        None => "暂无使用记录".into_any(),
     }
 }
 
@@ -430,7 +484,8 @@ mod tests {
         let disguised = format!("gtl_{}", "a".repeat(48));
         let rows: Vec<TokenRow> = serde_json::from_value(serde_json::json!([
             {"id":"private-id","name":"日报","hint":"private-hint","token":"secret",
-             "lastUsedIP":"192.0.2.1","group":"private-group","scopes":["logs:read","bad:exec","*"],
+             "lastUsedAt":"2026-11-30T07:08:09.123Z","lastUsedIP":"192.0.2.1",
+             "group":"private-group","scopes":["logs:read","bad:exec","*"],
              "disabled":false,"expired":true,"expiresAt":"2026-12-01T00:00:00Z"},
             {"name":disguised,"scopes":[format!("{disguised}:read"),"*:write","protoroute:read"],
              "disabled":true,"expired":false,"expiresAt":null}
@@ -440,11 +495,27 @@ mod tests {
         assert_eq!(rows[0].scopes, "logs:read、*");
         assert!(!rows[0].disabled);
         assert!(rows[0].expired);
-        assert!(rows[0].expires_at.as_deref().is_some_and(valid_expiry));
+        assert!(rows[0].expires_at.as_deref().is_some_and(valid_timestamp));
+        assert!(UsageFilter::Recorded.matches(&rows[0]));
+        assert!(!UsageFilter::Unrecorded.matches(&rows[0]));
         assert_eq!(rows[1].name, "名称不可显示");
         assert_eq!(rows[1].scopes, "*:write、protoroute:read");
         assert!(rows[1].disabled);
         assert!(!rows[1].expired);
         assert!(rows[1].expires_at.is_none());
+        assert!(UsageFilter::Unrecorded.matches(&rows[1]));
+        assert!(!UsageFilter::Recorded.matches(&rows[1]));
+    }
+
+    #[test]
+    fn malformed_usage_time_is_kept_out_of_both_specific_filters() {
+        let row: TokenRow = serde_json::from_value(serde_json::json!({
+            "name":"fixture","scopes":["logs:read"],"disabled":false,"expired":false,
+            "expiresAt":null,"lastUsedAt":"2026-11-30T07:08:09Z/private"
+        }))
+        .unwrap();
+        assert!(UsageFilter::All.matches(&row));
+        assert!(!UsageFilter::Recorded.matches(&row));
+        assert!(!UsageFilter::Unrecorded.matches(&row));
     }
 }

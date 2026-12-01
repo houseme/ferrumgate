@@ -607,6 +607,24 @@ fn mount_api_docs_modules(
 ) -> Result<ApiRouter> {
     // Mount production routes without launching schedulers or contacting external hosts.
     let _ = (store, settings, modules);
+    #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
+    let router = if modules.iter().any(|id| id == fg_backup::CONFIG_NAME) {
+        store.save(fg_backup::CONFIG_NAME, &fg_backup::FileConfig::default())?;
+        let module = backup::prepare(store.clone(), settings, EventBus::default(), false)?
+            .context("prepare backup documentation fixture")?;
+        backup::mount(router, &module)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-notify")]
+    let router = if modules.iter().any(|id| id == fg_notify::CONFIG_NAME) {
+        store.save(fg_notify::CONFIG_NAME, &fg_notify::FileConfig::default())?;
+        notify::prepare(store.clone(), EventBus::default(), settings)?
+            .context("prepare notification documentation fixture")?
+            .mount_admin(router)
+    } else {
+        router
+    };
     #[cfg(feature = "mod-nettools")]
     let router = if modules.iter().any(|id| id == fg_nettools::CONFIG_NAME) {
         store.save(
@@ -737,17 +755,6 @@ fn mount_api_docs_modules(
         fg_filebrowser::Module::configured(store.clone())?
             .context("prepare File Browser documentation fixture")?
             .mount_admin(router)
-    } else {
-        router
-    };
-    #[cfg(feature = "mod-notify")]
-    let router = if modules.iter().any(|id| id == fg_notify::CONFIG_NAME) {
-        fg_notify::Module::new(
-            store.clone(),
-            EventBus::default(),
-            fg_notify::Deps::default(),
-        )?
-        .mount_admin(router)
     } else {
         router
     };

@@ -133,7 +133,7 @@ jobs:
           release='https://github.com/letsencrypt/pebble/releases/download/v2.10.3'
           while read -r program digest; do
             archive="$fixture_dir/$program-linux-amd64.tar.gz"
-            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
               --max-time 60 --retry-max-time 120 -o "$archive" "$release/${archive##*/}"
             printf '%s  %s\n' "$digest" "$archive" | sha256sum --check
             member=$(tar -tzf "$archive" | awk -F/ -v program="$program" \
