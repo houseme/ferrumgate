@@ -588,7 +588,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::FileServices => view! { <file_services_view::FileServicesView/> }.into_any(),
             Route::Mounts => view! { <mounts_view::MountsView administrator/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
-            Route::Notify => view! { <notify_view::NotifyView/> }.into_any(),
+            Route::Notify => view! { <notify_view::NotifyView administrator/> }.into_any(),
             Route::Wol => view! { <wol_view::WolView/> }.into_any(),
             Route::Stun => view! { <stun_view::StunView/> }.into_any(),
             Route::Mesh => view! { <mesh_view::MeshView/> }.into_any(),

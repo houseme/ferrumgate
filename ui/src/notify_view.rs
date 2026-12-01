@@ -8,6 +8,9 @@ use crate::{
     list,
 };
 
+mod webhook_draft;
+use webhook_draft::WebhookDraftView;
+
 const MAX_HISTORY: usize = 200;
 
 #[derive(Clone, Copy, Deserialize)]
@@ -171,7 +174,7 @@ fn notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn NotifyView() -> impl IntoView {
+pub fn NotifyView(administrator: bool) -> impl IntoView {
     let entries = Action::new_local(|filter: &Filter| {
         let path = filter.path();
         let limit = filter.limit;
@@ -299,6 +302,7 @@ pub fn NotifyView() -> impl IntoView {
                 }}
             </section>
             <NotifyRules/>
+            {administrator.then(|| view! { <WebhookDraftView/> })}
         </section>
     }
 }
