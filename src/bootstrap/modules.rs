@@ -383,6 +383,7 @@ impl ManagementModules {
         router: ApiRouter,
         _portforward_bans_active: bool,
         _web_bans_active: bool,
+        _trusted_proxies: &[String],
     ) -> ApiRouter {
         #[cfg(feature = "mod-cron")]
         let router = match &self.cron {
@@ -458,9 +459,13 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-guard")]
         let router = match &self.guard {
-            Some(module) => {
-                guard::mount(router, module, _portforward_bans_active, _web_bans_active)
-            }
+            Some(module) => guard::mount(
+                router,
+                module,
+                _portforward_bans_active,
+                _web_bans_active,
+                _trusted_proxies,
+            ),
             None => router,
         };
         #[cfg(feature = "mod-waf")]
