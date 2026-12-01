@@ -36,26 +36,31 @@ const PATH_CHECK_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum PortforwardEnableTarget {
-    Batch,
-    Rule(String),
+pub enum PortforwardListenerCandidate {
+    BatchEnable,
+    EnableRule(String),
+    ReplaceRule(String),
 }
 
-impl PortforwardEnableTarget {
-    fn from_path(path: &str) -> Option<Self> {
+impl PortforwardListenerCandidate {
+    fn from_change(method: &str, path: &str) -> Option<Self> {
         if path == "/api/portforward/rules-enable" {
-            return Some(Self::Batch);
+            return Some(Self::BatchEnable);
         }
-        let key = path
-            .strip_prefix("/api/portforward/rules/")?
-            .strip_suffix("/enable")?;
-        (!key.is_empty() && !key.contains('/')).then(|| Self::Rule(key.to_owned()))
+        let rule = path.strip_prefix("/api/portforward/rules/")?;
+        if let Some(key) = rule.strip_suffix("/enable") {
+            return (!key.is_empty() && !key.contains('/'))
+                .then(|| Self::EnableRule(key.to_owned()));
+        }
+        // The same resource also has a DELETE operation with its own access-path checks.
+        (method == "PUT" && !rule.is_empty() && !rule.contains('/'))
+            .then(|| Self::ReplaceRule(rule.to_owned()))
     }
 }
 
-pub type PortforwardEnableCheck = fn(
+pub type PortforwardListenerCheck = fn(
     &fg_config::ConfigStore,
-    PortforwardEnableTarget,
+    PortforwardListenerCandidate,
     &serde_json::Value,
 ) -> Result<Vec<PathRisk>, ApiError>;
 
@@ -70,7 +75,7 @@ pub struct ChangesetState {
     pub hops: Arc<HopRegistry>,
     /// Signing key for path headers (owned by the Web service handoff).
     pub signing_key: Arc<Vec<u8>>,
-    pub portforward_enable_check: Option<PortforwardEnableCheck>,
+    pub portforward_listener_check: Option<PortforwardListenerCheck>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -329,15 +334,22 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
-    if let Some(target) = PortforwardEnableTarget::from_path(&change.path) {
+    if let Some(target) = PortforwardListenerCandidate::from_change(change.method, &change.path) {
         if change.method != "PUT" {
             let message = match target {
-                PortforwardEnableTarget::Batch => "batch listener preflight requires PUT",
-                PortforwardEnableTarget::Rule(_) => "single-rule listener preflight requires PUT",
+                PortforwardListenerCandidate::BatchEnable => {
+                    "batch listener preflight requires PUT"
+                }
+                PortforwardListenerCandidate::EnableRule(_) => {
+                    "single-rule listener preflight requires PUT"
+                }
+                PortforwardListenerCandidate::ReplaceRule(_) => {
+                    "rule replacement preflight requires PUT"
+                }
             };
             return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
         }
-        let check = state.portforward_enable_check.ok_or(CHECK_UNAVAILABLE)?;
+        let check = state.portforward_listener_check.ok_or(CHECK_UNAVAILABLE)?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
             check(&state.confirm.store, target, &change.body)
         })
@@ -447,7 +459,7 @@ mod tests {
             settings: Arc::default(),
             hops: Arc::default(),
             signing_key: Arc::default(),
-            portforward_enable_check: None,
+            portforward_listener_check: None,
         });
         let request = |body| AccessCheckRequest {
             method: "PUT".to_owned(),
@@ -480,19 +492,30 @@ mod tests {
     }
 
     #[test]
-    fn portforward_enable_preflight_matches_only_its_candidate_paths() {
-        use PortforwardEnableTarget::{Batch, Rule};
+    fn portforward_preflight_matches_only_its_candidate_operations() {
+        use PortforwardListenerCandidate::{BatchEnable, EnableRule, ReplaceRule};
 
         assert_eq!(
-            PortforwardEnableTarget::from_path("/api/portforward/rules-enable"),
-            Some(Batch)
+            PortforwardListenerCandidate::from_change("POST", "/api/portforward/rules-enable"),
+            Some(BatchEnable)
         );
         assert_eq!(
-            PortforwardEnableTarget::from_path("/api/portforward/rules/check_1/enable"),
-            Some(Rule("check_1".to_owned()))
+            PortforwardListenerCandidate::from_change(
+                "PATCH",
+                "/api/portforward/rules/check_1/enable"
+            ),
+            Some(EnableRule("check_1".to_owned()))
+        );
+        assert_eq!(
+            PortforwardListenerCandidate::from_change("PUT", "/api/portforward/rules/check_1"),
+            Some(ReplaceRule("check_1".to_owned()))
+        );
+        assert_eq!(
+            PortforwardListenerCandidate::from_change("DELETE", "/api/portforward/rules/check_1"),
+            None
         );
         for other in [
-            "/api/portforward/rules/check_1",
+            "/api/portforward/rules/",
             "/api/portforward/rules//enable",
             "/api/portforward/rules/check/1/enable",
             "/api/portforward/rules/check_1/enable/extra",
@@ -500,7 +523,10 @@ mod tests {
             "/api/portforward/rules-enable/extra",
             "/api/protoroute/rules/check_1/enable",
         ] {
-            assert_eq!(PortforwardEnableTarget::from_path(other), None);
+            assert_eq!(
+                PortforwardListenerCandidate::from_change("PUT", other),
+                None
+            );
         }
     }
 

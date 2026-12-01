@@ -218,11 +218,20 @@ fn enable_listener_delta(
     if !changed {
         return Ok((Vec::new(), Vec::new()));
     }
-    let (tcp, udp) = checked_candidate(&config)?;
     let Some(previous) = previous else {
+        check_candidate(&config)?;
         return Ok((Vec::new(), Vec::new()));
     };
-    let (old_tcp, old_udp) = checked_candidate(&previous)?;
+    added_listeners(&previous, &config)
+}
+
+/// Compiles both snapshots and projects only new listener addresses by transport.
+pub fn added_listeners(
+    previous: &FileConfig,
+    candidate: &FileConfig,
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure> {
+    let (tcp, udp) = checked_candidate(candidate)?;
+    let (old_tcp, old_udp) = checked_candidate(previous)?;
     let old_tcp: HashSet<_> = old_tcp.into_iter().map(|rule| rule.listen).collect();
     let old_udp: HashSet<_> = old_udp.into_iter().map(|rule| rule.listen).collect();
     Ok((
