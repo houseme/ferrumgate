@@ -170,6 +170,31 @@ impl ConfigStore {
             .collect()
     }
 
+    /// Finds the newest ID using the same eligibility and metadata checks as
+    /// `versions`, retaining only one candidate per configuration.
+    pub fn newest_version_id(&self, name: &str) -> Result<Option<VersionId>> {
+        validate_name(name)?;
+        if SKIP.contains(&name) {
+            return Ok(None);
+        }
+        let _history = self.lock.lock().expect("config store lock poisoned");
+        if !check_dir(&self.dir.join("history"))? {
+            return Ok(None);
+        }
+        let dir = self.version_dir(name);
+        let mut newest = None;
+        for id in scan_version_ids(&dir)? {
+            let id = id?;
+            // `versions` requires file metadata even on versions that a
+            // caller ultimately doesn't choose.
+            fs::symlink_metadata(dir.join(id.filename()))?;
+            if newest.as_ref().is_none_or(|current| id > *current) {
+                newest = Some(id);
+            }
+        }
+        Ok(newest)
+    }
+
     /// Lists configuration names with history within the management read budget.
     pub fn history_catalog(&self) -> Result<Vec<String>> {
         let history = self.lock.lock().expect("config store lock poisoned");
@@ -495,24 +520,30 @@ fn history_file_metadata(
 }
 
 fn version_ids(dir: &Path) -> Result<Vec<VersionId>> {
-    if !check_dir(dir)? {
-        return Ok(Vec::new());
-    }
-    let mut versions = Vec::new();
-    for entry in fs::read_dir(dir).context("list history versions")? {
-        let entry = entry?;
-        if entry.file_type()?.is_file()
-            && let Some(id) = entry
+    let mut versions = scan_version_ids(dir)?.collect::<Result<Vec<_>>>()?;
+    versions.sort_unstable();
+    Ok(versions)
+}
+
+fn scan_version_ids(dir: &Path) -> Result<impl Iterator<Item = Result<VersionId>>> {
+    let entries = check_dir(dir)?
+        .then(|| fs::read_dir(dir))
+        .transpose()
+        .context("list history versions")?;
+    Ok(entries.into_iter().flatten().filter_map(|entry| {
+        let inspect = || -> Result<_> {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                return Ok(None);
+            }
+            Ok(entry
                 .file_name()
                 .to_str()
                 .and_then(|name| name.strip_suffix(".json"))
-            && let Ok(id) = id.parse::<VersionId>()
-        {
-            versions.push(id);
-        }
-    }
-    versions.sort_unstable();
-    Ok(versions)
+                .and_then(|id| id.parse::<VersionId>().ok()))
+        };
+        inspect().transpose()
+    }))
 }
 
 fn check_dir(dir: &Path) -> Result<bool> {
