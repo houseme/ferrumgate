@@ -125,8 +125,11 @@ impl BackupRun {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct BackupList {
     backups: Vec<BackupEntry>,
+    #[serde(default)]
+    local_download_available: bool,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +139,14 @@ struct BackupEntry {
     size: u64,
     created_at: String,
     encrypted: bool,
+    target: Option<BackupTarget>,
+}
+
+impl BackupEntry {
+    fn local_download_href(&self, base: Option<&str>) -> Option<String> {
+        let base = base.filter(|_| self.target == Some(BackupTarget::Local))?;
+        local_download_href(base, &self.name)
+    }
 }
 
 #[derive(Deserialize)]
@@ -298,6 +309,15 @@ fn local_download_href(base: &str, name: &str) -> Option<String> {
     canonical_archive_name(name).then(|| format!("{base}{name}"))
 }
 
+fn local_download_link(href: String, name: &str) -> impl IntoView + use<> {
+    let label = format!("下载归档 · {name}");
+    view! {
+        <a href=href rel="noopener noreferrer" target="_blank" aria-label=label>
+            "下载归档"
+        </a>
+    }
+}
+
 fn valid_sha256(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -443,7 +463,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                         <p class="list-empty" role="status">"暂无本地归档。"</p>
                     }.into_any(),
                     Some(Ok(list)) => archive_table(
-                        &list.backups, page, administrator, selection, preflight_running, archives.pending(),
+                        list, page, administrator, selection, preflight_running, archives.pending(),
                         verification,
                     ).into_any(),
                 })}
@@ -648,7 +668,7 @@ fn BackupPolicies(
 }
 
 fn archive_table(
-    entries: &[BackupEntry],
+    list: &BackupList,
     page: RwSignal<usize>,
     administrator: bool,
     selection: RwSignal<Option<ArchivePreflight>>,
@@ -656,10 +676,15 @@ fn archive_table(
     archives_pending: Memo<bool>,
     verification: VerificationState,
 ) -> impl IntoView + use<> {
+    let entries = &list.backups;
     let window = paginate(entries, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
     let count = window.count;
     let page_status = format!("第 {current} / {count} 页，共 {} 项", entries.len());
+    let download_base = (administrator && list.local_download_available)
+        .then(local_download_base)
+        .flatten();
+    let can_download = download_base.is_some();
     let rows = window
         .rows
         .iter()
@@ -694,6 +719,9 @@ fn archive_table(
                     }
                 })
             }).flatten();
+            let download = entry
+                .local_download_href(download_base.as_deref())
+                .map(|href| local_download_link(href, &entry.name));
             view! {
                 <tr>
                     <th scope="row">{entry.name.clone()}</th>
@@ -701,6 +729,7 @@ fn archive_table(
                     <td>{entry.size}</td>
                     <td>{if entry.encrypted { "已加密" } else { "未加密" }}</td>
                     {administrator.then(|| view! { <td>{preflight_action}</td><td>{verify_action}</td> })}
+                    {can_download.then(|| view! { <td>{download}</td> })}
                 </tr>
             }
         })
@@ -712,6 +741,7 @@ fn archive_table(
                     <th scope="col">"归档名称"</th><th scope="col">"创建时间"</th>
                     <th scope="col">"大小（字节）"</th><th scope="col">"加密状态"</th>
                     {administrator.then(|| view! { <th scope="col">"恢复预检"</th><th scope="col">"完整性核验"</th> })}
+                    {can_download.then(|| view! { <th scope="col">"下载"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -761,14 +791,7 @@ fn retention_details(
             let download = download_base
                 .as_deref()
                 .and_then(|base| local_download_href(base, name))
-                .map(|href| {
-                    let label = format!("下载归档 · {name}");
-                    view! {
-                        <a href=href rel="noopener noreferrer" target="_blank" aria-label=label>
-                            "下载归档"
-                        </a>
-                    }
-                });
+                .map(|href| local_download_link(href, name));
             view! {
                 <tr>
                     <td>{name.clone()}</td>
@@ -1103,11 +1126,39 @@ mod tests {
             ]}"#,
         )
         .unwrap();
+        assert!(!list.local_download_available);
         list.backups.retain(|entry| safe_archive_name(&entry.name));
         assert_eq!(list.backups.len(), 1);
         assert_eq!(list.backups[0].name, "归档.zip.enc");
         assert!(list.backups[0].encrypted);
         assert!(!safe_archive_name("x\ny.zip"));
+    }
+
+    #[test]
+    fn archive_download_requires_local_list_entries_and_available_route() {
+        let list: BackupList = serde_json::from_str(
+            r#"{
+                "localDownloadAvailable":true,
+                "backups":[
+                    {"name":"ferrumgate-backup-20261201-000000.zip","size":32,
+                     "createdAt":"2026-12-01T00:00:00Z","encrypted":false,"target":"local"},
+                    {"name":"ferrumgate-backup-20261201-000001.zip.enc","size":32,
+                     "createdAt":"2026-12-01T00:00:01Z","encrypted":true,"target":"mount"},
+                    {"name":"ferrumgate-backup-20261201-000002.zip","size":32,
+                     "createdAt":"2026-12-01T00:00:02Z","encrypted":false}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let base = "https://example.test/prefix/api/backup/local/";
+        assert!(list.local_download_available);
+        assert_eq!(
+            list.backups[0].local_download_href(Some(base)),
+            Some(format!("{base}ferrumgate-backup-20261201-000000.zip"))
+        );
+        assert!(list.backups[0].local_download_href(None).is_none());
+        assert!(list.backups[1].local_download_href(Some(base)).is_none());
+        assert!(list.backups[2].local_download_href(Some(base)).is_none());
     }
 
     #[test]
@@ -1117,6 +1168,7 @@ mod tests {
             size: 32,
             created_at: "2026-12-01T00:00:00Z".into(),
             encrypted: false,
+            target: Some(BackupTarget::Local),
         };
         assert_eq!(
             preflight_path(&entry).as_deref(),

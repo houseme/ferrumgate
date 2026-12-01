@@ -265,7 +265,10 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             "List local backup metadata",
             move || async move {
                 let entries = list.local_metadata().await.map_err(api_error)?;
-                Ok::<_, ApiError>(Json(json!({ "backups": entries })))
+                Ok::<_, ApiError>(Json(json!({
+                    "backups": entries,
+                    "localDownloadAvailable": cfg!(unix),
+                })))
             },
         )
         .route(

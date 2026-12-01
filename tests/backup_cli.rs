@@ -284,6 +284,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
         assert_eq!(list["backups"][0]["name"], name);
         assert_eq!(list["backups"][0]["sha256"], "");
+        assert_eq!(list["backups"][0]["target"], "local");
+        assert_eq!(list["localDownloadAvailable"], cfg!(unix));
         let backups_dir = dir.path().join("backups");
         use std::os::unix::fs::PermissionsExt as _;
         let private_mode = std::fs::metadata(&backups_dir)?.permissions();
