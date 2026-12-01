@@ -257,6 +257,9 @@ pub fn OpenApiView() -> impl IntoView {
                             _ => Vec::new(),
                         })}
                     </select>
+                    {move || state.with(|value| matches!(value, Some(Ok(_)))).then(|| view! {
+                        <a href=DOCUMENT_PATH download="openapi.json">"下载 OpenAPI 规范"</a>
+                    })}
                 </div>
                 {move || matching.with(|matched| state.with(|value| match value {
                     None => status("正在读取管理 API 文档…").into_any(),
