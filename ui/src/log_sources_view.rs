@@ -97,7 +97,7 @@ impl SourceLevel {
     }
 }
 
-fn source_records_path(index: usize) -> Option<String> {
+fn encoded_source(index: usize) -> Option<String> {
     let (source, _) = SOURCE_LABELS.get(index)?;
     if !source
         .bytes()
@@ -105,10 +105,54 @@ fn source_records_path(index: usize) -> Option<String> {
     {
         return None;
     }
+    Some(source.replace(':', "%3A"))
+}
+
+fn source_records_path(index: usize) -> Option<String> {
+    let source = encoded_source(index)?;
     Some(format!(
-        "api/logs?source={}&limit={SOURCE_RECORD_LIMIT}",
-        source.replace(':', "%3A")
+        "api/logs?source={source}&limit={SOURCE_RECORD_LIMIT}"
     ))
+}
+
+fn export_paths(index: usize) -> Option<[(&'static str, String); 2]> {
+    let source = encoded_source(index)?;
+    Some([
+        ("CSV", format!("api/logs/export?source={source}&format=csv")),
+        (
+            "JSONL",
+            format!("api/logs/export?source={source}&format=jsonl"),
+        ),
+    ])
+}
+
+fn export_links(index: usize) -> Option<impl IntoView + use<>> {
+    let window = web_sys::window()?;
+    let base = window.document()?.base_uri().ok()??;
+    let origin = window.location().origin().ok()?;
+    let links = export_paths(index)?
+        .into_iter()
+        .filter_map(|(format, path)| {
+            let url = web_sys::Url::new_with_base(&path, &base).ok()?;
+            (matches!(url.protocol().as_str(), "http:" | "https:")
+                && url.origin() == origin
+                && url.username().is_empty()
+                && url.password().is_empty())
+            .then(|| {
+                view! {
+                    <a href=url.href() target="_blank" rel="noopener noreferrer">{format}</a>
+                }
+            })
+        })
+        .collect_view();
+    (!links.is_empty()).then(|| {
+        view! {
+            <div class="list-toolbar">
+                <span>"导出此来源的全部保留日志"</span>
+                {links}
+            </div>
+        }
+    })
 }
 
 fn validate_source_records(records: Vec<SourceRecord>) -> Result<Vec<SourceRecord>, Error> {
@@ -242,7 +286,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
             }}
             {administrator.then(|| view! {
                 <div id="log-source-records" aria-live="polite">
-                    {move || selected.get().and_then(|index| SOURCE_LABELS.get(index)).map(|&(_, label)| view! {
+                    {move || selected.get().and_then(|index| SOURCE_LABELS.get(index).map(|&(_, label)| (index, label))).map(|(index, label)| view! {
                         <h3>{format!("最近记录 · {label}")}</h3>
                         <div class="list-toolbar">
                             <label for="log-source-level">"日志级别"</label>
@@ -275,6 +319,11 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                         }}
                         {move || {
                             snapshot.with(|records| records.as_ref().map(|records| source_record_table(records, level.get(), stale)))
+                        }}
+                        {move || {
+                            (!busy.get() && !stale.get() && snapshot.with(Option::is_some))
+                                .then(|| export_links(index))
+                                .flatten()
                         }}
                     })}
                 </div>
@@ -386,6 +435,30 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_paths_are_scoped_to_known_sources_and_fixed_formats() {
+        let index = SOURCE_LABELS
+            .iter()
+            .position(|(id, _)| *id == "fg_core::cron")
+            .unwrap();
+        let [csv, jsonl] = export_paths(index).unwrap();
+        assert_eq!(
+            csv,
+            (
+                "CSV",
+                "api/logs/export?source=fg_core%3A%3Acron&format=csv".into()
+            )
+        );
+        assert_eq!(
+            jsonl,
+            (
+                "JSONL",
+                "api/logs/export?source=fg_core%3A%3Acron&format=jsonl".into()
+            )
+        );
+        assert!(export_paths(SOURCE_LABELS.len()).is_none());
+    }
 
     #[test]
     fn repeated_reads_keep_a_valid_snapshot_only_on_transient_errors() {

@@ -188,6 +188,10 @@ impl LogHandle {
         mut project: impl for<'entry> FnMut(&'entry Entry) -> Cow<'entry, Entry>,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<()> {
+        // A disconnected client can cancel before the blocking worker starts.
+        if cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let Export {
             module,
             after,
@@ -610,6 +614,41 @@ fn write_csv(output: &mut impl Write, entry: &Entry) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::{fs, time::Duration};
+
+    #[test]
+    fn cancelled_export_stops_before_opening_log_files() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let logs = Logs::start(
+            crate::Options {
+                directory: Some(root.path().to_owned()),
+                ..crate::Options::default()
+            },
+            io::sink(),
+        )?;
+        fs::create_dir(root.path().join("gately.log.1"))?;
+        let filter = Filter::default();
+        let export = |cancelled| {
+            logs.handle().export_projected(
+                Export {
+                    module: Module::System,
+                    after: 0,
+                    before: 0,
+                    filter: &filter,
+                    format: Format::Csv,
+                },
+                io::sink(),
+                |entry| Cow::Borrowed(entry),
+                || cancelled,
+            )
+        };
+        assert_eq!(
+            export(false).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(export(true).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        logs.shutdown(Duration::from_secs(3))?;
+        Ok(())
+    }
 
     #[test]
     fn open_snapshot_survives_rotation_and_excludes_later_appends() -> anyhow::Result<()> {
