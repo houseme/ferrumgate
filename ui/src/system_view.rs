@@ -8,6 +8,7 @@ use crate::diagnostics_view::DiagnosticsView;
 use crate::listen_preview_view::ListenPreviewView;
 use crate::log_sources_view::LogSourcesView;
 use crate::onboarding_view::OnboardingView;
+use crate::public_address_view::PublicAddressView;
 use crate::readonly_accounts_view::ReadonlyAccountsView;
 use crate::runtime_settings_view::RuntimeSettingsView;
 use crate::security_view::SecurityView;
@@ -169,6 +170,7 @@ pub fn SystemView(administrator: bool, on_enrolled: Callback<()>) -> impl IntoVi
             {administrator.then(|| view! { <RuntimeSettingsView/> })}
             {administrator.then(|| view! { <OnboardingView/> })}
             <UpdateStateView/>
+            <PublicAddressView/>
             <SecurityView/>
             {administrator.then(|| view! { <TwoFactorView on_enrolled/> })}
             {administrator.then(|| view! { <ReadonlyAccountsView/> })}

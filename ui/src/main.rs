@@ -22,6 +22,7 @@ mod onboarding_view;
 mod openapi_view;
 mod perf_view;
 mod protocol_view;
+mod public_address_view;
 mod readonly_accounts_view;
 mod runtime_settings_view;
 mod security_view;
