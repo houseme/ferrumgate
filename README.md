@@ -15,7 +15,7 @@ Unix 管理实例可用 `--admin-ui-dir <构建目录>` 加载部署方提供的
 
 要运行代理样例，可先用 `fgate migrate --config ferrumgate.example.toml --dir ./demo-data` 转换配置，再用 `fgate run -c ./demo-data` 启动。样例将 `app.test:8080` 转发至 `127.0.0.1:9000`。[执行手册](docs/EXECUTION.md)
 
-目录模式支持代理站点按路径分流、静态文件流式 gzip、可选的小型代理响应 gzip、Nginx 和 Nginx Proxy Manager 配置导入，以及证书上传和轮换。站点支持批量分组、Prometheus 指标、可选响应日志和目录反代上传读空闲期限。通知设置、规则及渠道启停可在线管理，计划任务按全局时区调度并输出执行结果日志。Linux 和 macOS 可用 `fgate service install --dry-run` 预览服务配置。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
+目录模式支持显式 TCP 地址族监听、代理站点按路径分流、静态文件流式 gzip、可选的小型代理响应 gzip、Nginx 和 Nginx Proxy Manager 配置导入，以及证书上传和轮换。站点支持批量分组、Prometheus 指标、可选响应日志和目录反代上传读空闲期限。通知设置、规则及渠道启停可在线管理，计划任务按全局时区调度并输出执行结果日志。Linux 和 macOS 可用 `fgate service install --dry-run` 预览服务配置。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
 
 ## WebSocket
 
