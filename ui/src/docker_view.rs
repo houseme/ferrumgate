@@ -20,6 +20,7 @@ const IMAGE_DISK_USAGE_PATH: &str = "api/docker/disk-usage/images";
 const VOLUMES_PATH: &str = "api/docker/volumes";
 const NETWORKS_PATH: &str = "api/docker/networks";
 const VISIBLE_IMAGE_TAGS: usize = 3;
+const MAX_VISIBLE_CONTAINER_PORTS: usize = 50;
 
 #[derive(Deserialize)]
 struct Container {
@@ -29,6 +30,8 @@ struct Container {
     state: String,
     #[serde(default, deserialize_with = "classify_container_status")]
     status: ContainerStatus,
+    #[serde(default, deserialize_with = "read_container_ports")]
+    ports: Option<ContainerPorts>,
 }
 
 impl Container {
@@ -39,6 +42,65 @@ impl Container {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| self.id.get(..12).unwrap_or("未命名容器"))
     }
+}
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+struct ContainerPort {
+    #[serde(default)]
+    private_port: u16,
+    #[serde(default)]
+    kind: PortProtocol,
+    public_port: Option<u16>,
+}
+
+#[derive(Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+enum PortProtocol {
+    Tcp,
+    Udp,
+    Sctp,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl PortProtocol {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Udp => "UDP",
+            Self::Sctp => "SCTP",
+            Self::Unknown => "未知",
+        }
+    }
+}
+
+struct ContainerPorts {
+    entries: Box<[ContainerPort]>,
+    omitted: usize,
+}
+
+fn read_container_ports<'de, D: Deserializer<'de>>(
+    value: D,
+) -> Result<Option<ContainerPorts>, D::Error> {
+    Ok(
+        Option::<Vec<ContainerPort>>::deserialize(value)?.map(|mut entries| {
+            entries.retain_mut(|port| {
+                port.public_port = port.public_port.filter(|port| *port != 0);
+                port.private_port != 0 && port.kind != PortProtocol::Unknown
+            });
+            // Multiple host addresses can describe the same published port pair.
+            entries.sort_unstable();
+            entries.dedup();
+            let omitted = entries.len().saturating_sub(MAX_VISIBLE_CONTAINER_PORTS);
+            entries.truncate(MAX_VISIBLE_CONTAINER_PORTS);
+            ContainerPorts {
+                entries: entries.into_boxed_slice(),
+                omitted,
+            }
+        }),
+    )
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -724,7 +786,12 @@ pub fn DockerView() -> impl IntoView {
                     let snapshot = match &selection.snapshot {
                         Load::Pending => view! { <p role="status">{format!("正在读取{resource}…")}</p> }.into_any(),
                         Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
-                        Load::Ready(ContainerSnapshot::Details(details)) => details_view(details).into_any(),
+                        Load::Ready(ContainerSnapshot::Details(details)) => containers.with(|rows| {
+                            let ports = rows.as_deref()
+                                .and_then(|rows| rows.iter().find(|row| row.id == target.id))
+                                .and_then(|row| row.ports.as_ref());
+                            details_view(details, ports).into_any()
+                        }),
                         Load::Ready(ContainerSnapshot::Stats(stats)) => stats_view(stats).into_any(),
                     };
                     view! {
@@ -1631,7 +1698,10 @@ fn bytes_label(bytes: u64) -> String {
         )
 }
 
-fn details_view(details: &ContainerDetails) -> impl IntoView + use<> {
+fn details_view(
+    details: &ContainerDetails,
+    ports: Option<&ContainerPorts>,
+) -> impl IntoView + use<> {
     let state = container_state_label(&details.state.status);
     let restarts = details.restart_count;
     let exit_code = matches!(details.state.status.as_str(), "exited" | "dead")
@@ -1683,7 +1753,36 @@ fn details_view(details: &ContainerDetails) -> impl IntoView + use<> {
             <div><dt>"内存限额"</dt><dd>{memory}</dd></div>
             <div><dt>"CPU 核数限额"</dt><dd>{cpu}</dd></div>
         </dl>
+        <section aria-label="容器端口">
+            <h3>"端口（来自容器清单）"</h3>
+            {container_ports_view(ports)}
+        </section>
     }
+}
+
+fn container_ports_view(ports: Option<&ContainerPorts>) -> AnyView {
+    let Some(ports) = ports else {
+        return view! { <p role="status">"清单未提供端口数据。"</p> }.into_any();
+    };
+    if ports.entries.is_empty() {
+        return view! { <p role="status">"清单中没有可显示的端口。"</p> }.into_any();
+    }
+    let rows = ports.entries.iter().map(|port| {
+        let private_port = port.private_port;
+        let public_port = port.public_port.map_or_else(|| "未发布".to_owned(), |port| port.to_string());
+        let protocol = port.kind.label();
+        view! { <tr><th scope="row">{private_port}</th><td>{public_port}</td><td>{protocol}</td></tr> }
+    }).collect_view();
+    let omission = (ports.omitted != 0).then(|| format!("另有 {} 项端口记录。", ports.omitted));
+    view! {
+        <div class="table-scroll">
+            <table aria-label="容器清单端口">
+                <thead><tr><th scope="col">"容器端口"</th><th scope="col">"宿主机端口"</th><th scope="col">"协议"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+        {omission.map(|message| view! { <p role="status">{message}</p> })}
+    }.into_any()
 }
 
 fn stats_view(stats: &Stats) -> impl IntoView + use<> {
@@ -1721,6 +1820,48 @@ fn stats_view(stats: &Stats) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_port_projection_keeps_unique_scalar_rows_and_bounds_output() {
+        let ports = read_container_ports(serde_json::json!([
+            {"privatePort":80,"publicPort":8080,"kind":"tcp","ip":"192.0.2.1"},
+            {"privatePort":80,"publicPort":8080,"kind":"tcp","ip":"::1"},
+            {"privatePort":53,"kind":"udp"},
+            {"privatePort":111,"publicPort":0,"kind":"sctp"},
+            {"privatePort":123,"publicPort":9123,"kind":"engine-private-protocol"},
+            {"privatePort":0,"publicPort":9999,"kind":"tcp"}
+        ]))
+        .unwrap()
+        .unwrap();
+        let rows = ports
+            .entries
+            .iter()
+            .map(|port| (port.private_port, port.public_port, port.kind.label()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                (53, None, "UDP"),
+                (80, Some(8080), "TCP"),
+                (111, None, "SCTP")
+            ]
+        );
+        assert_eq!(ports.omitted, 0);
+        assert!(
+            read_container_ports(serde_json::Value::Null)
+                .unwrap()
+                .is_none()
+        );
+
+        let many = (1..=(MAX_VISIBLE_CONTAINER_PORTS + 2))
+            .map(|port| serde_json::json!({"privatePort":port,"kind":"tcp"}))
+            .collect::<Vec<_>>();
+        let capped = read_container_ports(serde_json::Value::Array(many))
+            .unwrap()
+            .unwrap();
+        assert_eq!(capped.entries.len(), MAX_VISIBLE_CONTAINER_PORTS);
+        assert_eq!(capped.omitted, 2);
+    }
 
     #[test]
     fn container_status_filter_combines_backend_categories_with_keyword_search() {
