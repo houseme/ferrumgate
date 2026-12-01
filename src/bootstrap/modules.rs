@@ -167,6 +167,20 @@ impl ManagementModules {
         None
     }
 
+    pub(super) fn module_selfchecks(&self) -> Option<fg_admin::ModuleSelfchecks> {
+        #[cfg(feature = "mod-stun")]
+        if let Some(module) = &self.stun {
+            let runtime = module.runtime();
+            return Some(Arc::new(move || {
+                let check = fg_stun::StunCheck {
+                    runtime: runtime.clone(),
+                };
+                Box::pin(async move { Vec::from(check.runtime_checks().await) })
+            }));
+        }
+        None
+    }
+
     #[cfg(any(feature = "mod-webdav", feature = "mod-ftp"))]
     pub(super) fn attach_directory_tls(&self, certificates: fg_gateway::DirectoryCertificates) {
         let certificates = Arc::new(certificates);

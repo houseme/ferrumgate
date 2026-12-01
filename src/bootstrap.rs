@@ -687,6 +687,7 @@ pub(crate) fn export_api_docs(
         public_ip: Arc::new(|_| Box::pin(async { Err("offline catalog".to_owned()) })),
         probe_head: Arc::new(|_, _| Box::pin(async { Err("offline catalog".to_owned()) })),
         clock: None,
+        module_selfchecks: None,
         onboarding_store: store,
         hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: (Ipv4Addr::LOCALHOST, 0).into(),
@@ -1165,6 +1166,7 @@ impl ManagementService {
             } else {
                 crate::publicip::clock_lookup(settings.subscribe())?
             },
+            module_selfchecks: modules.module_selfchecks(),
             onboarding_store: store.clone(),
             hold,
             admin_listen,

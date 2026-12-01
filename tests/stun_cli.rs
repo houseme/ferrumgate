@@ -29,6 +29,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/stun/rules";
 const SETTINGS: &str = "/api/system/settings";
 const METRICS: &str = "/api/metrics";
+const SELFCHECK: &str = "/api/system/selfcheck";
 
 async fn start(store_dir: &std::path::Path) -> Result<(Child, SocketAddr)> {
     let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -148,6 +149,32 @@ async fn scrape(admin: SocketAddr, bearer: &str) -> Result<String> {
     Ok(body.as_str().context("Prometheus text")?.to_owned())
 }
 
+async fn assert_stun_selfcheck(admin: SocketAddr, cookie: &str, count: &str) -> Result<()> {
+    let (status, response) = call(
+        admin,
+        Method::POST,
+        SELFCHECK,
+        Some((header::COOKIE, cookie)),
+        Bytes::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response:?}");
+    let results = response["results"]
+        .as_array()
+        .context("system self-check results")?;
+    assert!(results.contains(&json!({
+        "id": "stun.module",
+        "status": "ok",
+        "params": {"enable": "true"},
+    })));
+    assert!(results.contains(&json!({
+        "id": "stun.rules",
+        "status": "info",
+        "params": {"channels": count, "ready": count},
+    })));
+    Ok(())
+}
+
 #[tokio::test]
 async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -219,6 +246,19 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     let blocked_metrics = scrape(admin, &metrics_bearer).await?;
     assert!(blocked_metrics.contains("ferrumgate_uptime_seconds"));
     assert!(!blocked_metrics.contains("ferrumgate_stun_up"));
+    assert_eq!(
+        call(
+            admin,
+            Method::POST,
+            SELFCHECK,
+            Some((header::AUTHORIZATION, &metrics_bearer)),
+            Bytes::new(),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN,
+    );
+    assert_stun_selfcheck(admin, &cookie, "0").await?;
     let mut packet = [0; MAX_MESSAGE_SIZE];
     assert!(
         timeout(Duration::from_millis(250), peer.recv_from(&mut packet))
@@ -241,6 +281,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     assert!(live_metrics.contains("ferrumgate_stun_connections_total{rule=\"012345abcdef\"} 0\n"));
     assert!(!live_metrics.contains(mapping));
     assert!(!live_metrics.contains("loopback fixture"));
+    assert_stun_selfcheck(admin, &cookie, "1").await?;
 
     update_policy(admin, &cookie, true).await?;
     await_mapping(admin, &bearer, None).await?;
@@ -249,6 +290,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
             .await?
             .contains("ferrumgate_stun_up")
     );
+    assert_stun_selfcheck(admin, &cookie, "0").await?;
     while peer.try_recv_from(&mut packet).is_ok() {}
     assert!(
         timeout(Duration::from_millis(650), peer.recv_from(&mut packet))

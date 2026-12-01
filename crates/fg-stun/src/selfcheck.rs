@@ -146,27 +146,34 @@ pub struct StunCheck {
     pub runtime: Arc<Runtime>,
 }
 
+impl StunCheck {
+    /// Reports the active runtime without scanning interfaces or starting probes.
+    pub async fn runtime_checks(&self) -> [CheckResult; 2] {
+        let enabled = self.runtime.module_enabled().await;
+        let snapshot = self.runtime.snapshot();
+        let ready = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.state == "ready")
+            .count();
+        let module = if enabled {
+            CheckResult::ok("stun.module")
+        } else {
+            CheckResult::info("stun.module")
+        };
+        [
+            module.param("enable", enabled),
+            CheckResult::info("stun.rules")
+                .param("channels", snapshot.entries.len())
+                .param("ready", ready),
+        ]
+    }
+}
+
 impl SelfCheck for StunCheck {
     fn check(&self, _env: &CheckEnv) -> BoxFut<'_, Vec<CheckResult>> {
         Box::pin(async move {
-            let enabled = self.runtime.module_enabled().await;
-            let snapshot = self.runtime.snapshot();
-            let channels = snapshot.entries.len();
-            let ready = snapshot
-                .entries
-                .iter()
-                .filter(|entry| entry.state == "ready")
-                .count();
-            let mut results = vec![if enabled {
-                CheckResult::ok("stun.module").param("enable", enabled)
-            } else {
-                CheckResult::info("stun.module").param("enable", enabled)
-            }];
-            results.push(
-                CheckResult::info("stun.rules")
-                    .param("channels", channels)
-                    .param("ready", ready),
-            );
+            let mut results = Vec::from(self.runtime_checks().await);
             let addresses = interface_addresses();
             let class = classify_network(&addresses);
             let mut network = CheckResult::with("stun.network", class.status())
