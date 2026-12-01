@@ -602,6 +602,57 @@ fn api_docs_rejects_uncompiled_backup_or_notify() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "mod-webdav", feature = "mod-ftp", feature = "mod-smb"))]
+#[test]
+fn api_docs_exports_selected_file_service_routes() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    const INVALID: &[u8] = b"invalid deployment config";
+    for file in ["webdav.json", "ftp.json", "smb.json"] {
+        std::fs::write(config.path().join(file), INVALID)?;
+    }
+
+    for selected in [&["webdav"][..], &["ftp", "smb"][..]] {
+        let directory = output.path().join(selected.join("-"));
+        export(config.path(), &directory, selected)?;
+        let spec: Value = serde_json::from_slice(&std::fs::read(directory.join("openapi.json"))?)?;
+        let markdown = std::fs::read_to_string(directory.join("API.md"))?;
+        for (module, path, method, scope) in [
+            ("webdav", "/api/webdav/settings", "get", "webdav:read"),
+            ("webdav", "/api/webdav/settings", "put", "webdav:write"),
+            ("ftp", "/api/ftp/settings", "get", "ftp:read"),
+            ("ftp", "/api/ftp/settings/preview", "post", "ftp:write"),
+            ("smb", "/api/smb/status", "get", "smb:read"),
+            ("smb", "/api/smb/users/{name}/remark", "put", "smb:write"),
+        ] {
+            let present = selected.contains(&module);
+            assert_eq!(markdown.contains(path), present, "{path}");
+            if present {
+                let operation = &spec["paths"][path][method];
+                assert_eq!(operation["x-required-scope"], scope, "{path}");
+                assert_eq!(operation["x-token-allowed"], true, "{path}");
+            } else {
+                assert!(spec["paths"][path].is_null(), "unexpected {path}");
+            }
+        }
+        assert_eq!(
+            spec["paths"]["/api/fileusers/summary"].is_object(),
+            selected.contains(&"webdav")
+        );
+        if selected.contains(&"ftp") {
+            assert_eq!(
+                spec["paths"]["/api/ftp/settings/preview"]["post"]["x-upload-max-bytes"],
+                4096
+            );
+        }
+    }
+    assert_eq!(std::fs::read_dir(config.path())?.count(), 3);
+    for file in ["webdav.json", "ftp.json", "smb.json"] {
+        assert_eq!(std::fs::read(config.path().join(file))?, INVALID);
+    }
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.

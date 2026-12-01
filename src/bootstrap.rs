@@ -758,6 +758,34 @@ fn mount_api_docs_modules(
     } else {
         router
     };
+    #[cfg(feature = "mod-webdav")]
+    let router = if modules.iter().any(|id| id == fg_webdav::CONFIG_NAME) {
+        store.save(fg_webdav::CONFIG_NAME, &fg_webdav::Settings::default())?;
+        let module = fg_webdav::Module::configured_for_gateway(store.clone(), EventBus::default())?
+            .context("prepare WebDAV documentation fixture")?;
+        let users = webdav::prepare_fileusers(store.clone(), Some(&module), false);
+        webdav::mount(router, Some(&module), users.as_ref())
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-ftp")]
+    let router = if modules.iter().any(|id| id == fg_ftp::CONFIG_NAME) {
+        store.save(fg_ftp::CONFIG_NAME, &fg_ftp::Settings::default())?;
+        let module = fg_ftp::Module::configured(store.clone(), EventBus::default())?
+            .context("prepare FTP documentation fixture")?;
+        ftp::mount(router, &module)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-smb")]
+    let router = if modules.iter().any(|id| id == fg_smb::CONFIG_NAME) {
+        store.save(fg_smb::CONFIG_NAME, &fg_smb::Settings::default())?;
+        let module = fg_smb::Module::configured(store.clone(), EventBus::default())?
+            .context("prepare SMB documentation fixture")?;
+        smb::mount(router, &module)
+    } else {
+        router
+    };
     Ok(router)
 }
 
