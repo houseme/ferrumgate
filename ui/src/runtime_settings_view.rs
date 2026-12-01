@@ -20,6 +20,45 @@ struct RuntimeSettings {
     #[serde(default)]
     ui_language: String,
     restart_required: Option<bool>,
+    effects: Option<RuntimeEffects>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeEffects {
+    log_level: Option<Effect>,
+    log_lines: Option<Effect>,
+    #[serde(rename = "logFileMB")]
+    log_file_mb: Option<Effect>,
+    access_log_days: Option<Effect>,
+    #[serde(rename = "accessLogMB")]
+    access_log_mb: Option<Effect>,
+    disable_log_persist: Option<Effect>,
+    confirm_timeout: Option<Effect>,
+    language: Option<Effect>,
+    ui_language: Option<Effect>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Effect {
+    Immediate,
+    NeedsConfirm,
+    NeedsRestart,
+    BootOnly,
+    #[serde(other)]
+    Unknown,
+}
+
+fn effect_label(effect: Option<Effect>) -> &'static str {
+    match effect {
+        Some(Effect::Immediate) => "即时",
+        Some(Effect::NeedsConfirm) => "需要确认",
+        Some(Effect::NeedsRestart) => "需要重启",
+        Some(Effect::BootOnly) => "仅启动时读取",
+        Some(Effect::Unknown) => "未识别规则",
+        None => "未提供规则",
+    }
 }
 
 #[derive(Deserialize)]
@@ -125,26 +164,42 @@ pub fn RuntimeSettingsView() -> impl IntoView {
 }
 
 fn details(settings: &RuntimeSettings) -> impl IntoView + use<> {
+    let default_effects = RuntimeEffects::default();
+    let effects = settings.effects.as_ref().unwrap_or(&default_effects);
     let persist = if settings.disable_log_persist {
         "已停用"
     } else {
         "已启用"
     };
-    let language = language_label(&settings.language).to_owned();
-    let ui_language = language_label(&settings.ui_language).to_owned();
+    let rows = [
+        ("日志级别", settings.log_level.label().to_owned(), effects.log_level),
+        ("内存日志条数", configured_limit(settings.log_lines, "行"), effects.log_lines),
+        ("单个日志文件上限", configured_limit(settings.log_file_mb, "MiB"), effects.log_file_mb),
+        ("访问日志保留期", configured_limit(settings.access_log_days, "天"), effects.access_log_days),
+        ("访问日志容量上限", configured_limit(settings.access_log_mb, "MiB"), effects.access_log_mb),
+        ("日志持久化", persist.to_owned(), effects.disable_log_persist),
+        ("保存确认超时", confirmation_label(settings.confirm_timeout), effects.confirm_timeout),
+        ("服务端语言配置", language_label(&settings.language).to_owned(), effects.language),
+        ("界面语言偏好", language_label(&settings.ui_language).to_owned(), effects.ui_language),
+    ]
+    .into_iter()
+    .map(|(parameter, configured, effect)| {
+        view! {
+            <tr><th scope="row">{parameter}</th><td>{configured}</td><td>{effect_label(effect)}</td></tr>
+        }
+    })
+    .collect_view();
     let restart = restart_label(settings.restart_required);
     view! {
-        <dl class="metrics system-details">
-            <div><dt>"日志级别"</dt><dd>{settings.log_level.label()}</dd></div>
-            <div><dt>"内存日志条数"</dt><dd>{configured_limit(settings.log_lines, "行")}</dd></div>
-            <div><dt>"单个日志文件上限"</dt><dd>{configured_limit(settings.log_file_mb, "MiB")}</dd></div>
-            <div><dt>"访问日志保留期"</dt><dd>{configured_limit(settings.access_log_days, "天")}</dd></div>
-            <div><dt>"访问日志容量上限"</dt><dd>{configured_limit(settings.access_log_mb, "MiB")}</dd></div>
-            <div><dt>"日志持久化"</dt><dd>{persist}</dd></div>
-            <div><dt>"保存确认超时"</dt><dd>{confirmation_label(settings.confirm_timeout)}</dd></div>
-            <div><dt>"服务端语言配置"</dt><dd>{language}</dd></div>
-            <div><dt>"界面语言偏好"</dt><dd>{ui_language}</dd></div>
-            <div><dt>"监听与模块设置"</dt><dd>{restart}</dd></div>
+        <div class="table-scroll">
+            <table aria-label="运行参数与生效规则">
+                <thead><tr><th scope="col">"参数"</th><th scope="col">"已配置值"</th>
+                    <th scope="col">"变更生效规则"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+        <dl class="system-details">
+            <dt>"监听与模块设置"</dt><dd>{restart}</dd>
         </dl>
     }
 }
@@ -180,6 +235,7 @@ mod tests {
         assert_eq!(language_label(&parsed.language), "未设置");
         assert_eq!(language_label(&parsed.ui_language), "未设置");
         assert_eq!(restart_label(parsed.restart_required), "未提供状态");
+        assert!(parsed.effects.is_none());
     }
 
     #[test]
@@ -193,11 +249,29 @@ mod tests {
         assert_eq!(language_label(&parsed.language), "zh-TW");
         assert_eq!(language_label(&parsed.ui_language), "en");
         assert_eq!(restart_label(parsed.restart_required), "有变更待重启");
+        assert_eq!(effect_label(parsed.effects.unwrap().language), "即时");
 
         response["restartRequired"] = serde_json::json!(false);
         response["language"] = serde_json::json!("/private/fixture");
         let parsed: RuntimeSettings = serde_json::from_value(response).unwrap();
         assert_eq!(language_label(&parsed.language), "未识别");
         assert_eq!(restart_label(parsed.restart_required), "无待重启变更");
+    }
+
+    #[test]
+    fn reads_only_known_rule_fields_using_the_persisted_names() {
+        let effects: RuntimeEffects = serde_json::from_str(
+            r#"{"logLevel":"immediate","logFileMB":"needsRestart","accessLogMB":"bootOnly",
+                "language":"needsConfirm","uiLanguage":"future-private-value",
+                "confirmTimeout":null,"upstreamCaFile":"/private/fixture"}"#,
+        )
+        .unwrap();
+        assert_eq!(effect_label(effects.log_level), "即时");
+        assert_eq!(effect_label(effects.log_file_mb), "需要重启");
+        assert_eq!(effect_label(effects.access_log_mb), "仅启动时读取");
+        assert_eq!(effect_label(effects.language), "需要确认");
+        assert_eq!(effect_label(effects.ui_language), "未识别规则");
+        assert_eq!(effect_label(effects.confirm_timeout), "未提供规则");
+        assert_eq!(effect_label(effects.log_lines), "未提供规则");
     }
 }
