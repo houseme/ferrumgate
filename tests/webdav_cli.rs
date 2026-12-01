@@ -378,9 +378,42 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
     assert_eq!(view["users"][0]["password"], "********");
     assert_eq!(view["users"][0]["services"], json!(["webdav"]));
     assert_eq!(view["users"][0]["remark"], "before");
+    assert_eq!(view["users"][0]["root"], users["users"][0]["root"]);
+
+    let before_users = store.load_raw("fileusers")?.context("shared users")?;
+    let summary_path = "/api/fileusers/summary";
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(writer.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            call(admin, Method::GET, summary_path, credential).await?.0,
+            expected,
+        );
+    }
+    let (status, summary) = call(admin, Method::GET, summary_path, Some(&bearer)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&summary)?,
+        json!({"configurationValid": true, "users": [{"name": "shared", "serviceCount": 1}]}),
+    );
+    let summary_text = std::str::from_utf8(&summary)?;
+    let root_bytes = serde_json::to_string(&users["users"][0]["root"])?;
+    for forbidden in [
+        "\"root\"",
+        "\"mounts\"",
+        "\"password\"",
+        root_bytes.as_str(),
+        password,
+    ] {
+        assert!(!summary_text.contains(forbidden));
+    }
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(before_users.as_slice())
+    );
 
     let remark_path = "/api/fileusers/SHARED/remark";
-    let before_users = store.load_raw("fileusers")?.context("shared users")?;
     let update = json!({"remark":"  after  "});
     for (credential, expected) in [
         (None, StatusCode::UNAUTHORIZED),

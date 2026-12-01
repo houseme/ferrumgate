@@ -23,6 +23,7 @@ mod perf_view;
 mod protocol_view;
 mod runtime_settings_view;
 mod security_view;
+mod shared_users_view;
 mod storage_view;
 mod stun_view;
 mod system_view;

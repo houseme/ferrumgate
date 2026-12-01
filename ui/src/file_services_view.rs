@@ -121,6 +121,7 @@ pub fn FileServicesView() -> impl IntoView {
             <ServiceCard service=Service::Ftp/>
             <ServiceCard service=Service::Webdav/>
             <ServiceCard service=Service::Smb/>
+            <crate::shared_users_view::SharedUsersView/>
         </section>
     }
 }

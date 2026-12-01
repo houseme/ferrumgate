@@ -831,6 +831,45 @@ impl FileUsersStore {
         }
     }
 
+    /// Reports shared-account names and applicable service counts from the live snapshot.
+    pub fn summary(&self) -> impl Serialize + use<> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct User {
+            name: Option<String>,
+            service_count: usize,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Summary {
+            configuration_valid: bool,
+            users: Vec<User>,
+        }
+
+        let state = self.state.read().expect("fileusers state poisoned");
+        let configuration_valid = state.broken_error.is_none();
+        let users = if configuration_valid {
+            let usages = self.collect_usages();
+            state
+                .config
+                .users
+                .iter()
+                .map(|user| User {
+                    name: (!user.name.contains(['/', '\\']) && user.name.chars().count() <= 128)
+                        .then(|| user.name.clone()),
+                    service_count: services_for_user(user, &usages).len(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Summary {
+            configuration_valid,
+            users,
+        }
+    }
+
     /// Returns unmasked password records for `GET /api/fileusers/secrets`.
     pub fn secrets(&self) -> FileUsersSecrets {
         let state = self.state.read().expect("fileusers state poisoned");
@@ -1396,6 +1435,10 @@ mod tests {
         let err = FileUsersStore::load(cfg.clone()).unwrap_err();
         let broken_store = err.store;
         assert!(broken_store.is_broken());
+        assert_eq!(
+            serde_json::to_value(broken_store.summary()).unwrap(),
+            serde_json::json!({"configurationValid": false, "users": []}),
+        );
         assert!(matches!(
             broken_store.check("alice", ""),
             Err(AuthError::StoreBroken(_))
@@ -1428,6 +1471,7 @@ mod tests {
             .save(vec![
                 sample_user("alice", "secret123", &share),
                 sample_user("bad*smb", "secret123", &share),
+                sample_user("/private/name", "secret123", &share),
             ])
             .unwrap();
 
@@ -1462,6 +1506,17 @@ mod tests {
         assert_eq!(
             store.services("bad*smb"),
             vec![ServiceKind::Webdav, ServiceKind::Ftp]
+        );
+        assert_eq!(
+            serde_json::to_value(store.summary()).unwrap(),
+            serde_json::json!({
+                "configurationValid": true,
+                "users": [
+                    {"name": "alice", "serviceCount": 2},
+                    {"name": "bad*smb", "serviceCount": 2},
+                    {"name": null, "serviceCount": 2},
+                ],
+            }),
         );
 
         // Removing all users is rejected while WebDAV relies exclusively on shared users.

@@ -130,6 +130,7 @@ fn mount_fileusers(
     hide_paths: bool,
 ) -> ApiRouter {
     let view = users.clone();
+    let summary = users.clone();
     let remarks = users.clone();
     let remark_workers = workers.clone();
     router
@@ -144,6 +145,12 @@ fn mount_fileusers(
                     routes::get_fileusers(view).await
                 }
             },
+        )
+        .route(
+            Method::GET,
+            "/api/fileusers/summary",
+            "Summarize shared file service users",
+            move || async move { Json(summary.summary()) },
         )
         .route(
             Method::PUT,
