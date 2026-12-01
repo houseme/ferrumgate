@@ -670,6 +670,39 @@ fn mount_api_docs_modules(
     } else {
         router
     };
+    #[cfg(feature = "mod-tailscale")]
+    let router = if modules.iter().any(|id| id == fg_tailscale::MODULE_ID) {
+        store.save(
+            fg_tailscale::CONFIG_NAME,
+            &fg_tailscale::FileConfig::default(),
+        )?;
+        let inventory = fg_tailscale::TailscaleInventory::configured(store)?
+            .context("prepare Tailscale documentation fixture")?;
+        tailscale::mount(router, &inventory)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-netbird")]
+    let router = if modules.iter().any(|id| id == fg_netbird::MODULE_ID) {
+        store.save(fg_netbird::CONFIG_NAME, &fg_netbird::FileConfig::default())?;
+        let inventory = fg_netbird::NetBirdInventory::configured(store)?
+            .context("prepare NetBird documentation fixture")?;
+        netbird::mount(router, &inventory)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-easytier")]
+    let router = if modules.iter().any(|id| id == fg_easytier::MODULE_ID) {
+        store.save(
+            fg_easytier::CONFIG_NAME,
+            &fg_easytier::FileConfig::default(),
+        )?;
+        let inventory = fg_easytier::EasyTierInventory::configured(store)?
+            .context("prepare EasyTier documentation fixture")?;
+        easytier::mount(router, &inventory)
+    } else {
+        router
+    };
     Ok(router)
 }
 

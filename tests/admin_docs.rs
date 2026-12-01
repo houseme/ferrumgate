@@ -297,6 +297,60 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(
+    feature = "mod-tailscale",
+    feature = "mod-netbird",
+    feature = "mod-easytier"
+))]
+#[test]
+fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    const PROVIDERS: [&str; 3] = ["tailscale", "netbird", "easytier"];
+    const INVALID: &[u8] = b"invalid deployment config";
+    for provider in PROVIDERS {
+        std::fs::write(config.path().join(format!("{provider}.json")), INVALID)?;
+    }
+
+    for selected in [&["netbird"][..], &["tailscale", "easytier"][..]] {
+        let directory = output.path().join(selected.join("-"));
+        export(config.path(), &directory, selected)?;
+        let spec: Value = serde_json::from_slice(&std::fs::read(directory.join("openapi.json"))?)?;
+        let markdown = std::fs::read_to_string(directory.join("API.md"))?;
+        for provider in PROVIDERS {
+            let prefix = format!("/api/{provider}/");
+            let paths = spec["paths"].as_object().expect("OpenAPI paths");
+            let expected_routes = [format!("{prefix}instances"), format!("{prefix}status")];
+            let routes: Vec<_> = paths
+                .keys()
+                .filter(|route| route.starts_with(&prefix))
+                .collect();
+            if selected.contains(&provider) {
+                assert_eq!(routes, expected_routes.iter().collect::<Vec<_>>());
+                for route in routes {
+                    assert!(markdown.contains(route));
+                    assert_eq!(
+                        paths[route]["get"]["x-required-scope"],
+                        format!("{provider}:read")
+                    );
+                    assert_eq!(paths[route]["get"]["x-token-allowed"], true);
+                }
+            } else {
+                assert!(routes.is_empty(), "unexpected routes for {provider}");
+            }
+        }
+        assert!(spec["paths"]["/api/frp/status"].is_null());
+    }
+    assert_eq!(std::fs::read_dir(config.path())?.count(), PROVIDERS.len());
+    for provider in PROVIDERS {
+        assert_eq!(
+            std::fs::read(config.path().join(format!("{provider}.json")))?,
+            INVALID
+        );
+    }
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.
