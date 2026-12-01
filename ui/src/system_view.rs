@@ -174,7 +174,7 @@ pub fn SystemView(administrator: bool, on_factor_changed: Callback<bool>) -> imp
             <SecurityView/>
             {administrator.then(|| view! { <TwoFactorView on_factor_changed/> })}
             {administrator.then(|| view! { <ReadonlyAccountsView/> })}
-            <LogSourcesView/>
+            <LogSourcesView administrator/>
             <section class="module-panel">
                 <h2>"构建信息"</h2>
                 {move || {

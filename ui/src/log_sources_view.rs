@@ -1,4 +1,5 @@
 use leptos::prelude::*;
+use serde::Deserialize;
 
 use crate::api::{self, Error};
 
@@ -11,6 +12,7 @@ const SOURCE_LABELS: [(&str, &str); 7] = [
     ("fg_core::events", "内部事件"),
     ("fg_core::settings", "全局设置"),
 ];
+const SOURCE_RECORD_LIMIT: usize = 25;
 
 struct ObservedSources {
     known: [bool; SOURCE_LABELS.len()],
@@ -35,40 +37,125 @@ impl ObservedSources {
         result
     }
 
-    fn labels(&self) -> impl Iterator<Item = &'static str> + '_ {
+    fn rows(&self) -> impl Iterator<Item = (usize, &'static str)> + '_ {
         SOURCE_LABELS
             .iter()
             .zip(&self.known)
-            .filter_map(|(&(_, label), &seen)| seen.then_some(label))
+            .enumerate()
+            .filter_map(|(index, (&(_, label), &seen))| seen.then_some((index, label)))
     }
+}
+
+#[derive(Deserialize)]
+struct SourceRecord {
+    time: String,
+    level: SourceLevel,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SourceLevel {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SourceLevel {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Debug => "调试",
+            Self::Info => "信息",
+            Self::Warn => "警告",
+            Self::Error => "错误",
+            Self::Unknown => "未知",
+        }
+    }
+}
+
+fn source_records_path(index: usize) -> Option<String> {
+    let (source, _) = SOURCE_LABELS.get(index)?;
+    if !source
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':'))
+    {
+        return None;
+    }
+    Some(format!(
+        "api/logs?source={}&limit={SOURCE_RECORD_LIMIT}",
+        source.replace(':', "%3A")
+    ))
+}
+
+fn validate_source_records(records: Vec<SourceRecord>) -> Result<Vec<SourceRecord>, Error> {
+    if records.len() > SOURCE_RECORD_LIMIT
+        || records.iter().any(|record| {
+            let time = record.time.as_bytes();
+            !(20..=35).contains(&time.len())
+                || time[10] != b'T'
+                || !time
+                    .iter()
+                    .all(|byte| byte.is_ascii_digit() || b"-T:.+Z".contains(byte))
+        })
+    {
+        return Err(Error::BadResponse);
+    }
+    Ok(records)
 }
 
 fn notice(error: &Error) -> &'static str {
     match error {
         Error::Http(401) => "会话已失效，请重新登录。",
-        Error::Http(403) => "当前会话无日志来源读取权限。",
-        Error::Http(404) => "此实例未提供日志来源清单。",
+        Error::Http(403) => "当前会话无日志读取权限。",
+        Error::Http(404) => "此实例未提供系统日志接口。",
+        Error::Http(503) => "系统日志读取繁忙，请稍后重试。",
         _ => error.notice(),
     }
 }
 
 #[component]
-pub fn LogSourcesView() -> impl IntoView {
+pub fn LogSourcesView(administrator: bool) -> impl IntoView {
     let sources = Action::new_local(|_: &()| async {
         api::get::<Vec<String>>("api/logs/sources")
             .await
             .map(ObservedSources::from_names)
     });
+    let selected = RwSignal::new(None::<usize>);
+    let records = Action::new_local(|index: &usize| {
+        let path = source_records_path(*index);
+        async move {
+            let path = path.ok_or(Error::BadResponse)?;
+            api::get(&path).await.and_then(validate_source_records)
+        }
+    });
+    let busy = Memo::new(move |_| sources.pending().get() || records.pending().get());
+    let open = move |index: usize| {
+        if !administrator || busy.get_untracked() || !sources.value().with_untracked(|result| {
+            matches!(result, Some(Ok(sources)) if sources.known.get(index) == Some(&true))
+        }) {
+            return;
+        }
+        batch(|| {
+            selected.set(Some(index));
+            records.value().set(None);
+            records.dispatch(index);
+        });
+    };
 
     view! {
-        <section class="module-panel log-sources-view" aria-labelledby="log-sources-heading"
-            aria-busy=move || sources.pending().get().to_string()>
+        <section class="module-panel log-sources-view" aria-labelledby="log-sources-heading">
             <div class="overview-heading">
                 <h2 id="log-sources-heading">"日志来源"</h2>
-                <button type="button" class="quiet" disabled=move || sources.pending().get()
+                <button type="button" class="quiet" disabled=move || busy.get()
                     on:click=move |_| {
-                        if !sources.pending().get_untracked() {
-                            sources.dispatch(());
+                        if !busy.get_untracked() {
+                            batch(|| {
+                                selected.set(None);
+                                records.value().set(None);
+                                sources.dispatch(());
+                            });
                         }
                     }>
                     {move || if sources.value().with(Option::is_some) {
@@ -85,30 +172,88 @@ pub fn LogSourcesView() -> impl IntoView {
                 sources.value().with(|result| match result.as_ref() {
                     None => ().into_any(),
                     Some(Err(error)) => status(notice(error)).into_any(),
-                    Some(Ok(sources)) => source_table(sources),
+                    Some(Ok(sources)) => source_table(sources, administrator, busy, open),
                 })
             }}
+            {administrator.then(|| view! {
+                <div id="log-source-records" aria-live="polite">
+                    {move || selected.get().and_then(|index| SOURCE_LABELS.get(index)).map(|&(_, label)| view! {
+                        <h3>{format!("最近记录 · {label}")}</h3>
+                        {move || {
+                            if records.pending().get() {
+                                return status("正在读取所选来源的最近记录…").into_any();
+                            }
+                            records.value().with(|result| match result.as_ref() {
+                                None => ().into_any(),
+                                Some(Err(error)) => status(notice(error)).into_any(),
+                                Some(Ok(records)) if records.is_empty() => status("该来源暂无保留记录。").into_any(),
+                                Some(Ok(records)) => source_record_table(records),
+                            })
+                        }}
+                    })}
+                </div>
+            })}
         </section>
     }
 }
 
-fn source_table(sources: &ObservedSources) -> AnyView {
-    let mut labels = sources.labels().peekable();
-    if labels.peek().is_none() && sources.other == 0 {
+fn source_table(
+    sources: &ObservedSources,
+    administrator: bool,
+    busy: Memo<bool>,
+    open: impl Fn(usize) + Copy + 'static,
+) -> AnyView {
+    let mut observed = sources.rows().peekable();
+    if observed.peek().is_none() && sources.other == 0 {
         return status("暂无已观测的日志来源。").into_any();
     }
-    let rows = labels
-        .map(|label| view! { <tr><th scope="row">{label}</th><td>"1"</td></tr> })
+    let rows = observed
+        .map(|(index, label)| {
+            let button_label = format!("查看最近记录 · {label}");
+            view! {
+                <tr>
+                    <th scope="row">{label}</th><td>"1"</td>
+                    {administrator.then(|| view! {
+                        <td><button type="button" class="quiet" aria-label=button_label
+                            aria-controls="log-source-records" disabled=move || busy.get()
+                            on:click=move |_| open(index)>"查看最近记录"</button></td>
+                    })}
+                </tr>
+            }
+        })
         .collect_view();
     let other = sources.other;
     view! {
         <div class="table-scroll">
             <table aria-label="已观测的日志来源">
-                <thead><tr><th scope="col">"来源"</th><th scope="col">"已观测来源数"</th></tr></thead>
+                <thead><tr><th scope="col">"来源"</th><th scope="col">"已观测来源数"</th>
+                    {administrator.then(|| view! { <th scope="col">"最近记录"</th> })}
+                </tr></thead>
                 <tbody>
                     {rows}
-                    {(other > 0).then(|| view! { <tr><th scope="row">"其他来源"</th><td>{other}</td></tr> })}
+                    {(other > 0).then(|| view! {
+                        <tr><th scope="row">"其他来源"</th><td>{other}</td>
+                            {administrator.then(|| view! { <td>"—"</td> })}
+                        </tr>
+                    })}
                 </tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
+fn source_record_table(records: &[SourceRecord]) -> AnyView {
+    let rows = records.iter().rev().map(|record| {
+        let time = record.time.clone();
+        let datetime = time.clone();
+        view! { <tr><td><time datetime=datetime>{time}</time></td><td>{record.level.label()}</td></tr> }
+    }).collect_view();
+    view! {
+        <div class="table-scroll">
+            <table class="system-log-table" aria-label="所选来源的最近日志记录">
+                <thead><tr><th scope="col">"时间"</th><th scope="col">"级别"</th></tr></thead>
+                <tbody>{rows}</tbody>
             </table>
         </div>
     }
@@ -133,9 +278,43 @@ mod tests {
         .unwrap();
         let display = ObservedSources::from_names(names);
         assert_eq!(
-            display.labels().collect::<Vec<_>>(),
+            display.rows().map(|(_, label)| label).collect::<Vec<_>>(),
             ["身份验证", "计划任务"]
         );
         assert_eq!(display.other, 4);
+    }
+
+    #[test]
+    fn recent_source_request_is_fixed_and_projects_bounded_time_and_level() {
+        let chron = SOURCE_LABELS
+            .iter()
+            .position(|&(id, _)| id == "fg_core::cron")
+            .unwrap();
+        assert_eq!(
+            source_records_path(chron).as_deref(),
+            Some("api/logs?source=fg_core%3A%3Acron&limit=25"),
+        );
+        assert!(source_records_path(SOURCE_LABELS.len()).is_none());
+
+        let fixture = serde_json::json!({
+            "time":"2026-12-01T12:34:56Z", "level":"warn",
+            "source":"untrusted-source", "message":"private fixture", "fields":{"path":"hidden"},
+        });
+        let decode = |values| serde_json::from_value::<Vec<SourceRecord>>(values).unwrap();
+        let records =
+            validate_source_records(decode(serde_json::json!([fixture.clone()]))).unwrap();
+        assert_eq!(records[0].time, "2026-12-01T12:34:56Z");
+        assert_eq!(records[0].level.label(), "警告");
+        assert!(
+            validate_source_records(decode(serde_json::Value::Array(vec![
+                fixture;
+                SOURCE_RECORD_LIMIT
+                    + 1
+            ])))
+            .is_err()
+        );
+        let malformed =
+            decode(serde_json::json!([{"time":"https://example.test/private","level":"warn"}]));
+        assert!(validate_source_records(malformed).is_err());
     }
 }
