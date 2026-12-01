@@ -343,7 +343,7 @@ pub async fn serve(
         let (ready, waiting) = oneshot::channel();
         let (request_shutdown, shutdown) = oneshot::channel();
         let gateway_events = events.clone();
-        let portforward_bans = modules.portforward_bans();
+        let (portforward_bans, web_bans) = modules.guard_bans();
         let gateway = async move {
             fg_gateway::serve_managed(
                 (!demo).then_some(config),
@@ -352,6 +352,7 @@ pub async fn serve(
                 gateway_events,
                 shutdown,
                 portforward_bans,
+                web_bans,
             )
             .await
         };
@@ -922,7 +923,7 @@ fn mount_api_docs_modules(
         )?;
         let module = guard::prepare(store, settings, EventBus::default(), false)?
             .context("prepare guard documentation fixture")?;
-        guard::mount(router, &module, false)
+        guard::mount(router, &module, false, false)
     } else {
         router
     };
@@ -1043,7 +1044,7 @@ impl ManagementService {
         } else {
             router
         };
-        let router = modules.mount(router, ready.portforward_bans_active);
+        let router = modules.mount(router, ready.portforward_bans_active, ready.web_bans_active);
         let (router, update_scheduler) =
             update::mount(router, update_cache, &store, &settings, ready.drain.clone());
         let router = match ready.web_observations {

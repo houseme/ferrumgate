@@ -39,6 +39,7 @@ pub(super) fn mount(
     router: ApiRouter,
     guard: &ManagedGuard,
     portforward_bans_active: bool,
+    web_bans_active: bool,
 ) -> ApiRouter {
     let settings = guard.config();
     let jails = guard.config();
@@ -63,7 +64,9 @@ pub(super) fn mount(
                 Json(json!({
                     "enable": true,
                     "firewall": false,
-                    "trafficEnforcement": portforward_bans_active,
+                    "trafficEnforcement": portforward_bans_active || web_bans_active,
+                    "portForwardEnforcement": portforward_bans_active,
+                    "webEnforcement": web_bans_active,
                     "persistent": configured.settings.persist_bans,
                     "bans": counts.bans,
                     "limit": engine.service().limit(),

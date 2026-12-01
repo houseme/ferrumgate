@@ -2,8 +2,9 @@
 
 use std::{
     io::ErrorKind,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -28,6 +29,31 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const STDERR_LIMIT: u64 = 16 * 1024;
 const MAX_ERROR_CAUSES: usize = 6;
 const STATUS: &str = "/api/guard/status";
+
+fn non_loopback_ipv4() -> Result<Option<Ipv4Addr>> {
+    Ok(if_addrs::get_if_addrs()?.into_iter().find_map(|interface| {
+        let IpAddr::V4(ip) = interface.ip() else {
+            return None;
+        };
+        (!ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()).then_some(ip)
+    }))
+}
+
+fn guard_reader(store: Arc<ConfigStore>) -> Result<String> {
+    AccountManager::open(store.clone(), Some("Fixture-forward-guard$321"))?;
+    let tokens = TokenManager::open(store, ["guard".into()], std::time::Instant::now())?;
+    let (_, read) = tokens.create(
+        TokenInput {
+            name: "guard".into(),
+            scopes: vec!["guard:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
+    Ok(read)
+}
 
 fn safe_startup_error(line: &str) -> String {
     let line = line
@@ -188,7 +214,10 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     store.save(
         "guard",
         &json!({
-            "settings": {"enable": true, "persistBans": true, "enforcePortForwardBans": true}
+            "settings": {
+                "enable": true, "persistBans": true,
+                "enforcePortForwardBans": true, "enforceWebBans": true
+            }
         }),
     )?;
     let guard = fg_guard::ManagedGuard::configured(&store, fg_core::events::EventBus::default())?
@@ -201,6 +230,7 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view["persistent"], true);
     assert_eq!(view["trafficEnforcement"], false);
+    assert_eq!(view["webEnforcement"], false);
     assert_eq!(view["bans"], 1);
     let (status, view) = get(address, "/api/guard/bans", Some(&guard_read)).await?;
     assert_eq!(status, StatusCode::OK);
@@ -211,30 +241,13 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
 
 #[tokio::test]
 async fn opted_in_guard_applies_persisted_bans_to_tcp_and_udp_forwarding() -> Result<()> {
-    let Some(local) = if_addrs::get_if_addrs()?.into_iter().find_map(|interface| {
-        let IpAddr::V4(ip) = interface.ip() else {
-            return None;
-        };
-        (!ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()).then_some(ip)
-    }) else {
+    let Some(local) = non_loopback_ipv4()? else {
         eprintln!("guard forwarding fixture requires a local non-loopback IPv4 address");
         return Ok(());
     };
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;
-    AccountManager::open(store.clone(), Some("Fixture-forward-guard$321"))?;
-    let tokens = TokenManager::open(store.clone(), ["guard".into()], std::time::Instant::now())?;
-    let (_, read) = tokens.create(
-        TokenInput {
-            name: "guard".into(),
-            scopes: vec!["guard:read".into()],
-            disabled: false,
-            expires_at: None,
-            group: None,
-        },
-        time::OffsetDateTime::now_utc(),
-    )?;
-    drop(tokens);
+    let read = guard_reader(store.clone())?;
     let tcp_backend = TcpListener::bind("127.0.0.1:0").await?;
     let udp_backend = UdpSocket::bind(tcp_backend.local_addr()?).await?;
     let reserve = TcpListener::bind((local, 0)).await?;
@@ -306,6 +319,8 @@ async fn opted_in_guard_applies_persisted_bans_to_tcp_and_udp_forwarding() -> Re
     assert_eq!(status, StatusCode::OK);
     assert_eq!(guard["bans"], 1);
     assert_eq!(guard["trafficEnforcement"], true);
+    assert_eq!(guard["portForwardEnforcement"], true);
+    assert_eq!(guard["webEnforcement"], false);
     let tcp_socket = TcpSocket::new_v4()?;
     tcp_socket.bind((local, 0).into())?;
     let mut tcp = timeout(DEADLINE, tcp_socket.connect(edge)).await??;
@@ -325,6 +340,126 @@ async fn opted_in_guard_applies_persisted_bans_to_tcp_and_udp_forwarding() -> Re
     );
     assert!(tcp_upstream.is_err());
     assert!(udp_upstream.is_err());
+    child.kill().await?;
+    Ok(())
+}
+
+async fn business_get(address: SocketAddr, host: &str) -> Result<(StatusCode, bool, Bytes)> {
+    timeout(DEADLINE, async {
+        let client = TcpSocket::new_v4()?;
+        client.bind(SocketAddr::new(address.ip(), 0))?;
+        let io = TokioIo::new(client.connect(address).await?);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(connection);
+        let request = Request::get("/")
+            .header(header::HOST, host)
+            .header(header::CONNECTION, "close")
+            .header("x-forwarded-for", "192.0.2.172")
+            .body(Empty::<Bytes>::new())?;
+        let response = sender.send_request(request).await?;
+        let no_store = response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .is_some_and(|value| value == "no-store");
+        let status = response.status();
+        let body = response.into_body().collect().await?.to_bytes();
+        Ok((status, no_store, body))
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn opted_in_guard_checks_web_tcp_peer_and_preserves_management() -> Result<()> {
+    let Some(local) = non_loopback_ipv4()? else {
+        eprintln!("guard Web fixture requires a local non-loopback IPv4 address");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    let read = guard_reader(store.clone())?;
+    let reservation = TcpListener::bind((local, 0)).await?;
+    let edge = reservation.local_addr()?;
+    let config = |domain: &str| {
+        json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "key": "web", "enable": true, "listenIp": local, "port": edge.port(),
+                "sites": [{
+                    "key": "text", "domains": [domain], "siteType": "text",
+                    "textBody": "Guard fixture website"
+                }]
+            }]
+        })
+    };
+    store.save("webservice", &config("guard-web.test"))?;
+    store.save(
+        "guard",
+        &json!({"settings": {"enable": true, "persistBans": true}}),
+    )?;
+    let guard = fg_guard::ManagedGuard::configured(&store, fg_core::events::EventBus::default())?
+        .context("load guard fixture")?;
+    guard
+        .engine()
+        .service()
+        .ban_manual(&local.to_string(), -1)?;
+    guard.engine().service().flush()?;
+    drop(guard);
+    drop(reservation);
+
+    let (mut child, admin) = start(&store)
+        .await
+        .context("start Web fixture without enforcement")?;
+    let (status, guard) = get(admin, STATUS, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(guard["webEnforcement"], false);
+    assert_eq!(guard["bans"], 1);
+    let (status, _, body) = business_get(edge, "guard-web.test").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"Guard fixture website");
+    child.kill().await?;
+
+    store.save(
+        "guard",
+        &json!({"settings": {"enable": true, "persistBans": true, "enforceWebBans": true}}),
+    )?;
+    let (mut child, admin) = start(&store)
+        .await
+        .context("start Web fixture with enforcement")?;
+    let (status, guard) = get(admin, STATUS, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(guard["trafficEnforcement"], true);
+    assert_eq!(guard["portForwardEnforcement"], false);
+    assert_eq!(guard["webEnforcement"], true);
+    let (status, no_store, _) = business_get(edge, "guard-web.test").await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(no_store);
+    assert_eq!(
+        business_get(edge, "reloaded-web.test").await?.0,
+        StatusCode::NOT_FOUND
+    );
+
+    #[cfg(unix)]
+    {
+        store.save("webservice", &config("reloaded-web.test"))?;
+        let id = child.id().context("Web fixture process ID")?;
+        let signal = Command::new("kill")
+            .args(["-HUP", &id.to_string()])
+            .status()
+            .await?;
+        assert!(signal.success());
+        timeout(DEADLINE, async {
+            loop {
+                let (status, no_store, _) = business_get(edge, "reloaded-web.test").await?;
+                if status != StatusCode::NOT_FOUND {
+                    assert_eq!(status, StatusCode::FORBIDDEN);
+                    assert!(no_store);
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+    }
     child.kill().await?;
     Ok(())
 }

@@ -223,10 +223,7 @@ pub(crate) struct Proxy {
     authenticator: Arc<Authenticator>,
     clients: UpstreamClients,
     response_header_timeout: Duration,
-    /// WP-26: the process-wide ban table and the subscription-list
-    /// registry the decision chain queries. Empty by default
-    /// (the TOML path has no ban table yet); `with_access_state` wires
-    /// the real ones for directory-mode sites.
+    /// The process-wide table is attached only for opted-in directory Web service.
     ban_table: Option<Arc<fg_net::banlist::BanTable>>,
     list_registry: Arc<fg_net::ip_list::Registry>,
 }
@@ -274,16 +271,11 @@ impl Proxy {
         self
     }
 
-    /// Attaches the process-wide access state (WP-26): the ban table
-    /// and the subscription-list registry the decision chain queries.
-    #[allow(dead_code)]
-    pub(crate) fn with_access_state(
+    pub(crate) fn with_ban_table(
         mut self,
         ban_table: Option<Arc<fg_net::banlist::BanTable>>,
-        list_registry: Arc<fg_net::ip_list::Registry>,
     ) -> Self {
         self.ban_table = ban_table;
-        self.list_registry = list_registry;
         self
     }
 
@@ -494,6 +486,20 @@ impl Proxy {
                     active: route.observation.as_ref().map(ActiveSite::new),
                 });
             }
+            // This listener uses the socket peer. Forwarded identity headers
+            // are application input and do not change the guard decision.
+            if self
+                .ban_table
+                .as_ref()
+                .is_some_and(|table| table.is_banned(peer.ip(), table.now()))
+            {
+                let mut response = reply(StatusCode::FORBIDDEN);
+                response.headers_mut().insert(
+                    hyper::header::CACHE_CONTROL,
+                    HeaderValue::from_static("no-store"),
+                );
+                return response;
+            }
             if matches!(route.action, RouteAction::Close) {
                 // The response type carries the recorded status internally.
                 // Only an explicit marker requests a disconnect. Configured
@@ -555,21 +561,17 @@ impl Proxy {
             let mut visitor = matches!(route.action, RouteAction::Panel(_)).then(Visitor::default);
             let mut authed = false;
             // WP-26: the access decision chain runs before authentication
-            // (§3.3 order): bans, deny lists, IP lists (path rules
+            // (§3.3 order): deny lists, IP lists (path rules
             // override), knock, country. Rejections answer per the deny
             // mode; sites without compiled access inputs skip the chain.
             if let Some(decision) = &options.access {
-                let banned = self
-                    .ban_table
-                    .as_ref()
-                    .is_some_and(|table| table.is_banned(peer.ip(), std::time::SystemTime::now()));
                 let registry = self.list_registry.clone();
                 let contains = move |key: &str, ip: std::net::IpAddr| {
                     registry.get(key).is_some_and(|set| set.contains(ip))
                 };
                 if let Err(reason) = crate::web::access::decide(
                     peer.ip(),
-                    banned,
+                    false, // The shared ban table was checked at site entry.
                     decision,
                     &options.path_rules,
                     target.path(),
