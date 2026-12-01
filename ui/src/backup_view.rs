@@ -131,6 +131,40 @@ struct BackupList {
     local_download_available: bool,
 }
 
+#[derive(Default)]
+struct ArchiveInventory {
+    snapshot: Option<BackupList>,
+    error: Option<Error>,
+}
+
+impl ArchiveInventory {
+    fn apply(&mut self, result: Result<BackupList, Error>, requested: usize) -> usize {
+        match result {
+            Ok(mut list) => {
+                list.backups.retain(|entry| safe_archive_name(&entry.name));
+                let page = paginate(&list.backups, requested, DEFAULT_PAGE_SIZE).number;
+                self.snapshot = Some(list);
+                self.error = None;
+                page
+            }
+            Err(error) => {
+                if !matches!(
+                    error,
+                    Error::Connection | Error::Http(408 | 409 | 429 | 500..=599)
+                ) {
+                    self.snapshot = None;
+                }
+                self.error = Some(error);
+                if self.snapshot.is_some() {
+                    requested
+                } else {
+                    1
+                }
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupEntry {
@@ -415,12 +449,19 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             Some((status.enabled, status.schedule.clone()))
         })
     });
-    let archives = Action::new_local(|_: &()| async {
-        let mut list = api::get::<BackupList>("api/backup/list").await?;
-        list.backups.retain(|entry| safe_archive_name(&entry.name));
-        Ok::<_, Error>(list)
-    });
     let page = RwSignal::new(1_usize);
+    let inventory = RwSignal::new(ArchiveInventory::default());
+    let archives = Action::new_local(move |_: &()| async move {
+        let result = api::get::<BackupList>("api/backup/list").await;
+        let Some(requested) = page.try_get_untracked() else {
+            return;
+        };
+        batch(|| {
+            if let Some(next_page) = inventory.try_update(|list| list.apply(result, requested)) {
+                let _ = page.try_set(next_page);
+            }
+        });
+    });
     let selection = RwSignal::new(None);
     let preflight_running = RwSignal::new(false);
     let verification = VerificationState {
@@ -438,7 +479,6 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                     disabled=move || status.pending().get() || archives.pending().get()
                     on:click=move |_| {
                         if !status.pending().get_untracked() && !archives.pending().get_untracked() {
-                            page.set(1);
                             selection.set(None);
                             verification.archive.set(None);
                             status.dispatch(());
@@ -459,18 +499,34 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             <section class="module-panel configuration-panel" aria-labelledby="backup-archive-heading"
                 aria-busy=move || if archives.pending().get() { "true" } else { "false" }>
                 <h2 id="backup-archive-heading">"本地归档"</h2>
-                {move || archives.value().with(|value| match value.as_ref() {
-                    None => view! { <p class="list-empty" role="status">"正在读取归档…"</p> }.into_any(),
-                    Some(Err(error)) => view! {
-                        <p class="list-empty" role="status">{read_notice(error)}</p>
-                    }.into_any(),
-                    Some(Ok(list)) if list.backups.is_empty() => view! {
-                        <p class="list-empty" role="status">"暂无本地归档。"</p>
-                    }.into_any(),
-                    Some(Ok(list)) => archive_table(
-                        list, page, administrator, selection, preflight_running, archives.pending(),
-                        verification,
-                    ).into_any(),
+                {move || inventory.with(|inventory| {
+                    let pending = archives.pending().get();
+                    let fresh = !pending && inventory.error.is_none();
+                    let stale = inventory.snapshot.is_some() && !fresh;
+                    let message = if pending || (inventory.snapshot.is_none() && inventory.error.is_none()) {
+                        Some("正在读取归档…")
+                    } else {
+                        inventory.error.as_ref().map(read_notice)
+                    };
+                    let content = inventory.snapshot.as_ref().map(|list| {
+                        if list.backups.is_empty() {
+                            let text = if stale { "上次读取时暂无本地归档。" } else { "暂无本地归档。" };
+                            view! { <p class="list-empty" role="status">{text}</p> }.into_any()
+                        } else {
+                            archive_table(
+                                list, page, administrator && fresh, selection, preflight_running,
+                                archives.pending(), verification,
+                            ).into_any()
+                        }
+                    });
+                    view! {
+                        {message.map(|message| view! {
+                            <p class="list-empty" role="status">
+                                {message}{stale.then_some("当前显示上次成功读取的清单。")}
+                            </p>
+                        })}
+                        {content}
+                    }
                 })}
             </section>
             {move || selection.with(|selection| selection.as_ref().map(preflight_panel))}
@@ -1202,6 +1258,42 @@ mod tests {
         assert!(list.backups[0].local_download_href(None).is_none());
         assert!(list.backups[1].local_download_href(Some(base)).is_none());
         assert!(list.backups[2].local_download_href(Some(base)).is_none());
+    }
+
+    #[test]
+    fn archive_inventory_keeps_order_and_page_only_for_success_or_transient_errors() {
+        let list = |length| BackupList {
+            backups: (0..length)
+                .rev()
+                .map(|index| BackupEntry {
+                    name: format!("archive-{index:03}.zip"),
+                    size: 32,
+                    created_at: "2026-12-01T00:00:00Z".into(),
+                    encrypted: false,
+                    target: Some(BackupTarget::Local),
+                })
+                .collect(),
+            local_download_available: true,
+        };
+        let mut inventory = ArchiveInventory::default();
+        assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE * 2)), 2), 2);
+        assert_eq!(inventory.apply(Err(Error::Http(503)), 2), 2);
+        assert!(matches!(inventory.error, Some(Error::Http(503))));
+        let saved = &inventory.snapshot.as_ref().unwrap().backups;
+        assert_eq!(saved.first().unwrap().name, "archive-099.zip");
+        assert_eq!(saved.last().unwrap().name, "archive-000.zip");
+        assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE)), 2), 1);
+        assert!(inventory.error.is_none());
+        for error in [
+            Error::Http(401),
+            Error::Http(403),
+            Error::Http(404),
+            Error::BadResponse,
+        ] {
+            assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE * 2)), 2), 2);
+            assert_eq!(inventory.apply(Err(error), 2), 1);
+            assert!(inventory.snapshot.is_none());
+        }
     }
 
     #[test]
