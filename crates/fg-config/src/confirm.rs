@@ -469,7 +469,9 @@ impl ConfigStore {
             return Ok(None);
         };
         let mut status: PendingStatus = serde_json::from_slice(&generation.bytes)?;
-        if !status.is_applying(now) {
+        if !status.is_applying(now)
+            || (status.guarded_settings.is_some() && !status.is_standalone_guarded())
+        {
             return Ok(None);
         }
         if status.guarded_settings.is_some() {
@@ -851,7 +853,7 @@ impl ConfigStore {
         let mut status: PendingStatus = decode_status(&mut file)?;
         let awaiting_restart = status.guarded_restart_id().is_some();
         if awaiting_restart
-            || (status.guarded_settings.is_some() && status.is_applying(SystemTime::now()))
+            || (status.is_standalone_guarded() && status.is_applying(SystemTime::now()))
         {
             let matches = self.guarded_candidate_matches(file)?;
             if awaiting_restart && !matches {
@@ -1339,6 +1341,48 @@ mod tests {
                 .pending_confirmation_offer(pending.deadline)?
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_guarded_archive_does_not_advertise_confirmation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let dir = directory.path();
+        let store = ConfigStore::open(dir)?;
+        let candidate = "{\"disabledModules\":[\"ddns\"]}\n";
+        store.write_raw(SETTINGS, candidate.as_bytes())?;
+        let now = SystemTime::now();
+        let pending = new_pending(
+            BTreeMap::from([(SETTINGS.to_owned(), None), ("webservice".to_owned(), None)]),
+            DEFAULT_TIMEOUT,
+            now - Duration::from_secs(2),
+            false,
+            None,
+        )?;
+        let mut stored = StoredConfirm {
+            pending,
+            guarded_settings: Some(candidate.to_owned()),
+        };
+
+        for allowed in [false, true] {
+            if allowed {
+                stored.guarded_settings = None;
+            }
+            {
+                let _transaction = lock_state(dir, true)?;
+                write_state_locked(dir, &stored)?;
+            }
+            let before = fs::read(dir.join(STATE_FILE))?;
+            let status = store.confirmation_status()?.context("lifecycle status")?;
+            assert!(status.is_applying(now));
+            assert_eq!(status.can_offer_confirmation(now), allowed);
+            assert_eq!(store.pending_confirmation_offer(now)?.is_some(), allowed);
+            assert_eq!(fs::read(dir.join(STATE_FILE))?, before);
+            assert_eq!(
+                store.load_raw(SETTINGS)?.as_deref(),
+                Some(candidate.as_bytes())
+            );
+        }
         Ok(())
     }
 
