@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::Path,
@@ -35,6 +35,7 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW);
 const MAX_DOWNLOADS: usize = 2;
+const ARCHIVE_READ_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone)]
 pub(crate) struct LocalDownloads {
@@ -69,8 +70,8 @@ impl LocalDownloads {
         let config_dir = self.config_dir.clone();
         let name = name.to_owned();
         let (file, size, permit) = tokio::task::spawn_blocking(move || {
-            let (file, size) = open_archive(&config_dir, &name)?;
-            Ok::<_, ManagerError>((file, size, permit))
+            let (file, metadata) = open_archive(&config_dir, &name)?;
+            Ok::<_, ManagerError>((file, metadata.len(), permit))
         })
         .await
         .map_err(|_| ManagerError::Io("backup download failed".into()))??;
@@ -101,11 +102,10 @@ impl LocalDownloads {
             if cancel.is_cancelled() {
                 return Err(verification_canceled());
             }
-            let (mut file, size) = open_archive(&config_dir, &name)?;
-            let before = file.metadata().map_err(io_error)?;
+            let (mut file, before) = open_archive(&config_dir, &name)?;
             let mut hash = Sha256::new();
-            let mut buffer = [0; 64 * 1024];
-            let mut remaining = size;
+            let mut buffer = [0; ARCHIVE_READ_CHUNK];
+            let mut remaining = before.len();
             while remaining != 0 {
                 if cancel.is_cancelled() {
                     return Err(verification_canceled());
@@ -121,12 +121,7 @@ impl LocalDownloads {
                 hash.update(&buffer[..len]);
                 remaining -= len as u64;
             }
-            let after = file.metadata().map_err(io_error)?;
-            if before.len() != size
-                || after.len() != size
-                || (before.mtime(), before.mtime_nsec()) != (after.mtime(), after.mtime_nsec())
-                || (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec())
-            {
+            if !archive_metadata_matches(&file, &before)? {
                 return Err(verification_changed());
             }
             if cancel.is_cancelled() {
@@ -214,16 +209,8 @@ impl LocalDownloads {
         if parse_backup_timestamp(name).is_none() {
             return Err(ManagerError::BadRequest("invalid backup filename".into()));
         }
-        let (file, size) = open_archive(&self.config_dir, name)?;
-        let limit = limits::MAX_UPLOAD_BYTES;
-        if size > limit as u64 {
-            return Err(RestoreError::PayloadTooLarge { max: limit }.into());
-        }
-        let mut data = Vec::with_capacity(size as usize);
-        file.take(limit as u64 + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| ManagerError::Io("backup preflight failed".into()))?;
-        ensure_preflight_running(cancel)?;
+        let (mut file, before) = open_archive(&self.config_dir, name)?;
+        let data = read_preflight_snapshot(&mut file, &before, cancel)?;
         let zip = restore::preflight_zip(data.into(), password)?;
         self.compare_restore_archive(&zip, cancel)
     }
@@ -361,6 +348,41 @@ fn ensure_preflight_running(cancel: &CancellationToken) -> Result<(), ManagerErr
     Ok(())
 }
 
+fn read_preflight_snapshot(
+    file: &mut File,
+    before: &Metadata,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, ManagerError> {
+    ensure_preflight_running(cancel)?;
+    let limit = limits::MAX_UPLOAD_BYTES;
+    if before.len() > limit as u64 {
+        return Err(RestoreError::PayloadTooLarge { max: limit }.into());
+    }
+    let mut data = vec![0; before.len() as usize];
+    for chunk in data.chunks_mut(ARCHIVE_READ_CHUNK) {
+        ensure_preflight_running(cancel)?;
+        file.read_exact(chunk).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                preflight_changed()
+            } else {
+                io_error(error)
+            }
+        })?;
+    }
+    ensure_preflight_running(cancel)?;
+    if !archive_metadata_matches(file, before)? {
+        return Err(preflight_changed());
+    }
+    Ok(data)
+}
+
+fn archive_metadata_matches(file: &File, before: &Metadata) -> Result<bool, ManagerError> {
+    let after = file.metadata().map_err(io_error)?;
+    Ok(before.len() == after.len()
+        && (before.mtime(), before.mtime_nsec()) == (after.mtime(), after.mtime_nsec())
+        && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec()))
+}
+
 fn compare_current(
     directory: &File,
     owner: u32,
@@ -419,7 +441,7 @@ fn open_local_directory(config_dir: &File, owner: u32) -> Result<Option<File>, M
     Ok(Some(directory))
 }
 
-fn open_archive(config_dir: &File, name: &str) -> Result<(File, u64), ManagerError> {
+fn open_archive(config_dir: &File, name: &str) -> Result<(File, Metadata), ManagerError> {
     let owner = config_dir.metadata().map_err(io_error)?.uid();
     let directory = open_local_directory(config_dir, owner)?
         .ok_or_else(|| ManagerError::NotFound("backup not found".into()))?;
@@ -440,7 +462,7 @@ fn open_archive(config_dir: &File, name: &str) -> Result<(File, u64), ManagerErr
             "backup exceeds download size limit".into(),
         ));
     }
-    Ok((file, meta.len()))
+    Ok((file, meta))
 }
 
 fn open_error(error: Errno) -> ManagerError {
@@ -463,6 +485,10 @@ fn verification_canceled() -> ManagerError {
 
 fn verification_changed() -> ManagerError {
     ManagerError::Conflict("backup archive changed during verification".into())
+}
+
+fn preflight_changed() -> ManagerError {
+    ManagerError::Conflict("backup archive changed during preflight".into())
 }
 
 fn export_invalid() -> ManagerError {
@@ -664,6 +690,41 @@ mod tests {
         assert_eq!(retention.len(), 1);
         assert_eq!(retention[0].0.name, NAME);
         assert_eq!(retention[0].1, Some(6));
+        Ok(())
+    }
+
+    #[test]
+    fn preflight_snapshot_rejects_in_place_changes_and_cancellation() -> anyhow::Result<()> {
+        let config = tempfile::tempdir()?;
+        let directory = config.path().join(limits::LOCAL_BACKUP_DIR);
+        DirBuilder::new().mode(0o700).create(&directory)?;
+        let archive = directory.join(NAME);
+        write_private(&archive, b"before")?;
+        let downloads = LocalDownloads::open(config.path())?;
+        let cancel = CancellationToken::new();
+
+        let (mut file, before) = open_archive(&downloads.config_dir, NAME)?;
+        let mut writer = OpenOptions::new().write(true).open(&archive)?;
+        writer.write_all(b"edited")?;
+        writer.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(900))?;
+        assert!(matches!(
+            read_preflight_snapshot(&mut file, &before, &cancel),
+            Err(ManagerError::Conflict(reason)) if reason == "backup archive changed during preflight"
+        ));
+
+        let (mut file, before) = open_archive(&downloads.config_dir, NAME)?;
+        writer.set_len(3)?;
+        assert!(matches!(
+            read_preflight_snapshot(&mut file, &before, &cancel),
+            Err(ManagerError::Conflict(reason)) if reason == "backup archive changed during preflight"
+        ));
+
+        let (mut file, before) = open_archive(&downloads.config_dir, NAME)?;
+        cancel.cancel();
+        assert!(matches!(
+            read_preflight_snapshot(&mut file, &before, &cancel),
+            Err(ManagerError::Conflict(reason)) if reason == "backup preflight was canceled"
+        ));
         Ok(())
     }
 
