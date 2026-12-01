@@ -345,10 +345,17 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
     let appearance = RwSignal::new(Load::<PanelAppearance>::Pending);
     let selected = RwSignal::new(None::<(String, String)>);
     let query = RwSignal::new(String::new());
+    let enabled_filter = RwSignal::new(None::<bool>);
     let page_number = RwSignal::new(1_usize);
     let confirmation = RwSignal::new(None::<PanelAction>);
     let editing = RwSignal::new(false);
     let notice = RwSignal::new(None::<String>);
+    let reset_filtered_selection = move || {
+        page_number.set(1);
+        selected.set(None);
+        confirmation.set(None);
+        editing.set(false);
+    };
     let run_action = move |action: PanelAction, path: String| {
         batch(|| {
             confirmation.set(None);
@@ -389,7 +396,9 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                     on:click=move |_| {
                         if !busy.get_untracked() {
                             batch(|| {
-                                requested.set(true);
+                                if !requested.get_untracked() {
+                                    requested.set(true);
+                                }
                                 selected.set(None);
                                 confirmation.set(None);
                                 editing.set(false);
@@ -405,12 +414,29 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                         on:input=move |event| {
                             batch(|| {
                                 query.set(event_target_value(&event));
-                                page_number.set(1);
-                                selected.set(None);
-                                confirmation.set(None);
-                                editing.set(false);
+                                reset_filtered_selection();
                             });
                         }/>
+                    <label for="panel-status-filter">"面板状态"</label>
+                    <select id="panel-status-filter" prop:value=move || match enabled_filter.get() {
+                        None => "all",
+                        Some(true) => "enabled",
+                        Some(false) => "disabled",
+                    } on:change=move |event| {
+                        let enabled = match event_target_value(&event).as_str() {
+                            "enabled" => Some(true),
+                            "disabled" => Some(false),
+                            _ => None,
+                        };
+                        batch(|| {
+                            enabled_filter.set(enabled);
+                            reset_filtered_selection();
+                        });
+                    }>
+                        <option value="all">"全部状态"</option>
+                        <option value="enabled">"已启用"</option>
+                        <option value="disabled">"已停用"</option>
+                    </select>
                 })}
             </div>
             {move || requested.get().then(|| panels.with(|result| {
@@ -420,7 +446,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                     Load::Ready(rows) if rows.is_empty() => return status("暂无导航面板。").into_any(),
                     Load::Ready(rows) => rows,
                 };
-                let filtered = filter_panels(rows, &query.get());
+                let filtered = filter_panels(rows, &query.get(), enabled_filter.get());
                 let page = paginate(&filtered, page_number.get(), DEFAULT_PAGE_SIZE);
                 if page.rows.is_empty() {
                     return status("没有匹配的导航面板。").into_any();
@@ -759,13 +785,21 @@ fn panel_appearance_editor(
     .into_any()
 }
 
-fn filter_panels<'a>(rows: &'a [PanelSummary], query: &str) -> Vec<&'a PanelSummary> {
-    filter_sorted(
+fn filter_panels<'a>(
+    rows: &'a [PanelSummary],
+    query: &str,
+    enabled: Option<bool>,
+) -> Vec<&'a PanelSummary> {
+    let mut matched = filter_sorted(
         &rows[..rows.len().min(MAX_PANELS)],
         query,
         |panel| [label(&panel.name, &panel.key), &panel.group],
         |_, _| std::cmp::Ordering::Equal,
-    )
+    );
+    if let Some(enabled) = enabled {
+        matched.retain(|panel| panel.enable == enabled);
+    }
+    matched
 }
 
 fn filter_listeners<'a>(rows: &'a [Listener], query: &str) -> Vec<&'a Listener> {
@@ -1007,28 +1041,43 @@ mod tests {
     #[test]
     fn panel_filter_matches_visible_fields_in_saved_order_within_the_limit() {
         let mut rows: Vec<_> = [
-            ("private-key", "Zulu", "ÉTAGE"),
-            ("alpha-id", "Alpha", "Étage"),
-            ("unnamed-id", "", ""),
+            ("private-key", "Zulu", "ÉTAGE", false),
+            ("alpha-id", "Alpha", "Étage", true),
+            ("unnamed-id", "", "", false),
         ]
         .into_iter()
-        .map(|(key, name, group)| PanelSummary {
+        .map(|(key, name, group, enable)| PanelSummary {
             key: key.into(),
             name: name.into(),
             group: group.into(),
-            enable: false,
+            enable,
         })
         .collect();
         assert_eq!(
-            filter_panels(&rows, "  étage ")
+            filter_panels(&rows, "  étage ", None)
                 .iter()
                 .map(|panel| panel.name.as_str())
                 .collect::<Vec<_>>(),
             ["Zulu", "Alpha"],
         );
-        assert_eq!(filter_panels(&rows, "lPh")[0].key, "alpha-id");
-        assert_eq!(filter_panels(&rows, "UNNAMED")[0].key, "unnamed-id");
-        assert!(filter_panels(&rows, "private-key").is_empty());
+        assert_eq!(filter_panels(&rows, "lPh", None)[0].key, "alpha-id");
+        assert_eq!(filter_panels(&rows, "UNNAMED", None)[0].key, "unnamed-id");
+        assert!(filter_panels(&rows, "private-key", None).is_empty());
+        assert_eq!(
+            filter_panels(&rows, "  étage ", Some(true))
+                .iter()
+                .map(|panel| panel.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Alpha"],
+        );
+        assert_eq!(
+            filter_panels(&rows, "", Some(false))
+                .iter()
+                .map(|panel| panel.key.as_str())
+                .collect::<Vec<_>>(),
+            ["private-key", "unnamed-id"],
+        );
+        assert!(filter_panels(&rows, "Alpha", Some(false)).is_empty());
 
         rows.resize_with(MAX_PANELS, || PanelSummary {
             key: String::new(),
@@ -1042,8 +1091,8 @@ mod tests {
             group: String::new(),
             enable: false,
         });
-        assert_eq!(filter_panels(&rows, "").len(), MAX_PANELS);
-        assert!(filter_panels(&rows, "outside-limit").is_empty());
+        assert_eq!(filter_panels(&rows, "", None).len(), MAX_PANELS);
+        assert!(filter_panels(&rows, "outside-limit", Some(false)).is_empty());
     }
 
     #[test]
