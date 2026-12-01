@@ -93,23 +93,21 @@ mod tests {
 
     #[test]
     fn writes_are_refused_except_session_preferences() {
-        enable();
         for (method, path) in [
             (&Method::PUT, "/api/account/ui-language"),
             (&Method::POST, "/api/account/password-check"),
             (&Method::POST, "/api/system/onboarding/dismiss"),
             (&Method::POST, "/api/logout"),
         ] {
-            assert!(!blocked(method, path), "{method} {path}");
+            assert!(!blocked_with(true, method, path), "{method} {path}");
         }
-        assert!(blocked(&Method::POST, "/api/ddns/rules"));
-        assert!(blocked(&Method::PUT, "/api/system/settings"));
-        assert!(blocked(&Method::DELETE, "/api/account/users/x"));
+        assert!(blocked_with(true, &Method::POST, "/api/ddns/rules"));
+        assert!(blocked_with(true, &Method::PUT, "/api/system/settings"));
+        assert!(blocked_with(true, &Method::DELETE, "/api/account/users/x"));
     }
 
     #[test]
     fn sensitive_reads_are_refused_while_ordinary_reads_pass() {
-        enable();
         for path in [
             "/api/system/backup",
             "/api/system/diagnostics",
@@ -121,7 +119,7 @@ mod tests {
             "/api/webterminal/ws",
             "/api/docker/containers",
         ] {
-            assert!(blocked(&Method::GET, path), "{path}");
+            assert!(blocked_with(true, &Method::GET, path), "{path}");
         }
         for path in [
             "/api/ddns/rules",
@@ -129,7 +127,7 @@ mod tests {
             "/api/system/update/state",
             "/api/logs",
         ] {
-            assert!(!blocked(&Method::GET, path), "{path}");
+            assert!(!blocked_with(true, &Method::GET, path), "{path}");
         }
     }
 
