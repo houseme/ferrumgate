@@ -950,7 +950,13 @@ fn mount_api_docs_modules(
         )?;
         let module = guard::prepare(store, settings, EventBus::default(), false)?
             .context("prepare guard documentation fixture")?;
-        guard::mount(router, &module, false, false)
+        guard::mount(
+            router,
+            &module,
+            false,
+            false,
+            &settings.snapshot().trusted_proxies,
+        )
     } else {
         router
     };
@@ -1071,7 +1077,12 @@ impl ManagementService {
         } else {
             router
         };
-        let router = modules.mount(router, ready.portforward_bans_active, ready.web_bans_active);
+        let router = modules.mount(
+            router,
+            ready.portforward_bans_active,
+            ready.web_bans_active,
+            &started.trusted_proxies,
+        );
         let (router, update_scheduler) =
             update::mount(router, update_cache, &store, &settings, ready.drain.clone());
         let router = match ready.web_observations {
