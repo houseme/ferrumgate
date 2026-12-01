@@ -16,7 +16,7 @@ const MOUNTS_PATH: &str = "api/storage/mounts";
 const SAVED_MOUNTS_PATH: &str = "api/storage/mounts/saved";
 const MAX_ROOT_ENTRIES: usize = 10_000;
 const MAX_ENTRY_PATH_BYTES: usize = 4096;
-const MAX_DIRECTORY_SEARCH_CHARS: usize = 128;
+const MAX_SEARCH_CHARS: usize = 128;
 const MAX_BASENAME_BYTES: usize = 255;
 
 #[derive(Deserialize)]
@@ -788,6 +788,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1_usize);
     let saved_page = RwSignal::new(1_usize);
+    let saved_query = RwSignal::new(String::new());
     let only_unloaded = RwSignal::new(false);
     mounts.dispatch(());
 
@@ -864,6 +865,14 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                     matches!(value.as_ref(), Some(Ok(list)) if !list.mounts.is_empty())
                 })>
                     <div class="list-toolbar">
+                        <label for="saved-mounts-filter">"筛选名称或分组"</label>
+                        <input id="saved-mounts-filter" type="search" maxlength=MAX_SEARCH_CHARS
+                            prop:value=move || saved_query.get()
+                            on:input=move |event| {
+                                let value = event_target_value(&event).chars().take(MAX_SEARCH_CHARS).collect();
+                                saved_page.set(1);
+                                saved_query.set(value);
+                            }/>
                         <label>
                             <input type="checkbox" prop:checked=move || only_unloaded.get()
                                 on:change=move |_| {
@@ -886,8 +895,10 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                         Some(Ok(list)) if list.mounts.is_empty() => view! {
                             <p class="list-empty" role="status">"暂无已保存的本地挂载。"</p>
                         }.into_any(),
-                        Some(Ok(list)) => saved_mount_table(&list.mounts, only_unloaded.get(),
-                            saved_page, selected, comparison, pending),
+                        Some(Ok(list)) => saved_query.with(|query| {
+                            saved_mount_table(&list.mounts, query, only_unloaded.get(),
+                                saved_page, selected, comparison, pending)
+                        }),
                     })
                 }}
             </section>
@@ -969,25 +980,40 @@ fn mount_table(
     .into_any()
 }
 
-fn saved_mount_rows(mounts: &[SavedMountRow], only_unloaded: bool) -> Vec<&SavedMountRow> {
-    mounts
-        .iter()
-        .filter(|mount| !only_unloaded || !mount.active_local)
-        .collect()
+fn saved_mount_rows<'a>(
+    mounts: &'a [SavedMountRow],
+    query: &str,
+    only_unloaded: bool,
+) -> Vec<&'a SavedMountRow> {
+    let mut matched = filter_sorted(
+        mounts,
+        query,
+        |mount| [mount.name.as_str(), group_label(&mount.group)],
+        |_, _| Ordering::Equal,
+    );
+    if only_unloaded {
+        matched.retain(|mount| !mount.active_local);
+    }
+    matched
 }
 
 fn saved_mount_table(
     mounts: &[SavedMountRow],
+    query: &str,
     only_unloaded: bool,
     page: RwSignal<usize>,
     selected: RwSignal<Option<Selection>>,
     comparison: RwSignal<ComparisonLoad>,
     pending: Memo<bool>,
 ) -> AnyView {
-    let entries = saved_mount_rows(mounts, only_unloaded);
+    let entries = saved_mount_rows(mounts, query, only_unloaded);
     if entries.is_empty() {
-        return view! { <p class="list-empty" role="status">"没有尚未加载的本地挂载。"</p> }
-            .into_any();
+        let notice = if only_unloaded && query.trim().is_empty() {
+            "没有尚未加载的本地挂载。"
+        } else {
+            "没有匹配的已保存挂载。"
+        };
+        return view! { <p class="list-empty" role="status">{notice}</p> }.into_any();
     }
     let window = paginate(&entries, page.get(), DEFAULT_PAGE_SIZE);
     let rows = window
@@ -1467,10 +1493,10 @@ fn directory_list_view(entries: &[MountRootListEntry], source: DirectoryView<'_>
     view! {
         <div class="list-toolbar">
             <label for=input_id>{filter_label}</label>
-            <input id=input_id type="search" maxlength=MAX_DIRECTORY_SEARCH_CHARS
+            <input id=input_id type="search" maxlength=MAX_SEARCH_CHARS
                 prop:value=move || directory.query.get()
                 on:input=move |event| {
-                    let value = event_target_value(&event).chars().take(MAX_DIRECTORY_SEARCH_CHARS).collect();
+                    let value = event_target_value(&event).chars().take(MAX_SEARCH_CHARS).collect();
                     directory.page.set(1);
                     directory.query.set(value);
                 }/>
@@ -3020,19 +3046,19 @@ mod tests {
     #[test]
     fn saved_mount_list_filters_by_loaded_status_and_keeps_saved_order() {
         let list: SavedMountList = serde_json::from_str(r#"{"mounts":[
-            {"key":"Loaded","name":"Disabled","group":"","enable":false,"readOnly":true,"activeLocal":true},
+            {"key":"Loaded","name":"Disabled","group":"ARCHIVES","enable":false,"readOnly":true,"activeLocal":true},
             {"key":"Draft","name":"With note","group":"Archives","enable":true,"readOnly":false,"activeLocal":false,
-                "path":"/private/source","password":"fixture"},
-            {"key":"other","name":"Draft","group":"","enable":false,"readOnly":false,"activeLocal":false}
+                "path":"/private/source","password":"fixture","remark":"private note"},
+            {"key":"other","name":"Draft","group":"   ","enable":false,"readOnly":false,"activeLocal":false}
         ]}"#).unwrap();
-        let all = saved_mount_rows(&list.mounts, false);
+        let all = saved_mount_rows(&list.mounts, "", false);
         assert_eq!(
             all.iter()
                 .map(|mount| mount.key.as_str())
                 .collect::<Vec<_>>(),
             ["Loaded", "Draft", "other"]
         );
-        let drafts = saved_mount_rows(&list.mounts, true);
+        let drafts = saved_mount_rows(&list.mounts, "", true);
         assert_eq!(
             drafts
                 .iter()
@@ -3046,6 +3072,19 @@ mod tests {
         );
         assert!(drafts[0].enable);
         assert!(!drafts[1].enable);
+        let keys = |query, only_unloaded| {
+            saved_mount_rows(&list.mounts, query, only_unloaded)
+                .into_iter()
+                .map(|mount| mount.key.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(" archIVES ", false), ["Loaded", "Draft"]);
+        assert_eq!(keys("archives", true), ["Draft"]);
+        assert_eq!(keys("with NOTE", true), ["Draft"]);
+        assert_eq!(keys("未分组", false), ["other"]);
+        for query in ["private", "fixture", "private note", "other"] {
+            assert!(keys(query, false).is_empty(), "{query}");
+        }
     }
 
     #[test]
@@ -3053,14 +3092,14 @@ mod tests {
         let mounts = (0..=DEFAULT_PAGE_SIZE)
             .map(|index| SavedMountRow {
                 key: format!("draft-{index}"),
-                name: String::new(),
+                name: format!("Archive {index}"),
                 group: String::new(),
                 enable: false,
                 read_only: true,
                 active_local: false,
             })
             .collect::<Vec<_>>();
-        let drafts = saved_mount_rows(&mounts, true);
+        let drafts = saved_mount_rows(&mounts, "archive", true);
         assert_eq!(
             paginate(&drafts, 1, DEFAULT_PAGE_SIZE).rows.len(),
             DEFAULT_PAGE_SIZE
