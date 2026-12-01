@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, fmt::Write as _};
 
 use leptos::prelude::*;
 use serde::{Deserialize, Deserializer};
@@ -10,6 +10,7 @@ use crate::{
 
 const AUDIT_LIMIT: usize = 50;
 const AUDIT_PAGE_SIZE: usize = 15;
+const MAX_SERVER_KEYWORD_CHARS: usize = 128;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -81,10 +82,14 @@ struct AuditFilters {
     category: Option<Category>,
     from: String,
     to: String,
+    keyword: String,
 }
 
 impl AuditFilters {
-    fn path(&self) -> String {
+    fn path(&self) -> Result<String, &'static str> {
+        if let Some(message) = self.validation_notice() {
+            return Err(message);
+        }
         let mut path = format!("api/audit?limit={AUDIT_LIMIT}");
         if let Some(category) = self.category.and_then(Category::query_value) {
             path.push_str("&category=");
@@ -100,16 +105,41 @@ impl AuditFilters {
             path.push_str(&self.to);
             path.push_str("T23:59:59.999999999Z");
         }
-        path
+        let keyword = self.keyword.trim();
+        if !keyword.is_empty() {
+            path.push_str("&q=");
+            append_query_value(&mut path, keyword);
+        }
+        Ok(path)
     }
 
-    fn date_notice(&self) -> Option<&'static str> {
+    fn validation_notice(&self) -> Option<&'static str> {
         if !valid_date(&self.from) || !valid_date(&self.to) {
             Some("请输入有效的 UTC 日期。")
         } else if !self.from.is_empty() && !self.to.is_empty() && self.from > self.to {
             Some("结束日期必须等于或晚于起始日期。")
+        } else if self.keyword.chars().any(char::is_control)
+            || self
+                .keyword
+                .trim()
+                .chars()
+                .take(MAX_SERVER_KEYWORD_CHARS + 1)
+                .count()
+                > MAX_SERVER_KEYWORD_CHARS
+        {
+            Some("审计关键词最多 128 个字符，不能含控制字符。")
         } else {
             None
+        }
+    }
+}
+
+fn append_query_value(path: &mut String, value: &str) {
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            path.push(char::from(byte));
+        } else {
+            let _ = write!(path, "%{byte:02X}");
         }
     }
 }
@@ -157,6 +187,7 @@ pub fn AuditView() -> impl IntoView {
     let records = Action::new_local(|filters: &AuditFilters| {
         let path = filters.path();
         async move {
+            let path = path.map_err(|_| Error::BadResponse)?;
             api::get::<AuditPage>(&path).await.map(|mut page| {
                 page.entries.truncate(AUDIT_LIMIT);
                 page
@@ -185,7 +216,7 @@ pub fn AuditView() -> impl IntoView {
             <section class="module-panel configuration-panel"
                 aria-busy=move || if records.pending().get() { "true" } else { "false" }>
                 <div class="list-toolbar">
-                    <label for="audit-filter">"筛选审计记录"</label>
+                    <label for="audit-filter">"筛选已读取的审计记录"</label>
                     <input id="audit-filter" type="search" maxlength="128"
                         on:input=move |event| {
                             query.set(event_target_value(&event));
@@ -196,7 +227,7 @@ pub fn AuditView() -> impl IntoView {
                     event.prevent_default();
                     if !records.pending().get_untracked() {
                         let chosen = filters.get_untracked();
-                        let message = chosen.date_notice();
+                        let message = chosen.validation_notice();
                         validation.set(message);
                         if message.is_some() {
                             return;
@@ -237,6 +268,14 @@ pub fn AuditView() -> impl IntoView {
                             filters.update(|filters| filters.to = event_target_value(&event));
                             validation.set(None);
                         }/>
+                    <label for="audit-server-keyword">"服务端关键词"</label>
+                    <input id="audit-server-keyword" type="search" maxlength="256"
+                        placeholder="操作者、路径或来源地址"
+                        disabled=move || records.pending().get()
+                        on:input=move |event| {
+                            filters.update(|filters| filters.keyword = event_target_value(&event));
+                            validation.set(None);
+                        }/>
                     <button type="submit" class="quiet"
                         disabled=move || records.pending().get()>"应用筛选"</button>
                 </form>
@@ -251,7 +290,7 @@ pub fn AuditView() -> impl IntoView {
                         None => view! { <p class="list-empty" role="status">"正在读取审计记录…"</p> }.into_any(),
                         Some(Err(error)) => view! { <p class="list-empty" role="status">{notice(error)}</p> }.into_any(),
                         Some(Ok(result)) => {
-                            applied.with(|filters| audit_table(result, &query.get(), filters.category, page))
+                            applied.with(|filters| audit_table(result, &query.get(), filters, page))
                                 .into_any()
                         }
                     })
@@ -264,7 +303,7 @@ pub fn AuditView() -> impl IntoView {
 fn audit_table(
     result: &AuditPage,
     query: &str,
-    category: Option<Category>,
+    filters: &AuditFilters,
     page: RwSignal<usize>,
 ) -> impl IntoView + use<> {
     // The service returns the most recent records first.
@@ -281,14 +320,19 @@ fn audit_table(
         },
         |_, _| Ordering::Equal,
     );
-    let summary = match category {
-        Some(category) => format!(
+    let summary = match (filters.keyword.trim().is_empty(), filters.category) {
+        (false, _) => format!(
+            "服务端关键词匹配 {} 条，本次读取 {} 条。",
+            result.total,
+            result.entries.len()
+        ),
+        (true, Some(category)) => format!(
             "最近 {} 条{}记录，共 {} 条",
             result.entries.len(),
             category.label(),
             result.total
         ),
-        None => format!(
+        (true, None) => format!(
             "最近 {} 条记录，共 {} 条",
             result.entries.len(),
             result.total
@@ -369,7 +413,7 @@ mod tests {
             category,
             ..AuditFilters::default()
         };
-        assert_eq!(filters(None).path(), "api/audit?limit=50");
+        assert_eq!(filters(None).path().unwrap(), "api/audit?limit=50");
         assert_eq!(
             filters(Some(Category::Unknown)).path(),
             filters(None).path()
@@ -380,7 +424,7 @@ mod tests {
             (Category::Access, "access"),
         ] {
             assert_eq!(
-                filters(Some(category)).path(),
+                filters(Some(category)).path().unwrap(),
                 format!("api/audit?limit=50&category={value}")
             );
         }
@@ -392,17 +436,18 @@ mod tests {
             category: Some(Category::Login),
             from: "2024-02-29".into(),
             to: "2024-02-29".into(),
+            ..AuditFilters::default()
         };
-        assert_eq!(filters.date_notice(), None);
+        assert_eq!(filters.validation_notice(), None);
         assert_eq!(
-            filters.path(),
+            filters.path().unwrap(),
             "api/audit?limit=50&category=login&from=2024-02-29T00:00:00Z&to=2024-02-29T23:59:59.999999999Z"
         );
         filters.from.clear();
-        assert_eq!(filters.date_notice(), None);
-        assert!(!filters.path().contains("&from="));
+        assert_eq!(filters.validation_notice(), None);
+        assert!(!filters.path().unwrap().contains("&from="));
         filters.from = "2024-03-01".into();
-        assert!(filters.date_notice().is_some());
+        assert!(filters.path().is_err());
         for date in [
             "2025-02-29",
             "2100-02-29",
@@ -415,5 +460,54 @@ mod tests {
             assert!(!valid_date(date), "{date}");
         }
         assert!(valid_date("2000-02-29"));
+    }
+
+    #[test]
+    fn audit_server_keyword_is_encoded_once_with_existing_filters() {
+        let filters = AuditFilters {
+            category: Some(Category::Change),
+            from: "2026-12-01".into(),
+            to: String::new(),
+            keyword: "  审 🚀+/a?b=#&%  ".into(),
+        };
+        assert_eq!(
+            filters.path().unwrap(),
+            "api/audit?limit=50&category=change&from=2026-12-01T00:00:00Z&q=%E5%AE%A1%20%F0%9F%9A%80%2B%2Fa%3Fb%3D%23%26%25"
+        );
+        let no_keyword = AuditFilters {
+            keyword: "   ".into(),
+            ..filters.clone()
+        };
+        assert!(!no_keyword.path().unwrap().contains("&q="));
+        assert_eq!(filters.clone().path(), filters.path());
+    }
+
+    #[test]
+    fn audit_server_keyword_rejects_control_characters_and_bounds_unicode() {
+        for keyword in [
+            "actor\n".into(),
+            "127.0.0.1\u{0000}".into(),
+            "审".repeat(129),
+        ] {
+            let filters = AuditFilters {
+                keyword,
+                ..AuditFilters::default()
+            };
+            assert!(filters.path().is_err());
+        }
+        let valid = AuditFilters {
+            keyword: "🚀".repeat(MAX_SERVER_KEYWORD_CHARS),
+            ..AuditFilters::default()
+        };
+        let path = valid.path().unwrap();
+        assert_eq!(
+            path.strip_prefix("api/audit?limit=50&q=").unwrap().len(),
+            MAX_SERVER_KEYWORD_CHARS * 12
+        );
+        let invalid_date = AuditFilters {
+            from: "2026-12-02&limit=1000".into(),
+            ..valid
+        };
+        assert!(invalid_date.path().is_err());
     }
 }
