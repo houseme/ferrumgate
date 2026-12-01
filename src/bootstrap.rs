@@ -426,10 +426,11 @@ pub async fn serve(
 async fn wait_for_guarded_expiry(armed: Option<(Arc<ConfigStore>, GuardedRuntimeDeadline)>) {
     const RETRY_DELAY: Duration = Duration::from_millis(250);
     const MAX_ATTEMPTS: u8 = 4;
-    if let Some((store, deadline)) = armed {
+    if let Some((store, mut deadline)) = armed {
         let mut failures = 0;
         loop {
-            if let Ok(remaining) = deadline.deadline.duration_since(SystemTime::now())
+            if !deadline.has_unsynced_rollback()
+                && let Ok(remaining) = deadline.deadline.duration_since(SystemTime::now())
                 && !remaining.is_zero()
             {
                 let Some(wake) = tokio::time::Instant::now().checked_add(remaining) else {
@@ -442,19 +443,32 @@ async fn wait_for_guarded_expiry(armed: Option<(Arc<ConfigStore>, GuardedRuntime
                 continue;
             }
             let attempt_store = store.clone();
-            let expected = deadline.clone();
+            let mut expected = deadline.clone();
             let result = tokio::task::spawn_blocking(move || {
-                attempt_store.latch_guarded_expiry(&expected, SystemTime::now)
+                let result = attempt_store.latch_guarded_expiry(&mut expected, SystemTime::now);
+                (expected, result)
             })
             .await;
+            let result = match result {
+                Ok((expected, result)) => {
+                    deadline = expected;
+                    result
+                }
+                Err(error) => Err(error.into()),
+            };
             match result {
-                Ok(Ok(true)) => {
+                Ok(true) => {
                     tracing::warn!("guarded confirmation expired; restarting to restore settings");
                     return;
                 }
-                Ok(Ok(false)) if SystemTime::now() < deadline.deadline => continue,
-                Ok(Ok(false)) => break,
-                _ => {
+                Ok(false)
+                    if !deadline.has_unsynced_rollback()
+                        && SystemTime::now() < deadline.deadline =>
+                {
+                    continue;
+                }
+                Ok(false) => break,
+                Err(_) => {
                     failures += 1;
                     if failures >= MAX_ATTEMPTS {
                         tracing::error!("guarded confirmation expiry could not be recorded");

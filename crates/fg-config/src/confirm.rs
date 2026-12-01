@@ -11,6 +11,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     io::{self, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 
@@ -219,12 +220,31 @@ pub struct PendingGeneration {
 }
 
 /// A deadline for one activated guarded settings generation.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct GuardedRuntimeDeadline {
     pub deadline: SystemTime,
-    directory: PathBuf,
+    directory: Arc<Path>,
     digest: [u8; 32],
+    // Only the timer that published a rollback can retry its directory sync.
+    unsynced_rollback: Option<[u8; 32]>,
 }
+
+impl GuardedRuntimeDeadline {
+    /// The rollback was published at expiry and still needs a directory sync.
+    pub fn has_unsynced_rollback(&self) -> bool {
+        self.unsynced_rollback.is_some()
+    }
+}
+
+impl PartialEq for GuardedRuntimeDeadline {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline
+            && self.directory == other.directory
+            && self.digest == other.digest
+    }
+}
+
+impl Eq for GuardedRuntimeDeadline {}
 
 impl PendingGeneration {
     fn authenticator(&self, key: &[u8]) -> SimpleHmac<sha2::Sha256> {
@@ -421,6 +441,9 @@ impl ConfigStore {
             return Ok(None);
         };
         let stored = parse_pending(&generation.bytes)?;
+        if stored.pending.rollback {
+            return Ok(None);
+        }
         let Some(candidate) = guarded_runtime_candidate(&stored) else {
             return Ok(None);
         };
@@ -431,8 +454,9 @@ impl ConfigStore {
         }
         Ok(Some(GuardedRuntimeDeadline {
             deadline: stored.pending.deadline,
-            directory: generation.directory,
+            directory: generation.directory.into(),
             digest,
+            unsynced_rollback: None,
         }))
     }
 
@@ -440,11 +464,20 @@ impl ConfigStore {
     /// Startup recovery restores the archived contents on the next start.
     pub fn latch_guarded_expiry(
         &self,
-        expected: &GuardedRuntimeDeadline,
+        expected: &mut GuardedRuntimeDeadline,
         now: impl FnOnce() -> SystemTime,
     ) -> Result<bool> {
+        self.latch_guarded_expiry_with_sync(expected, now, sync_directory)
+    }
+
+    fn latch_guarded_expiry_with_sync(
+        &self,
+        expected: &mut GuardedRuntimeDeadline,
+        now: impl FnOnce() -> SystemTime,
+        sync: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<bool> {
         let dir = self.dir();
-        if dir != expected.directory.as_path() {
+        if dir != expected.directory.as_ref() {
             return Ok(false);
         }
         let Some(_transaction) = lock_state(dir, false)? else {
@@ -453,24 +486,40 @@ impl ConfigStore {
         let Some(generation) = self.pending_generation()? else {
             return Ok(false);
         };
-        if generation.digest() != expected.digest {
+        let digest = generation.digest();
+        let retry = expected.unsynced_rollback == Some(digest);
+        if digest != expected.digest && !retry {
             return Ok(false);
         }
         let mut stored = parse_pending(&generation.bytes)?;
         let Some(candidate) = guarded_runtime_candidate(&stored) else {
             return Ok(false);
         };
-        if stored.pending.deadline != expected.deadline {
+        if stored.pending.deadline != expected.deadline || stored.pending.rollback != retry {
             return Ok(false);
         }
         // Serialize with normal settings writes from the byte check through
         // the durable update, taking the pending transaction lock first.
         let _settings = self.lock.lock().expect("config store lock poisoned");
-        if !matches_settings(dir, Some(candidate))? || !stored.pending.expired(now()) {
+        if !matches_settings(dir, Some(candidate))? || (!retry && !stored.pending.expired(now())) {
             return Ok(false);
         }
-        stored.pending.rollback = true;
-        write_state_locked(dir, &stored).context("persist expired guarded settings rollback")?;
+        let published = if retry {
+            None
+        } else {
+            stored.pending.rollback = true;
+            Some(
+                publish_state_locked(dir, &stored)
+                    .context("publish expired guarded settings rollback")?,
+            )
+        };
+        if let Err(error) = sync(dir) {
+            if let Some(published) = published {
+                expected.unsynced_rollback = Some(Sha256::digest(&published).into());
+            }
+            return Err(error).context("sync expired guarded settings rollback");
+        }
+        expected.unsynced_rollback = None;
         Ok(true)
     }
 
@@ -553,7 +602,6 @@ fn guarded_runtime_candidate(stored: &StoredConfirm) -> Option<&[u8]> {
     // parse_pending already requires exactly the one settings archive.
     (!pending.wait_restart
         && !pending.hold
-        && !pending.rollback
         && valid_guarded_id(&pending.id)
         && !is_zero_time(&pending.applied)
         && pending.applied >= pending.created
@@ -804,6 +852,12 @@ pub fn write_state(dir: &Path, state: &PendingConfirm) -> Result<()> {
 }
 
 fn write_state_locked(dir: &Path, state: &impl Serialize) -> Result<()> {
+    publish_state_locked(dir, state)?;
+    sync_directory(dir)?;
+    Ok(())
+}
+
+fn publish_state_locked(dir: &Path, state: &impl Serialize) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec_pretty(state)?;
     let path = dir.join(STATE_FILE);
     anyhow::ensure!(
@@ -812,8 +866,7 @@ fn write_state_locked(dir: &Path, state: &impl Serialize) -> Result<()> {
     );
     let temp = stage(dir, "pending-confirm", |file| file.write_all(&bytes))?;
     temp.persist(path).context("publish pending state")?;
-    sync_directory(dir)?;
-    Ok(())
+    Ok(bytes)
 }
 
 fn remove_state(dir: &Path) -> Result<bool> {
@@ -1283,15 +1336,13 @@ mod tests {
         let started = recover(dir.path(), deferred.created)?
             .resume
             .context("activated guarded settings")?;
-        let expected = store
+        let mut expected = store
             .guarded_runtime_deadline()?
             .context("armed deadline")?;
         assert_eq!(expected.deadline, started.deadline);
-        assert!(
-            !store.latch_guarded_expiry(&expected, || {
-                started.deadline - Duration::from_secs(1)
-            })?
-        );
+        assert!(!store.latch_guarded_expiry(&mut expected, || {
+            started.deadline - Duration::from_secs(1)
+        })?);
         assert_eq!(read_state(dir.path()), Some(started.clone()));
 
         // Re-arming on another boot keeps the ID and deadline, but changes
@@ -1301,13 +1352,14 @@ mod tests {
             .context("later guarded generation")?;
         assert_eq!(resumed.id, started.id);
         assert_eq!(resumed.deadline, started.deadline);
-        assert!(!store.latch_guarded_expiry(&expected, || resumed.deadline)?);
+        assert!(!store.latch_guarded_expiry(&mut expected, || resumed.deadline)?);
         assert_eq!(read_state(dir.path()), Some(resumed.clone()));
 
-        let active = store
+        let mut active = store
             .guarded_runtime_deadline()?
             .context("resumed deadline")?;
-        assert!(store.latch_guarded_expiry(&active, || active.deadline)?);
+        let deadline = active.deadline;
+        assert!(store.latch_guarded_expiry(&mut active, || deadline)?);
         let mut latched = resumed;
         latched.rollback = true;
         assert_eq!(read_state(dir.path()), Some(latched));
@@ -1316,14 +1368,93 @@ mod tests {
             Some(proposal.as_slice())
         );
         assert!(store.guarded_runtime_deadline()?.is_none());
-        assert!(!store.latch_guarded_expiry(&active, || active.deadline)?);
-        let rollback = recover(dir.path(), active.deadline - Duration::from_secs(1))?;
+        assert!(!store.latch_guarded_expiry(&mut active, || deadline)?);
+        let rollback = recover(dir.path(), deadline - Duration::from_secs(1))?;
         assert_eq!(rollback.reason, Some(RollbackReason::Timeout));
         assert_eq!(
             store.load_raw(SETTINGS)?.as_deref(),
             Some(original.as_slice())
         );
         assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_runtime_expiry_retries_only_its_unsynced_rollback() -> Result<()> {
+        enum Change {
+            None,
+            Settings,
+            State,
+        }
+
+        for change in [Change::None, Change::Settings, Change::State] {
+            let directory = tempfile::tempdir()?;
+            let dir = directory.path();
+            let store = ConfigStore::open(dir)?;
+            let original = b"{\"disabledModules\":[]}\n";
+            let candidate = b"{\"disabledModules\":[\"ddns\"]}\n";
+            store.write_raw(SETTINGS, original)?;
+            store.save_settings_wait_restart(Some(original), candidate, DEFAULT_TIMEOUT)?;
+            let deferred = read_state(dir).context("waiting restart")?;
+            let active = recover(dir, deferred.created)?
+                .resume
+                .context("activated guarded settings")?;
+            let generation = store.pending_generation()?.context("active generation")?;
+            let mut expected = store
+                .guarded_runtime_deadline()?
+                .context("armed deadline")?;
+            let mut attempt = expected.clone();
+
+            let error = store
+                .latch_guarded_expiry_with_sync(
+                    &mut attempt,
+                    || active.deadline,
+                    |_| Err(io::Error::other("fixture directory sync failure")),
+                )
+                .expect_err("the directory sync was interrupted after publishing");
+            assert_eq!(error.to_string(), "sync expired guarded settings rollback");
+            let mut stored = read_state_checked(dir)?.context("published rollback")?;
+            assert!(stored.pending.rollback);
+            assert!(attempt.has_unsynced_rollback());
+
+            let fresh = active.applied + Duration::from_secs(1);
+            assert!(fresh < active.deadline);
+            assert_eq!(
+                store.confirm_pending_at(&generation, fresh, || fresh)?,
+                ConfirmResult::Stale
+            );
+            let latched = store.pending_generation()?.context("latched generation")?;
+            assert_eq!(
+                store.confirm_pending_at(&latched, fresh, || fresh)?,
+                ConfirmResult::RollingBack
+            );
+            assert!(!store.latch_guarded_expiry(&mut expected, || active.deadline)?);
+
+            match change {
+                Change::None => {}
+                Change::Settings => {
+                    store.write_raw(SETTINGS, original)?;
+                }
+                Change::State => {
+                    stored.pending.boots += 1;
+                    let _transaction = lock_state(dir, false)?.context("guarded lock")?;
+                    write_state_locked(dir, &stored)?;
+                }
+            }
+
+            // A clock correction after publishing must not delay the sync.
+            let completed = store.latch_guarded_expiry(&mut attempt, || fresh)?;
+            assert_eq!(completed, matches!(change, Change::None));
+            assert!(!store.latch_guarded_expiry(&mut attempt, || active.deadline)?);
+            if completed {
+                assert!(!attempt.has_unsynced_rollback());
+                assert_eq!(recover(dir, active.deadline)?.rolled_back, [SETTINGS]);
+                assert_eq!(
+                    store.load_raw(SETTINGS)?.as_deref(),
+                    Some(original.as_slice())
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1337,7 +1468,7 @@ mod tests {
         let started = recover(dir.path(), deferred.created)?
             .resume
             .context("activated guarded settings")?;
-        let expected = store
+        let mut expected = store
             .guarded_runtime_deadline()?
             .context("armed deadline")?;
         let pending = store.pending_generation()?.context("observed generation")?;
@@ -1346,7 +1477,7 @@ mod tests {
             store.confirm_pending_at(&pending, fresh, || fresh)?,
             ConfirmResult::Confirmed
         );
-        assert!(!store.latch_guarded_expiry(&expected, || started.deadline)?);
+        assert!(!store.latch_guarded_expiry(&mut expected, || started.deadline)?);
         assert!(read_state(dir.path()).is_none());
         assert_eq!(
             store.load_raw(SETTINGS)?.as_deref(),
@@ -1413,7 +1544,7 @@ mod tests {
         let running = recover(dir.path(), armed.created)?
             .resume
             .expect("armed after restart");
-        let expiry = store
+        let mut expiry = store
             .guarded_runtime_deadline()?
             .context("armed deadline")?;
         let captured = store.pending_generation()?.expect("captured generation");
@@ -1421,7 +1552,7 @@ mod tests {
         let replacement = b"{\"language\":\"zh\"}\n";
         store.write_raw(SETTINGS, replacement)?;
         assert!(store.guarded_runtime_deadline()?.is_none());
-        assert!(!store.latch_guarded_expiry(&expiry, || running.deadline)?);
+        assert!(!store.latch_guarded_expiry(&mut expiry, || running.deadline)?);
         assert_eq!(read_state(dir.path()).as_ref(), Some(&running));
         let fresh = running.applied + Duration::from_secs(1);
         assert_eq!(
