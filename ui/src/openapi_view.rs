@@ -569,7 +569,8 @@ fn details(operation: &Operation) -> impl IntoView + use<> {
                 parameter.name,
                 requirement(parameter.required)
             );
-            Some(view! { <li>{label}</li> })
+            let constraints = request_constraints(&parameter.schema);
+            Some(view! { <li>{label}{constraints}</li> })
         })
         .collect_view();
     let request = operation.request_body.as_ref().map(render_body);
@@ -615,6 +616,7 @@ fn render_body(body: &RequestBody) -> impl IntoView + use<> {
         .iter()
         .map(|(media, request)| {
             let label = format!("{media} · {}", schema_type(&request.schema));
+            let constraints = request_constraints(&request.schema);
             let fields = request.schema["properties"].as_object().map(|fields| {
                 let required = request.schema["required"].as_array();
                 let rows = fields
@@ -627,12 +629,13 @@ fn render_body(body: &RequestBody) -> impl IntoView + use<> {
                             schema_type(schema),
                             requirement(required)
                         );
-                        view! { <li>{label}</li> }
+                        let constraints = request_constraints(schema);
+                        view! { <li>{label}{constraints}</li> }
                     })
                     .collect_view();
                 view! { <ul>{rows}</ul> }
             });
-            view! { <li>{label}{fields}</li> }
+            view! { <li>{label}{constraints}{fields}</li> }
         })
         .collect_view();
     let required = requirement(body.required);
@@ -643,6 +646,37 @@ fn schema_type(schema: &Value) -> &str {
     schema["type"].as_str().unwrap_or("类型未声明")
 }
 
+fn request_constraints(schema: &Value) -> Option<String> {
+    let mut labels = Vec::new();
+    for (bound, exclusive, inclusive_label, exclusive_label) in [
+        ("minimum", "exclusiveMinimum", "≥", ">"),
+        ("maximum", "exclusiveMaximum", "≤", "<"),
+    ] {
+        if let Some(value) = schema[bound].as_number() {
+            let comparison = if schema[exclusive].as_bool() == Some(true) {
+                exclusive_label
+            } else {
+                inclusive_label
+            };
+            labels.push(format!("数值 {comparison} {value}"));
+        }
+        if let Some(value) = schema[exclusive].as_number() {
+            labels.push(format!("数值 {exclusive_label} {value}"));
+        }
+    }
+    for (field, label, unit) in [
+        ("minLength", "长度 ≥", " 字符"),
+        ("maxLength", "长度 ≤", " 字符"),
+        ("minItems", "项数 ≥", ""),
+        ("maxItems", "项数 ≤", ""),
+    ] {
+        if let Some(value) = schema[field].as_u64() {
+            labels.push(format!("{label} {value}{unit}"));
+        }
+    }
+    (!labels.is_empty()).then(|| format!(" · {}", labels.join(" · ")))
+}
+
 fn requirement(required: bool) -> &'static str {
     if required { "必填" } else { "可选" }
 }
@@ -650,6 +684,30 @@ fn requirement(required: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_constraints_show_declared_numeric_and_size_boundaries() {
+        use serde_json::json;
+
+        assert_eq!(
+            request_constraints(&json!({"type":"integer","minimum":0,"maximum":20_000})).as_deref(),
+            Some(" · 数值 ≥ 0 · 数值 ≤ 20000")
+        );
+        assert_eq!(request_constraints(&json!({"type":"number","minimum":-2,"exclusiveMinimum":true,"exclusiveMaximum":5.5})).as_deref(),
+            Some(" · 数值 > -2 · 数值 < 5.5"));
+        assert_eq!(
+            request_constraints(&json!({"minLength":1,"maxLength":64,"minItems":0,"maxItems":50}))
+                .as_deref(),
+            Some(" · 长度 ≥ 1 字符 · 长度 ≤ 64 字符 · 项数 ≥ 0 · 项数 ≤ 50")
+        );
+        assert_eq!(
+            request_constraints(&json!({
+                "maximum":"/private/fixture", "minLength":-1, "maxItems":true,
+                "default":99, "examples":["discard"], "pattern":"discard",
+            })),
+            None
+        );
+    }
 
     #[test]
     fn document_refresh_retains_transient_snapshots_but_purges_on_access_loss() {
