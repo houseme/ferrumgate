@@ -13,22 +13,65 @@ struct CachedResult {
     ipv4: Option<Ipv4Addr>,
     ipv6: Option<Ipv6Addr>,
     checked_at: Option<IgnoredAny>,
+    errors: Option<CachedErrors>,
+}
+
+#[derive(Deserialize)]
+struct CachedErrors {
+    ipv4: Option<IgnoredAny>,
+    ipv6: Option<IgnoredAny>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FamilyAvailability {
+    Cached,
+    Unavailable,
+    Unrecorded,
+}
+
+impl FamilyAvailability {
+    fn from_result(cached: bool, reported_error: bool) -> Self {
+        if cached {
+            Self::Cached
+        } else if reported_error {
+            Self::Unavailable
+        } else {
+            Self::Unrecorded
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Cached => "已缓存",
+            Self::Unavailable => "上次刷新未取得地址",
+            Self::Unrecorded => "暂无记录",
+        }
+    }
 }
 
 struct Availability {
-    ipv4: bool,
-    ipv6: bool,
+    ipv4: FamilyAvailability,
+    ipv6: FamilyAvailability,
     cached: bool,
 }
 
 impl From<CachedResult> for Availability {
     fn from(result: CachedResult) -> Self {
-        let ipv4 = result.ipv4.is_some();
-        let ipv6 = result.ipv6.is_some();
+        let errors = result.errors.as_ref();
+        let ipv4 = FamilyAvailability::from_result(
+            result.ipv4.is_some(),
+            errors.is_some_and(|errors| errors.ipv4.is_some()),
+        );
+        let ipv6 = FamilyAvailability::from_result(
+            result.ipv6.is_some(),
+            errors.is_some_and(|errors| errors.ipv6.is_some()),
+        );
         Self {
+            cached: result.checked_at.is_some()
+                || ipv4 != FamilyAvailability::Unrecorded
+                || ipv6 != FamilyAvailability::Unrecorded,
             ipv4,
             ipv6,
-            cached: result.checked_at.is_some() || ipv4 || ipv6,
         }
     }
 }
@@ -78,9 +121,8 @@ pub fn PublicAddressView() -> impl IntoView {
 }
 
 fn cache_details(availability: &Availability) -> impl IntoView + use<> {
-    let address = |present| if present { "已缓存" } else { "未缓存" };
-    let ipv4 = address(availability.ipv4);
-    let ipv6 = address(availability.ipv6);
+    let ipv4 = availability.ipv4.label();
+    let ipv6 = availability.ipv6.label();
     let status = if availability.cached {
         "有查询记录"
     } else {
@@ -100,22 +142,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_projection_keeps_only_presence_by_family() {
+    fn cache_projection_distinguishes_cached_missing_and_unrecorded_families() {
         let read = |body| Availability::from(serde_json::from_str::<CachedResult>(body).unwrap());
         let empty = read("{}");
-        assert!(!empty.cached && !empty.ipv4 && !empty.ipv6);
+        assert!(!empty.cached);
+        assert_eq!(empty.ipv4, FamilyAvailability::Unrecorded);
+        assert_eq!(empty.ipv6, FamilyAvailability::Unrecorded);
 
         let partial = read(
             r#"{"ipv4":"192.0.2.42","checkedAt":"2026-12-01T00:00:00Z",
             "errors":{"ipv6":"fixture.example.invalid: unreachable"}}"#,
         );
-        assert!(partial.cached && partial.ipv4 && !partial.ipv6);
+        assert!(partial.cached);
+        assert_eq!(partial.ipv4, FamilyAvailability::Cached);
+        assert_eq!(partial.ipv6, FamilyAvailability::Unavailable);
 
         let failed = read(
             r#"{"checkedAt":"2026-12-01T00:00:00Z",
             "errors":{"ipv4":"fixture","ipv6":"fixture"}}"#,
         );
-        assert!(failed.cached && !failed.ipv4 && !failed.ipv6);
+        assert!(failed.cached);
+        assert_eq!(failed.ipv4, FamilyAvailability::Unavailable);
+        assert_eq!(failed.ipv6, FamilyAvailability::Unavailable);
+
+        let ignored = read(r#"{"errors":{"other":"fixture.example.invalid"}}"#);
+        assert!(!ignored.cached);
+        assert_eq!(ignored.ipv4, FamilyAvailability::Unrecorded);
+        assert_eq!(ignored.ipv6, FamilyAvailability::Unrecorded);
+
+        let legacy = read(r#"{"ipv6":"2001:db8::1"}"#);
+        assert!(legacy.cached);
+        assert_eq!(legacy.ipv4, FamilyAvailability::Unrecorded);
+        assert_eq!(legacy.ipv6, FamilyAvailability::Cached);
         assert!(serde_json::from_str::<CachedResult>(r#"{"ipv6":"192.0.2.42"}"#).is_err());
     }
 }
