@@ -30,6 +30,14 @@ struct DiagnosticSummary {
     proc_threads: Option<u64>,
     proc_open_fds: Option<u64>,
     module_counts: ModuleCounts,
+    config_filesystem: Option<FilesystemUsage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FilesystemUsage {
+    total_bytes: u64,
+    available_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +143,10 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
     let (enabled, disabled, absent) = (counts.enabled, counts.disabled, counts.absent);
     let threads = summary.proc_threads;
     let open_fds = summary.proc_open_fds;
+    let filesystem = summary
+        .config_filesystem
+        .as_ref()
+        .map(|usage| (usage.total_bytes, usage.available_bytes));
     let files = PREVIEW_FILES
         .into_iter()
         .zip(snapshot.file_sizes)
@@ -150,6 +162,10 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
             <div><dt>"未编译模块"</dt><dd>{absent}</dd></div>
             {threads.map(|count| view! { <div><dt>"进程线程"</dt><dd>{count}</dd></div> })}
             {open_fds.map(|count| view! { <div><dt>"打开的文件描述符"</dt><dd>{count}</dd></div> })}
+            {filesystem.map(|(total, available)| view! {
+                <div><dt>"配置分区总容量"</dt><dd>{total}" 字节"</dd></div>
+                <div><dt>"配置分区可用空间"</dt><dd>{available}" 字节"</dd></div>
+            })}
         </dl>
         <h3 id="system-diagnostics-files-heading">"预览文件"</h3>
         <ul aria-labelledby="system-diagnostics-files-heading">{files}</ul>
@@ -163,8 +179,9 @@ mod tests {
     #[test]
     fn diagnostic_preview_projects_only_bounded_known_files_and_numeric_facts() {
         let summary = r#"{"uptimeSeconds":300,"procRssBytes":4096,
+            "configFilesystem":{"totalBytes":1048576,"availableBytes":0,"path":"/private/fixture"},
             "moduleCounts":{"enabled":2,"disabled":1,"absent":24},"unrecognized":"discarded"}"#;
-        let fixture = || DiagnosticsPreview {
+        let fixture = |summary: &str| DiagnosticsPreview {
             files: [
                 ("modules.json", "[]"),
                 ("README.txt", "说明"),
@@ -179,19 +196,30 @@ mod tests {
             .collect(),
         };
 
-        let snapshot = fixture().snapshot().unwrap();
+        let snapshot = fixture(summary).snapshot().unwrap();
         assert_eq!(snapshot.file_sizes, [6, summary.len(), 2]);
         assert_eq!(snapshot.summary.uptime_seconds, 300);
         assert_eq!(snapshot.summary.module_counts.disabled, 1);
         assert!(snapshot.summary.proc_open_fds.is_none());
+        let filesystem = snapshot.summary.config_filesystem.unwrap();
+        assert_eq!(filesystem.total_bytes, 1048576);
+        assert_eq!(filesystem.available_bytes, 0);
 
-        let mut duplicate = fixture();
+        let mut without_filesystem: serde_json::Value = serde_json::from_str(summary).unwrap();
+        without_filesystem
+            .as_object_mut()
+            .unwrap()
+            .remove("configFilesystem");
+        let snapshot = fixture(&without_filesystem.to_string()).snapshot().unwrap();
+        assert!(snapshot.summary.config_filesystem.is_none());
+
+        let mut duplicate = fixture(summary);
         duplicate.files[1].name = "modules.json".into();
         assert!(matches!(duplicate.snapshot(), Err(Error::BadResponse)));
-        let mut wrong_size = fixture();
+        let mut wrong_size = fixture(summary);
         wrong_size.files[1].size = 2;
         assert!(matches!(wrong_size.snapshot(), Err(Error::BadResponse)));
-        let mut large = fixture();
+        let mut large = fixture(summary);
         large.files[1].content = "x".repeat(MAX_CONTENT_BYTES);
         large.files[1].size = MAX_CONTENT_BYTES;
         assert!(matches!(large.snapshot(), Err(Error::BadResponse)));
