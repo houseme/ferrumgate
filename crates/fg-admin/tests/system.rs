@@ -754,6 +754,81 @@ async fn publicip_coalesces_concurrent_lookups() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(start_paused = true)]
+async fn publicip_reads_remain_available_and_refresh_survives_cancellation() -> Result<()> {
+    use tokio::sync::Semaphore;
+
+    let started = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let cache = {
+        let started = started.clone();
+        let release = release.clone();
+        Arc::new(PublicIpCache::new(Arc::new(move |family| {
+            let started = started.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                started.add_permits(1);
+                release.acquire().await.expect("fixture release").forget();
+                Ok(match family {
+                    Family::Ipv4 => "203.0.113.10".parse().unwrap(),
+                    Family::Ipv6 => "2001:db8::10".parse().unwrap(),
+                })
+            })
+        })))
+    };
+    let first = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.refresh().await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), started.acquire_many(2))
+        .await??
+        .forget();
+    let old = tokio::time::timeout(Duration::from_secs(1), cache.get()).await?;
+    assert!(old.checked_at.is_none());
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let next = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.refresh().await }
+    });
+    tokio::task::yield_now().await;
+    release.add_permits(2);
+    let snapshot = tokio::time::timeout(Duration::from_secs(1), next).await??;
+    assert_eq!(snapshot.ipv4, Some("203.0.113.10".parse()?));
+    assert_eq!(snapshot.ipv6, Some("2001:db8::10".parse()?));
+    assert_eq!(snapshot, cache.get().await);
+    assert_eq!(
+        started.available_permits(),
+        0,
+        "no replacement lookup started"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn publicip_both_families_share_one_elapsed_deadline() -> Result<()> {
+    let cache = PublicIpCache::new(Arc::new(|family| {
+        Box::pin(async move {
+            match family {
+                Family::Ipv4 => {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    Ok("203.0.113.10".parse().unwrap())
+                }
+                Family::Ipv6 => std::future::pending().await,
+            }
+        })
+    }));
+    let start = tokio::time::Instant::now();
+    let result = cache.refresh().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(30));
+    assert_eq!(result.ipv4, Some("203.0.113.10".parse()?));
+    assert_eq!(result.ipv6, None);
+    assert_eq!(result.errors.as_ref().unwrap()["ipv6"], "查询超时");
+    assert_eq!(result, cache.get().await);
+    Ok(())
+}
+
 #[tokio::test]
 async fn publicip_throttles_within_ten_seconds() -> Result<()> {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

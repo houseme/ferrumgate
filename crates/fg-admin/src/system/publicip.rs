@@ -3,16 +3,15 @@
 //! sessions only). Concurrent refreshes share one lookup; results within
 //! ten seconds are served from the cache.
 
-use std::{
-    net::IpAddr,
-    sync::Arc,
-    time::{Duration, SystemTime},
-};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{Json, http::Method};
 use schemars::JsonSchema;
 use serde::Serialize;
-use tokio::sync::Mutex;
+use tokio::{
+    sync::{Mutex, watch},
+    time::Instant,
+};
 
 use crate::{ApiRouter, RouteModels};
 use fg_core::check::BoxFut;
@@ -47,19 +46,23 @@ pub struct PublicIpResult {
 }
 
 struct Inner {
-    last: Option<(PublicIpResult, SystemTime)>,
+    last: Option<(PublicIpResult, Instant)>,
+    pending: Option<watch::Receiver<Option<PublicIpResult>>>,
 }
 
 pub struct PublicIpCache {
     lookup: Lookup,
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
 }
 
 impl PublicIpCache {
     pub fn new(lookup: Lookup) -> Self {
         Self {
             lookup,
-            inner: Mutex::new(Inner { last: None }),
+            inner: Arc::new(Mutex::new(Inner {
+                last: None,
+                pending: None,
+            })),
         }
     }
 
@@ -74,37 +77,49 @@ impl PublicIpCache {
             .unwrap_or_default()
     }
 
-    /// Refreshes both families. Holding the lock for the whole lookup makes
-    /// concurrent callers wait and then observe the fresh result, and the
-    /// ten-second window short-circuits before any request is made.
+    /// Joins the current refresh or starts one independently of the initiating
+    /// request, so client cancellation cannot cause duplicate lookups.
     pub async fn refresh(&self) -> PublicIpResult {
-        let mut inner = self.inner.lock().await;
-        if let Some((result, checked)) = &inner.last
-            && checked.elapsed().unwrap_or(Duration::MAX) < MIN_INTERVAL
-        {
-            return result.clone();
-        }
-        // The lookup must not follow the caller's cancellation: a browser
-        // refresh should not abort an in-flight query, so it runs on a
-        // detached task with its own budget.
-        let ipv4 = self.lookup.clone();
-        let ipv6 = self.lookup.clone();
-        let query = tokio::spawn(async move {
-            let v4 = tokio::time::timeout(LOOKUP_BUDGET, ipv4(Family::Ipv4))
-                .await
-                .unwrap_or_else(|_| Err("查询超时".to_owned()));
-            let v6 = tokio::time::timeout(LOOKUP_BUDGET, ipv6(Family::Ipv6))
-                .await
-                .unwrap_or_else(|_| Err("查询超时".to_owned()));
-            (v4, v6)
-        });
-        let (v4, v6) = query.await.unwrap_or_else(|error| {
-            let reason = error.to_string();
-            (Err(reason.clone()), Err(reason))
-        });
-        let result = Self::combine(v4, v6);
-        inner.last = Some((result.clone(), SystemTime::now()));
-        result
+        let mut pending = {
+            let mut inner = self.inner.lock().await;
+            if let Some((result, checked)) = &inner.last
+                && checked.elapsed() < MIN_INTERVAL
+            {
+                return result.clone();
+            }
+            if let Some(pending) = &inner.pending
+                && pending.has_changed().is_ok()
+            {
+                pending.clone()
+            } else {
+                let (result, pending) = watch::channel(None);
+                inner.pending = Some(pending.clone());
+                let lookup = self.lookup.clone();
+                let state = self.inner.clone();
+                tokio::spawn(async move {
+                    let lookup_family = |family| {
+                        let lookup = &lookup;
+                        async move {
+                            tokio::time::timeout(LOOKUP_BUDGET, lookup(family))
+                                .await
+                                .unwrap_or_else(|_| Err("查询超时".to_owned()))
+                        }
+                    };
+                    let (v4, v6) =
+                        tokio::join!(lookup_family(Family::Ipv4), lookup_family(Family::Ipv6));
+                    let snapshot = Self::combine(v4, v6);
+                    let mut state = state.lock().await;
+                    state.last = Some((snapshot.clone(), Instant::now()));
+                    result.send_replace(Some(snapshot));
+                    state.pending = None;
+                });
+                pending
+            }
+        };
+        let _ = pending.wait_for(Option::is_some).await;
+        pending.borrow().clone().unwrap_or_else(|| {
+            Self::combine(Err("查询中断".to_owned()), Err("查询中断".to_owned()))
+        })
     }
 
     fn combine(v4: Result<IpAddr, String>, v6: Result<IpAddr, String>) -> PublicIpResult {
