@@ -7,6 +7,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use anyhow::Context as _;
+
 use super::model::{Cert, CertSource};
 use super::provider::LoadedCert;
 
@@ -19,6 +21,10 @@ pub async fn load_entry(cert: &Cert, config_dir: &Path) -> Result<Option<Arc<Loa
         CertSource::File => super::source::file::load(cert, config_dir).await,
         CertSource::FnOS => super::source::fnos::load(cert).await,
     }
+}
+
+async fn read_pem(path: &Path) -> anyhow::Result<String> {
+    String::from_utf8(crate::config::read_file(path).await?).context("PEM must be UTF-8")
 }
 
 /// The system registry file for fnOS certificates; missing → the fnos

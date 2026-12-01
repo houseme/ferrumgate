@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context as _;
+use arc_swap::ArcSwap;
 
 use crate::certs::index::CertIndex;
 use crate::certs::info::CertInfo;
@@ -64,6 +65,43 @@ const SECONDS_PER_DAY: f64 = 86_400.0;
 /// happened). Scheduler backoff reads the timestamp.
 type Failures = BTreeMap<String, (String, Instant)>;
 
+#[derive(Default)]
+struct ActiveFileSources {
+    // Preserve configuration order, including ties against stored certificates.
+    order: Vec<String>,
+    entries: Vec<Cert>,
+}
+
+impl ActiveFileSources {
+    fn from_config(config: &FileConfig) -> Self {
+        let entries: Vec<_> = config
+            .certs
+            .iter()
+            .filter(|cert| cert.enable)
+            .filter(|cert| matches!(cert.source, CertSource::File | CertSource::FnOS))
+            .map(|cert| Cert {
+                key: cert.key.clone(),
+                source: cert.source,
+                cert_file: cert.cert_file.clone(),
+                key_file: cert.key_file.clone(),
+                fnos_domain: cert.fnos_domain.clone(),
+                ..Cert::default()
+            })
+            .collect();
+        let order = if entries.is_empty() {
+            Vec::new()
+        } else {
+            config
+                .certs
+                .iter()
+                .filter(|cert| cert.enable)
+                .map(|cert| cert.key.clone())
+                .collect()
+        };
+        Self { order, entries }
+    }
+}
+
 /// Reads and normalizes `config_dir/ssl.json`. A missing file is the
 /// default config (自动续签开启、没有证书); a file that exists but cannot
 /// be read or parsed — or fails normalization — is an error: upstream
@@ -88,18 +126,12 @@ pub(crate) async fn read_config(config_dir: &Path) -> anyhow::Result<FileConfig>
     Ok(config)
 }
 
-/// The shared body of `load`/`reload`: normalized settings, every
-/// enabled entry's loaded certificate, and per-entry load failures. A
-/// failing entry is recorded and left out of the certificate set; it
-/// never blocks the other entries.
-async fn collect(config_dir: &Path) -> anyhow::Result<(Settings, Vec<Arc<LoadedCert>>, Failures)> {
-    Ok(collect_config(config_dir, read_config(config_dir).await?).await)
-}
-
+/// Loads enabled entries, recording individual failures without blocking
+/// other entries.
 async fn collect_config(
     config_dir: &Path,
-    config: FileConfig,
-) -> (Settings, Vec<Arc<LoadedCert>>, Failures) {
+    config: &FileConfig,
+) -> (Vec<Arc<LoadedCert>>, Failures) {
     let mut loaded = Vec::new();
     let mut failures = Failures::default();
     for cert in config.certs.iter().filter(|cert| cert.enable) {
@@ -111,7 +143,7 @@ async fn collect_config(
             }
         }
     }
-    (config.settings, loaded, failures)
+    (loaded, failures)
 }
 
 /// The certificate module runtime state: the published SNI index, the
@@ -125,6 +157,7 @@ pub struct SslState {
     failures: Mutex<Failures>,
     /// Mirror of what is currently published in the provider.
     loaded: Mutex<Vec<Arc<LoadedCert>>>,
+    file_sources: ArcSwap<ActiveFileSources>,
 }
 
 /// Loads `config_dir/ssl.json` and builds the initial certificate
@@ -136,14 +169,16 @@ pub async fn load(config_dir: &Path) -> Result<SslState, anyhow::Error> {
 
 /// Builds certificate state from the same snapshot used by directory preflight.
 pub(crate) async fn load_config(config_dir: &Path, config: FileConfig) -> SslState {
-    let (settings, loaded, failures) = collect_config(config_dir, config).await;
+    let (loaded, failures) = collect_config(config_dir, &config).await;
+    let file_sources = ActiveFileSources::from_config(&config);
     let provider = Provider::empty();
     provider.publish(CertIndex::build(loaded.iter().cloned()));
     SslState {
         provider: Arc::new(provider),
-        settings: RwLock::new(settings),
+        settings: RwLock::new(config.settings),
         failures: Mutex::new(failures),
         loaded: Mutex::new(loaded),
+        file_sources: ArcSwap::from_pointee(file_sources),
     }
 }
 
@@ -177,14 +212,17 @@ impl SslState {
     /// TLS acceptors observe — a freshly published provider index with a
     /// bumped version. A broken `ssl.json` leaves the state untouched.
     pub async fn reload(&self, config_dir: &Path) {
-        let (settings, loaded, failures) = match collect(config_dir).await {
-            Ok(collected) => collected,
+        let config = match read_config(config_dir).await {
+            Ok(config) => config,
             Err(error) => {
                 tracing::warn!(%error, "ssl 重载失败，沿用现有证书索引");
                 return;
             }
         };
-        *self.settings.write().expect("settings 锁") = settings;
+        let (loaded, failures) = collect_config(config_dir, &config).await;
+        self.file_sources
+            .store(Arc::new(ActiveFileSources::from_config(&config)));
+        *self.settings.write().expect("settings 锁") = config.settings;
         *self.failures.lock().expect("failures 锁") = failures;
         self.publish(loaded);
     }
@@ -256,6 +294,60 @@ impl SslState {
         samples
     }
 
+    async fn refresh_active_files(&self, config_dir: &Path, now: SystemTime) {
+        let sources = self.file_sources.load_full();
+        if sources.entries.is_empty() {
+            return;
+        }
+        let mut loaded: HashMap<_, _> = self
+            .loaded
+            .lock()
+            .expect("loaded 锁")
+            .iter()
+            .map(|cert| (cert.entry.clone(), Arc::clone(cert)))
+            .collect();
+        let mut changed = false;
+        for source in &sources.entries {
+            let result = crate::certs::source::load_entry(source, config_dir).await;
+            let error = match result {
+                Ok(Some(candidate)) => {
+                    if candidate.info.not_before.is_none_or(|start| start > now)
+                        || candidate.not_after.is_none_or(|end| now >= end)
+                    {
+                        Some("文件证书不在有效期内".to_string())
+                    } else {
+                        // Loading already checked that the key matches the leaf.
+                        if loaded
+                            .get(source.key.as_str())
+                            .is_none_or(|current| current.chain != candidate.chain)
+                        {
+                            loaded.insert(candidate.entry.clone(), candidate);
+                            changed = true;
+                        }
+                        None
+                    }
+                }
+                Ok(None) => Some("文件来源没有可用证书".to_string()),
+                Err(error) => Some(error),
+            };
+            let mut failures = self.failures.lock().expect("failures 锁");
+            if let Some(error) = error {
+                failures.insert(source.key.clone(), (error, Instant::now()));
+            } else {
+                failures.remove(&source.key);
+            }
+        }
+        if changed {
+            self.publish(
+                sources
+                    .order
+                    .iter()
+                    .filter_map(|key| loaded.remove(key.as_str()))
+                    .collect(),
+            );
+        }
+    }
+
     /// One scheduler round: re-read `ssl.json` (settings, entry set,
     /// stored content), check every enabled ACME entry with
     /// [`needs_renewal`], re-read every other source, then republish the
@@ -276,7 +368,9 @@ impl SslState {
         let settings = config.settings.clone();
         *self.settings.write().expect("settings 锁") = settings.clone();
         if !settings.enable {
-            // 自动续签关闭：不再签发，已有证书照常使用。
+            // Refresh the already active paths without adopting staged edits.
+            self.refresh_active_files(config_dir, SystemTime::now())
+                .await;
             return;
         }
         let now_instant = Instant::now();
@@ -339,6 +433,8 @@ impl SslState {
             }
         }
         *self.failures.lock().expect("failures 锁") = failures;
+        self.file_sources
+            .store(Arc::new(ActiveFileSources::from_config(&config)));
         self.publish(loaded);
     }
 }
@@ -718,6 +814,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn file_refresh_retains_identity_and_version_on_failed_or_unchanged_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let (chain, key) = include_str!("fixture_key.pem")
+            .split_once("-----BEGIN PRIVATE KEY-----")
+            .unwrap();
+        let key = format!("-----BEGIN PRIVATE KEY-----{key}");
+        let chain_path = directory.path().join("leaf.pem");
+        let key_path = directory.path().join("leaf.key");
+        std::fs::write(&chain_path, chain).unwrap();
+        std::fs::write(&key_path, &key).unwrap();
+        std::fs::write(
+            directory.path().join("ssl.json"),
+            br#"{"settings":{"enable":false},"certs":[{"key":"active","remark":"active","source":"file","enable":true,"certFile":"leaf.pem","keyFile":"leaf.key"}]}"#,
+        )
+        .unwrap();
+        let state = load(directory.path()).await.unwrap();
+        let provider = state.provider();
+        let version = provider.subscribe();
+        let now = expiry_of(chain) - DAY;
+        let original = provider.select(Some("example.com"), None).unwrap();
+
+        let mut oversized = chain.as_bytes().to_vec();
+        oversized.resize(1024 * 1024 + 1, b' ');
+        for invalid in [Vec::new(), b"not a certificate".to_vec(), oversized] {
+            std::fs::write(&chain_path, invalid).unwrap();
+            state.refresh_active_files(directory.path(), now).await;
+            assert!(Arc::ptr_eq(
+                &provider.select(Some("example.com"), None).unwrap(),
+                &original,
+            ));
+            assert_eq!(*version.borrow(), 1);
+            assert!(state.failures.lock().unwrap().contains_key("active"));
+        }
+        std::fs::write(&chain_path, chain).unwrap();
+        state.refresh_active_files(directory.path(), now).await;
+        assert_eq!(*version.borrow(), 1);
+        assert!(state.failures.lock().unwrap().is_empty());
+        assert!(Arc::ptr_eq(
+            &provider.select(Some("example.com"), None).unwrap(),
+            &original,
+        ));
+    }
+
     #[test]
     fn metrics_and_selfcheck() {
         let now = SystemTime::now();
@@ -729,6 +869,7 @@ mod tests {
                 ("签发失败".to_string(), Instant::now()),
             )])),
             loaded: Mutex::new(Vec::new()),
+            file_sources: ArcSwap::from_pointee(ActiveFileSources::default()),
         };
         let entry = |name: &str, not_after: SystemTime| {
             let mut fixture = LoadedCert::fixture(

@@ -176,6 +176,76 @@ async fn directory_acme_diagnostic_retains_uploaded_tls_on_reload() -> Result<()
 }
 
 #[tokio::test]
+async fn directory_rotates_active_file_certificate_with_acme_renewal_disabled() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let original = ca.identity("rotation.test")?;
+    let rotated = ca.identity("rotation.test")?;
+    let staged = ca.identity("rotation.test")?;
+    original.write(directory.path(), "active")?;
+    staged.write(directory.path(), "staged")?;
+    let mut ssl = json!({
+        "settings": {"enable": false},
+        "certs": [{
+            "key": "active", "remark": "active", "source": "file", "enable": true,
+            "certFile": "active.pem", "keyFile": "active.key"
+        }]
+    });
+    let write_ssl = |path: &Path, ssl: &Value| -> Result<()> {
+        std::fs::write(path.join("ssl.json"), serde_json::to_vec(ssl)?)?;
+        Ok(())
+    };
+    write_ssl(directory.path(), &ssl)?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "enable": true, "tls": true, "listenIp": "127.0.0.1", "port": 0
+            }]
+        }))?,
+    )?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    let address = gateway.addr;
+    let connect = || ca.connect(address, "rotation.test", b"http/1.1");
+    let stream = connect().await?;
+    assert_eq!(
+        stream.get_ref().1.peer_certificates().unwrap()[0],
+        *original.cert.der()
+    );
+    drop(stream);
+
+    // The saved paths are a staged configuration change. Only replacing
+    // bytes at the already active paths takes effect during this round.
+    ssl["certs"][0]["certFile"] = "staged.pem".into();
+    ssl["certs"][0]["keyFile"] = "staged.key".into();
+    write_ssl(gateway.dir.path(), &ssl)?;
+    rotated.write(gateway.dir.path(), "active")?;
+    timeout(Duration::from_secs(45), async {
+        sleep(Duration::from_secs(29)).await;
+        loop {
+            let stream = connect().await?;
+            let remote = &stream.get_ref().1.peer_certificates().unwrap()[0];
+            if remote == rotated.cert.der() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            assert_eq!(remote, original.cert.der());
+            sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .context("active file certificate did not rotate on the first scheduler round")??;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    let stream = connect().await?;
+    assert_eq!(
+        stream.get_ref().1.peer_certificates().unwrap()[0],
+        *staged.cert.der(),
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_invalid_acme_settings_at_config_check() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let state = directory.path().join("private");

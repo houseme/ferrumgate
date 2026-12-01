@@ -23,15 +23,15 @@ pub async fn load(cert: &Cert, config_dir: &Path) -> Result<Option<Arc<LoadedCer
     }
     let cert_path = resolve(config_dir, cert_file);
     let key_path = resolve(config_dir, key_file);
-    let cert_pem = tokio::fs::read_to_string(&cert_path)
+    let cert_pem = super::read_pem(&cert_path)
         .await
-        .map_err(|error| format!("读取证书文件失败 {}: {error}", cert_path.display()))?;
+        .map_err(|error| format!("读取证书文件失败 {}: {error:#}", cert_path.display()))?;
     if cert_pem.trim().is_empty() {
         return Ok(None); // entry exists but has no content yet
     }
-    let key_pem = tokio::fs::read_to_string(&key_path)
+    let key_pem = super::read_pem(&key_path)
         .await
-        .map_err(|error| format!("读取私钥文件失败 {}: {error}", key_path.display()))?;
+        .map_err(|error| format!("读取私钥文件失败 {}: {error:#}", key_path.display()))?;
     LoadedCert::parse(&cert.key, &cert_pem, &key_pem)
         .map(|loaded| Some(Arc::new(loaded)))
         .map_err(|error| error.0)

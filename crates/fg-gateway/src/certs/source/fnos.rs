@@ -131,12 +131,12 @@ async fn load_from(cert: &Cert, registry: &Path) -> Result<Option<Arc<LoadedCert
         return Ok(None);
     };
     let (chain_path, key_path) = resolve_location(Path::new(location))?;
-    let chain = tokio::fs::read_to_string(&chain_path)
+    let chain = super::read_pem(&chain_path)
         .await
-        .map_err(|error| format!("读取飞牛证书 {} 失败：{error}", chain_path.display()))?;
-    let key = tokio::fs::read_to_string(&key_path)
+        .map_err(|error| format!("读取飞牛证书 {} 失败：{error:#}", chain_path.display()))?;
+    let key = super::read_pem(&key_path)
         .await
-        .map_err(|error| format!("读取飞牛私钥 {} 失败：{error}", key_path.display()))?;
+        .map_err(|error| format!("读取飞牛私钥 {} 失败：{error:#}", key_path.display()))?;
     LoadedCert::parse(&cert.key, &chain, &key)
         .map(|loaded| Some(Arc::new(loaded)))
         .map_err(|error| format!("解析飞牛证书失败：{}", error.0))
