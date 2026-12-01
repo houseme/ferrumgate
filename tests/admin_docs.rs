@@ -134,6 +134,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     for (path, method, scope) in [
         ("/api/ddns/tasks-saved", "get", "ddns:read"),
         ("/api/docker/images", "get", "docker:read"),
+        (
+            "/api/docker/containers/{id}/processes",
+            "get",
+            "docker:read",
+        ),
         ("/api/storage/mounts", "get", "storage:read"),
         ("/api/storage/mounts/{key}/remark", "put", "storage:write"),
     ] {

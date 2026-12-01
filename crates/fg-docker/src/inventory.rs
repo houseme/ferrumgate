@@ -52,6 +52,55 @@ struct ContainerQuery {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ProcessTable {
+    titles: [String; 3],
+    #[serde(deserialize_with = "Option::deserialize")]
+    processes: Option<Vec<[String; 3]>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerProcess {
+    pid: u32,
+    parent_pid: u32,
+    resident_bytes: u64,
+}
+
+impl ProcessTable {
+    fn into_processes(self) -> Result<Vec<ContainerProcess>, DockerError> {
+        let invalid = || DockerError::Protocol("Invalid Docker process table".into());
+        if self.titles != ["PID", "PPID", "RSS"] {
+            return Err(invalid());
+        }
+        let rows = self.processes.unwrap_or_default();
+        if rows.len() > MAX_RESOURCE_LIST_ITEMS {
+            return Err(DockerError::Protocol("Too many Docker processes".into()));
+        }
+        rows.into_iter()
+            .map(|[pid, parent, rss]| {
+                let pid = pid
+                    .parse()
+                    .ok()
+                    .filter(|&pid| pid > 0)
+                    .ok_or_else(invalid)?;
+                let parent_pid = parent.parse().map_err(|_| invalid())?;
+                let resident_bytes = rss
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|kib| kib.checked_mul(1024))
+                    .ok_or_else(invalid)?;
+                Ok(ContainerProcess {
+                    pid,
+                    parent_pid,
+                    resident_bytes,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
 struct VolumeList {
     #[serde(rename = "Volumes")]
     volumes: Option<Vec<InventoryVolume>>,
@@ -205,6 +254,16 @@ fn valid_container_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
+fn normalize_container_id(id: &str) -> Result<String, ApiError> {
+    if !valid_container_id(id) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Docker container ID must be 12 to 64 hex digits",
+        ));
+    }
+    Ok(id.to_ascii_lowercase())
+}
+
 fn parse_image_digest(id: &str) -> Result<&str, ApiError> {
     let digest = id.strip_prefix("sha256:").unwrap_or(id);
     if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -245,6 +304,7 @@ impl Inventory {
         let containers = self.clone();
         let detail = self.clone();
         let stats = self.clone();
+        let processes = self.clone();
         let images = self.clone();
         let image = self.clone();
         let image_history = self.clone();
@@ -277,6 +337,14 @@ impl Inventory {
                 "/api/docker/containers/{id}/stats",
                 "Read one Docker container resource usage snapshot",
                 move |Path(id): Path<String>| async move { stats.stats(&id).await.map(Json) },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/containers/{id}/processes",
+                "Read bounded numeric Docker process metadata",
+                move |Path(id): Path<String>| async move {
+                    processes.processes(&id).await.map(Json)
+                },
             )
             .route(
                 Method::GET,
@@ -350,13 +418,7 @@ impl Inventory {
     }
 
     async fn container(&self, id: &str) -> Result<ContainerDetails, ApiError> {
-        if !valid_container_id(id) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Docker container ID must be 12 to 64 hex digits",
-            ));
-        }
-        let id = id.to_ascii_lowercase();
+        let id = normalize_container_id(id)?;
         let path = format!("/containers/{id}/json");
         let detail = self
             .read(async {
@@ -382,13 +444,7 @@ impl Inventory {
     }
 
     async fn stats(&self, id: &str) -> Result<ContainerStats, ApiError> {
-        if !valid_container_id(id) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Docker container ID must be 12 to 64 hex digits",
-            ));
-        }
-        let id = id.to_ascii_lowercase();
+        let id = normalize_container_id(id)?;
         // The non-streaming response retains the previous CPU sample.
         let path = format!("/containers/{id}/stats?stream=false");
         self.read(async {
@@ -412,6 +468,24 @@ impl Inventory {
                 ));
             }
             Ok(Some(compute_container_stats(&raw)))
+        })
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
+    }
+
+    async fn processes(&self, id: &str) -> Result<Vec<ContainerProcess>, ApiError> {
+        let id = normalize_container_id(id)?;
+        // Use the Engine's process table without fetching commands, usernames
+        // or caller-supplied ps options.
+        let path = format!("/containers/{id}/top?ps_args=-o%20pid,ppid,rss");
+        self.read(async {
+            let table: ProcessTable = match self.client.inventory_json(&path, MAX_INFO_BYTES).await
+            {
+                Ok(table) => table,
+                Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            Ok(Some(table.into_processes()?))
         })
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))

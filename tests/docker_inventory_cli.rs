@@ -30,6 +30,8 @@ const DEADLINE: Duration = Duration::from_secs(8);
 const CONTAINERS: &str = "/api/docker/containers";
 const DETAIL: &str = "/api/docker/containers/0123456789ab";
 const STATS: &str = "/api/docker/containers/0123456789ab/stats";
+const PROCESSES: &str = "/api/docker/containers/0123456789ab/processes";
+const PROCESS_ROUTE: &str = "/api/docker/containers/{id}/processes";
 const IMAGES: &str = "/api/docker/images";
 const IMAGE_DETAIL_ROUTE: &str = "/api/docker/images/{id}";
 const IMAGE_HISTORY_ROUTE: &str = "/api/docker/images/{id}/history";
@@ -165,6 +167,28 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                     3 => (StatusCode::OK, Bytes::from_static(br#"{"id":"9876543210abcdef9876543210abcdef9876543210abcdef9876543210abcdef"}"#)),
                                     4 => (StatusCode::OK, Bytes::from_static(br#"[1,2]"#)),
                                     _ => (StatusCode::OK, Bytes::from(serde_json::to_vec(&stats_fixture()).unwrap())),
+                                }
+                            }
+                            "/containers/0123456789ab/top" => {
+                                assert_eq!(req.uri().query(), Some("ps_args=-o%20pid,ppid,rss"));
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::NOT_FOUND, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 256 * 1024 + 1])),
+                                    3 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!({
+                                        "Titles":["PID","PPID","RSS"],
+                                        "Processes":vec![["2","1","4"]; 1001],
+                                    })).unwrap())),
+                                    4 => (StatusCode::OK, Bytes::from_static(br#"{"Titles":["PID","PPID","CMD"],"Processes":[["2","1","engine-private-command"]]}"#)),
+                                    5 => (StatusCode::OK, Bytes::from_static(br#"{"Titles":["PID","PPID","RSS"],"Processes":[["engine-private-command","1","4"]]}"#)),
+                                    6 => (StatusCode::OK, Bytes::from_static(br#"{"Titles":["PID","PPID","RSS"],"Processes":null}"#)),
+                                    7 => (StatusCode::OK, Bytes::from_static(br#"{"Titles":["PID","PPID","RSS"],"Processes":[["2","1","18446744073709551615"]]}"#)),
+                                    8 => (StatusCode::OK, Bytes::from_static(br#"{"Titles":["PID","PPID","RSS"]}"#)),
+                                    9 => (StatusCode::INTERNAL_SERVER_ERROR, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    _ => (StatusCode::OK, Bytes::from_static(br#"{
+                                        "Titles":["PID","PPID","RSS"],
+                                        "Processes":[["42","0","1234"],["43","42","0"]],
+                                        "Extra":"engine-private-extra"
+                                    }"#)),
                                 }
                             }
                             "/images/json" => {
@@ -417,9 +441,21 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         .0,
         StatusCode::BAD_REQUEST
     );
+    assert_eq!(
+        call(
+            address,
+            Method::GET,
+            "/api/docker/containers/not-an-id/processes",
+            Some(&reader),
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     let image_detail = format!("{IMAGES}/{IMAGE_ID}");
     let image_history = format!("{image_detail}/history");
     for path in [
+        PROCESSES,
         IMAGES,
         VOLUMES,
         NETWORKS,
@@ -481,6 +517,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         "docker:read"
     );
     for path in [
+        PROCESS_ROUTE,
         IMAGES,
         IMAGE_DETAIL_ROUTE,
         IMAGE_HISTORY_ROUTE,
@@ -582,6 +619,39 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         assert_eq!(status, expected);
         assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
     }
+
+    container_mode.store(0, Ordering::Relaxed);
+    let with_query = format!("{PROCESSES}?ps_args=-ef");
+    for (path, credential) in [(PROCESSES, &reader), (with_query.as_str(), &writer)] {
+        let (status, body) = call(address, Method::GET, path, Some(credential)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!([
+                {"pid":42,"parentPid":0,"residentBytes":1_263_616},
+                {"pid":43,"parentPid":42,"residentBytes":0},
+            ])
+        );
+    }
+    for (mode, expected) in [
+        (1, StatusCode::NOT_FOUND),
+        (2, StatusCode::BAD_GATEWAY),
+        (3, StatusCode::BAD_GATEWAY),
+        (4, StatusCode::BAD_GATEWAY),
+        (5, StatusCode::BAD_GATEWAY),
+        (7, StatusCode::BAD_GATEWAY),
+        (8, StatusCode::BAD_GATEWAY),
+        (9, StatusCode::BAD_GATEWAY),
+    ] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, PROCESSES, Some(&reader)).await?;
+        assert_eq!(status, expected, "process fixture mode {mode}");
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-"));
+    }
+    container_mode.store(6, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, PROCESSES, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
 
     for mode in [1, 2] {
         container_mode.store(mode, Ordering::Relaxed);
