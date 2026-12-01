@@ -441,7 +441,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
         udp_forward.len() + json_udp.len() <= MAX_LISTENERS,
         "udp_forward supports up to {MAX_LISTENERS} listeners"
     );
-    for rule in json_udp {
+    for mut rule in json_udp {
         ensure!(
             rule.listen.port() == 0 || udp_listens.insert(rule.listen),
             "duplicate UDP listener in portforward.json rule {}",
@@ -452,6 +452,10 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             udp_sessions <= 4096,
             "udp_forward supports up to 4096 total sessions"
         );
+        // A TOML startup reserves capacity by each listener's limit, even
+        // for rules loaded from the sibling JSON file.
+        rule.shared_sessions = None;
+        rule.limit_listener_sessions = true;
         udp_forward.push(rule);
     }
     let acme = if let Some(acme) = raw.acme {
@@ -647,6 +651,32 @@ pub(crate) fn milliseconds(value: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn toml_forwarding_keeps_the_listener_limits_of_sibling_json() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("gateway.toml");
+        fs::write(&path, "schema_version = 1\n[server]\nhttp_enabled = false").await?;
+        fs::write(
+            directory.path().join("portforward.json"),
+            r#"{
+              "settings": {"max_udp_sessions": 512, "default_max_connections": 4},
+              "rules": [{
+                "key": "udp", "enable": true, "protocols": ["udp"],
+                "listen_address": "127.0.0.1", "listen_ports": "16681",
+                "target_addresses": ["127.0.0.1:16682"]
+              }]
+            }"#,
+        )
+        .await?;
+        let config = load(&path, Arc::default()).await?;
+        assert_eq!(config.udp_forward.len(), 1);
+        let rule = &config.udp_forward[0];
+        assert!(rule.shared_sessions.is_none());
+        assert!(rule.limit_listener_sessions);
+        assert_eq!(rule.max_sessions, 4);
+        Ok(())
+    }
 
     #[test]
     fn normalizes_only_the_routing_hostname() {
