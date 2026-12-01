@@ -1,6 +1,6 @@
 //! Directory-mode Docker inventory backed by an explicitly configured local socket.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow, ensure};
 use axum::{
@@ -17,12 +17,13 @@ use tokio::{sync::Semaphore, time::timeout};
 use crate::{
     CONFIG_NAME,
     client::{DockerClient, DockerError, compute_container_stats},
+    compose::compose_status_from_counts,
     model::{
-        ContainerFilter, ContainerStats, ContainerSummary, DockerVersion, ImageSummary, Settings,
-        SystemInfo,
+        ComposeStatus, ContainerFilter, ContainerStats, ContainerSummary, DockerVersion,
+        ImageSummary, Settings, SystemInfo,
     },
     redact::redact_container_summary,
-    validate::validate_host,
+    validate::{validate_compose_project_name, validate_host},
 };
 
 const MAX_ACTIVE_READS: usize = 4;
@@ -98,6 +99,44 @@ impl ProcessTable {
             })
             .collect()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ComposeContainer {
+    state: String,
+    labels: Option<ComposeLabels>,
+}
+
+#[derive(Deserialize)]
+struct ComposeLabels {
+    #[serde(rename = "com.docker.compose.project")]
+    project: Option<String>,
+    #[serde(rename = "com.docker.compose.service")]
+    service: Option<String>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComposeCounts {
+    container_count: usize,
+    running_containers: usize,
+}
+
+impl ComposeCounts {
+    fn add_container(&mut self, running: bool) {
+        self.container_count += 1;
+        self.running_containers += usize::from(running);
+    }
+}
+
+#[derive(Default, Serialize)]
+struct InventoryComposeProject {
+    name: String,
+    status: ComposeStatus,
+    #[serde(flatten)]
+    counts: ComposeCounts,
+    services: BTreeMap<String, ComposeCounts>,
 }
 
 #[derive(Deserialize)]
@@ -305,6 +344,7 @@ impl Inventory {
         let detail = self.clone();
         let stats = self.clone();
         let processes = self.clone();
+        let compose = self.clone();
         let images = self.clone();
         let image = self.clone();
         let image_history = self.clone();
@@ -345,6 +385,12 @@ impl Inventory {
                 move |Path(id): Path<String>| async move {
                     processes.processes(&id).await.map(Json)
                 },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/compose/projects",
+                "List bounded Compose project and service counts from the local Engine",
+                move || async move { compose.compose_projects().await.map(Json) },
             )
             .route(
                 Method::GET,
@@ -489,6 +535,58 @@ impl Inventory {
         })
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker container not found"))
+    }
+
+    async fn compose_projects(&self) -> Result<Vec<InventoryComposeProject>, ApiError> {
+        // All containers, including stopped ones, filtered by the canonical Compose project label.
+        const PATH: &str = "/containers/json?all=1&filters=%7B%22label%22%3A%5B%22com.docker.compose.project%22%5D%7D";
+        self.read(async {
+            let containers: Vec<ComposeContainer> = self
+                .client
+                .inventory_json(PATH, MAX_RESOURCE_LIST_BYTES)
+                .await?;
+            if containers.len() > MAX_RESOURCE_LIST_ITEMS {
+                return Err(DockerError::Protocol("Too many Compose containers".into()));
+            }
+
+            let mut projects: BTreeMap<String, InventoryComposeProject> = BTreeMap::new();
+            for container in containers {
+                let Some(labels) = container.labels else {
+                    continue;
+                };
+                let Some(name) = labels
+                    .project
+                    .filter(|name| validate_compose_project_name(name).is_ok())
+                else {
+                    continue;
+                };
+                let project = projects.entry(name).or_default();
+                let running = container.state.eq_ignore_ascii_case("running");
+                project.counts.add_container(running);
+                if let Some(service) = labels
+                    .service
+                    .filter(|name| !name.starts_with('/') && valid_container_name(name))
+                {
+                    project
+                        .services
+                        .entry(service)
+                        .or_default()
+                        .add_container(running);
+                }
+            }
+            Ok(projects
+                .into_iter()
+                .map(|(name, mut project)| {
+                    project.name = name;
+                    project.status = compose_status_from_counts(
+                        project.counts.running_containers,
+                        project.counts.container_count,
+                    );
+                    project
+                })
+                .collect())
+        })
+        .await
     }
 
     async fn images(&self) -> Result<Vec<ImageSummary>, ApiError> {
