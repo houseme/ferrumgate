@@ -52,7 +52,7 @@ struct SourceRecord {
     level: SourceLevel,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum SourceLevel {
     Debug,
@@ -64,6 +64,28 @@ enum SourceLevel {
 }
 
 impl SourceLevel {
+    const FILTERS: [Self; 5] = [
+        Self::Debug,
+        Self::Info,
+        Self::Warn,
+        Self::Error,
+        Self::Unknown,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn from_filter(key: &str) -> Option<Self> {
+        Self::FILTERS.into_iter().find(|level| level.key() == key)
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Debug => "调试",
@@ -123,6 +145,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
             .map(ObservedSources::from_names)
     });
     let selected = RwSignal::new(None::<usize>);
+    let level = RwSignal::new(None::<SourceLevel>);
     let records = Action::new_local(|index: &usize| {
         let path = source_records_path(*index);
         async move {
@@ -138,7 +161,10 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
             return;
         }
         batch(|| {
-            selected.set(Some(index));
+            if selected.get_untracked() != Some(index) {
+                selected.set(Some(index));
+                level.set(None);
+            }
             records.value().set(None);
             records.dispatch(index);
         });
@@ -153,6 +179,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                         if !busy.get_untracked() {
                             batch(|| {
                                 selected.set(None);
+                                level.set(None);
                                 records.value().set(None);
                                 sources.dispatch(());
                             });
@@ -179,6 +206,22 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                 <div id="log-source-records" aria-live="polite">
                     {move || selected.get().and_then(|index| SOURCE_LABELS.get(index)).map(|&(_, label)| view! {
                         <h3>{format!("最近记录 · {label}")}</h3>
+                        <div class="list-toolbar">
+                            <label for="log-source-level">"日志级别"</label>
+                            <select id="log-source-level" prop:value=move || level.get().map_or("", SourceLevel::key)
+                                disabled=move || records.pending().get() || !records.value().with(|result| {
+                                    matches!(result, Some(Ok(records)) if !records.is_empty())
+                                })
+                                on:change=move |event| {
+                                    let value = event_target::<web_sys::HtmlSelectElement>(&event).value();
+                                    level.set(SourceLevel::from_filter(&value));
+                                }>
+                                <option value="">"全部级别"</option>
+                                {SourceLevel::FILTERS.into_iter().map(|level| view! {
+                                    <option value=level.key()>{level.label()}</option>
+                                }).collect_view()}
+                            </select>
+                        </div>
                         {move || {
                             if records.pending().get() {
                                 return status("正在读取所选来源的最近记录…").into_any();
@@ -186,8 +229,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                             records.value().with(|result| match result.as_ref() {
                                 None => ().into_any(),
                                 Some(Err(error)) => status(notice(error)).into_any(),
-                                Some(Ok(records)) if records.is_empty() => status("该来源暂无保留记录。").into_any(),
-                                Some(Ok(records)) => source_record_table(records),
+                                Some(Ok(records)) => source_record_table(records, level.get()),
                             })
                         }}
                     })}
@@ -243,19 +285,41 @@ fn source_table(
     .into_any()
 }
 
-fn source_record_table(records: &[SourceRecord]) -> AnyView {
-    let rows = records.iter().rev().map(|record| {
+fn matching_records(
+    records: &[SourceRecord],
+    level: Option<SourceLevel>,
+) -> impl Iterator<Item = &SourceRecord> {
+    records
+        .iter()
+        .rev()
+        .filter(move |record| level.is_none_or(|level| record.level == level))
+}
+
+fn source_record_table(records: &[SourceRecord], level: Option<SourceLevel>) -> AnyView {
+    let rows = matching_records(records, level).map(|record| {
         let time = record.time.clone();
         let datetime = time.clone();
         view! { <tr><td><time datetime=datetime>{time}</time></td><td>{record.level.label()}</td></tr> }
     }).collect_view();
+    let count = rows.len();
+    let missing = if records.is_empty() {
+        "该来源暂无保留记录。"
+    } else {
+        "没有匹配此级别的记录。"
+    };
+    let summary = format!("显示 {count} 条，本次读取 {} 条。", records.len());
     view! {
-        <div class="table-scroll">
-            <table class="system-log-table" aria-label="所选来源的最近日志记录">
-                <thead><tr><th scope="col">"时间"</th><th scope="col">"级别"</th></tr></thead>
-                <tbody>{rows}</tbody>
-            </table>
-        </div>
+        <p class="help" role="status">
+            {(count == 0).then_some(missing)} {summary}
+        </p>
+        {(count > 0).then(|| view! {
+            <div class="table-scroll">
+                <table class="system-log-table" aria-label="所选来源的最近日志记录">
+                    <thead><tr><th scope="col">"时间"</th><th scope="col">"级别"</th></tr></thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </div>
+        })}
     }
     .into_any()
 }
@@ -316,5 +380,32 @@ mod tests {
         let malformed =
             decode(serde_json::json!([{"time":"https://example.test/private","level":"warn"}]));
         assert!(validate_source_records(malformed).is_err());
+    }
+
+    #[test]
+    fn level_filter_is_exact_and_preserves_newest_first_order() {
+        let records: Vec<SourceRecord> = serde_json::from_str(
+            r#"[{"time":"2026-12-01T12:34:51Z","level":"warn"},
+                {"time":"2026-12-01T12:34:52Z","level":"error"},
+                {"time":"2026-12-01T12:34:53Z","level":"future"},
+                {"time":"2026-12-01T12:34:54Z","level":"warn"}]"#,
+        )
+        .unwrap();
+        assert_eq!(matching_records(&records, None).count(), 4);
+        assert_eq!(
+            matching_records(&records, SourceLevel::from_filter("warn"))
+                .map(|record| record.time.as_str())
+                .collect::<Vec<_>>(),
+            ["2026-12-01T12:34:54Z", "2026-12-01T12:34:51Z"],
+        );
+        assert_eq!(
+            matching_records(&records, Some(SourceLevel::Unknown)).count(),
+            1
+        );
+        assert_eq!(
+            matching_records(&records, Some(SourceLevel::Info)).count(),
+            0
+        );
+        assert!(SourceLevel::from_filter("warning").is_none());
     }
 }
