@@ -423,6 +423,18 @@ impl ApiRouter {
                   uri: Uri,
                   headers: HeaderMap,
                   JsonBody(bytes): JsonBody| async move {
+                let mut flags = headers.get_all(CONFIRM_HEADER).iter();
+                let guarded = match (flags.next(), flags.next()) {
+                    (None, None) => false,
+                    (Some(flag), None) if flag == "0" => false,
+                    (Some(flag), None) if flag == "1" => true,
+                    _ => {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "invalid save confirmation header",
+                        ));
+                    }
+                };
                 let writer = put.writer.clone();
                 run_blocking(
                     &writer,
@@ -431,19 +443,6 @@ impl ApiRouter {
                         "global settings writes are busy",
                     ),
                     move || {
-                        let mut flags = headers.get_all(CONFIRM_HEADER).iter();
-                        let guarded = match (flags.next(), flags.next()) {
-                            (None, None) => false,
-                            (Some(flag), None) if flag == "0" => false,
-                            (Some(flag), None) if flag == "1" => true,
-                            _ => {
-                                return ApiError::new(
-                                    StatusCode::BAD_REQUEST,
-                                    "invalid save confirmation header",
-                                )
-                                .into_response();
-                            }
-                        };
                         if guarded
                             && !put.direct_confirmation_session(
                                 accepted, source, &uri, &headers, &accounts,
@@ -583,4 +582,68 @@ fn check_log_directory(directory: &Path, config: &Path) -> Result<()> {
     tempfile::NamedTempFile::new_in(directory)?
         .close()
         .context("remove log directory write probe")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Principal;
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, body::Bytes, client::conn::http1};
+    use hyper_util::rt::TokioIo;
+    use serde_json::json;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn invalid_confirm_headers_bypass_busy_settings_writer() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let (accounts, _) = AccountManager::open(store.clone(), None)?;
+        let settings = Arc::new(SettingsState::open(store.clone(), Registry::new(&[]))?);
+        let router = ApiRouter::new(|_| Some(Principal::Session { read_only: false }))
+            .with_settings(settings.clone(), Arc::new(accounts))
+            .finish()
+            .router;
+        let _permit = settings.writer.try_acquire()?;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let (mut client, connection) =
+            http1::handshake(TokioIo::new(TcpStream::connect(address).await?)).await?;
+        tokio::spawn(connection);
+
+        let invalid = "invalid save confirmation header";
+        for (flags, status, error) in [
+            (&["1", "0"][..], StatusCode::BAD_REQUEST, invalid),
+            (&["fixture"][..], StatusCode::BAD_REQUEST, invalid),
+            (
+                &["1"][..],
+                StatusCode::SERVICE_UNAVAILABLE,
+                "global settings writes are busy",
+            ),
+        ] {
+            let mut request = Request::put(PATH)
+                .header(header::HOST, address.to_string())
+                .header(header::ORIGIN, format!("http://{address}"))
+                .header(header::CONTENT_TYPE, "application/json");
+            for flag in flags {
+                request = request.header(CONFIRM_HEADER, *flag);
+            }
+            let response = client
+                .send_request(request.body(Full::new(Bytes::from_static(b"{}")))?)
+                .await?;
+            let actual = response.status();
+            let body = response.into_body().collect().await?.to_bytes();
+            assert_eq!(actual, status, "{}", String::from_utf8_lossy(&body));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body)?,
+                json!({"error": error})
+            );
+        }
+        server.abort();
+        assert!(store.load_raw(FILE)?.is_none());
+        assert!(store.pending_generation()?.is_none());
+        Ok(())
+    }
 }
