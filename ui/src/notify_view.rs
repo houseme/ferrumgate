@@ -8,10 +8,14 @@ use crate::{
     list,
 };
 
+mod channels;
 mod webhook_draft;
+use channels::NotifyChannels;
 use webhook_draft::WebhookDraftView;
 
 const MAX_HISTORY: usize = 200;
+const CHANNELS_PATH: &str = "api/notify/channels";
+const CHANNEL_LIMIT: usize = 100;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -302,6 +306,7 @@ pub fn NotifyView(administrator: bool) -> impl IntoView {
                 }}
             </section>
             <NotifyRules/>
+            <NotifyChannels/>
             {administrator.then(|| view! { <WebhookDraftView/> })}
         </section>
     }

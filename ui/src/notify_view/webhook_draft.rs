@@ -3,10 +3,8 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{SubmitEvent, Url};
 
+use super::{CHANNEL_LIMIT, CHANNELS_PATH};
 use crate::api::{self, Error};
-
-const CHANNELS_PATH: &str = "api/notify/channels";
-const CHANNEL_LIMIT: usize = 100;
 const DRAFT_BODY_LIMIT: usize = 8 * 1024;
 const NAME_LIMIT: usize = 128;
 
