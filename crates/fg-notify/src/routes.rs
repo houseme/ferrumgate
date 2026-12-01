@@ -13,6 +13,7 @@
 //! |---|---|---|---|
 //! | GET | `/api/notify/channels` | — | `[Channel]` (normalized, secrets `********`) |
 //! | POST | `/api/notify/channels` | `Channel` | created `Channel` (masked) |
+//! | POST | `/api/notify/channels` (managed API) | `{"name","kind":"webhook","config":{"url"},"group"?,"remark"?}` | disabled Webhook draft (masked) |
 //! | POST | `/api/notify/channels-delete` | `{"keys":[…]}` | `{"removed":N}` |
 //! | PUT | `/api/notify/channels-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` (disabling also drops the backlog) |
 //! | PUT | `/api/notify/channels-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
@@ -74,7 +75,9 @@ use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     Dispatcher,
-    model::{Channel, FileConfig, Rule, Settings, SettingsProxy, limits},
+    model::{
+        Channel, ChannelConfig, ChannelKind, FileConfig, Rule, Settings, SettingsProxy, limits,
+    },
     rfc3339,
     validate::{SECRET_MASK, is_masked, merge_channel, normalize, validate},
 };
@@ -273,6 +276,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
 /// Exposes channel management, settings, rules, diagnostics and test deliveries.
 pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let (channels, rules) = (state.clone(), state.clone());
+    let draft = state.clone();
     let (history, pending) = (state.clone(), state.clone());
     let clear = state.clone();
     let (settings_get, settings_put) = (state.clone(), state.clone());
@@ -282,6 +286,13 @@ pub(crate) fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRout
             "/api/notify/channels",
             "List notification channels",
             move || managed_channels_view(channels),
+        )
+        .upload_route(
+            Method::POST,
+            "/api/notify/channels",
+            "Create a disabled Webhook notification channel",
+            8 * 1024,
+            move |ApiJson(input): ApiJson<WebhookDraft>| create_webhook_draft(draft, input),
         )
         .route(
             Method::PUT,
@@ -823,6 +834,55 @@ async fn managed_channels_view(state: Arc<RoutesState>) -> Response {
         })
         .collect();
     Json(channels).into_response()
+}
+
+async fn create_webhook_draft(state: Arc<RoutesState>, draft: WebhookDraft) -> Response {
+    if draft.kind != ChannelKind::Webhook {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "only Webhook drafts can be created",
+        )
+        .into_response();
+    }
+    let url = draft.config.url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.contains(['\\', '#'])
+        || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        || !url::Url::parse(url).is_ok_and(|url| {
+            url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port() != Some(0)
+        })
+    {
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid Webhook endpoint").into_response();
+    }
+    let mut channel = Channel {
+        name: draft.name,
+        group: draft.group,
+        remark: draft.remark,
+        kind: ChannelKind::Webhook,
+        config: ChannelConfig {
+            url: url.to_owned(),
+            ..ChannelConfig::default()
+        },
+        ..Channel::default()
+    };
+    match mutate_config(
+        &state,
+        move |config| {
+            channel.key = random_key(&item_keys(config, Which::Channels))?;
+            config.channels.push(channel);
+            settle(config)?;
+            Ok((Json(Which::Channels.view_last(config)?), true))
+        },
+        false,
+    )
+    .await
+    {
+        Ok(saved) => (StatusCode::CREATED, saved).into_response(),
+        Err(response) => response,
+    }
 }
 
 async fn display_metadata(
@@ -1532,6 +1592,24 @@ struct DisplayMetadata {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct WebhookDraft {
+    name: String,
+    #[serde(default)]
+    group: String,
+    #[serde(default)]
+    remark: String,
+    kind: ChannelKind,
+    config: WebhookDraftConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookDraftConfig {
+    url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RulePreview {
     event: String,
     level: Option<String>,
@@ -2107,6 +2185,136 @@ mod tests {
         let reloaded = store.load::<FileConfig>("notify")?;
         assert!(matches!(reloaded, fg_config::Loaded::Found(reread) if reread == saved));
         assert_eq!(store.versions("notify")?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_webhook_draft_is_disabled_masked_and_conflict_safe() -> anyhow::Result<()> {
+        use fg_admin::Principal;
+
+        const PATH: &str = "/api/notify/channels";
+        const SECRET_URL: &str = "https://hooks.example.test/fixture?key=private-fixture-key";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let original = json!({
+            "channels":[{
+                "key":"original", "name":" Original channel ", "kind":"webhook",
+                "enable":true, "proxy":"direct",
+                "config":{"url":" https://hooks.example.test/original ", "method":" post ",
+                          "headers":[" X-Fixture: original-credential "]}
+            }],
+            "settings":{"serverName":" Local fixture "}
+        });
+        store.save("notify", &original)?;
+        let original_bytes = store.load_raw("notify")?.expect("saved config");
+        let original: FileConfig = serde_json::from_value(original)?;
+        store.enable_history(4, &[]);
+        let mut module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        Arc::get_mut(&mut module.state)
+            .expect("only the fixture owns routes state")
+            .on_change = Arc::new(|| panic!("a disabled draft must not wake the dispatcher"));
+        let admin = module
+            .mount_admin(ApiRouter::new(|headers| {
+                let scope = match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => "notify:read",
+                    "writer" => "notify:write",
+                    _ => return None,
+                };
+                Some(Principal::Token {
+                    scopes: vec![scope.into()],
+                })
+            }))
+            .finish();
+        let operation = &admin.document()["paths"][PATH]["post"];
+        assert_eq!(operation["x-required-scope"], "notify:write");
+        assert_eq!(operation["x-upload-max-bytes"], 8192);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, admin.router).await });
+        let post = |identity, body| send_request(addr, "POST", PATH, identity, Some(body));
+        let draft = json!({
+            "name":" Fixture draft ", "group":" Test ", "remark":" Staged ",
+            "kind":"webhook", "config":{"url":SECRET_URL}
+        });
+        assert_eq!(post("", draft.clone()).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(post("reader", draft.clone()).await.0, StatusCode::FORBIDDEN);
+        for (field, value) in [("enable", json!(true)), ("kind", json!("slack"))] {
+            let mut invalid = draft.clone();
+            invalid[field] = value;
+            let (status, error) = post("writer", invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!error.to_string().contains(SECRET_URL));
+        }
+        for url in [
+            "file:///tmp/fixture",
+            "https://",
+            "https://fixture:private-password@hooks.example.test/fixture",
+            "https://hooks.example.test/fixture#fragment",
+            "https://hooks.example.test:0/fixture",
+        ] {
+            let mut invalid = draft.clone();
+            invalid["config"]["url"] = json!(url);
+            let (status, error) = post("writer", invalid).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!error.to_string().contains(url));
+        }
+        let mut too_large = draft.clone();
+        too_large["config"]["url"] = json!("x".repeat(8192));
+        assert_eq!(
+            post("writer", too_large).await.0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert!(store.versions("notify")?.is_empty());
+
+        let (status, saved) = post("writer", draft.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{saved}");
+        assert_eq!(saved["enable"], false);
+        assert_eq!(saved["name"], "Fixture draft");
+        assert_eq!(saved["group"], "Test");
+        assert_eq!(saved["remark"], "Staged");
+        assert_eq!(saved["kind"], "webhook");
+        assert_eq!(saved["config"]["url"], SECRET_MASK);
+        assert_eq!(saved["config"]["method"], "POST");
+        let key = saved["key"].as_str().expect("draft key");
+        assert!(key.len() == 12 && key.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let (status, inventory) = send_request(addr, "GET", PATH, "reader", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(inventory[1], saved);
+        assert!(!inventory.to_string().contains("private-fixture-key"));
+        assert!(!inventory.to_string().contains("original-credential"));
+        assert!(module.dispatcher.history().is_empty());
+
+        let fg_config::Loaded::Found(mut persisted) = store.load::<FileConfig>("notify")? else {
+            anyhow::bail!("notification config missing after draft creation");
+        };
+        assert_eq!(persisted.channels[0], original.channels[0]);
+        assert_eq!(persisted.settings, original.settings);
+        assert_eq!(persisted.channels[1].key, key);
+        assert_eq!(persisted.channels[1].config.url, SECRET_URL);
+        assert!(persisted.channels[1].config.headers.is_empty());
+        assert!(persisted.channels[1].config.body.is_empty());
+        let versions = store.versions("notify")?;
+        assert_eq!(versions.len(), 1);
+        assert_eq!(
+            store.read_version("notify", &versions[0].id)?,
+            original_bytes
+        );
+
+        persisted.settings.server_name = "external edit".into();
+        store.save("notify", &persisted)?;
+        assert_eq!(post("writer", draft).await.0, StatusCode::CONFLICT);
+        assert_eq!(module.config().read().await.channels.len(), 2);
+        assert!(matches!(
+            store.load::<FileConfig>("notify")?,
+            fg_config::Loaded::Found(found) if found == persisted
+        ));
+        assert_eq!(store.versions("notify")?.len(), 2);
+        server.abort();
         Ok(())
     }
 

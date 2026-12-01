@@ -988,6 +988,10 @@ impl Module {
                             saved.group.clone_from(&after.group);
                         }
                     }
+                } else if let Some(appended) =
+                    candidate.channels.strip_prefix(current.channels.as_slice())
+                {
+                    disk.channels.extend_from_slice(appended);
                 } else if candidate.channels.len() == current.channels.len() {
                     // A pure permutation moves original stored channel values
                     // so sorting never canonicalizes delivery settings.
