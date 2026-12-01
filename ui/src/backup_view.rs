@@ -1,4 +1,7 @@
-use std::cmp::{Ordering, Reverse};
+use std::{
+    cmp::{Ordering, Reverse},
+    sync::Arc,
+};
 
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
@@ -280,6 +283,22 @@ struct RetentionPreview {
     candidate_bytes: Option<u64>,
 }
 
+struct RetentionQuery {
+    name: String,
+    encrypted: Option<bool>,
+    page: usize,
+}
+
+impl Default for RetentionQuery {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            encrypted: None,
+            page: 1,
+        }
+    }
+}
+
 impl RetentionPreview {
     fn validate_policy(self, policy: RetentionPolicy) -> Result<Self, Error> {
         if self.keep_count != policy.keep_count || self.keep_days != policy.keep_days {
@@ -300,6 +319,21 @@ impl RetentionPreview {
             return Err(Error::BadResponse);
         }
         Ok(self)
+    }
+
+    fn matching(&self, query: &RetentionQuery) -> Vec<&String> {
+        let mut candidates = filter_sorted(
+            &self.candidates,
+            &query.name,
+            |name| [name.as_str()],
+            |_, _| Ordering::Equal,
+        );
+        candidates.retain(|name| {
+            query
+                .encrypted
+                .is_none_or(|encrypted| name.ends_with(".zip.enc") == encrypted)
+        });
+        candidates
     }
 }
 
@@ -884,6 +918,7 @@ fn BackupPolicies(
         api::get::<RetentionPreview>(RETENTION_PREVIEW_PATH)
             .await?
             .validate()
+            .map(Arc::new)
     });
     let proposed = Action::new_local(|policy: &RetentionPolicy| {
         let policy = *policy;
@@ -891,10 +926,11 @@ fn BackupPolicies(
             api::post::<RetentionPreview>(RETENTION_PREVIEW_PATH, &policy)
                 .await?
                 .validate_policy(policy)
+                .map(Arc::new)
         }
     });
-    let page = RwSignal::new(1_usize);
-    let proposed_page = RwSignal::new(1_usize);
+    let active_query = RwSignal::new(RetentionQuery::default());
+    let proposed_query = RwSignal::new(RetentionQuery::default());
     let settings_busy = move || settings.pending().get();
     let preview_busy = move || preview.pending().get();
     let proposed_busy = move || proposed.pending().get();
@@ -972,7 +1008,7 @@ fn BackupPolicies(
                                                 && !preview.pending().get_untracked()
                                                 && !settings.pending().get_untracked()
                                             {
-                                                proposed_page.set(1);
+                                                proposed_query.set(RetentionQuery::default());
                                                 proposed.dispatch(policy);
                                             }
                                         }>"按已保存策略预览清理候选"</button>
@@ -984,7 +1020,7 @@ fn BackupPolicies(
                                     proposed.value().with(|result| match result {
                                         None => ().into_any(),
                                         Some(Ok(result)) => retention_details(
-                                            result, proposed_page, "已保存策略的清理候选", administrator
+                                            Arc::clone(result), proposed_query, "已保存策略的清理候选", administrator
                                         ).into_any(),
                                         Some(Err(error)) => view! {
                                             <p class="list-empty" role="status">{retention_notice(error)}</p>
@@ -1004,7 +1040,7 @@ fn BackupPolicies(
                 <button class="quiet" type="button"
                     disabled=move || preview_busy() || proposed_busy() on:click=move |_| {
                     if !preview.pending().get_untracked() && !proposed.pending().get_untracked() {
-                        page.set(1);
+                        active_query.set(RetentionQuery::default());
                         preview.dispatch(());
                     }
                 }>"预览清理候选"</button>
@@ -1016,7 +1052,7 @@ fn BackupPolicies(
                 preview.value().with(|result| match result {
                     None => ().into_any(),
                     Some(Ok(result)) => retention_details(
-                        result, page, "生效策略的清理候选", administrator
+                        Arc::clone(result), active_query, "生效策略的清理候选", administrator
                     ).into_any(),
                     Some(Err(error)) => view! {
                         <p class="list-empty" role="status">{retention_notice(error)}</p>
@@ -1130,8 +1166,8 @@ fn retention_value(limit: u32, unit: &str) -> String {
 }
 
 fn retention_details(
-    result: &RetentionPreview,
-    page: RwSignal<usize>,
+    result: Arc<RetentionPreview>,
+    query: RwSignal<RetentionQuery>,
     label: &'static str,
     administrator: bool,
 ) -> impl IntoView + use<> {
@@ -1141,62 +1177,125 @@ fn retention_details(
     let candidate_bytes = result
         .candidate_bytes
         .map_or_else(|| "未知".into(), |bytes| format!("{bytes} 字节"));
-    let window = paginate(&result.candidates, page.get(), DEFAULT_PAGE_SIZE);
+    let total = result.candidates.len();
+    let time_text = at.clone();
+    view! {
+        <section aria-label=label>
+            <dl class="metrics">
+                <div><dt>"最多保留"</dt><dd>{keep_count}</dd></div>
+                <div><dt>"保留时间"</dt><dd>{keep_days}</dd></div>
+                <div><dt>"评估时间"</dt><dd><time datetime=at>{time_text}</time></dd></div>
+                <div><dt>"全部候选归档的总大小"</dt><dd>{candidate_bytes}</dd></div>
+            </dl>
+            {if total == 0 {
+                view! { <p class="list-empty" role="status">"当前没有清理候选。"</p> }.into_any()
+            } else {
+                let download_base = administrator.then(local_download_base).flatten();
+                view! {
+                    <div class="configuration-toolbar">
+                        <label>"候选归档名称"
+                            <input type="search" maxlength="128"
+                                prop:value=move || query.with(|query| query.name.clone())
+                                on:input=move |event| {
+                                    let name = event_target_value(&event).chars().take(128).collect();
+                                    query.update(|query| {
+                                        query.name = name;
+                                        query.page = 1;
+                                    });
+                                }/>
+                        </label>
+                        <label>"候选归档加密状态"
+                            <select prop:value=move || match query.with(|query| query.encrypted) {
+                                Some(true) => "encrypted",
+                                Some(false) => "plain",
+                                None => "",
+                            } on:change=move |event| {
+                                let encrypted = match event_target_value(&event).as_str() {
+                                    "encrypted" => Some(true),
+                                    "plain" => Some(false),
+                                    _ => None,
+                                };
+                                query.update(|query| {
+                                    query.encrypted = encrypted;
+                                    query.page = 1;
+                                });
+                            }>
+                                <option value="">"全部"</option>
+                                <option value="encrypted">"已加密"</option>
+                                <option value="plain">"未加密"</option>
+                            </select>
+                        </label>
+                    </div>
+                    {move || retention_table(&result, query, label, download_base.as_deref())}
+                }.into_any()
+            }}
+        </section>
+    }
+}
+
+fn retention_table(
+    result: &RetentionPreview,
+    query: RwSignal<RetentionQuery>,
+    label: &'static str,
+    download_base: Option<&str>,
+) -> impl IntoView + use<> {
+    let (matches, requested) = query.with(|query| (result.matching(query), query.page));
+    let total = result.candidates.len();
+    if matches.is_empty() {
+        return view! {
+            <p class="list-empty" role="status">"没有匹配的清理候选（共 "{total}" 项）。"</p>
+        }
+        .into_any();
+    }
+    let window = paginate(&matches, requested, DEFAULT_PAGE_SIZE);
     let current = window.number;
     let pages = window.count;
     let summary = format!(
-        "第 {current} / {pages} 页，共 {} 项",
-        result.candidates.len()
+        "第 {current} / {pages} 页，匹配 {} / {total} 项",
+        matches.len()
     );
-    let download_base = administrator.then(local_download_base).flatten();
     let can_download = download_base.is_some();
     let rows = window
         .rows
         .iter()
-        .map(|name| {
+        .map(|&name| {
             let download = download_base
-                .as_deref()
                 .and_then(|base| local_download_href(base, name))
                 .map(|href| local_download_link(href, name));
+            let encryption = if name.ends_with(".zip.enc") {
+                "已加密"
+            } else {
+                "未加密"
+            };
             view! {
                 <tr>
-                    <td>{name.clone()}</td>
+                    <th scope="row">{name.clone()}</th>
+                    <td>{encryption}</td>
                     {can_download.then(|| view! { <td>{download}</td> })}
                 </tr>
             }
         })
         .collect_view();
-    let time_text = at.clone();
     view! {
-        <dl class="metrics">
-            <div><dt>"最多保留"</dt><dd>{keep_count}</dd></div>
-            <div><dt>"保留时间"</dt><dd>{keep_days}</dd></div>
-            <div><dt>"评估时间"</dt><dd><time datetime=at>{time_text}</time></dd></div>
-            <div><dt>"候选归档总大小"</dt><dd>{candidate_bytes}</dd></div>
-        </dl>
-        {if result.candidates.is_empty() {
-            view! { <p class="list-empty" role="status">"当前没有清理候选。"</p> }.into_any()
-        } else {
-            view! {
-                <div class="configuration-table">
-                    <table aria-label=label>
-                        <thead><tr>
-                            <th scope="col">"候选归档（最旧优先）"</th>
-                            {can_download.then(|| view! { <th scope="col">"下载"</th> })}
-                        </tr></thead>
-                        <tbody>{rows}</tbody>
-                    </table>
-                </div>
-                <div class="list-pagination">
-                    <span role="status">{summary}</span>
-                    <button class="quiet" type="button" disabled=current == 1
-                        on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
-                    <button class="quiet" type="button" disabled={current >= pages}
-                        on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
-                </div>
-            }.into_any()
-        }}
+        <div class="configuration-table">
+            <table aria-label=label>
+                <thead><tr>
+                    <th scope="col">"候选归档（最旧优先）"</th>
+                    <th scope="col">"加密状态"</th>
+                    {can_download.then(|| view! { <th scope="col">"下载"</th> })}
+                </tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+        <div class="list-pagination">
+            <span role="status">{summary}</span>
+            <button class="quiet" type="button" disabled=current == 1
+                on:click=move |_| query.update(|query| query.page = current.saturating_sub(1))>"上一页"</button>
+            <button class="quiet" type="button" disabled={current >= pages}
+                on:click=move |_| query.update(|query| query.page = current.saturating_add(1))>"下一页"</button>
+        </div>
     }
+    .into_any()
 }
 
 #[component]
@@ -1701,6 +1800,58 @@ mod tests {
         run.ok = false;
         run.trigger = Some(BackupTrigger::Manual);
         assert_eq!(run.summary(), "手动 · 失败 · 2026-12-01T03:00:05Z");
+    }
+
+    #[test]
+    fn retention_matches_name_and_encryption_in_snapshot_order() {
+        let first = "ferrumgate-backup-20261101-000000.zip";
+        let second = "ferrumgate-backup-20261102-000000.zip.enc";
+        let third = "ferrumgate-backup-20261103-000000.zip";
+        let legacy = "ferrumgate-backup-旧归档.zip.enc";
+        let result = RetentionPreview {
+            evaluated_at: "2026-12-01T00:00:00Z".into(),
+            keep_count: 1,
+            keep_days: 0,
+            candidates: [legacy, first, second, third].map(String::from).to_vec(),
+            candidate_bytes: Some(42),
+        }
+        .validate()
+        .unwrap();
+        let rows = |query: RetentionQuery| {
+            result
+                .matching(&query)
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(RetentionQuery::default()),
+            [legacy, first, second, third]
+        );
+        assert_eq!(
+            rows(RetentionQuery {
+                name: "  BACKUP-202611  ".into(),
+                encrypted: Some(false),
+                page: 1,
+            }),
+            [first, third],
+        );
+        assert_eq!(
+            rows(RetentionQuery {
+                encrypted: Some(true),
+                ..RetentionQuery::default()
+            }),
+            [legacy, second],
+        );
+        assert!(
+            rows(RetentionQuery {
+                name: "旧归档".into(),
+                encrypted: Some(false),
+                page: 1,
+            })
+            .is_empty()
+        );
+        assert_eq!(result.candidate_bytes, Some(42));
     }
 
     #[test]
