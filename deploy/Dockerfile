@@ -110,4 +110,4 @@ VOLUME ["/etc/ferrumgate"]
 EXPOSE 16680
 
 ENTRYPOINT ["/usr/local/bin/fgate"]
-CMD ["serve", "--config", "/etc/ferrumgate"]
+CMD ["run"]

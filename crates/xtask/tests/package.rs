@@ -746,18 +746,14 @@ fn openwrt_keep_d_preserves_config_dir() {
     assert!(keep_d.lines().any(|line| line == "/etc/ferrumgate/"));
     assert!(keep_d.lines().any(|line| line == "/etc/config/ferrumgate"));
     assert!(stage.join("rootfs/usr/bin/fgate").is_file());
-    assert!(stage.join("rootfs/etc/init.d/ferrumgate").is_file());
+    assert_eq!(
+        std::fs::read_to_string(stage.join("rootfs/etc/init.d/ferrumgate")).unwrap(),
+        PROCD_INIT_SCRIPT
+    );
 }
 
 #[test]
 fn procd_init_script_ignores_invalid_port_keeps_host() {
-    let committed = std::fs::read_to_string(repo_root().join("deploy/openwrt/ferrumgate.init"))
-        .expect("deploy/openwrt/ferrumgate.init exists");
-    assert_eq!(
-        committed, PROCD_INIT_SCRIPT,
-        "deploy/openwrt/ferrumgate.init must stay byte-identical to openwrt::PROCD_INIT_SCRIPT"
-    );
-
     // Snapshot invariants (WP-92 §2 / §3.4).
     for expected in [
         "#!/bin/sh /etc/rc.common",
@@ -769,16 +765,16 @@ fn procd_init_script_ignores_invalid_port_keeps_host() {
         "procd_add_reload_trigger \"ferrumgate\"",
     ] {
         assert!(
-            committed.contains(expected),
+            PROCD_INIT_SCRIPT.contains(expected),
             "procd init script missing `{expected}`"
         );
     }
 
     // Extract helper functions and verify actual POSIX sh behavior on port rewriting.
-    let helper_end = committed
+    let helper_end = PROCD_INIT_SCRIPT
         .find("start_service()")
         .expect("start_service marker");
-    let helpers = &committed[..helper_end];
+    let helpers = &PROCD_INIT_SCRIPT[..helper_end];
     let temp = TempDir::new().expect("tempdir");
     let harness = temp.path().join("harness.sh");
     std::fs::write(
@@ -810,7 +806,7 @@ fn procd_init_script_ignores_invalid_port_keeps_host() {
     assert_eq!(run("192.168.1.1:16680", "1"), "192.168.1.1:1");
     assert_eq!(run("192.168.1.1:16680", "65535"), "192.168.1.1:65535");
     assert_eq!(run("[::1]:16680", "8443"), "[::1]:8443");
-    assert_eq!(run(":16680", "9000"), ":9000");
+    assert_eq!(run(":16680", "9000"), "127.0.0.1:9000");
 
     // Invalid ports are ignored completely, keeping the original listen address.
     for bad_port in [
@@ -830,6 +826,66 @@ fn procd_init_script_ignores_invalid_port_keeps_host() {
             "invalid port `{bad_port}` must be ignored"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn procd_starts_directory_mode_with_an_optional_loopback_port_override() -> anyhow::Result<()> {
+    let directory = TempDir::new()?;
+    let script = format!(
+        r#"{PROCD_INIT_SCRIPT}
+CONF_DIR="$1"
+config_load() {{ :; }}
+config_get_bool() {{ enabled=1; }}
+config_get() {{ uci_port="$PORT"; }}
+procd_open_instance() {{ :; }}
+procd_close_instance() {{ :; }}
+procd_set_param() {{
+    if [ "$1" = command ]; then
+        shift
+        printf '%s\n' "$@"
+    fi
+}}
+start_service
+"#,
+    );
+    let launch = |port: &str| -> anyhow::Result<Vec<String>> {
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script, "openwrt-fixture"])
+            .arg(directory.path())
+            .env("PORT", port)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    };
+    let arguments = [
+        "/usr/bin/fgate",
+        "run",
+        "--config-dir",
+        directory.path().to_str().unwrap(),
+    ];
+    assert_eq!(launch("")?, arguments);
+    assert_eq!(launch("invalid")?, arguments);
+    assert_eq!(
+        launch("9000")?,
+        [arguments.as_slice(), &["--admin-listen", "127.0.0.1:9000"]].concat()
+    );
+    std::fs::write(
+        directory.path().join("ferrumgate.json"),
+        r#"{"listen":"[::1]:16680"}"#,
+    )?;
+    assert_eq!(
+        launch("9000")?,
+        [arguments.as_slice(), &["--admin-listen", "[::1]:9000"]].concat()
+    );
+    Ok(())
 }
 
 #[test]
@@ -988,6 +1044,19 @@ fn docker_nftables_pinned_to_1_1_1() {
     assert!(dockerfile.contains("ENV FERRUMGATE_CONFIG_DIR=/etc/ferrumgate"));
     assert!(dockerfile.contains("VOLUME [\"/etc/ferrumgate\"]"));
     assert!(dockerfile.contains("EXPOSE 16680"));
+}
+
+#[test]
+fn docker_default_launches_directory_mode_from_the_environment() {
+    let dockerfile = std::fs::read_to_string(repo_root().join("deploy/Dockerfile")).unwrap();
+    let command = dockerfile
+        .lines()
+        .find_map(|line| line.strip_prefix("CMD "))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(command).unwrap(),
+        ["run"]
+    );
 }
 
 #[test]
