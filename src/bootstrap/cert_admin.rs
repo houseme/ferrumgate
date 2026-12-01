@@ -538,15 +538,21 @@ fn upload_entry_index(config: &FileConfig, key: &str) -> Result<usize, ApiError>
         .certs
         .iter()
         .enumerate()
-        .filter(|(_, cert)| cert.key == key);
+        .filter(|(_, cert)| cert.key.trim() == key.trim());
     let (index, cert) = matches.next().ok_or(ApiError::new(
         StatusCode::NOT_FOUND,
         "certificate entry not found",
     ))?;
-    if matches.next().is_some() {
+    if cert.key != key.trim() || matches.next().is_some() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            "certificate configuration contains duplicate entry keys",
+            "certificate configuration contains invalid or duplicate entry keys",
+        ));
+    }
+    if cert.key != key {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "certificate entry not found",
         ));
     }
     if cert.source != CertSource::Upload {
@@ -844,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_upload_delete_rejects_a_key_collision_after_normalization() -> anyhow::Result<()> {
+    fn upload_deletes_reject_a_key_collision_after_normalization() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let store = ConfigStore::open(dir.path())?;
         store.save(
@@ -855,6 +861,10 @@ mod tests {
             ]}),
         )?;
         let raw = store.load_raw(CONFIG)?.expect("saved certificate config");
+        let config = serde_json::from_slice(&raw)?;
+        let error = delete_upload(&store, Some(&raw), config, "draft")
+            .expect_err("single deletion must preserve the normalized key of the remaining entry");
+        assert_eq!(error.status, StatusCode::CONFLICT);
         let config = serde_json::from_slice(&raw)?;
         let error = delete_uploads(
             &store,
