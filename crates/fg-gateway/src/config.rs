@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -53,7 +53,7 @@ pub(crate) struct Config {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct WebStartup {
     pub key: String,
-    pub listen: SocketAddr,
+    pub binding: crate::web::model::ListenerBind,
     pub tls: bool,
 }
 
@@ -587,7 +587,10 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
         web: vec![WebConfig {
             startup: WebStartup {
                 key: String::new(),
-                listen: settings.listen,
+                binding: crate::web::model::ListenerBind {
+                    address: settings.listen,
+                    ipv6_only: false,
+                },
                 tls: settings.tls,
             },
             tls,

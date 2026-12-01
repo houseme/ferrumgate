@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
     sync::Arc,
 };
 
@@ -43,14 +42,20 @@ pub(super) fn check_batch_listeners(
     body: &serde_json::Value,
 ) -> Result<Vec<PathRisk>, ApiError> {
     check_batch_listeners_with(store, body, |tcp| {
-        super::listener_preflight::probe(CONFIG, &["listenIp", "port"], tcp, Vec::new())
+        super::listener_preflight::probe_with_tcp_families(
+            CONFIG,
+            &["listenIp", "port"],
+            tcp.into_iter()
+                .map(|binding| (binding.address, binding.ipv6_only)),
+            Vec::new(),
+        )
     })
 }
 
 fn check_batch_listeners_with(
     store: &ConfigStore,
     body: &serde_json::Value,
-    probe: impl FnOnce(Vec<SocketAddr>) -> Vec<PathRisk>,
+    probe: impl FnOnce(Vec<fg_gateway::web::model::ListenerBind>) -> Vec<PathRisk>,
 ) -> Result<Vec<PathRisk>, ApiError> {
     let batch = BatchEnable::deserialize(body).map_err(|_| {
         ApiError::new(
@@ -595,13 +600,7 @@ where
                     .listeners
                     .iter()
                     .filter(|listener| listener.enable)
-                    .map(|listener| {
-                        let ip = listener
-                            .listen_ip
-                            .parse::<std::net::IpAddr>()
-                            .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into());
-                        (listener.key.clone(), ip, listener.port, listener.tls)
-                    })
+                    .map(|listener| (listener.key.clone(), listener.binding().ok(), listener.tls))
                     .collect::<Vec<_>>(),
             )
         };
@@ -685,6 +684,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn web_batch_preflight_checks_ipv6_only_with_an_occupied_ipv4_port() -> anyhow::Result<()> {
+        match std::net::TcpListener::bind("[::1]:0") {
+            Ok(socket) => drop(socket),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                eprintln!("IPv6 loopback is unavailable: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let ipv4 = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.save(
+            CONFIG,
+            &serde_json::json!({
+                "settings":{"enable":true},
+                "listeners":[{"key":"draft", "network":"tcp6", "port":ipv4.local_addr()?.port()}],
+            }),
+        )?;
+        let candidate = serde_json::json!({"keys":["draft"],"enable":true});
+        assert!(
+            check_batch_listeners(&store, &candidate)
+                .unwrap()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn web_batch_preflight_rejects_same_length_changes_during_bind() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let store = ConfigStore::open(directory.path())?;
@@ -698,7 +731,10 @@ mod tests {
         store.save(CONFIG, &config("before"))?;
         let original = store.load_raw(CONFIG)?.expect("initial config");
         let candidate = serde_json::json!({"keys":["draft"],"enable":true});
-        let address: SocketAddr = "127.0.0.1:16681".parse()?;
+        let address = fg_gateway::web::model::ListenerBind {
+            address: "127.0.0.1:16681".parse()?,
+            ipv6_only: false,
+        };
         assert!(
             check_batch_listeners_with(&store, &candidate, |tcp| {
                 assert_eq!(tcp, [address]);

@@ -9,7 +9,7 @@ use fg_core::{
 };
 use fg_net::banlist::BanTable;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
     sync::{Semaphore, oneshot, watch},
     task::JoinSet,
     time::timeout,
@@ -388,11 +388,11 @@ async fn serve_gateway(
     let mut http = Vec::new();
     if enabled.contains(Web::ID) && settings.http_enabled {
         for listener in &config.web {
-            let address = listener.startup.listen;
+            let binding = listener.startup.binding;
             http.push(
-                TcpListener::bind(address)
+                bind_web_listener(binding)
                     .await
-                    .with_context(|| format!("bind business listener {address}"))?,
+                    .with_context(|| format!("bind business listener {}", binding.address))?,
             );
         }
     }
@@ -601,6 +601,21 @@ async fn serve_gateway(
         modules.shutdown().await;
     }
     shutdown_result.context("wait for gateway shutdown")
+}
+
+async fn bind_web_listener(
+    binding: crate::web::model::ListenerBind,
+) -> std::io::Result<TcpListener> {
+    if !binding.ipv6_only {
+        return TcpListener::bind(binding.address).await;
+    }
+
+    let socket = TcpSocket::new_v6()?;
+    socket2::SockRef::from(&socket).set_only_v6(true)?;
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(binding.address)?;
+    socket.listen(1024)
 }
 
 fn start<M: Module>(module: M, drain: watch::Receiver<bool>, tasks: &mut JoinSet<()>) {

@@ -22,7 +22,7 @@ use crate::web::{
     auth::{Authenticator, shared::AuthUser},
     obs::passive,
     panel::{PanelStore, validate_panels},
-    validate::{active_listeners, listener_address},
+    validate::active_listeners,
 };
 
 /// The management settings file (fg-core owns its schema).
@@ -174,7 +174,9 @@ async fn load_inner(
     for listener in listeners {
         let startup = WebStartup {
             key: listener.key.clone(),
-            listen: listener_address(listener),
+            binding: listener
+                .binding()
+                .expect("active listener binding validated"),
             tls: listener.tls,
         };
         let minimum = MinimumVersion::parse(&listener.min_tls)
@@ -260,7 +262,10 @@ fn derive_settings(
     webservice: &WebSettings,
 ) -> LegacySettings {
     LegacySettings {
-        listen: listener_address(listener),
+        listen: listener
+            .binding()
+            .expect("listener binding validated")
+            .address,
         metrics_listen: None,
         http_enabled: webservice.enable,
         tls: listener.tls,

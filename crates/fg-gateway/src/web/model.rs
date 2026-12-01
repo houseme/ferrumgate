@@ -2,7 +2,10 @@
 //! sites, settings, and the shared site field groups. Field names follow
 //! the upstream model (camelCase).
 
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,9 +81,9 @@ pub struct Listener {
     pub key: String,
     pub name: String,
     pub enable: bool,
-    /// `tcp` (dual-stack) for now; upstream also knows `udp` variants.
+    /// Empty or `tcp` uses the configured address family; `tcp4` and `tcp6` constrain it.
     pub network: String,
-    /// Empty = all addresses.
+    /// An empty value selects the IPv6 wildcard for `tcp6`, otherwise the IPv4 wildcard.
     pub listen_ip: String,
     pub port: u16,
     pub tls: bool,
@@ -100,6 +103,43 @@ pub struct Listener {
     /// This listener is the default site target.
     pub default: bool,
     pub remark: String,
+}
+
+/// The TCP binding shared by startup, reload comparison and preflight.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct ListenerBind {
+    pub address: SocketAddr,
+    pub ipv6_only: bool,
+}
+
+impl Listener {
+    pub fn binding(&self) -> Result<ListenerBind, (&'static str, &'static str)> {
+        let ipv6_only = match self.network.as_str() {
+            "" | "tcp" | "tcp4" => false,
+            "tcp6" => true,
+            _ => return Err(("network", "network must be empty, tcp, tcp4 or tcp6")),
+        };
+        let ip = if self.listen_ip.is_empty() {
+            if ipv6_only {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            }
+        } else {
+            self.listen_ip
+                .parse()
+                .map_err(|_| ("listenIp", "invalid listener IP address"))?
+        };
+        if (self.network == "tcp4" && !ip.is_ipv4())
+            || (ipv6_only && !matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none()))
+        {
+            return Err(("listenIp", "listenIp does not match the configured network"));
+        }
+        Ok(ListenerBind {
+            address: SocketAddr::new(ip, self.port),
+            ipv6_only,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

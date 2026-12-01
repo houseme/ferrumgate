@@ -42,7 +42,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::SocketAddr,
     sync::Arc,
 };
 
@@ -200,15 +199,6 @@ fn validate_candidate(config: &FileConfig) -> Result<(), Failure> {
             StatusCode::BAD_REQUEST,
             "enabled Web service requires an enabled listener",
         ));
-    }
-    for (index, listener) in config.listeners.iter().enumerate() {
-        if !listener.listen_ip.is_empty() && listener.listen_ip.parse::<std::net::IpAddr>().is_err()
-        {
-            return Err(Failure::Problems(vec![Problem {
-                field: format!("listeners[{index}].listenIp"),
-                reason: "invalid listener IP address".to_owned(),
-            }]));
-        }
     }
     Ok(())
 }
@@ -700,15 +690,15 @@ pub fn batch_enable(
 pub fn batch_enable_listeners(
     mut config: FileConfig,
     BatchEnable { keys, enable }: BatchEnable,
-) -> Result<Vec<SocketAddr>, Failure> {
-    use super::validate::{active_listeners, listener_address};
+) -> Result<Vec<super::model::ListenerBind>, Failure> {
+    use super::validate::active_listeners;
 
     let previous: HashSet<_> = if enable && config.settings.enable {
         config
             .listeners
             .iter()
             .filter(|listener| listener.enable)
-            .map(listener_address)
+            .filter_map(|listener| listener.binding().ok())
             .collect()
     } else {
         HashSet::new()
@@ -725,8 +715,12 @@ pub fn batch_enable_listeners(
     }
     Ok(active
         .into_iter()
-        .map(listener_address)
-        .filter(|address| !previous.contains(address))
+        .map(|listener| {
+            listener
+                .binding()
+                .expect("active listener binding validated")
+        })
+        .filter(|binding| !previous.contains(binding))
         .collect())
 }
 
