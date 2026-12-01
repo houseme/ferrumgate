@@ -94,6 +94,7 @@ struct PanelLinksUpdate {
 enum PanelLinkEdit {
     Existing(usize),
     Append,
+    Remove(usize),
 }
 
 impl PanelLinkList {
@@ -115,30 +116,36 @@ impl PanelLinkList {
         &self,
         edit: PanelLinkEdit,
         revision: &str,
-        replacement: PanelLink,
+        replacement: Option<PanelLink>,
     ) -> Option<PanelLinksUpdate> {
         if !valid_panel_link_revision(revision) || self.revision.as_deref() != Some(revision) {
             return None;
         }
-        let index = match edit {
-            PanelLinkEdit::Existing(position) => {
+        let index = match (edit, replacement.as_ref()) {
+            (PanelLinkEdit::Existing(position), Some(replacement)) => {
                 let index = position.checked_sub(1)?;
-                if self.links.get(index)? == &replacement {
+                if self.links.get(index)? == replacement {
                     return None;
                 }
                 index
             }
-            PanelLinkEdit::Append => {
+            (PanelLinkEdit::Append, Some(_)) => {
                 (self.links.len() < MAX_PANEL_LINKS).then_some(self.links.len())?
             }
+            (PanelLinkEdit::Remove(position), None) => {
+                let index = position.checked_sub(1)?;
+                self.links.get(index)?;
+                index
+            }
+            _ => return None,
         };
-        let mut links = Vec::with_capacity(self.links.len().max(index + 1));
-        links.extend_from_slice(&self.links);
-        if let Some(link) = links.get_mut(index) {
-            *link = replacement;
-        } else {
-            links.push(replacement);
-        }
+        let (before, selected_and_after) = self.links.split_at(index);
+        let after = selected_and_after.get(1..).unwrap_or_default();
+        let mut links =
+            Vec::with_capacity(before.len() + usize::from(replacement.is_some()) + after.len());
+        links.extend_from_slice(before);
+        links.extend(replacement);
+        links.extend_from_slice(after);
         Some(PanelLinksUpdate {
             links,
             revision: revision.to_owned(),
@@ -770,6 +777,12 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
         });
     };
     let refresh = request.clone();
+    let select = move |edit| {
+        if !busy.get_untracked() {
+            notice.set(None);
+            editing.set(Some(edit));
+        }
+    };
 
     view! {
         <section aria-labelledby="panel-plain-links-heading">
@@ -782,12 +795,7 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                 {move || result.with(|state| matches!(state, Some(Load::Ready(list))
                     if list.revision.is_some() && list.links.len() < MAX_PANEL_LINKS)).then(|| view! {
                     <button type="button" class="quiet" disabled=move || busy.get()
-                        on:click=move |_| {
-                            if !busy.get_untracked() {
-                                notice.set(None);
-                                editing.set(Some(PanelLinkEdit::Append));
-                            }
-                        }>"新增普通链接"</button>
+                        on:click=move |_| select(PanelLinkEdit::Append)>"新增普通链接"</button>
                 })}
             </div>
             {move || notice.get().map(status)}
@@ -810,7 +818,7 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                 let Some(Load::Ready(list)) = state else { return None; };
                 let revision = list.revision.clone()?;
                 let (position, current) = match edit {
-                    PanelLinkEdit::Existing(position) =>
+                    PanelLinkEdit::Existing(position) | PanelLinkEdit::Remove(position) =>
                         (position, Some(list.links.get(position.checked_sub(1)?)?.clone())),
                     PanelLinkEdit::Append if list.links.len() < MAX_PANEL_LINKS =>
                         (list.links.len() + 1, None),
@@ -858,15 +866,20 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                             <th scope="row">{link.name.clone()}</th>
                             <td><bdi dir="ltr"><code>{link.url.clone()}</code></bdi></td>
                             {editable.then(|| view! {
-                                <td><button type="button" class="quiet"
-                                    aria-label=format!("编辑第 {position} 条普通链接")
-                                    disabled=move || busy.get()
-                                    on:click=move |_| {
-                                        if !busy.get_untracked() {
-                                            notice.set(None);
-                                            editing.set(Some(PanelLinkEdit::Existing(position)));
-                                        }
-                                    }>"编辑"</button></td>
+                                <td>
+                                    <button type="button" class="quiet"
+                                        aria-label=format!("编辑第 {position} 条普通链接")
+                                        disabled=move || busy.get()
+                                        on:click=move |_| select(PanelLinkEdit::Existing(position))>
+                                        "编辑"
+                                    </button>
+                                    <button type="button" class="quiet"
+                                        aria-label=format!("移除第 {position} 条普通链接")
+                                        disabled=move || busy.get()
+                                        on:click=move |_| select(PanelLinkEdit::Remove(position))>
+                                        "移除"
+                                    </button>
+                                </td>
                             })}
                         </tr>
                     }).collect_view();
@@ -957,11 +970,43 @@ fn panel_link_editor(
     current: Option<PanelLink>,
     busy: RwSignal<bool>,
     editing: RwSignal<Option<PanelLinkEdit>>,
-    save: Callback<PanelLink>,
+    save: Callback<Option<PanelLink>>,
 ) -> AnyView {
-    let heading = match edit {
-        PanelLinkEdit::Existing(_) => format!("编辑第 {position} 条普通链接"),
-        PanelLinkEdit::Append => format!("新增第 {position} 条普通链接"),
+    let (heading, prompt, cancel_label) = match edit {
+        PanelLinkEdit::Existing(_) => (
+            format!("编辑第 {position} 条普通链接"),
+            "确认将这条链接保存到停用面板？",
+            "取消编辑链接",
+        ),
+        PanelLinkEdit::Append => (
+            format!("新增第 {position} 条普通链接"),
+            "确认将这条链接追加到停用面板末尾？",
+            "取消新增链接",
+        ),
+        PanelLinkEdit::Remove(_) => {
+            let Some(current) = current else {
+                return ().into_any();
+            };
+            let cancel = NodeRef::<leptos::html::Button>::new();
+            cancel.on_load(|button| {
+                let _ = button.focus();
+            });
+            return view! {
+                <section aria-labelledby="panel-link-edit-heading">
+                    <h4 id="panel-link-edit-heading">{format!("移除第 {position} 条普通链接")}</h4>
+                    <dl class="metrics system-details">
+                        <div><dt>"原名称"</dt><dd>{current.name}</dd></div>
+                        <div><dt>"原地址"</dt><dd><bdi dir="ltr"><code>{current.url}</code></bdi></dd></div>
+                    </dl>
+                    <div class="configuration-toolbar">
+                        <button type="button" class="quiet" node_ref=cancel disabled=move || busy.get()
+                            on:click=move |_| editing.set(None)>"取消移除链接"</button>
+                        <button type="button" disabled=move || busy.get()
+                            on:click=move |_| save.run(None)>"确认移除链接"</button>
+                    </div>
+                </section>
+            }.into_any();
+        }
     };
     let name = RwSignal::new(
         current
@@ -1021,10 +1066,6 @@ fn panel_link_editor(
                     Some(next) => {
                         let after_name = next.name.clone();
                         let after_url = next.url.clone();
-                        let prompt = match edit {
-                            PanelLinkEdit::Existing(_) => "确认将这条链接保存到停用面板？",
-                            PanelLinkEdit::Append => "确认将这条链接追加到停用面板末尾？",
-                        };
                         view! {
                             <p class="help">{prompt}</p>
                             <dl class="metrics system-details">
@@ -1044,7 +1085,7 @@ fn panel_link_editor(
                                     if !busy.get_untracked()
                                         && let Some(replacement) = pending.try_update(Option::take).flatten()
                                     {
-                                        save.run(replacement);
+                                        save.run(Some(replacement));
                                     }
                                 }>"确认保存链接"</button>
                         }.into_any()
@@ -1054,12 +1095,7 @@ fn panel_link_editor(
                     }.into_any(),
                 })}
                 <button type="button" class="quiet" disabled=move || busy.get()
-                    on:click=move |_| editing.set(None)>
-                    {match edit {
-                        PanelLinkEdit::Existing(_) => "取消编辑链接",
-                        PanelLinkEdit::Append => "取消新增链接",
-                    }}
-                </button>
+                    on:click=move |_| editing.set(None)>{cancel_label}</button>
             </form>
             {move || error.get().map(status)}
         </section>
@@ -1539,26 +1575,37 @@ mod tests {
         )
         .unwrap();
         let edit = PanelLinkEdit::Existing(2);
-        assert!(list.update(edit, &revision, proposed.clone()).is_none());
+        assert!(
+            list.update(edit, &revision, Some(proposed.clone()))
+                .is_none()
+        );
         list.revision = Some(revision.clone());
         assert!(
-            list.update(edit, &"b1".repeat(32), proposed.clone())
+            list.update(edit, &"b1".repeat(32), Some(proposed.clone()))
                 .is_none()
         );
         assert!(
-            list.update(PanelLinkEdit::Existing(0), &revision, proposed.clone())
-                .is_none()
+            list.update(
+                PanelLinkEdit::Existing(0),
+                &revision,
+                Some(proposed.clone())
+            )
+            .is_none()
         );
         assert!(
-            list.update(PanelLinkEdit::Existing(4), &revision, proposed.clone())
-                .is_none()
+            list.update(
+                PanelLinkEdit::Existing(4),
+                &revision,
+                Some(proposed.clone())
+            )
+            .is_none()
         );
         assert!(
-            list.update(edit, &revision, list.links[1].clone())
+            list.update(edit, &revision, Some(list.links[1].clone()))
                 .is_none()
         );
         let update = list
-            .update(edit, &revision, proposed)
+            .update(edit, &revision, Some(proposed))
             .expect("one link replaced");
         let mut expected = supplied;
         expected["links"][1]["url"] = serde_json::json!("https://fixture.invalid/new");
@@ -1569,7 +1616,7 @@ mod tests {
         assert!(!valid_panel_link_revision(&"a".repeat(63)));
         assert!(!valid_panel_link_revision(&"g".repeat(64)));
         assert!(
-            list.update(edit, &"A".repeat(64), list.links[0].clone())
+            list.update(edit, &"A".repeat(64), Some(list.links[0].clone()))
                 .is_none()
         );
     }
@@ -1583,16 +1630,16 @@ mod tests {
             revision: None,
         };
         assert!(
-            list.update(PanelLinkEdit::Append, &revision, link.clone())
+            list.update(PanelLinkEdit::Append, &revision, Some(link.clone()))
                 .is_none()
         );
         list.revision = Some(revision.clone());
         assert!(
-            list.update(PanelLinkEdit::Append, &"b1".repeat(32), link.clone())
+            list.update(PanelLinkEdit::Append, &"b1".repeat(32), Some(link.clone()))
                 .is_none()
         );
         let first = list
-            .update(PanelLinkEdit::Append, &revision, link.clone())
+            .update(PanelLinkEdit::Append, &revision, Some(link.clone()))
             .unwrap();
         assert_eq!(
             serde_json::to_value(first).unwrap(),
@@ -1607,18 +1654,67 @@ mod tests {
             })
             .collect();
         let full = list
-            .update(PanelLinkEdit::Append, &revision, link.clone())
+            .update(PanelLinkEdit::Append, &revision, Some(link.clone()))
             .unwrap();
         assert_eq!(full.links.len(), MAX_PANEL_LINKS);
         assert!(full.links[..MAX_PANEL_LINKS - 1] == list.links);
         assert!(full.links[MAX_PANEL_LINKS - 1] == link);
         list.links = full.links;
         assert!(
-            list.update(PanelLinkEdit::Append, &revision, link)
+            list.update(PanelLinkEdit::Append, &revision, Some(link))
                 .is_none()
         );
         assert!(proposed_panel_link(None, "", "https://fixture.invalid/").is_err());
         assert!(proposed_panel_link(None, "Missing URL", "").is_err());
+    }
+
+    #[test]
+    fn plain_link_removal_preserves_the_other_links_and_can_empty_a_draft() {
+        let revision = "a1".repeat(32);
+        let links = serde_json::json!([
+            {"name":"Same", "url":"https://fixture.invalid/First"},
+            {"name":"Same", "url":"https://fixture.invalid/Second"},
+            {"name":"工\n具", "url":"https://fixture.invalid/Third%20Path"}
+        ]);
+        let mut list: PanelLinkList =
+            serde_json::from_value(serde_json::json!({"links":links})).unwrap();
+        let remove = PanelLinkEdit::Remove(2);
+        assert!(list.update(remove, &revision, None).is_none());
+        list.revision = Some(revision.clone());
+        assert!(list.update(remove, &"b1".repeat(32), None).is_none());
+        assert!(
+            list.update(PanelLinkEdit::Remove(0), &revision, None)
+                .is_none()
+        );
+        assert!(
+            list.update(PanelLinkEdit::Remove(4), &revision, None)
+                .is_none()
+        );
+        assert!(
+            list.update(remove, &revision, Some(list.links[0].clone()))
+                .is_none()
+        );
+        let update = list
+            .update(remove, &revision, None)
+            .expect("selected link removed");
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({
+                "revision":revision, "links":[links[0], links[2]]
+            })
+        );
+        assert_eq!(list.links[1].url, "https://fixture.invalid/Second");
+
+        list.links.truncate(1);
+        let update = list
+            .update(PanelLinkEdit::Remove(1), &revision, None)
+            .expect("last link removed");
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({
+                "revision":revision, "links":[]
+            })
+        );
     }
 
     #[test]
