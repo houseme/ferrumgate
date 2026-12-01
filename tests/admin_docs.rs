@@ -297,6 +297,96 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "mod-nettools", feature = "mod-wol"))]
+#[test]
+fn api_docs_exports_selected_nettools_and_wol_routes_without_loading_deployment() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    const INVALID: &[u8] = b"invalid deployment config";
+    for file in ["nettools.json", "wol.json"] {
+        std::fs::write(config.path().join(file), INVALID)?;
+    }
+
+    for modules in [&["nettools"][..], &["wol"][..], &["nettools", "wol"][..]] {
+        let directory = output.path().join(modules.join("-"));
+        export(config.path(), &directory, modules)?;
+        let spec: Value = serde_json::from_slice(&std::fs::read(directory.join("openapi.json"))?)?;
+        let markdown = std::fs::read_to_string(directory.join("API.md"))?;
+        for (module, path, method, scope) in [
+            ("nettools", "/api/nettools/run", "post", "nettools:write"),
+            ("nettools", "/api/nettools/settings", "get", "nettools:read"),
+            ("nettools", "/api/nettools/tasks", "get", "nettools:read"),
+            (
+                "nettools",
+                "/api/nettools/tasks/{id}",
+                "get",
+                "nettools:read",
+            ),
+            (
+                "nettools",
+                "/api/nettools/tasks/{id}",
+                "delete",
+                "nettools:write",
+            ),
+            ("wol", "/api/wol/devices", "get", "wol:read"),
+            ("wol", "/api/wol/devices/{key}/readiness", "get", "wol:read"),
+            ("wol", "/api/wol/devices/{key}/wake", "post", "wol:write"),
+            ("wol", "/api/wol/devices-group", "put", "wol:write"),
+            ("wol", "/api/wol/settings", "get", "wol:read"),
+        ] {
+            let present = modules.contains(&module);
+            assert_eq!(markdown.contains(path), present, "{path}");
+            if present {
+                assert_eq!(
+                    spec["paths"][path][method]["x-required-scope"], scope,
+                    "{path}"
+                );
+                assert_eq!(
+                    spec["paths"][path][method]["x-token-allowed"], true,
+                    "{path}"
+                );
+            } else {
+                assert!(spec["paths"][path].is_null(), "unexpected {path}");
+            }
+        }
+        assert!(spec["paths"]["/api/frp/status"].is_null());
+        assert!(!markdown.contains("127.0.0.1:9"));
+        assert!(!spec.to_string().contains("127.0.0.1:9"));
+    }
+    assert_eq!(std::fs::read_dir(config.path())?.count(), 2);
+    for file in ["nettools.json", "wol.json"] {
+        assert_eq!(std::fs::read(config.path().join(file))?, INVALID);
+    }
+    Ok(())
+}
+
+#[cfg(any(not(feature = "mod-nettools"), not(feature = "mod-wol")))]
+#[test]
+fn api_docs_rejects_uncompiled_network_modules() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    for (module, built) in [
+        ("nettools", cfg!(feature = "mod-nettools")),
+        ("wol", cfg!(feature = "mod-wol")),
+    ] {
+        if built {
+            continue;
+        }
+        let result = Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .arg("api-docs")
+            .arg(output.path())
+            .args(["--module", module])
+            .output()?;
+        assert!(!result.status.success());
+        let error = String::from_utf8(result.stderr)?;
+        assert!(
+            error.contains(&format!("API documentation module {module} is not built")),
+            "{error}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(output.path())?.count(), 0);
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.
