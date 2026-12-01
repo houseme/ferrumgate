@@ -4,7 +4,8 @@
 
 use std::collections::VecDeque;
 
-use time::OffsetDateTime;
+use schemars::JsonSchema;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::model::limits;
 
@@ -25,6 +26,33 @@ pub struct RunRecord {
     pub output: String,
 }
 
+/// The fixed metadata exposed by the read-only history endpoint.
+#[derive(Debug, serde::Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RunSummary {
+    /// The start of the run in UTC RFC 3339.
+    pub started: String,
+    pub duration_ms: u64,
+    pub success: bool,
+    pub manual: bool,
+    pub skipped: bool,
+}
+
+impl From<&RunRecord> for RunSummary {
+    fn from(record: &RunRecord) -> Self {
+        Self {
+            started: record
+                .started
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| record.started.to_string()),
+            duration_ms: u64::try_from(record.duration.as_millis()).unwrap_or(u64::MAX),
+            success: record.success,
+            manual: record.manual,
+            skipped: record.skipped,
+        }
+    }
+}
+
 /// A bounded record per task: at most [`limits::HISTORY_PER_TASK`] entries,
 /// oldest first.
 #[derive(Clone, Debug, Default)]
@@ -40,7 +68,7 @@ impl History {
     }
 
     /// The records, oldest first.
-    pub fn records(&self) -> impl Iterator<Item = &RunRecord> {
+    pub fn records(&self) -> impl DoubleEndedIterator<Item = &RunRecord> {
         self.0.iter()
     }
 

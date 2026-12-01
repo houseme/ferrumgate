@@ -10,6 +10,7 @@
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
 //! | GET | `/api/cron/tasks` | — | `[TaskView]` (normalized with `nextRun` and `history`) |
+//! | GET | `/api/cron/tasks/{key}/history` | `?limit=1..=20` (default 5) | `{total,history}` with newest retained run metadata first |
 //! | POST | `/api/cron/tasks` | `Task` | created `TaskView` |
 //! | POST | `/api/cron/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, inserted after the source) |
 //! | PUT | `/api/cron/tasks/{key}` | `Task` | replaced `TaskView` |
@@ -23,10 +24,10 @@
 //! | POST | `/api/cron/tasks/{key}/run` | — | run `RecordView`, or `{"ok":true,"skipped":true}` when the previous run is still going, or `500 {"error":…}` on failure |
 //! | POST | `/api/cron/parse` | `{"spec":"…","after"?:"…","count"?:1..=5,"timeZone"?:"…"}` | `{"ok":true,"description":"…"}` plus `nextRun` (UTC RFC 3339 or null) when `after` is supplied, and `nextRuns` with up to `count` timestamps when both are supplied. An explicit IANA `timeZone` applies only to this preview and requires `after`. |
 //!
-//! There is no settings endpoint and no standalone history endpoint: the
-//! run history is a read-only `history` field on each listed task
-//! (`started` in UTC RFC 3339, `durationMs`, `success`, `manual`,
-//! `skipped`, `output`). Mutations validate and persist before publishing
+//! The task list includes the existing `history` field with execution output.
+//! The per-task history endpoint projects `started` in UTC RFC 3339,
+//! `durationMs`, `success`, `manual`, and `skipped` for every caller.
+//! Mutations validate and persist before publishing
 //! the new snapshot. Changes to remarks preserve armed timers. Validation
 //! problems return `400` with `{"error":…,"problems":[{"field":…,"reason":…}]}`.
 //! Batch bodies carry at most 500 keys and all must exist before anything
@@ -42,19 +43,23 @@ use std::{collections::HashMap, sync::Arc};
 use axum::{
     Extension, Json,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, rejection::PathRejection},
+    extract::{
+        DefaultBodyLimit, Path, Query,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::{Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use fg_admin::{ApiRouter, ReadOnly, SECRET_MASK};
+use fg_admin::{ApiRouter, ReadOnly, RouteModels, SECRET_MASK};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 use tokio::sync::RwLock;
 
 use crate::{
-    history::RunRecord,
+    history::{RunRecord, RunSummary},
     model::{FileConfig, Task, limits},
     runtime::{RunNow, Scheduler, embedded_time_zone},
     schedule,
@@ -104,17 +109,42 @@ pub struct RecordView {
 }
 
 fn record_view(record: &RunRecord) -> RecordView {
+    let RunSummary {
+        started,
+        duration_ms,
+        success,
+        manual,
+        skipped,
+    } = RunSummary::from(record);
     RecordView {
-        started: record
-            .started
-            .format(&Rfc3339)
-            .unwrap_or_else(|_| record.started.to_string()),
-        duration_ms: u64::try_from(record.duration.as_millis()).unwrap_or(u64::MAX),
-        success: record.success,
-        manual: record.manual,
-        skipped: record.skipped,
+        started,
+        duration_ms,
+        success,
+        manual,
+        skipped,
         output: record.output.clone(),
     }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HistoryQuery {
+    /// Maximum number of records to return. Defaults to 5.
+    #[serde(default = "default_history_limit")]
+    #[schemars(range(min = 1, max = 20))]
+    limit: usize,
+}
+
+fn default_history_limit() -> usize {
+    5
+}
+
+#[derive(serde::Serialize, JsonSchema)]
+struct HistoryView {
+    /// Number of records currently retained for the task.
+    total: usize,
+    /// Latest retained records, newest insertion first.
+    history: Vec<RunSummary>,
 }
 
 fn task_view(task: Task, scheduler: &Scheduler) -> TaskView {
@@ -139,6 +169,7 @@ fn task_view(task: Task, scheduler: &Scheduler) -> TaskView {
 /// [`mount_admin`] for the management API.
 pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
     let (list, create) = (state.clone(), state.clone());
+    let history = state.clone();
     let (replace, remove) = (state.clone(), state.clone());
     let (copy, enable) = (state.clone(), state.clone());
     let remark = state.clone();
@@ -151,6 +182,10 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             "/api/cron/tasks",
             get(move || async move { tasks_list(list, false).await })
                 .post(move |body: Bytes| async move { tasks_create(create, body).await }),
+        )
+        .route(
+            "/api/cron/tasks/{key}/history",
+            get(move |path, query| tasks_history(history, path, query)),
         )
         .route(
             "/api/cron/tasks/{key}",
@@ -223,6 +258,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
 /// Adds cron operations to the authenticated management API and its OpenAPI document.
 pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let (list, create) = (state.clone(), state.clone());
+    let history = state.clone();
     let (replace, remove) = (state.clone(), state.clone());
     let (copy, enable) = (state.clone(), state.clone());
     let remark = state.clone();
@@ -235,6 +271,15 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
             "/api/cron/tasks",
             "List scheduled tasks",
             move |Extension(ReadOnly(read_only)): Extension<ReadOnly>| tasks_list(list, read_only),
+        )
+        .modeled_route(
+            Method::GET,
+            "/api/cron/tasks/{key}/history",
+            "Read retained run metadata for one scheduled task",
+            RouteModels::default()
+                .query::<HistoryQuery>()
+                .response::<HistoryView>(),
+            move |path, query| tasks_history(history, path, query),
         )
         .route(
             Method::POST,
@@ -525,6 +570,35 @@ async fn tasks_list(state: Arc<RoutesState>, read_only: bool) -> Response {
         })
         .collect();
     Json(views).into_response()
+}
+
+async fn tasks_history(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<HistoryQuery>, QueryRejection>,
+) -> Response {
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(error) => return error.into_response(),
+    };
+    let Ok(Query(HistoryQuery { limit })) = query else {
+        return Failure::Api(StatusCode::BAD_REQUEST, "invalid history query".into())
+            .into_response();
+    };
+    if !(1..=limits::HISTORY_PER_TASK).contains(&limit) {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            format!("limit must be between 1 and {}", limits::HISTORY_PER_TASK),
+        )
+        .into_response();
+    }
+    let config = state.config.read().await;
+    if let Err(error) = locate(&config.tasks, &key) {
+        return error.into_response();
+    }
+    let (total, history) = state.scheduler.history_summary(&key, limit);
+    drop(config);
+    Json(HistoryView { total, history }).into_response()
 }
 
 async fn tasks_create(state: Arc<RoutesState>, body: Bytes) -> Response {

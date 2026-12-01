@@ -635,6 +635,28 @@ async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
     let (status, _) = request(admin, Method::GET, "/api/cron/tasks", None).await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
+    let history_path = format!("/api/cron/tasks/{TASK}/history");
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(logs_read.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, _) = request(admin, Method::GET, &history_path, credential).await?;
+        assert_eq!(status, expected);
+    }
+    let (status, body) = request(admin, Method::GET, &history_path, Some(&read)).await?;
+    assert_eq!(
+        (status, body),
+        (StatusCode::OK, json!({"total": 0, "history": []}))
+    );
+    let (status, _) = request(
+        admin,
+        Method::GET,
+        "/api/cron/tasks/unknown/history",
+        Some(&read),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     let path = format!("/api/cron/tasks/{TASK}/run");
     let (status, _) = request(admin, Method::POST, &path, Some(&read)).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -699,6 +721,56 @@ async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
     assert_eq!(tasks[0]["history"][0]["output"], "********");
     assert_eq!(tasks[0]["enable"], false);
     assert_eq!(tasks[0]["nextRun"], Value::Null);
+
+    let (status, retained) = request(admin, Method::GET, &history_path, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK, "{retained}");
+    assert_eq!(retained["total"], 2);
+    let history = retained["history"]
+        .as_array()
+        .context("retained cron run summaries")?;
+    assert_eq!(history.len(), 2);
+    for (summary, record) in history.iter().zip(
+        tasks[0]["history"]
+            .as_array()
+            .context("cron list history")?
+            .iter()
+            .rev(),
+    ) {
+        assert_eq!(
+            summary,
+            &json!({
+                "started": record["started"],
+                "durationMs": record["durationMs"],
+                "success": record["success"],
+                "manual": record["manual"],
+                "skipped": record["skipped"],
+            })
+        );
+    }
+    let (status, limited) = request(
+        admin,
+        Method::GET,
+        &format!("{history_path}?limit=1"),
+        Some(&write),
+    )
+    .await?;
+    assert_eq!(
+        (status, limited),
+        (
+            StatusCode::OK,
+            json!({"total": 2, "history": [&history[0]]})
+        )
+    );
+    for query in ["limit=0", "limit=21", "limit=1&limit=2", "output=true"] {
+        let (status, _) = request(
+            admin,
+            Method::GET,
+            &format!("{history_path}?{query}"),
+            Some(&read),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "query {query}");
+    }
 
     let log_path = "/api/logs?source=fg_core::cron";
     let (status, _) = request(admin, Method::GET, log_path, Some(&write)).await?;
