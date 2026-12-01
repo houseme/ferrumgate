@@ -204,7 +204,7 @@ pub fn SystemView(
             {administrator.then(|| view! { <OnboardingView/> })}
             <UpdateStateView/>
             <PublicAddressView/>
-            {nettools_enabled.then(|| view! { <NetToolsView/> })}
+            {nettools_enabled.then(|| view! { <NetToolsView administrator/> })}
             <SecurityView/>
             {administrator.then(|| view! { <TwoFactorView on_factor_changed/> })}
             {administrator.then(|| view! { <PasskeysView/> })}
