@@ -27,6 +27,7 @@ const CERTS: &str = "/api/ssl/certs";
 const CERT_ENTRY: &str = "/api/ssl/certs/{key}";
 const CERT_COPY: &str = "/api/ssl/certs/{key}/copy";
 const CERT_ENABLE: &str = "/api/ssl/certs/{key}/enable";
+const CERT_BATCH_DELETE: &str = "/api/ssl/certs-delete";
 const SETTINGS: &str = "/api/ssl/settings";
 const MAX_CERT_CONFIG_WORKERS: usize = 2;
 const MAX_PEM_BYTES: usize = 1024 * 1024;
@@ -95,12 +96,19 @@ struct CertOrder {
     keys: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteUploads {
+    keys: Vec<String>,
+}
+
 pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(MAX_CERT_CONFIG_WORKERS));
     let (list_store, list_workers) = (store.clone(), workers.clone());
     let (upload_store, upload_workers) = (store.clone(), workers.clone());
     let (entry_store, entry_workers) = (store.clone(), workers.clone());
     let (delete_store, delete_workers) = (store.clone(), workers.clone());
+    let (batch_delete_store, batch_delete_workers) = (store.clone(), workers.clone());
     let (copy_store, copy_workers) = (store.clone(), workers.clone());
     let (enable_store, enable_workers) = (store.clone(), workers.clone());
     let (order_store, order_workers) = (store.clone(), workers.clone());
@@ -187,6 +195,18 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 with_config(delete_store, delete_workers, move |store, raw, config| {
                     delete_upload(store, raw, config, &key)
                 })
+            },
+        )
+        .route(
+            Method::POST,
+            CERT_BATCH_DELETE,
+            "Delete disabled uploaded certificates without deployment targets",
+            move |ApiJson(request): ApiJson<DeleteUploads>| {
+                with_config(
+                    batch_delete_store,
+                    batch_delete_workers,
+                    move |store, raw, config| delete_uploads(store, raw, config, request),
+                )
             },
         )
         .route(
@@ -405,16 +425,79 @@ fn delete_upload(
     key: &str,
 ) -> Result<Value, ApiError> {
     let index = upload_entry_index(&config, key)?;
-    let cert = &config.certs[index];
+    ensure_upload_deletable(&config.certs[index])?;
+    config.certs.remove(index);
+    save_config(store, raw, &config)?;
+    Ok(json!({"ok": true}))
+}
+
+fn delete_uploads(
+    store: &ConfigStore,
+    raw: Option<&[u8]>,
+    mut config: FileConfig,
+    request: DeleteUploads,
+) -> Result<Value, ApiError> {
+    if request.keys.is_empty()
+        || request.keys.len() > MAX_BATCH_KEYS
+        || request
+            .keys
+            .iter()
+            .any(|key| key.is_empty() || key.trim() != key.as_str())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid certificate entry keys",
+        ));
+    }
+    let keys: HashSet<_> = request.keys.iter().map(String::as_str).collect();
+    if keys.len() != request.keys.len() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "duplicate certificate entry key",
+        ));
+    }
+    let mut remaining = keys.clone();
+    for cert in &config.certs {
+        let key = cert.key.trim();
+        if !keys.contains(key) {
+            continue;
+        }
+        // Runtime normalization trims keys before assigning unique identities.
+        if key != cert.key.as_str() || !remaining.remove(key) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "certificate configuration contains invalid or duplicate entry keys",
+            ));
+        }
+        ensure_upload_deletable(cert)?;
+    }
+    if !remaining.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "certificate entry not found",
+        ));
+    }
+    config
+        .certs
+        .retain(|cert| !keys.contains(cert.key.as_str()));
+    save_config(store, raw, &config)?;
+    Ok(json!({"ok": true}))
+}
+
+fn ensure_upload_deletable(cert: &Cert) -> Result<(), ApiError> {
+    if cert.source != CertSource::Upload {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "only the uploaded certificate source is supported",
+        ));
+    }
     if cert.enable || !cert.deploys.is_empty() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "certificate must be disabled and have no deployment targets",
         ));
     }
-    config.certs.remove(index);
-    save_config(store, raw, &config)?;
-    Ok(json!({"ok": true}))
+    Ok(())
 }
 
 fn set_upload_enabled(
@@ -744,8 +827,46 @@ mod tests {
         let error = delete_upload(&store, Some(&raw), stale, "target")
             .expect_err("stale deletion must fail");
         assert_eq!(error.status, StatusCode::CONFLICT);
+        let stale = serde_json::from_slice(&raw)?;
+        let error = delete_uploads(
+            &store,
+            Some(&raw),
+            stale,
+            DeleteUploads {
+                keys: vec!["target".into()],
+            },
+        )
+        .expect_err("stale batch deletion must fail");
+        assert_eq!(error.status, StatusCode::CONFLICT);
         assert_eq!(store.load_raw(CONFIG)?, current);
         assert!(store.versions(CONFIG)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_upload_delete_rejects_a_key_collision_after_normalization() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        store.save(
+            CONFIG,
+            &json!({"certs": [
+                {"key": "draft", "source": "upload"},
+                {"key": " draft ", "source": "upload", "enable": true}
+            ]}),
+        )?;
+        let raw = store.load_raw(CONFIG)?.expect("saved certificate config");
+        let config = serde_json::from_slice(&raw)?;
+        let error = delete_uploads(
+            &store,
+            Some(&raw),
+            config,
+            DeleteUploads {
+                keys: vec!["draft".into()],
+            },
+        )
+        .expect_err("deletion could reassign the runtime key of the remaining certificate");
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw(CONFIG)?, Some(raw));
         Ok(())
     }
 

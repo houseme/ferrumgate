@@ -26,6 +26,7 @@ use tokio_rustls::TlsConnector;
 const CERTS: &str = "/api/ssl/certs";
 const CERT_GROUP: &str = "/api/ssl/certs-group";
 const CERT_ORDER: &str = "/api/ssl/certs-order";
+const CERT_BATCH_DELETE: &str = "/api/ssl/certs-delete";
 const SETTINGS: &str = "/api/ssl/settings";
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -360,6 +361,10 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
     );
     assert_eq!(
         docs["paths"][CERT_ORDER]["put"]["x-required-scope"],
+        "ssl:write"
+    );
+    assert_eq!(
+        docs["paths"][CERT_BATCH_DELETE]["post"]["x-required-scope"],
         "ssl:write"
     );
     assert_eq!(
@@ -1097,6 +1102,114 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         let live = connect_activated()
             .await?
             .context("connect after activation reload")?;
+        assert_eq!(peer(&live).as_ref(), Some(activation_cert.der()));
+        check_certificate().await?;
+
+        let mut dormant = stage["certs"][redundant_index].clone();
+        dormant["key"] = "extra-draft".into();
+        stage["certs"]
+            .as_array_mut()
+            .context("SSL entries")?
+            .push(dormant);
+        store.save("ssl", &stage)?;
+        let before_batch = store.load_raw("ssl")?.context("SSL before batch delete")?;
+        let versions_before = store.versions("ssl")?.len();
+        let drafts = json!({"keys": ["redundant-upload", "extra-draft"]});
+        let writer_scope = Some(writer.as_str());
+        for (token, payload, expected) in [
+            (None, drafts.clone(), StatusCode::UNAUTHORIZED),
+            (Some(read.as_str()), drafts.clone(), StatusCode::FORBIDDEN),
+            (writer_scope, json!({"keys": []}), StatusCode::BAD_REQUEST),
+            (
+                writer_scope,
+                json!({"keys": [" "]}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                writer_scope,
+                json!({"keys": ["extra-draft", "extra-draft"]}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                writer_scope,
+                json!({"keys": (0..501).map(|n| n.to_string()).collect::<Vec<_>>()}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                writer_scope,
+                json!({"keys": ["extra-draft", "missing"]}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                writer_scope,
+                json!({"keys": ["extra-draft", "pending"]}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                writer_scope,
+                json!({"keys": ["extra-draft", "activation-draft"]}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                writer_scope,
+                json!({"keys": ["extra-draft", "deployment-draft"]}),
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let (status, response) = call_with_body(
+                admin,
+                Method::POST,
+                CERT_BATCH_DELETE,
+                token,
+                payload.to_string().into(),
+            )
+            .await?;
+            assert_eq!(status, expected);
+            assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
+            assert_eq!(
+                store.load_raw("ssl")?.as_deref(),
+                Some(before_batch.as_slice())
+            );
+            assert_eq!(store.versions("ssl")?.len(), versions_before);
+        }
+        let (status, headers, response) = call_with_headers(
+            admin,
+            Method::POST,
+            CERT_BATCH_DELETE,
+            writer_scope,
+            drafts.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response)?,
+            json!({"ok": true})
+        );
+        let versions = store.versions("ssl")?;
+        assert_eq!(versions.len(), versions_before + 1);
+        assert_eq!(store.read_version("ssl", &versions[0].id)?, before_batch);
+        stage["certs"]
+            .as_array_mut()
+            .context("SSL entries")?
+            .retain(|cert| cert["key"] != "redundant-upload" && cert["key"] != "extra-draft");
+        let persisted = store.load_raw("ssl")?.context("SSL after batch delete")?;
+        assert!(serde_json::from_slice::<Value>(&persisted)? == stage);
+        let (status, _) = call_with_body(
+            admin,
+            Method::POST,
+            CERT_BATCH_DELETE,
+            writer_scope,
+            drafts.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(store.versions("ssl")?.len(), versions_before + 1);
+        check_certificate().await?;
+        reload().await?;
+        let live = connect_activated()
+            .await?
+            .context("connect after reloading the deleted batch")?;
         assert_eq!(peer(&live).as_ref(), Some(activation_cert.der()));
         check_certificate().await?;
     }

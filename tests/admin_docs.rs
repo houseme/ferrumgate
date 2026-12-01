@@ -54,6 +54,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/webservice/import/npm", "post", "webservice:write"),
         ("/api/portforward/rules", "get", "portforward:read"),
         ("/api/ssl/certs/{key}", "put", "ssl:write"),
+        ("/api/ssl/certs-delete", "post", "ssl:write"),
         ("/api/status", "get", "status:read"),
         ("/api/system/info", "get", "status:read"),
         ("/api/logs", "get", "logs:read"),
