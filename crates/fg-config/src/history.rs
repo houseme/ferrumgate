@@ -250,14 +250,26 @@ impl ConfigStore {
     pub fn recent_history_versions(&self, name: &str) -> Result<(Vec<Version>, bool)> {
         validate_name(name)?;
         let history = self.lock.lock().expect("config store lock poisoned");
-        if SKIP.contains(&name)
-            || history.skip.contains(name)
-            || !check_dir(&self.dir.join("history"))?
-        {
+        if history.skip.contains(name) {
+            return Ok((Vec::new(), false));
+        }
+        Self::recent_history_metadata(&self.dir, name)
+    }
+
+    /// Reads retained history metadata in an existing directory without opening
+    /// a writable store or changing the directory's permissions.
+    pub fn recent_history_versions_at(dir: &Path, name: &str) -> Result<(Vec<Version>, bool)> {
+        validate_name(name)?;
+        Self::recent_history_metadata(dir, name)
+    }
+
+    fn recent_history_metadata(dir: &Path, name: &str) -> Result<(Vec<Version>, bool)> {
+        let history_dir = dir.join("history");
+        if SKIP.contains(&name) || !check_dir(&history_dir)? {
             return Ok((Vec::new(), false));
         }
         let mut remaining = MAX_METADATA_ENTRIES;
-        let mut versions = history_file_metadata(&self.version_dir(name), &mut remaining)?
+        let mut versions = history_file_metadata(&history_dir.join(name), &mut remaining)?
             .collect::<Result<Vec<_>>>()?;
         versions.sort_unstable_by(|left, right| right.id.cmp(&left.id));
         let truncated = versions.len() > DEFAULT_HISTORY_KEEP;
