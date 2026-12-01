@@ -947,11 +947,13 @@ fn VolumeInventory() -> impl IntoView {
     let volumes = RwSignal::new(None::<Vec<Volume>>);
     let read = RwSignal::new(InventoryRead::Idle);
     let query = RwSignal::new(String::new());
+    let driver = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
         volumes.with(|rows| {
-            rows.as_ref()
-                .map(|rows| query.with(|query| matching_volumes(rows, query)))
+            rows.as_ref().map(|rows| {
+                query.with(|query| driver.with(|driver| matching_volumes(rows, query, driver)))
+            })
         })
     });
     Effect::new(move |_| {
@@ -975,6 +977,7 @@ fn VolumeInventory() -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested_page.set(1);
                         })/>
+                    {driver_filter_input("docker-volume-driver", "卷驱动（完全匹配）", driver, requested_page)}
                 </Show>
             </div>
             <div role="status">
@@ -987,8 +990,30 @@ fn VolumeInventory() -> impl IntoView {
     }
 }
 
-fn matching_volumes(volumes: &[Volume], query: &str) -> Vec<usize> {
-    let indexed = volumes.iter().enumerate().collect::<Vec<_>>();
+fn driver_filter_input(
+    id: &'static str,
+    label: &'static str,
+    driver: RwSignal<String>,
+    requested_page: RwSignal<usize>,
+) -> impl IntoView {
+    view! {
+        <label for=id>{label}</label>
+        <input id=id type="search" maxlength="255"
+            prop:value=move || driver.get()
+            on:input=move |event| batch(|| {
+                driver.set(event_target_value(&event));
+                requested_page.set(1);
+            })/>
+    }
+}
+
+fn matching_volumes(volumes: &[Volume], query: &str, driver: &str) -> Vec<usize> {
+    let driver = driver.trim();
+    let indexed = volumes
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| driver.is_empty() || row.driver.eq_ignore_ascii_case(driver))
+        .collect::<Vec<_>>();
     filter_sorted(
         &indexed,
         query,
@@ -1072,13 +1097,7 @@ fn NetworkInventory() -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested_page.set(1);
                         })/>
-                    <label for="docker-network-driver">"网络驱动（完全匹配）"</label>
-                    <input id="docker-network-driver" type="search" maxlength="255"
-                        prop:value=move || driver.get()
-                        on:input=move |event| batch(|| {
-                            driver.set(event_target_value(&event));
-                            requested_page.set(1);
-                        })/>
+                    {driver_filter_input("docker-network-driver", "网络驱动（完全匹配）", driver, requested_page)}
                     <label for="docker-network-internal">"内部网络"</label>
                     <select id="docker-network-internal" prop:value=move || match internal.get() {
                         None => "all",
@@ -1654,14 +1673,17 @@ mod tests {
             r#"[
                 {"name":"z-cache","driver":"local","mountpoint":"/private/fixture"},
                 {"name":"archive","driver":"vendor/plugin:1"},
-                {"name":"a-cache","driver":"local"}
+                {"name":"a-cache","driver":"local"},
+                {"name":"b-cache","driver":"local-fast"}
             ]"#,
         )
         .unwrap();
-        assert_eq!(matching_volumes(&rows, ""), [2, 1, 0]);
-        assert_eq!(matching_volumes(&rows, " CACHE "), [2, 0]);
-        assert_eq!(matching_volumes(&rows, "vendor/plugin:1"), [1]);
-        assert!(matching_volumes(&rows, "fixture").is_empty());
+        assert_eq!(matching_volumes(&rows, "", ""), [2, 1, 3, 0]);
+        assert_eq!(matching_volumes(&rows, " CACHE ", ""), [2, 3, 0]);
+        assert_eq!(matching_volumes(&rows, " CACHE ", " LOCAL "), [2, 0]);
+        assert_eq!(matching_volumes(&rows, "", "vendor/plugin:1"), [1]);
+        assert!(matching_volumes(&rows, "archive", "local").is_empty());
+        assert!(matching_volumes(&rows, "fixture", "").is_empty());
     }
 
     #[test]
