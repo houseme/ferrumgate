@@ -482,11 +482,12 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
     let selected = RwSignal::new(None::<(String, String)>);
     let query = RwSignal::new(String::new());
     let enabled_filter = RwSignal::new(None::<bool>);
+    let sort_by_name = RwSignal::new(false);
     let page_number = RwSignal::new(1_usize);
     let confirmation = RwSignal::new(None::<PanelAction>);
     let editing = RwSignal::new(false);
     let notice = RwSignal::new(None::<String>);
-    let reset_filtered_selection = move || {
+    let reset_list_selection = move || {
         page_number.set(1);
         selected.set(None);
         confirmation.set(None);
@@ -557,7 +558,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                         on:input=move |event| {
                             batch(|| {
                                 query.set(event_target_value(&event));
-                                reset_filtered_selection();
+                                reset_list_selection();
                             });
                         }/>
                     <label for="panel-status-filter">"面板状态"</label>
@@ -573,12 +574,24 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                         };
                         batch(|| {
                             enabled_filter.set(enabled);
-                            reset_filtered_selection();
+                            reset_list_selection();
                         });
                     }>
                         <option value="all">"全部状态"</option>
                         <option value="enabled">"已启用"</option>
                         <option value="disabled">"已停用"</option>
+                    </select>
+                    <label for="panel-display-order">"显示顺序"</label>
+                    <select id="panel-display-order"
+                        prop:value=move || if sort_by_name.get() { "name" } else { "saved" }
+                        on:change=move |event| {
+                            batch(|| {
+                                sort_by_name.set(event_target_value(&event) == "name");
+                                reset_list_selection();
+                            });
+                        }>
+                        <option value="saved">"保存顺序"</option>
+                        <option value="name">"名称升序"</option>
                     </select>
                 })}
             </div>
@@ -589,7 +602,10 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                     Load::Ready(rows) if rows.is_empty() => return status("暂无导航面板。").into_any(),
                     Load::Ready(rows) => rows,
                 };
-                let filtered = filter_panels(rows, &query.get(), enabled_filter.get());
+                let mut filtered = filter_panels(rows, &query.get(), enabled_filter.get());
+                if sort_by_name.get() {
+                    sort_panels_by_name(&mut filtered);
+                }
                 let page = paginate(&filtered, page_number.get(), DEFAULT_PAGE_SIZE);
                 if page.rows.is_empty() {
                     return status("没有匹配的导航面板。").into_any();
@@ -1576,6 +1592,10 @@ fn filter_panels<'a>(
     matched
 }
 
+fn sort_panels_by_name(rows: &mut [&PanelSummary]) {
+    rows.sort_by_cached_key(|panel| label(&panel.name, &panel.key).to_lowercase());
+}
+
 fn filter_listeners<'a>(rows: &'a [Listener], query: &str) -> Vec<&'a Listener> {
     filter_sorted(
         rows,
@@ -2352,6 +2372,42 @@ mod tests {
         });
         assert_eq!(filter_panels(&rows, "", None).len(), MAX_PANELS);
         assert!(filter_panels(&rows, "outside-limit", Some(false)).is_empty());
+    }
+
+    #[test]
+    fn panel_name_order_uses_visible_names_and_keeps_saved_tie_order() {
+        let rows: Vec<_> = [
+            ("zulu", "Zulu", false),
+            ("saved-first", "aLPhA", false),
+            ("Bravo", "", false),
+            ("saved-second", "ALpha", false),
+            ("excluded", "Aardvark", true),
+        ]
+        .into_iter()
+        .map(|(key, name, enable)| PanelSummary {
+            key: key.into(),
+            name: name.into(),
+            group: "Operations".into(),
+            enable,
+        })
+        .collect();
+        let keys = |rows: &[&PanelSummary]| {
+            rows.iter()
+                .map(|panel| panel.key.clone())
+                .collect::<Vec<_>>()
+        };
+        let mut matches = filter_panels(&rows, "OPERATIONS", Some(false));
+        let saved_order = ["zulu", "saved-first", "Bravo", "saved-second"];
+        assert_eq!(keys(&matches), saved_order);
+        sort_panels_by_name(&mut matches);
+        assert_eq!(
+            keys(&matches),
+            ["saved-first", "saved-second", "Bravo", "zulu"]
+        );
+        assert_eq!(
+            keys(&filter_panels(&rows, "OPERATIONS", Some(false))),
+            saved_order
+        );
     }
 
     #[test]
