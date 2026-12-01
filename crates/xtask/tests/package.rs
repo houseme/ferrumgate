@@ -1132,8 +1132,8 @@ fn release_docker_image_uses_the_verified_management_ui_artifact() {
     let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     let (_, image) = workflow.split_once("\n  image:\n").unwrap();
     let (prepare, build) = image
-        .split_once("        uses: docker/build-push-action@")
-        .unwrap();
+        .split_once("\n        uses: docker/build-push-action@")
+        .expect("image job has a Docker build action");
     assert!(prepare.contains("needs: admin-ui\n"));
     assert!(prepare.contains("artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}\n"));
     assert!(prepare.contains("path: ${{ runner.temp }}/release-admin-ui\n"));
@@ -1184,6 +1184,58 @@ fn release_openwrt_packages_reuse_built_linux_binaries_and_the_verified_ui() {
     assert!(upload.contains("${{ runner.temp }}/openwrt-packages/*.ipk\n"));
     assert!(upload.contains("${{ runner.temp }}/openwrt-packages/*.apk\n"));
     assert!(upload.contains("if-no-files-found: error\n"));
+}
+
+#[test]
+fn release_workflow_validation_is_manual_and_skips_registry_publication() {
+    let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect(".github/workflows/release.yml exists");
+    let (_, dispatch) = workflow
+        .split_once("\n  workflow_dispatch:\n")
+        .expect("release accepts manual dispatch");
+    let (_, input) = dispatch
+        .split_once("\n      validate_only:\n")
+        .expect("manual release accepts validate_only");
+    let properties: Vec<_> = input
+        .lines()
+        .take_while(|line| line.starts_with("        "))
+        .map(str::trim)
+        .collect();
+    assert!(properties.contains(&"type: boolean"));
+    assert!(properties.contains(&"default: false"));
+
+    let (_, image) = workflow.split_once("\n  image:\n").unwrap();
+    assert!(image.contains(
+        "RELEASE_VALIDATE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.validate_only }}\n"
+    ));
+    for (registry, condition) in [
+        (
+            "registry: ghcr.io",
+            "if: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}",
+        ),
+        (
+            "username: ${{ secrets.DOCKERHUB_USERNAME }}",
+            "if: ${{ env.RELEASE_VALIDATE_ONLY != 'true' && env.DOCKERHUB_ENABLED == 'true' }}",
+        ),
+    ] {
+        let login = image
+            .split("\n      - ")
+            .find(|step| {
+                step.contains("\n        uses: docker/login-action@") && step.contains(registry)
+            })
+            .unwrap_or_else(|| panic!("missing registry login step for {registry}"));
+        assert!(
+            login.lines().any(|line| line.trim() == condition),
+            "missing validation guard for {registry}"
+        );
+    }
+    let (_, build) = image
+        .split_once("\n        uses: docker/build-push-action@")
+        .expect("image job has a Docker build action");
+    assert!(build.contains("push: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}\n"));
+    assert!(build.contains(
+        "outputs: ${{ env.RELEASE_VALIDATE_ONLY == 'true' && 'type=cacheonly' || '' }}\n"
+    ));
 }
 
 #[test]

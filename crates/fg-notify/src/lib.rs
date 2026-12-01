@@ -776,6 +776,7 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
         DdnsFailed {
             task: &'a str,
             task_key: &'a str,
+            record: Option<&'a str>,
             error: &'a str,
         },
     }
@@ -802,16 +803,20 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             Kind::BackupFailed => arg("target")
                 .zip(arg("error"))
                 .map(|(target, error)| DefaultFallback::BackupFailed { target, error }),
-            // A round failure has exactly these three arguments. Record
-            // failures also carry a record name and keep the original fallback.
-            Kind::DdnsFailed if event.module == "ddns" && event.args.len() == 3 => arg("task")
-                .zip(arg("taskKey"))
-                .zip(arg("error"))
-                .map(|((task, task_key), error)| DefaultFallback::DdnsFailed {
-                    task,
-                    task_key,
-                    error,
-                }),
+            Kind::DdnsFailed if event.module == "ddns" => {
+                // The producer includes the record name only for record failures.
+                let record = arg("record");
+                arg("task")
+                    .zip(arg("taskKey"))
+                    .zip(arg("error"))
+                    .filter(|_| event.args.len() == 3 + usize::from(record.is_some()))
+                    .map(|((task, task_key), error)| DefaultFallback::DdnsFailed {
+                        task,
+                        task_key,
+                        record,
+                        error,
+                    })
+            }
             _ => None,
         }
     } else {
@@ -822,6 +827,9 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
         title = match &fallback {
             Some(DefaultFallback::BackupDone { .. }) => fg_i18n::tr!(lang, "配置备份完成"),
             Some(DefaultFallback::BackupFailed { .. }) => fg_i18n::tr!(lang, "配置备份失败"),
+            Some(DefaultFallback::DdnsFailed {
+                record: Some(_), ..
+            }) => fg_i18n::tr!(lang, "DDNS 记录同步失败"),
             Some(DefaultFallback::DdnsFailed { .. }) => fg_i18n::tr!(lang, "DDNS 同步失败"),
             None => info.name.to_owned(),
         };
@@ -847,6 +855,20 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             Some(DefaultFallback::DdnsFailed {
                 task,
                 task_key,
+                record: Some(record),
+                error,
+            }) => fg_i18n::tr!(
+                lang,
+                "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}",
+                task = task,
+                taskKey = task_key,
+                record = record,
+                error = error,
+            ),
+            Some(DefaultFallback::DdnsFailed {
+                task,
+                task_key,
+                record: None,
                 error,
             }) => fg_i18n::tr!(
                 lang,
@@ -1292,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn ddns_failure_localizes_only_the_complete_round_event() {
+    fn ddns_round_failure_localizes_only_the_complete_default_event() {
         let settings = Settings::default();
         let mut event = Event::new(Kind::DdnsFailed, "ddns");
         event.args = vec![
@@ -1334,21 +1356,63 @@ mod tests {
         assert_eq!(overridden.body, "Custom failure for Fixture DDNS");
 
         event.message_key = Kind::DdnsFailed.info().description_key;
-        event
-            .args
-            .insert(2, ("record", "fixture.example.test".into()));
-        event.args[3].1 = "RateLimited".into();
-        let record = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
-        assert_eq!(record.title, "ddns.failed");
-        assert_eq!(
-            record.body,
-            "task=Fixture DDNS、taskKey=fixture-key、record=fixture.example.test、error=RateLimited"
-        );
-
         event.args.truncate(2);
         let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
         assert_eq!(incomplete.title, "ddns.failed");
         assert_eq!(incomplete.body, "task=Fixture DDNS、taskKey=fixture-key");
+    }
+
+    #[test]
+    fn ddns_record_failure_localizes_only_the_complete_default_event() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::DdnsFailed, "ddns");
+        event.args = vec![
+            ("task", "Fixture DDNS".into()),
+            ("taskKey", "fixture-key".into()),
+            ("record", "fixture.example.test".into()),
+            ("error", "RateLimited".into()),
+        ];
+        event.fields.push(("value", "private-marker".into()));
+        let source = build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+        assert_eq!(source.title, "DDNS 记录同步失败");
+        assert_eq!(
+            source.body,
+            "DDNS 任务 Fixture DDNS（fixture-key）的记录 fixture.example.test 同步失败。RateLimited"
+        );
+        let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        if fg_i18n::BUILT.contains(&"en") {
+            assert_eq!(english.title, "DDNS record synchronization failed");
+            assert_eq!(
+                english.body,
+                "DDNS task Fixture DDNS (fixture-key) failed to synchronize record fixture.example.test. RateLimited"
+            );
+        } else {
+            assert_eq!(english.title, source.title);
+            assert_eq!(english.body, source.body);
+        }
+        assert!(!english.body.contains("private-marker"));
+
+        let template = "Own message {message}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "ddns.failed");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message task=Fixture DDNS、taskKey=fixture-key、record=fixture.example.test、error=RateLimited"
+        );
+
+        event.message_key = "Custom failure for {record}";
+        let overridden = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(overridden.title, "ddns.failed");
+        assert_eq!(overridden.body, "Custom failure for fixture.example.test");
+
+        event.message_key = Kind::DdnsFailed.info().description_key;
+        event.args[2].1.clear();
+        let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(incomplete.title, "ddns.failed");
+        assert_eq!(
+            incomplete.body,
+            "task=Fixture DDNS、taskKey=fixture-key、record=、error=RateLimited"
+        );
     }
 
     #[test]

@@ -23,8 +23,18 @@ fn event_templates_follow_the_compiled_tier_and_keep_named_parameters() {
                 ("taskKey", "fixture-key"),
             ][..],
         ),
+        (
+            "DDNS 记录同步失败",
+            "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}",
+            &[
+                ("error", "RateLimited"),
+                ("record", "fixture.example.test"),
+                ("task", "Fixture DDNS"),
+                ("taskKey", "fixture-key"),
+            ][..],
+        ),
     ] {
-        let expected = args.iter().map(|&(name, _)| name).collect::<Vec<_>>();
+        let expected = fg_i18n::format::placeholders(body);
         let arguments = args
             .iter()
             .map(|&(name, value)| (name, value.to_owned()))
@@ -34,9 +44,11 @@ fn event_templates_follow_the_compiled_tier_and_keep_named_parameters() {
             assert_eq!(tr(language, title) != title, translated, "{language}");
             let template = tr(language, body);
             assert_eq!(template != body, translated, "{language}");
-            let mut placeholders = fg_i18n::format::placeholders(&template);
-            placeholders.sort_unstable();
-            assert_eq!(placeholders, expected, "{language}");
+            assert_eq!(
+                fg_i18n::format::placeholders(&template),
+                expected,
+                "{language}"
+            );
             let rendered = tr_args(language, body, &arguments);
             assert!(
                 args.iter().all(|(_, value)| rendered.contains(*value)),
