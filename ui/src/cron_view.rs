@@ -14,6 +14,7 @@ const RUN_LOG_SOURCE: &str = "fg_core::cron";
 const RUN_LOG_LIMIT: usize = 20;
 const REMARK_MAX_CHARS: usize = 512;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
+const TASK_HISTORY_LIMIT: usize = 20;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +23,10 @@ struct Task {
     name: String,
     remark: String,
     spec: String,
+    #[serde(default)]
+    group: String,
+    #[serde(rename = "type", default)]
+    kind: TaskKind,
     enable: bool,
     next_run: Option<String>,
     history: Vec<HistoryRecord>,
@@ -33,6 +38,74 @@ impl Task {
             "已启用"
         } else {
             "已停用"
+        }
+    }
+
+    fn group_label(&self) -> &str {
+        let group = self.group.trim();
+        if group.is_empty() {
+            "未分组"
+        } else if group.len() > 256
+            || group.chars().count() > 64
+            || group.contains(['/', '\\'])
+            || group.chars().any(char::is_control)
+        {
+            "分组不可显示"
+        } else {
+            group
+        }
+    }
+
+    fn timer(&self) -> Timer<'_> {
+        if !self.enable {
+            return Timer::Disabled;
+        }
+        match self.next_run.as_deref() {
+            Some(at) if utc_timestamp_key(at).is_some() => Timer::Armed(at),
+            Some(_) => Timer::InvalidTime,
+            None => Timer::Unarmed,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum TaskKind {
+    Command,
+    Http,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl TaskKind {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Command => "命令",
+            Self::Http => "HTTP",
+            Self::Unknown => "未提供",
+        }
+    }
+}
+
+enum Timer<'a> {
+    Armed(&'a str),
+    Disabled,
+    Unarmed,
+    InvalidTime,
+}
+
+impl Timer<'_> {
+    fn view(self) -> AnyView {
+        match self {
+            Self::Armed(at) => {
+                let text = at.to_owned();
+                let attribute = text.clone();
+                view! { <time datetime=attribute>{text}</time> }.into_any()
+            }
+            Self::Disabled => "任务已停用".into_any(),
+            Self::Unarmed => "尚未安排".into_any(),
+            Self::InvalidTime => "时间不可用".into_any(),
         }
     }
 }
@@ -397,7 +470,7 @@ fn task_row(
     let name = task.name.clone();
     let remark = task.remark.clone();
     let spec = task.spec.clone();
-    let next_run = task.next_run.clone();
+    let next_run = task.timer().view();
     let enabled_label = task.enabled_label();
     let status_class = if task.enable {
         "module-status enabled"
@@ -421,7 +494,7 @@ fn task_row(
         <tr>
             <th scope="row">{name}</th><td>{remark}</td><td>{spec}</td>
             <td><span class=status_class>{enabled_label}</span></td>
-            <td>{next_run.unwrap_or_else(|| "未安排".into())}</td>
+            <td>{next_run}</td>
             <td>
                 <button type="button" class="quiet" aria-label=history_label
                     aria-expanded=move || if expanded.get() == Some(index) { "true" } else { "false" }
@@ -438,10 +511,13 @@ fn task_row(
 
 fn history_view(task: &Task) -> impl IntoView + use<> {
     let title = format!("执行记录 · {}", task.name);
+    let kind = task.kind.label();
+    let group = task.group_label().to_owned();
+    let timer = task.timer().view();
     let body = if task.history.is_empty() {
         view! { <p class="list-empty">"暂无执行记录。"</p> }.into_any()
     } else {
-        let rows = task.history.iter().rev().map(|entry| {
+        let rows = task.history.iter().rev().take(TASK_HISTORY_LIMIT).map(|entry| {
             let started = entry.started.clone();
             let elapsed = format!("{} ms", entry.duration_ms);
             let trigger = if entry.manual { "手动" } else { "定时" };
@@ -470,6 +546,12 @@ fn history_view(task: &Task) -> impl IntoView + use<> {
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="cron-history-heading">
             <h2 id="cron-history-heading">{title}</h2>
+            <p class="help">"状态取自本次读取的任务清单。"</p>
+            <dl class="metrics">
+                <div><dt>"任务类型"</dt><dd>{kind}</dd></div>
+                <div><dt>"分组"</dt><dd>{group}</dd></div>
+                <div><dt>"下次运行（UTC）"</dt><dd>{timer}</dd></div>
+            </dl>
             {body}
         </section>
     }
@@ -662,6 +744,41 @@ fn SchedulePreview() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loaded_task_metadata_distinguishes_armed_disabled_and_unknown_timers() {
+        let mut task: Task = serde_json::from_str(
+            r#"{"key":"fixture","name":"Job","remark":"","spec":"@daily",
+                "group":"Operations","type":"http","enable":true,
+                "nextRun":"2026-12-01T00:00:00Z","history":[],
+                "command":"ignored","http":{"url":"ignored","headers":["ignored"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(task.kind.label(), "HTTP");
+        assert_eq!(task.group_label(), "Operations");
+        assert!(matches!(task.timer(), Timer::Armed("2026-12-01T00:00:00Z")));
+        task.enable = false;
+        assert!(matches!(task.timer(), Timer::Disabled));
+        task.enable = true;
+        task.next_run = None;
+        assert!(matches!(task.timer(), Timer::Unarmed));
+        task.next_run = Some("2026-12-01T00:00:00+00:00".into());
+        assert!(matches!(task.timer(), Timer::InvalidTime));
+        task.group = "/private/fixture".into();
+        assert_eq!(task.group_label(), "分组不可显示");
+    }
+
+    #[test]
+    fn old_task_snapshot_without_kind_or_group_uses_safe_defaults() {
+        let task: Task = serde_json::from_str(
+            r#"{"key":"fixture","name":"Old Job","remark":"","spec":"@daily",
+                "enable":false,"nextRun":null,"history":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(task.kind.label(), "未提供");
+        assert_eq!(task.group_label(), "未分组");
+        assert!(matches!(task.timer(), Timer::Disabled));
+    }
 
     #[test]
     fn remark_route_accepts_only_cron_item_keys() {
