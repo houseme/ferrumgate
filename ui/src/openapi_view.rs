@@ -64,8 +64,8 @@ struct Operation {
     scope: Option<String>,
     #[serde(rename = "x-token-allowed")]
     token_allowed: Option<bool>,
-    #[serde(rename = "x-stream", default)]
-    stream: bool,
+    #[serde(rename = "x-stream")]
+    stream: Option<bool>,
     #[serde(rename = "x-upload-max-bytes")]
     upload_limit: Option<u64>,
 }
@@ -76,6 +76,21 @@ impl Operation {
             Some(true) => "支持令牌",
             Some(false) => "不支持令牌",
             None => "未声明令牌支持",
+        }
+    }
+
+    fn upload_limit(&self) -> Option<u64> {
+        self.upload_limit.filter(|&limit| limit > 0)
+    }
+
+    fn transport(&self) -> &'static str {
+        if self.upload_limit().is_some() {
+            return "上传";
+        }
+        match self.stream {
+            Some(true) => "流式",
+            Some(false) => "普通",
+            None => "未声明",
         }
     }
 }
@@ -218,6 +233,7 @@ struct Catalogue {
     access: BTreeSet<String>,
     tokens: BTreeSet<String>,
     domains: BTreeSet<String>,
+    transports: BTreeSet<String>,
 }
 
 impl Catalogue {
@@ -231,6 +247,7 @@ impl Catalogue {
         let mut access = BTreeSet::new();
         let mut tokens = BTreeSet::new();
         let mut domains = BTreeSet::new();
+        let mut transports = BTreeSet::new();
         for (path, item) in document.paths {
             let Some(module) = path
                 .strip_prefix("/api/")
@@ -265,6 +282,10 @@ impl Catalogue {
                 if !tokens.contains(token) {
                     tokens.insert(token.to_owned());
                 }
+                let transport = entry.operation.transport();
+                if !transports.contains(transport) {
+                    transports.insert(transport.to_owned());
+                }
                 for domain in entry.scope_domains() {
                     if !domains.contains(domain) {
                         domains.insert(domain.to_owned());
@@ -280,17 +301,14 @@ impl Catalogue {
             access,
             tokens,
             domains,
+            transports,
         })
     }
 
     fn matching(
         &self,
         query: &str,
-        module: &str,
-        method: &str,
-        access: &str,
-        token: &str,
-        domain: &str,
+        [module, method, access, token, domain, transport]: [&str; 6],
     ) -> Vec<usize> {
         let candidates = self
             .entries
@@ -302,6 +320,7 @@ impl Catalogue {
                     && (access.is_empty() || row.access() == access)
                     && (token.is_empty() || row.operation.token_support() == token)
                     && (domain.is_empty() || row.scope_domains().any(|scope| scope == domain))
+                    && (transport.is_empty() || row.operation.transport() == transport)
             })
             .collect::<Vec<_>>();
         filter_sorted(
@@ -328,7 +347,7 @@ enum DocumentRead {
 fn load_document(
     snapshot: CatalogueSnapshot,
     read: RwSignal<DocumentRead>,
-    filters: [RwSignal<String>; 5],
+    filters: [RwSignal<String>; 6],
     page: RwSignal<usize>,
 ) {
     read.set(DocumentRead::Pending);
@@ -343,7 +362,7 @@ fn load_document(
 fn finish_document_load(
     snapshot: CatalogueSnapshot,
     read: RwSignal<DocumentRead>,
-    filters: [RwSignal<String>; 5],
+    filters: [RwSignal<String>; 6],
     page: RwSignal<usize>,
     result: Result<Catalogue, Error>,
 ) {
@@ -356,6 +375,7 @@ fn finish_document_load(
                     &catalogue.access,
                     &catalogue.tokens,
                     &catalogue.domains,
+                    &catalogue.transports,
                 ]) {
                     if selected
                         .try_with_untracked(|value| !value.is_empty() && !options.contains(value))
@@ -394,7 +414,7 @@ fn read_notice(error: &Error) -> &'static str {
 
 fn clear_filters(
     query: RwSignal<String>,
-    filters: [RwSignal<String>; 5],
+    filters: [RwSignal<String>; 6],
     requested: RwSignal<usize>,
 ) {
     batch(|| {
@@ -416,18 +436,15 @@ pub fn OpenApiView() -> impl IntoView {
     let access = RwSignal::new(String::new());
     let token = RwSignal::new(String::new());
     let domain = RwSignal::new(String::new());
-    let filters = [module, method, access, token, domain];
+    let transport = RwSignal::new(String::new());
+    let filters = [module, method, access, token, domain, transport];
     let requested = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
-        let module = module.get();
-        let method = method.get();
-        let access = access.get();
-        let token = token.get();
-        let domain = domain.get();
+        let selected = filters.map(|filter| filter.get());
         let query = query.get();
         snapshot.with(|catalogue| {
             catalogue.as_ref().map_or_else(Vec::new, |catalogue| {
-                catalogue.matching(&query, &module, &method, &access, &token, &domain)
+                catalogue.matching(&query, selected.each_ref().map(String::as_str))
             })
         })
     });
@@ -458,6 +475,7 @@ pub fn OpenApiView() -> impl IntoView {
                     {catalogue_filter("openapi-domain", "权限域", "全部权限域", snapshot, domain, requested, |catalogue| &catalogue.domains)}
                     {catalogue_filter("openapi-access", "权限要求", "全部权限要求", snapshot, access, requested, |catalogue| &catalogue.access)}
                     {catalogue_filter("openapi-token", "令牌支持", "全部操作", snapshot, token, requested, |catalogue| &catalogue.tokens)}
+                    {catalogue_filter("openapi-transport", "传输方式", "全部传输方式", snapshot, transport, requested, |catalogue| &catalogue.transports)}
                     <button id="openapi-reset-filters" type="button" class="quiet"
                         disabled=move || query.with(String::is_empty)
                             && filters.iter().all(|filter| filter.with(String::is_empty))
@@ -602,9 +620,9 @@ fn details(operation: &Operation) -> impl IntoView + use<> {
         Some(false) => "接口不接受令牌。",
         None => "未声明令牌认证支持。",
     };
-    let stream = operation.stream.then_some("流式接口。");
+    let stream = (operation.stream == Some(true)).then_some("流式接口。");
     let upload = operation
-        .upload_limit
+        .upload_limit()
         .map(|limit| format!("上传上限 {limit} 字节。"));
     let parameters = operation
         .parameters
@@ -767,7 +785,7 @@ mod tests {
             Catalogue::from_document(
                 serde_json::from_str(
                     r#"{"openapi":"3.0.3","paths":{
-                "/api/system/info":{"get":{"x-required-scope":"system:read","x-token-allowed":true}}
+                "/api/system/info":{"get":{"x-required-scope":"system:read","x-token-allowed":true,"x-stream":false}}
             }}"#,
                 )
                 .unwrap(),
@@ -777,7 +795,7 @@ mod tests {
         Owner::new().with(|| {
             let snapshot = CatalogueSnapshot::new(Some(catalogue()));
             let read = RwSignal::new(DocumentRead::Pending);
-            let filters = ["system", "GET", "system:read", "支持令牌", "system"]
+            let filters = ["system", "GET", "system:read", "支持令牌", "system", "普通"]
                 .map(|value| RwSignal::new(value.to_owned()));
             let page = RwSignal::new(3);
 
@@ -788,15 +806,17 @@ mod tests {
                 assert_eq!(page.get_untracked(), 3);
                 assert_eq!(filters[0].get_untracked(), "system");
                 assert_eq!(filters[4].get_untracked(), "system");
+                assert_eq!(filters[5].get_untracked(), "普通");
             }
             filters[1].set("POST".into());
             filters[4].set("removed".into());
+            filters[5].set("上传".into());
             finish_document_load(snapshot, read, filters, page, Ok(catalogue()));
             assert!(matches!(read.get_untracked(), DocumentRead::Ready));
             assert_eq!(page.get_untracked(), 1);
             assert_eq!(
                 filters.map(|filter| filter.get_untracked()),
-                ["system", "", "system:read", "支持令牌", ""]
+                ["system", "", "system:read", "支持令牌", "", ""]
             );
 
             for error in [
@@ -809,6 +829,7 @@ mod tests {
                 page.set(2);
                 filters[0].set("system".into());
                 filters[4].set("system".into());
+                filters[5].set("普通".into());
                 finish_document_load(snapshot, read, filters, page, Err(error));
                 assert!(matches!(read.get_untracked(), DocumentRead::Failed(_)));
                 assert!(snapshot.with_untracked(Option::is_none));
@@ -826,7 +847,7 @@ mod tests {
     fn clearing_catalogue_filters_resets_the_query_and_page() {
         Owner::new().with(|| {
             let query = RwSignal::new("logs".to_owned());
-            let filters = ["system", "GET", "logs:read", "支持令牌", "logs"]
+            let filters = ["system", "GET", "logs:read", "支持令牌", "logs", "流式"]
                 .map(|value| RwSignal::new(value.to_owned()));
             let page = RwSignal::new(3);
 
@@ -864,31 +885,79 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            matching(catalogue.matching("", "", "", "", "", "webterminal")),
+            matching(catalogue.matching("", ["", "", "", "", "webterminal", ""])),
             ["/api/webterminal/connections", "/api/wol/ssh-targets"]
         );
         assert_eq!(
             matching(catalogue.matching(
                 "ssh",
-                "wol",
-                "GET",
-                "wol:read,webterminal:read",
-                "支持令牌",
-                "webterminal"
+                [
+                    "wol",
+                    "GET",
+                    "wol:read,webterminal:read",
+                    "支持令牌",
+                    "webterminal",
+                    ""
+                ]
             )),
             ["/api/wol/ssh-targets"]
         );
         assert!(
             catalogue
-                .matching("", "", "", "", "", "terminal")
+                .matching("", ["", "", "", "", "terminal", ""])
                 .is_empty()
         );
         assert!(
             catalogue
-                .matching("", "", "", "", "不支持令牌", "webterminal")
+                .matching("", ["", "", "", "不支持令牌", "webterminal", ""])
                 .is_empty()
         );
-        assert_eq!(catalogue.matching("", "", "", "", "", "").len(), 5);
+        assert_eq!(catalogue.matching("", [""; 6]).len(), 5);
+    }
+
+    #[test]
+    fn transport_filter_uses_only_production_metadata_and_combines_with_other_filters() {
+        let document = serde_json::from_str(
+            r#"{"openapi":"3.0.3","paths":{
+                "/api/system/backup":{"get":{"x-stream":true}},
+                "/api/metrics":{"get":{"x-stream":true}},
+                "/api/example/download":{"get":{"x-stream":false,"responses":{"200":{"content":{"application/zip":{"schema":{"type":"string","format":"binary"}}}}}}},
+                "/api/example/upload":{"post":{"summary":"Check upload","x-required-scope":"example:write","x-token-allowed":true,"x-stream":true,"x-upload-max-bytes":4096}},
+                "/api/example/zero":{"put":{"x-upload-max-bytes":0}},
+                "/api/legacy":{"get":{}}
+            }}"#,
+        )
+        .unwrap();
+        let catalogue = Catalogue::from_document(document).unwrap();
+        let paths = |indices: Vec<usize>| {
+            indices
+                .into_iter()
+                .map(|index| catalogue.entries[index].path.as_str())
+                .collect::<Vec<_>>()
+        };
+        let transport = |value| paths(catalogue.matching("", ["", "", "", "", "", value]));
+        assert_eq!(catalogue.transports.len(), 4);
+        assert_eq!(transport("普通"), ["/api/example/download"]);
+        assert_eq!(transport("流式"), ["/api/metrics", "/api/system/backup"]);
+        assert_eq!(transport("上传"), ["/api/example/upload"]);
+        assert_eq!(transport("未声明"), ["/api/example/zero", "/api/legacy"]);
+        assert!(transport("下载").is_empty());
+        assert!(transport("流").is_empty());
+        assert_eq!(
+            paths(catalogue.matching(
+                "check",
+                [
+                    "example",
+                    "POST",
+                    "example:write",
+                    "支持令牌",
+                    "example",
+                    "上传"
+                ]
+            )),
+            ["/api/example/upload"]
+        );
+        assert_eq!(transport("").len(), 6);
     }
 
     #[test]
@@ -959,7 +1028,7 @@ mod tests {
         assert!(catalogue.access.contains("仅限会话"));
         assert!(catalogue.access.contains("example:write"));
         let matching = |query, module, method, access| {
-            catalogue.matching(query, module, method, access, "", "")
+            catalogue.matching(query, [module, method, access, "", "", ""])
         };
         assert_eq!(matching("EXPORT", "", "", ""), vec![3]);
         assert_eq!(matching("/API/", "example", "", ""), vec![0, 1]);
@@ -976,20 +1045,20 @@ mod tests {
         assert!(matching("ignored", "", "", "").is_empty());
         assert_eq!(catalogue.tokens.len(), 3);
         assert_eq!(
-            catalogue.matching("", "", "", "", "支持令牌", ""),
+            catalogue.matching("", ["", "", "", "支持令牌", "", ""]),
             vec![1, 2]
         );
         assert_eq!(
-            catalogue.matching("", "", "GET", "", "不支持令牌", ""),
+            catalogue.matching("", ["", "GET", "", "不支持令牌", "", ""]),
             vec![0, 3]
         );
         assert_eq!(
-            catalogue.matching("", "", "GET", "", "未声明令牌支持", ""),
+            catalogue.matching("", ["", "GET", "", "未声明令牌支持", "", ""]),
             vec![4]
         );
         assert!(
             catalogue
-                .matching("EXPORT", "system", "GET", "仅限会话", "支持令牌", "")
+                .matching("EXPORT", ["system", "GET", "仅限会话", "支持令牌", "", ""])
                 .is_empty()
         );
         let entries = &catalogue.entries;
@@ -1005,7 +1074,7 @@ mod tests {
         );
         assert_eq!(entries[2].access(), "已认证");
         assert_eq!(entries[3].access(), "仅限会话");
-        assert!(entries[3].operation.stream);
+        assert_eq!(entries[3].operation.stream, Some(true));
         assert_eq!(entries[3].operation.token_allowed, Some(false));
         assert!(
             entries[3].operation.responses["200"]
