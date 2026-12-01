@@ -172,6 +172,8 @@ jobs:
           echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           cargo run --locked -p xtask -- package targets
       - name: Build Linux, Windows and FreeBSD binaries
+        env:
+          FERRUMGATE_SIGNING_PUBKEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.FERRUMGATE_SIGNING_PUBKEY || '' }}
         run: |
           cargo run --locked -p xtask -- package build \
             --version "$RELEASE_VERSION" \
@@ -267,6 +269,8 @@ jobs:
           path: ${{ runner.temp }}/release-admin-ui
           digest-mismatch: error
       - name: Build and archive darwin-amd64 and darwin-arm64
+        env:
+          FERRUMGATE_SIGNING_PUBKEY: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.FERRUMGATE_SIGNING_PUBKEY || '' }}
         run: |
           cargo run --locked -p xtask -- package build \
             --version "$RELEASE_VERSION" \

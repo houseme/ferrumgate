@@ -14,8 +14,8 @@ pub use minisign::{
     Signature, TRUSTED_COMMENT_PREFIX, UNTRUSTED_COMMENT_PREFIX, parse_public_key, parse_signature,
 };
 pub use releasesig::{
-    ChecksumEntry, SIGNATURE_FILE, artifact_name_key, parse_trusted_keys_env, trusted_keys, verify,
-    verify_checksums_file,
+    ChecksumEntry, SIGNATURE_FILE, artifact_name_key, parse_trusted_keys_env, sha256_reader,
+    trusted_keys, verify, verify_checksums_file, verify_manifest,
 };
 pub use secret_key::{
     KDF_MEMLIMIT_INTERACTIVE, KDF_MEMLIMIT_MIN, KDF_MEMLIMIT_SENSITIVE, KDF_OPSLIMIT_INTERACTIVE,

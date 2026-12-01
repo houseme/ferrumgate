@@ -6,10 +6,10 @@
 //! pinned hash before execution and placed in a dedicated isolated directory.
 
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use fg_release_sig::sha256_reader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -93,24 +93,6 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     let file = File::open(path)
         .with_context(|| format!("failed to open {} for SHA-256 verification", path.display()))?;
     sha256_reader(file).with_context(|| format!("failed to read {}", path.display()))
-}
-
-pub(crate) fn sha256_reader(mut input: impl Read) -> std::io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let read = input.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    Ok(out)
 }
 
 /// Verifies `path` matches `expected_hex` (case-sensitive 64 lowercase hex chars).

@@ -1222,6 +1222,7 @@ dependencies = [
  "fg-notify",
  "fg-perf",
  "fg-protoroute",
+ "fg-release-sig",
  "fg-service",
  "fg-smb",
  "fg-storage",
@@ -1243,6 +1244,7 @@ dependencies = [
  "if-addrs",
  "rcgen",
  "rpassword",
+ "rustix",
  "rustls",
  "schemars 1.2.3",
  "serde",
@@ -1995,6 +1997,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "scrypt",
+ "sha2 0.11.3",
  "subtle",
  "tempfile",
 ]

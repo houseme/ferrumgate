@@ -346,11 +346,7 @@ fn verify_manifest_bytes(
 ) -> Result<(String, Vec<ChecksumEntry>)> {
     let key = read_metadata(public_key, MAX_PUBLIC_KEY)?;
     let key = std::str::from_utf8(&key).context("public key is not valid UTF-8")?;
-    let key_id = fg_release_sig::verify(&[key], checksums, signature)
-        .context("verify release checksum signature")?;
-
-    let checksums = std::str::from_utf8(checksums).context("checksum file is not valid UTF-8")?;
-    Ok((key_id, fg_release_sig::verify_checksums_file(checksums)?))
+    fg_release_sig::verify_manifest(&[key], checksums, signature)
 }
 
 fn artifact_filename(path: &Path) -> Result<&str> {

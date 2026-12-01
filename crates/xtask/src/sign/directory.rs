@@ -6,11 +6,10 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use fg_release_sig::SIGNATURE_FILE;
+use fg_release_sig::{SIGNATURE_FILE, sha256_reader};
 use rustix::fs::{self, AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat};
 
 use super::{MAX_CHECKSUMS, MAX_SIGNATURE, options, read_bounded, verify_manifest_bytes};
-use crate::package::tools::sha256_reader;
 
 const CHECKSUMS_FILE: &str = "checksums.txt";
 const READ_FLAGS: OFlags = OFlags::RDONLY
