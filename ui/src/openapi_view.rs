@@ -190,6 +190,25 @@ impl Entry {
             None => "未声明",
         }
     }
+
+    fn scope_domains(&self) -> impl Iterator<Item = &str> {
+        self.operation
+            .scope
+            .as_deref()
+            .into_iter()
+            .flat_map(|scopes| scopes.split(','))
+            .filter_map(|scope| {
+                let (domain, level) = scope.split_once(':')?;
+                (matches!(level, "read" | "write")
+                    && (1..=64).contains(&domain.len())
+                    && domain.bytes().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || matches!(byte, b'-' | b'_')
+                    }))
+                .then_some(domain)
+            })
+    }
 }
 
 struct Catalogue {
@@ -198,6 +217,7 @@ struct Catalogue {
     methods: BTreeSet<String>,
     access: BTreeSet<String>,
     tokens: BTreeSet<String>,
+    domains: BTreeSet<String>,
 }
 
 impl Catalogue {
@@ -210,6 +230,7 @@ impl Catalogue {
         let mut methods = BTreeSet::new();
         let mut access = BTreeSet::new();
         let mut tokens = BTreeSet::new();
+        let mut domains = BTreeSet::new();
         for (path, item) in document.paths {
             let Some(module) = path
                 .strip_prefix("/api/")
@@ -244,6 +265,11 @@ impl Catalogue {
                 if !tokens.contains(token) {
                     tokens.insert(token.to_owned());
                 }
+                for domain in entry.scope_domains() {
+                    if !domains.contains(domain) {
+                        domains.insert(domain.to_owned());
+                    }
+                }
                 entries.push(entry);
             }
         }
@@ -253,6 +279,7 @@ impl Catalogue {
             methods,
             access,
             tokens,
+            domains,
         })
     }
 
@@ -263,6 +290,7 @@ impl Catalogue {
         method: &str,
         access: &str,
         token: &str,
+        domain: &str,
     ) -> Vec<usize> {
         let candidates = self
             .entries
@@ -273,6 +301,7 @@ impl Catalogue {
                     && (method.is_empty() || row.method == method)
                     && (access.is_empty() || row.access() == access)
                     && (token.is_empty() || row.operation.token_support() == token)
+                    && (domain.is_empty() || row.scope_domains().any(|scope| scope == domain))
             })
             .collect::<Vec<_>>();
         filter_sorted(
@@ -299,7 +328,7 @@ enum DocumentRead {
 fn load_document(
     snapshot: CatalogueSnapshot,
     read: RwSignal<DocumentRead>,
-    filters: [RwSignal<String>; 4],
+    filters: [RwSignal<String>; 5],
     page: RwSignal<usize>,
 ) {
     read.set(DocumentRead::Pending);
@@ -314,7 +343,7 @@ fn load_document(
 fn finish_document_load(
     snapshot: CatalogueSnapshot,
     read: RwSignal<DocumentRead>,
-    filters: [RwSignal<String>; 4],
+    filters: [RwSignal<String>; 5],
     page: RwSignal<usize>,
     result: Result<Catalogue, Error>,
 ) {
@@ -326,6 +355,7 @@ fn finish_document_load(
                     &catalogue.methods,
                     &catalogue.access,
                     &catalogue.tokens,
+                    &catalogue.domains,
                 ]) {
                     if selected
                         .try_with_untracked(|value| !value.is_empty() && !options.contains(value))
@@ -371,17 +401,19 @@ pub fn OpenApiView() -> impl IntoView {
     let method = RwSignal::new(String::new());
     let access = RwSignal::new(String::new());
     let token = RwSignal::new(String::new());
-    let filters = [module, method, access, token];
+    let domain = RwSignal::new(String::new());
+    let filters = [module, method, access, token, domain];
     let requested = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
         let module = module.get();
         let method = method.get();
         let access = access.get();
         let token = token.get();
+        let domain = domain.get();
         let query = query.get();
         snapshot.with(|catalogue| {
             catalogue.as_ref().map_or_else(Vec::new, |catalogue| {
-                catalogue.matching(&query, &module, &method, &access, &token)
+                catalogue.matching(&query, &module, &method, &access, &token, &domain)
             })
         })
     });
@@ -408,6 +440,7 @@ pub fn OpenApiView() -> impl IntoView {
                         })/>
                     {catalogue_filter("openapi-module", "模块", "全部模块", snapshot, module, requested, |catalogue| &catalogue.modules)}
                     {catalogue_filter("openapi-method", "方法", "全部方法", snapshot, method, requested, |catalogue| &catalogue.methods)}
+                    {catalogue_filter("openapi-domain", "权限域", "全部权限域", snapshot, domain, requested, |catalogue| &catalogue.domains)}
                     {catalogue_filter("openapi-access", "权限要求", "全部权限要求", snapshot, access, requested, |catalogue| &catalogue.access)}
                     {catalogue_filter("openapi-token", "令牌支持", "全部操作", snapshot, token, requested, |catalogue| &catalogue.tokens)}
                     {move || matches!(read.get(), DocumentRead::Ready).then(|| view! {
@@ -725,7 +758,7 @@ mod tests {
         Owner::new().with(|| {
             let snapshot = CatalogueSnapshot::new(Some(catalogue()));
             let read = RwSignal::new(DocumentRead::Pending);
-            let filters = ["system", "GET", "system:read", "支持令牌"]
+            let filters = ["system", "GET", "system:read", "支持令牌", "system"]
                 .map(|value| RwSignal::new(value.to_owned()));
             let page = RwSignal::new(3);
 
@@ -735,14 +768,16 @@ mod tests {
                 assert!(snapshot.with_untracked(Option::is_some));
                 assert_eq!(page.get_untracked(), 3);
                 assert_eq!(filters[0].get_untracked(), "system");
+                assert_eq!(filters[4].get_untracked(), "system");
             }
             filters[1].set("POST".into());
+            filters[4].set("removed".into());
             finish_document_load(snapshot, read, filters, page, Ok(catalogue()));
             assert!(matches!(read.get_untracked(), DocumentRead::Ready));
             assert_eq!(page.get_untracked(), 1);
             assert_eq!(
                 filters.map(|filter| filter.get_untracked()),
-                ["system", "", "system:read", "支持令牌"]
+                ["system", "", "system:read", "支持令牌", ""]
             );
 
             for error in [
@@ -754,6 +789,7 @@ mod tests {
                 snapshot.set(Some(catalogue()));
                 page.set(2);
                 filters[0].set("system".into());
+                filters[4].set("system".into());
                 finish_document_load(snapshot, read, filters, page, Err(error));
                 assert!(matches!(read.get_untracked(), DocumentRead::Failed(_)));
                 assert!(snapshot.with_untracked(Option::is_none));
@@ -765,6 +801,56 @@ mod tests {
                 assert_eq!(page.get_untracked(), 1);
             }
         });
+    }
+
+    #[test]
+    fn permission_domain_filter_matches_individual_and_combined_scopes() {
+        let document = serde_json::from_str(
+            r#"{"openapi":"3.0.3","paths":{
+                "/api/system/info":{"get":{"x-required-scope":"status:read","x-token-allowed":true}},
+                "/api/webterminal/connections":{"get":{"x-required-scope":"webterminal:read","x-token-allowed":true}},
+                "/api/webterminal/security":{"get":{"x-required-scope":"!denied","x-token-allowed":false}},
+                "/api/wol/ssh-targets":{"get":{"x-required-scope":"wol:read,webterminal:read","x-token-allowed":true}},
+                "/api/z-fixture":{"get":{"x-required-scope":"invalid:exec,/private:read,bad:read:extra"}}
+            }}"#,
+        )
+        .unwrap();
+        let catalogue = Catalogue::from_document(document).unwrap();
+        assert_eq!(
+            catalogue.domains.iter().collect::<Vec<_>>(),
+            ["status", "webterminal", "wol"]
+        );
+        let matching = |rows: Vec<usize>| {
+            rows.into_iter()
+                .map(|index| catalogue.entries[index].path.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            matching(catalogue.matching("", "", "", "", "", "webterminal")),
+            ["/api/webterminal/connections", "/api/wol/ssh-targets"]
+        );
+        assert_eq!(
+            matching(catalogue.matching(
+                "ssh",
+                "wol",
+                "GET",
+                "wol:read,webterminal:read",
+                "支持令牌",
+                "webterminal"
+            )),
+            ["/api/wol/ssh-targets"]
+        );
+        assert!(
+            catalogue
+                .matching("", "", "", "", "", "terminal")
+                .is_empty()
+        );
+        assert!(
+            catalogue
+                .matching("", "", "", "", "不支持令牌", "webterminal")
+                .is_empty()
+        );
+        assert_eq!(catalogue.matching("", "", "", "", "", "").len(), 5);
     }
 
     #[test]
@@ -834,8 +920,9 @@ mod tests {
         assert_eq!(catalogue.access.len(), 5);
         assert!(catalogue.access.contains("仅限会话"));
         assert!(catalogue.access.contains("example:write"));
-        let matching =
-            |query, module, method, access| catalogue.matching(query, module, method, access, "");
+        let matching = |query, module, method, access| {
+            catalogue.matching(query, module, method, access, "", "")
+        };
         assert_eq!(matching("EXPORT", "", "", ""), vec![3]);
         assert_eq!(matching("/API/", "example", "", ""), vec![0, 1]);
         assert_eq!(matching("/API/", "example", "GET", ""), vec![0]);
@@ -850,18 +937,21 @@ mod tests {
         assert!(matching("", "", "GE", "").is_empty());
         assert!(matching("ignored", "", "", "").is_empty());
         assert_eq!(catalogue.tokens.len(), 3);
-        assert_eq!(catalogue.matching("", "", "", "", "支持令牌"), vec![1, 2]);
         assert_eq!(
-            catalogue.matching("", "", "GET", "", "不支持令牌"),
+            catalogue.matching("", "", "", "", "支持令牌", ""),
+            vec![1, 2]
+        );
+        assert_eq!(
+            catalogue.matching("", "", "GET", "", "不支持令牌", ""),
             vec![0, 3]
         );
         assert_eq!(
-            catalogue.matching("", "", "GET", "", "未声明令牌支持"),
+            catalogue.matching("", "", "GET", "", "未声明令牌支持", ""),
             vec![4]
         );
         assert!(
             catalogue
-                .matching("EXPORT", "system", "GET", "仅限会话", "支持令牌")
+                .matching("EXPORT", "system", "GET", "仅限会话", "支持令牌", "")
                 .is_empty()
         );
         let entries = &catalogue.entries;
