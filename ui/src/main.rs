@@ -28,6 +28,7 @@ mod storage_view;
 mod stun_view;
 mod system_view;
 mod tokens_view;
+mod two_factor_view;
 mod update_state_view;
 mod web_view;
 mod wol_view;

@@ -2,9 +2,13 @@ use std::net::IpAddr;
 
 use leptos::prelude::*;
 use serde::Deserialize;
-use web_sys::Url;
+use wasm_bindgen::{JsCast, closure::Closure};
+use wasm_bindgen_futures::spawn_local;
+use web_sys::{MessageEvent, Url, WebSocket, Window};
 
 use crate::api::{self, Error};
+
+const CONFIRM_TIMEOUT_MS: i32 = 10_000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,6 +20,19 @@ struct Confirmation {
     seconds_left: u64,
     modules: Vec<String>,
     rollback_origin: Option<String>,
+    confirmation_origin: Option<String>,
+}
+
+impl Confirmation {
+    fn direct_confirmation_origin(&self) -> Option<&str> {
+        if self.active && self.status == Phase::Applying {
+            self.confirmation_origin
+                .as_deref()
+                .filter(|origin| is_direct_origin(origin))
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -57,6 +74,60 @@ enum RollbackResult {
     RolledBack,
 }
 
+#[derive(Deserialize)]
+struct Offer {
+    #[serde(flatten)]
+    confirmation: Confirmation,
+    #[serde(rename = "confirmationProof")]
+    proof: String,
+}
+
+impl Offer {
+    fn presents_candidate(&self) -> bool {
+        valid_proof(&self.proof)
+            && displayable_deadline(&self.confirmation.deadline)
+            && visible_modules(&self.confirmation).next().is_some()
+    }
+}
+
+#[derive(Deserialize)]
+struct ConfirmationReply {
+    result: ConfirmationOutcome,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum ConfirmationOutcome {
+    Confirmed,
+    Applying,
+    None,
+    Expired,
+    RolledBack,
+    RollingBack,
+    Hold,
+    WaitRestart,
+    Stale,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ConfirmationOutcome {
+    fn notice(self) -> &'static str {
+        match self {
+            Self::Confirmed => "已确认并保留此次配置变更。",
+            Self::Applying => "服务端尚未接受此连接的确认。",
+            Self::None => "该候选已不在待确认状态。",
+            Self::Expired => "该候选已过确认时限。",
+            Self::RolledBack => "该候选已回退。",
+            Self::RollingBack => "该候选正在回退。",
+            Self::Hold => "该候选暂缓生效。",
+            Self::WaitRestart => "该候选仍在等待重启。",
+            Self::Stale => "待确认候选已变化，请核对当前状态。",
+            Self::Unknown => "无法判断确认结果，已请求重新读取配置确认状态。",
+        }
+    }
+}
+
 #[component]
 pub fn ConfirmView() -> impl IntoView {
     let read = Action::new_local(|_: &()| api::get::<Confirmation>("api/system/confirm"));
@@ -65,7 +136,13 @@ pub fn ConfirmView() -> impl IntoView {
         async move { api::post_if_match::<Rollback>("api/system/confirm/rollback", &id).await }
     });
     let armed = RwSignal::new(false);
-    let busy = move || read.pending().get() || rollback.pending().get();
+    let active_busy = RwSignal::new(false);
+    let active_notice = RwSignal::new(None);
+    let busy = move || read.pending().get() || rollback.pending().get() || active_busy.get();
+    let reread = Callback::new(move |()| {
+        read.value().set(None);
+        read.dispatch(());
+    });
     read.dispatch(());
 
     view! {
@@ -74,13 +151,18 @@ pub fn ConfirmView() -> impl IntoView {
                 <h2>"配置确认"</h2>
                 <button class="quiet" type="button" disabled=busy
                     on:click=move |_| {
-                        if !read.pending().get_untracked() && !rollback.pending().get_untracked() {
+                        if !read.pending().get_untracked() && !rollback.pending().get_untracked()
+                            && !active_busy.get_untracked()
+                        {
                             armed.set(false);
+                            active_notice.set(None);
+                            read.value().set(None);
                             rollback.value().set(None);
                             read.dispatch(());
                         }
                     }>"刷新确认状态"</button>
             </div>
+            {move || active_notice.get().map(|notice| view! { <p class="help" role="status">{notice}</p> })}
             {move || {
                 if read.pending().get() {
                     return view! { <p class="help" role="status">"正在读取配置确认状态…"</p> }.into_any();
@@ -104,8 +186,12 @@ pub fn ConfirmView() -> impl IntoView {
                             && !confirmation.id.is_empty()
                             && confirmation.rollback_origin.as_deref().is_some_and(is_direct_origin);
                         let id = confirmation.id.clone();
+                        let active_origin = confirmation.direct_confirmation_origin().map(str::to_owned);
                         view! {
                             {confirmation_details(confirmation)}
+                            {active_origin.map(|origin| view! {
+                                <ActiveConfirmation origin busy=active_busy notice=active_notice reread/>
+                            })}
                             {eligible.then(|| view! {
                                 {move || if armed.get() {
                                     let id = id.clone();
@@ -118,6 +204,7 @@ pub fn ConfirmView() -> impl IntoView {
                                                 if armed.get_untracked()
                                                     && !read.pending().get_untracked()
                                                     && !rollback.pending().get_untracked()
+                                                    && !active_busy.get_untracked()
                                                 {
                                                     armed.set(false);
                                                     rollback.dispatch(id.clone());
@@ -138,6 +225,221 @@ pub fn ConfirmView() -> impl IntoView {
             }}
         </section>
     }
+}
+
+#[component]
+fn ActiveConfirmation(
+    origin: String,
+    busy: RwSignal<bool>,
+    notice: RwSignal<Option<&'static str>>,
+    reread: Callback<()>,
+) -> impl IntoView {
+    let eligible_origin = StoredValue::new(origin);
+    let offer = Action::new_local(move |_: &()| {
+        let origin = eligible_origin.get_value();
+        async move {
+            let result = api::get::<Offer>("api/system/confirm/offer")
+                .await
+                .and_then(|offer| {
+                    if offer.confirmation.direct_confirmation_origin() == Some(origin.as_str())
+                        && offer.presents_candidate()
+                    {
+                        Ok(offer)
+                    } else {
+                        Err(Error::BadResponse)
+                    }
+                });
+            let _ = busy.try_set(false);
+            result
+        }
+    });
+    let offer_version = offer.version();
+    let socket = StoredValue::new_local(None::<ConfirmationSocket>);
+    let submitting = RwSignal::new(false);
+    on_cleanup(move || {
+        drop(socket.try_update_value(Option::take));
+    });
+
+    let finish = move |outcome: ConfirmationOutcome| {
+        notice.set(Some(outcome.notice()));
+        submitting.set(false);
+        busy.set(false);
+        reread.run(());
+    };
+    let submit = move |selected: Offer| {
+        let origin = eligible_origin.get_value();
+        if selected.confirmation.direct_confirmation_origin() != Some(origin.as_str()) {
+            finish(ConfirmationOutcome::Unknown);
+            return;
+        }
+        busy.set(true);
+        submitting.set(true);
+        let complete = move |outcome| {
+            // Detach and drop the handlers after the current JS callback returns.
+            spawn_local(async move {
+                if let Some(connection) = socket.try_update_value(Option::take).flatten() {
+                    drop(connection);
+                    finish(outcome);
+                }
+            });
+        };
+        if let Some(connection) = ConfirmationSocket::open(&origin, selected.proof, complete) {
+            socket.set_value(Some(connection));
+        } else {
+            finish(ConfirmationOutcome::Unknown);
+        }
+    };
+
+    view! {
+        {move || {
+            if submitting.get() {
+                return view! { <p class="help" role="status">"正在确认此候选…"</p> }.into_any();
+            }
+            if offer.pending().get() {
+                return view! { <p class="help" role="status">"正在读取待确认候选…"</p> }.into_any();
+            }
+            offer.value().with(|value| match value.as_ref() {
+                Some(Ok(candidate)) => {
+                    let seen = offer_version.get_untracked();
+                    view! {
+                        <div id="confirmation-offer" class="configuration-panel">
+                            <h3>"待确认候选"</h3>
+                            {confirmation_details(&candidate.confirmation)}
+                            <div class="overview-heading">
+                                <button class="quiet" type="button" on:click=move |_| {
+                                    if busy.try_get_untracked() == Some(false)
+                                        && offer_version.try_get_untracked() == Some(seen)
+                                    {
+                                        offer.value().set(None);
+                                    }
+                                }>"取消确认"</button>
+                                <button type="button" on:click=move |_| {
+                                    if busy.try_get_untracked() != Some(false)
+                                        || offer_version.try_get_untracked() != Some(seen)
+                                    {
+                                        return;
+                                    }
+                                    if let Some(Ok(selected)) = offer.value().try_update(Option::take).flatten() {
+                                        submit(selected);
+                                    }
+                                }>"确认保留此配置"</button>
+                            </div>
+                        </div>
+                    }.into_any()
+                }
+                other => {
+                    let error = other.and_then(|value| value.as_ref().err()).map(|error| match error {
+                        Error::Http(409) => "待确认候选已变化，请刷新确认状态。",
+                        _ => read_notice(error),
+                    });
+                    view! {
+                        {error.map(|error| view! { <p class="help" role="status">{error}</p> })}
+                        <button class="quiet" type="button" on:click=move |_| {
+                            if busy.try_get_untracked() == Some(false)
+                                && eligible_origin.try_with_value(|origin| is_direct_origin(origin))
+                                    == Some(true)
+                            {
+                                notice.set(None);
+                                busy.set(true);
+                                offer.dispatch(());
+                            }
+                        }>"准备确认"</button>
+                    }.into_any()
+                }
+            })
+        }}
+    }
+}
+
+struct ConfirmationSocket {
+    socket: WebSocket,
+    window: Window,
+    timeout: i32,
+    _open: Closure<dyn FnMut()>,
+    _message: Closure<dyn FnMut(MessageEvent)>,
+    _failure: Closure<dyn FnMut()>,
+}
+
+impl ConfirmationSocket {
+    fn open(
+        origin: &str,
+        proof: String,
+        complete: impl Fn(ConfirmationOutcome) + Copy + 'static,
+    ) -> Option<Self> {
+        let endpoint = socket_endpoint(origin)?;
+        let window = web_sys::window()?;
+        let socket = WebSocket::new(&endpoint).ok()?;
+        let mut proof = Some(proof);
+        let sender = socket.clone();
+        let open = Closure::<dyn FnMut()>::own_aborting(move || {
+            if let Some(proof) = proof.take()
+                && sender.send_with_str(&format!("confirm:{proof}")).is_err()
+            {
+                complete(ConfirmationOutcome::Unknown);
+            }
+        });
+        let message =
+            Closure::<dyn FnMut(MessageEvent)>::own_aborting(move |event: MessageEvent| {
+                let outcome = event
+                    .data()
+                    .as_string()
+                    .filter(|value| value.len() <= 256)
+                    .and_then(|value| serde_json::from_str::<ConfirmationReply>(&value).ok())
+                    .map_or(ConfirmationOutcome::Unknown, |reply| reply.result);
+                complete(outcome);
+            });
+        let failure = Closure::<dyn FnMut()>::own_aborting(move || {
+            complete(ConfirmationOutcome::Unknown);
+        });
+        let failure_callback = failure.as_ref().unchecked_ref();
+        let Ok(timeout) = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            failure_callback,
+            CONFIRM_TIMEOUT_MS,
+        ) else {
+            let _ = socket.close();
+            return None;
+        };
+        socket.set_onopen(Some(open.as_ref().unchecked_ref()));
+        socket.set_onmessage(Some(message.as_ref().unchecked_ref()));
+        socket.set_onerror(Some(failure_callback));
+        socket.set_onclose(Some(failure_callback));
+        Some(Self {
+            socket,
+            window,
+            timeout,
+            _open: open,
+            _message: message,
+            _failure: failure,
+        })
+    }
+}
+
+impl Drop for ConfirmationSocket {
+    fn drop(&mut self) {
+        self.window.clear_timeout_with_handle(self.timeout);
+        self.socket.set_onopen(None);
+        self.socket.set_onmessage(None);
+        self.socket.set_onerror(None);
+        self.socket.set_onclose(None);
+        let _ = self.socket.close();
+    }
+}
+
+fn valid_proof(proof: &str) -> bool {
+    proof.len() == 64
+        && proof
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn socket_endpoint(origin: &str) -> Option<String> {
+    if !is_direct_origin(origin) {
+        return None;
+    }
+    let authority = origin.strip_prefix("http://")?;
+    Some(format!(
+        "ws://{authority}/api/system/confirm/connect-versioned"
+    ))
 }
 
 fn is_direct_origin(expected: &str) -> bool {
@@ -166,31 +468,40 @@ fn is_direct_origin(expected: &str) -> bool {
             .is_ok_and(|origin| origin == expected)
 }
 
-fn confirmation_details(confirmation: &Confirmation) -> impl IntoView + use<> {
-    let phase = if confirmation.active == (confirmation.status != Phase::None) {
-        confirmation.status
-    } else {
-        Phase::Unknown
-    };
-    let modules = [
+fn visible_modules(confirmation: &Confirmation) -> impl Iterator<Item = &'static str> + '_ {
+    [
         ("ferrumgate", "全局设置"),
         ("portforward", "端口转发"),
         ("protoroute", "协议路由"),
         ("webservice", "Web 服务"),
     ]
     .into_iter()
-    .filter_map(|(id, label)| {
+    .filter_map(move |(id, label)| {
         confirmation
             .modules
             .iter()
             .any(|module| module == id)
             .then_some(label)
     })
-    .collect::<Vec<_>>()
-    .join("、");
+}
+
+fn displayable_deadline(deadline: &str) -> bool {
+    (20..=48).contains(&deadline.len())
+        && deadline.as_bytes()[10] == b'T'
+        && deadline
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || b"-T:.+Z".contains(&byte))
+}
+
+fn confirmation_details(confirmation: &Confirmation) -> impl IntoView + use<> {
+    let phase = if confirmation.active == (confirmation.status != Phase::None) {
+        confirmation.status
+    } else {
+        Phase::Unknown
+    };
+    let modules = visible_modules(confirmation).collect::<Vec<_>>().join("、");
     let timed = matches!(phase, Phase::Applying | Phase::Expired)
-        && !confirmation.deadline.is_empty()
-        && confirmation.deadline.len() <= 48;
+        && displayable_deadline(&confirmation.deadline);
     let deadline = confirmation.deadline.clone();
     let deadline_attribute = deadline.clone();
     let remaining = confirmation.seconds_left;
@@ -225,5 +536,39 @@ fn rollback_notice(result: &Result<Rollback, Error>) -> &'static str {
         }) => "这项变更已不存在，请刷新确认状态。",
         Err(Error::Http(409)) => "当前变更无法撤销，请刷新确认状态。",
         Err(error) => read_notice(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offer_uses_only_bounded_candidate_details_and_exact_proof_format() {
+        let mut payload = serde_json::json!({
+            "active":true,"status":"applying","id":"",
+            "deadline":"2026-12-01T01:23:45Z","secondsLeft":90,
+            "modules":["ferrumgate","/private/configuration"],
+            "confirmationOrigin":"http://127.0.0.1:12345","confirmationProof":"a".repeat(64)
+        });
+        let offer: Offer = serde_json::from_value(payload.clone()).unwrap();
+        assert!(offer.presents_candidate());
+        assert_eq!(
+            visible_modules(&offer.confirmation).collect::<Vec<_>>(),
+            ["全局设置"]
+        );
+        payload["confirmationProof"] = serde_json::json!("F".repeat(64));
+        assert!(
+            !serde_json::from_value::<Offer>(payload)
+                .unwrap()
+                .presents_candidate()
+        );
+        assert_eq!(
+            serde_json::from_str::<ConfirmationReply>(r#"{"result":"confirmed"}"#)
+                .unwrap()
+                .result
+                .notice(),
+            "已确认并保留此次配置变更。"
+        );
     }
 }

@@ -108,7 +108,9 @@
 | GET | `/api/history/versions` | List retained configuration version metadata | !denied |
 | GET | `/api/history/compare` | Count top-level changes from a retained version to the current configuration | !denied |
 | GET | `/api/system/confirm` | Get the pending save confirmation | !denied |
+| GET | `/api/system/confirm/offer` | Get a direct-session proof for the applicable pending change | !denied |
 | GET | `/api/system/confirm/connect` | Confirm the pending change over a fresh management TCP connection | !denied |
+| GET | `/api/system/confirm/connect-versioned` | Confirm the exact offered change over a fresh management TCP connection | !denied |
 | POST | `/api/system/changeset/begin` | Start a batch change; saves take effect only on apply | !denied |
 | POST | `/api/system/changeset/check` | Test that every enabled listener in the hold can still bind | !denied |
 | POST | `/api/system/changeset/apply` | Apply every held change in save order | !denied |

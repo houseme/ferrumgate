@@ -15,6 +15,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use hmac::{KeyInit, Mac, SimpleHmac};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
@@ -216,6 +217,24 @@ pub struct PendingGeneration {
     bytes: Vec<u8>,
 }
 
+impl PendingGeneration {
+    fn authenticator(&self, key: &[u8]) -> SimpleHmac<sha2::Sha256> {
+        let mut mac = SimpleHmac::new_from_slice(key).expect("HMAC accepts any key length");
+        mac.update(b"ferrumgate-confirm-v1\0");
+        mac.update(&self.bytes);
+        mac
+    }
+
+    /// Derives an opaque, session-bound proof without publishing state bytes.
+    pub fn proof(&self, key: &[u8]) -> [u8; 32] {
+        self.authenticator(key).finalize().into_bytes().into()
+    }
+
+    pub fn matches_proof(&self, key: &[u8], proof: &[u8]) -> bool {
+        self.authenticator(key).verify_slice(proof).is_ok()
+    }
+}
+
 impl ConfigStore {
     /// Archives the exact old settings before publishing an opt-in, restart-only
     /// candidate. Conflicting versions or a current pending change return `None`.
@@ -356,6 +375,28 @@ impl ConfigStore {
             .context("read pending confirmation generation")
     }
 
+    /// Captures offer metadata and the exact generation from the same read.
+    pub fn pending_confirmation_offer(
+        &self,
+        now: SystemTime,
+    ) -> Result<Option<(PendingStatus, PendingGeneration)>> {
+        let Some(generation) = self.pending_generation()? else {
+            return Ok(None);
+        };
+        let status: PendingStatus = serde_json::from_slice(&generation.bytes)?;
+        if !status.is_applying(now) {
+            return Ok(None);
+        }
+        if status.guarded_settings.is_some() {
+            let candidate: GuardedValue = serde_json::from_slice(&generation.bytes)?;
+            let _settings = self.lock.lock().expect("config store lock poisoned");
+            if !matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))? {
+                return Ok(None);
+            }
+        }
+        Ok(Some((status, generation)))
+    }
+
     /// Confirms only the captured generation using the server's socket accept time.
     pub fn confirm_pending(
         &self,
@@ -435,6 +476,7 @@ impl ConfigStore {
 pub struct PendingStatus {
     #[serde(default)]
     id: String,
+    created: Option<SystemTime>,
     pub deadline: SystemTime,
     #[serde(default)]
     pub wait_restart: bool,
@@ -449,6 +491,17 @@ pub struct PendingStatus {
 }
 
 impl PendingStatus {
+    /// An applied generation within its current confirmation window.
+    pub fn is_applying(&self, now: SystemTime) -> bool {
+        !self.wait_restart
+            && !self.rollback
+            && !self.hold
+            && !is_zero_time(&self.applied)
+            && self.created.is_some_and(|created| self.applied >= created)
+            && self.applied < now
+            && now < self.deadline
+    }
+
     /// The version of a guarded settings change awaiting first activation.
     pub fn guarded_restart_id(&self) -> Option<&str> {
         (self.wait_restart
@@ -556,12 +609,6 @@ impl ConfigStore {
         };
         let status: PendingStatus = decode_status(&mut file)?;
         if status.guarded_restart_id().is_some() {
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct GuardedValue {
-                guarded_settings: String,
-            }
-
             // Use the same file generation and decode just the candidate.
             // The archived configuration contents are skipped on both reads.
             file.rewind()?;
@@ -573,6 +620,12 @@ impl ConfigStore {
         }
         Ok(Some(status))
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GuardedValue {
+    guarded_settings: String,
 }
 
 fn decode_status<T: DeserializeOwned>(file: impl Read) -> Result<T> {
@@ -963,6 +1016,42 @@ fn new_pending(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offer_proofs_bind_the_exact_generation_and_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let now = SystemTime::now();
+        let created = now - Duration::from_secs(2);
+        let mut pending = begin(
+            dir.path(),
+            [(String::from("webservice"), None)].into_iter().collect(),
+            DEFAULT_TIMEOUT,
+            created,
+        )?;
+        pending.applied = SystemTime::UNIX_EPOCH;
+        write_state(dir.path(), &pending)?;
+        assert!(store.pending_confirmation_offer(now)?.is_none());
+        pending.applied = created + Duration::from_secs(1);
+        write_state(dir.path(), &pending)?;
+        let (_, original) = store.pending_confirmation_offer(now)?.context("offer")?;
+        let proof = original.proof(b"first session");
+        assert!(original.matches_proof(b"first session", &proof));
+        assert!(!original.matches_proof(b"second session", &proof));
+
+        pending.deadline += Duration::from_secs(1);
+        write_state(dir.path(), &pending)?;
+        let (_, changed) = store
+            .pending_confirmation_offer(now)?
+            .context("changed offer")?;
+        assert!(!changed.matches_proof(b"first session", &proof));
+        assert!(
+            store
+                .pending_confirmation_offer(pending.deadline)?
+                .is_none()
+        );
+        Ok(())
+    }
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)

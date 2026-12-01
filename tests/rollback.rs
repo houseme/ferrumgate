@@ -340,6 +340,7 @@ async fn check_pending_save_on_start(wait_restart: bool) -> Result<()> {
 #[tokio::test]
 async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection() -> Result<()> {
     use std::{
+        collections::BTreeMap,
         net::SocketAddr,
         time::{Instant, SystemTime},
     };
@@ -633,6 +634,110 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         }
     };
     const ROLLBACK: &str = "/api/system/confirm/rollback";
+    const OFFER: &str = "/api/system/confirm/offer";
+    let fetch_offer = || {
+        confirm_http(
+            address,
+            hyper::Method::GET,
+            OFFER,
+            &admin_cookie,
+            None,
+            None,
+            None,
+        )
+    };
+    assert_eq!(fetch_offer().await?.0, StatusCode::CONFLICT);
+    assert_eq!(
+        confirm_http(
+            address,
+            hyper::Method::GET,
+            OFFER,
+            &readonly_cookie,
+            None,
+            None,
+            None
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let applied = SystemTime::now() - Duration::from_secs(1);
+    let mut versioned_pending = fg_config::confirm::begin(
+        directory.path(),
+        BTreeMap::from([("webservice".to_owned(), None)]),
+        Duration::from_secs(60),
+        applied - Duration::from_secs(1),
+    )?;
+    versioned_pending.applied = applied;
+    fg_config::confirm::write_state(directory.path(), &versioned_pending)?;
+
+    let (status, body) = fetch_offer().await?;
+    assert_eq!(status, StatusCode::OK);
+    let offer: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(offer["status"], "applying");
+    assert_eq!(offer["confirmationOrigin"], origin);
+    let old_proof = offer["confirmationProof"]
+        .as_str()
+        .context("versioned proof")?;
+    assert_eq!(old_proof.len(), 64);
+    let (_, status) = confirm_http(
+        address,
+        hyper::Method::GET,
+        "/api/system/confirm",
+        &admin_cookie,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    let status: serde_json::Value = serde_json::from_slice(&status)?;
+    assert!(status.get("confirmationProof").is_none());
+
+    // Changing state bytes without replacing the old numeric ID invalidates the proof.
+    versioned_pending.deadline += Duration::from_secs(1);
+    fg_config::confirm::write_state(directory.path(), &versioned_pending)?;
+    let send_proof = |proof: String| {
+        let request = (|| {
+            let url = format!("ws://{address}/api/system/confirm/connect-versioned");
+            let mut request = url.as_str().into_client_request()?;
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, origin.parse()?);
+            request
+                .headers_mut()
+                .insert(header::COOKIE, admin_cookie.parse()?);
+            Ok::<_, anyhow::Error>(request)
+        })();
+        async move {
+            let (mut websocket, _) =
+                client_async(request?, TcpStream::connect(address).await?).await?;
+            websocket
+                .send(Message::text(format!("confirm:{proof}")))
+                .await?;
+            let frame = websocket
+                .next()
+                .await
+                .context("versioned confirmation response")??;
+            Ok::<_, anyhow::Error>(serde_json::from_str::<serde_json::Value>(frame.to_text()?)?)
+        }
+    };
+    let result = timeout(DEADLINE, send_proof(old_proof.to_owned())).await??;
+    assert_eq!(result, json!({"result":"applying"}));
+    assert_eq!(
+        fg_config::confirm::read_state(directory.path()).as_ref(),
+        Some(&versioned_pending)
+    );
+
+    let (status, body) = fetch_offer().await?;
+    assert_eq!(status, StatusCode::OK);
+    let offer: serde_json::Value = serde_json::from_slice(&body)?;
+    let fresh_proof = offer["confirmationProof"]
+        .as_str()
+        .context("fresh versioned proof")?;
+    let result = timeout(DEADLINE, send_proof(fresh_proof.to_owned())).await??;
+    assert_eq!(result, json!({"result":"confirmed"}));
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+
     let proposal = json!({"language":"en","disabledModules":["ddns"]});
     let originals = std::fs::read(directory.path().join("ferrumgate.json"))?;
     for (cookie, bearer, body, expected) in [

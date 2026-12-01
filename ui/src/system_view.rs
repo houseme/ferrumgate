@@ -10,6 +10,7 @@ use crate::onboarding_view::OnboardingView;
 use crate::runtime_settings_view::RuntimeSettingsView;
 use crate::security_view::SecurityView;
 use crate::storage_view::StorageView;
+use crate::two_factor_view::TwoFactorView;
 use crate::update_state_view::UpdateStateView;
 
 const LOG_LIMIT: usize = 50;
@@ -166,6 +167,7 @@ pub fn SystemView(administrator: bool) -> impl IntoView {
             {administrator.then(|| view! { <OnboardingView/> })}
             <UpdateStateView/>
             <SecurityView/>
+            {administrator.then(|| view! { <TwoFactorView/> })}
             <LogSourcesView/>
             <section class="module-panel">
                 <h2>"构建信息"</h2>

@@ -29,25 +29,26 @@ impl Service {
         self.snapshot(status)
     }
 
+    async fn read_saved_policy(self) -> Result<SavedPolicy, Error> {
+        match self {
+            Self::Ftp => api::get("api/ftp/settings").await.map(SavedPolicy::Ftp),
+            Self::Webdav => api::get("api/webdav/settings")
+                .await
+                .map(SavedPolicy::Webdav),
+            Self::Smb => Err(Error::BadResponse),
+        }
+    }
+
     fn snapshot(self, status: RuntimeStatus) -> Result<Snapshot, Error> {
         let (security, count_label, count, restarts) = match self {
             Self::Ftp => (
-                match status.tls_mode.ok_or(Error::BadResponse)? {
-                    0 => "TLS 可选",
-                    1 => "显式 FTPS",
-                    2 => "隐式 FTPS",
-                    _ => "未知",
-                },
+                ftp_tls_label(status.tls_mode.ok_or(Error::BadResponse)?),
                 "活动连接",
                 status.active_connections,
                 None,
             ),
             Self::Webdav => (
-                if status.tls.ok_or(Error::BadResponse)? {
-                    "启用 TLS"
-                } else {
-                    "未启用 TLS"
-                },
+                webdav_tls_label(status.tls.ok_or(Error::BadResponse)?),
                 "活动连接",
                 status.active_connections,
                 None,
@@ -78,6 +79,23 @@ impl Service {
     }
 }
 
+fn ftp_tls_label(mode: u8) -> &'static str {
+    match mode {
+        0 => "TLS 可选",
+        1 => "显式 FTPS",
+        2 => "隐式 FTPS",
+        _ => "未知",
+    }
+}
+
+fn webdav_tls_label(enabled: bool) -> &'static str {
+    if enabled {
+        "启用 TLS"
+    } else {
+        "未启用 TLS"
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeStatus {
@@ -104,12 +122,44 @@ struct Snapshot {
     restarts: Option<u64>,
 }
 
+enum SavedPolicy {
+    Ftp(FtpPolicy),
+    Webdav(WebdavPolicy),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FtpPolicy {
+    enable: bool,
+    tls_mode: u8,
+    shared_users: bool,
+    disable_active_mode: bool,
+    idle_timeout: u32,
+    connection_timeout: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebdavPolicy {
+    enable: bool,
+    tls: bool,
+    shared_users: bool,
+}
+
 fn notice(error: &Error) -> &'static str {
     match error {
         Error::Http(401) => "会话已失效，请重新登录。",
         Error::Http(403) => "模块未配置或已停用，或当前会话无读取权限。",
         Error::Http(404) => "此实例未提供该服务的状态接口。",
         _ => error.notice(),
+    }
+}
+
+fn saved_policy_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(404) => "此实例未提供该服务的已保存策略，或配置已移除。",
+        Error::Http(503) => "配置读取繁忙，请稍后重试。",
+        _ => notice(error),
     }
 }
 
@@ -131,6 +181,11 @@ fn ServiceCard(service: Service) -> impl IntoView {
     let (name, heading) = service.card();
     let button_label = format!("读取 {name} 状态");
     let status = Action::new_local(move |_: &()| async move { service.read().await });
+    let policy_heading = match service {
+        Service::Ftp => Some("file-service-ftp-policy-heading"),
+        Service::Webdav => Some("file-service-webdav-policy-heading"),
+        Service::Smb => None,
+    };
     view! {
         <section class="module-panel" aria-labelledby=heading
             aria-busy=move || if status.pending().get() { "true" } else { "false" }>
@@ -155,6 +210,7 @@ fn ServiceCard(service: Service) -> impl IntoView {
                     })
                 }}
             </div>
+            {policy_heading.map(|heading| view! { <SavedPolicyPanel service name heading/> })}
         </section>
     }
 }
@@ -173,6 +229,77 @@ fn snapshot_details(snapshot: &Snapshot) -> impl IntoView + use<> {
             <div><dt>"传输安全"</dt><dd>{security}</dd></div>
             <div><dt>{count_label}</dt><dd>{count}</dd></div>
             {restarts.map(|count| view! { <div><dt>"重启次数"</dt><dd>{count}</dd></div> })}
+        </dl>
+    }
+}
+
+#[component]
+fn SavedPolicyPanel(service: Service, name: &'static str, heading: &'static str) -> impl IntoView {
+    let button_label = format!("读取 {name} 已保存策略");
+    let policy = Action::new_local(move |_: &()| async move { service.read_saved_policy().await });
+    view! {
+        <section class="configuration-panel" aria-labelledby=heading
+            aria-busy=move || if policy.pending().get() { "true" } else { "false" }>
+            <div class="overview-heading">
+                <h3 id=heading>"已保存监听策略"</h3>
+                <button type="button" class="quiet" aria-label=button_label
+                    disabled=move || policy.pending().get()
+                    on:click=move |_| {
+                        if !policy.pending().get_untracked() {
+                            policy.dispatch(());
+                        }
+                    }>"读取已保存策略"</button>
+            </div>
+            <div aria-live="polite">
+                {move || {
+                    if policy.pending().get() {
+                        return Some(view! { <p class="help">"正在读取已保存策略…"</p> }.into_any());
+                    }
+                    policy.value().with(|value| value.as_ref().map(|result| match result {
+                        Ok(policy) => saved_policy_details(policy).into_any(),
+                        Err(error) => view! { <p class="help">{saved_policy_notice(error)}</p> }.into_any(),
+                    }))
+                }}
+            </div>
+        </section>
+    }
+}
+
+fn saved_policy_details(policy: &SavedPolicy) -> impl IntoView + use<> {
+    let (enable, shared_users, security, ftp_details) = match policy {
+        SavedPolicy::Ftp(policy) => {
+            let active_mode = if policy.disable_active_mode {
+                "已禁用"
+            } else {
+                "未禁用"
+            };
+            let idle = policy.idle_timeout;
+            let connect = policy.connection_timeout;
+            let details = view! {
+                <div><dt>"主动模式"</dt><dd>{active_mode}</dd></div>
+                <div><dt>"空闲超时"</dt><dd>{idle}" 秒"</dd></div>
+                <div><dt>"连接超时"</dt><dd>{connect}" 秒"</dd></div>
+            };
+            (
+                policy.enable,
+                policy.shared_users,
+                ftp_tls_label(policy.tls_mode),
+                Some(details),
+            )
+        }
+        SavedPolicy::Webdav(policy) => (
+            policy.enable,
+            policy.shared_users,
+            webdav_tls_label(policy.tls),
+            None,
+        ),
+    };
+    view! {
+        <dl class="metrics">
+            <div><dt>"监听启停"</dt><dd>{if enable { "已启用" } else { "已停用" }}</dd></div>
+            <div><dt>"传输安全"</dt><dd>{security}</dd></div>
+            <div><dt>"共享账号"</dt><dd>{if shared_users { "已启用" } else { "已停用" }}</dd></div>
+            {ftp_details}
         </dl>
     }
 }
@@ -212,5 +339,27 @@ mod tests {
             )),
             Err(Error::BadResponse)
         ));
+    }
+
+    #[test]
+    fn saved_policy_projects_top_level_settings_independently_of_runtime_status() {
+        let ftp: FtpPolicy = serde_json::from_str(
+            r#"{"enable":false,"tlsMode":1,"idleTimeout":60,"connectionTimeout":5,
+                "disableActiveMode":true,"sharedUsers":true,"listenIp":"127.0.0.1","port":2121,
+                "users":[{"name":"fixture-account","password":"********","root":"/private/root"}],
+                "status":{"running":true,"tlsMode":0,"activeConnections":17}}"#,
+        )
+        .unwrap();
+        assert!(!ftp.enable && ftp.shared_users && ftp.disable_active_mode);
+        assert_eq!(ftp_tls_label(ftp.tls_mode), "显式 FTPS");
+        assert_eq!((ftp.idle_timeout, ftp.connection_timeout), (60, 5));
+
+        let dav: WebdavPolicy = serde_json::from_str(
+            r#"{"enable":true,"tls":true,"sharedUsers":false,"trustedProxies":["192.0.2.1"],
+                "status":{"running":false,"tls":false,"lastError":"/private/root"}}"#,
+        )
+        .unwrap();
+        assert!(dav.enable && !dav.shared_users);
+        assert_eq!(webdav_tls_label(dav.tls), "启用 TLS");
     }
 }
