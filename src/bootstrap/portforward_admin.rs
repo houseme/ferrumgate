@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Json,
@@ -30,6 +30,14 @@ pub(super) fn check_batch_listeners(
     store: &ConfigStore,
     body: &Value,
 ) -> Result<Vec<PathRisk>, ApiError> {
+    check_batch_listeners_with(store, body, probe_batch_listeners)
+}
+
+fn check_batch_listeners_with(
+    store: &ConfigStore,
+    body: &Value,
+    probe: impl FnOnce(Vec<SocketAddr>, Vec<SocketAddr>) -> Vec<PathRisk>,
+) -> Result<Vec<PathRisk>, ApiError> {
     let batch = BatchEnable::deserialize(body).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -42,8 +50,25 @@ pub(super) fn check_batch_listeners(
             ApiError::new(StatusCode::BAD_REQUEST, "invalid portforward configuration")
         }
     };
-    let (_, config) = load_config(store).map_err(error)?;
-    let (tcp, udp) = routes::batch_enable_listeners(config, batch).map_err(error)?;
+    let (raw, config) = load_config(store).map_err(error)?;
+    let findings = routes::batch_enable_listeners(config, batch)
+        .map(|(tcp, udp)| probe(tcp, udp))
+        .map_err(error);
+    if !store.raw_matches(CONFIG, raw.as_deref()).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not recheck port forwarding configuration",
+        )
+    })? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "port forwarding configuration changed during preflight",
+        ));
+    }
+    findings
+}
+
+fn probe_batch_listeners(tcp: Vec<SocketAddr>, udp: Vec<SocketAddr>) -> Vec<PathRisk> {
     let mut held = Vec::with_capacity(tcp.len() + udp.len());
     let mut findings = Vec::new();
     for (addresses, kind, protocol, name) in [
@@ -79,7 +104,7 @@ pub(super) fn check_batch_listeners(
             });
         }
     }
-    Ok(findings)
+    findings
 }
 
 fn load_config(store: &ConfigStore) -> Result<(Option<Vec<u8>>, FileConfig), Failure> {
@@ -354,4 +379,54 @@ fn item_key(path: Result<Path<String>, PathRejection>) -> Result<String, Failure
 
 fn internal(message: &'static str) -> Failure {
     Failure::Api(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_preflight_rejects_a_same_length_configuration_change_during_probes()
+    -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let saved = |name| {
+            json!({
+                "settings": {"enable": true},
+                "rules": [{
+                    "key": "probe", "name": name, "enable": false, "protocols": ["tcp"],
+                    "listen_address": "127.0.0.1", "listen_ports": "16443",
+                    "target_addresses": ["127.0.0.1:16444"],
+                }],
+            })
+        };
+        store.save(CONFIG, &saved("before"))?;
+        let before = store.load_raw(CONFIG)?.expect("saved configuration");
+        let probe = json!({"keys": ["probe"], "enable": true});
+        let listener: SocketAddr = "127.0.0.1:16443".parse()?;
+
+        let unchanged = check_batch_listeners_with(&store, &probe, |tcp, udp| {
+            assert_eq!(tcp, [listener]);
+            assert!(udp.is_empty());
+            Vec::new()
+        })
+        .expect("the probed configuration is still current");
+        assert!(unchanged.is_empty());
+        assert!(store.raw_matches(CONFIG, Some(&before))?);
+
+        let changed = check_batch_listeners_with(&store, &probe, |_, _| {
+            store
+                .save(CONFIG, &saved("afterx"))
+                .expect("replace the saved configuration");
+            Vec::new()
+        });
+        assert!(
+            matches!(changed, Err(error) if error.status == StatusCode::CONFLICT
+            && error.message == "port forwarding configuration changed during preflight")
+        );
+        let after = store.load_raw(CONFIG)?.expect("replacement configuration");
+        assert_eq!(after.len(), before.len());
+        assert_ne!(after, before);
+        Ok(())
+    }
 }

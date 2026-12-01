@@ -89,6 +89,14 @@ impl ConfigStore {
             .with_context(|| format!("read configuration {name} (limit 64 MiB)"))
     }
 
+    /// Compares the current regular configuration file with a read snapshot
+    /// without writing it or its history. `None` expects an absent file.
+    pub fn raw_matches(&self, name: &str, expected: Option<&[u8]>) -> Result<bool> {
+        let path = self.path(name)?;
+        let _lock = self.lock.lock().expect("config store lock poisoned");
+        raw_file_matches(&path, expected).with_context(|| format!("compare configuration {name}"))
+    }
+
     pub fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<Saved> {
         self.write_raw(name, &serialize_config(name, value)?)
     }
@@ -135,15 +143,7 @@ impl ConfigStore {
         let path = self.path(name)?;
         check_size(name, replacement.len())?;
         let mut history = self.lock.lock().expect("config store lock poisoned");
-        let matches = match (open_config(&path)?, expected) {
-            (Some(mut file), Some(expected)) => {
-                file.metadata()?.len() == expected.len() as u64
-                    && same_contents(&mut file, expected)?
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        if !matches {
+        if !raw_file_matches(&path, expected)? {
             return Ok(None);
         }
         let mut unversioned = History::default();
@@ -288,6 +288,17 @@ fn open_config(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+fn raw_file_matches(path: &Path, expected: Option<&[u8]>) -> io::Result<bool> {
+    match (open_config(path)?, expected) {
+        (Some(mut file), Some(expected)) => {
+            Ok(file.metadata()?.len() == expected.len() as u64
+                && same_contents(&mut file, expected)?)
+        }
+        (None, None) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 fn same_contents(file: &mut File, mut expected: &[u8]) -> io::Result<bool> {
     let mut file = BufReader::new(file);
     loop {
@@ -398,6 +409,7 @@ mod tests {
         store.enable_history(5, &[]);
         let name = "webservice";
 
+        assert!(store.raw_matches(name, None)?);
         assert_eq!(
             store.save_if_unchanged(name, None, &1)?,
             Some(Saved { changed: true })
@@ -406,6 +418,10 @@ mod tests {
         store.save(name, &2)?;
         let current = store.load_raw(name)?.unwrap();
         assert_eq!(original.len(), current.len());
+        assert!(!store.raw_matches(name, Some(&original))?);
+        assert!(store.raw_matches(name, Some(&current))?);
+        fs::create_dir(dir.path().join("blocked.json"))?;
+        assert!(store.raw_matches("blocked", None).is_err());
         assert!(
             store
                 .save_if_unchanged(name, Some(&original), &3)?
