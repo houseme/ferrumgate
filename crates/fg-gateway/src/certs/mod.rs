@@ -19,6 +19,7 @@ pub mod validate;
 pub(crate) use legacy::Certificates;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -402,14 +403,16 @@ impl SslState {
             }
             match crate::certs::source::load_entry(cert, config_dir).await {
                 Ok(Some(loaded_cert)) => {
-                    loaded.push(loaded_cert);
                     // TODO(WP-32): needs_renewal 命中后在这里接入真实签发；
                     // 本批次只把原因记入 failures，下一轮按退避重试。
                     if cert.source == CertSource::Acme
-                        && let Some(reason) = renewal_reason(cert, &settings, now)
+                        && let Some(reason) =
+                            renewal_reason(cert, Some(&loaded_cert.info), &settings, now)
                     {
-                        failures.insert(cert.key.clone(), (reason, now_instant));
+                        failures
+                            .insert(cert.key.clone(), (reason.message().to_owned(), now_instant));
                     }
+                    loaded.push(loaded_cert);
                 }
                 Ok(None) => {
                     // 尚无可加载内容（未签发 / 文件暂缺 / 飞牛已删除）：
@@ -419,8 +422,10 @@ impl SslState {
                     }
                     if cert.source == CertSource::Acme {
                         // TODO(WP-32): 在这里触发首次签发。
-                        failures
-                            .insert(cert.key.clone(), ("尚未签发证书".to_string(), now_instant));
+                        failures.insert(
+                            cert.key.clone(),
+                            (RenewalReason::NotIssued.message().to_owned(), now_instant),
+                        );
                     }
                 }
                 Err(error) => {
@@ -479,37 +484,83 @@ pub struct CertSummary {
 /// (re)issuance; short-lived certificates renew within
 /// `short_lived_renew_hours`, the rest within `renew_before_days`.
 pub fn needs_renewal(cert: &Cert, settings: &Settings, now: SystemTime) -> bool {
-    renewal_reason(cert, settings, now).is_some()
+    renewal_reason(
+        cert,
+        CertInfo::parse(&cert.cert_pem).ok().as_ref(),
+        settings,
+        now,
+    )
+    .is_some()
 }
 
-/// The human-readable reason an entry needs renewal, `None` when it is
-/// fine as-is. [`needs_renewal`] is this function's boolean view and
-/// must stay in sync with it (the scheduler records the reason text).
-fn renewal_reason(cert: &Cert, settings: &Settings, now: SystemTime) -> Option<String> {
-    if cert.cert_pem.trim().is_empty() {
-        return Some("尚未签发证书".to_string());
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum RenewalReason {
+    NotIssued,
+    InvalidCertificate,
+    IdentifiersChanged,
+    ProfileChanged,
+    InvalidValidity,
+    NotYetValid,
+    Expired,
+    ExpiresSoon,
+}
+
+impl RenewalReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::NotIssued => "尚未签发证书",
+            Self::InvalidCertificate => "证书无法解析",
+            Self::IdentifiersChanged => "证书标识与配置不一致",
+            Self::ProfileChanged => "签发时的 profile 与当前配置不一致",
+            Self::InvalidValidity => "证书有效期无效",
+            Self::NotYetValid => "证书尚未生效",
+            Self::Expired => "证书已过期",
+            Self::ExpiresSoon => "证书已进入续签窗口",
+        }
     }
-    let info = match CertInfo::parse(&cert.cert_pem) {
-        Ok(info) => info,
-        Err(_) => return Some("证书无法解析".to_string()),
+}
+
+/// Assess the saved material against its requested identifiers, profile and
+/// renewal policy. Callers that already parsed the leaf can reuse it.
+fn renewal_reason(
+    cert: &Cert,
+    info: Option<&CertInfo>,
+    settings: &Settings,
+    now: SystemTime,
+) -> Option<RenewalReason> {
+    if cert.cert_pem.trim().is_empty() {
+        return Some(RenewalReason::NotIssued);
+    }
+    let Some(info) = info else {
+        return Some(RenewalReason::InvalidCertificate);
     };
-    if certificate_domains(&info) != configured_domains(cert) {
-        return Some("证书域名与配置不一致".to_string());
+    let actual = certificate_identifiers(info);
+    if actual.is_none() || actual != configured_identifiers(cert) {
+        return Some(RenewalReason::IdentifiersChanged);
     }
     if cert.issued_profile != configured_profile(cert) {
-        return Some("签发时的 profile 与当前配置不一致".to_string());
+        return Some(RenewalReason::ProfileChanged);
     }
-    let Some(not_after) = info.not_after else {
-        return Some("证书没有到期时间".to_string());
+    let (Some(start), Some(end)) = (info.not_before, info.not_after) else {
+        return Some(RenewalReason::InvalidValidity);
     };
-    let remaining = not_after.duration_since(now).unwrap_or(Duration::ZERO);
-    if is_short_lived(cert, now) {
-        let hours = settings.short_lived_renew_hours;
-        (remaining < HOUR * hours).then(|| format!("短期证书剩余不足 {hours} 小时"))
-    } else {
-        let days = settings.renew_before_days;
-        (remaining < DAY * days).then(|| format!("剩余不足 {days} 天"))
+    if start >= end {
+        return Some(RenewalReason::InvalidValidity);
     }
+    if now < start {
+        return Some(RenewalReason::NotYetValid);
+    }
+    if now >= end {
+        return Some(RenewalReason::Expired);
+    }
+    let remaining = end.duration_since(now).unwrap_or_default();
+    let threshold = if short_lived(cert, info) {
+        HOUR * settings.short_lived_renew_hours
+    } else {
+        DAY * settings.renew_before_days
+    };
+    (remaining < threshold).then_some(RenewalReason::ExpiresSoon)
 }
 
 /// Short-lived per upstream `isShortLived`: the entry was issued with
@@ -518,42 +569,63 @@ fn renewal_reason(cert: &Cert, settings: &Settings, now: SystemTime) -> Option<S
 /// [`needs_renewal`]; the lifetime check only reads the certificate's
 /// own validity.
 pub fn is_short_lived(cert: &Cert, _now: SystemTime) -> bool {
-    if cert.issued_profile == SHORT_LIVED_PROFILE {
-        return true;
-    }
-    // 无法解析的证书在这里不算短期——needs_renewal 已直接判重签。
-    let Ok(info) = CertInfo::parse(&cert.cert_pem) else {
-        return false;
-    };
-    match (info.not_before, info.not_after) {
-        (Some(start), Some(end)) => end
-            .duration_since(start)
-            .is_ok_and(|lifetime| lifetime < SHORT_LIVED_LIFE),
-        _ => false,
-    }
+    cert.issued_profile == SHORT_LIVED_PROFILE
+        || CertInfo::parse(&cert.cert_pem).is_ok_and(|info| short_lived(cert, &info))
 }
 
-/// The certificate's DNS SAN set, lowercased (order-insensitive).
-fn certificate_domains(info: &CertInfo) -> BTreeSet<String> {
-    info.dns_names
-        .iter()
-        .map(|name| name.to_lowercase())
-        .collect()
+fn short_lived(cert: &Cert, info: &CertInfo) -> bool {
+    cert.issued_profile == SHORT_LIVED_PROFILE
+        || info
+            .not_before
+            .zip(info.not_after)
+            .is_some_and(|(start, end)| {
+                end.duration_since(start)
+                    .is_ok_and(|lifetime| lifetime < SHORT_LIVED_LIFE)
+            })
 }
 
-/// The `acme.domains` set (missing → empty), lowercased.
-fn configured_domains(cert: &Cert) -> BTreeSet<String> {
-    cert.acme
-        .get("domains")
-        .and_then(serde_json::Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(serde_json::Value::as_str)
-                .map(|name| name.to_lowercase())
-                .collect()
-        })
-        .unwrap_or_default()
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum RenewalIdentifier {
+    Dns(String),
+    Ip(IpAddr),
+}
+
+fn renewal_identifier(value: &str) -> Option<RenewalIdentifier> {
+    let wildcard = value.strip_prefix("*.");
+    let host = crate::config::canonical_host(wildcard.unwrap_or(value))?;
+    if let Some(ip) = crate::tls::ip_literal(&host) {
+        return (wildcard.is_none() && ip == ip.to_canonical())
+            .then_some(RenewalIdentifier::Ip(ip));
+    }
+    Some(RenewalIdentifier::Dns(if wildcard.is_some() {
+        format!("*.{host}")
+    } else {
+        host.into_owned()
+    }))
+}
+
+fn certificate_identifiers(info: &CertInfo) -> Option<BTreeSet<RenewalIdentifier>> {
+    let mut identifiers = BTreeSet::new();
+    for name in &info.dns_names {
+        // An IP address encoded as a DNS SAN cannot authenticate an IP.
+        let dns @ RenewalIdentifier::Dns(_) = renewal_identifier(name)? else {
+            return None;
+        };
+        identifiers.insert(dns);
+    }
+    identifiers.extend(info.ip_addresses.iter().copied().map(RenewalIdentifier::Ip));
+    Some(identifiers)
+}
+
+fn configured_identifiers(cert: &Cert) -> Option<BTreeSet<RenewalIdentifier>> {
+    match cert.acme.get("domains") {
+        Some(value) => value
+            .as_array()?
+            .iter()
+            .map(|name| renewal_identifier(name.as_str()?))
+            .collect(),
+        None => Some(BTreeSet::new()),
+    }
 }
 
 /// The `acme.profile` string (missing → empty), matching the empty
@@ -630,7 +702,14 @@ mod tests {
         cert.issued_profile = issued_profile.to_string();
         cert.acme.insert(
             "domains".to_string(),
-            serde_json::json!(["example.com", "*.example.com", "api.example.com"]),
+            serde_json::json!([
+                "example.com",
+                "*.example.com",
+                "api.example.com",
+                "127.0.0.1",
+                "::1",
+                "192.168.1.10"
+            ]),
         );
         if let Some(profile) = acme_profile {
             cert.acme
@@ -677,7 +756,14 @@ mod tests {
         let mut recased = matched_cert("", None);
         recased.acme.insert(
             "domains".to_string(),
-            serde_json::json!(["*.EXAMPLE.com", "api.EXAMPLE.com", "EXAMPLE.COM"]),
+            serde_json::json!([
+                "192.168.1.10",
+                "*.EXAMPLE.com",
+                "api.EXAMPLE.com",
+                "EXAMPLE.COM.",
+                "[0:0:0:0:0:0:0:1]",
+                "127.0.0.1"
+            ]),
         );
         assert!(!needs_renewal(&recased, &settings, end - 60 * DAY));
 

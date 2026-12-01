@@ -37,6 +37,58 @@ struct Certificate {
     not_after: String,
     days_remaining: Option<u64>,
     needs_renewal: bool,
+    acme_renewal: Option<AcmeRenewal>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcmeRenewal {
+    automatic_enabled: bool,
+    issuer_available: bool,
+    reason: Option<RenewalReason>,
+}
+
+impl AcmeRenewal {
+    fn automation_status(&self) -> &'static str {
+        if !self.automatic_enabled {
+            "自动续签已停用"
+        } else if !self.issuer_available {
+            "目录签发暂不可用"
+        } else {
+            "自动续签已启用"
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum RenewalReason {
+    NotIssued,
+    InvalidCertificate,
+    IdentifiersChanged,
+    ProfileChanged,
+    InvalidValidity,
+    NotYetValid,
+    Expired,
+    ExpiresSoon,
+    #[serde(other)]
+    Unknown,
+}
+
+impl RenewalReason {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::NotIssued => "尚未签发",
+            Self::InvalidCertificate => "证书无法解析",
+            Self::IdentifiersChanged => "证书域名或 IP 与配置不一致",
+            Self::ProfileChanged => "签发配置档已变更",
+            Self::InvalidValidity => "证书有效期无效",
+            Self::NotYetValid => "证书尚未生效",
+            Self::Expired => "已过期",
+            Self::ExpiresSoon => "已进入续签窗口",
+            Self::Unknown => "需续签",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -96,6 +148,12 @@ impl Certificate {
     fn expiry_status(&self) -> Option<&'static str> {
         if !self.not_after.is_empty() && self.days_remaining.is_none() {
             Some("已过期")
+        } else if let Some(reason) = self
+            .acme_renewal
+            .as_ref()
+            .and_then(|renewal| renewal.reason.as_ref())
+        {
+            Some(reason.label())
         } else if self.needs_renewal {
             Some("需续签")
         } else {
@@ -238,6 +296,10 @@ fn certificate_table(
             let domains = cert.domain_preview();
             let date = expiry_date(&cert.not_after);
             let expiry_status = cert.expiry_status();
+            let automation_status = cert
+                .acme_renewal
+                .as_ref()
+                .map(AcmeRenewal::automation_status);
             let enabled = cert.enable;
             view! {
                 <tr>
@@ -255,7 +317,9 @@ fn certificate_table(
                     </td>
                     <td><span class="module-status" class:enabled=enabled>
                         {if enabled { "已启用" } else { "已停用" }}
-                    </span></td>
+                    </span>
+                        {automation_status.map(|status| view! { <div class="help">{status}</div> })}
+                    </td>
                 </tr>
             }
         })
@@ -313,7 +377,8 @@ mod tests {
                  "notAfter":"1700000000","daysRemaining":null,"needsRenewal":false,
                  "domains":["certificate.test","192.0.2.8"]},
                 {"key":"same-day","remark":"same-day","source":"acme","enable":true,
-                 "notAfter":"1800000000","daysRemaining":0,"needsRenewal":true,"domains":[]}
+                 "notAfter":"1800000000","daysRemaining":0,"needsRenewal":true,"domains":[],
+                 "acmeRenewal":{"automaticEnabled":true,"issuerAvailable":false,"reason":"profileChanged"}}
             ]}"#,
         )
         .unwrap();
@@ -326,6 +391,10 @@ mod tests {
         assert_eq!(file.expiry_status(), None);
         assert_eq!(expired.domain_preview(), "certificate.test、192.0.2.8");
         assert_eq!(expired.expiry_status(), Some("已过期"));
-        assert_eq!(same_day.expiry_status(), Some("需续签"));
+        assert_eq!(same_day.expiry_status(), Some("签发配置档已变更"));
+        assert_eq!(
+            same_day.acme_renewal.as_ref().unwrap().automation_status(),
+            "目录签发暂不可用"
+        );
     }
 }

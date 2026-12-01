@@ -91,6 +91,10 @@ pub fn list_view(config: &FileConfig, now: SystemTime) -> Value {
 
 fn view_cert(cert: &Cert, settings: &ModelSettings, now: SystemTime) -> Value {
     let info = crate::certs::info::CertInfo::parse(&cert.cert_pem).ok();
+    let is_acme = cert.source == CertSource::Acme;
+    let renewal_reason = is_acme
+        .then(|| super::renewal_reason(cert, info.as_ref(), settings, now))
+        .flatten();
     let not_after = info.as_ref().and_then(|info| info.not_after);
     let issuer = info
         .as_ref()
@@ -127,8 +131,12 @@ fn view_cert(cert: &Cert, settings: &ModelSettings, now: SystemTime) -> Value {
         "daysRemaining": not_after
             .and_then(|t| t.duration_since(now).ok())
             .map(|left| left.as_secs() / 86_400),
-        "needsRenewal": cert.source == CertSource::Acme
-            && crate::certs::needs_renewal(cert, settings, now),
+        "needsRenewal": renewal_reason.is_some(),
+        "acmeRenewal": is_acme.then(|| json!({
+            "automaticEnabled": settings.enable && cert.enable,
+            "issuerAvailable": false,
+            "reason": renewal_reason,
+        })),
         "updatedAt": cert.updated_at.map(humantime),
     })
 }

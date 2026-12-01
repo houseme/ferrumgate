@@ -212,9 +212,14 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
         );
         assert_eq!(view["certs"][0]["keyPem"], mask);
         assert_eq!(view["certs"][0]["needsRenewal"], false);
+        assert!(view["certs"][0]["acmeRenewal"].is_null());
         assert_eq!(
             view["certs"][1]["acme"],
             json!({"provider": "cloudflare", "domains": ["acme.test"]})
+        );
+        assert_eq!(
+            view["certs"][1]["acmeRenewal"],
+            json!({"automaticEnabled": false, "issuerAvailable": false, "reason": "notIssued"})
         );
     }
     let (status, body) = call(admin, Method::GET, SETTINGS, Some(&read)).await?;
@@ -1212,6 +1217,51 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
             .context("connect after reloading the deleted batch")?;
         assert_eq!(peer(&live).as_ref(), Some(activation_cert.der()));
         check_certificate().await?;
+    }
+
+    let renewal_key = KeyPair::generate()?;
+    let renewal_cert = CertificateParams::new(vec![
+        "acme.example.test".into(),
+        "192.0.2.20".into(),
+        "2001:db8::20".into(),
+    ])?
+    .self_signed(&renewal_key)?;
+    let mut renewal_config = json!({
+        "settings": {"enable": true},
+        "certs": [{
+            "key": "mixed-san", "remark": "mixed-san", "enable": true, "source": "acme",
+            "certPem": renewal_cert.pem(), "keyPem": renewal_key.serialize_pem(),
+            "issuedProfile": "shortlived",
+            "acme": {
+                "domains": ["[2001:0DB8:0:0::20]", "ACME.EXAMPLE.TEST.", "192.0.2.20"],
+                "profile": "shortlived",
+                "directoryUrl": "https://fixture-directory-private.invalid/",
+                "eabHmac": "fixture-hmac-private"
+            }
+        }]
+    });
+    for (domains, reason) in [
+        (
+            renewal_config["certs"][0]["acme"]["domains"].clone(),
+            Value::Null,
+        ),
+        (
+            json!(["192.0.2.20", "acme.example.test", "2001:db8::21"]),
+            json!("identifiersChanged"),
+        ),
+    ] {
+        renewal_config["certs"][0]["acme"]["domains"] = domains;
+        store.save("ssl", &renewal_config)?;
+        let (status, response) = call(admin, Method::GET, CERTS, Some(&read)).await?;
+        assert_eq!(status, StatusCode::OK);
+        let text = std::str::from_utf8(&response)?;
+        assert!(!text.contains("-----BEGIN") && !text.contains("fixture-"));
+        let view: Value = serde_json::from_slice(&response)?;
+        assert_eq!(view["certs"][0]["needsRenewal"], !reason.is_null());
+        assert_eq!(
+            view["certs"][0]["acmeRenewal"],
+            json!({"automaticEnabled": true, "issuerAvailable": false, "reason": reason})
+        );
     }
 
     store.write_raw("ssl", br#"{"broken": "fixture-malformed-private"}"#)?;
