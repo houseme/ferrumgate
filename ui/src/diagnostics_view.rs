@@ -49,6 +49,7 @@ struct ModuleCounts {
 
 struct PreviewSnapshot {
     file_sizes: [usize; PREVIEW_FILES.len()],
+    total_file_bytes: usize,
     summary: DiagnosticSummary,
 }
 
@@ -82,6 +83,7 @@ impl DiagnosticsPreview {
 
         Ok(PreviewSnapshot {
             file_sizes: sizes.map(Option::unwrap_or_default),
+            total_file_bytes: total,
             summary: summary.ok_or(Error::BadResponse)?,
         })
     }
@@ -152,6 +154,7 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
         .zip(snapshot.file_sizes)
         .map(|(name, size)| view! { <li><code>{name}</code>" · "{size}" 字节"</li> })
         .collect_view();
+    let total_file_bytes = snapshot.total_file_bytes;
 
     view! {
         <dl class="metrics system-details">
@@ -168,6 +171,7 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
             })}
         </dl>
         <h3 id="system-diagnostics-files-heading">"预览文件"</h3>
+        <p class="help">"预览文件总大小 "{total_file_bytes}" 字节"</p>
         <ul aria-labelledby="system-diagnostics-files-heading">{files}</ul>
     }
 }
@@ -198,6 +202,7 @@ mod tests {
 
         let snapshot = fixture(summary).snapshot().unwrap();
         assert_eq!(snapshot.file_sizes, [6, summary.len(), 2]);
+        assert_eq!(snapshot.total_file_bytes, 6 + summary.len() + 2);
         assert_eq!(snapshot.summary.uptime_seconds, 300);
         assert_eq!(snapshot.summary.module_counts.disabled, 1);
         assert!(snapshot.summary.proc_open_fds.is_none());
@@ -219,9 +224,19 @@ mod tests {
         let mut wrong_size = fixture(summary);
         wrong_size.files[1].size = 2;
         assert!(matches!(wrong_size.snapshot(), Err(Error::BadResponse)));
-        let mut large = fixture(summary);
-        large.files[1].content = "x".repeat(MAX_CONTENT_BYTES);
-        large.files[1].size = MAX_CONTENT_BYTES;
-        assert!(matches!(large.snapshot(), Err(Error::BadResponse)));
+
+        let sized = |total| {
+            let mut preview = fixture(summary);
+            let readme_size = total - preview.files[0].size - preview.files[2].size;
+            preview.files[1].content = "x".repeat(readme_size);
+            preview.files[1].size = readme_size;
+            preview
+        };
+        let limit = sized(MAX_CONTENT_BYTES).snapshot().unwrap();
+        assert_eq!(limit.total_file_bytes, MAX_CONTENT_BYTES);
+        assert!(matches!(
+            sized(MAX_CONTENT_BYTES + 1).snapshot(),
+            Err(Error::BadResponse)
+        ));
     }
 }
