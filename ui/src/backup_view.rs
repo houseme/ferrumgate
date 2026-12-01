@@ -23,6 +23,15 @@ struct BackupStatus {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedBackupSettings {
+    enable: bool,
+    schedule: String,
+    keep_count: u32,
+    keep_days: u32,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum BackupTrigger {
     Manual,
@@ -322,6 +331,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                 Some(Ok(status)) => status_details(status).into_any(),
             })}
 
+            <SavedSettingsPanel/>
             <section class="module-panel configuration-panel" aria-labelledby="backup-archive-heading"
                 aria-busy=move || if archives.pending().get() { "true" } else { "false" }>
                 <h2 id="backup-archive-heading">"本地归档"</h2>
@@ -376,12 +386,64 @@ fn status_details(status: &BackupStatus) -> impl IntoView + use<> {
         .map_or_else(|| "暂无记录".into(), BackupRun::summary);
     view! {
         <dl class="metrics">
-            <div><dt>"计划备份"</dt><dd>{enabled}</dd></div>
+            <div><dt>"生效的备份计划"</dt><dd>{enabled}</dd></div>
             <div><dt>"运行状态"</dt><dd>{running}</dd></div>
             <div><dt>"Cron 表达式（UTC）"</dt><dd><code>{schedule}</code></dd></div>
             <div><dt>"下次运行"</dt><dd>{next}</dd></div>
             <div><dt>"最近一次"</dt><dd>{last}</dd></div>
         </dl>
+    }
+}
+
+#[component]
+fn SavedSettingsPanel() -> impl IntoView {
+    let settings =
+        Action::new_local(|_: &()| api::get::<SavedBackupSettings>("api/backup/settings"));
+    let busy = move || settings.pending().get();
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="backup-saved-heading"
+            aria-busy=move || if busy() { "true" } else { "false" }>
+            <div class="overview-heading">
+                <h2 id="backup-saved-heading">"已保存设置（下次启动读取）"</h2>
+                <button class="quiet" type="button" disabled=busy on:click=move |_| {
+                    if !settings.pending().get_untracked() {
+                        settings.dispatch(());
+                    }
+                }>"读取已保存设置"</button>
+            </div>
+            {move || {
+                if busy() {
+                    return view! {
+                        <p class="list-empty" role="status">"正在读取已保存设置…"</p>
+                    }.into_any();
+                }
+                settings.value().with(|result| match result {
+                    None => ().into_any(),
+                    Some(Err(error)) => {
+                        let message = match error {
+                            Error::Http(404) => "此实例没有可读取的已保存备份设置。",
+                            Error::Http(409) => "备份设置读取繁忙，请稍后重试。",
+                            other => read_notice(other),
+                        };
+                        view! { <p class="list-empty" role="status">{message}</p> }.into_any()
+                    }
+                    Some(Ok(saved)) => {
+                        let enabled = if saved.enable { "已启用" } else { "已停用" };
+                        let schedule = saved.schedule.clone();
+                        let count = retention_value(saved.keep_count, "份");
+                        let days = retention_value(saved.keep_days, "天");
+                        view! {
+                            <dl class="metrics">
+                                <div><dt>"计划备份"</dt><dd>{enabled}</dd></div>
+                                <div><dt>"Cron 表达式（UTC）"</dt><dd><code>{schedule}</code></dd></div>
+                                <div><dt>"最多保留"</dt><dd>{count}</dd></div>
+                                <div><dt>"保留时间"</dt><dd>{days}</dd></div>
+                            </dl>
+                        }.into_any()
+                    }
+                })
+            }}
+        </section>
     }
 }
 
@@ -477,7 +539,7 @@ fn RetentionPanel() -> impl IntoView {
         <section class="module-panel configuration-panel" aria-labelledby="backup-retention-heading"
             aria-busy=move || if busy() { "true" } else { "false" }>
             <div class="overview-heading">
-                <h2 id="backup-retention-heading">"本地保留策略"</h2>
+                <h2 id="backup-retention-heading">"生效的本地保留策略"</h2>
                 <button class="quiet" type="button" disabled=busy on:click=move |_| {
                     if !preview.pending().get_untracked() {
                         page.set(1);
@@ -508,16 +570,17 @@ fn RetentionPanel() -> impl IntoView {
     }
 }
 
+fn retention_value(limit: u32, unit: &str) -> String {
+    match limit {
+        0 => "不限".to_owned(),
+        value => format!("{value} {unit}"),
+    }
+}
+
 fn retention_details(result: &RetentionPreview, page: RwSignal<usize>) -> impl IntoView + use<> {
     let at = result.evaluated_at.clone();
-    let keep_count = match result.keep_count {
-        0 => "不限".to_owned(),
-        count => format!("{count} 份"),
-    };
-    let keep_days = match result.keep_days {
-        0 => "不限".to_owned(),
-        days => format!("{days} 天"),
-    };
+    let keep_count = retention_value(result.keep_count, "份");
+    let keep_days = retention_value(result.keep_days, "天");
     let window = paginate(&result.candidates, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
     let pages = window.count;
@@ -671,6 +734,27 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_backup_settings_projects_schedule_and_retention() {
+        let SavedBackupSettings {
+            enable,
+            schedule,
+            keep_count,
+            keep_days,
+        } = serde_json::from_str(
+            r#"{
+                "enable":true,"schedule":"17 4 * * *","keepCount":3,"keepDays":0,
+                "target":"mount","mountKey":"private-mount","remoteDir":"private-path",
+                "password":"********"
+            }"#,
+        )
+        .unwrap();
+        assert!(enable);
+        assert_eq!(schedule, "17 4 * * *");
+        assert_eq!(retention_value(keep_count, "份"), "3 份");
+        assert_eq!(retention_value(keep_days, "天"), "不限");
+    }
 
     #[test]
     fn backup_status_summarizes_run_without_details_from_archive_or_error() {
