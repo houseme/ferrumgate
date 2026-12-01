@@ -779,12 +779,19 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             record: Option<&'a str>,
             error: &'a str,
         },
+        PerfAlert {
+            rule: &'a str,
+            metric: &'a str,
+            op: &'a str,
+            threshold: &'a str,
+            value: &'a str,
+        },
     }
 
     let info = event.kind.info();
     let fallback = if matches!(
         event.kind,
-        Kind::BackupDone | Kind::BackupFailed | Kind::DdnsFailed
+        Kind::BackupDone | Kind::BackupFailed | Kind::DdnsFailed | Kind::PerfAlert
     ) && event.message_key == info.description_key
         && template == limits::DEFAULT_TEMPLATE
     {
@@ -817,6 +824,26 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                         error,
                     })
             }
+            Kind::PerfAlert if event.module == "perf" => {
+                let expected_args = 6 + usize::from(arg("object").is_some());
+                match ["rule", "metric", "op", "threshold", "ruleKey", "value"].map(arg) {
+                    [
+                        Some(rule),
+                        Some(metric),
+                        Some(op),
+                        Some(threshold),
+                        Some(_),
+                        Some(value),
+                    ] if event.args.len() == expected_args => Some(DefaultFallback::PerfAlert {
+                        rule,
+                        metric,
+                        op,
+                        threshold,
+                        value,
+                    }),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     } else {
@@ -831,6 +858,7 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                 record: Some(_), ..
             }) => fg_i18n::tr!(lang, "DDNS 记录同步失败"),
             Some(DefaultFallback::DdnsFailed { .. }) => fg_i18n::tr!(lang, "DDNS 同步失败"),
+            Some(DefaultFallback::PerfAlert { .. }) => fg_i18n::tr!(lang, "性能告警"),
             None => info.name.to_owned(),
         };
     }
@@ -876,6 +904,21 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                 task = task,
                 taskKey = task_key,
                 error = error,
+            ),
+            Some(DefaultFallback::PerfAlert {
+                rule,
+                metric,
+                op,
+                threshold,
+                value,
+            }) => fg_i18n::tr!(
+                lang,
+                "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。",
+                rule = rule,
+                metric = metric,
+                op = op,
+                threshold = threshold,
+                value = value,
             ),
             None if event.args.is_empty() => info.name.to_owned(),
             None => event
@@ -1412,6 +1455,76 @@ mod tests {
         assert_eq!(
             incomplete.body,
             "task=Fixture DDNS、taskKey=fixture-key、record=、error=RateLimited"
+        );
+    }
+
+    #[test]
+    fn perf_alert_localizes_only_the_complete_default_event() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::PerfAlert, "perf");
+        event.args = vec![
+            ("rule", "CPU limit".into()),
+            ("metric", "hostCpu".into()),
+            ("op", ">".into()),
+            ("threshold", "80".into()),
+            ("ruleKey", "internal-rule-key".into()),
+            ("value", "91".into()),
+        ];
+        event.fields.push(("context", "private-field".into()));
+        let source = build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+        assert_eq!(source.title, "性能告警");
+        assert_eq!(
+            source.body,
+            "性能规则 CPU limit 已触发。条件为 hostCpu > 80，当前值为 91。"
+        );
+
+        event.args[0].1 = "Site traffic".into();
+        event.args[1].1 = "siteQps".into();
+        event.args.push(("object", "internal-object".into()));
+        let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        if fg_i18n::BUILT.contains(&"en") {
+            assert_eq!(english.title, "Performance alert");
+            assert_eq!(
+                english.body,
+                "Performance rule Site traffic triggered. Condition: siteQps > 80. Current value: 91."
+            );
+        } else {
+            assert_eq!(english.title, source.title);
+            assert_eq!(
+                english.body,
+                "性能规则 Site traffic 已触发。条件为 siteQps > 80，当前值为 91。"
+            );
+        }
+        for internal in ["internal-rule-key", "internal-object", "private-field"] {
+            assert!(!english.body.contains(internal));
+        }
+
+        let template = "Own message {ruleKey} {object}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "perf.alert");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message internal-rule-key internal-object"
+        );
+
+        event.message_key = "Rule {rule} triggered";
+        let overridden = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(overridden.title, "perf.alert");
+        assert_eq!(overridden.body, "Rule Site traffic triggered");
+
+        event.message_key = Kind::PerfAlert.info().description_key;
+        event.args[6].0 = "threshold";
+        let duplicate = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(duplicate.title, "perf.alert");
+
+        event
+            .args
+            .retain(|(name, _)| matches!(*name, "rule" | "ruleKey" | "value"));
+        let legacy = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(legacy.title, "perf.alert");
+        assert_eq!(
+            legacy.body,
+            "rule=Site traffic、ruleKey=internal-rule-key、value=91"
         );
     }
 

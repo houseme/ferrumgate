@@ -8,5 +8,7 @@
   "DDNS 同步失败": "DDNS 同步失敗",
   "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "DDNS 工作 {task}（{taskKey}）同步失敗。{error}",
   "DDNS 记录同步失败": "DDNS 記錄同步失敗",
-  "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "DDNS 工作 {task}（{taskKey}）的記錄 {record} 同步失敗。{error}"
+  "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "DDNS 工作 {task}（{taskKey}）的記錄 {record} 同步失敗。{error}",
+  "性能告警": "效能警示",
+  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "效能規則 {rule} 已觸發。條件為 {metric} {op} {threshold}，目前值為 {value}。"
 }

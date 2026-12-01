@@ -8,5 +8,7 @@
   "DDNS 同步失败": "Falló la sincronización de DDNS",
   "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "No se pudo sincronizar la tarea DDNS {task} ({taskKey}). {error}",
   "DDNS 记录同步失败": "Falló la sincronización del registro DDNS",
-  "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "La tarea DDNS {task} ({taskKey}) no pudo sincronizar el registro {record}. {error}"
+  "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "La tarea DDNS {task} ({taskKey}) no pudo sincronizar el registro {record}. {error}",
+  "性能告警": "Alerta de rendimiento",
+  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "Se activó la regla de rendimiento {rule}. Condición: {metric} {op} {threshold}. Valor actual: {value}."
 }

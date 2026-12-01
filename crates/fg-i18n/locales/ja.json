@@ -8,5 +8,7 @@
   "DDNS 同步失败": "DDNS の同期に失敗しました",
   "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "DDNS タスク {task}（{taskKey}）を同期できませんでした。{error}",
   "DDNS 记录同步失败": "DDNS レコードの同期に失敗しました",
-  "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "DDNS タスク {task}（{taskKey}）のレコード {record} を同期できませんでした。{error}"
+  "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "DDNS タスク {task}（{taskKey}）のレコード {record} を同期できませんでした。{error}",
+  "性能告警": "パフォーマンスアラート",
+  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "パフォーマンスルール {rule} が発動しました。条件: {metric} {op} {threshold}。現在値: {value}。"
 }
