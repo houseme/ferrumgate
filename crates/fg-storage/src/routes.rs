@@ -93,8 +93,9 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let mount_test = manager.clone();
         let test_budget = budget.clone();
         let create = manager.clone();
-        let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_MKDIRS));
-        router
+        let writes = Arc::new(Semaphore::new(limits::MAX_MANAGED_FILE_WRITES));
+        let create_budget = writes.clone();
+        let router = router
             .route(
                 Method::GET,
                 "/api/storage/mounts/saved",
@@ -225,9 +226,24 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 "/api/storage/files/{key}/mkdir",
                 "Create a confined local directory",
                 move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| async move {
-                    managed_mkdir(create, budget, path, parse_path_query(&uri), body).await
+                    managed_mkdir(create, create_budget, path, parse_path_query(&uri), body).await
+                },
+            );
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        let router = {
+            let rename = manager.clone();
+            router.upload_route(
+                Method::POST,
+                "/api/storage/files/{key}/rename",
+                "Rename a confined local entry without replacing its destination",
+                limits::MAX_MANAGED_RENAME_BODY_BYTES,
+                move |path: Result<Path<String>, PathRejection>,
+                      ApiJson(input): ApiJson<RenameBody>| {
+                    managed_rename(rename, writes, path, input)
                 },
             )
+        };
+        router
     };
     router
         .route(
@@ -549,6 +565,48 @@ async fn managed_mkdir(
         Ok(Ok(path)) => Json(json!({ "ok": true, "path": path })).into_response(),
         Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
         _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local directory creation failed")
+            .into_response(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn managed_rename(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    path: Result<Path<String>, PathRejection>,
+    input: RenameBody,
+) -> Response {
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if [input.from.len(), input.to.len()]
+        .into_iter()
+        .any(|len| len > limits::MAX_MANAGED_RENAME_PATH_BYTES)
+    {
+        return bad_request("rename path exceeds 4096 bytes");
+    }
+    let RenameBody { from, to } = match input.normalize() {
+        Ok(paths) => paths,
+        Err(response) => return response,
+    };
+    let Ok(permit) = budget.try_acquire_owned() else {
+        return fg_admin::ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local storage writes are busy",
+        )
+        .into_response();
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        manager.rename_local_entry(&key, &from, &to)?;
+        Ok::<_, FsError>((from, to))
+    })
+    .await
+    {
+        Ok(Ok((from, to))) => Json(json!({"ok": true, "from": from, "to": to})).into_response(),
+        Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
+        _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage rename failed")
             .into_response(),
     }
 }
@@ -1377,26 +1435,20 @@ async fn file_rename(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let RenameBody { from, to } = match serde_json::from_slice(&body) {
+    let input: RenameBody = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => return bad_request("invalid rename payload"),
     };
-    let from_clean = match normalize_rel_path(&from) {
-        Ok(s) if !s.is_empty() => join_segments(&s),
-        Ok(_) => return bad_request("source path is required"),
-        Err(err) => return fs_error_response(err),
-    };
-    let to_clean = match normalize_rel_path(&to) {
-        Ok(s) if !s.is_empty() => join_segments(&s),
-        Ok(_) => return bad_request("destination path is required"),
-        Err(err) => return fs_error_response(err),
+    let RenameBody { from, to } = match input.normalize() {
+        Ok(paths) => paths,
+        Err(response) => return response,
     };
     let fs = match manager.open_mount(&key) {
         Ok(fs) => fs,
         Err(err) => return fs_error_response(err),
     };
-    match fs.rename(&from_clean, &to_clean).await {
-        Ok(()) => Json(json!({ "ok": true, "from": from_clean, "to": to_clean })).into_response(),
+    match fs.rename(&from, &to).await {
+        Ok(()) => Json(json!({ "ok": true, "from": from, "to": to })).into_response(),
         Err(err) => fs_error_response(err),
     }
 }
@@ -1605,6 +1657,24 @@ struct DeleteBody {
 struct RenameBody {
     from: String,
     to: String,
+}
+
+impl RenameBody {
+    #[allow(clippy::result_large_err)]
+    fn normalize(self) -> Result<Self, Response> {
+        #[allow(clippy::result_large_err)]
+        fn clean(path: &str, empty_error: &str) -> Result<String, Response> {
+            match normalize_rel_path(path) {
+                Ok(segments) if segments.is_empty() => Err(bad_request(empty_error)),
+                Ok(segments) => Ok(join_segments(&segments)),
+                Err(error) => Err(fs_error_response(error)),
+            }
+        }
+        Ok(Self {
+            from: clean(&self.from, "source path is required")?,
+            to: clean(&self.to, "destination path is required")?,
+        })
+    }
 }
 
 #[derive(Deserialize)]

@@ -593,6 +593,25 @@ impl StorageManager {
 
     #[cfg(unix)]
     pub(crate) fn create_local_directory(&self, key: &str, path: &str) -> Result<(), FsError> {
+        self.open_writable_local_root(key)?
+            .create_dir_no_follow(path)
+            .map_err(|error| crate::fs::local::map_dir_error(error, path))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(crate) fn rename_local_entry(
+        &self,
+        key: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), FsError> {
+        self.open_writable_local_root(key)?
+            .rename_no_replace(from, to)
+            .map_err(|error| crate::fs::local::map_dir_error(error, "rename path"))
+    }
+
+    #[cfg(unix)]
+    fn open_writable_local_root(&self, key: &str) -> Result<fg_files::ConfinedRoot, FsError> {
         use crate::fs::local::map_dir_error;
 
         let config = self.snapshot();
@@ -600,10 +619,7 @@ impl StorageManager {
         if mount.read_only {
             return Err(FsError::ReadOnly);
         }
-        let root =
-            fg_files::ConfinedRoot::open(&mount.path).map_err(|err| map_dir_error(err, key))?;
-        root.create_dir_no_follow(path)
-            .map_err(|err| map_dir_error(err, path))
+        fg_files::ConfinedRoot::open(&mount.path).map_err(|err| map_dir_error(err, key))
     }
 
     /// Opens an enabled, **writable** mount by `key` for WP-70 (`fg-backup`).

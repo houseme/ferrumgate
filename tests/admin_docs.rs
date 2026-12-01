@@ -145,6 +145,22 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         spec["paths"]["/api/status"]["get"]["x-required-scope"],
         "status:read"
     );
+    let rename_supported = cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    ));
+    let rename_path = "/api/storage/files/{key}/rename";
+    assert_eq!(markdown.contains(rename_path), rename_supported);
+    if rename_supported {
+        assert_eq!(
+            spec["paths"][rename_path]["post"]["x-required-scope"],
+            "storage:write"
+        );
+        assert_eq!(spec["paths"][rename_path]["post"]["x-token-allowed"], true);
+    } else {
+        assert!(spec["paths"].get(rename_path).is_none());
+    }
     let query = spec["paths"]["/api/ddns/tasks-saved"]["get"]["parameters"]
         .as_array()
         .expect("saved DDNS tasks query parameters");
@@ -171,16 +187,24 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     optional_paths.sort_all_objects();
     let fingerprint =
         HEXLOWER.encode(digest(&SHA256, &serde_json::to_vec(&optional_paths)?).as_ref());
+    let (file, expected) = if rename_supported {
+        (
+            "admin-api.optional.openapi.sha256",
+            include_str!("fixtures/admin-api.optional.openapi.sha256"),
+        )
+    } else {
+        (
+            "admin-api.optional-portable.openapi.sha256",
+            include_str!("fixtures/admin-api.optional-portable.openapi.sha256"),
+        )
+    };
     if std::env::var_os("FERRUMGATE_UPDATE_API_SNAPSHOT").is_some_and(|value| value == "1") {
         let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        std::fs::write(
-            fixtures.join("admin-api.optional.openapi.sha256"),
-            format!("{fingerprint}\n"),
-        )?;
+        std::fs::write(fixtures.join(file), format!("{fingerprint}\n"))?;
     } else {
         assert_eq!(
             fingerprint,
-            include_str!("fixtures/admin-api.optional.openapi.sha256").trim_end(),
+            expected.trim_end(),
             "Optional OpenAPI fingerprint mismatch"
         );
     }

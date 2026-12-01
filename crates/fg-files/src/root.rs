@@ -387,6 +387,43 @@ impl ConfinedRoot {
             .map_err(DirError::from)
     }
 
+    /// Renames a regular file or directory without replacing an existing entry.
+    /// Both parents are opened relative to the root without traversing links.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub fn rename_no_replace(&self, from: &str, to: &str) -> Result<(), DirError> {
+        use rustix::fs::{RenameFlags, renameat_with};
+
+        let source: PathBuf = parse_rel_segments(from)?.iter().collect();
+        let target: PathBuf = parse_rel_segments(to)?.iter().collect();
+        let source_name = source.file_name().ok_or(DirError::InvalidPath)?;
+        let target_name = target.file_name().ok_or(DirError::InvalidPath)?;
+        // A directory that contains protected files must stay at its current path.
+        if [&source, &target]
+            .into_iter()
+            .any(|path| fsperm::protected(&self.canonical_root.join(path)).is_some())
+        {
+            return Err(DirError::Protected);
+        }
+        let source_parent =
+            self.open_resolved_directory(source.parent().ok_or(DirError::InvalidPath)?)?;
+        let metadata = source_parent.symlink_metadata(source_name)?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(DirError::Forbidden);
+        }
+        let target_parent =
+            self.open_resolved_directory(target.parent().ok_or(DirError::InvalidPath)?)?;
+        // The kernel checks destination absence at the same time it moves the entry.
+        renameat_with(
+            &source_parent,
+            source_name,
+            &target_parent,
+            target_name,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from)
+        .map_err(DirError::from)
+    }
+
     /// Lists entries of a directory at `rel`, omitting any protected
     /// configuration directory and any symlink pointing outside the root.
     pub fn list_dir(&self, rel: &str) -> Result<Vec<EntryInfo>, DirError> {
@@ -1146,5 +1183,25 @@ mod tests {
         assert_eq!(open_root(&sub_dir).unwrap_err(), DirError::Protected);
         assert!(is_exposable(tmp.path()).is_ok());
         assert!(open_root(tmp.path()).is_ok());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn no_replace_rename_rejects_a_directory_containing_protected_configuration()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let protected = tmp.path().join("contains-private/config");
+        std::fs::create_dir_all(&protected)?;
+        std::fs::write(protected.join("settings.json"), "fixture")?;
+        fsperm::protect(&protected);
+        let root = ConfinedRoot::open(tmp.path())?;
+
+        assert_eq!(
+            root.rename_no_replace("contains-private", "moved"),
+            Err(DirError::Protected)
+        );
+        assert_eq!(std::fs::read(protected.join("settings.json"))?, b"fixture");
+        assert!(!tmp.path().join("moved").exists());
+        Ok(())
     }
 }

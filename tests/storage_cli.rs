@@ -587,6 +587,159 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         b"0123456789"
     );
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        const RENAME: &str = "/api/storage/files/writable/rename";
+        const MOVE: &str = r#"{"from":"rename-source.txt","to":"many/renamed.txt"}"#;
+        let source = fixture.path().join("rename-source.txt");
+        std::fs::write(&source, "source bytes")?;
+        for (credential, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(reader.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(create(RENAME, credential, Some(MOVE)).await?.0, expected);
+            assert!(source.is_file());
+        }
+        for (route, expected) in [
+            ("/api/storage/files/local/rename", StatusCode::FORBIDDEN),
+            ("/api/storage/files/disabled/rename", StatusCode::FORBIDDEN),
+            ("/api/storage/files/dav/rename", StatusCode::NOT_IMPLEMENTED),
+        ] {
+            assert_eq!(create(route, Some(&writer), Some(MOVE)).await?.0, expected);
+            assert!(source.is_file());
+        }
+        for (payload, expected) in [
+            (
+                r#"{"from":"rename-source.txt","to":"/"}"#,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                r#"{"from":"rename-source.txt","to":"../escape.txt"}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                r#"{"from":"private-config","to":"moved-config"}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                r#"{"from":"rename-source.txt","to":"private-config/moved.txt"}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                r#"{"from":"alias","to":"moved-alias"}"#,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                r#"{"from":"rename-source.txt","to":"alias"}"#,
+                StatusCode::CONFLICT,
+            ),
+            (
+                r#"{"from":"rename-source.txt","to":"visible.txt"}"#,
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            assert_eq!(
+                create(RENAME, Some(&writer), Some(payload)).await?.0,
+                expected,
+                "{payload}"
+            );
+            assert!(source.is_file());
+        }
+        let linked_parent = create(
+            RENAME,
+            Some(&writer),
+            Some(r#"{"from":"rename-source.txt","to":"alias/linked.txt"}"#),
+        )
+        .await?;
+        assert!(!linked_parent.0.is_success());
+        assert!(!many.join("linked.txt").exists());
+        assert!(link.is_symlink());
+        assert_eq!(
+            std::fs::read(fixture.path().join("visible.txt"))?,
+            b"0123456789"
+        );
+        assert!(!directory.join("moved.txt").exists());
+        assert!(!fixture.path().join("moved-config").exists());
+
+        for (length, expected) in [
+            (4097, StatusCode::BAD_REQUEST),
+            (16 * 1024, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let body = json!({"from":"rename-source.txt","to":"x".repeat(length)}).to_string();
+            let (status, _, _) = request(
+                admin,
+                Method::POST,
+                RENAME,
+                Some(&writer),
+                None,
+                Some(&body),
+            )
+            .await?;
+            assert_eq!(status, expected);
+        }
+
+        let (status, _, body) = create(RENAME, Some(&writer), Some(MOVE)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"ok":true, "from":"rename-source.txt", "to":"many/renamed.txt"})
+        );
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(many.join("renamed.txt"))?, b"source bytes");
+
+        // Different source names racing for the same destination leave a single
+        // winner and preserve the other source's contents.
+        let a = fixture.path().join("race-a.txt");
+        let b = fixture.path().join("race-b.txt");
+        std::fs::write(&a, "A")?;
+        std::fs::write(&b, "B")?;
+        let (first, second) = tokio::try_join!(
+            create(
+                RENAME,
+                Some(&writer),
+                Some(r#"{"from":"race-a.txt","to":"race-target.txt"}"#)
+            ),
+            create(
+                RENAME,
+                Some(&writer),
+                Some(r#"{"from":"race-b.txt","to":"race-target.txt"}"#)
+            ),
+        )?;
+        let target = fixture.path().join("race-target.txt");
+        match (first.0, second.0) {
+            (StatusCode::OK, StatusCode::CONFLICT) => {
+                assert!(!a.exists());
+                assert_eq!(std::fs::read(&b)?, b"B");
+                assert_eq!(std::fs::read(&target)?, b"A");
+            }
+            (StatusCode::CONFLICT, StatusCode::OK) => {
+                assert_eq!(std::fs::read(&a)?, b"A");
+                assert!(!b.exists());
+                assert_eq!(std::fs::read(&target)?, b"B");
+            }
+            status => anyhow::bail!("unexpected rename race result {status:?}"),
+        }
+
+        let folder = fixture.path().join("rename-directory");
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("leaf.txt"), "directory bytes")?;
+        assert_eq!(
+            create(
+                RENAME,
+                Some(&writer),
+                Some(r#"{"from":"rename-directory","to":"many/renamed-directory"}"#)
+            )
+            .await?
+            .0,
+            StatusCode::OK
+        );
+        assert!(!folder.exists());
+        assert_eq!(
+            std::fs::read(many.join("renamed-directory/leaf.txt"))?,
+            b"directory bytes"
+        );
+    }
+
     let store = ConfigStore::open(&directory)?;
     let before = store
         .load_raw("storage")?
