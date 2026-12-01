@@ -73,6 +73,13 @@ struct InventoryNetwork {
     internal: bool,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase"))]
+struct ImageHistoryEntry {
+    created: i64,
+    size: i64,
+}
+
 // Deserialize only fields allowed in the management response. Engine details
 // may include command lines, environment values and host filesystem paths.
 #[derive(Deserialize, Serialize)]
@@ -198,6 +205,7 @@ impl Inventory {
         let detail = self.clone();
         let stats = self.clone();
         let images = self.clone();
+        let image_history = self.clone();
         let volumes = self.clone();
         let networks = self.clone();
         router
@@ -232,6 +240,14 @@ impl Inventory {
                 "/api/docker/images",
                 "List bounded Docker image summaries from the local Engine",
                 move || async move { images.images().await.map(Json) },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/images/{id}/history",
+                "Read creation times and sizes from local Docker image history",
+                move |Path(id): Path<String>| async move {
+                    image_history.image_history(&id).await.map(Json)
+                },
             )
             .route(
                 Method::GET,
@@ -361,6 +377,36 @@ impl Inventory {
             Ok(images)
         })
         .await
+    }
+
+    async fn image_history(&self, id: &str) -> Result<Vec<ImageHistoryEntry>, ApiError> {
+        let id = id.strip_prefix("sha256:").unwrap_or(id);
+        if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "Docker image ID must be a full SHA-256 digest",
+            ));
+        }
+        let path = format!("/images/sha256:{}/history", id.to_ascii_lowercase());
+        self.read(async {
+            let entries: Vec<ImageHistoryEntry> = match self
+                .client
+                .inventory_json(&path, MAX_RESOURCE_LIST_BYTES)
+                .await
+            {
+                Ok(entries) => entries,
+                Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if entries.len() > MAX_RESOURCE_LIST_ITEMS {
+                return Err(DockerError::Protocol(
+                    "Too many Docker image history entries".into(),
+                ));
+            }
+            Ok(Some(entries))
+        })
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker image not found"))
     }
 
     async fn volumes(&self) -> Result<Vec<InventoryVolume>, ApiError> {
