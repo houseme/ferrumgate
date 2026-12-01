@@ -1049,6 +1049,76 @@ async fn confirmation_status_is_bounded_read_only_and_admin_session_only() -> Re
 }
 
 #[tokio::test]
+async fn access_path_preflight_uses_trusted_request_provenance() -> Result<()> {
+    use axum::Extension;
+    use fg_admin::gateway::ViaGateway;
+    use fg_net::ClientAddr;
+    use serde_json::json;
+
+    const CHECK: &str = "/api/system/access-path/check";
+    const PROPOSED: &str =
+        r#"{"method":"PUT","path":"/api/system/settings","body":{"lanOnly":true}}"#;
+    let dir = tempfile::tempdir()?;
+    let mut admin = router_with(dir.path().to_owned(), Settings::default(), |_| {
+        Some(Principal::Session { read_only: false })
+    });
+    let base = admin.router.clone();
+    let outside = json!([{
+        "kind": "lanOnly", "hop": 0, "module": "settings",
+        "fields": ["lanOnly"], "addr": "", "error": "",
+    }]);
+    let inside = json!([]);
+
+    // The HTTP transport is always loopback. Only the request metadata
+    // provided by the listener or gateway differs between test cases.
+    for (label, source, via_gateway, expected) in [
+        ("direct loopback", None, false, &inside),
+        (
+            "verified external source",
+            Some(("192.0.2.50", true)),
+            false,
+            &outside,
+        ),
+        (
+            "unverified external claim on direct loopback",
+            Some(("192.0.2.50", false)),
+            false,
+            &inside,
+        ),
+        ("gateway without source metadata", None, true, &outside),
+        (
+            "gateway with an unverified loopback claim",
+            Some(("127.0.0.1", false)),
+            true,
+            &outside,
+        ),
+        (
+            "gateway with a verified IPv4-mapped LAN source",
+            Some(("::ffff:192.168.1.8", true)),
+            true,
+            &inside,
+        ),
+    ] {
+        let mut service = base.clone();
+        if let Some((address, verified)) = source {
+            service = service.layer(Extension(ClientAddr {
+                ip: address.parse()?,
+                via: None,
+                verified,
+            }));
+        }
+        if via_gateway {
+            service = service.layer(Extension(ViaGateway));
+        }
+        admin.router = service;
+        let (status, risks) = post_json(&admin, CHECK, PROPOSED).await?;
+        assert_eq!(status, StatusCode::OK, "{label}: {risks}");
+        assert_eq!(&risks, expected, "{label}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Result<()> {
     use std::time::{Duration, SystemTime};
 

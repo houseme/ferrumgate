@@ -6,16 +6,21 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Json,
+    Extension, Json,
+    extract::ConnectInfo,
     http::{Method, StatusCode},
 };
-use fg_core::access_path::{self, AccessPath, Change, Hop, HopRegistry, PathRisk, SavedConfig};
+use fg_core::access_path::{self, AccessPath, Change, HopRegistry, PathRisk, SavedConfig};
 use fg_core::apply_hold::{AlreadyPending, ApplyHold};
+use fg_net::{ClientAddr, client_addr::is_internal};
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
-use crate::{ApiError, ApiJson, ApiRouter, RouteModels, confirm::ConfirmState, http::run_blocking};
+use crate::{
+    ApiError, ApiJson, ApiRouter, RouteModels, confirm::ConfirmState, gateway::ViaGateway,
+    http::run_blocking,
+};
 
 /// How long apply waits before running the queued actions, so the response
 /// leaves first.
@@ -221,10 +226,18 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             "/api/system/access-path/check",
             "Check a candidate change against the access path",
             RouteModels::default().response::<Vec<RiskView>>(),
-            move |ApiJson(request): ApiJson<AccessCheckRequest>| async move {
+            move |source: Option<Extension<ClientAddr>>,
+                  peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+                  gateway: Option<Extension<ViaGateway>>,
+                  ApiJson(request): ApiJson<AccessCheckRequest>| async move {
                 let method = change_method(&request.method)?;
+                let client_is_lan = candidate_client_is_lan(
+                    source.as_ref().map(|Extension(source)| source),
+                    peer.map(|Extension(ConnectInfo(peer))| peer),
+                    gateway.is_some(),
+                );
                 let risks = run_blocking(&path_checks, PATH_CHECK_BUSY, move || {
-                    check_change(&path_check, request, method)
+                    check_change(&path_check, request, method, client_is_lan)
                 })
                 .await?;
                 Ok::<_, ApiError>(Json(risks.iter().map(RiskView::from).collect::<Vec<_>>()))
@@ -267,6 +280,7 @@ fn check_change(
     state: &ChangesetState,
     request: AccessCheckRequest,
     method: &'static str,
+    client_is_lan: bool,
 ) -> Vec<PathRisk> {
     let saved = saved_config(&state.settings, &state.admin_listen);
     let change = Change {
@@ -274,23 +288,25 @@ fn check_change(
         path: request.path,
         body: request.body,
     };
-    // The check runs against the caller's own connection; without a hop
-    // registration the path is the direct-local endpoint.
+    // Keep the listener projection until this request has a traced hop chain.
     let path: AccessPath =
         access_path::trace(&state.hops, None, 0, state.admin_listen, &state.signing_key);
-    let client_is_lan = path
-        .hops
-        .last()
-        .is_some_and(|hop: &Hop| hop.addr.is_loopback());
-    let client_is_https = path.hops.last().is_some_and(|hop| hop.https);
-    access_path::risks(
-        &path,
-        &change,
-        &saved,
-        client_is_lan,
-        client_is_https,
-        &bind_probe,
-    )
+    // Neither the listener projection nor the request extensions prove TLS.
+    access_path::risks(&path, &change, &saved, client_is_lan, false, &bind_probe)
+}
+
+fn candidate_client_is_lan(
+    source: Option<&ClientAddr>,
+    peer: Option<SocketAddr>,
+    via_gateway: bool,
+) -> bool {
+    let ip = match source.filter(|source| source.verified) {
+        Some(source) => Some(source.ip),
+        // The Unix gateway can reconstruct ConnectInfo from forwarded data.
+        None if !via_gateway => peer.map(|peer| peer.ip()),
+        None => None,
+    };
+    ip.is_some_and(|ip| is_internal(ip.to_canonical()))
 }
 
 fn change_method(name: &str) -> Result<&'static str, ApiError> {
@@ -326,5 +342,53 @@ fn saved_config(settings: &fg_core::settings::Settings, admin: &SocketAddr) -> S
         lan_only: false,
         force_https: false,
         sites: std::collections::HashMap::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_lan_requires_verified_source_or_actual_tcp_peer() {
+        let local: SocketAddr = "[::ffff:192.168.1.2]:8000".parse().unwrap();
+        let public: SocketAddr = "198.51.100.2:8000".parse().unwrap();
+        let forwarded_public = ClientAddr {
+            ip: public.ip(),
+            via: Some(local),
+            verified: true,
+        };
+        let forwarded_local = ClientAddr {
+            ip: local.ip(),
+            via: Some(public),
+            verified: true,
+        };
+        let unverified_local = ClientAddr {
+            verified: false,
+            ..forwarded_local.clone()
+        };
+        assert!(candidate_client_is_lan(None, Some(local), false));
+        assert!(!candidate_client_is_lan(None, Some(public), false));
+        assert!(!candidate_client_is_lan(
+            Some(&unverified_local),
+            Some(public),
+            false,
+        ));
+        assert!(!candidate_client_is_lan(
+            Some(&unverified_local),
+            Some(local),
+            true,
+        ));
+        assert!(!candidate_client_is_lan(
+            Some(&forwarded_public),
+            Some(local),
+            false,
+        ));
+        assert!(candidate_client_is_lan(
+            Some(&forwarded_local),
+            Some(public),
+            true,
+        ));
+        assert!(!candidate_client_is_lan(None, None, false));
     }
 }
