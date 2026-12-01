@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use leptos::prelude::*;
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use wasm_bindgen::JsValue;
@@ -199,6 +201,31 @@ impl Image {
 
     fn state_label(&self) -> &'static str {
         if self.dangling { "悬空" } else { "带标签" }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ImageSort {
+    Default,
+    Size,
+    Containers,
+}
+
+impl ImageSort {
+    fn compare(self, left: &Image, right: &Image) -> Ordering {
+        let order = match self {
+            Self::Default => Ordering::Equal,
+            Self::Size => u64::try_from(right.size)
+                .ok()
+                .cmp(&u64::try_from(left.size).ok()),
+            Self::Containers => u64::try_from(right.containers)
+                .ok()
+                .cmp(&u64::try_from(left.containers).ok()),
+        };
+        order
+            .then_with(|| left.dangling.cmp(&right.dangling))
+            .then_with(|| left.tags().next().cmp(&right.tags().next()))
+            .then_with(|| left.id.cmp(&right.id))
     }
 }
 
@@ -757,11 +784,13 @@ fn ImageInventory() -> impl IntoView {
     });
     let query = RwSignal::new(String::new());
     let dangling_filter = RwSignal::new(None::<bool>);
+    let sort = RwSignal::new(ImageSort::Default);
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
         images.with(|rows| {
-            rows.as_ref()
-                .map(|rows| query.with(|query| matching_images(rows, query, dangling_filter.get())))
+            rows.as_ref().map(|rows| {
+                query.with(|query| matching_images(rows, query, dangling_filter.get(), sort.get()))
+            })
         })
     });
     Effect::new(move |_| {
@@ -818,6 +847,28 @@ fn ImageInventory() -> impl IntoView {
                         <option value="tagged">"带标签"</option>
                         <option value="untagged">"悬空（无标签）"</option>
                     </select>
+                    <label for="docker-image-sort">"镜像排序"</label>
+                    <select id="docker-image-sort" prop:value=move || match sort.get() {
+                        ImageSort::Default => "default",
+                        ImageSort::Size => "size",
+                        ImageSort::Containers => "containers",
+                    } on:change=move |event| {
+                        let next = match event_target_value(&event).as_str() {
+                            "size" => ImageSort::Size,
+                            "containers" => ImageSort::Containers,
+                            _ => ImageSort::Default,
+                        };
+                        batch(|| {
+                            sort.set(next);
+                            history.set(None);
+                            panels.tags.set(None);
+                            requested_page.set(1);
+                        });
+                    }>
+                        <option value="default">"默认顺序"</option>
+                        <option value="size">"大小从大到小"</option>
+                        <option value="containers">"关联容器数从多到少"</option>
+                    </select>
                 </Show>
             </div>
             <div role="status">
@@ -839,7 +890,12 @@ fn ImageInventory() -> impl IntoView {
     }
 }
 
-fn matching_images(images: &[Image], query: &str, dangling: Option<bool>) -> Vec<usize> {
+fn matching_images(
+    images: &[Image],
+    query: &str,
+    dangling: Option<bool>,
+    sort: ImageSort,
+) -> Vec<usize> {
     let indexed = images
         .iter()
         .enumerate()
@@ -852,12 +908,7 @@ fn matching_images(images: &[Image], query: &str, dangling: Option<bool>) -> Vec
             let [first, second, third] = row.visible_tags();
             [first, second, third, &row.id, row.state_label()]
         },
-        |(_, left), (_, right)| {
-            left.dangling
-                .cmp(&right.dangling)
-                .then_with(|| left.tags().next().cmp(&right.tags().next()))
-                .then_with(|| left.id.cmp(&right.id))
-        },
+        |(_, left), (_, right)| sort.compare(left, right),
     )
     .into_iter()
     .map(|(index, _)| *index)
@@ -1762,14 +1813,47 @@ mod tests {
             ["alpha:stable", "alpha:latest", "alpha:backup"]
         );
         assert!(rows[1].tags().nth(VISIBLE_IMAGE_TAGS).is_some());
-        assert_eq!(matching_images(&rows, "", None), [1, 0, 2, 3]);
-        assert_eq!(matching_images(&rows, "LATEST", Some(false)), [1, 0]);
-        assert_eq!(matching_images(&rows, "sha256:c", Some(true)), [2]);
-        assert_eq!(matching_images(&rows, "悬空", None), [2, 3]);
-        assert_eq!(matching_images(&rows, "", Some(true)), [2, 3]);
-        assert!(matching_images(&rows, "LATEST", Some(true)).is_empty());
-        assert!(matching_images(&rows, "sha256:c", Some(false)).is_empty());
-        assert!(matching_images(&rows, "hidden", None).is_empty());
+        let default = ImageSort::Default;
+        assert_eq!(matching_images(&rows, "", None, default), [1, 0, 2, 3]);
+        assert_eq!(
+            matching_images(&rows, "LATEST", Some(false), ImageSort::Size),
+            [0, 1]
+        );
+        assert_eq!(matching_images(&rows, "sha256:c", Some(true), default), [2]);
+        assert_eq!(matching_images(&rows, "悬空", None, default), [2, 3]);
+        assert_eq!(
+            matching_images(&rows, "", Some(true), ImageSort::Containers),
+            [3, 2]
+        );
+        assert!(matching_images(&rows, "LATEST", Some(true), default).is_empty());
+        assert!(matching_images(&rows, "sha256:c", Some(false), default).is_empty());
+        assert!(matching_images(&rows, "hidden", None, default).is_empty());
+    }
+
+    #[test]
+    fn image_numeric_order_keeps_known_values_first_and_uses_stable_ties() {
+        let rows = [
+            ("z", -1, -1),
+            ("b", 10, 1),
+            ("a", 10, 2),
+            ("c", 0, 0),
+            ("d", 4, -7),
+        ]
+        .map(|(name, size, containers)| Image {
+            id: name.to_owned(),
+            repo_tags: vec![format!("{name}:latest")],
+            size,
+            containers,
+            dangling: false,
+        });
+        assert_eq!(
+            matching_images(&rows, "", None, ImageSort::Size),
+            [2, 1, 4, 3, 0]
+        );
+        assert_eq!(
+            matching_images(&rows, "", None, ImageSort::Containers),
+            [2, 1, 3, 4, 0]
+        );
     }
 
     #[test]
