@@ -16,6 +16,7 @@ fg-core = { workspace = true, features = ["schema"] }
 fg-logging = { workspace = true, features = ["schema"] }
 fg-net.workspace = true
 fg-page.workspace = true
+fg-release-sig.workspace = true
 data-encoding.workspace = true
 flate2.workspace = true
 hmac.workspace = true

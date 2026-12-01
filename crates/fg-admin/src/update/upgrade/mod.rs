@@ -16,13 +16,15 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use fg_release_sig::SIGNATURE_FILE;
 use http_body_util::BodyExt;
 use tokio::sync::watch;
 
 use self::{
     download::{
         FIRST_SIGNED_RELEASE, MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY, MAX_UPGRADE_ARCHIVE,
-        SignatureVerifier, checksum_for, extract_binary, verify_release_signature, verify_sha256,
+        SignatureVerifier, checksum_for, extract_binary, signed_checksum_for,
+        verify_release_signature, verify_sha256,
     },
     install::install_binary,
     status::{CancelOutcome, UpgradeState, UpgradeStatus, UpgradeTracker},
@@ -77,7 +79,12 @@ impl UpgradeManagerConfig {
             support,
             settings: Arc::new(UpdateSettingsSnapshot::default),
             fetcher,
-            verifier: SignatureVerifier::default(),
+            verifier: SignatureVerifier::from_minisign_keys(
+                fg_release_sig::trusted_keys()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            ),
             on_restart,
             timeout: UPGRADE_TIMEOUT,
         }
@@ -343,12 +350,14 @@ impl UpgradeManager {
                 ))
             })?;
 
-        let signature_asset = latest.assets.iter().find(|a| {
-            matches!(
-                a.name.to_ascii_lowercase().as_str(),
-                "checksums.txt.sig" | "checksums.txt.minisig" | "checksums.txt.asc"
-            )
-        });
+        let signature_asset = [SIGNATURE_FILE, "checksums.txt.sig", "checksums.txt.asc"]
+            .into_iter()
+            .find_map(|name| {
+                latest
+                    .assets
+                    .iter()
+                    .find(|asset| asset.name.eq_ignore_ascii_case(name))
+            });
 
         self.tracker
             .set_target(latest.tag_name.clone(), archive_asset.size);
@@ -395,21 +404,18 @@ impl UpgradeManager {
                     cancel,
                 )
                 .await?;
-                if resp.status == 200 {
-                    if resp.body.len() as u64 > MAX_SIGNATURE_BODY {
-                        return Err(FlowAbort::Failed(anyhow!(
-                            "release signature exceeds {MAX_SIGNATURE_BODY} bytes"
-                        )));
-                    }
-                    Some(resp.body)
-                } else if resp.status == 404 {
-                    None
-                } else {
+                if resp.status != 200 {
                     return Err(FlowAbort::Failed(anyhow!(
                         "failed to download release signature (HTTP {})",
                         resp.status
                     )));
                 }
+                if resp.body.len() as u64 > MAX_SIGNATURE_BODY {
+                    return Err(FlowAbort::Failed(anyhow!(
+                        "release signature exceeds {MAX_SIGNATURE_BODY} bytes"
+                    )));
+                }
+                Some(resp.body)
             }
             None => None,
         };
@@ -425,13 +431,18 @@ impl UpgradeManager {
         .map_err(FlowAbort::Failed)?;
         self.tracker.set_unsigned(unsigned);
 
-        let expected_sha256 =
-            checksum_for(&checksums_resp.body, &archive_asset.name).ok_or_else(|| {
-                FlowAbort::Failed(anyhow!(
-                    "checksums.txt does not list {}",
-                    archive_asset.name
-                ))
-            })?;
+        let expected_sha256 = if unsigned {
+            checksum_for(&checksums_resp.body, &archive_asset.name)
+        } else {
+            signed_checksum_for(&checksums_resp.body, &archive_asset.name)
+                .map_err(FlowAbort::Failed)?
+        }
+        .ok_or_else(|| {
+            FlowAbort::Failed(anyhow!(
+                "checksums.txt does not list {}",
+                archive_asset.name
+            ))
+        })?;
 
         check_canceled(cancel)?;
         let archive_resp = fetch_cancelable(

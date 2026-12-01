@@ -66,6 +66,17 @@ impl SignatureVerifier {
         Self { keys }
     }
 
+    /// Uses independently configured minisign public keys for release checksums.
+    pub fn from_minisign_keys(keys: Vec<String>) -> Self {
+        if keys.is_empty() {
+            return Self::default();
+        }
+        Self::from_fn(move |payload, signature| {
+            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+            fg_release_sig::verify(&keys, payload, signature).map(|_| ())
+        })
+    }
+
     /// Verifies `signature` over `payload` against every configured trusted key.
     pub fn verify(&self, payload: &[u8], signature: &[u8]) -> Result<()> {
         ensure!(
@@ -159,6 +170,16 @@ pub fn checksum_for(sums: &[u8], name: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub(super) fn signed_checksum_for(checksums: &[u8], name: &str) -> Result<Option<String>> {
+    let text = std::str::from_utf8(checksums).context("signed checksums.txt is not UTF-8")?;
+    let entries =
+        fg_release_sig::verify_checksums_file(text).context("invalid signed checksums.txt")?;
+    Ok(entries
+        .into_iter()
+        .find(|entry| entry.filename == name)
+        .map(|entry| entry.sha256))
 }
 
 /// Computes the SHA-256 of `data` and compares it in constant time against
