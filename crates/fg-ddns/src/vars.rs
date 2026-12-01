@@ -152,13 +152,20 @@ pub fn references_stun(template: &str) -> bool {
     contains_variable(template, |name| name.starts_with("STUN_"))
 }
 
+/// Whether a template references a STUN mapping using a supported variable.
+pub(crate) fn references_stun_mapping(template: &str) -> bool {
+    contains_variable(template, |name| stun_variable(name).is_some())
+}
+
 /// Whether a valid variable names the changed rule by name or key.
 pub(crate) fn references_stun_rule(template: &str, rule: &str, key: Option<&str>) -> bool {
     contains_variable(template, |name| {
-        name.strip_prefix("STUN_")
-            .and_then(split_stun)
-            .is_some_and(|(name, _)| name == rule || Some(name) == key)
+        stun_variable(name).is_some_and(|(name, _)| name == rule || Some(name) == key)
     })
+}
+
+fn stun_variable(name: &str) -> Option<(&str, StunPart)> {
+    name.strip_prefix("STUN_").and_then(split_stun)
 }
 
 fn contains_variable(template: &str, matches: impl Fn(&str) -> bool) -> bool {
@@ -273,6 +280,13 @@ mod tests {
         assert!(references_stun("x {STUN_y_ADDR} z"));
         assert!(!references_stun("{ipv4Addr}"));
         assert!(!references_stun("{STUN_broken"));
+        assert!(references_stun_mapping("{STUN_rule_name_PORT}"));
+        assert!(references_stun_mapping("{STUN_规则名_ADDR}"));
+        assert!(references_stun_mapping("literal {STUN_a_IP}"));
+        assert!(!references_stun_mapping(
+            "{STUN_a_HOST}{STUN__IP}{ipv4Addr}"
+        ));
+        assert!(!references_stun_mapping("{STUN_a_IP"));
 
         let key = Some("012345abcdef");
         assert!(references_stun_rule(

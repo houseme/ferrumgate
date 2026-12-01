@@ -88,7 +88,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         "ipv4":{"command":"fixture-ddns-command"},
         "webhook":{"url":"https://fixture.test/fixture-ddns-hook","proxy":"http://user:fixture-ddns-proxy@127.0.0.1:18080"},
         "records":[
-            {"key":" 112345abcdef ", "zone":"example.test", "value":"fixture-ddns-record", "remark":"fixture-ddns-record-remark", "group":"old"},
+            {"key":" 112345abcdef ", "zone":"example.test", "value":"{STUN_fixture-ddns-record_ADDR}", "remark":"fixture-ddns-record-remark", "group":"old"},
             {"key":"312345abcdef", "zone":"example.test", "sub":"lab", "ttl":120, "group":"leave-me"},
         ],
     },{
@@ -180,6 +180,8 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let body: Value = serde_json::from_slice(&body)?;
     assert_eq!(body[0]["name"], "home");
     assert_eq!(body[0]["recordCount"], 2);
+    assert_eq!(body[0]["recordsReferenceStun"], true);
+    assert_eq!(body[1]["recordsReferenceStun"], false);
 
     let saved_task_path = "/api/ddns/tasks/012345abcdef/saved";
     for (path, credential, expected_status) in [
@@ -209,6 +211,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         json!({
             "key":"012345abcdef", "name":"home", "provider":"cloudflare", "group":"", "remark":"",
             "enable":false, "recordCount":2, "interval":0, "forceInterval":3600, "httpTimeout":0,
+            "recordsReferenceStun":true,
         })
     );
 
@@ -1116,7 +1119,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         Method::POST,
         "/api/ddns/tasks/212345abcdef/records",
         Some(&writer),
-        Some(r#"{"zone":"example.test"}"#),
+        Some(r#"{"zone":"example.test","value":"{STUN_fixture-ddns-draft_IP}"}"#),
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
@@ -1131,11 +1134,25 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(response, json!({"key":key}));
     expected["tasks"][0]["records"] = json!([{
         "key":key, "enable":false, "zone":"example.test", "sub":"@", "typ":"A",
-        "value":"", "ttl":0, "line":"", "remark":"", "group":""
+        "value":"{STUN_fixture-ddns-draft_IP}", "ttl":0, "line":"", "remark":"", "group":""
     }]);
     let saved = store.load_raw("ddns")?.context("generated-key draft")?;
     assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
     assert_eq!(store.versions("ddns")?.len(), 9);
+
+    let (status, bytes) = request(
+        address,
+        Method::GET,
+        "/api/ddns/tasks/212345abcdef/saved",
+        Some(&token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?["recordsReferenceStun"],
+        true
+    );
 
     let metadata_path = "/api/ddns/tasks/212345abcdef/metadata";
     let mut previous = saved;
@@ -1198,6 +1215,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         .context("active lab task")?;
     assert_eq!(active_lab["name"], "lab");
     assert_eq!(active_lab["enable"], false);
+    assert_eq!(active_lab["recordsReferenceStun"], false);
 
     let draft_path = format!("{records_path}/desk-draft");
     let enabled_path = format!("{records_path}/112345abcdef");
@@ -1386,6 +1404,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
             "key":"spare", "name":"Backup DNS", "provider":"cloudflare", "group":"Lab",
             "remark":"Awaiting configuration", "enable":false, "recordCount":0,
             "interval":0, "forceInterval":3600, "httpTimeout":0,
+            "recordsReferenceStun":false,
         })
     );
     let (status, bytes) = request(

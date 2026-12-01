@@ -55,6 +55,11 @@
 //! deletion implicitly: the UI calls `remote-delete` for the removed
 //! record keys first and saves only when that succeeded.
 //!
+//! Managed task summaries include `recordsReferenceStun`. It describes
+//! whether configured record templates have a supported STUN variable,
+//! including disabled records. A null value means the scan was incomplete.
+//! It does not reveal the rule identity or consult the STUN runtime.
+//!
 //! A conditional metadata update takes both `name` and `remark` from the
 //! saved task summary in `expected`. The comparison uses trimmed values and
 //! runs before no-op detection. Clients may omit `expected` for an
@@ -188,6 +193,7 @@ pub(crate) fn mount_admin(
             "List configured DDNS tasks",
             move || async move {
                 let config = tasks.config.read().await;
+                let mut stun_budget = STUN_REFERENCE_SCAN_BUDGET;
                 let tasks = config
                     .tasks
                     .iter()
@@ -211,6 +217,7 @@ pub(crate) fn mount_admin(
                             "forceInterval": task.force_interval,
                             "httpTimeout": task.http_timeout,
                             "recordCount": task.records.len(),
+                            "recordsReferenceStun": records_reference_stun(&task.records, &mut stun_budget),
                             "status": status,
                         })
                     })
@@ -657,6 +664,30 @@ struct SavedTaskSummary<'a> {
     interval: u32,
     force_interval: u32,
     http_timeout: u32,
+    records_reference_stun: Option<bool>,
+}
+
+// Limit work per response, charging one unit per record as well as each
+// template byte examined. A skipped template cannot prove absence.
+const STUN_REFERENCE_SCAN_BUDGET: usize = 1024 * 1024;
+
+fn records_reference_stun(records: &[Record], budget: &mut usize) -> Option<bool> {
+    if records.len() > limits::RECORDS_MAX {
+        return None;
+    }
+    let mut complete = true;
+    for record in records {
+        *budget = budget.checked_sub(1)?;
+        if let Some(remaining) = budget.checked_sub(record.value.len()) {
+            *budget = remaining;
+            if crate::vars::references_stun_mapping(&record.value) {
+                return Some(true);
+            }
+        } else {
+            complete = false;
+        }
+    }
+    complete.then_some(false)
 }
 
 fn project_saved_task(task: &Task) -> Option<SavedTaskSummary<'_>> {
@@ -689,12 +720,16 @@ fn project_saved_task(task: &Task) -> Option<SavedTaskSummary<'_>> {
         interval: task.interval,
         force_interval: task.force_interval,
         http_timeout: task.http_timeout,
+        records_reference_stun: None,
     })
 }
 
 fn saved_task_summary(tasks: Vec<Task>, key: &str) -> Result<Value, ApiError> {
     let (_, task) = unique_managed_task(tasks, key)?;
-    Ok(json!(checked_saved_task_summary(&task)?))
+    let mut summary = checked_saved_task_summary(&task)?;
+    let mut budget = STUN_REFERENCE_SCAN_BUDGET;
+    summary.records_reference_stun = records_reference_stun(&task.records, &mut budget);
+    Ok(json!(summary))
 }
 
 fn checked_saved_task_summary(task: &Task) -> Result<SavedTaskSummary<'_>, ApiError> {
@@ -743,9 +778,10 @@ fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16, query: &str) -> Val
     let mut total = 0;
     let mut omitted = 0;
     let mut items = Vec::with_capacity(usize::from(limit).min(tasks.len()));
+    let mut stun_budget = STUN_REFERENCE_SCAN_BUDGET;
     for task in tasks {
         if unique.get(task.key.trim()) == Some(&true)
-            && let Some(summary) = project_saved_task(task)
+            && let Some(mut summary) = project_saved_task(task)
         {
             if !query.is_empty()
                 && ![summary.key, summary.name, summary.provider, summary.group]
@@ -760,6 +796,8 @@ fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16, query: &str) -> Val
                 continue;
             }
             if total >= offset as usize && items.len() < usize::from(limit) {
+                summary.records_reference_stun =
+                    records_reference_stun(&task.records, &mut stun_budget);
                 items.push(summary);
             }
             total += 1;
@@ -2875,6 +2913,49 @@ mod tests {
                 "name":false,"provider":true,"group":true,"remark":false,"enable":false,
                 "interval":true,"forceInterval":true,"httpTimeout":true,"recordCount":true,
             })
+        );
+    }
+
+    #[test]
+    fn managed_stun_summary_distinguishes_absence_from_unexamined_templates() {
+        let record = |value: &str| Record {
+            value: value.into(),
+            ..Record::default()
+        };
+        let supported = "{STUN_example_IP}";
+        let mut budget = supported.len() + 1;
+        assert_eq!(
+            records_reference_stun(&[record(supported)], &mut budget),
+            Some(true)
+        );
+        assert_eq!(budget, 0);
+        assert_eq!(
+            records_reference_stun(&[record(supported)], &mut budget),
+            None
+        );
+        assert_eq!(records_reference_stun(&[], &mut budget), Some(false));
+
+        let mut budget = 64;
+        assert_eq!(
+            records_reference_stun(&[record("{STUN_example_HOST}")], &mut budget),
+            Some(false)
+        );
+        assert_eq!(
+            records_reference_stun(&[record(&"x".repeat(64))], &mut budget),
+            None
+        );
+
+        let mut budget = supported.len() + 2;
+        assert_eq!(
+            records_reference_stun(&[record(&"x".repeat(64)), record(supported)], &mut budget),
+            Some(true)
+        );
+        assert_eq!(
+            records_reference_stun(
+                &vec![Record::default(); limits::RECORDS_MAX + 1],
+                &mut budget
+            ),
+            None
         );
     }
 

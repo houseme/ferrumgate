@@ -63,6 +63,7 @@ struct Task {
     interval: Option<u32>,
     force_interval: Option<u32>,
     http_timeout: Option<u32>,
+    records_reference_stun: Option<bool>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -373,6 +374,7 @@ struct SelectedTask {
     path: String,
     runtime: Option<TaskRuntime>,
     timing: TaskTiming,
+    records_reference_stun: Option<bool>,
 }
 
 impl SelectedTask {
@@ -383,6 +385,7 @@ impl SelectedTask {
             path,
             runtime: task.status.clone(),
             timing: task.timing(),
+            records_reference_stun: task.records_reference_stun,
         }
     }
 }
@@ -640,6 +643,7 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                     Load::Failed(_) => status("当前运行状态无法读取。"),
                     Load::Ready(_) => view! {
                         {task_timing_details(item.timing, "当前生效的时间选项", "—")}
+                        <p class="help">"记录 STUN 引用 "{stun_reference_label(item.records_reference_stun)}</p>
                         {task_runtime_summary(item.runtime.as_ref())}
                     }.into_any(),
                 });
@@ -916,6 +920,7 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
                         <div><dt>"分组"</dt><dd>{task.group.clone()}</dd></div>
                         <div><dt>"备注"</dt><dd>{task.remark.as_deref().filter(|remark| !remark.is_empty()).unwrap_or("—").to_owned()}</dd></div>
                         <div><dt>"记录数"</dt><dd>{task.record_count}</dd></div>
+                        <div><dt>"记录 STUN 引用"</dt><dd>{stun_reference_label(task.records_reference_stun)}</dd></div>
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
                     {task_timing_details(task.timing(), "已保存时间选项", "自动")}
@@ -1691,6 +1696,14 @@ fn enabled_badge(enabled: bool) -> impl IntoView {
     }
 }
 
+fn stun_reference_label(references: Option<bool>) -> &'static str {
+    match references {
+        Some(true) => "已配置引用",
+        Some(false) => "未配置引用",
+        None => "未知",
+    }
+}
+
 fn task_timing_details(
     timing: TaskTiming,
     heading: &'static str,
@@ -1816,6 +1829,38 @@ mod tests {
         saved_task_comparison_path, saved_task_path, task_metadata_path, utc_runtime_time,
     };
     use serde_json::json;
+
+    #[test]
+    fn task_stun_projection_distinguishes_absence_from_unknown() {
+        let mut response = json!({
+            "key":"edge","name":"Edge","enable":false,"group":"","provider":"cloudflare","recordCount":1,
+        });
+        let older: Task = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(
+            super::stun_reference_label(older.records_reference_stun),
+            "未知"
+        );
+        response["recordsReferenceStun"] = json!(null);
+        let incomplete: Task = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(
+            super::stun_reference_label(incomplete.records_reference_stun),
+            "未知"
+        );
+        response["recordsReferenceStun"] = json!(false);
+        let without_stun: Task = serde_json::from_value(response.clone()).unwrap();
+        let selected = SelectedTask::new(&without_stun, records_path("edge").unwrap());
+        assert_eq!(
+            super::stun_reference_label(selected.records_reference_stun),
+            "未配置引用"
+        );
+        response["recordsReferenceStun"] = json!(true);
+        let with_stun: Task = serde_json::from_value(response).unwrap();
+        assert_eq!(
+            super::stun_reference_label(with_stun.records_reference_stun),
+            "已配置引用"
+        );
+        assert!(SelectedTask::new(&with_stun, selected.path.clone()) != selected);
+    }
 
     #[test]
     fn saved_timing_keeps_automatic_and_disabled_values_distinct_from_active_timing() {
