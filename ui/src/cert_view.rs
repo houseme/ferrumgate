@@ -11,10 +11,19 @@ use crate::{
 };
 
 const DOMAIN_PREVIEW: usize = 6;
+const RENEWAL_SETTINGS_PATH: &str = "api/ssl/settings";
 
 #[derive(Deserialize)]
 struct CertList {
     certs: Vec<Certificate>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RenewalPolicy {
+    enable: bool,
+    renew_before_days: u32,
+    short_lived_renew_hours: u32,
 }
 
 #[derive(Deserialize)]
@@ -151,7 +160,59 @@ pub fn CertView() -> impl IntoView {
                     Some(Ok(list)) => certificate_table(&list.certs, &query.get(), requested),
                 })}
             </section>
+            <RenewalPolicyPanel/>
         </section>
+    }
+}
+
+#[component]
+fn RenewalPolicyPanel() -> impl IntoView {
+    let policy = Action::new_local(|_: &()| async {
+        api::get::<RenewalPolicy>(RENEWAL_SETTINGS_PATH).await
+    });
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="cert-renewal-heading"
+            aria-busy=move || if policy.pending().get() { "true" } else { "false" }>
+            <div class="overview-heading">
+                <h2 id="cert-renewal-heading">"续签策略"</h2>
+                <button type="button" class="quiet" disabled=move || policy.pending().get()
+                    on:click=move |_| {
+                        if !policy.pending().get_untracked() {
+                            policy.dispatch(());
+                        }
+                    }>"读取续签策略"</button>
+            </div>
+            <div aria-live="polite">
+                {move || {
+                    if policy.pending().get() {
+                        return Some(status("正在读取续签策略…").into_any());
+                    }
+                    policy.value().with(|value| value.as_ref().map(|result| match result {
+                        Ok(policy) => renewal_details(policy).into_any(),
+                        Err(Error::Http(404)) => status("此实例未提供证书续签策略接口。").into_any(),
+                        Err(error) => status(notice(error)).into_any(),
+                    }))
+                }}
+            </div>
+        </section>
+    }
+}
+
+fn renewal_details(policy: &RenewalPolicy) -> impl IntoView + use<> {
+    let enabled = if policy.enable {
+        "已启用"
+    } else {
+        "已停用"
+    };
+    let days = policy.renew_before_days;
+    let hours = policy.short_lived_renew_hours;
+    view! {
+        <dl class="metrics">
+            <div><dt>"自动续签"</dt><dd>{enabled}</dd></div>
+            <div><dt>"常规证书续签阈值"</dt><dd>{days}" 天"</dd></div>
+            <div><dt>"短期证书续签阈值"</dt><dd>{hours}" 小时"</dd></div>
+        </dl>
     }
 }
 
@@ -228,6 +289,18 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renewal_policy_projects_only_the_switch_and_thresholds() {
+        let policy: RenewalPolicy = serde_json::from_str(
+            r#"{"enable":false,"renewBeforeDays":11,"shortLivedRenewHours":80,
+                "defaultEmail":"private-fixture@example.invalid","endpoint":"ignored"}"#,
+        )
+        .unwrap();
+        assert!(!policy.enable);
+        assert_eq!(policy.renew_before_days, 11);
+        assert_eq!(policy.short_lived_renew_hours, 80);
+    }
 
     #[test]
     fn certificate_list_projects_public_metadata() {
