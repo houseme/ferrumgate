@@ -14,6 +14,7 @@ mod provider_catalog;
 
 const TASKS_PATH: &str = "api/ddns/tasks";
 const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
+const DEFAULTS_PATH: &str = "api/ddns/defaults";
 const RECORD_LIMIT: usize = 1_000;
 const DNS_RECORD_TYPES: [&str; 8] = ["A", "AAAA", "CNAME", "TXT", "NS", "MX", "SRV", "CAA"];
 const RECORD_CHANGE_LABELS: [&str; 3] = ["新增", "移除", "已修改"];
@@ -42,6 +43,29 @@ impl GlobalSettingsComparison {
         if self.pending_changes.enable != (self.active.enable != self.saved.enable)
             || self.pending_changes.delete_remote
                 != (self.active.delete_remote != self.saved.delete_remote)
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TimingDefaults {
+    interval: u32,
+    interval_min: u32,
+    force_interval: u32,
+    http_timeout: u32,
+    webhook_timeout: u32,
+}
+
+impl TimingDefaults {
+    fn validate(self) -> Result<Self, Error> {
+        if self.interval_min == 0
+            || self.interval < self.interval_min
+            || self.http_timeout == 0
+            || self.webhook_timeout == 0
         {
             return Err(Error::BadResponse);
         }
@@ -790,6 +814,56 @@ fn GlobalSettingsView() -> impl IntoView {
                             </table>
                         </div>
                     }.into_any()
+                }
+            })}
+            <TimingDefaultsView/>
+        </section>
+    }
+}
+
+#[component]
+fn TimingDefaultsView() -> impl IntoView {
+    let result = RwSignal::new(None::<Load<TimingDefaults>>);
+    let load = move |_| {
+        if result.with_untracked(|state| matches!(state, Some(Load::Pending))) {
+            return;
+        }
+        result.set(Some(Load::Pending));
+        spawn_local(async move {
+            let response = match api::get(DEFAULTS_PATH)
+                .await
+                .and_then(TimingDefaults::validate)
+            {
+                Ok(defaults) => Load::Ready(defaults),
+                Err(error) => Load::Failed(ddns_notice(error, "此实例未提供 DDNS 默认值。")),
+            };
+            let _ = result.try_set(Some(response));
+        });
+    };
+
+    view! {
+        <section aria-labelledby="ddns-timing-defaults-heading">
+            <h3 id="ddns-timing-defaults-heading">"时间默认值"</h3>
+            <button type="button" class="quiet"
+                disabled=move || result.with(|state| matches!(state, Some(Load::Pending)))
+                on:click=load>
+                {move || if result.with(Option::is_none) { "读取时间默认值" } else { "刷新时间默认值" }}
+            </button>
+            {move || result.with(|state| match state {
+                None => ().into_any(),
+                Some(Load::Pending) => status("正在读取 DDNS 时间默认值…"),
+                Some(Load::Failed(reason)) => status(reason),
+                Some(Load::Ready(defaults)) => {
+                    let rows = [
+                        ("检查间隔", defaults.interval, "—"),
+                        ("最短检查间隔", defaults.interval_min, "—"),
+                        ("强制同步间隔", defaults.force_interval, "关闭周期性强制同步"),
+                        ("HTTP 超时", defaults.http_timeout, "—"),
+                        ("Webhook 超时", defaults.webhook_timeout, "—"),
+                    ].into_iter().map(|(label, seconds, zero)| view! {
+                        <div><dt>{label}</dt><dd>{format_timing_value(Some(seconds), zero)}</dd></div>
+                    }).collect_view();
+                    view! { <dl class="metrics">{rows}</dl> }.into_any()
                 }
             })}
         </section>
@@ -1880,12 +1954,49 @@ mod tests {
     use super::{
         Error, GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate,
         RECORD_LIMIT, Record, RecordComparison, RecordInventory, SavedTasksPage, SelectedTask,
-        StunReferenceFilter, Task, TaskComparison, TaskTiming, filter_records, filter_tasks,
-        format_timing_value, matching_saved_records, records_path, saved_records_comparison_path,
-        saved_records_path, saved_task_comparison_path, saved_task_path, task_metadata_path,
-        utc_runtime_time,
+        StunReferenceFilter, Task, TaskComparison, TaskTiming, TimingDefaults, filter_records,
+        filter_tasks, format_timing_value, matching_saved_records, records_path,
+        saved_records_comparison_path, saved_records_path, saved_task_comparison_path,
+        saved_task_path, task_metadata_path, utc_runtime_time,
     };
     use serde_json::json;
+
+    #[test]
+    fn timing_defaults_accept_only_coherent_display_values() {
+        let mut response = json!({
+            "interval":300,"intervalMin":30,"forceInterval":3600,"httpTimeout":20,
+            "webhookTimeout":10,"ipv4Urls":["https://fixture.invalid/ignore"],
+        });
+        let parse = |value: &serde_json::Value| {
+            serde_json::from_value::<TimingDefaults>(value.clone())
+                .map_err(|_| Error::BadResponse)
+                .and_then(TimingDefaults::validate)
+        };
+        let defaults = parse(&response).unwrap();
+        assert_eq!(
+            (
+                defaults.interval,
+                defaults.interval_min,
+                defaults.force_interval,
+                defaults.http_timeout,
+                defaults.webhook_timeout,
+            ),
+            (300, 30, 3600, 20, 10)
+        );
+        response["forceInterval"] = json!(0);
+        assert_eq!(parse(&response).unwrap().force_interval, 0);
+        for (key, value) in [
+            ("interval", json!(29)),
+            ("intervalMin", json!(0)),
+            ("httpTimeout", json!(0)),
+            ("webhookTimeout", json!(0)),
+            ("httpTimeout", json!("20")),
+        ] {
+            let mut invalid = response.clone();
+            invalid[key] = value;
+            assert!(matches!(parse(&invalid), Err(Error::BadResponse)));
+        }
+    }
 
     #[test]
     fn active_task_stun_filter_combines_with_text_and_keeps_unknown_distinct() {
