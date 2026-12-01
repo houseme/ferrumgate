@@ -759,6 +759,57 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
             Some(&guarded)
         );
     }
+    assert_eq!(
+        put(
+            address,
+            &admin_cookie,
+            None,
+            false,
+            json!({"language":"zh","disabledModules":["ddns"]}),
+        )
+        .await?
+        .0,
+        StatusCode::OK,
+    );
+    let (status, body) = confirm_http(
+        address,
+        hyper::Method::GET,
+        "/api/system/confirm",
+        &admin_cookie,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let superseded: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(superseded["status"], "none");
+    assert_eq!(superseded["active"], false);
+    assert!(superseded.get("rollbackOrigin").is_none());
+    assert_eq!(
+        fg_config::confirm::read_state(directory.path()).as_ref(),
+        Some(&guarded)
+    );
+    assert_eq!(
+        confirm_http(
+            address,
+            hyper::Method::POST,
+            ROLLBACK,
+            &admin_cookie,
+            Some(&origin),
+            None,
+            Some(&version)
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        put(address, &admin_cookie, None, false, proposal.clone())
+            .await?
+            .0,
+        StatusCode::OK,
+    );
     for (if_match, result) in [(Some(version.as_str()), "rolledBack"), (None, "none")] {
         let (status, body) = confirm_http(
             address,

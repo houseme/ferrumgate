@@ -75,7 +75,7 @@ fn mount_status(router: ApiRouter, state: ConfirmState, external_admin_origin: b
                 &workers,
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation status busy"),
                 move || {
-                    let pending = confirm_state::read_status(state.store.dir()).map_err(|_| {
+                    let pending = state.store.confirmation_status().map_err(|_| {
                         ApiError::new(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "confirmation status unavailable",
