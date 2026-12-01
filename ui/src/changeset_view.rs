@@ -145,18 +145,33 @@ fn listener_findings(risks: Vec<Risk>) -> Option<Vec<ListenerFinding>> {
         .collect()
 }
 
+fn invalidate_stale_rules(
+    error: &Error,
+    rules: Action<(), Result<Vec<PortforwardRule>, Error>>,
+    selection: RwSignal<BTreeSet<String>>,
+) {
+    if matches!(error, Error::Http(409)) {
+        batch(|| {
+            let _ = rules.value().try_set(None);
+            let _ = selection.try_update(BTreeSet::clear);
+        });
+    }
+}
+
 #[component]
 fn PortforwardBatchPreview() -> impl IntoView {
     let rules =
         Action::new_local(|_: &()| api::get::<Vec<PortforwardRule>>("api/portforward/rules"));
-    let preview = Action::new_local(|request: &Value| {
+    let selection = RwSignal::new(BTreeSet::<String>::new());
+    let preview = Action::new_local(move |request: &Value| {
         let request = request.clone();
         async move {
-            let risks = api::post::<Vec<Risk>>("api/system/access-path/check", &request).await?;
+            let risks = api::post::<Vec<Risk>>("api/system/access-path/check", &request)
+                .await
+                .inspect_err(|error| invalidate_stale_rules(error, rules, selection))?;
             listener_findings(risks).ok_or(Error::BadResponse)
         }
     });
-    let selection = RwSignal::new(BTreeSet::<String>::new());
     let pager = Pager::new("ferrumgate-portforward-batch-page-size");
     let busy = move || rules.pending().get() || preview.pending().get();
 
@@ -181,12 +196,12 @@ fn PortforwardBatchPreview() -> impl IntoView {
                 rules.value().with(|result| match result {
                     None => ().into_any(),
                     Some(Err(error)) => message(preview_error(error)).into_any(),
-                    Some(Ok(rules)) => {
-                        let rules = selectable_rules(rules);
-                        if rules.is_empty() {
+                    Some(Ok(loaded_rules)) => {
+                        let available = selectable_rules(loaded_rules);
+                        if available.is_empty() {
                             return message("没有可预检的已停用规则。").into_any();
                         }
-                        let page = pager.page(&rules);
+                        let page = pager.page(&available);
                         let rows = page.rows.iter().map(|rule| {
                             let key = rule.key.clone();
                             let checked_key = key.clone();
@@ -225,13 +240,16 @@ fn PortforwardBatchPreview() -> impl IntoView {
                                     <tbody>{rows}</tbody>
                                 </table>
                             </div>
-                            {pager.controls("端口转发预检规则分页", rules.len(), page.number, page.count)}
+                            {pager.controls("端口转发预检规则分页", available.len(), page.number, page.count)}
                             <div class="configuration-toolbar">
                                 <span role="status">{move || format!("已选 {} / {MAX_BATCH_KEYS} 条", selection.with(BTreeSet::len))}</span>
                                 <button id="portforward-batch-check" type="button" class="quiet"
                                     disabled=move || busy() || selection.with(BTreeSet::is_empty)
                                     on:click=move |_| {
-                                        if !busy() && let Some(request) = selection.with_untracked(batch_candidate) {
+                                        if !busy()
+                                            && rules.value().with_untracked(|result| matches!(result, Some(Ok(_))))
+                                            && let Some(request) = selection.with_untracked(batch_candidate)
+                                        {
                                             preview.dispatch(request);
                                         }
                                     }>"预检所选规则"</button>
@@ -263,6 +281,7 @@ fn preview_error(error: &Error) -> &'static str {
         Error::Http(401) => "会话已失效，请重新登录。",
         Error::Http(403) => "当前会话或管理入口无权预检。",
         Error::Http(404) => "规则或预检接口不可用，请刷新停用规则。",
+        Error::Http(409) => "端口转发配置已变化，请刷新停用规则后重新选择。",
         Error::Http(503) => "暂时无法预检所选规则，请稍后重试。",
         _ => error.notice(),
     }
@@ -293,6 +312,37 @@ fn findings_table(findings: &[ListenerFinding]) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_preview_discards_saved_choices_before_another_submission() {
+        Owner::new().with(|| {
+            let rules = Action::new_local_with_value(
+                Some(Ok(vec![PortforwardRule {
+                    key: "old-rule".to_owned(),
+                    name: "previously saved".to_owned(),
+                    enable: false,
+                }])),
+                |_: &()| async { unreachable!("invalidation must not reread rules") },
+            );
+            let selection = RwSignal::new(BTreeSet::from(["old-rule".to_owned()]));
+
+            for error in [Error::Http(404), Error::Http(503), Error::Connection] {
+                invalidate_stale_rules(&error, rules, selection);
+                assert!(rules.value().with_untracked(Option::is_some));
+                assert!(selection.with_untracked(batch_candidate).is_some());
+            }
+
+            let stale = Error::Http(409);
+            invalidate_stale_rules(&stale, rules, selection);
+            assert!(rules.value().with_untracked(Option::is_none));
+            assert!(selection.with_untracked(batch_candidate).is_none());
+            assert_eq!(rules.version().get_untracked(), 0);
+            assert_eq!(
+                preview_error(&stale),
+                "端口转发配置已变化，请刷新停用规则后重新选择。"
+            );
+        });
+    }
 
     #[test]
     fn preview_only_selects_unique_disabled_rules_with_valid_keys() {
