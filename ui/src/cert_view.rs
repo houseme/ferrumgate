@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use leptos::prelude::*;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::js_sys::Date;
@@ -37,9 +37,43 @@ struct Certificate {
     enable: bool,
     domains: Vec<String>,
     not_after: String,
-    days_remaining: Option<u64>,
+    #[serde(default, deserialize_with = "read_remaining_days")]
+    days_remaining: RemainingDays,
     needs_renewal: bool,
     acme_renewal: Option<AcmeRenewal>,
+}
+
+#[derive(Default)]
+enum RemainingDays {
+    #[default]
+    Unreported,
+    Elapsed,
+    Remaining,
+}
+
+fn read_remaining_days<'de, D: Deserializer<'de>>(value: D) -> Result<RemainingDays, D::Error> {
+    Ok(if Option::<u64>::deserialize(value)?.is_some() {
+        RemainingDays::Remaining
+    } else {
+        RemainingDays::Elapsed
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpiryState {
+    NotExpired,
+    NotYetValid,
+    Expired,
+    Unknown,
+}
+
+impl ExpiryState {
+    const FILTERS: [(&'static str, Self, &'static str); 4] = [
+        ("not-expired", Self::NotExpired, "未到期"),
+        ("not-yet-valid", Self::NotYetValid, "尚未生效"),
+        ("expired", Self::Expired, "已过期"),
+        ("unknown", Self::Unknown, "到期状态未知"),
+    ];
 }
 
 #[derive(Deserialize)]
@@ -99,7 +133,7 @@ impl RenewalReason {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Source {
     Acme,
@@ -111,6 +145,14 @@ enum Source {
 }
 
 impl Source {
+    const FILTERS: [(&'static str, Self, &'static str); 5] = [
+        ("acme", Self::Acme, "ACME"),
+        ("upload", Self::Upload, "上传"),
+        ("file", Self::File, "本地文件"),
+        ("fnos", Self::FnOS, "飞牛系统"),
+        ("unknown", Self::Unknown, "未知来源"),
+    ];
+
     fn label(&self) -> &'static str {
         match self {
             Self::Acme => "ACME",
@@ -154,12 +196,26 @@ impl Certificate {
     }
 
     fn expiry_status(&self) -> Option<&'static str> {
-        (!matches!(
-            self.renewal_reason(),
-            Some(RenewalReason::InvalidValidity | RenewalReason::NotYetValid)
-        ) && expiry_seconds(&self.not_after).is_some()
-            && self.days_remaining.is_none())
-        .then_some("已过期")
+        (self.expiry_state() == ExpiryState::Expired).then_some("已过期")
+    }
+
+    fn expiry_state(&self) -> ExpiryState {
+        match self.renewal_reason() {
+            Some(RenewalReason::NotYetValid) => ExpiryState::NotYetValid,
+            Some(RenewalReason::Expired) => ExpiryState::Expired,
+            Some(RenewalReason::ExpiresSoon) => ExpiryState::NotExpired,
+            Some(
+                RenewalReason::InvalidValidity
+                | RenewalReason::InvalidCertificate
+                | RenewalReason::NotIssued,
+            ) => ExpiryState::Unknown,
+            _ if expiry_seconds(&self.not_after).is_some() => match self.days_remaining {
+                RemainingDays::Remaining => ExpiryState::NotExpired,
+                RemainingDays::Elapsed => ExpiryState::Expired,
+                RemainingDays::Unreported => ExpiryState::Unknown,
+            },
+            _ => ExpiryState::Unknown,
+        }
     }
 
     fn renewal_reason(&self) -> Option<&RenewalReason> {
@@ -269,7 +325,29 @@ pub fn CertView() -> impl IntoView {
     let certificates = RwSignal::new(None::<CertList>);
     let read = RwSignal::new(ReadState::Idle);
     let query = RwSignal::new(String::new());
+    let source = RwSignal::new(None::<Source>);
+    let expiry = RwSignal::new(None::<ExpiryState>);
     let requested = RwSignal::new(1_usize);
+    let matching = Memo::new(move |_| {
+        certificates.with(|snapshot| {
+            snapshot.as_ref().map(|list| {
+                query.with(|query| {
+                    matching_certificates(&list.certs, query, source.get(), expiry.get())
+                })
+            })
+        })
+    });
+    Effect::new(move |_| {
+        matching.with(|matched| {
+            if let Some(matched) = matched {
+                let current = requested.get_untracked();
+                let page = paginate(matched, current, DEFAULT_PAGE_SIZE).number;
+                if current != page {
+                    requested.set(page);
+                }
+            }
+        });
+    });
     let refresh = move || {
         read_snapshot(
             certificates,
@@ -293,22 +371,58 @@ pub fn CertView() -> impl IntoView {
                 <div class="configuration-toolbar">
                     <label for="cert-filter">"筛选证书"</label>
                     <input id="cert-filter" type="search" maxlength="128"
-                        on:input=move |event| {
+                        prop:value=move || query.get()
+                        on:input=move |event| batch(|| {
                             query.set(event_target_value(&event));
                             requested.set(1);
-                        }/>
+                        })/>
+                    {certificate_filter("cert-source", "证书来源", "全部来源", &Source::FILTERS, source, requested)}
+                    {certificate_filter("cert-expiry", "到期状态", "全部状态", &ExpiryState::FILTERS, expiry, requested)}
                 </div>
                 {move || snapshot_status(read.get(), certificates.with(Option::is_some), "正在读取证书条目…")}
-                {move || certificates.with(|snapshot| snapshot.as_ref().map(|list| {
+                {move || matching.with(|matched| certificates.with(|snapshot| snapshot.as_ref().map(|list| {
                     if list.certs.is_empty() {
                         status("暂无证书条目。").into_any()
                     } else {
-                        certificate_table(&list.certs, &query.get(), requested)
+                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested)
                     }
-                }))}
+                })))}
             </section>
             <RenewalPolicyPanel/>
         </section>
+    }
+}
+
+fn certificate_filter<T: Copy + PartialEq + Send + Sync + 'static>(
+    id: &'static str,
+    label: &'static str,
+    all: &'static str,
+    options: &'static [(&'static str, T, &'static str)],
+    selected: RwSignal<Option<T>>,
+    requested: RwSignal<usize>,
+) -> impl IntoView {
+    let choices = options
+        .iter()
+        .map(|&(tag, _, label)| {
+            view! { <option value=tag>{label}</option> }
+        })
+        .collect_view();
+    view! {
+        <label for=id>{label}</label>
+        <select id=id prop:value=move || {
+            let current = selected.get();
+            options.iter().find_map(|&(tag, value, _)| (Some(value) == current).then_some(tag)).unwrap_or("")
+        } on:change=move |event| {
+            let tag = event_target_value(&event);
+            let next = options.iter().find_map(|&(key, value, _)| (key == tag.as_str()).then_some(value));
+            batch(|| {
+                selected.set(next);
+                requested.set(1);
+            });
+        }>
+            <option value="">{all}</option>
+            {choices}
+        </select>
     }
 }
 
@@ -352,23 +466,46 @@ fn renewal_details(policy: &RenewalPolicy) -> impl IntoView + use<> {
     }
 }
 
-fn certificate_table(
+fn matching_certificates(
     certificates: &[Certificate],
     query: &str,
+    source: Option<Source>,
+    expiry: Option<ExpiryState>,
+) -> Vec<usize> {
+    let candidates = certificates
+        .iter()
+        .enumerate()
+        .filter(|(_, cert)| {
+            source.is_none_or(|source| cert.source == source)
+                && expiry.is_none_or(|expiry| cert.expiry_state() == expiry)
+        })
+        .collect::<Vec<_>>();
+    filter_sorted(
+        &candidates,
+        query,
+        |(_, cert)| cert.search_fields(),
+        |_, _| Ordering::Equal,
+    )
+    .into_iter()
+    .map(|(index, _)| *index)
+    .collect()
+}
+
+fn certificate_table(
+    certificates: &[Certificate],
+    matching: &[usize],
     requested: RwSignal<usize>,
 ) -> AnyView {
-    let matching = filter_sorted(certificates, query, Certificate::search_fields, |_, _| {
-        Ordering::Equal
-    });
     if matching.is_empty() {
         return status("没有匹配的证书。").into_any();
     }
-    let page = paginate(&matching, requested.get(), DEFAULT_PAGE_SIZE);
+    let page = paginate(matching, requested.get(), DEFAULT_PAGE_SIZE);
     let (number, count) = (page.number, page.count);
     let rows = page
         .rows
         .iter()
-        .map(|cert| {
+        .map(|&index| {
+            let cert = &certificates[index];
             let name = cert.label().to_owned();
             let source = cert.source.label();
             let domains = cert.domain_preview();
@@ -437,6 +574,53 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_filters_compose_exact_metadata_and_distinguish_unreported_expiry() {
+        let list: CertList = serde_json::from_str(r#"{"certs":[
+            {"key":"acme-soon","remark":"","source":"acme","enable":true,"domains":["example.test"],
+             "notAfter":"1800000000","needsRenewal":true,"acmeRenewal":{"reason":"expiresSoon"}},
+            {"key":"upload-expired","remark":"","source":"upload","enable":true,"domains":["example.test"],
+             "notAfter":"1700000000","daysRemaining":null,"needsRenewal":false},
+            {"key":"file-today","remark":"","source":"file","enable":true,"domains":[],
+             "notAfter":"1800000000","daysRemaining":0,"needsRenewal":false},
+            {"key":"upload-legacy","remark":"","source":"upload","enable":true,"domains":[],
+             "notAfter":"1800000000","needsRenewal":false},
+            {"key":"acme-future","remark":"","source":"acme","enable":true,"domains":[],
+             "notAfter":"1800000000","daysRemaining":10,"needsRenewal":true,
+             "acmeRenewal":{"reason":"notYetValid"}},
+            {"key":"fnos-empty","remark":"","source":"fnOS","enable":true,"domains":[],
+             "notAfter":"","daysRemaining":null,"needsRenewal":false}
+        ]}"#).unwrap();
+        let rows = &list.certs;
+        assert_eq!(
+            matching_certificates(rows, "", None, None),
+            [0, 1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            matching_certificates(
+                rows,
+                " EXAMPLE ",
+                Some(Source::Upload),
+                Some(ExpiryState::Expired)
+            ),
+            [1]
+        );
+        assert_eq!(
+            matching_certificates(rows, "", None, Some(ExpiryState::NotExpired)),
+            [0, 2]
+        );
+        assert_eq!(
+            matching_certificates(rows, "", Some(Source::Acme), Some(ExpiryState::NotYetValid)),
+            [4]
+        );
+        assert_eq!(
+            matching_certificates(rows, "", None, Some(ExpiryState::Unknown)),
+            [3, 5]
+        );
+        assert!(matching_certificates(rows, "file", Some(Source::Upload), None).is_empty());
+        assert_eq!(rows[3].expiry_status(), None);
+    }
 
     #[test]
     fn renewal_policy_projects_only_the_switch_and_thresholds() {

@@ -27,7 +27,7 @@
 //! | PUT | `/api/ddns/tasks/{key}/metadata` | `{"name"?:string,"remark"?:string,"expected"?:{"name":string,"remark":string}}` (name or remark required) | `{"ok":true}` — managed staging for the next restart, or `409` when expected metadata differs |
 //! | PUT | `/api/ddns/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
 //! | PUT | `/api/ddns/tasks-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` |
-//! | PUT | `/api/ddns/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
+//! | PUT | `/api/ddns/tasks-group` | `{"keys":[…],"group":"…","expected"?:{"name":string,"remark":string,"group":string}}` | `{"ok":true}`; a conditional request must select one key |
 //! | POST | `/api/ddns/tasks-delete` | `{"keys":[…]}` | `{"removed":N}` |
 //! | DELETE | `/api/ddns/tasks/{key}/records/{rec}` | — | `{"removed":1}` — managed staging only supports disabled records |
 //! | POST | `/api/ddns/tasks/{key}/remote-delete` | `{"records":[recKey…]}` | `{"deleted":N}` — provider records first, all-or-nothing; local config untouched |
@@ -547,7 +547,13 @@ pub(crate) fn mount_admin(
             Method::PUT,
             "/api/ddns/tasks-group",
             "Change DDNS task groups",
-            move |ApiJson(Group { keys, group }): ApiJson<Group>| async move {
+            move |ApiJson(ManagedGroup { keys, group, expected }): ApiJson<ManagedGroup>| async move {
+                if expected.is_some() && keys.len() != 1 {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "expected a single DDNS task key for a conditional group update",
+                    ));
+                }
                 let keys = batch_keys(keys).map_err(|_| {
                     ApiError::new(
                         StatusCode::BAD_REQUEST,
@@ -555,18 +561,26 @@ pub(crate) fn mount_admin(
                     )
                 })?;
                 let group = group.trim();
-                if group.chars().count() > limits::GROUP_MAX_CHARS
-                    || group.chars().any(char::is_control)
-                {
+                if !valid_task_group(group) {
                     return Err(ApiError::new(
                         StatusCode::BAD_REQUEST,
                         "invalid DDNS group name",
                     ));
                 }
+                if let Some(ExpectedTaskGroup::Fields { name, remark, group }) = &expected
+                    && (!valid_task_name(name.trim())
+                        || !valid_task_remark(remark.trim())
+                        || !valid_task_group(group.trim()))
+                {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid DDNS group expectation"));
+                }
                 let group = group.to_owned();
                 with_managed_config(group_store, group_worker, move |store, raw, config| {
+                    if expected.is_some() {
+                        let _ = active_managed_task(&live.blocking_read().tasks, &keys[0])?;
+                    }
                     let keys: HashSet<&str> = keys.iter().map(String::as_str).collect();
-                    if stage_task_groups(store, raw, config, &keys, &group)? {
+                    if stage_task_groups(store, raw, config, &keys, &group, expected.as_ref())? {
                         // Publish display metadata after the durable write, even if
                         // the client disconnects. Never signal schedule reconciliation.
                         for task in &mut live.blocking_write().tasks {
@@ -1501,6 +1515,7 @@ fn stage_task_groups(
     config: FileConfig,
     keys: &HashSet<&str>,
     group: &str,
+    expected: Option<&ExpectedTaskGroup>,
 ) -> Result<bool, ApiError> {
     let mut remaining = keys.clone();
     let mut changed = Vec::new();
@@ -1511,6 +1526,20 @@ fn stage_task_groups(
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
                     "ambiguous DDNS task key",
+                ));
+            }
+            if let Some(ExpectedTaskGroup::Fields {
+                name,
+                remark,
+                group,
+            }) = expected
+                && (task.name.trim() != name.trim()
+                    || task.remark.trim() != remark.trim()
+                    || task.group.trim() != group.trim())
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "DDNS task metadata changed; read the saved task again",
                 ));
             }
             if task.group.trim() != group {
@@ -1538,6 +1567,10 @@ fn stage_task_groups(
         }
         Ok(())
     })
+}
+
+fn valid_task_group(group: &str) -> bool {
+    group.chars().count() <= limits::GROUP_MAX_CHARS && !group.chars().any(char::is_control)
 }
 
 fn stage_task_order(
@@ -2678,6 +2711,25 @@ struct Group {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ManagedGroup {
+    keys: Vec<String>,
+    group: String,
+    #[serde(default, deserialize_with = "metadata_value")]
+    expected: Option<ExpectedTaskGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ExpectedTaskGroup {
+    Fields {
+        name: String,
+        remark: String,
+        group: String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Layout {
     keys: Vec<String>,
     #[serde(default)]
@@ -3492,6 +3544,7 @@ mod tests {
                 serde_json::from_slice(snapshot)?,
                 &keys,
                 "ops",
+                None,
             )
             .expect_err("must not update any task");
             assert_eq!(error.status, StatusCode::CONFLICT);

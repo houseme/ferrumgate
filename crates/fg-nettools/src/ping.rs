@@ -269,8 +269,8 @@ impl IcmpSocket {
             .as_socket()
             .map(|addr| addr.port())
             .unwrap_or(0);
-        socket.connect(&SockAddr::from(peer))?;
         socket.set_nonblocking(true)?;
+        socket.connect(&SockAddr::from(peer))?;
         // `AsyncFd::register` is unsafe (I/O-safety rework in tokio 1.54) and
         // the crate forbids unsafe code; `new` is sound here because the
         // `socket2::Socket` owns and closes the descriptor, which never
@@ -334,8 +334,8 @@ pub async fn ping_once(ip: IpAddr, timeout: Duration) -> Result<Duration, EchoEr
     } else {
         build_echo_request_v4(ident, seq, &data)
     };
-    socket.send(&message).await.map_err(EchoError::Io)?;
-    let wait_reply = async {
+    let exchange = async {
+        socket.send(&message).await.map_err(EchoError::Io)?;
         let mut buf = [0u8; RECV_BUF_LEN];
         loop {
             let mut guard = socket.fd.readable().await.map_err(EchoError::Io)?;
@@ -360,7 +360,7 @@ pub async fn ping_once(ip: IpAddr, timeout: Duration) -> Result<Duration, EchoEr
             }
         }
     };
-    tokio::time::timeout(timeout, wait_reply)
+    tokio::time::timeout(timeout, exchange)
         .await
         .map_err(|_| EchoError::Timeout)?
 }

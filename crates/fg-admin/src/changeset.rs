@@ -314,12 +314,18 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
-    let batch_check = match (change.method, change.path.as_str()) {
-        ("PUT", "/api/portforward/rules-enable") => Some(state.listener_batch_checks.portforward),
-        ("PUT", "/api/webservice/listeners-enable") => Some(state.listener_batch_checks.webservice),
+    let batch_check = match change.path.as_str() {
+        "/api/portforward/rules-enable" => Some(state.listener_batch_checks.portforward),
+        "/api/webservice/listeners-enable" => Some(state.listener_batch_checks.webservice),
         _ => None,
     };
     if let Some(check) = batch_check {
+        if change.method != "PUT" {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "batch listener preflight requires PUT",
+            ));
+        }
         let check = check.ok_or(CHECK_UNAVAILABLE)?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
             check(&state.confirm.store, &change.body)

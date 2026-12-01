@@ -10,6 +10,7 @@ struct CachedUpdate {
     latest: String,
     checked_at: Option<String>,
     failed_at: Option<String>,
+    auto_check: Option<bool>,
     has_update: bool,
     comparable: bool,
     security: bool,
@@ -21,10 +22,17 @@ impl CachedUpdate {
             (Some(_), true, true) => "有可用更新",
             (Some(_), true, false) => "暂无更新",
             (Some(_), false, _) => "版本不可比较",
-            (None, _, _) if self.failed_at.is_some() => "发布检查失败",
-            (None, _, _) if self.checked_at.is_some() => "暂无发布信息",
-            (None, _, _) => "尚未检查",
+            (None, _, _) => "暂无发布信息",
         }
+    }
+}
+
+fn check_status(checked: Option<&str>, failed: Option<&str>) -> &'static str {
+    match (checked, failed) {
+        (Some(_), Some(_)) => "检查失败，仍显示上次成功的结果",
+        (None, Some(_)) => "发布检查失败",
+        (Some(_), None) => "检查成功",
+        (None, None) => "尚未检查",
     }
 }
 
@@ -61,7 +69,7 @@ pub fn UpdateStateView() -> impl IntoView {
                             load.dispatch(());
                         }
                     }>{move || if load.value().with(Option::is_some) {
-                        "刷新发布缓存"
+                        "重新读取发布缓存"
                     } else {
                         "查看发布缓存"
                     }}</button>
@@ -95,22 +103,24 @@ fn update_details(state: &CachedUpdate) -> impl IntoView + use<> {
     let latest = version_label(&state.latest);
     let status = state.release_status(latest);
     let latest = latest.map(str::to_owned);
-    let checked = state
-        .checked_at
-        .as_deref()
-        .and_then(time_label)
-        .map(str::to_owned);
-    let failed = state
-        .failed_at
-        .as_deref()
-        .and_then(time_label)
-        .map(str::to_owned);
+    let checked = state.checked_at.as_deref().and_then(time_label);
+    let failed = state.failed_at.as_deref().and_then(time_label);
+    let check = check_status(checked, failed);
+    let checked = checked.map(str::to_owned);
+    let failed = failed.map(str::to_owned);
+    let auto_check = match state.auto_check {
+        Some(true) => "已启用",
+        Some(false) => "已停用",
+        None => "未报告",
+    };
     let security = state.security;
 
     view! {
         <dl class="metrics system-details">
             <div><dt>"当前版本"</dt><dd>{current}</dd></div>
-            <div><dt>"发布状态"</dt><dd>{status}</dd></div>
+            <div><dt>"最近检查结果"</dt><dd>{check}</dd></div>
+            <div><dt>"自动检查策略"</dt><dd>{auto_check}</dd></div>
+            <div><dt>"缓存版本比对"</dt><dd>{status}</dd></div>
             {latest.map(|latest| view! { <div><dt>"缓存发布版本"</dt><dd>{latest}</dd></div> })}
             {checked.map(|checked| {
                 let time = checked.clone();
@@ -130,15 +140,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_empty_successful_and_failed_cached_states() {
+    fn separates_retained_versions_from_the_latest_check_result() {
         let mut state = serde_json::from_value::<CachedUpdate>(serde_json::json!({
             "current": "0.1.0", "latest": "", "hasUpdate": false,
             "comparable": false, "security": false,
         }))
         .unwrap();
-        assert_eq!(state.release_status(None), "尚未检查");
+        assert_eq!(state.release_status(None), "暂无发布信息");
+        assert_eq!(check_status(None, None), "尚未检查");
+        assert!(state.auto_check.is_none());
         state.failed_at = Some("2026-11-25T04:05:06Z".into());
-        assert_eq!(state.release_status(None), "发布检查失败");
+        assert_eq!(
+            check_status(None, state.failed_at.as_deref()),
+            "发布检查失败"
+        );
         state.checked_at = Some("2026-11-25T01:02:03Z".into());
         state.latest = "v0.1.0".into();
         state.comparable = true;
@@ -152,7 +167,11 @@ mod tests {
             state.release_status(version_label(&state.latest)),
             "有可用更新"
         );
-        assert!(state.failed_at.is_some());
+        assert_eq!(
+            check_status(state.checked_at.as_deref(), state.failed_at.as_deref()),
+            "检查失败，仍显示上次成功的结果"
+        );
+        assert_eq!(check_status(state.checked_at.as_deref(), None), "检查成功");
     }
 
     #[test]

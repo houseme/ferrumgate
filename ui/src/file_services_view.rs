@@ -72,11 +72,7 @@ impl Service {
                 Some(status.restarts.ok_or(Error::BadResponse)?),
             ),
         };
-        let state = match (status.running, status.last_error) {
-            (true, _) => "运行中",
-            (false, true) => "运行异常",
-            (false, false) => "未运行",
-        };
+        let state = runtime_label(status.running, status.last_error);
         Ok(Snapshot {
             state,
             security,
@@ -84,6 +80,14 @@ impl Service {
             count: count.ok_or(Error::BadResponse)?,
             restarts,
         })
+    }
+}
+
+fn runtime_label(running: bool, has_error: bool) -> &'static str {
+    match (running, has_error) {
+        (true, _) => "运行中",
+        (false, true) => "运行异常",
+        (false, false) => "未运行",
     }
 }
 
@@ -153,6 +157,7 @@ struct FtpPolicy {
     disable_active_mode: bool,
     idle_timeout: u32,
     connection_timeout: u32,
+    status: Option<ListenerStatus>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +166,7 @@ struct WebdavPolicy {
     enable: bool,
     tls: bool,
     shared_users: bool,
+    status: Option<ListenerStatus>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +175,56 @@ struct SmbPolicy {
     enable: bool,
     require_encryption: bool,
     shared_users: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListenerStatus {
+    running: Option<bool>,
+    #[serde(default, deserialize_with = "error_present")]
+    last_error: bool,
+    tls_mode: Option<u8>,
+    tls: Option<bool>,
+}
+
+struct PolicyComparison {
+    state: &'static str,
+    transport: Option<&'static str>,
+    matching: Option<bool>,
+}
+
+fn policy_comparison(policy: &SavedPolicy) -> Option<PolicyComparison> {
+    let (runtime, saved_transport, active_transport) = match policy {
+        SavedPolicy::Ftp(policy) => {
+            let runtime = policy.status.as_ref()?;
+            (
+                runtime,
+                (policy.tls_mode <= 2).then(|| ftp_tls_label(policy.tls_mode)),
+                runtime
+                    .tls_mode
+                    .filter(|&mode| mode <= 2)
+                    .map(ftp_tls_label),
+            )
+        }
+        SavedPolicy::Webdav(policy) => {
+            let runtime = policy.status.as_ref()?;
+            (
+                runtime,
+                Some(webdav_tls_label(policy.tls)),
+                runtime.tls.map(webdav_tls_label),
+            )
+        }
+        SavedPolicy::Smb(_) => return None,
+    };
+    let running = runtime.running?;
+    Some(PolicyComparison {
+        state: runtime_label(running, runtime.last_error),
+        transport: running.then_some(active_transport.unwrap_or("未知")),
+        matching: active_transport
+            .filter(|_| running)
+            .zip(saved_transport)
+            .map(|(active, saved)| active == saved),
+    })
 }
 
 fn notice(error: &Error) -> &'static str {
@@ -320,6 +376,7 @@ fn saved_policy_details(policy: &SavedPolicy) -> impl IntoView + use<> {
             None,
         ),
     };
+    let comparison = policy_comparison(policy);
     view! {
         <dl class="metrics">
             <div><dt>"监听启停"</dt><dd>{if enable { "已启用" } else { "已停用" }}</dd></div>
@@ -327,6 +384,18 @@ fn saved_policy_details(policy: &SavedPolicy) -> impl IntoView + use<> {
             <div><dt>"共享账号"</dt><dd>{if shared_users { "已启用" } else { "已停用" }}</dd></div>
             {ftp_details}
         </dl>
+        {comparison.map(|comparison| view! {
+            <section aria-label="运行与保存策略对照">
+                <h4>"同次读取的运行状态"</h4>
+                <dl class="metrics">
+                    <div><dt>"运行状态"</dt><dd>{comparison.state}</dd></div>
+                    {comparison.transport.map(|mode| view! { <div><dt>"运行传输安全"</dt><dd>{mode}</dd></div> })}
+                    {comparison.matching.map(|matching| view! {
+                        <div><dt>"与已保存传输策略"</dt><dd>{if matching { "一致" } else { "不同" }}</dd></div>
+                    })}
+                </dl>
+            </section>
+        })}
     }
 }
 
@@ -396,5 +465,65 @@ mod tests {
         .unwrap();
         assert!(!smb.enable && smb.shared_users);
         assert_eq!(smb_encryption_label(smb.require_encryption), "要求加密");
+    }
+
+    #[test]
+    fn saved_ftp_policy_compares_known_transport_modes_from_the_same_response() {
+        let payload = r#"{"enable":true,"tlsMode":1,"idleTimeout":60,"connectionTimeout":5,
+            "disableActiveMode":true,"sharedUsers":true,"status":{"running":true,
+                "tlsMode":2,"listen":"127.0.0.1:2121","activeConnections":7,"lastError":"/private/root"}}"#;
+        for (payload, mode, matching) in [
+            (payload.to_owned(), "隐式 FTPS", Some(false)),
+            (
+                payload.replace("\"tlsMode\":2", "\"tlsMode\":1"),
+                "显式 FTPS",
+                Some(true),
+            ),
+            (
+                payload.replace("\"tlsMode\":2", "\"tlsMode\":9"),
+                "未知",
+                None,
+            ),
+        ] {
+            let policy = SavedPolicy::Ftp(serde_json::from_str(&payload).unwrap());
+            let observed = policy_comparison(&policy).unwrap();
+            assert_eq!(
+                (observed.state, observed.transport, observed.matching),
+                ("运行中", Some(mode), matching)
+            );
+        }
+    }
+
+    #[test]
+    fn saved_webdav_policy_reports_stopped_or_missing_runtime_without_comparing_transport() {
+        for (payload, expected) in [
+            (
+                r#"{"enable":true,"tls":true,"sharedUsers":false,"status":{"running":true,"tls":false}}"#,
+                Some(("运行中", Some("未启用 TLS"), Some(false))),
+            ),
+            (
+                r#"{"enable":true,"tls":true,"sharedUsers":false,"status":{"running":false,"tls":true,"lastError":"/private/root"}}"#,
+                Some(("运行异常", None, None)),
+            ),
+            (
+                r#"{"enable":false,"tls":true,"sharedUsers":false,"status":{"running":false,"tls":false}}"#,
+                Some(("未运行", None, None)),
+            ),
+            (r#"{"enable":true,"tls":true,"sharedUsers":false}"#, None),
+            (
+                r#"{"enable":true,"tls":true,"sharedUsers":false,"status":{"tls":true}}"#,
+                None,
+            ),
+        ] {
+            let policy = SavedPolicy::Webdav(serde_json::from_str(payload).unwrap());
+            assert_eq!(
+                policy_comparison(&policy).map(|observed| (
+                    observed.state,
+                    observed.transport,
+                    observed.matching
+                )),
+                expected
+            );
+        }
     }
 }

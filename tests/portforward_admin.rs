@@ -540,6 +540,17 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         StatusCode::FORBIDDEN
     );
     let access_check = |body| call(admin, Method::POST, ACCESS_CHECK, Some(session), Some(body));
+    for method in ["POST", "PATCH", "DELETE"] {
+        let mut request = preview(&["probe-occupied"], true);
+        request["method"] = json!(method);
+        assert_eq!(
+            access_check(request).await?,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error": "batch listener preflight requires PUT"})
+            )
+        );
+    }
     assert_eq!(
         access_check(preview(&["edge"], true)).await?,
         (StatusCode::OK, json!([]))

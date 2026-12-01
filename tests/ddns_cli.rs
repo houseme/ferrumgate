@@ -1540,6 +1540,119 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     );
     assert_eq!(store.versions("ddns")?.len(), 16);
 
+    let before_group = store
+        .load_raw("ddns")?
+        .context("configuration before guarded grouping")?;
+    let (status, body) = request(address, Method::GET, saved_task_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let saved_task: Value = serde_json::from_slice(&body)?;
+    let guarded_group = json!({
+        "keys":["012345abcdef"],"group":" core ",
+        "expected":{"name":saved_task["name"],"remark":saved_task["remark"],"group":saved_task["group"]},
+    })
+    .to_string();
+    for (credential, payload, expected_status) in [
+        (
+            token.as_str(),
+            guarded_group.as_str(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            writer.as_str(),
+            r#"{"keys":["012345abcdef","212345abcdef"],"group":"core","expected":{"name":"家庭网关","remark":"备用接入","group":"ops"}}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            writer.as_str(),
+            r#"{"keys":["012345abcdef","012345abcdef"],"group":"core","expected":{"name":"家庭网关","remark":"备用接入","group":"ops"}}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            writer.as_str(),
+            r#"{"keys":["012345abcdef"],"group":"core","expected":{"name":"家庭网关","remark":"备用接入"}}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            writer.as_str(),
+            r#"{"keys":["012345abcdef"],"group":"core","expected":{"name":"家庭网关","remark":"备用接入","group":"fixture-ddns-stale"}}"#,
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (status, headers, bytes) = request_with_body(
+            address,
+            Method::PUT,
+            group_path,
+            Some(credential),
+            Some(payload),
+        )
+        .await?;
+        assert_eq!(status, expected_status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(before_group.as_slice())
+    );
+    assert_eq!(store.versions("ddns")?.len(), 16);
+
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::PUT,
+        group_path,
+        Some(&writer),
+        Some(&guarded_group),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"ok":true}));
+    let mut expected_grouped: Value = serde_json::from_slice(&before_group)?;
+    let saved_home = expected_grouped["tasks"]
+        .as_array_mut()
+        .context("saved tasks")?
+        .iter_mut()
+        .find(|task| task["key"] == "012345abcdef")
+        .context("saved home task")?;
+    saved_home["group"] = "core".into();
+    let after_group = store.load_raw("ddns")?.context("guarded grouping result")?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&after_group)?,
+        expected_grouped
+    );
+    let revisions = store.versions("ddns")?;
+    assert_eq!(revisions.len(), 17);
+    assert_eq!(store.read_version("ddns", &revisions[0].id)?, before_group);
+
+    let (status, headers, _) = request_with_body(
+        address,
+        Method::PUT,
+        group_path,
+        Some(&writer),
+        Some(&guarded_group),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(after_group.as_slice())
+    );
+    assert_eq!(store.versions("ddns")?.len(), 17);
+
+    let mut expected_active = active;
+    let active_home = expected_active
+        .iter_mut()
+        .find(|task| task["key"] == "012345abcdef")
+        .context("current home task")?;
+    active_home["group"] = "core".into();
+    let (status, bytes) = request(address, Method::GET, tasks_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&bytes)?,
+        expected_active
+    );
+
     child.kill().await?;
     Ok(())
 }
