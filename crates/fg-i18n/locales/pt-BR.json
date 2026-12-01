@@ -1,4 +1,6 @@
 {
   "通知测试": "Teste de notificação",
-  "这是一条来自 FerrumGate 的测试通知。": "Esta é uma notificação de teste do FerrumGate."
+  "这是一条来自 FerrumGate 的测试通知。": "Esta é uma notificação de teste do FerrumGate.",
+  "配置备份完成": "Backup da configuração concluído",
+  "已创建配置备份 {filename}，目标为 {target}。": "O backup da configuração {filename} foi criado no destino {target}."
 }

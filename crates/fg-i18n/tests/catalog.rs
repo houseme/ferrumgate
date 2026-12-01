@@ -2,6 +2,36 @@ use fg_i18n::{SOURCE, tr, tr_args, tr_deep, tr_fields};
 use serde_json::json;
 
 #[test]
+fn backup_success_templates_follow_the_compiled_tier_and_keep_named_parameters() {
+    const TITLE: &str = "配置备份完成";
+    const BODY: &str = "已创建配置备份 {filename}，目标为 {target}。";
+    let expected = ["filename", "target"];
+    let args = [
+        ("filename", "fixture.zip".into()),
+        ("target", "local".into()),
+    ];
+    for &language in fg_i18n::ALL {
+        let translated = language != SOURCE && fg_i18n::BUILT.contains(&language);
+        let title = tr(language, TITLE);
+        let template = tr(language, BODY);
+        assert_eq!(title != TITLE, translated, "{language}");
+        assert_eq!(template != BODY, translated, "{language}");
+        let mut placeholders = fg_i18n::format::placeholders(&template);
+        placeholders.sort_unstable();
+        assert_eq!(placeholders, expected, "{language}");
+        let body = tr_args(language, BODY, &args);
+        assert!(
+            body.contains("fixture.zip") && body.contains("local"),
+            "{language}"
+        );
+        assert!(
+            fg_i18n::format::placeholders(&body).is_empty(),
+            "{language}"
+        );
+    }
+}
+
+#[test]
 fn tr_returns_key_for_source_or_missing() {
     assert_eq!(tr(SOURCE, "监听 {addr} 启动失败"), "监听 {addr} 启动失败");
     // No language has this translation yet; every language falls back.

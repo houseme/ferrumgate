@@ -44,7 +44,7 @@ use crate::model::limits;
 
 use anyhow::{Context, Result};
 use fg_config::{ConfigStore, Loaded};
-use fg_core::events::{Event, EventBus, Subscription};
+use fg_core::events::{Event, EventBus, Kind, Subscription};
 use tokio::sync::{Notify, RwLock, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -203,12 +203,12 @@ impl Dispatcher {
                 continue;
             }
             let lang = *lang.get_or_insert_with(|| self.language(settings));
-            let mut message = build_message(&event, settings, lang);
             let template = if rule.template.is_empty() {
                 limits::DEFAULT_TEMPLATE
             } else {
                 rule.template.as_str()
             };
+            let mut message = build_message(&event, settings, lang, template);
             // Silence: the rendered dedup key may only send once per window.
             if let Some(silence) = &rule.silence {
                 let key = {
@@ -763,20 +763,45 @@ fn channel_enabled(config: &FileConfig, key: &str) -> bool {
         .any(|channel| channel.key == key && channel.enable)
 }
 
-fn build_message(event: &Event, settings: &Settings, lang: &str) -> Message {
+fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str) -> Message {
     let info = event.kind.info();
+    let backup = if event.kind == Kind::BackupDone
+        && event.message_key == info.description_key
+        && template == limits::DEFAULT_TEMPLATE
+    {
+        let arg = |name| {
+            event
+                .args
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+                .filter(|value| !value.is_empty())
+        };
+        arg("filename").zip(arg("target"))
+    } else {
+        None
+    };
     let mut title = fg_i18n::tr(lang, info.title_key);
     if title == info.title_key {
-        title = info.name.to_owned();
+        title = if backup.is_some() {
+            fg_i18n::tr!(lang, "配置备份完成")
+        } else {
+            info.name.to_owned()
+        };
     }
     if !settings.server_name.is_empty() {
         title = format!("[{}] {}", settings.server_name, title);
     }
     let mut body = fg_i18n::tr_args(lang, event.message_key, &event.args);
     if body == event.message_key {
-        // No catalog translation (yet): a readable field list instead of
-        // the raw key.
-        if event.args.is_empty() {
+        if let Some((filename, target)) = backup {
+            body = fg_i18n::tr!(
+                lang,
+                "已创建配置备份 {filename}，目标为 {target}。",
+                filename = filename,
+                target = target,
+            );
+        } else if event.args.is_empty() {
             body = info.name.to_owned();
         } else {
             body = event
@@ -1091,7 +1116,6 @@ impl fg_core::module::Module for Module {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fg_core::events::Kind;
 
     #[test]
     fn build_message_translates_and_prefixes_server_name() {
@@ -1101,7 +1125,7 @@ mod tests {
         };
         let mut event = Event::new(Kind::DdnsChanged, "ddns");
         event.args = vec![("domain", "example.com".to_owned())];
-        let message = build_message(&event, &settings, "");
+        let message = build_message(&event, &settings, "", limits::DEFAULT_TEMPLATE);
         assert_eq!(message.title, "[home] ddns.changed");
         assert_eq!(message.body, "domain=example.com");
         assert_eq!(message.kind, "ddns.changed");
@@ -1112,8 +1136,54 @@ mod tests {
         );
         // Without a server name the title stays bare.
         let settings = Settings::default();
-        let message = build_message(&event, &settings, "");
+        let message = build_message(&event, &settings, "", limits::DEFAULT_TEMPLATE);
         assert_eq!(message.title, "ddns.changed");
+    }
+
+    #[test]
+    fn backup_success_localizes_only_the_complete_default_event() {
+        let settings = Settings {
+            server_name: "srv".into(),
+            ..Settings::default()
+        };
+        let mut event = Event::new(Kind::BackupDone, "backup");
+        event.args = vec![
+            ("filename", "fixture.zip".into()),
+            ("target", "local".into()),
+        ];
+
+        let source = build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+        assert_eq!(source.title, "[srv] 配置备份完成");
+        assert_eq!(source.body, "已创建配置备份 fixture.zip，目标为 local。");
+        let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        if fg_i18n::BUILT.contains(&"en") {
+            assert_eq!(english.title, "[srv] Configuration backup complete");
+            assert_eq!(
+                english.body,
+                "Created configuration backup fixture.zip for local."
+            );
+        } else {
+            assert_eq!(english.title, source.title);
+            assert_eq!(english.body, source.body);
+        }
+        assert_eq!(english.vars["filename"], "fixture.zip");
+        let template = "Custom {title} / {message} / {target}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Custom [srv] backup.done / filename=fixture.zip、target=local / local"
+        );
+
+        event.message_key = "Backup saved at {target}";
+        let override_message = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(override_message.title, "[srv] backup.done");
+        assert_eq!(override_message.body, "Backup saved at local");
+
+        event.message_key = Kind::BackupDone.info().description_key;
+        event.args.pop();
+        let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(incomplete.title, "[srv] backup.done");
+        assert_eq!(incomplete.body, "filename=fixture.zip");
     }
 
     #[test]
@@ -1124,7 +1194,7 @@ mod tests {
         };
         let mut event = Event::new(Kind::AuthFailed, "auth");
         event.args = vec![("sourceAddr", "10.0.0.9".to_owned())];
-        let message = build_message(&event, &settings, "");
+        let message = build_message(&event, &settings, "", limits::DEFAULT_TEMPLATE);
         let resolver = message.resolver();
         let rendered = channels::render_values(
             "{title} | {kind}/{level} from {sourceAddr} at {time}",

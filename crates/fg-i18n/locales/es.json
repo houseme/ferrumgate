@@ -1,4 +1,6 @@
 {
   "通知测试": "Prueba de notificación",
-  "这是一条来自 FerrumGate 的测试通知。": "Esta es una notificación de prueba de FerrumGate."
+  "这是一条来自 FerrumGate 的测试通知。": "Esta es una notificación de prueba de FerrumGate.",
+  "配置备份完成": "Copia de seguridad de la configuración completada",
+  "已创建配置备份 {filename}，目标为 {target}。": "Se creó la copia de seguridad de la configuración {filename} en el destino {target}."
 }
