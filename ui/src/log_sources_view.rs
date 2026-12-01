@@ -1,3 +1,5 @@
+use std::num::NonZeroU64;
+
 use leptos::prelude::*;
 use serde::Deserialize;
 
@@ -48,6 +50,7 @@ impl ObservedSources {
 
 #[derive(Deserialize)]
 struct SourceRecord {
+    seq: Option<NonZeroU64>,
     time: String,
     level: SourceLevel,
 }
@@ -102,12 +105,27 @@ fn encoded_source(index: usize) -> Option<String> {
     Some(source.replace(':', "%3A"))
 }
 
-fn source_records_path(index: usize, level: Option<SourceLevel>) -> Option<String> {
+#[derive(Clone, Copy)]
+struct SourceQuery {
+    index: usize,
+    level: Option<SourceLevel>,
+    before: Option<NonZeroU64>,
+}
+
+fn source_records_path(
+    index: usize,
+    level: Option<SourceLevel>,
+    before: Option<NonZeroU64>,
+) -> Option<String> {
     let source = encoded_source(index)?;
     let mut path = format!("api/logs?source={source}&limit={SOURCE_RECORD_LIMIT}");
     if let Some(level) = level {
         path.push_str("&exactLevel=");
         path.push_str(level.key());
+    }
+    if let Some(before) = before {
+        path.push_str("&before=");
+        path.push_str(&before.to_string());
     }
     Some(path)
 }
@@ -161,11 +179,30 @@ fn export_links(index: usize, level: Option<SourceLevel>) -> Option<impl IntoVie
     })
 }
 
+fn older_cursor(records: &[SourceRecord]) -> Option<NonZeroU64> {
+    let first = records.first()?.seq?;
+    let mut previous = first;
+    for record in &records[1..] {
+        let seq = record.seq.filter(|seq| *seq > previous)?;
+        previous = seq;
+    }
+    Some(first)
+}
+
 fn validate_source_records(
     records: Vec<SourceRecord>,
     level: Option<SourceLevel>,
+    before: Option<NonZeroU64>,
 ) -> Result<Vec<SourceRecord>, Error> {
     if records.len() > SOURCE_RECORD_LIMIT
+        || before.is_some_and(|cursor| {
+            !records.is_empty()
+                && (older_cursor(&records).is_none()
+                    || records
+                        .last()
+                        .and_then(|record| record.seq)
+                        .is_none_or(|seq| seq >= cursor))
+        })
         || records.iter().any(|record| {
             let time = record.time.as_bytes();
             level.is_some_and(|level| level != record.level)
@@ -220,13 +257,14 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
     let level = RwSignal::new(None::<SourceLevel>);
     let requested_level = RwSignal::new(None::<SourceLevel>);
     let snapshot = RwSignal::new(None::<Vec<SourceRecord>>);
-    let records = Action::new_local(move |&(index, filter): &(usize, Option<SourceLevel>)| {
-        let path = source_records_path(index, filter);
+    let records = Action::new_local(move |query: &SourceQuery| {
+        let query = *query;
+        let path = source_records_path(query.index, query.level, query.before);
         async move {
             let result = match path {
-                Some(path) => api::get(&path)
-                    .await
-                    .and_then(|records| validate_source_records(records, filter)),
+                Some(path) => api::get(&path).await.and_then(|records| {
+                    validate_source_records(records, query.level, query.before)
+                }),
                 None => Err(Error::BadResponse),
             };
             batch(|| {
@@ -248,6 +286,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                 .value()
                 .with(|result| matches!(result, Some(Err(_))))
     });
+    let before = Memo::new(move |_| snapshot.with(|page| page.as_deref().and_then(older_cursor)));
     let open = move |index: usize| {
         if !administrator || busy.get_untracked() || !sources.value().with_untracked(|result| {
             matches!(result, Some(Ok(sources)) if sources.known.get(index) == Some(&true))
@@ -266,7 +305,11 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                 snapshot.set(None);
             }
             records.value().set(None);
-            records.dispatch((index, next_level));
+            records.dispatch(SourceQuery {
+                index,
+                level: next_level,
+                before: None,
+            });
         });
     };
 
@@ -307,7 +350,7 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
             {administrator.then(|| view! {
                 <div id="log-source-records" aria-live="polite">
                     {move || selected.get().and_then(|index| SOURCE_LABELS.get(index).map(|&(_, label)| (index, label))).map(|(index, label)| view! {
-                        <h3>{format!("最近记录 · {label}")}</h3>
+                        <h3>{format!("保留记录 · {label}")}</h3>
                         <div class="list-toolbar">
                             <label for="log-source-level">"日志级别"</label>
                             <select id="log-source-level" prop:value=move || level.get().map_or("", SourceLevel::key)
@@ -325,10 +368,29 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                                 disabled=move || busy.get() on:click=move |_| open(index)>
                                 "读取所选级别"
                             </button>
+                            {move || before.get().map(|cursor| view! {
+                                <button id="log-source-older" type="button" class="quiet"
+                                    disabled=move || busy.get() || stale.get()
+                                        || level.get() != requested_level.get()
+                                    on:click=move |_| {
+                                        let applied = requested_level.get_untracked();
+                                        if !busy.get_untracked() && !stale.get_untracked()
+                                            && level.get_untracked() == applied
+                                            && selected.get_untracked() == Some(index)
+                                            && before.get_untracked() == Some(cursor)
+                                        {
+                                            records.dispatch(SourceQuery {
+                                                index, level: applied, before: Some(cursor),
+                                            });
+                                        }
+                                    }>
+                                    "读取更早记录"
+                                </button>
+                            })}
                         </div>
                         {move || {
                             let message = if records.pending().get() {
-                                Some("正在读取所选来源的最近记录…")
+                                Some("正在读取所选来源的保留记录…")
                             } else {
                                 records.value().with(|result| result.as_ref().and_then(|result| result.as_ref().err()).map(notice))
                             };
@@ -430,7 +492,7 @@ fn source_record_table(
         </p>
         {(count > 0).then(|| view! {
             <div class="table-scroll">
-                <table class="system-log-table" aria-label="所选来源的最近日志记录">
+                <table class="system-log-table" aria-label="所选来源的保留日志记录">
                     <thead><tr><th scope="col">"时间"</th><th scope="col">"级别"</th></tr></thead>
                     <tbody>{rows}</tbody>
                 </table>
@@ -486,6 +548,7 @@ mod tests {
     fn repeated_reads_keep_a_valid_snapshot_only_on_transient_errors() {
         let sample = |time: &str| {
             vec![SourceRecord {
+                seq: None,
                 time: time.into(),
                 level: SourceLevel::Warn,
             }]
@@ -542,14 +605,14 @@ mod tests {
             .position(|&(id, _)| id == "fg_core::cron")
             .unwrap();
         assert_eq!(
-            source_records_path(chron, None).as_deref(),
+            source_records_path(chron, None, None).as_deref(),
             Some("api/logs?source=fg_core%3A%3Acron&limit=25"),
         );
         assert_eq!(
-            source_records_path(chron, SourceLevel::from_filter("warn")).as_deref(),
+            source_records_path(chron, SourceLevel::from_filter("warn"), None).as_deref(),
             Some("api/logs?source=fg_core%3A%3Acron&limit=25&exactLevel=warn"),
         );
-        assert!(source_records_path(SOURCE_LABELS.len(), None).is_none());
+        assert!(source_records_path(SOURCE_LABELS.len(), None, None).is_none());
 
         let fixture = serde_json::json!({
             "time":"2026-12-01T12:34:56Z", "level":"warn",
@@ -557,7 +620,8 @@ mod tests {
         });
         let decode = |values| serde_json::from_value::<Vec<SourceRecord>>(values).unwrap();
         let records =
-            validate_source_records(decode(serde_json::json!([fixture.clone()])), None).unwrap();
+            validate_source_records(decode(serde_json::json!([fixture.clone()])), None, None)
+                .unwrap();
         assert_eq!(records[0].time, "2026-12-01T12:34:56Z");
         assert_eq!(records[0].level.label(), "警告");
         assert!(
@@ -567,6 +631,7 @@ mod tests {
                     SOURCE_RECORD_LIMIT + 1
                 ])),
                 None,
+                None,
             )
             .is_err()
         );
@@ -574,12 +639,44 @@ mod tests {
             validate_source_records(
                 decode(serde_json::json!([fixture])),
                 Some(SourceLevel::Error),
+                None,
             )
             .is_err()
         );
         let malformed =
             decode(serde_json::json!([{"time":"https://example.test/private","level":"warn"}]));
-        assert!(validate_source_records(malformed, None).is_err());
+        assert!(validate_source_records(malformed, None, None).is_err());
+    }
+
+    #[test]
+    fn older_pages_require_increasing_sequences_below_the_requested_cursor() {
+        let time = "2026-12-01T12:34:56Z";
+        let make_page = |a, b| {
+            vec![
+                SourceRecord {
+                    seq: NonZeroU64::new(a),
+                    time: time.into(),
+                    level: SourceLevel::Warn,
+                },
+                SourceRecord {
+                    seq: NonZeroU64::new(b),
+                    time: time.into(),
+                    level: SourceLevel::Warn,
+                },
+            ]
+        };
+        let cursor = NonZeroU64::new(42);
+        let page =
+            validate_source_records(make_page(10, 20), Some(SourceLevel::Warn), cursor).unwrap();
+        assert_eq!(older_cursor(&page), NonZeroU64::new(10));
+        assert!(older_cursor(&make_page(0, 20)).is_none());
+        assert!(validate_source_records(make_page(10, 42), None, cursor).is_err());
+        assert!(validate_source_records(make_page(20, 10), None, cursor).is_err());
+        assert!(validate_source_records(Vec::new(), None, cursor).is_ok());
+        assert_eq!(
+            source_records_path(0, Some(SourceLevel::Warn), cursor).as_deref(),
+            Some("api/logs?source=fgate&limit=25&exactLevel=warn&before=42")
+        );
     }
 
     #[test]
@@ -592,7 +689,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            validate_source_records(records, None).unwrap()[2]
+            validate_source_records(records, None, None).unwrap()[2]
                 .level
                 .label(),
             "未知"
