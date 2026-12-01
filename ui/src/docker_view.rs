@@ -167,25 +167,34 @@ struct ResourceLimits {
 #[serde(rename_all = "camelCase")]
 struct Image {
     id: String,
-    repo_tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "image_repo_tags")]
+    repo_tags: Vec<String>,
     size: i64,
     containers: i64,
     dangling: bool,
 }
 
+fn image_repo_tags<'de, D: Deserializer<'de>>(value: D) -> Result<Vec<String>, D::Error> {
+    let mut tags = Option::<Vec<String>>::deserialize(value)?.unwrap_or_default();
+    tags.retain(|tag| {
+        let tag = tag.trim();
+        !tag.is_empty() && tag != "<none>:<none>"
+    });
+    Ok(tags)
+}
+
 impl Image {
     fn tags(&self) -> impl Iterator<Item = &str> {
-        self.repo_tags
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .map(|tag| tag.trim())
-            .filter(|tag| !tag.is_empty() && *tag != "<none>:<none>")
+        self.repo_tags.iter().map(|tag| tag.trim())
     }
 
     fn visible_tags(&self) -> [&str; VISIBLE_IMAGE_TAGS] {
         let mut tags = self.tags();
         std::array::from_fn(|_| tags.next().unwrap_or_default())
+    }
+
+    fn extra_tags(&self) -> &[String] {
+        &self.repo_tags[self.repo_tags.len().min(VISIBLE_IMAGE_TAGS)..]
     }
 
     fn state_label(&self) -> &'static str {
@@ -278,6 +287,16 @@ struct ImageHistoryEntry {
 struct ImageHistory {
     image_index: usize,
     entries: Load<Vec<ImageHistoryEntry>>,
+}
+
+#[derive(Clone, Copy)]
+struct ImagePanels {
+    images: RwSignal<Option<Vec<Image>>>,
+    read: RwSignal<InventoryRead>,
+    tags: RwSignal<Option<usize>>,
+    tags_page: RwSignal<usize>,
+    history: RwSignal<Option<ImageHistory>>,
+    history_page: RwSignal<usize>,
 }
 
 #[derive(Deserialize)]
@@ -712,6 +731,14 @@ fn ImageInventory() -> impl IntoView {
     let history = RwSignal::new(None::<ImageHistory>);
     let history_busy = RwSignal::new(false);
     let history_page = RwSignal::new(1_usize);
+    let panels = ImagePanels {
+        images,
+        read,
+        tags: RwSignal::new(None),
+        tags_page: RwSignal::new(1),
+        history,
+        history_page,
+    };
     let can_read_history =
         Memo::new(move |_| read.get() == InventoryRead::Ready && !history_busy.get());
     let request_history = Callback::new(move |(index, path): (usize, String)| {
@@ -747,6 +774,7 @@ fn ImageInventory() -> impl IntoView {
                 <button type="button" class="quiet" disabled=move || read.get() == InventoryRead::Pending
                     on:click=move |_| {
                         history.set(None);
+                        panels.tags.set(None);
                         load_inventory(images, read, IMAGES_PATH, IMAGE_LIST_NOT_FOUND);
                     }>
                     {move || if read.get() == InventoryRead::Idle { "读取镜像" } else { "刷新镜像" }}
@@ -764,6 +792,7 @@ fn ImageInventory() -> impl IntoView {
                         prop:value=move || query.get()
                         on:input=move |event| batch(|| {
                             history.set(None);
+                            panels.tags.set(None);
                             query.set(event_target_value(&event));
                             requested_page.set(1);
                         })/>
@@ -781,6 +810,7 @@ fn ImageInventory() -> impl IntoView {
                         batch(|| {
                             dangling_filter.set(filter);
                             history.set(None);
+                            panels.tags.set(None);
                             requested_page.set(1);
                         });
                     }>
@@ -802,7 +832,7 @@ fn ImageInventory() -> impl IntoView {
             {move || matching.with(|filtered| images.with(|rows| rows.as_ref().map(|rows|
                 image_table(
                     rows, filtered.as_deref().unwrap_or_default(), requested_page,
-                    can_read_history, history, request_history, history_page,
+                    can_read_history, request_history, panels,
                 ),
             )))}
         </section>
@@ -839,9 +869,8 @@ fn image_table(
     filtered: &[usize],
     requested: RwSignal<usize>,
     can_read_history: Memo<bool>,
-    history: RwSignal<Option<ImageHistory>>,
     request_history: Callback<(usize, String)>,
-    history_page: RwSignal<usize>,
+    panels: ImagePanels,
 ) -> AnyView {
     if rows.is_empty() {
         return view! { <p class="list-empty" role="status">"暂无镜像。"</p> }.into_any();
@@ -856,11 +885,12 @@ fn image_table(
         .map(|&index| {
             let row = &rows[index];
             let id = row.id.chars().take(128).collect::<String>();
+            let tag_identity = id.clone();
             let history_path = image_history_path(&row.id);
             let valid_id = history_path.is_some();
             let label_id = id.clone();
             let expanded = move || {
-                history.with(|selection| {
+                panels.history.with(|selection| {
                     selection.as_ref().is_some_and(|item| item.image_index == index)
                 })
             };
@@ -876,7 +906,8 @@ fn image_table(
             } else {
                 tags.join(", ")
             };
-            let more = row.tags().nth(VISIBLE_IMAGE_TAGS).is_some();
+            let extra_count = row.extra_tags().len();
+            let tags_open = move || panels.tags.get() == Some(index);
             let size = u64::try_from(row.size)
                 .map(bytes_label)
                 .unwrap_or_else(|_| "未知".to_owned());
@@ -886,7 +917,27 @@ fn image_table(
             view! {
                 <tr>
                     <th scope="row">{id}</th>
-                    <td>{tags}{more.then(|| view! { <small>"（另有标签）"</small> })}</td>
+                    <td>{tags}{(extra_count > 0).then(|| view! {
+                        <br/>
+                        <button type="button" class="quiet"
+                            aria-expanded=move || tags_open().to_string()
+                            disabled=move || !tags_open() && panels.read.get() != InventoryRead::Ready
+                            on:click=move |_| batch(|| {
+                                if panels.tags.get_untracked() == Some(index) {
+                                    panels.tags.set(None);
+                                } else if panels.read.get_untracked() == InventoryRead::Ready
+                                    && panels.images.with_untracked(|images| images.as_ref()
+                                        .and_then(|rows| rows.get(index))
+                                        .is_some_and(|row| row.id == tag_identity && !row.extra_tags().is_empty()))
+                                {
+                                    panels.history.set(None);
+                                    panels.tags_page.set(1);
+                                    panels.tags.set(Some(index));
+                                }
+                            })>
+                            {move || if tags_open() { "收起其余标签".to_owned() } else { format!("另有 {extra_count} 个标签") }}
+                        </button>
+                    })}</td>
                     <td>{size}</td><td>{containers}</td><td>{row.state_label()}</td>
                     <td>
                         <button type="button" class="quiet"
@@ -895,17 +946,25 @@ fn image_table(
                             disabled=move || !valid_id || (!expanded() && !can_read_history.get())
                             on:click=move |_| batch(|| {
                                 if expanded() {
-                                    history.set(None);
+                                    panels.history.set(None);
                                 } else if let Some(path) = &history_path {
+                                    panels.tags.set(None);
                                     request_history.run((index, path.clone()));
                                 }
                             })>{action}</button>
                     </td>
                 </tr>
-                {move || history.with(|selection| selection.as_ref()
+                {move || {
+                    if !tags_open() { return None; }
+                    panels.images.with_untracked(|images| {
+                        let row = images.as_ref()?.get(index)?;
+                        Some(view! { <tr><td colspan="6">{extra_image_tags(row.extra_tags(), panels.tags_page)}</td></tr> })
+                    })
+                }}
+                {move || panels.history.with(|selection| selection.as_ref()
                     .filter(|item| item.image_index == index)
                     .map(|item| view! {
-                        <tr><td colspan="6">{image_history_view(&item.entries, history_page)}</td></tr>
+                        <tr><td colspan="6">{image_history_view(&item.entries, panels.history_page)}</td></tr>
                     }))}
             }
         })
@@ -922,6 +981,22 @@ fn image_table(
         {list_pagination(requested, page.number, page.count, filtered.len(), "镜像分页")}
     }
     .into_any()
+}
+
+fn extra_image_tags(tags: &[String], requested: RwSignal<usize>) -> impl IntoView + use<> {
+    let page = paginate(tags, requested.get(), DEFAULT_PAGE_SIZE);
+    let rendered = page
+        .rows
+        .iter()
+        .map(|tag| {
+            let tag = tag.trim().chars().take(128).collect::<String>();
+            view! { <li><code>{tag}</code></li> }
+        })
+        .collect_view();
+    view! {
+        <ul aria-label="镜像其余标签">{rendered}</ul>
+        {(page.count > 1).then(|| list_pagination(requested, page.number, page.count, tags.len(), "镜像其余标签分页"))}
+    }
 }
 
 fn image_history_view(
@@ -1594,7 +1669,7 @@ mod tests {
     fn image_history_requires_the_matching_row_of_a_current_snapshot() {
         let mut rows = ["A", "b"].map(|hex| Image {
             id: format!("sha256:{}", hex.repeat(64)),
-            repo_tags: None,
+            repo_tags: Vec::new(),
             size: 0,
             containers: 0,
             dangling: false,
@@ -1695,6 +1770,27 @@ mod tests {
         assert!(matching_images(&rows, "LATEST", Some(true)).is_empty());
         assert!(matching_images(&rows, "sha256:c", Some(false)).is_empty());
         assert!(matching_images(&rows, "hidden", None).is_empty());
+    }
+
+    #[test]
+    fn image_extra_tags_omit_placeholders_and_fit_local_pages() {
+        let tags = ["<none>:<none>".to_owned(), "  ".to_owned()]
+            .into_iter()
+            .chain((0..56).map(|index| format!("app:tag{index}")))
+            .collect::<Vec<_>>();
+        let row: Image = serde_json::from_value(serde_json::json!({
+            "id":"sha256:test", "repoTags":tags, "size":0, "containers":0, "dangling":false,
+        }))
+        .unwrap();
+        assert_eq!(row.visible_tags(), ["app:tag0", "app:tag1", "app:tag2"]);
+        let first = paginate(row.extra_tags(), 1, DEFAULT_PAGE_SIZE);
+        let second = paginate(row.extra_tags(), 2, DEFAULT_PAGE_SIZE);
+        assert_eq!(
+            (first.count, first.rows.len(), second.rows.len()),
+            (2, 50, 3)
+        );
+        assert_eq!(first.rows.first().map(String::as_str), Some("app:tag3"));
+        assert_eq!(second.rows.last().map(String::as_str), Some("app:tag55"));
     }
 
     #[test]
