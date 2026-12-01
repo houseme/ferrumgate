@@ -602,6 +602,95 @@ fn api_docs_rejects_uncompiled_backup_or_notify() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "mod-waf", feature = "mod-webterminal"))]
+#[test]
+fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    const INVALID: &[u8] = b"invalid deployment config";
+    for file in ["waf.json", "webterminal.json"] {
+        std::fs::write(config.path().join(file), INVALID)?;
+    }
+
+    for modules in [
+        &["waf"][..],
+        &["webterminal"][..],
+        &["waf", "webterminal"][..],
+    ] {
+        let directory = output.path().join(modules.join("-"));
+        export(config.path(), &directory, modules)?;
+        let spec: Value = serde_json::from_slice(&std::fs::read(directory.join("openapi.json"))?)?;
+        let markdown = std::fs::read_to_string(directory.join("API.md"))?;
+        let paths = spec["paths"].as_object().expect("OpenAPI paths");
+        for (module, endpoints) in [
+            ("waf", &["instances", "status", "crs"][..]),
+            (
+                "webterminal",
+                &["connections", "credentials", "settings", "status"][..],
+            ),
+        ] {
+            let present = modules.contains(&module);
+            let prefix = format!("/api/{module}/");
+            let registered = paths
+                .keys()
+                .filter(|path| path.starts_with(&prefix))
+                .count();
+            assert_eq!(
+                registered,
+                if present { endpoints.len() } else { 0 },
+                "{module}"
+            );
+            for endpoint in endpoints {
+                let path = format!("{prefix}{endpoint}");
+                assert_eq!(markdown.contains(&path), present, "{path}");
+                if present {
+                    let operations = paths[&path].as_object().expect("inventory operations");
+                    assert_eq!(operations.len(), 1, "{path}");
+                    assert_eq!(
+                        operations["get"]["x-required-scope"],
+                        format!("{module}:read"),
+                        "{path}"
+                    );
+                    assert_eq!(operations["get"]["x-token-allowed"], true, "{path}");
+                }
+            }
+        }
+        assert!(spec["paths"]["/api/filebrowser/settings"].is_null());
+    }
+    assert_eq!(std::fs::read_dir(config.path())?.count(), 2);
+    for file in ["waf.json", "webterminal.json"] {
+        assert_eq!(std::fs::read(config.path().join(file))?, INVALID);
+    }
+    Ok(())
+}
+
+#[cfg(any(not(feature = "mod-waf"), not(feature = "mod-webterminal")))]
+#[test]
+fn api_docs_rejects_uncompiled_inventory_modules() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    for (module, built) in [
+        ("waf", cfg!(feature = "mod-waf")),
+        ("webterminal", cfg!(feature = "mod-webterminal")),
+    ] {
+        if built {
+            continue;
+        }
+        let result = Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .arg("api-docs")
+            .arg(output.path())
+            .args(["--module", module])
+            .output()?;
+        assert!(!result.status.success());
+        let error = String::from_utf8(result.stderr)?;
+        assert!(
+            error.contains(&format!("API documentation module {module} is not built")),
+            "{error}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(output.path())?.count(), 0);
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.
