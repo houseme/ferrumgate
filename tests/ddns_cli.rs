@@ -249,14 +249,18 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
             .0,
         StatusCode::UNAUTHORIZED
     );
-    let oversized_query = format!("offset={}1", "0".repeat(64));
+    let oversized_query = format!("offset={}1", "0".repeat(1024));
+    let oversized_search = format!("q={}", "a".repeat(65));
     for query in [
         "limit=0",
         "limit=101",
         "offset=-1",
         "offset=4294967296",
         "limit=1&limit=2",
+        "q=home&q=lab",
+        "q=%00",
         "unknown=fixture-ddns-query",
+        oversized_search.as_str(),
         oversized_query.as_str(),
     ] {
         let path = format!("{saved_tasks_path}?{query}");
@@ -277,6 +281,30 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(
         serde_json::from_slice::<Value>(&bytes)?,
         json!({"items":[home_summary], "offset":0, "limit":1, "total":2, "omitted":0})
+    );
+    let (status, bytes) = request(
+        address,
+        Method::GET,
+        "/api/ddns/tasks-saved?limit=1&q=HOME",
+        Some(&token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"items":[home_summary], "offset":0, "limit":1, "total":1, "omitted":0})
+    );
+    let (status, bytes) = request(
+        address,
+        Method::GET,
+        "/api/ddns/tasks-saved?q=fixture-ddns-secret",
+        Some(&token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"items":[], "offset":0, "limit":50, "total":0, "omitted":0})
     );
 
     let records_path = "/api/ddns/tasks/012345abcdef/records";
@@ -731,6 +759,18 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let saved_task: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(saved_task["name"], "家庭网关");
     assert_eq!(saved_task["remark"], "备用接入");
+    let (status, bytes) = request(
+        address,
+        Method::GET,
+        "/api/ddns/tasks-saved?q=%20%E5%AE%B6%E5%BA%AD%20",
+        Some(&token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?,
+        json!({"items":[saved_task], "offset":0, "limit":50, "total":1, "omitted":0})
+    );
     let (status, bytes) = request(address, Method::GET, compare_task_path, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(

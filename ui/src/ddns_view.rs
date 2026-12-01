@@ -13,6 +13,8 @@ use crate::{
 const TASKS_PATH: &str = "api/ddns/tasks";
 const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
 const SAVED_RECORD_LIMIT: usize = 1_000;
+const SAVED_TASK_SEARCH_MAX_CHARS: usize = 64;
+const INVALID_SAVED_SEARCH: &str = "筛选词限 64 个字符，请移除控制字符后重试。";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -498,6 +500,8 @@ fn GlobalSettingsView() -> impl IntoView {
 fn SavedTasksView() -> impl IntoView {
     let list = RwSignal::new(None::<Load<SavedTasksPage>>);
     let requested_page = RwSignal::new(1_usize);
+    let search_input = NodeRef::<html::Input>::new();
+    let applied_search = RwSignal::new(String::new());
     let input = NodeRef::<html::Input>::new();
     let result = RwSignal::new(None::<Load<Task>>);
     let detail_pending = RwSignal::new(false);
@@ -520,16 +524,50 @@ fn SavedTasksView() -> impl IntoView {
             list.set(Some(Load::Pending));
         });
         spawn_local(async move {
-            let path = format!("api/ddns/tasks-saved?offset={offset}&limit={DEFAULT_PAGE_SIZE}");
+            let mut path =
+                format!("api/ddns/tasks-saved?offset={offset}&limit={DEFAULT_PAGE_SIZE}");
+            applied_search.with_untracked(|query| {
+                if !query.is_empty() {
+                    path.push_str("&q=");
+                    path.push_str(&String::from(web_sys::js_sys::encode_uri_component(query)));
+                }
+            });
             let response = api::get::<SavedTasksPage>(&path)
                 .await
                 .and_then(|page| page.validate(offset));
             let _ = list.try_set(Some(match response {
                 Ok(page) => Load::Ready(page),
+                Err(Error::Http(400)) => Load::Failed(INVALID_SAVED_SEARCH),
                 Err(error) => {
                     Load::Failed(ddns_notice(error, "此实例未提供已保存的 DDNS 任务列表。"))
                 }
             }));
+        });
+    };
+    let submit_search = move |event: SubmitEvent| {
+        event.prevent_default();
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(search_input) = search_input.get_untracked() else {
+            return;
+        };
+        let query = search_input.value();
+        if query.chars().count() > SAVED_TASK_SEARCH_MAX_CHARS
+            || query.chars().any(char::is_control)
+        {
+            list.set(Some(Load::Failed(INVALID_SAVED_SEARCH)));
+            return;
+        }
+        let query = query.trim();
+        batch(|| {
+            let page = if applied_search.with_untracked(|applied| applied == query) {
+                requested_page.get_untracked()
+            } else {
+                applied_search.set(query.to_owned());
+                1
+            };
+            read_page(page);
         });
     };
     let lookup = move |key: String| {
@@ -568,15 +606,21 @@ fn SavedTasksView() -> impl IntoView {
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="ddns-saved-heading">
             <h2 id="ddns-saved-heading">"已保存的 DDNS 任务"</h2>
-            <button type="button" class="quiet" disabled=move || busy.get()
-                on:click=move |_| read_page(requested_page.get_untracked())>
-                {move || if list.with(Option::is_none) { "读取已保存列表" } else { "刷新已保存列表" }}
-            </button>
+            <form class="configuration-toolbar" method="get" on:submit=submit_search>
+                <label for="ddns-saved-search">"筛选已保存任务"</label>
+                <input id="ddns-saved-search" node_ref=search_input type="search" maxlength="128"
+                    placeholder="名称、任务标识、DNS 提供商或分组" readonly=move || busy.get()/>
+                <button type="submit" class="quiet" disabled=move || busy.get()>
+                    "查询已保存列表"
+                </button>
+            </form>
             {move || list.with(|list| match list {
                 None => ().into_any(),
                 Some(Load::Pending) => status("正在读取已保存的 DDNS 任务列表…"),
                 Some(Load::Failed(reason)) => status(reason),
-                Some(Load::Ready(page)) => saved_tasks_table(page, read_page, lookup, busy),
+                Some(Load::Ready(page)) => saved_tasks_table(
+                    page, applied_search.with(|query| !query.is_empty()), read_page, lookup, busy
+                ),
             })}
             <h3>"已保存任务摘要"</h3>
             <p class="help">"按任务标识查看已保存的配置，包括尚未加载的草稿。"</p>
@@ -862,6 +906,7 @@ fn record_comparison_view(diff: &RecordComparison, page: RwSignal<usize>) -> Any
 
 fn saved_tasks_table(
     page: &SavedTasksPage,
+    filtered: bool,
     read_page: impl Fn(usize) + Copy + 'static,
     lookup: impl Fn(String) + Copy + 'static,
     busy: Memo<bool>,
@@ -876,7 +921,11 @@ fn saved_tasks_table(
         }
         .into_any()
     } else if page.items.is_empty() {
-        status("暂无可查看的已保存任务。")
+        status(if filtered {
+            "没有匹配的已保存任务。"
+        } else {
+            "暂无可查看的已保存任务。"
+        })
     } else {
         let rendered = page.items.iter().map(|task| {
             let key = task.key.clone();

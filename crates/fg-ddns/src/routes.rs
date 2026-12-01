@@ -15,7 +15,7 @@
 //! |---|---|---|---|
 //! | GET | `/api/ddns/tasks` | — | `[TaskView]` (normalized, masked `credentials.secret`, read-only `status`) |
 //! | POST | `/api/ddns/tasks` | task draft in production, `Task` in the component router | staged `{"key":"…"}` in production, created `TaskView` in the component router |
-//! | GET | `/api/ddns/tasks-saved` | optional `offset` and `limit` query | page of redacted task metadata in saved order |
+//! | GET | `/api/ddns/tasks-saved` | optional `offset`, `limit`, and `q` query | page of redacted task metadata in saved order |
 //! | GET | `/api/ddns/tasks/{key}/saved` | — | redacted task metadata from the managed configuration file |
 //! | GET | `/api/ddns/tasks/{key}/saved/compare` | — | differences in saved and active task metadata |
 //! | GET | `/api/ddns/tasks/{key}/saved/records` | — | redacted record inventory in saved order |
@@ -75,7 +75,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels};
 use fg_config::ConfigStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -229,10 +229,11 @@ pub(crate) fn mount_admin(
                 )
             },
         )
-        .route(
+        .modeled_route(
             Method::GET,
             "/api/ddns/tasks-saved",
             "List saved DDNS task metadata",
+            RouteModels::default().query::<SavedTasksPage>(),
             move |uri: Uri| async move {
                 let invalid_query =
                     || ApiError::new(StatusCode::BAD_REQUEST, "invalid saved task page");
@@ -242,16 +243,21 @@ pub(crate) fn mount_admin(
                 {
                     return Err(invalid_query());
                 }
-                let Query(SavedTasksPage { offset, limit }) =
+                let Query(SavedTasksPage { offset, limit, q }) =
                     Query::try_from_uri(&uri).map_err(|_| invalid_query())?;
                 let limit = limit.unwrap_or(SAVED_TASK_PAGE_DEFAULT);
-                if !(1..=SAVED_TASK_PAGE_MAX).contains(&limit) {
+                if !(1..=SAVED_TASK_PAGE_MAX).contains(&limit)
+                    || q.chars().count() > SAVED_TASK_SEARCH_MAX_CHARS
+                    || q.chars().any(char::is_control)
+                {
                     return Err(invalid_query());
                 }
                 with_managed_config(
                     saved_tasks_store,
                     saved_tasks_worker,
-                    move |_, _, config| Ok((saved_tasks_page(&config.tasks, offset, limit), false)),
+                    move |_, _, config| {
+                        Ok((saved_tasks_page(&config.tasks, offset, limit, q.trim()), false))
+                    },
                 )
                 .await
             },
@@ -613,15 +619,24 @@ struct ManagedRecordDraft {
     group: String,
 }
 
-const SAVED_TASK_QUERY_MAX_BYTES: usize = 64;
+const SAVED_TASK_SEARCH_MAX_CHARS: usize = 64;
+// Room for a percent-encoded search of 64 four-byte characters and paging.
+const SAVED_TASK_QUERY_MAX_BYTES: usize = 1024;
 const SAVED_TASK_PAGE_DEFAULT: u16 = 50;
 const SAVED_TASK_PAGE_MAX: u16 = 100;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, schemars::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 struct SavedTasksPage {
+    /// Zero-based position in the filtered list.
     offset: u32,
+    /// Maximum items per page. Defaults to 50 when omitted.
+    #[schemars(range(min = 1, max = 100))]
     limit: Option<u16>,
+    /// Match the task key, name, provider or group. Surrounding whitespace is
+    /// ignored, ASCII matching is case-insensitive, and control characters are invalid.
+    #[schemars(length(max = 64))]
+    q: String,
 }
 
 #[derive(serde::Serialize)]
@@ -708,7 +723,7 @@ fn compare_task_metadata(saved: &Task, active: Option<&Task>) -> Result<Value, A
     }))
 }
 
-fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16) -> Value {
+fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16, query: &str) -> Value {
     let mut unique = HashMap::new();
     for task in tasks {
         let key = task.key.trim();
@@ -721,15 +736,30 @@ fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16) -> Value {
     }
 
     let mut total = 0;
+    let mut omitted = 0;
     let mut items = Vec::with_capacity(usize::from(limit).min(tasks.len()));
     for task in tasks {
         if unique.get(task.key.trim()) == Some(&true)
             && let Some(summary) = project_saved_task(task)
         {
+            if !query.is_empty()
+                && ![summary.key, summary.name, summary.provider, summary.group]
+                    .iter()
+                    .any(|field| {
+                        field
+                            .as_bytes()
+                            .windows(query.len())
+                            .any(|window| window.eq_ignore_ascii_case(query.as_bytes()))
+                    })
+            {
+                continue;
+            }
             if total >= offset as usize && items.len() < usize::from(limit) {
                 items.push(summary);
             }
             total += 1;
+        } else {
+            omitted += 1;
         }
     }
     json!({
@@ -737,7 +767,7 @@ fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16) -> Value {
         "offset": offset,
         "limit": limit,
         "total": total,
-        "omitted": tasks.len() - total,
+        "omitted": omitted,
     })
 }
 
@@ -2839,13 +2869,23 @@ mod tests {
                 Task::default(),
             ])
             .collect();
-        let page = saved_tasks_page(&tasks, 1, SAVED_TASK_PAGE_MAX);
+        let page = saved_tasks_page(&tasks, 1, SAVED_TASK_PAGE_MAX, "");
         assert_eq!(page["total"], 104);
         assert_eq!(page["omitted"], 4);
         assert_eq!(page["items"].as_array().map(Vec::len), Some(100));
         assert_eq!(page["items"][0]["key"], "task-2");
         assert_eq!(page["items"][99]["key"], "task-101");
-        assert_eq!(saved_tasks_page(&tasks, u32::MAX, 1)["items"], json!([]));
+        assert_eq!(
+            saved_tasks_page(&tasks, u32::MAX, 1, "")["items"],
+            json!([])
+        );
+
+        let page = saved_tasks_page(&tasks, 1, 2, "TASK-10");
+        assert_eq!(page["total"], 6);
+        assert_eq!(page["omitted"], 4);
+        assert_eq!(page["items"].as_array().map(Vec::len), Some(2));
+        assert_eq!(page["items"][0]["key"], "task-100");
+        assert_eq!(page["items"][1]["key"], "task-101");
     }
 
     #[test]
