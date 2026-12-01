@@ -110,6 +110,33 @@ struct Selection {
     outcome: Option<Result<SavedLocalMount, Error>>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MountRootResponse {
+    entry: MountRootEntry,
+    read_only: bool,
+}
+
+impl MountRootResponse {
+    fn directory_policy(self) -> Result<bool, Error> {
+        self.entry
+            .is_dir
+            .then_some(self.read_only)
+            .ok_or(Error::BadResponse)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MountRootEntry {
+    is_dir: bool,
+}
+
+struct RootCheck {
+    name: String,
+    outcome: Option<Result<bool, Error>>,
+}
+
 fn saved_pending(selection: &Option<Selection>) -> bool {
     selection
         .as_ref()
@@ -158,15 +185,23 @@ impl Mount {
             None
         }
     }
+
+    fn root_stat_path(&self) -> Option<String> {
+        (self.enable && matches!(self.kind, Driver::Local) && valid_mount_key(&self.key))
+            .then(|| format!("api/storage/files/{}/stat", self.key))
+    }
 }
 
-fn saved_local_mount_path(key: &str) -> Option<String> {
-    (!key.is_empty()
+fn valid_mount_key(key: &str) -> bool {
+    !key.is_empty()
         && key.len() <= 64
         && key
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-    .then(|| format!("{MOUNTS_PATH}/{key}/saved"))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn saved_local_mount_path(key: &str) -> Option<String> {
+    valid_mount_key(key).then(|| format!("{MOUNTS_PATH}/{key}/saved"))
 }
 
 impl SavedLocalMountResponse {
@@ -195,17 +230,21 @@ fn notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn MountsView() -> impl IntoView {
+pub fn MountsView(administrator: bool) -> impl IntoView {
     let mounts = Action::new_local(|_: &()| async { api::get::<MountList>(MOUNTS_PATH).await });
     let saved_mounts =
         Action::new_local(|_: &()| async { api::get::<SavedMountList>(SAVED_MOUNTS_PATH).await });
     let selected = RwSignal::new(None::<Selection>);
     let comparison = RwSignal::new(ComparisonLoad::Idle);
+    let root_check = administrator.then(|| RwSignal::new(None::<RootCheck>));
     let pending = Memo::new(move |_| {
         mounts.pending().get()
             || saved_mounts.pending().get()
             || selected.with(saved_pending)
             || comparison.with(|state| matches!(state, ComparisonLoad::Loading))
+            || root_check.is_some_and(|check| {
+                check.with(|check| check.as_ref().is_some_and(|item| item.outcome.is_none()))
+            })
     });
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1_usize);
@@ -223,6 +262,9 @@ pub fn MountsView() -> impl IntoView {
                         if !pending.get_untracked() {
                             selected.set(None);
                             comparison.set(ComparisonLoad::Idle);
+                            if let Some(check) = root_check {
+                                check.set(None);
+                            }
                             mounts.dispatch(());
                         }
                     }>"刷新挂载"</button>
@@ -251,11 +293,12 @@ pub fn MountsView() -> impl IntoView {
                             <p class="list-empty" role="status">"暂无存储挂载。"</p>
                         }.into_any(),
                         Some(Ok(list)) => query.with(|query| {
-                            mount_table(&list.mounts, query, page, selected, comparison, pending)
+                            mount_table(&list.mounts, query, page, selected, comparison, pending, root_check)
                         }),
                     })
                 }}
             </section>
+            {move || root_check.and_then(|check| check.with(|item| item.as_ref().map(root_check_view)))}
             <section class="module-panel configuration-panel" aria-labelledby="saved-mounts-heading"
                 aria-busy=move || if saved_mounts.pending().get() { "true" } else { "false" }>
                 <div class="overview-heading">
@@ -315,6 +358,7 @@ fn mount_table(
     selected: RwSignal<Option<Selection>>,
     comparison: RwSignal<ComparisonLoad>,
     pending: Memo<bool>,
+    root_check: Option<RwSignal<Option<RootCheck>>>,
 ) -> AnyView {
     let matched = filter_sorted(mounts, query, Mount::fields, |_, _| Ordering::Equal);
     if matched.is_empty() {
@@ -332,11 +376,18 @@ fn mount_table(
             let saved = mount.saved_path().map(|path| {
                 saved_mount_button(path, &mount.key, &name, selected, comparison, pending)
             });
+            let root = root_check.map(|check| {
+                let button = mount
+                    .root_stat_path()
+                    .map(|path| root_check_button(path, &name, check, pending));
+                view! { <td>{button}</td> }
+            });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
                     <td>{driver}</td><td>{enabled}</td><td>{policy}</td>
                     <td>{saved}</td>
+                    {root}
                 </tr>
             }
         })
@@ -349,6 +400,7 @@ fn mount_table(
                     <th scope="col">"名称"</th><th scope="col">"挂载类型"</th>
                     <th scope="col">"当前启停"</th><th scope="col">"当前策略"</th>
                     <th scope="col">"已保存设置"</th>
+                    {root_check.is_some().then(|| view! { <th scope="col">"根目录元数据"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -439,6 +491,67 @@ fn mount_pagination(
             <button type="button" class="quiet" disabled={current >= count}
                 on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
         </nav>
+    }
+}
+
+fn root_check_button(
+    path: String,
+    name: &str,
+    check: RwSignal<Option<RootCheck>>,
+    pending: Memo<bool>,
+) -> impl IntoView + use<> {
+    let label = format!("检查根目录 · {name}");
+    let name = name.to_owned();
+    view! {
+        <button type="button" class="quiet" aria-label=label disabled=move || pending.get()
+            on:click=move |_| {
+                if pending.get_untracked() {
+                    return;
+                }
+                check.set(Some(RootCheck { name: name.clone(), outcome: None }));
+                let path = path.clone();
+                spawn_local(async move {
+                    let outcome = api::get::<MountRootResponse>(&path).await
+                        .and_then(MountRootResponse::directory_policy);
+                    let _ = check.try_update(|item| {
+                        if let Some(item) = item {
+                            item.outcome = Some(outcome);
+                        }
+                    });
+                });
+            }>"检查根目录"</button>
+    }
+}
+
+fn root_check_view(check: &RootCheck) -> impl IntoView + use<> {
+    let title = format!("根目录检查 · {}", check.name);
+    let details = match check.outcome.as_ref() {
+        None => view! {
+            <p class="configuration-message" role="status">"正在读取根目录元数据…"</p>
+        }
+        .into_any(),
+        Some(Err(error)) => {
+            let message = match error {
+                Error::Http(403) => "无权读取此挂载的根目录元数据。",
+                Error::Http(404 | 501) => "此挂载的根目录元数据不可用。",
+                _ => notice(error),
+            };
+            view! { <p class="configuration-message" role="status">{message}</p> }.into_any()
+        }
+        Some(Ok(read_only)) => view! {
+            <p class="configuration-message" role="status">"根目录元数据可读取。"</p>
+            <dl class="perf-card-body perf-readings">
+                <div><dt>"配置的挂载策略"</dt><dd>{policy_label(*read_only)}</dd></div>
+            </dl>
+        }
+        .into_any(),
+    };
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="mount-root-check-heading"
+            aria-live="polite">
+            <h2 id="mount-root-check-heading">{title}</h2>
+            {details}
+        </section>
     }
 }
 
@@ -619,9 +732,18 @@ mod tests {
             mount.saved_path().as_deref(),
             Some("api/storage/mounts/Local-12_A/saved")
         );
+        assert_eq!(
+            mount.root_stat_path().as_deref(),
+            Some("api/storage/files/Local-12_A/stat")
+        );
+        mount.enable = false;
+        assert!(mount.root_stat_path().is_none());
+        assert!(mount.saved_path().is_some());
+        mount.enable = true;
         for kind in [Driver::Webdav, Driver::Smb, Driver::Unknown] {
             mount.kind = kind;
             assert!(mount.saved_path().is_none());
+            assert!(mount.root_stat_path().is_none());
         }
         mount.kind = Driver::Local;
         for key in [
@@ -637,9 +759,28 @@ mod tests {
         ] {
             mount.key = key.into();
             assert!(mount.saved_path().is_none(), "{key:?}");
+            assert!(mount.root_stat_path().is_none(), "{key:?}");
         }
         mount.key = "a".repeat(64);
         assert!(mount.saved_path().is_some());
+    }
+
+    #[test]
+    fn mount_root_check_only_interprets_directory_and_mount_policy_flags() {
+        let response: MountRootResponse = serde_json::from_str(
+            r#"{"entry":{"isDir":true,"path":"/private/path","name":"private"},"readOnly":true}"#,
+        )
+        .unwrap();
+        assert!(response.directory_policy().unwrap());
+        let response: MountRootResponse =
+            serde_json::from_str(r#"{"entry":{"isDir":true},"readOnly":false}"#).unwrap();
+        assert!(!response.directory_policy().unwrap());
+        let response: MountRootResponse =
+            serde_json::from_str(r#"{"entry":{"isDir":false},"readOnly":false}"#).unwrap();
+        assert!(matches!(
+            response.directory_policy(),
+            Err(Error::BadResponse)
+        ));
     }
 
     #[test]

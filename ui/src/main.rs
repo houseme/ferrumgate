@@ -551,7 +551,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Docker => view! { <docker_view::DockerView/> }.into_any(),
             Route::FileBrowser => view! { <filebrowser_view::FileBrowserView/> }.into_any(),
             Route::FileServices => view! { <file_services_view::FileServicesView/> }.into_any(),
-            Route::Mounts => view! { <mounts_view::MountsView/> }.into_any(),
+            Route::Mounts => view! { <mounts_view::MountsView administrator/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::Notify => view! { <notify_view::NotifyView/> }.into_any(),
             Route::Wol => view! { <wol_view::WolView/> }.into_any(),

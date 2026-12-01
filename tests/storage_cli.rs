@@ -252,6 +252,18 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     );
 
     let stat = format!("{LOCAL_FILES}/stat");
+    assert_eq!(
+        get(admin, &stat, Some(&reader), None).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, data) = get(admin, &stat, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let root: Value = serde_json::from_slice(&data)?;
+    assert_eq!(root["readOnly"], true);
+    assert_eq!(root["entry"]["isDir"], true);
+    assert_eq!(root["entry"]["name"], "");
+    assert_eq!(root["entry"]["path"], "");
+    assert!(root["entry"].get("mime").is_none());
     let file_stat = format!("{stat}?path=visible.txt");
     for (token, expected) in [
         (None, StatusCode::UNAUTHORIZED),
