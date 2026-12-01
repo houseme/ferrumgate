@@ -43,6 +43,51 @@ struct SavedLocalMount {
     read_only: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ComparisonResponse {
+    active_local: bool,
+    pending_changes: Option<MountChanges>,
+}
+
+impl ComparisonResponse {
+    fn changes(self) -> Result<Option<MountChanges>, Error> {
+        (self.active_local == self.pending_changes.is_some())
+            .then_some(self.pending_changes)
+            .ok_or(Error::BadResponse)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MountChanges {
+    name: bool,
+    group: bool,
+    remark: bool,
+    enable: bool,
+    read_only: bool,
+    path: bool,
+}
+
+impl MountChanges {
+    fn fields(&self) -> [(&'static str, bool); 6] {
+        [
+            ("名称", self.name),
+            ("分组", self.group),
+            ("备注", self.remark),
+            ("启停", self.enable),
+            ("挂载策略", self.read_only),
+            ("配置路径", self.path),
+        ]
+    }
+}
+
+enum ComparisonLoad {
+    Idle,
+    Loading,
+    Complete(Result<Option<MountChanges>, Error>),
+}
+
 struct Selection {
     name: String,
     outcome: Option<Result<SavedLocalMount, Error>>,
@@ -90,15 +135,21 @@ impl Mount {
     }
 
     fn saved_path(&self) -> Option<String> {
-        (matches!(self.kind, Driver::Local)
-            && !self.key.is_empty()
-            && self.key.len() <= 64
-            && self
-                .key
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-        .then(|| format!("{MOUNTS_PATH}/{}/saved", self.key))
+        if matches!(self.kind, Driver::Local) {
+            saved_local_mount_path(&self.key)
+        } else {
+            None
+        }
     }
+}
+
+fn saved_local_mount_path(key: &str) -> Option<String> {
+    (!key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then(|| format!("{MOUNTS_PATH}/{key}/saved"))
 }
 
 impl SavedLocalMountResponse {
@@ -130,6 +181,12 @@ fn notice(error: &Error) -> &'static str {
 pub fn MountsView() -> impl IntoView {
     let mounts = Action::new_local(|_: &()| async { api::get::<MountList>(MOUNTS_PATH).await });
     let selected = RwSignal::new(None::<Selection>);
+    let comparison = RwSignal::new(ComparisonLoad::Idle);
+    let pending = Memo::new(move |_| {
+        mounts.pending().get()
+            || selected.with(saved_pending)
+            || comparison.with(|state| matches!(state, ComparisonLoad::Loading))
+    });
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1_usize);
     mounts.dispatch(());
@@ -139,10 +196,11 @@ pub fn MountsView() -> impl IntoView {
             <div class="overview-heading">
                 <h1 id="mounts-heading">"存储挂载"</h1>
                 <button type="button" class="quiet"
-                    disabled=move || mounts.pending().get() || selected.with(saved_pending)
+                    disabled=move || pending.get()
                     on:click=move |_| {
-                        if !mounts.pending().get_untracked() && !selected.with_untracked(saved_pending) {
+                        if !pending.get_untracked() {
                             selected.set(None);
+                            comparison.set(ComparisonLoad::Idle);
                             mounts.dispatch(());
                         }
                     }>"刷新挂载"</button>
@@ -170,12 +228,14 @@ pub fn MountsView() -> impl IntoView {
                             <p class="list-empty" role="status">"暂无存储挂载。"</p>
                         }.into_any(),
                         Some(Ok(list)) => query.with(|query| {
-                            mount_table(&list.mounts, query, page, selected, mounts.pending())
+                            mount_table(&list.mounts, query, page, selected, comparison, pending)
                         }),
                     })
                 }}
             </section>
-            {move || selected.with(|item| item.as_ref().map(saved_view))}
+            {move || selected.with(|item| {
+                item.as_ref().map(|item| saved_view(item, selected, comparison, pending))
+            })}
         </section>
     }
 }
@@ -185,7 +245,8 @@ fn mount_table(
     query: &str,
     page: RwSignal<usize>,
     selected: RwSignal<Option<Selection>>,
-    inventory_pending: Memo<bool>,
+    comparison: RwSignal<ComparisonLoad>,
+    pending: Memo<bool>,
 ) -> AnyView {
     let matched = filter_sorted(mounts, query, Mount::fields, |_, _| Ordering::Equal);
     if matched.is_empty() {
@@ -207,11 +268,12 @@ fn mount_table(
                 let action_label = format!("读取已保存设置 · {name}");
                 view! {
                     <button type="button" class="quiet" aria-label=action_label
-                        disabled=move || inventory_pending.get() || selected.with(saved_pending)
+                        disabled=move || pending.get()
                         on:click=move |_| {
-                            if inventory_pending.get_untracked() || selected.with_untracked(saved_pending) {
+                            if pending.get_untracked() {
                                 return;
                             }
+                            comparison.set(ComparisonLoad::Idle);
                             selected.set(Some(Selection { name: selected_name.clone(), outcome: None }));
                             let path = path.clone();
                             let key = key.clone();
@@ -259,7 +321,12 @@ fn mount_table(
     .into_any()
 }
 
-fn saved_view(selection: &Selection) -> impl IntoView + use<> {
+fn saved_view(
+    selection: &Selection,
+    selected: RwSignal<Option<Selection>>,
+    comparison: RwSignal<ComparisonLoad>,
+    pending: Memo<bool>,
+) -> impl IntoView + use<> {
     let title = format!("已保存设置 · {}", selection.name);
     let details = match selection.outcome.as_ref() {
         None => view! {
@@ -275,6 +342,7 @@ fn saved_view(selection: &Selection) -> impl IntoView + use<> {
             view! { <p class="list-empty" role="status">{message}</p> }.into_any()
         }
         Some(Ok(mount)) => {
+            let key = mount.key.clone();
             let name = mount.name.clone();
             let group = mount.group.clone();
             let remark = mount.remark.clone();
@@ -289,6 +357,25 @@ fn saved_view(selection: &Selection) -> impl IntoView + use<> {
                     <div><dt>"启停"</dt><dd>{enabled}</dd></div>
                     <div><dt>"挂载策略"</dt><dd>{policy}</dd></div>
                 </dl>
+                <button type="button" class="quiet" disabled=move || pending.get()
+                    on:click=move |_| {
+                        if pending.get_untracked() || !selected.with_untracked(|selection| {
+                            matches!(selection.as_ref().and_then(|item| item.outcome.as_ref()),
+                                Some(Ok(mount)) if mount.key == key)
+                        }) {
+                            return;
+                        }
+                        let Some(path) = saved_local_mount_path(&key) else {
+                            return;
+                        };
+                        comparison.set(ComparisonLoad::Loading);
+                        spawn_local(async move {
+                            let outcome = api::get::<ComparisonResponse>(&format!("{path}/compare")).await
+                                .and_then(ComparisonResponse::changes);
+                            let _ = comparison.try_set(ComparisonLoad::Complete(outcome));
+                        });
+                    }>"对比当前设置"</button>
+                {move || comparison.with(comparison_view)}
             }.into_any()
         }
     };
@@ -298,6 +385,38 @@ fn saved_view(selection: &Selection) -> impl IntoView + use<> {
             <h2 id="saved-mount-heading">{title}</h2>
             {details}
         </section>
+    }
+}
+
+fn comparison_view(state: &ComparisonLoad) -> AnyView {
+    match state {
+        ComparisonLoad::Idle => ().into_any(),
+        ComparisonLoad::Loading => view! {
+            <p class="list-empty" role="status">"正在对比挂载设置…"</p>
+        }
+        .into_any(),
+        ComparisonLoad::Complete(Err(error)) => {
+            let message = match error {
+                Error::Http(404 | 501) => "无法获取此挂载的配置差异。",
+                _ => notice(error),
+            };
+            view! { <p class="list-empty" role="status">{message}</p> }.into_any()
+        }
+        ComparisonLoad::Complete(Ok(None)) => view! {
+            <p class="configuration-message" role="status">"当前运行中没有同标识的本地挂载。"</p>
+        }
+        .into_any(),
+        ComparisonLoad::Complete(Ok(Some(changes))) => {
+            let fields = changes.fields().into_iter().map(|(field, changed)| view! {
+                <div><dt>{field}</dt><dd>{if changed { "已变化" } else { "未变化" }}</dd></div>
+            }).collect_view();
+            view! {
+                <h3 id="saved-mount-comparison-heading">"与当前设置的差异"</h3>
+                <dl aria-labelledby="saved-mount-comparison-heading" class="perf-card-body perf-readings">
+                    {fields}
+                </dl>
+            }.into_any()
+        }
     }
 }
 
@@ -385,5 +504,47 @@ mod tests {
         assert_eq!(saved.remark, "Notes");
         assert!(!saved.enable);
         assert!(saved.read_only);
+    }
+
+    #[test]
+    fn saved_mount_comparison_exposes_only_boolean_field_changes() {
+        let response: ComparisonResponse = serde_json::from_str(
+            r#"{"activeLocal":true,"pendingChanges":{"name":true,"group":false,"remark":true,
+                "enable":false,"readOnly":true,"path":true,"previousPath":"/private/old",
+                "currentPath":"/private/new","password":"fixture"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            response.changes().unwrap().unwrap().fields(),
+            [
+                ("名称", true),
+                ("分组", false),
+                ("备注", true),
+                ("启停", false),
+                ("挂载策略", true),
+                ("配置路径", true),
+            ]
+        );
+        assert!(
+            serde_json::from_str::<ComparisonResponse>(
+                r#"{"activeLocal":true,"pendingChanges":{"name":false,"group":false,"remark":false,
+                "enable":false,"readOnly":false,"path":"/private/new"}}"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn saved_mount_comparison_distinguishes_a_missing_active_baseline() {
+        let without_active = serde_json::from_str::<ComparisonResponse>(
+            r#"{"activeLocal":false,"pendingChanges":null}"#,
+        )
+        .unwrap();
+        assert!(without_active.changes().unwrap().is_none());
+        let invalid = serde_json::from_str::<ComparisonResponse>(
+            r#"{"activeLocal":true,"pendingChanges":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(invalid.changes(), Err(Error::BadResponse)));
     }
 }
