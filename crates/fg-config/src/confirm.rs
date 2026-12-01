@@ -624,12 +624,12 @@ impl ConfigStore {
 
     /// Schedules a previously activated guarded settings save for startup
     /// recovery. The generation must still match at the time of publication.
-    pub fn schedule_active_guarded_rollback(&self, expected_id: &str) -> Result<bool> {
+    pub fn schedule_active_guarded_rollback(&self, expected_version: &str) -> Result<bool> {
         let Some(generation) = self.pending_generation()? else {
             return Ok(false);
         };
         let status: PendingStatus = serde_json::from_slice(&generation.bytes)?;
-        if status.guarded_active_id() != Some(expected_id) {
+        if status.guarded_active_version().as_deref() != Some(expected_version) {
             return Ok(false);
         }
         self.schedule_guarded_rollback(&generation)
@@ -860,6 +860,8 @@ pub struct PendingStatus {
     pub hold: bool,
     #[serde(default = "default_applied")]
     applied: SystemTime,
+    #[serde(default)]
+    boots: u32,
     guarded_settings: Option<IgnoredAny>,
     #[serde(skip)]
     guarded_candidate_matches: bool,
@@ -901,11 +903,34 @@ impl PendingStatus {
         .then_some(self.id.as_str())
     }
 
+    fn guarded_active_version(&self) -> Option<String> {
+        let id = self.guarded_active_id()?;
+        // The save ID survives re-arming. Bind this version to the active
+        // window and boot count, keeping retries after a rollback latch valid.
+        let mut digest = Sha256::new();
+        digest.update(b"ferrumgate-active-rollback-v1\0");
+        digest.update(id.as_bytes());
+        digest.update(self.boots.to_be_bytes());
+        for time in [self.applied, self.deadline] {
+            digest.update(
+                time.duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos()
+                    .to_be_bytes(),
+            );
+        }
+        let mut version = [0; 16];
+        version.copy_from_slice(&digest.finalize()[..16]);
+        Some(format!("{:032x}", u128::from_be_bytes(version)))
+    }
+
     /// The activated candidate can be rolled back while its exact settings
     /// remain current, even after its confirmation deadline has elapsed.
-    pub fn active_rollback_id(&self) -> Option<&str> {
-        self.guarded_active_id()
-            .filter(|_| self.guarded_candidate_matches)
+    pub fn active_rollback_id(&self) -> Option<String> {
+        if !self.guarded_candidate_matches {
+            return None;
+        }
+        self.guarded_active_version()
     }
 
     fn is_standalone_guarded(&self) -> bool {
@@ -1644,6 +1669,50 @@ mod tests {
         assert_eq!(recovery.rolled_back, [SETTINGS]);
         assert_eq!(recovery.reason, Some(RollbackReason::Manual));
         assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn active_rollback_version_changes_on_recovery_and_keeps_same_boot_retries() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let original = b"{\"disabledModules\":[]}\n";
+        let candidate = b"{\"disabledModules\":[\"ddns\"]}\n";
+        store.write_raw(SETTINGS, original)?;
+        store.save_settings_wait_restart(Some(original), candidate, DEFAULT_TIMEOUT)?;
+        let staged = read_state(store.dir()).context("staged guarded settings")?;
+        let first = recover(store.dir(), staged.created)?
+            .resume
+            .context("activated guarded settings")?;
+        let first_version = store
+            .confirmation_status()?
+            .and_then(|status| status.active_rollback_id())
+            .context("first active rollback version")?;
+
+        let second = recover(store.dir(), first.applied + Duration::from_secs(1))?
+            .resume
+            .context("re-armed guarded settings")?;
+        assert_eq!(first.id, second.id);
+        assert_eq!(first.applied, second.applied);
+        assert_eq!(first.deadline, second.deadline);
+        let current_version = store
+            .confirmation_status()?
+            .and_then(|status| status.active_rollback_id())
+            .context("current active rollback version")?;
+        assert_ne!(first_version, current_version);
+        assert!(valid_guarded_id(&current_version));
+
+        let before = fs::read(store.dir().join(STATE_FILE))?;
+        assert!(!store.schedule_active_guarded_rollback(&first_version)?);
+        assert_eq!(fs::read(store.dir().join(STATE_FILE))?, before);
+        assert!(store.schedule_active_guarded_rollback(&current_version)?);
+        let latched = fs::read(store.dir().join(STATE_FILE))?;
+        assert!(store.schedule_active_guarded_rollback(&current_version)?);
+        assert_eq!(fs::read(store.dir().join(STATE_FILE))?, latched);
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(candidate.as_slice())
+        );
         Ok(())
     }
 

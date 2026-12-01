@@ -857,14 +857,23 @@ async fn guarded_settings_restore_after_restart(source: GuardedRollbackSource) -
     if source == GuardedRollbackSource::Admin {
         let (status, active) = request(address, &cookie, "/api/system/confirm", None).await?;
         assert_eq!(status, StatusCode::OK);
-        let version = format!("active-{}", pending.id);
+        let version = active["id"].as_str().context("active rollback version")?;
+        let revision = version
+            .strip_prefix("active-")
+            .context("active rollback prefix")?;
+        assert!(fg_config::confirm::valid_guarded_id(revision));
+        assert_ne!(revision, pending.id);
         let origin = format!("http://{address}");
         assert_eq!(active["status"], "applying");
-        assert_eq!(active["id"], version);
         assert_eq!(active["confirmationOrigin"], origin);
         assert_eq!(active["rollbackOrigin"], origin);
         let rollback = "/api/system/confirm/rollback";
-        for stale in [pending.id.as_str(), "active-0000000000000000"] {
+        let old_version = format!("active-{}", pending.id);
+        for stale in [
+            pending.id.as_str(),
+            old_version.as_str(),
+            "active-0000000000000000",
+        ] {
             assert_eq!(
                 request(address, &cookie, rollback, Some(stale)).await?.0,
                 StatusCode::CONFLICT
@@ -875,7 +884,7 @@ async fn guarded_settings_restore_after_restart(source: GuardedRollbackSource) -
             );
         }
         assert_eq!(
-            request(address, &cookie, rollback, Some(&version)).await?,
+            request(address, &cookie, rollback, Some(version)).await?,
             (StatusCode::OK, json!({"result":"restartScheduled"}))
         );
     }
