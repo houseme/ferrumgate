@@ -728,6 +728,29 @@ fn mount_api_docs_modules(
     } else {
         router
     };
+    #[cfg(feature = "mod-filebrowser")]
+    let router = if modules.iter().any(|id| id == fg_filebrowser::CONFIG_NAME) {
+        store.save(
+            fg_filebrowser::CONFIG_NAME,
+            &fg_filebrowser::FileConfig::default(),
+        )?;
+        fg_filebrowser::Module::configured(store.clone())?
+            .context("prepare File Browser documentation fixture")?
+            .mount_admin(router)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-notify")]
+    let router = if modules.iter().any(|id| id == fg_notify::CONFIG_NAME) {
+        fg_notify::Module::new(
+            store.clone(),
+            EventBus::default(),
+            fg_notify::Deps::default(),
+        )?
+        .mount_admin(router)
+    } else {
+        router
+    };
     Ok(router)
 }
 

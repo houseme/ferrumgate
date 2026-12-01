@@ -74,7 +74,7 @@ enum Command {
     ApiDocs {
         directory: PathBuf,
         /// Include an optional module using a local fixture. This flag can be repeated.
-        #[arg(long = "module", value_parser = ["cloudflared", "cron", "ddns", "docker", "easytier", "frp", "netbird", "nettools", "perf", "storage", "tailscale", "wol"])]
+        #[arg(long = "module", value_parser = ["cloudflared", "cron", "ddns", "docker", "easytier", "filebrowser", "frp", "netbird", "nettools", "notify", "perf", "storage", "tailscale", "wol"])]
         modules: Vec<String>,
     },
     /// Validate and compile the configuration without opening listeners.
