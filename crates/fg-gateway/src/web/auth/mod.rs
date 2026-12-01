@@ -36,7 +36,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fg_core::events::EventBus;
+use fg_core::events::{Event, EventBus, Kind};
 
 use crate::web::auth::login_page::LoginPage;
 use reserve::{Reserve, Slot};
@@ -66,9 +66,7 @@ impl Authenticator {
         Self::with_events(secret, shared, EventBus::default())
     }
 
-    /// Builds an authenticator that publishes on the given event bus
-    /// (auto-ban events are WP-26's concern; the bus rides along here so
-    /// one authenticator owns all the auth state).
+    /// Builds an authenticator that publishes password failures on the given bus.
     pub fn with_events(secret: &[u8], shared: Vec<AuthUser>, events: EventBus) -> Self {
         Self {
             secret: secret.to_vec(),
@@ -121,6 +119,20 @@ impl Authenticator {
     ) -> BasicOutcome {
         let shared = if shared_users { &self.shared[..] } else { &[] };
         basic::verify(site_users, shared, &self.reserve, source, user, pass)
+    }
+
+    /// Retains the local lockout accounting and publishes only submitted
+    /// credentials rejected by the site's own password verification.
+    pub(crate) fn record_password_failure(&self, source: IpAddr, submitted_credentials: bool) {
+        self.reserve
+            .record_failure(source, std::time::Instant::now());
+        if submitted_credentials {
+            self.events.publish_with(|| {
+                let mut event = Event::new(Kind::WebAuthFailed, "webservice");
+                event.fields.push(("ip", source.to_canonical().to_string()));
+                event
+            });
+        }
     }
 
     /// Verifies a TOTP code against a shared user's secret.
@@ -387,8 +399,10 @@ impl Authenticator {
                 )
             }
             LoginHit::Miss => {
-                self.reserve
-                    .record_failure(cx.source, std::time::Instant::now());
+                self.record_password_failure(
+                    cx.source,
+                    !form.username.is_empty() && !form.password.is_empty(),
+                );
                 login_page::page_reply(
                     page,
                     Some("用户名或密码错误"),

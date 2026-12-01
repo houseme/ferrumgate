@@ -368,7 +368,7 @@ pub async fn serve(
         let (ready, waiting) = oneshot::channel();
         let (request_shutdown, shutdown) = oneshot::channel();
         let gateway_events = events.clone();
-        let (portforward_bans, web_bans) = modules.guard_bans();
+        let gateway_guard = modules.gateway_guard_options();
         let gateway = async move {
             fg_gateway::serve_managed(
                 (!demo).then_some(config),
@@ -376,8 +376,7 @@ pub async fn serve(
                 ready,
                 gateway_events,
                 shutdown,
-                portforward_bans,
-                web_bans,
+                gateway_guard,
             )
             .await
         };

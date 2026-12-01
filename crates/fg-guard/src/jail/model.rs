@@ -54,8 +54,9 @@ impl Source {
 /// carry the offending source IP (`fields["ip"]` or `args["ip"]` /
 /// `args["addr"]`). WP-52 §3.3: UDP knock rejections are counted and
 /// logged by WP-54 but never published, so they cannot serve here.
-pub const EVENT_TARGETS: [&str; 4] = [
+pub const EVENT_TARGETS: [&str; 5] = [
     "auth.failed",
+    "web.auth.failed",
     "waf.blocked",
     "knock.failed",
     "fileauth.failed",

@@ -1211,8 +1211,7 @@ impl Proxy {
                     authenticator.check_basic(&site_users, shared_users, source, &user, &pass);
                 if matches!(outcome, BasicOutcome::Denied) {
                     authenticator
-                        .reserve()
-                        .record_failure(source, Instant::now());
+                        .record_password_failure(source, !user.is_empty() && !pass.is_empty());
                 }
                 (user, outcome)
             })

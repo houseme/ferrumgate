@@ -24,7 +24,7 @@ async fn next<T>(receiver: &mut mpsc::UnboundedReceiver<T>) -> T {
 
 #[test]
 fn event_catalog_keys_and_defaults_match_the_pinned_types() {
-    assert_eq!(KINDS.len(), 32);
+    assert_eq!(KINDS.len(), 33);
     let mut unique = HashSet::new();
     for info in KINDS {
         assert!(unique.insert(info.name));
@@ -33,6 +33,8 @@ fn event_catalog_keys_and_defaults_match_the_pinned_types() {
         assert_eq!(info.description_key, format!("events.{}.desc", info.name));
     }
     assert_eq!(Kind::DdnsFailed.info().default_level, Level::Error);
+    assert_eq!(Kind::WebAuthFailed.info().name, "web.auth.failed");
+    assert_eq!(Kind::WebAuthFailed.info().default_level, Level::Warn);
     assert!(Level::Error > Level::Warn && Level::Warn > Level::Info);
     assert_eq!(Level::from("warn"), Level::Warn);
     assert_eq!(Level::from("unrecognized"), Level::Info);

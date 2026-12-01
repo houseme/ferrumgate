@@ -100,6 +100,7 @@ kinds! {
     SystemSecurity => "system.security", Error;
     ProgramUpdate => "program.update", Info;
     NotifyTest => "notify.test", Info;
+    WebAuthFailed => "web.auth.failed", Warn;
 }
 
 /// Data sent to all subscribers. Event parameters must never contain credentials.

@@ -1,5 +1,5 @@
-//! The bounded directory-mode guard runtime. Only administrator auth-failure
-//! events feed the passive ban table.
+//! The bounded directory-mode guard runtime. Administrator and opted-in
+//! Web password failures feed the shared ban table.
 
 use std::{
     future,
@@ -52,8 +52,9 @@ impl ManagedGuard {
         );
         ensure!(
             raw.jails.iter().all(|rule| !rule.enable
-                || (rule.source == JailSource::Event && rule.target.trim() == "auth.failed")),
-            "managed guard supports only auth.failed event jails"
+                || (rule.source == JailSource::Event
+                    && matches!(rule.target.trim(), "auth.failed" | "web.auth.failed"))),
+            "managed guard supports only auth.failed and web.auth.failed event jails"
         );
         let config = validate::normalize(raw);
         if let Some(problem) = validate::validate(&config).first() {
@@ -80,12 +81,19 @@ impl ManagedGuard {
     pub fn engine(&self) -> Arc<JailEngine> {
         Arc::clone(&self.engine)
     }
+
+    pub fn observes_web_auth_failures(&self) -> bool {
+        self.config.jails.iter().any(|rule| {
+            rule.enable && rule.source == JailSource::Event && rule.target == "web.auth.failed"
+        })
+    }
 }
 
 fn observe(engine: &JailEngine, event: &Event) {
-    if event.kind == Kind::AuthFailed
-        && event.module == "auth"
-        && let Some(peer) = event_ip(event)
+    if matches!(
+        (event.kind, event.module),
+        (Kind::AuthFailed, "auth") | (Kind::WebAuthFailed, "webservice")
+    ) && let Some(peer) = event_ip(event)
     {
         engine.on_event(event.kind.info().name, peer, event.time);
     }
@@ -181,6 +189,38 @@ mod tests {
         observe(&engine, &event);
         assert!(engine.service().is_banned(address.parse()?));
         assert!(!store.data_dir("guard")?.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn web_password_events_only_feed_the_site_password_jail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        store.save(
+            FILE_NAME,
+            &serde_json::json!({
+                "settings": {"enable": true},
+                "jails": [{
+                    "key": "cafecafe1234", "name": "Web passwords", "enable": true,
+                    "source": "event", "target": "web.auth.failed", "maxRetry": 1
+                }],
+            }),
+        )?;
+        let guard =
+            ManagedGuard::configured(&store, EventBus::default())?.context("guard config")?;
+        assert!(guard.observes_web_auth_failures());
+        let engine = guard.engine();
+        let source: std::net::IpAddr = "203.0.113.42".parse()?;
+        for (kind, module) in [(Kind::AuthFailed, "auth"), (Kind::WebAuthFailed, "auth")] {
+            let mut event = Event::new(kind, module);
+            event.fields.push(("ip", source.to_string()));
+            observe(&engine, &event);
+            assert!(!engine.service().is_banned(source));
+        }
+        let mut event = Event::new(Kind::WebAuthFailed, "webservice");
+        event.fields.push(("ip", source.to_string()));
+        observe(&engine, &event);
+        assert!(engine.service().is_banned(source));
         Ok(())
     }
 

@@ -30,8 +30,9 @@ mod websocket;
 use std::path::Path;
 
 pub use server::{
-    DirectoryCertificates, ManagementReady, REGISTRY, WebObservations, serve, serve_managed,
-    serve_management_only, serve_with_management, serve_with_management_events, serve_with_ready,
+    DirectoryCertificates, GuardOptions, ManagementReady, REGISTRY, WebObservations, serve,
+    serve_managed, serve_management_only, serve_with_management, serve_with_management_events,
+    serve_with_ready,
 };
 
 /// Load and validate the gateway configuration and referenced TLS material.

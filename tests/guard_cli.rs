@@ -14,7 +14,8 @@ use fg_auth::{
     token::{TokenInput, TokenManager},
 };
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use fg_core::events::{EventBus, Kind};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -22,6 +23,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     process::{Child, Command},
+    sync::{mpsc, oneshot},
     time::timeout,
 };
 
@@ -73,7 +75,9 @@ fn safe_startup_error(line: &str) -> String {
         | "parse guard.json"
         | "compile guard jails"
         | "managed guard requires firewall, decoy ports and scan detection disabled"
-        | "managed guard supports only auth.failed event jails" => line.to_owned(),
+        | "managed guard supports only auth.failed and web.auth.failed event jails" => {
+            line.to_owned()
+        }
         _ => "[details withheld]".to_owned(),
     }
 }
@@ -461,5 +465,178 @@ async fn opted_in_guard_checks_web_tcp_peer_and_preserves_management() -> Result
         .await??;
     }
     child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_site_password_rejections_emit_only_the_socket_peer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    let frontend = TcpListener::bind("127.0.0.1:0").await?;
+    let address = frontend.local_addr()?;
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let target = format!("http://{}", backend.local_addr()?);
+    store.save(
+        "webservice",
+        &json!({
+            "settings": {"enable": true},
+            "listeners": [{
+                "key": "web", "enable": true, "listenIp": "127.0.0.1", "port": address.port(),
+                "sites": [{
+                    "key": "site", "domains": ["passwords.test"], "siteType": "proxy",
+                    "targets": [target], "basicAuth": true, "webAuth": true,
+                    "users": [format!("site:{}", bcrypt::hash("valid-fixture", 4)?)]
+                }]
+            }]
+        }),
+    )?;
+    store.save(
+        "guard",
+        &json!({
+            "settings": {"enable": true},
+            "jails": [{
+                "key": "web-passwords", "name": "Web password failures", "enable": true,
+                "source": "event", "target": "web.auth.failed", "maxRetry": 1
+            }]
+        }),
+    )?;
+    let events = EventBus::default();
+    let guard =
+        fg_guard::ManagedGuard::configured(&store, events.clone())?.context("guard config")?;
+    let (capture, mut failures) = mpsc::channel(8);
+    let _subscription = events.subscribe(move |event| {
+        let capture = capture.clone();
+        async move {
+            if event.kind == Kind::WebAuthFailed {
+                capture.send(event).await.expect("failure capture");
+            }
+        }
+    })?;
+
+    let (ready, waiting) = oneshot::channel();
+    let (stop, shutdown) = oneshot::channel();
+    drop(frontend);
+    let server = tokio::spawn(fg_gateway::serve_managed(
+        Some(dir.path().to_owned()),
+        &[],
+        ready,
+        events,
+        shutdown,
+        fg_gateway::GuardOptions {
+            observe_web_auth_failures: guard.observes_web_auth_failures(),
+            ..Default::default()
+        },
+    ));
+    timeout(DEADLINE, waiting).await??;
+    let request = |request: hyper::http::request::Builder, body: &'static str| async move {
+        timeout(DEADLINE, async move {
+            let stream = TcpStream::connect(address).await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            let response = sender
+                .send_request(
+                    request
+                        .header(header::HOST, "passwords.test")
+                        .header(header::CONNECTION, "close")
+                        .body(Full::new(Bytes::from_static(body.as_bytes())))?,
+                )
+                .await?;
+            let status = response.status();
+            response.into_body().collect().await?;
+            Ok::<_, anyhow::Error>(status)
+        })
+        .await?
+    };
+
+    assert_eq!(
+        request(Request::get("/"), "").await?,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(
+            Request::get("/").header(header::AUTHORIZATION, "Basic ignored"),
+            ""
+        )
+        .await?,
+        StatusCode::UNAUTHORIZED
+    );
+    let body = "username=site&password=rejected-fixture";
+    request(
+        Request::post("/__gately_auth").header(header::ORIGIN, "http://another.test"),
+        body,
+    )
+    .await?;
+    request(
+        Request::post("/__gately_auth").header(header::ORIGIN, "http://passwords.test"),
+        "",
+    )
+    .await?;
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = backend.accept().await?;
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(
+                TokioIo::new(stream),
+                hyper::service::service_fn(|_| async {
+                    let mut response = hyper::Response::new(Empty::<Bytes>::new());
+                    *response.status_mut() = StatusCode::UNAUTHORIZED;
+                    Ok::<_, std::convert::Infallible>(response)
+                }),
+            )
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let valid = format!(
+        "Basic {}",
+        data_encoding::BASE64.encode(b"site:valid-fixture")
+    );
+    assert_eq!(
+        request(Request::get("/").header(header::AUTHORIZATION, valid), "").await?,
+        StatusCode::UNAUTHORIZED
+    );
+    timeout(DEADLINE, upstream).await???;
+    assert!(
+        timeout(Duration::from_millis(100), failures.recv())
+            .await
+            .is_err()
+    );
+
+    let basic = format!(
+        "Basic {}",
+        data_encoding::BASE64.encode(b"site:rejected-fixture")
+    );
+    assert_eq!(
+        request(
+            Request::get("/")
+                .header(header::AUTHORIZATION, basic)
+                .header("x-forwarded-for", "192.0.2.42"),
+            ""
+        )
+        .await?,
+        StatusCode::UNAUTHORIZED
+    );
+    request(
+        Request::post("/__gately_auth")
+            .header(header::ORIGIN, "http://passwords.test")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded"),
+        body,
+    )
+    .await?;
+    for _ in 0..2 {
+        let event = timeout(DEADLINE, failures.recv())
+            .await?
+            .context("web password event")?;
+        assert_eq!(event.module, "webservice");
+        assert_eq!(event.fields, [("ip", "127.0.0.1".to_owned())]);
+        assert!(event.args.is_empty());
+    }
+    assert!(
+        timeout(Duration::from_millis(100), failures.recv())
+            .await
+            .is_err()
+    );
+    stop.send(()).expect("stop Web fixture");
+    timeout(DEADLINE, server).await???;
     Ok(())
 }

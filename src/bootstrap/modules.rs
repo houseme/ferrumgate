@@ -290,22 +290,18 @@ impl ManagementModules {
         })
     }
 
-    pub(super) fn guard_bans(
-        &self,
-    ) -> (
-        Option<Arc<fg_net::banlist::BanTable>>,
-        Option<Arc<fg_net::banlist::BanTable>>,
-    ) {
+    pub(super) fn gateway_guard_options(&self) -> fg_gateway::GuardOptions {
         #[cfg(feature = "mod-guard")]
         if let Some(guard) = &self.guard {
             let config = guard.config();
             let table = || guard.engine().service().table();
-            return (
-                config.settings.enforce_port_forward_bans.then(table),
-                config.settings.enforce_web_bans.then(table),
-            );
+            return fg_gateway::GuardOptions {
+                portforward_bans: config.settings.enforce_port_forward_bans.then(table),
+                web_bans: config.settings.enforce_web_bans.then(table),
+                observe_web_auth_failures: guard.observes_web_auth_failures(),
+            };
         }
-        (None, None)
+        fg_gateway::GuardOptions::default()
     }
 
     #[cfg(feature = "mod-perf")]

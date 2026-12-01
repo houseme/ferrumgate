@@ -63,7 +63,15 @@ impl Generation {
 
 /// Run the configured data plane until a process shutdown signal arrives.
 pub async fn serve(path: PathBuf) -> Result<()> {
-    serve_gateway(path, &[], None, None, None, None, None).await
+    serve_gateway(path, &[], None, None, None, GuardOptions::default()).await
+}
+
+/// Optional Guard integration for managed directory-mode data-plane listeners.
+#[derive(Default)]
+pub struct GuardOptions {
+    pub portforward_bans: Option<Arc<BanTable>>,
+    pub web_bans: Option<Arc<BanTable>>,
+    pub observe_web_auth_failures: bool,
 }
 
 pub struct ManagementReady {
@@ -174,7 +182,15 @@ pub async fn serve_with_management(
     disabled: &[String],
     ready: oneshot::Sender<ManagementReady>,
 ) -> Result<()> {
-    serve_gateway(path, disabled, Some(ready), None, None, None, None).await
+    serve_gateway(
+        path,
+        disabled,
+        Some(ready),
+        None,
+        None,
+        GuardOptions::default(),
+    )
+    .await
 }
 
 /// Runs the data plane using the management process's event bus.
@@ -184,7 +200,15 @@ pub async fn serve_with_management_events(
     ready: oneshot::Sender<ManagementReady>,
     events: EventBus,
 ) -> Result<()> {
-    serve_gateway(path, disabled, Some(ready), Some(events), None, None, None).await
+    serve_gateway(
+        path,
+        disabled,
+        Some(ready),
+        Some(events),
+        None,
+        GuardOptions::default(),
+    )
+    .await
 }
 
 /// Coordinates management readiness and shutdown without loading a data plane.
@@ -200,8 +224,7 @@ pub async fn serve_managed(
     ready: oneshot::Sender<ManagementReady>,
     events: EventBus,
     shutdown: oneshot::Receiver<()>,
-    portforward_bans: Option<Arc<BanTable>>,
-    web_bans: Option<Arc<BanTable>>,
+    guard: GuardOptions,
 ) -> Result<()> {
     match path {
         Some(path) => {
@@ -211,8 +234,7 @@ pub async fn serve_managed(
                 Some(ready),
                 Some(events),
                 Some(shutdown),
-                portforward_bans,
-                web_bans,
+                guard,
             )
             .await
         }
@@ -291,15 +313,18 @@ async fn serve_gateway(
     ready: Option<oneshot::Sender<ManagementReady>>,
     events: Option<EventBus>,
     shutdown: Option<oneshot::Receiver<()>>,
-    portforward_bans: Option<Arc<BanTable>>,
-    web_bans: Option<Arc<BanTable>>,
+    guard: GuardOptions,
 ) -> Result<()> {
     let managed = Arc::new(Managed::default());
+    let web_auth_events = events
+        .as_ref()
+        .filter(|_| guard.observe_web_auth_failures)
+        .cloned();
     // WP-39: the path is either the legacy TOML file or the new
     // configuration directory (ferrumgate.json + webservice.json + …).
     let directory_config = path.is_dir();
     let config = if directory_config {
-        crate::dir_config::load(&path, managed.clone(), None).await?
+        crate::dir_config::load(&path, managed.clone(), None, web_auth_events.as_ref()).await?
     } else {
         config::load(&path, managed.clone()).await?
     };
@@ -341,14 +366,16 @@ async fn serve_gateway(
     #[cfg(unix)]
     let disabled_modules = config.disabled_modules.clone();
 
-    let web_bans = web_bans.filter(|_| directory_config && http_addr.is_some());
+    let web_bans = guard
+        .web_bans
+        .filter(|_| directory_config && http_addr.is_some());
     let web_bans_active = web_bans.is_some();
     let state = Arc::new(ArcSwap::from_pointee(Generation::new(
         config,
         web_bans.clone(),
     )));
     let (publications, generations) = watch::channel(state.load_full());
-    let portforward_bans = portforward_bans.filter(|_| directory_config);
+    let portforward_bans = guard.portforward_bans.filter(|_| directory_config);
     let portforward_bans_active = portforward_bans.is_some()
         && enabled.contains(L4::ID)
         && (!tcp_rules.is_empty() || !udp_rules.is_empty());
@@ -447,7 +474,13 @@ async fn serve_gateway(
                 let previous = state.load_full();
                 let previous_routes = previous.proxy.routes();
                 let next = if path.is_dir() {
-                    crate::dir_config::load(&path, managed.clone(), Some(previous_routes)).await?
+                    crate::dir_config::load(
+                        &path,
+                        managed.clone(),
+                        Some(previous_routes),
+                        web_auth_events.as_ref(),
+                    )
+                    .await?
                 } else {
                     config::load(&path, managed.clone()).await?
                 };

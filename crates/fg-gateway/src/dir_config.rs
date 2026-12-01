@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::{io::ErrorKind, path::Path};
 
 use anyhow::{Context, Result, ensure};
+use fg_core::events::EventBus;
 use serde::Deserialize;
 use tokio::{fs, io::AsyncReadExt};
 
@@ -54,18 +55,20 @@ pub(crate) async fn load(
     dir: &Path,
     _managed: Arc<Managed>,
     previous_routes: Option<&crate::config::Routes>,
+    web_auth_events: Option<&EventBus>,
 ) -> Result<Config> {
-    load_inner(dir, previous_routes, false).await
+    load_inner(dir, previous_routes, false, web_auth_events).await
 }
 
 pub(crate) async fn check(dir: &Path) -> Result<Config> {
-    load_inner(dir, None, true).await
+    load_inner(dir, None, true, None).await
 }
 
 async fn load_inner(
     dir: &Path,
     previous_routes: Option<&crate::config::Routes>,
     checking: bool,
+    web_auth_events: Option<&EventBus>,
 ) -> Result<Config> {
     ensure!(dir.is_dir(), "配置目录 {} 不存在或不是目录", dir.display());
     // A standalone data-plane process or fgate check does not open a
@@ -169,7 +172,11 @@ async fn load_inner(
                 groups: user.groups.clone(),
             })
             .collect();
-        Some(Arc::new(Authenticator::new(secret, users)))
+        let authenticator = match web_auth_events {
+            Some(events) => Authenticator::with_events(secret, users, events.clone()),
+            None => Authenticator::new(secret, users),
+        };
+        Some(Arc::new(authenticator))
     } else {
         None
     };
