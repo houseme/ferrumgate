@@ -100,26 +100,36 @@ async fn port_probe_bad_ports_spec_fails() {
     assert!(matches!(view.status, JobStatus::Failed(_)));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn port_probe_connect_timeout_reports_closed() {
-    // An address in TEST-NET-1 does not answer; the probe must not hang.
+#[tokio::test]
+async fn port_probe_denied_address_does_not_connect() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let address = listener.local_addr().expect("loopback address");
     let registry = std::sync::Arc::new(fg_nettools::JobRegistry::new(fg_nettools::Caps::default()));
     let params = PortProbeParams {
-        target: "203.0.113.1".into(),
-        ports: "80".into(),
+        target: address.ip().to_string(),
+        ports: address.port().to_string(),
         concurrency: Some(4),
         timeout: Some(0.3),
     };
     let id = registry
-        .spawn("portprobe", "timeout", move |handle| {
-            port_probe::run(&params, handle, &[])
+        .spawn("portprobe", "denied", move |handle| {
+            port_probe::run(
+                &params,
+                handle,
+                &[fg_nettools::validate::DenyEntry::Ip(address.ip())],
+            )
         })
         .expect("spawn");
     let view = wait_finished(&registry, &id).await;
     assert_eq!(
         view.status,
-        JobStatus::Done,
-        "closed ports are not failures"
+        JobStatus::Failed(format!("目标在拒绝列表中（{}）", address.ip()))
     );
-    let _ = Duration::from_millis(300);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
 }

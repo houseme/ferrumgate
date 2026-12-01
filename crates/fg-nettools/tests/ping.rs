@@ -88,31 +88,24 @@ async fn ping_run_reports_summary_lines() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn ping_target_without_listener_reports_failure() {
-    // A documentation-range address that will not answer.
-    if let Some(reason) = icmp_available().await {
-        eprintln!("skip ping_target_without_listener_reports_failure: {reason}");
-        return;
-    }
+#[tokio::test]
+async fn ping_denied_target_fails_before_sending() {
+    let address = IpAddr::from(Ipv4Addr::LOCALHOST);
     let registry = std::sync::Arc::new(fg_nettools::JobRegistry::new(fg_nettools::Caps::default()));
     let params = PingParams {
-        target: "203.0.113.1".into(),
+        target: address.to_string(),
         count: Some(1),
         timeout: Some(0.5),
         interval: None,
     };
     let id = registry
-        .spawn("ping", "dead", move |handle| {
-            ping::run(&params, handle, &[])
+        .spawn("ping", "denied", move |handle| {
+            ping::run(&params, handle, &[validate::DenyEntry::Ip(address)])
         })
         .expect("spawn");
     let view = wait_finished(&registry, &id).await;
-    // The TEST-NET address must not answer inside this sandbox; whatever
-    // comes back, the job either fails with a clear reason or (if the
-    // environment routes it) succeeds — both acceptable, no panic.
-    assert_ne!(view.status, Running);
-    let _ = validate::classify(IpAddr::from(Ipv4Addr::new(203, 0, 113, 1)));
+    assert!(matches!(view.status, Failed(message) if message.contains("目标在拒绝列表中")));
+    assert!(!view.lines.iter().any(|line| line.starts_with("第 1 次")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
