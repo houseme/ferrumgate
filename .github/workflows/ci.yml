@@ -187,7 +187,7 @@ jobs:
           tools=$(mktemp -d "$RUNNER_TEMP/ui-tools.XXXXXX")
           while read -r tool digest url; do
             archive="$tools/$tool.tar.gz"
-            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
               --max-time 60 --retry-max-time 120 -o "$archive" "$url"
             printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
             member=$(tar -tzf "$archive" | awk -F/ -v tool="$tool" \
