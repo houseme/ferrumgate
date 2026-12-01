@@ -147,6 +147,104 @@ async fn rollback_requires_yes_or_a_terminal() -> Result<()> {
 }
 
 #[tokio::test]
+async fn rollback_pending_schedules_startup_recovery_without_changing_the_settings() -> Result<()> {
+    use anyhow::Context as _;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    for superseded in [false, true] {
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let original = b"{ \"disabledModules\": [], \"disableUpdateCheck\": true }\n";
+        let candidate = b"{\"disabledModules\":[\"webservice\"],\"disableUpdateCheck\":true}\n";
+        let newer = b"{\"disableUpdateCheck\":true,\"language\":\"en\"}\n";
+        store.write_raw("ferrumgate", original)?;
+        store
+            .save_settings_wait_restart(
+                Some(original),
+                candidate,
+                fg_config::confirm::DEFAULT_TIMEOUT,
+            )?
+            .context("register guarded candidate")?;
+        let mut pending = fg_config::confirm::read_state(directory.path())
+            .context("pending confirmation before rollback command")?;
+        let request_path = directory.path().join("rollback-request.state");
+        let existing_request = b"unrelated queue fixture";
+        std::fs::write(&request_path, existing_request)?;
+
+        let output = tokio::time::timeout(
+            DEADLINE,
+            rollback_command(directory.path(), &["--pending", "--yes"]).output(),
+        )
+        .await??;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(
+            stdout.contains("已安排在下次启动时回滚待确认变更"),
+            "{stdout}"
+        );
+        assert_eq!(std::fs::read(&request_path)?, existing_request);
+        std::fs::remove_file(&request_path)?;
+        pending.rollback = true;
+        assert_eq!(
+            fg_config::confirm::read_state(directory.path()),
+            Some(pending)
+        );
+        assert_eq!(
+            store.load_raw("ferrumgate")?.as_deref(),
+            Some(candidate.as_slice())
+        );
+
+        if superseded {
+            store.write_raw("ferrumgate", newer)?;
+            let pending_path = directory.path().join("pending-confirm.state");
+            let before = std::fs::read(&pending_path)?;
+            let output = tokio::time::timeout(
+                DEADLINE,
+                rollback_command(directory.path(), &["--pending", "--yes"]).output(),
+            )
+            .await??;
+            assert!(!output.status.success());
+            assert_eq!(std::fs::read(&pending_path)?, before);
+        }
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["run", "-c"])
+            .arg(directory.path())
+            .args(["--admin-listen", "127.0.0.1:0"])
+            .env_remove("FERRUMGATE_APPLY_DIR")
+            .env_remove("FERRUMGATE_AUTO_UPDATE_CHECK")
+            .env_remove("FERRUMGATE_DEMO")
+            .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+            .env("FERRUMGATE_LOG_LEVEL", "info")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stderr = child.stderr.take().context("management output")?;
+        tokio::time::timeout(DEADLINE, async {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Some(line) = lines.next_line().await? {
+                if line.contains("management ready") {
+                    return Ok::<_, anyhow::Error>(());
+                }
+            }
+            anyhow::bail!("management listener did not start")
+        })
+        .await??;
+
+        let expected = if superseded {
+            newer.as_slice()
+        } else {
+            original.as_slice()
+        };
+        assert_eq!(store.load_raw("ferrumgate")?.as_deref(), Some(expected));
+        assert!(!directory.path().join("pending-confirm.state").exists());
+        child.kill().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn rollback_delegates_to_running_instance() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let accounts = directory.path().join("accounts");
