@@ -70,6 +70,16 @@ struct Operation {
     upload_limit: Option<u64>,
 }
 
+impl Operation {
+    fn token_support(&self) -> &'static str {
+        match self.token_allowed {
+            Some(true) => "支持令牌",
+            Some(false) => "不支持令牌",
+            None => "未声明令牌支持",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Parameter {
     name: String,
@@ -187,6 +197,7 @@ struct Catalogue {
     modules: BTreeSet<String>,
     methods: BTreeSet<String>,
     access: BTreeSet<String>,
+    tokens: BTreeSet<String>,
 }
 
 impl Catalogue {
@@ -198,6 +209,7 @@ impl Catalogue {
         let mut modules = BTreeSet::new();
         let mut methods = BTreeSet::new();
         let mut access = BTreeSet::new();
+        let mut tokens = BTreeSet::new();
         for (path, item) in document.paths {
             let Some(module) = path
                 .strip_prefix("/api/")
@@ -228,6 +240,10 @@ impl Catalogue {
                 if !access.contains(required) {
                     access.insert(required.to_owned());
                 }
+                let token = entry.operation.token_support();
+                if !tokens.contains(token) {
+                    tokens.insert(token.to_owned());
+                }
                 entries.push(entry);
             }
         }
@@ -236,10 +252,18 @@ impl Catalogue {
             modules,
             methods,
             access,
+            tokens,
         })
     }
 
-    fn matching(&self, query: &str, module: &str, method: &str, access: &str) -> Vec<usize> {
+    fn matching(
+        &self,
+        query: &str,
+        module: &str,
+        method: &str,
+        access: &str,
+        token: &str,
+    ) -> Vec<usize> {
         let candidates = self
             .entries
             .iter()
@@ -248,6 +272,7 @@ impl Catalogue {
                 (module.is_empty() || row.module == module)
                     && (method.is_empty() || row.method == method)
                     && (access.is_empty() || row.access() == access)
+                    && (token.is_empty() || row.operation.token_support() == token)
             })
             .collect::<Vec<_>>();
         filter_sorted(
@@ -264,7 +289,7 @@ impl Catalogue {
 
 type LoadState = RwSignal<Option<Result<Catalogue, Error>>>;
 
-fn load_document(state: LoadState, filters: [RwSignal<String>; 3]) {
+fn load_document(state: LoadState, filters: [RwSignal<String>; 4]) {
     state.set(None);
     spawn_local(async move {
         let result = api::get(DOCUMENT_PATH)
@@ -276,6 +301,7 @@ fn load_document(state: LoadState, filters: [RwSignal<String>; 3]) {
                     &catalogue.modules,
                     &catalogue.methods,
                     &catalogue.access,
+                    &catalogue.tokens,
                 ]) {
                     if selected
                         .try_with_untracked(|value| !value.is_empty() && !options.contains(value))
@@ -306,15 +332,17 @@ pub fn OpenApiView() -> impl IntoView {
     let module = RwSignal::new(String::new());
     let method = RwSignal::new(String::new());
     let access = RwSignal::new(String::new());
-    let filters = [module, method, access];
+    let token = RwSignal::new(String::new());
+    let filters = [module, method, access, token];
     let requested = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
         let module = module.get();
         let method = method.get();
         let access = access.get();
+        let token = token.get();
         let query = query.get();
         state.with(|value| match value {
-            Some(Ok(catalogue)) => catalogue.matching(&query, &module, &method, &access),
+            Some(Ok(catalogue)) => catalogue.matching(&query, &module, &method, &access, &token),
             _ => Vec::new(),
         })
     });
@@ -343,6 +371,7 @@ pub fn OpenApiView() -> impl IntoView {
                     {catalogue_filter("openapi-module", "模块", "全部模块", state, module, requested, |catalogue| &catalogue.modules)}
                     {catalogue_filter("openapi-method", "方法", "全部方法", state, method, requested, |catalogue| &catalogue.methods)}
                     {catalogue_filter("openapi-access", "权限要求", "全部权限要求", state, access, requested, |catalogue| &catalogue.access)}
+                    {catalogue_filter("openapi-token", "令牌支持", "全部操作", state, token, requested, |catalogue| &catalogue.tokens)}
                     {move || state.with(|value| matches!(value, Some(Ok(_)))).then(|| view! {
                         <a href=DOCUMENT_PATH download="openapi.json">"下载 OpenAPI 规范"</a>
                     })}
@@ -616,38 +645,52 @@ mod tests {
                         "parameters":[{"name":"key","in":"path","required":true,"schema":{"type":"string"}}],
                         "requestBody":{"required":true,"content":{"application/json":{"schema":{
                             "type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}}}},
+                    "/api/z-legacy":{"get":{"summary":"Legacy schema","tags":["legacy"]}},
                     "/foreign":{"get":{"summary":"Ignored"}}
                 }
             }"#,
         )
         .unwrap();
         let catalogue = Catalogue::from_document(document).unwrap();
-        assert_eq!(catalogue.entries.len(), 4);
+        assert_eq!(catalogue.entries.len(), 5);
         assert_eq!(
             catalogue.modules.iter().collect::<Vec<_>>(),
-            ["example", "system"]
+            ["example", "legacy", "system"]
         );
         assert_eq!(catalogue.methods.iter().collect::<Vec<_>>(), ["GET", "PUT"]);
-        assert_eq!(catalogue.access.len(), 4);
+        assert_eq!(catalogue.access.len(), 5);
         assert!(catalogue.access.contains("仅限会话"));
         assert!(catalogue.access.contains("example:write"));
-        assert_eq!(catalogue.matching("EXPORT", "", "", ""), vec![3]);
-        assert_eq!(catalogue.matching("/API/", "example", "", ""), vec![0, 1]);
-        assert_eq!(catalogue.matching("/API/", "example", "GET", ""), vec![0]);
+        let matching =
+            |query, module, method, access| catalogue.matching(query, module, method, access, "");
+        assert_eq!(matching("EXPORT", "", "", ""), vec![3]);
+        assert_eq!(matching("/API/", "example", "", ""), vec![0, 1]);
+        assert_eq!(matching("/API/", "example", "GET", ""), vec![0]);
         assert_eq!(
-            catalogue.matching("fixture", "example", "PUT", "example:write"),
+            matching("fixture", "example", "PUT", "example:write"),
             vec![1]
         );
-        assert_eq!(catalogue.matching("", "", "GET", "仅限会话"), vec![3]);
-        assert_eq!(catalogue.matching("", "", "GET", "模块凭证"), vec![0]);
+        assert_eq!(matching("", "", "GET", "仅限会话"), vec![3]);
+        assert_eq!(matching("", "", "GET", "模块凭证"), vec![0]);
+        assert!(matching("", "", "GET", "example:write").is_empty());
+        assert!(matching("", "", "PUT", "example").is_empty());
+        assert!(matching("", "", "GE", "").is_empty());
+        assert!(matching("ignored", "", "", "").is_empty());
+        assert_eq!(catalogue.tokens.len(), 3);
+        assert_eq!(catalogue.matching("", "", "", "", "支持令牌"), vec![1, 2]);
+        assert_eq!(
+            catalogue.matching("", "", "GET", "", "不支持令牌"),
+            vec![0, 3]
+        );
+        assert_eq!(
+            catalogue.matching("", "", "GET", "", "未声明令牌支持"),
+            vec![4]
+        );
         assert!(
             catalogue
-                .matching("", "", "GET", "example:write")
+                .matching("EXPORT", "system", "GET", "仅限会话", "支持令牌")
                 .is_empty()
         );
-        assert!(catalogue.matching("", "", "PUT", "example").is_empty());
-        assert!(catalogue.matching("", "", "GE", "").is_empty());
-        assert!(catalogue.matching("ignored", "", "", "").is_empty());
         let entries = &catalogue.entries;
         assert_eq!(entries[0].access(), "模块凭证");
         let put = &entries[1];
