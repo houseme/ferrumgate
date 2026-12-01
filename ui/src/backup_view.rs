@@ -3,7 +3,7 @@ use std::cmp::{Ordering, Reverse};
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
-use web_sys::SubmitEvent;
+use web_sys::{AbortController, File, SubmitEvent};
 
 use crate::{
     api::{self, Error},
@@ -11,6 +11,7 @@ use crate::{
 };
 
 const MAX_PREFLIGHT_ENTRIES: usize = 256;
+const MAX_PREFLIGHT_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const LOCAL_ARCHIVE_PATH: &str = "api/backup/local/";
 const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview";
 const MAX_RETENTION_CANDIDATES: usize = 4096;
@@ -584,6 +585,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             })}
 
             <BackupPolicies active_plan administrator/>
+            {administrator.then(|| view! { <UploadedPreflight/> })}
             <section class="module-panel configuration-panel" aria-labelledby="backup-archive-heading"
                 aria-busy=move || if archives.pending().get() { "true" } else { "false" }>
                 <h2 id="backup-archive-heading">"本地归档"</h2>
@@ -1109,6 +1111,140 @@ fn VerificationPanel(archive: ArchiveToVerify, verifying: RwSignal<bool>) -> imp
     }
 }
 
+fn eligible_upload(name: &str, size: f64) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(stem, extension)| !stem.is_empty() && extension.eq_ignore_ascii_case("zip"))
+        && (1.0..=MAX_PREFLIGHT_UPLOAD_BYTES as f64).contains(&size)
+        && size.fract() == 0.0
+}
+
+fn upload_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Connection => "未收到预检结果。重新选择文件后可再次确认上传。",
+        Error::Http(404) => "此实例未提供上传归档预检。",
+        Error::Http(408) => "接收归档超时。请重新选择文件后重试。",
+        Error::Http(422) => "上传预检只接受明文 ZIP。",
+        other => preflight_notice(other),
+    }
+}
+
+#[component]
+fn UploadedPreflight() -> impl IntoView {
+    let input = NodeRef::<html::Input>::new();
+    let selected = RwSignal::new_local(None::<File>);
+    let active = StoredValue::new_local(None::<AbortController>);
+    let busy = RwSignal::new(false);
+    let result = RwSignal::new(None::<Result<(String, RestorePreflight), &'static str>>);
+    on_cleanup(move || {
+        if let Some(Some(controller)) = active.try_update_value(Option::take) {
+            controller.abort();
+        }
+    });
+
+    let select_file = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(input) = input.get_untracked() else {
+            return;
+        };
+        let file = input
+            .files()
+            .filter(|files| files.length() == 1)
+            .and_then(|files| files.get(0));
+        batch(|| {
+            result.set(None);
+            if file
+                .as_ref()
+                .is_some_and(|file| !eligible_upload(&file.name(), file.size()))
+            {
+                selected.set(None);
+                input.set_value("");
+                result.set(Some(Err("请选择非空的明文 ZIP，最大 64 MiB。")));
+            } else {
+                selected.set(file);
+            }
+        });
+    };
+    let submit = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(file) = selected.try_update(Option::take).flatten() else {
+            return;
+        };
+        if let Some(input) = input.get_untracked() {
+            input.set_value("");
+        }
+        let Ok(controller) = AbortController::new() else {
+            result.set(Some(Err("此浏览器无法开始归档预检。")));
+            return;
+        };
+        let signal = controller.signal();
+        active.set_value(Some(controller));
+        batch(|| {
+            busy.set(true);
+            result.set(None);
+        });
+        spawn_local(async move {
+            let name = file.name();
+            let outcome = api::upload_backup_preflight::<RestorePreflight>(file, signal.clone())
+                .await
+                .and_then(RestorePreflight::validate);
+            let outcome = if signal.aborted() {
+                Err("已取消本次预检。")
+            } else {
+                outcome
+                    .map(|preview| (name, preview))
+                    .map_err(|error| upload_notice(&error))
+            };
+            let _ = active.try_update_value(Option::take);
+            batch(|| {
+                let _ = result.try_set(Some(outcome));
+                let _ = busy.try_set(false);
+            });
+        });
+    };
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="backup-upload-preflight-heading"
+            aria-busy=move || busy.get().to_string()>
+            <h2 id="backup-upload-preflight-heading">"上传归档预检"</h2>
+            <p class="help" id="backup-upload-preflight-help">
+                "确认后将明文 ZIP（最大 64 MiB）发送至当前管理服务，查看归档与当前配置的差异。此操作仅执行预检。"
+            </p>
+            <div class="configuration-toolbar">
+                <label for="backup-preflight-file">"备份 ZIP"</label>
+                <input id="backup-preflight-file" type="file" accept=".zip,application/zip"
+                    aria-describedby="backup-upload-preflight-help"
+                    node_ref=input disabled=move || busy.get() on:change=select_file/>
+                <button class="quiet" type="button" disabled=move || busy.get() || selected.with(Option::is_none)
+                    on:click=submit>"确认上传并预检"</button>
+                {move || busy.get().then(|| view! {
+                    <button class="quiet" type="button" on:click=move |_| {
+                        active.with_value(|controller| {
+                            if let Some(controller) = controller { controller.abort(); }
+                        });
+                    }>"取消预检"</button>
+                })}
+            </div>
+            {move || {
+                if busy.get() {
+                    return view! { <p class="help" role="status">"正在上传并预检归档…"</p> }.into_any();
+                }
+                result.with(|result| match result {
+                    None => ().into_any(),
+                    Some(Ok((name, preview))) => view! {
+                        <h3>"预检结果 · "{name.clone()}</h3>
+                        {preflight_details(preview, "backup-upload-preflight-category")}
+                    }.into_any(),
+                    Some(Err(notice)) => view! { <p class="help" role="status">{*notice}</p> }.into_any(),
+                })
+            }}
+        </section>
+    }
+}
+
 fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
     let name = selection.name.clone();
     let pending = selection.result.is_none();
@@ -1118,34 +1254,7 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
             <p class="help" role="status">{preflight_notice(error)}</p>
         }
         .into_any(),
-        Some(Ok(preview)) => {
-            let entry_count = preview.entry_count;
-            let has_account = if preview.has_account { "有" } else { "无" };
-            let groups = preview
-                .changes
-                .groups()
-                .into_iter()
-                .map(|(change, entries)| {
-                    let count = entries.len();
-                    view! {
-                        <div>
-                            <dt>{change.label()}</dt>
-                            <dd>{count}" 项"</dd>
-                        </div>
-                    }
-                })
-                .collect_view();
-            let changes = preview.changes.clone();
-            view! {
-                <dl class="metrics">
-                    <div><dt>"归档配置条目"</dt><dd>{entry_count}</dd></div>
-                    <div><dt>"归档含账户配置"</dt><dd>{has_account}</dd></div>
-                    {groups}
-                </dl>
-                <PreflightEntries changes/>
-            }
-            .into_any()
-        }
+        Some(Ok(preview)) => preflight_details(preview, "backup-preflight-category").into_any(),
     };
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="backup-preflight-heading"
@@ -1156,15 +1265,46 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
     }
 }
 
+fn preflight_details(
+    preview: &RestorePreflight,
+    category_id: &'static str,
+) -> impl IntoView + use<> {
+    let entry_count = preview.entry_count;
+    let has_account = if preview.has_account { "有" } else { "无" };
+    let groups = preview
+        .changes
+        .groups()
+        .into_iter()
+        .map(|(change, entries)| {
+            let count = entries.len();
+            view! {
+                <div>
+                    <dt>{change.label()}</dt>
+                    <dd>{count}" 项"</dd>
+                </div>
+            }
+        })
+        .collect_view();
+    let changes = preview.changes.clone();
+    view! {
+        <dl class="metrics">
+            <div><dt>"归档配置条目"</dt><dd>{entry_count}</dd></div>
+            <div><dt>"归档含账户配置"</dt><dd>{has_account}</dd></div>
+            {groups}
+        </dl>
+        <PreflightEntries changes category_id/>
+    }
+}
+
 #[component]
-fn PreflightEntries(changes: RestoreChanges) -> impl IntoView {
+fn PreflightEntries(changes: RestoreChanges, category_id: &'static str) -> impl IntoView {
     let changes = StoredValue::new(changes);
     let category = RwSignal::new(None::<PreflightChange>);
     let page = RwSignal::new(1_usize);
     view! {
         <div class="configuration-toolbar">
-            <label for="backup-preflight-category">"预检分类"</label>
-            <select id="backup-preflight-category"
+            <label for=category_id>"预检分类"</label>
+            <select id=category_id
                 prop:value=move || category.get().map_or("", PreflightChange::tag)
                 on:change=move |event| {
                     let value = event_target_value(&event);
@@ -1220,6 +1360,23 @@ fn PreflightEntries(changes: RestoreChanges) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_selection_accepts_only_bounded_zip_files() {
+        assert!(eligible_upload("backup.zip", 1.0));
+        assert!(eligible_upload(
+            "备份.ZIP",
+            MAX_PREFLIGHT_UPLOAD_BYTES as f64
+        ));
+        assert!(!eligible_upload("empty.zip", 0.0));
+        assert!(!eligible_upload("backup.zip.enc", 1024.0));
+        assert!(!eligible_upload(".zip", 1024.0));
+        assert!(!eligible_upload(
+            "backup.zip",
+            MAX_PREFLIGHT_UPLOAD_BYTES as f64 + 1.0
+        ));
+        assert!(!eligible_upload("backup.zip", f64::NAN));
+    }
 
     #[test]
     fn retention_download_links_keep_candidates_inside_the_local_archive_route() {

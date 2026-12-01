@@ -213,6 +213,20 @@ pub(crate) async fn post<T: DeserializeOwned>(
     json(&checked("POST", path, Some(encode(data)?), None).await?).await
 }
 
+pub(crate) async fn upload_backup_preflight<T: DeserializeOwned>(
+    file: web_sys::File,
+    signal: web_sys::AbortSignal,
+) -> Result<T, Error> {
+    let response = checked(
+        "POST",
+        "api/system/restore/preflight?compare=true",
+        Some(RequestBody::BackupZip(file, signal)),
+        None,
+    )
+    .await?;
+    json(&response).await
+}
+
 pub(crate) async fn put<T: DeserializeOwned>(
     path: &str,
     data: &impl Serialize,
@@ -283,14 +297,21 @@ async fn acknowledgement(response: Response) -> Result<(), Error> {
     Ok(())
 }
 
-fn encode(value: &impl Serialize) -> Result<String, Error> {
-    serde_json::to_string(value).map_err(|_| Error::BadResponse)
+enum RequestBody {
+    Json(String),
+    BackupZip(web_sys::File, web_sys::AbortSignal),
+}
+
+fn encode(value: &impl Serialize) -> Result<RequestBody, Error> {
+    serde_json::to_string(value)
+        .map(RequestBody::Json)
+        .map_err(|_| Error::BadResponse)
 }
 
 async fn checked(
     method: &str,
     path: &str,
-    body: Option<String>,
+    body: Option<RequestBody>,
     expected_id: Option<&str>,
 ) -> Result<Response, Error> {
     let response = fetch(method, path, body, expected_id).await?;
@@ -304,7 +325,7 @@ async fn checked(
 async fn fetch(
     method: &str,
     path: &str,
-    body: Option<String>,
+    body: Option<RequestBody>,
     expected_id: Option<&str>,
 ) -> Result<Response, Error> {
     let window = web_sys::window().ok_or(Error::Connection)?;
@@ -325,10 +346,18 @@ async fn fetch(
     options.set_mode(RequestMode::SameOrigin);
     options.set_credentials(RequestCredentials::SameOrigin);
     options.set_redirect(RequestRedirect::Error);
-    let body = body.map(JsValue::from);
-    if let Some(value) = &body {
-        options.set_body(value);
-    }
+    let content_type = match body {
+        Some(RequestBody::Json(value)) => {
+            options.set_body(&JsValue::from(value));
+            Some("application/json")
+        }
+        Some(RequestBody::BackupZip(file, signal)) => {
+            options.set_body(&JsValue::from(file));
+            options.set_signal(Some(&signal));
+            Some("application/zip")
+        }
+        None => None,
+    };
     let request =
         Request::new_with_str_and_init(&url.href(), &options).map_err(|_| Error::BadResponse)?;
     let headers = request.headers();
@@ -338,9 +367,9 @@ async fn fetch(
     headers
         .set("Accept", "application/json")
         .map_err(|_| Error::BadResponse)?;
-    if body.is_some() {
+    if let Some(content_type) = content_type {
         headers
-            .set("Content-Type", "application/json")
+            .set("Content-Type", content_type)
             .map_err(|_| Error::BadResponse)?;
     }
     if let Some(id) = expected_id {
