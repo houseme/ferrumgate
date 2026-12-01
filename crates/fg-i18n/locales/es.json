@@ -4,5 +4,7 @@
   "配置备份完成": "Copia de seguridad de la configuración completada",
   "已创建配置备份 {filename}，目标为 {target}。": "Se creó la copia de seguridad de la configuración {filename} en el destino {target}.",
   "配置备份失败": "Falló la copia de seguridad de la configuración",
-  "无法创建配置备份，目标为 {target}。{error}": "No se pudo crear la copia de seguridad de la configuración en el destino {target}. {error}"
+  "无法创建配置备份，目标为 {target}。{error}": "No se pudo crear la copia de seguridad de la configuración en el destino {target}. {error}",
+  "DDNS 同步失败": "Falló la sincronización de DDNS",
+  "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "No se pudo sincronizar la tarea DDNS {task} ({taskKey}). {error}"
 }

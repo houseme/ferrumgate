@@ -2,21 +2,33 @@ use fg_i18n::{SOURCE, tr, tr_args, tr_deep, tr_fields};
 use serde_json::json;
 
 #[test]
-fn backup_event_templates_follow_the_compiled_tier_and_keep_named_parameters() {
+fn event_templates_follow_the_compiled_tier_and_keep_named_parameters() {
     for (title, body, args) in [
         (
             "配置备份完成",
             "已创建配置备份 {filename}，目标为 {target}。",
-            [("filename", "fixture.zip"), ("target", "local")],
+            &[("filename", "fixture.zip"), ("target", "local")][..],
         ),
         (
             "配置备份失败",
             "无法创建配置备份，目标为 {target}。{error}",
-            [("error", "Synthetic failure"), ("target", "local")],
+            &[("error", "Synthetic failure"), ("target", "local")][..],
+        ),
+        (
+            "DDNS 同步失败",
+            "DDNS 任务 {task}（{taskKey}）同步失败。{error}",
+            &[
+                ("error", "Synthetic failure"),
+                ("task", "Fixture DDNS"),
+                ("taskKey", "fixture-key"),
+            ][..],
         ),
     ] {
-        let expected = args.map(|(name, _)| name);
-        let arguments = args.map(|(name, value)| (name, value.to_owned()));
+        let expected = args.iter().map(|&(name, _)| name).collect::<Vec<_>>();
+        let arguments = args
+            .iter()
+            .map(|&(name, value)| (name, value.to_owned()))
+            .collect::<Vec<_>>();
         for &language in fg_i18n::ALL {
             let translated = language != SOURCE && fg_i18n::BUILT.contains(&language);
             assert_eq!(tr(language, title) != title, translated, "{language}");
