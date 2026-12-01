@@ -554,6 +554,7 @@ impl JailEngine {
     /// One published event. Event jails match by their target kind; the
     /// event carries the source address itself (no filter involved).
     pub fn on_event(&self, kind: &str, ip: IpAddr, at: SystemTime) {
+        const MAX_LABEL_BYTES: usize = 200;
         let snapshot = self.snapshot.load();
         let Some(indices) = snapshot.event_index.get(kind) else {
             return;
@@ -572,11 +573,13 @@ impl JailEngine {
             {
                 continue;
             }
+            let label = &compiled.jail.name;
+            let label = line_reason(&label[..label.floor_char_boundary(MAX_LABEL_BYTES)]);
             self.count_hit(
                 &compiled.jail,
                 &compiled.counter,
                 ip,
-                format!("{} ({kind})", compiled.jail.name),
+                format!("{label} ({kind})"),
                 &snapshot.ignore,
             );
         }
@@ -709,13 +712,12 @@ impl JailEngine {
 
 /// Trims a log line for a ban reason and keeps it on one line, bounded.
 fn line_reason(line: &str) -> String {
-    const MAX_REASON_BYTES: usize = 200;
-    let flat: String = line
-        .trim()
+    const MAX_REASON_CHARS: usize = 200;
+    line.trim()
         .chars()
+        .take(MAX_REASON_CHARS)
         .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    flat.chars().take(MAX_REASON_BYTES).collect()
+        .collect()
 }
 
 #[cfg(test)]

@@ -179,5 +179,25 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert!(spec["paths"]["/api/guard/bans"]["post"].is_null());
     child.kill().await?;
     assert!(!store.data_dir("guard")?.exists());
+
+    store.save(
+        "guard",
+        &json!({"settings": {"enable": true, "persistBans": true}}),
+    )?;
+    let guard = fg_guard::ManagedGuard::configured(&store, fg_core::events::EventBus::default())?
+        .context("load guard fixture")?;
+    guard.engine().service().ban_manual("192.0.2.42", -1)?;
+    guard.engine().service().flush()?;
+    drop(guard);
+    let (mut child, address) = start(&store).await?;
+    let (status, view) = get(address, STATUS, Some(&guard_read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["persistent"], true);
+    assert_eq!(view["trafficEnforcement"], false);
+    assert_eq!(view["bans"], 1);
+    let (status, view) = get(address, "/api/guard/bans", Some(&guard_read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["bans"][0]["key"], "192.0.2.42");
+    child.kill().await?;
     Ok(())
 }

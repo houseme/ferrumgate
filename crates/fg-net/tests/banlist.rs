@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use fg_net::banlist::{
@@ -149,6 +149,154 @@ fn save_merges_changes_within_delay_window() {
     .expect("reopen");
     assert_eq!(restored.counts(SystemTime::now()).bans, 5);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_saver_releases_table_and_drop_flushes_pending_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bans.json");
+    let table = BanTable::open(
+        &path,
+        policy(Duration::from_secs(60)),
+        BanHooks::default(),
+        system_clock(),
+    )
+    .unwrap();
+    table
+        .ban_manual(
+            "192.0.2.30/32".parse().unwrap(),
+            None,
+            true,
+            SystemTime::now(),
+        )
+        .unwrap();
+    assert!(!path.exists());
+    let weak = Arc::downgrade(&table);
+    drop(table);
+    assert!(weak.upgrade().is_none());
+    let restored = BanTable::open(
+        &path,
+        BanPolicy::default(),
+        BanHooks::default(),
+        system_clock(),
+    )
+    .unwrap();
+    assert!(restored.is_banned("192.0.2.30".parse().unwrap(), SystemTime::now()));
+}
+
+#[test]
+fn pending_save_retries_without_a_new_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bans.json");
+    let table = BanTable::open(
+        &path,
+        policy(Duration::from_millis(10)),
+        BanHooks::default(),
+        system_clock(),
+    )
+    .unwrap();
+    std::fs::create_dir(&path).unwrap();
+    table
+        .ban_manual(
+            "192.0.2.31/32".parse().unwrap(),
+            None,
+            true,
+            SystemTime::now(),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while table.stats().save_errors == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(table.stats().save_errors > 0);
+    std::fs::remove_dir(&path).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while table.stats().saves == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(path.is_file());
+    assert_eq!(table.stats().saves, 1);
+}
+
+#[test]
+fn oversized_ban_file_is_ignored_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bans.json");
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    let table = BanTable::open(
+        &path,
+        BanPolicy::default(),
+        BanHooks::default(),
+        system_clock(),
+    )
+    .unwrap();
+    assert_eq!(table.stats().load_warnings, 1);
+    assert_eq!(table.counts(SystemTime::now()).bans, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn load_ignores_file_links_and_rejects_linked_directories() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("bans.json");
+    let table = BanTable::open(
+        &target,
+        BanPolicy::default(),
+        BanHooks::default(),
+        system_clock(),
+    )
+    .unwrap();
+    table
+        .ban_manual(
+            "192.0.2.32/32".parse().unwrap(),
+            None,
+            true,
+            SystemTime::now(),
+        )
+        .unwrap();
+    table.flush().unwrap();
+    let snapshot = std::fs::read(&target).unwrap();
+
+    let path = dir.path().join("bans.json");
+    symlink(&target, &path).unwrap();
+    let table = BanTable::open(
+        &path,
+        BanPolicy::default(),
+        BanHooks::default(),
+        system_clock(),
+    )
+    .unwrap();
+    assert_eq!(table.stats().load_warnings, 1);
+    assert_eq!(table.counts(SystemTime::now()).bans, 0);
+    table
+        .ban_manual(
+            "192.0.2.33/32".parse().unwrap(),
+            None,
+            true,
+            SystemTime::now(),
+        )
+        .unwrap();
+    table.flush().unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), snapshot);
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+
+    let linked_dir = dir.path().join("linked");
+    symlink(outside.path(), &linked_dir).unwrap();
+    assert!(
+        BanTable::open(
+            &linked_dir.join("bans.json"),
+            BanPolicy::default(),
+            BanHooks::default(),
+            system_clock(),
+        )
+        .is_err()
+    );
 }
 
 #[test]

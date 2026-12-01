@@ -60,7 +60,7 @@ pub(super) fn mount(router: ApiRouter, guard: &ManagedGuard) -> ApiRouter {
                     "enable": true,
                     "firewall": false,
                     "trafficEnforcement": false,
-                    "persistent": false,
+                    "persistent": configured.settings.persist_bans,
                     "bans": counts.bans,
                     "limit": engine.service().limit(),
                     "jails": {
@@ -99,7 +99,7 @@ pub(super) fn mount(router: ApiRouter, guard: &ManagedGuard) -> ApiRouter {
         .route(
             Method::GET,
             "/api/guard/bans",
-            "List passive in-memory ban entries",
+            "List passive ban entries",
             move |query: Result<Query<BansQuery>, QueryRejection>| async move {
                 let Ok(permit) = readers.try_acquire_owned() else {
                     return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "guard query is busy")

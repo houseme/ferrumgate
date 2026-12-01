@@ -11,3 +11,7 @@ arc-swap.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true

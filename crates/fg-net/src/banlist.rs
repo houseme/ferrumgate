@@ -16,7 +16,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fmt,
+    fmt, fs,
+    io::{self, Read},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     sync::{
@@ -32,6 +33,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Maximum number of entries in the table (upstream `DefaultLimit`).
 pub const LIMIT: usize = 32768;
+const MAX_OFFENSES: usize = LIMIT;
+const OFFENSE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_BAN_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MIN_SAVE_RETRY_DELAY: Duration = Duration::from_millis(250);
 /// Default ban duration (upstream `defaultBanSeconds`).
 pub const DEFAULT_DURATION: Duration = Duration::from_secs(3600);
 /// Default escalation ceiling (upstream: 7 days; configurable up to
@@ -252,7 +257,7 @@ impl<'de> Deserialize<'de> for BanKey {
 
 /// One stored ban.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Entry {
     pub key: BanKey,
     /// Unban time; absent means permanent.
@@ -279,19 +284,17 @@ impl Entry {
 /// Cumulative offense record for one key; survives unbans and restarts and
 /// drives the escalating duration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct Offense {
     pub count: u32,
     #[serde(with = "time_serde")]
     pub last: SystemTime,
 }
 
-/// The persisted file format (`guard/bans.json`). The serde impls serve
-/// consumers that embed the types; the file itself is written and parsed
-/// by the internal JSON codec (`bans_io`) because fg-net carries no JSON
-/// dependency.
+/// The persisted file format (`guard/bans.json`). Unknown fields are
+/// tolerated so operators can retain files from compatible versions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 pub struct BanFile {
     pub bans: Vec<Entry>,
     pub offenses: BTreeMap<BanKey, Offense>,
@@ -511,15 +514,16 @@ impl Snapshot {
 }
 
 struct SaveSignal {
-    /// Set when there are unsaved changes, to the time of the first
-    /// unsaved change; the save fires `save_delay` later and merges
-    /// everything in between.
-    dirty_at: Option<Instant>,
+    /// The first unsaved change sets the deadline for the whole batch.
+    deadline: Option<Instant>,
+    delay: Duration,
+    stopped: bool,
 }
 
 struct Inner {
     entries: BTreeMap<BanKey, Entry>,
     offenses: BTreeMap<BanKey, Offense>,
+    last_offense_sweep: Option<SystemTime>,
     login_trust: BTreeMap<IpAddr, SystemTime>,
     policy: BanPolicy,
 }
@@ -529,8 +533,7 @@ struct Inner {
 pub struct BanTable {
     inner: Mutex<Inner>,
     snapshot: ArcSwap<Snapshot>,
-    signal: Mutex<SaveSignal>,
-    save_wake: Condvar,
+    save: Arc<(Mutex<SaveSignal>, Condvar)>,
     io_lock: Mutex<()>,
     path: Option<PathBuf>,
     hooks: BanHooks,
@@ -550,15 +553,16 @@ impl BanTable {
         hooks: BanHooks,
         clock: Clock,
     ) -> std::io::Result<Arc<Self>> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             ensure_private_dir(parent)?;
         }
         let now = (clock)();
-        let (file, warnings) = load_file(path, now);
-        if let Some(hook) = &hooks.load_warning {
-            for warning in &warnings {
-                hook(warning);
-            }
+        let (file, warning) = load_file(path, now, policy.limit);
+        if let (Some(hook), Some(warning)) = (&hooks.load_warning, warning) {
+            hook(warning);
         }
         let table = Self::assemble(Some(path.to_owned()), policy, hooks, clock);
         {
@@ -571,18 +575,16 @@ impl BanTable {
             inner.offenses = file.offenses;
             table.publish(&inner);
         }
-        if !warnings.is_empty() {
+        if warning.is_some() {
             table.stats.load_warnings.fetch_add(1, Ordering::Relaxed);
         }
-        table.spawn_saver();
+        table.spawn_saver()?;
         Ok(table)
     }
 
     /// An in-memory table: same semantics, no persistence.
     pub fn open_memory(policy: BanPolicy, hooks: BanHooks, clock: Clock) -> Arc<Self> {
-        let table = Self::assemble(None, policy, hooks, clock);
-        table.spawn_saver();
-        table
+        Self::assemble(None, policy, hooks, clock)
     }
 
     fn assemble(
@@ -591,16 +593,24 @@ impl BanTable {
         hooks: BanHooks,
         clock: Clock,
     ) -> Arc<Self> {
+        let delay = policy.save_delay;
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 entries: BTreeMap::new(),
                 offenses: BTreeMap::new(),
+                last_offense_sweep: None,
                 login_trust: BTreeMap::new(),
                 policy,
             }),
             snapshot: ArcSwap::from_pointee(Snapshot::default()),
-            signal: Mutex::new(SaveSignal { dirty_at: None }),
-            save_wake: Condvar::new(),
+            save: Arc::new((
+                Mutex::new(SaveSignal {
+                    deadline: None,
+                    delay,
+                    stopped: false,
+                }),
+                Condvar::new(),
+            )),
             io_lock: Mutex::new(()),
             path,
             hooks,
@@ -609,15 +619,13 @@ impl BanTable {
         })
     }
 
-    fn spawn_saver(self: &Arc<Self>) {
-        if self.path.is_none() {
-            return;
-        }
+    fn spawn_saver(self: &Arc<Self>) -> io::Result<()> {
         let weak = Arc::downgrade(self);
+        let save = self.save.clone();
         std::thread::Builder::new()
             .name("fg-net-banlist-save".to_owned())
-            .spawn(move || saver_loop(weak))
-            .expect("spawn banlist saver thread");
+            .spawn(move || saver_loop(weak, save))?;
+        Ok(())
     }
 
     /// Lock-free lookup used on every connection, packet and request: an
@@ -704,6 +712,15 @@ impl BanTable {
         {
             return (BanOutcome::Rejected(RejectReason::AlreadyPermanent), None);
         }
+        let evicted = if inner.entries.contains_key(&key) {
+            0
+        } else {
+            let Some(evicted) = self.evict_locked(inner) else {
+                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
+                return (BanOutcome::Rejected(RejectReason::TableFull), None);
+            };
+            evicted
+        };
         let count = record_offense(&mut inner.offenses, key, now);
         let until = if permanent {
             None
@@ -737,10 +754,6 @@ impl BanTable {
             };
             entry = updated;
         } else {
-            let Some(evicted) = self.evict_locked(inner) else {
-                self.stats.rejected.fetch_add(1, Ordering::Relaxed);
-                return (BanOutcome::Rejected(RejectReason::TableFull), None);
-            };
             let fresh = Entry {
                 key,
                 until,
@@ -932,6 +945,9 @@ impl BanTable {
     /// Replaces the whole policy (including the whitelist); used by the
     /// guard module when `guard.json` changes.
     pub fn set_policy(&self, policy: BanPolicy) {
+        if self.path.is_some() {
+            self.save.0.lock().expect("ban save signal").delay = policy.save_delay;
+        }
         let mut inner = self.inner.lock().expect("ban table lock");
         inner.policy = policy;
     }
@@ -994,11 +1010,8 @@ impl BanTable {
 
     /// Forces a write if there are unsaved changes. Called by the delayed
     /// saver and by the module on shutdown.
-    pub fn flush(&self) -> std::io::Result<()> {
-        match self.take_for_save() {
-            Some(file) => self.write_file(&file).inspect_err(|_| self.mark_dirty()),
-            None => Ok(()),
-        }
+    pub fn flush(&self) -> io::Result<()> {
+        self.flush_pending(false)
     }
 
     // -- internals -------------------------------------------------------
@@ -1025,13 +1038,18 @@ impl BanTable {
     fn prune_locked(&self, inner: &mut Inner, now: SystemTime) {
         let before = inner.entries.len();
         inner.entries.retain(|_, entry| entry.active(now));
-        let before_offenses = inner.offenses.len();
-        inner.offenses.retain(|_, offense| {
-            now.duration_since(offense.last)
-                .is_ok_and(|age| age < OFFENSE_TTL)
-        });
-        if inner.entries.len() != before || inner.offenses.len() != before_offenses {
+        if inner.entries.len() != before {
             self.publish(inner);
+        }
+        if !inner.last_offense_sweep.is_some_and(|last| {
+            now.duration_since(last)
+                .is_ok_and(|age| age < OFFENSE_SWEEP_INTERVAL)
+        }) {
+            inner.last_offense_sweep = Some(now);
+            inner.offenses.retain(|_, offense| {
+                now.duration_since(offense.last)
+                    .is_ok_and(|age| age < OFFENSE_TTL)
+            });
         }
     }
 
@@ -1041,43 +1059,48 @@ impl BanTable {
     }
 
     fn mark_dirty(&self) {
-        let mut signal = self.signal.lock().expect("ban save signal");
-        if signal.dirty_at.is_none() {
-            signal.dirty_at = Some(Instant::now());
-            self.save_wake.notify_all();
+        if self.path.is_none() {
+            return;
+        }
+        let (signal, wake) = &*self.save;
+        let mut signal = signal.lock().expect("ban save signal");
+        if signal.deadline.is_none() {
+            signal.deadline = Some(Instant::now() + signal.delay);
+            wake.notify_one();
         }
     }
 
-    /// Clears the dirty marker and returns the data to write, or `None`
-    /// when there is nothing pending.
-    fn take_for_save(&self) -> Option<BanFile> {
-        {
-            let mut signal = self.signal.lock().expect("ban save signal");
-            signal.dirty_at.take()?;
-        }
-        let inner = self.inner.lock().expect("ban table lock");
-        Some(BanFile {
-            bans: inner.entries.values().cloned().collect(),
-            offenses: inner.offenses.clone(),
-        })
-    }
-
-    fn write_file(&self, file: &BanFile) -> std::io::Result<()> {
+    fn flush_pending(&self, due_only: bool) -> io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        // Serialize the snapshot and the write together so a delayed
+        // writer cannot replace a newer explicit flush with stale data.
         let _io = self.io_lock.lock().expect("ban file io lock");
-        let bytes = bans_io::write_bans(file);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &bytes)?;
-        #[cfg(unix)]
-        std::fs::set_permissions(&tmp, {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::Permissions::from_mode(0o600)
-        })?;
-        std::fs::rename(&tmp, path)?;
-        self.stats.saves.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        {
+            let mut signal = self.save.0.lock().expect("ban save signal");
+            let Some(deadline) = signal.deadline else {
+                return Ok(());
+            };
+            if due_only && Instant::now() < deadline {
+                return Ok(());
+            }
+            signal.deadline = None;
+        }
+        match write_file(path, &self.file_state()) {
+            Ok(()) => {
+                self.stats.saves.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => {
+                self.stats.save_errors.fetch_add(1, Ordering::Relaxed);
+                let (signal, wake) = &*self.save;
+                let mut signal = signal.lock().expect("ban save signal");
+                signal.deadline = Some(Instant::now() + signal.delay.max(MIN_SAVE_RETRY_DELAY));
+                wake.notify_one();
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1085,6 +1108,12 @@ impl Drop for BanTable {
     /// Best-effort flush of unsaved changes; explicit `flush` on shutdown
     /// is still preferred because errors are swallowed here.
     fn drop(&mut self) {
+        if self.path.is_none() {
+            return;
+        }
+        let (signal, wake) = &*self.save;
+        signal.lock().expect("ban save signal").stopped = true;
+        wake.notify_one();
         let _ = self.flush();
     }
 }
@@ -1092,40 +1121,31 @@ impl Drop for BanTable {
 /// The delayed saver: waits for the first unsaved change, sleeps
 /// `save_delay`, merges everything since into one write. Exits when the
 /// table is dropped (its final flush happens in `Drop`).
-fn saver_loop(table: Weak<BanTable>) {
+fn saver_loop(table: Weak<BanTable>, save: Arc<(Mutex<SaveSignal>, Condvar)>) {
+    let (signal, wake) = &*save;
     loop {
-        let Some(table) = table.upgrade() else { return };
         {
-            let mut signal = table.signal.lock().expect("ban save signal");
-            while signal.dirty_at.is_none() {
-                signal = table.save_wake.wait(signal).expect("ban save signal");
+            let mut state = signal.lock().expect("ban save signal");
+            while !state.stopped {
+                let Some(deadline) = state.deadline else {
+                    state = wake.wait(state).expect("ban save signal");
+                    continue;
+                };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                (state, _) = wake
+                    .wait_timeout(state, remaining)
+                    .expect("ban save signal");
+            }
+            if state.stopped {
+                return;
             }
         }
-        let deadline = {
-            let signal = table.signal.lock().expect("ban save signal");
-            let delay = table
-                .inner
-                .lock()
-                .expect("ban table lock")
-                .policy
-                .save_delay;
-            signal.dirty_at.map(|at| at + delay)
-        };
-        let Some(deadline) = deadline else { continue };
-        {
-            let signal = table.signal.lock().expect("ban save signal");
-            let _ = table.save_wake.wait_timeout_while(
-                signal,
-                deadline.saturating_duration_since(Instant::now()),
-                |state: &mut SaveSignal| state.dirty_at.is_some() && Instant::now() < deadline,
-            );
-        }
-        if Instant::now() >= deadline
-            && let Some(file) = table.take_for_save()
-            && let Err(error) = table.write_file(&file)
-        {
-            table.stats.save_errors.fetch_add(1, Ordering::Relaxed);
-            eprintln!("saving the bans file failed: {error}");
+        let Some(table) = table.upgrade() else { return };
+        if let Err(error) = table.flush_pending(true) {
+            eprintln!("saving the bans file failed: {}", error.kind());
         }
     }
 }
@@ -1145,13 +1165,17 @@ fn record_offense(offenses: &mut BTreeMap<BanKey, Offense>, key: BanKey, now: Sy
         }
         _ => 1,
     };
-    offenses.insert(
-        key,
-        Offense {
-            count: next,
-            last: now,
-        },
-    );
+    // At capacity a new address still receives its ban, but cannot
+    // displace the history of a known address. Expiry frees room.
+    if offenses.len() < MAX_OFFENSES || offenses.contains_key(&key) {
+        offenses.insert(
+            key,
+            Offense {
+                count: next,
+                last: now,
+            },
+        );
+    }
     next
 }
 
@@ -1202,406 +1226,157 @@ fn key_covers_loopback(key: BanKey) -> bool {
     }
 }
 
-fn load_file(path: &Path, now: SystemTime) -> (BanFile, Vec<String>) {
-    let Ok(bytes) = std::fs::read(path) else {
-        return (BanFile::default(), Vec::new());
-    };
-    match bans_io::parse_bans(&bytes) {
-        Some(mut file) => {
-            file.bans.retain(|entry| entry.active(now));
-            file.offenses.retain(|_, offense| {
-                now.duration_since(offense.last)
-                    .is_ok_and(|age| age < OFFENSE_TTL)
-            });
-            (file, Vec::new())
+fn load_file(path: &Path, now: SystemTime, limit: usize) -> (BanFile, Option<&'static str>) {
+    const TOO_LARGE: &str = "bans file ignored (size limit exceeded)";
+    let mut bytes = Vec::new();
+    match open_bans_file(path) {
+        Ok(file) => {
+            if file
+                .metadata()
+                .is_ok_and(|metadata| metadata.len() > MAX_BAN_FILE_BYTES)
+            {
+                return (BanFile::default(), Some(TOO_LARGE));
+            }
+            if file
+                .take(MAX_BAN_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
+                return (BanFile::default(), Some("bans file ignored (read failed)"));
+            }
         }
-        None => (
-            BanFile::default(),
-            vec!["bans file ignored (invalid format)".to_owned()],
-        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (BanFile::default(), None),
+        Err(_) => return (BanFile::default(), Some("bans file ignored (open failed)")),
     }
+    if bytes.len() as u64 > MAX_BAN_FILE_BYTES {
+        return (BanFile::default(), Some(TOO_LARGE));
+    }
+    let Some(mut file) = parse_ban_file(&bytes) else {
+        return (
+            BanFile::default(),
+            Some("bans file ignored (invalid format)"),
+        );
+    };
+    file.bans
+        .retain(|entry| entry.active(now) && !key_covers_loopback(entry.key));
+    file.offenses.retain(|_, offense| {
+        now.duration_since(offense.last)
+            .is_ok_and(|age| age < OFFENSE_TTL)
+    });
+    if file.bans.len() > limit.min(LIMIT) {
+        return (
+            BanFile::default(),
+            Some("bans file ignored (ban count exceeded)"),
+        );
+    }
+    if file.offenses.len() > MAX_OFFENSES {
+        // Older versions kept unbounded offense history. Keep the newest
+        // records if a valid file from an older installation exceeds the cap.
+        let mut offenses: Vec<_> = std::mem::take(&mut file.offenses).into_iter().collect();
+        offenses.sort_unstable_by_key(|(key, offense)| (std::cmp::Reverse(offense.last), *key));
+        file.offenses = offenses.into_iter().take(MAX_OFFENSES).collect();
+    }
+    (file, None)
 }
 
-fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
+fn parse_ban_file(bytes: &[u8]) -> Option<BanFile> {
+    if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{') {
+        return None;
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
+fn open_bans_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        fs::File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if !fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        fs::File::open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(file)
+}
+
+fn write_file(path: &Path, file: &BanFile) -> io::Result<()> {
+    use io::Write;
+
+    let bytes = serde_json::to_vec(file).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_BAN_FILE_BYTES {
+        return Err(io::Error::from(io::ErrorKind::FileTooLarge));
+    }
+    let parent = ban_directory(path);
+    #[cfg(unix)]
+    let dir = open_directory(parent)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".bans.")
+        .tempfile_in(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    #[cfg(unix)]
+    dir.sync_all()?;
+    Ok(())
+}
+
+fn ban_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    let was_missing = {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = open_directory(path)?;
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        if was_missing {
+            dir.sync_all()?;
+            open_directory(ban_directory(path))?.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
     Ok(())
 }
 
-/// Compact JSON codec for the bans file, written and parsed without a
-/// JSON dependency. Field names match the serde shape of [`BanFile`]
-/// (`bans`, `offenses`, camelCase entries); unknown object keys are
-/// ignored on load and an unusable file is reported as `None` so the
-/// caller warns and starts empty.
-mod bans_io {
-    use std::collections::BTreeMap;
-
-    use super::{BanFile, BanKey, Entry, Offense, Source, rfc3339};
-
-    pub fn write_bans(file: &BanFile) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64 + file.bans.len() * 96);
-        out.extend_from_slice(b"{\"bans\":[");
-        for (index, entry) in file.bans.iter().enumerate() {
-            if index > 0 {
-                out.push(b',');
-            }
-            out.extend_from_slice(b"{\"key\":");
-            write_str(&mut out, &entry.key.to_string());
-            if let Some(until) = entry.until {
-                out.extend_from_slice(b",\"until\":");
-                write_str(&mut out, &rfc3339::format(until));
-            }
-            out.extend_from_slice(b",\"created\":");
-            write_str(&mut out, &rfc3339::format(entry.created));
-            out.extend_from_slice(b",\"reason\":");
-            write_str(&mut out, &entry.reason);
-            out.extend_from_slice(b",\"source\":");
-            write_str(&mut out, &entry.source.to_tag());
-            out.extend_from_slice(b",\"count\":");
-            out.extend_from_slice(entry.count.to_string().as_bytes());
-            out.push(b'}');
-        }
-        out.extend_from_slice(b"],\"offenses\":{");
-        for (index, (key, offense)) in file.offenses.iter().enumerate() {
-            if index > 0 {
-                out.push(b',');
-            }
-            write_str(&mut out, &key.to_string());
-            out.extend_from_slice(b":{\"count\":");
-            out.extend_from_slice(offense.count.to_string().as_bytes());
-            out.extend_from_slice(b",\"last\":");
-            write_str(&mut out, &rfc3339::format(offense.last));
-            out.push(b'}');
-        }
-        out.extend_from_slice(b"}}");
-        out
-    }
-
-    pub fn parse_bans(bytes: &[u8]) -> Option<BanFile> {
-        let value = parse_value(&mut Parser { bytes, pos: 0 })?;
-        let obj = value.as_obj()?;
-        let mut bans = Vec::new();
-        if let Some(items) = field(obj, "bans") {
-            for item in items.as_arr()? {
-                let fields = item.as_obj()?;
-                let key = BanKey::parse(field(fields, "key")?.as_str()?)?;
-                let until = match field(fields, "until") {
-                    None | Some(Json::Null) => None,
-                    Some(Json::Str(text)) => Some(rfc3339::parse(text)?),
-                    Some(_) => return None,
-                };
-                let created = rfc3339::parse(field(fields, "created")?.as_str()?)?;
-                let reason = field(fields, "reason")?.as_str()?.to_owned();
-                let source = Source::parse(field(fields, "source")?.as_str()?)?;
-                let count = u32::try_from(field(fields, "count")?.as_num()?).ok()?;
-                bans.push(Entry {
-                    key,
-                    until,
-                    created,
-                    reason,
-                    source,
-                    count,
-                });
-            }
-        }
-        let mut offenses = BTreeMap::new();
-        if let Some(items) = field(obj, "offenses") {
-            for (key, value) in items.as_obj()? {
-                let fields = value.as_obj()?;
-                let key = BanKey::parse(key)?;
-                let count = u32::try_from(field(fields, "count")?.as_num()?).ok()?;
-                let last = rfc3339::parse(field(fields, "last")?.as_str()?)?;
-                offenses.insert(key, Offense { count, last });
-            }
-        }
-        Some(BanFile { bans, offenses })
-    }
-
-    fn field<'a>(fields: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
-        fields
-            .iter()
-            .find(|(key, _)| key == name)
-            .map(|(_, value)| value)
-    }
-
-    fn write_str(out: &mut Vec<u8>, text: &str) {
-        out.push(b'"');
-        for character in text.chars() {
-            match character {
-                '"' => out.extend_from_slice(b"\\\""),
-                '\\' => out.extend_from_slice(b"\\\\"),
-                '\n' => out.extend_from_slice(b"\\n"),
-                '\r' => out.extend_from_slice(b"\\r"),
-                '\t' => out.extend_from_slice(b"\\t"),
-                control if (control as u32) < 0x20 => {
-                    out.extend_from_slice(format!("\\u{:04x}", control as u32).as_bytes());
-                }
-                other => {
-                    let mut buffer = [0u8; 4];
-                    out.extend_from_slice(other.encode_utf8(&mut buffer).as_bytes());
-                }
-            }
-        }
-        out.push(b'"');
-    }
-
-    enum Json {
-        Null,
-        Num(i64),
-        Str(String),
-        Arr(Vec<Json>),
-        Obj(Vec<(String, Json)>),
-    }
-
-    impl Json {
-        fn as_str(&self) -> Option<&str> {
-            match self {
-                Self::Str(text) => Some(text),
-                _ => None,
-            }
-        }
-
-        fn as_num(&self) -> Option<i64> {
-            match self {
-                Self::Num(value) => Some(*value),
-                _ => None,
-            }
-        }
-
-        fn as_arr(&self) -> Option<&[Json]> {
-            match self {
-                Self::Arr(items) => Some(items),
-                _ => None,
-            }
-        }
-
-        fn as_obj(&self) -> Option<&[(String, Json)]> {
-            match self {
-                Self::Obj(fields) => Some(fields),
-                _ => None,
-            }
-        }
-    }
-
-    struct Parser<'a> {
-        bytes: &'a [u8],
-        pos: usize,
-    }
-
-    fn parse_value(parser: &mut Parser<'_>) -> Option<Json> {
-        parser.skip_ws();
-        match parser.peek()? {
-            b'{' => parser.parse_object(),
-            b'[' => parser.parse_array(),
-            b'"' => parser.parse_string().map(Json::Str),
-            b't' => parser.expect_literal("true").then_some(Json::Num(1)),
-            b'f' => parser.expect_literal("false").then_some(Json::Null),
-            b'n' => parser.expect_literal("null").then_some(Json::Null),
-            b'-' | b'0'..=b'9' => parser.parse_number(),
-            _ => None,
-        }
-    }
-
-    impl Parser<'_> {
-        fn skip_ws(&mut self) {
-            while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-                self.pos += 1;
-            }
-        }
-
-        fn peek(&mut self) -> Option<u8> {
-            self.skip_ws();
-            self.bytes.get(self.pos).copied()
-        }
-
-        fn expect_literal(&mut self, literal: &str) -> bool {
-            if self.bytes.get(self.pos..self.pos + literal.len()) == Some(literal.as_bytes()) {
-                self.pos += literal.len();
-                true
-            } else {
-                false
-            }
-        }
-
-        fn parse_object(&mut self) -> Option<Json> {
-            self.pos += 1; // '{'
-            let mut fields = Vec::new();
-            if self.peek()? == b'}' {
-                self.pos += 1;
-                return Some(Json::Obj(fields));
-            }
-            loop {
-                self.skip_ws();
-                let key = self.parse_string()?;
-                self.skip_ws();
-                if self.bytes.get(self.pos) != Some(&b':') {
-                    return None;
-                }
-                self.pos += 1;
-                let value = parse_value(self)?;
-                fields.push((key, value));
-                match self.peek()? {
-                    b',' => self.pos += 1,
-                    b'}' => {
-                        self.pos += 1;
-                        return Some(Json::Obj(fields));
-                    }
-                    _ => return None,
-                }
-            }
-        }
-
-        fn parse_array(&mut self) -> Option<Json> {
-            self.pos += 1; // '['
-            let mut items = Vec::new();
-            if self.peek()? == b']' {
-                self.pos += 1;
-                return Some(Json::Arr(items));
-            }
-            loop {
-                let value = parse_value(self)?;
-                items.push(value);
-                match self.peek()? {
-                    b',' => self.pos += 1,
-                    b']' => {
-                        self.pos += 1;
-                        return Some(Json::Arr(items));
-                    }
-                    _ => return None,
-                }
-            }
-        }
-
-        fn parse_string(&mut self) -> Option<String> {
-            if self.bytes.get(self.pos) != Some(&b'"') {
-                return None;
-            }
-            self.pos += 1;
-            let mut text = String::new();
-            loop {
-                let byte = *self.bytes.get(self.pos)?;
-                self.pos += 1;
-                match byte {
-                    b'"' => return Some(text),
-                    b'\\' => {
-                        let escape = *self.bytes.get(self.pos)?;
-                        self.pos += 1;
-                        match escape {
-                            b'"' => text.push('"'),
-                            b'\\' => text.push('\\'),
-                            b'/' => text.push('/'),
-                            b'b' => text.push('\u{8}'),
-                            b'f' => text.push('\u{c}'),
-                            b'n' => text.push('\n'),
-                            b'r' => text.push('\r'),
-                            b't' => text.push('\t'),
-                            b'u' => text.push(self.parse_unicode_escape()?),
-                            _ => return None,
-                        }
-                    }
-                    byte if byte < 0x20 => return None,
-                    byte if byte < 0x80 => text.push(byte as char),
-                    _ => {
-                        // A UTF-8 continuation: collect the whole sequence.
-                        let start = self.pos - 1;
-                        let width = utf8_width(byte);
-                        let end = start + width;
-                        let slice = self.bytes.get(start..end)?;
-                        if slice.iter().skip(1).any(|b| b & 0xC0 != 0x80) {
-                            return None;
-                        }
-                        text.push_str(std::str::from_utf8(slice).ok()?);
-                        self.pos = end;
-                    }
-                }
-            }
-        }
-
-        fn parse_unicode_escape(&mut self) -> Option<char> {
-            let high = self.parse_hex4()?;
-            match high {
-                0xD800..=0xDBFF => {
-                    // High surrogate: expect \uDC00..\uDFFF next.
-                    if self.bytes.get(self.pos) != Some(&b'\\')
-                        || self.bytes.get(self.pos + 1) != Some(&b'u')
-                    {
-                        return Some('\u{FFFD}');
-                    }
-                    self.pos += 2;
-                    let low = self.parse_hex4()?;
-                    if (0xDC00..=0xDFFF).contains(&low) {
-                        let combined = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
-                        char::from_u32(combined)
-                    } else {
-                        Some('\u{FFFD}')
-                    }
-                }
-                0xDC00..=0xDFFF => Some('\u{FFFD}'),
-                value => char::from_u32(value),
-            }
-        }
-
-        fn parse_hex4(&mut self) -> Option<u32> {
-            let slice = self.bytes.get(self.pos..self.pos + 4)?;
-            let mut value = 0u32;
-            for byte in slice {
-                let digit = match byte {
-                    b'0'..=b'9' => u32::from(byte - b'0'),
-                    b'a'..=b'f' => u32::from(byte - b'a') + 10,
-                    b'A'..=b'F' => u32::from(byte - b'A') + 10,
-                    _ => return None,
-                };
-                value = value * 16 + digit;
-            }
-            self.pos += 4;
-            Some(value)
-        }
-
-        fn parse_number(&mut self) -> Option<Json> {
-            let start = self.pos;
-            if self.bytes.get(self.pos) == Some(&b'-') {
-                self.pos += 1;
-            }
-            while self
-                .bytes
-                .get(self.pos)
-                .is_some_and(|byte| byte.is_ascii_digit())
-            {
-                self.pos += 1;
-            }
-            if self.bytes.get(self.pos) == Some(&b'.') {
-                self.pos += 1;
-                while self
-                    .bytes
-                    .get(self.pos)
-                    .is_some_and(|byte| byte.is_ascii_digit())
-                {
-                    self.pos += 1;
-                }
-            }
-            let text = self.bytes.get(start..self.pos)?;
-            if text.is_empty() || text == b"-" {
-                return None;
-            }
-            // Counts are integers; the fraction part (never produced by the
-            // writer) truncates harmlessly.
-            let whole = std::str::from_utf8(text).ok()?;
-            Some(Json::Num(whole.parse::<f64>().ok()? as i64))
-        }
-    }
-
-    fn utf8_width(byte: u8) -> usize {
-        match byte {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => 1,
-        }
-    }
+#[cfg(unix)]
+fn open_directory(path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    Ok(fs::File::from(open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?))
 }
 
 /// RFC 3339 (UTC) storage of times, per the workspace convention.
@@ -2551,7 +2326,7 @@ mod tests {
                 ),
             ]),
         };
-        let bytes = bans_io::write_bans(&file);
+        let bytes = serde_json::to_vec(&file).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("\"fd00::/64\""), "{text}");
         assert!(
@@ -2564,7 +2339,7 @@ mod tests {
             "strings are escaped: {text}"
         );
         assert!(!text.contains("\n"), "compact output: {text}");
-        let parsed = bans_io::parse_bans(text.as_bytes()).unwrap();
+        let parsed = parse_ban_file(text.as_bytes()).unwrap();
         assert_eq!(parsed, file);
         // Permanent entries omit the until field.
         assert!(
@@ -2582,9 +2357,62 @@ mod tests {
             b"{\"bans\": [{\"key\": \"1.2.3.4\"}]}",
             b"{\"bans\": [{\"key\": \"1.2.3.4\", \"created\": \"not-a-time\", \"reason\": \"r\", \"source\": \"trap\", \"count\": 1}]}",
         ] {
-            assert!(bans_io::parse_bans(garbage).is_none(), "{:?} must be invalid", String::from_utf8_lossy(garbage));
+            assert!(parse_ban_file(garbage).is_none(), "{:?} must be invalid", String::from_utf8_lossy(garbage));
         }
         // Unknown fields are tolerated on load (upstream behavior).
-        assert!(bans_io::parse_bans(b"{\"bans\": [], \"bogus\": 1, \"offenses\": {}}").is_some());
+        assert!(parse_ban_file(b"{\"bans\": [], \"bogus\": 1, \"offenses\": {}}").is_some());
+    }
+
+    #[test]
+    fn previous_ban_file_fields_keep_their_values() {
+        let old = br#"{
+            "bans": [
+                {"key":"192.0.2.40","until":"1970-01-01T01:00:00Z",
+                 "created":"1970-01-01T08:00:05+0800","reason":"rule \u8bbe\u5907\n",
+                 "source":"jail:login","count":2,"legacy":true},
+                {"key":"2001:db8::/64","created":"1970-01-01T00:00:00Z",
+                 "reason":"manual","source":"manual","count":1}
+            ],
+            "offenses":{
+                "192.0.2.40":{"count":2,"last":"1970-01-01T00:00:05Z","legacy":0}
+            }
+        }"#;
+        let file = parse_ban_file(old).expect("legacy file");
+        assert_eq!(file.bans[0].created, at(5));
+        assert_eq!(file.bans[0].until, Some(at(3600)));
+        assert_eq!(file.bans[0].source, Source::Jail("login".to_owned()));
+        assert_eq!(file.bans[0].reason, "rule 设备\n");
+        assert_eq!(file.bans[1].until, None);
+        assert_eq!(
+            file.offenses[&file.bans[0].key],
+            Offense {
+                count: 2,
+                last: at(5)
+            }
+        );
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert_eq!(parse_ban_file(&bytes), Some(file));
+    }
+
+    #[test]
+    fn offense_capacity_preserves_known_history_without_admitting_new_addresses() {
+        let mut offenses = (0..MAX_OFFENSES as u32)
+            .map(|address| {
+                (
+                    BanKey::V4(Ipv4Addr::from(address)),
+                    Offense {
+                        count: 1,
+                        last: at(0),
+                    },
+                )
+            })
+            .collect();
+        let known = BanKey::V4(Ipv4Addr::from(1));
+        let new = BanKey::V4(Ipv4Addr::from(u32::MAX));
+        assert_eq!(record_offense(&mut offenses, known, at(1)), 2);
+        assert_eq!(record_offense(&mut offenses, new, at(1)), 1);
+        assert_eq!(offenses.len(), MAX_OFFENSES);
+        assert_eq!(offenses[&known].count, 2);
+        assert!(!offenses.contains_key(&new));
     }
 }

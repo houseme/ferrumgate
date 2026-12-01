@@ -24,6 +24,8 @@ pub struct Settings {
     /// Module switch; when off the table keeps serving reads but nothing
     /// new is persisted by the intrusion protection side.
     pub enable: bool,
+    /// Persist passive bans and repeat-offense counts across restarts.
+    pub persist_bans: bool,
     /// Mirror bans into nftables (WP-51); reserved here.
     pub firewall: bool,
     /// Default ban duration in seconds; 0 normalizes to
@@ -50,6 +52,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enable: false,
+            persist_bans: false,
             firewall: false,
             ban_seconds: 0,
             increment: true,

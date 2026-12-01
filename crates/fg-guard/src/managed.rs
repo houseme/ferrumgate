@@ -1,7 +1,10 @@
 //! The bounded directory-mode guard runtime. Only administrator auth-failure
-//! events feed the in-memory table. This runtime does not enforce the table.
+//! events feed the passive ban table.
 
-use std::{future, sync::Arc};
+use std::{
+    future,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result, ensure};
 use fg_config::ConfigStore;
@@ -25,8 +28,7 @@ pub struct ManagedGuard {
 }
 
 impl ManagedGuard {
-    /// Loads the explicit production configuration without opening a persistent
-    /// ban file or starting unsupported event sources, listeners, and firewall jobs.
+    /// Loads the explicit production configuration and the optional ban file.
     pub fn configured(store: &ConfigStore, events: EventBus) -> Result<Option<Self>> {
         let Some(raw) = store.load_raw(FILE_NAME)? else {
             return Ok(None);
@@ -57,7 +59,11 @@ impl ManagedGuard {
         if let Some(problem) = validate::validate(&config).first() {
             anyhow::bail!("invalid guard configuration field {}", problem.field);
         }
-        let service = GuardService::open_memory(&config.settings, events.clone());
+        let service = if config.settings.persist_bans {
+            GuardService::open(store, &config.settings, events.clone())?
+        } else {
+            GuardService::open_memory(&config.settings, events.clone())
+        };
         let engine = Arc::new(JailEngine::new(service, fg_net::banlist::system_clock()));
         engine.reload(&config).context("compile guard jails")?;
         Ok(Some(Self {
@@ -92,22 +98,41 @@ impl fg_core::module::Module for ManagedGuard {
         if *drain.borrow() {
             return Ok(());
         }
-        let _subscription = if self.config.jails.iter().any(|jail| jail.enable) {
+        let stopped = Arc::new(Mutex::new(false));
+        let subscription = if self.config.jails.iter().any(|jail| jail.enable) {
             let engine = self.engine();
+            let stopped = stopped.clone();
             Some(self.events.subscribe(move |event| {
-                observe(&engine, &event);
+                let stopped = stopped.lock().expect("guard event lock");
+                if !*stopped {
+                    observe(&engine, &event);
+                }
                 future::ready(())
             })?)
         } else {
             None
         };
         let _ = drain.wait_for(|stop| *stop).await;
+        drop(subscription);
+        if self.config.settings.persist_bans {
+            tokio::task::spawn_blocking(move || {
+                // Finish a running handler before taking the final snapshot.
+                *stopped.lock().expect("guard event lock") = true;
+                self.engine.service().flush()
+            })
+            .await
+            .context("join guard shutdown flush")??;
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use fg_core::module::Module;
+
     use super::*;
 
     #[tokio::test]
@@ -156,6 +181,42 @@ mod tests {
         observe(&engine, &event);
         assert!(engine.service().is_banned(address.parse()?));
         assert!(!store.data_dir("guard")?.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn persistent_guard_flushes_auth_event_bans_on_drain() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let events = EventBus::default();
+        store.save(
+            FILE_NAME,
+            &serde_json::json!({
+                "settings": {"enable": true, "persistBans": true},
+                "jails": [{
+                    "key": "cafecafe1234", "name": "Failed logins", "enable": true,
+                    "source": "event", "target": "auth.failed", "maxRetry": 1
+                }],
+            }),
+        )?;
+        let guard = ManagedGuard::configured(&store, events.clone())?.context("enabled guard")?;
+        let engine = guard.engine();
+        let (signal, drain) = watch::channel(false);
+        let task = tokio::spawn(guard.run(drain));
+        let address: std::net::IpAddr = "203.0.113.42".parse()?;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !engine.service().is_banned(address) {
+                let mut event = Event::new(Kind::AuthFailed, "auth");
+                event.fields.push(("ip", address.to_string()));
+                events.publish(event);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        signal.send(true)?;
+        task.await??;
+        let restored = ManagedGuard::configured(&store, events)?.context("restart guard")?;
+        assert!(restored.engine().service().is_banned(address));
         Ok(())
     }
 }
