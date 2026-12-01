@@ -851,13 +851,23 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
     }
     let pending = &mut stored.pending;
     let deferred = pending.wait_restart || pending.hold;
-    let reason = if pending.rollback || (!deferred && pending.expired(now)) {
-        Some(RollbackReason::Timeout)
-    } else if pending.boots >= MAX_BOOTS - 1 {
-        Some(RollbackReason::Boots)
+    let activation = if pending.wait_restart {
+        now
     } else {
-        None
+        pending.applied
     };
+    // A guarded activation earlier than registration can neither be
+    // confirmed nor arm a running deadline. Recover before loading it.
+    let unusable_guarded_window =
+        stored.guarded_settings.is_some() && !pending.hold && activation < pending.created;
+    let reason =
+        if pending.rollback || unusable_guarded_window || (!deferred && pending.expired(now)) {
+            Some(RollbackReason::Timeout)
+        } else if pending.boots >= MAX_BOOTS - 1 {
+            Some(RollbackReason::Boots)
+        } else {
+            None
+        };
     let Some(reason) = reason else {
         pending.boots += 1;
         if deferred {
@@ -886,8 +896,8 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
         validate_name(name).context("validate pending rollback configuration name")?;
     }
     if reason == RollbackReason::Timeout && !pending.rollback {
-        // An expired deadline depends on wall time. Latch the decision before
-        // touching any config so a backwards clock cannot resume a partial rollback.
+        // Latch the time-based decision before touching any config so a
+        // later clock adjustment cannot resume a partial rollback.
         pending.rollback = true;
         write_state_locked(dir, &stored).context("persist expired confirmation rollback")?;
     }
@@ -1210,6 +1220,50 @@ mod tests {
             Some(original.as_slice())
         );
         assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_recovery_rejects_activation_before_registration() -> Result<()> {
+        const ORIGINAL: &[u8] = b"{ \"disabledModules\" : [] }\n";
+        const CANDIDATE: &[u8] = b"{\"disabledModules\":[\"ddns\"]}\n";
+
+        for already_activated in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let dir = directory.path();
+            let store = ConfigStore::open(dir)?;
+            store.write_raw(SETTINGS, ORIGINAL)?;
+            assert!(
+                store
+                    .save_settings_wait_restart(Some(ORIGINAL), CANDIDATE, DEFAULT_TIMEOUT)?
+                    .is_some_and(|save| save.changed)
+            );
+            let mut stored = read_state_checked(dir)?.context("guarded registration")?;
+            let registered = stored.pending.created;
+            let earlier = registered - Duration::from_secs(1);
+            if already_activated {
+                // Older processes could publish an activation from a clock
+                // set earlier than the save, but never confirm or arm it.
+                stored.pending.wait_restart = false;
+                stored.pending.applied = earlier;
+                stored.pending.deadline = earlier + DEFAULT_TIMEOUT;
+                stored.pending.boots = 1;
+                let _transaction = lock_state(dir, true)?;
+                write_state_locked(dir, &stored)?;
+            }
+
+            let boot = if already_activated {
+                registered
+            } else {
+                earlier
+            };
+            let recovery = recover(dir, boot)?;
+            assert_eq!(recovery.reason, Some(RollbackReason::Timeout));
+            assert_eq!(recovery.rolled_back, [SETTINGS]);
+            assert!(recovery.resume.is_none());
+            assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(ORIGINAL));
+            assert!(read_state_checked(dir)?.is_none());
+        }
         Ok(())
     }
 
