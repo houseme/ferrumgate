@@ -71,14 +71,18 @@ impl Window {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Metric {
     HostCpu,
+    HostMem,
     HostLoad1,
     ProcRss,
 }
 
 impl Metric {
+    const ALL: [Self; 4] = [Self::HostCpu, Self::HostMem, Self::HostLoad1, Self::ProcRss];
+
     fn label(self) -> &'static str {
         match self {
             Self::HostCpu => "主机 CPU",
+            Self::HostMem => "主机内存使用率",
             Self::HostLoad1 => "主机负载（1 分钟）",
             Self::ProcRss => "进程 RSS",
         }
@@ -86,17 +90,19 @@ impl Metric {
 
     fn unit(self) -> &'static str {
         match self {
-            Self::HostCpu => "%",
+            Self::HostCpu | Self::HostMem => "%",
             Self::HostLoad1 => "",
             Self::ProcRss => " MiB",
         }
     }
 
     fn reading(self, value: Option<f64>) -> Option<f64> {
-        sample_value(value).map(|value| match self {
-            Self::HostCpu | Self::HostLoad1 => value,
-            Self::ProcRss => value / 1_048_576.0,
-        })
+        sample_value(value)
+            .filter(|value| self != Self::HostMem || *value <= 100.0)
+            .map(|value| match self {
+                Self::HostCpu | Self::HostMem | Self::HostLoad1 => value,
+                Self::ProcRss => value / 1_048_576.0,
+            })
     }
 }
 
@@ -116,6 +122,8 @@ struct Series {
 struct Metrics {
     #[serde(default)]
     host_cpu: Series,
+    #[serde(default)]
+    host_mem: Series,
     #[serde(default)]
     host_load1: Series,
     #[serde(default)]
@@ -204,6 +212,16 @@ pub(super) fn PerfHistory() -> impl IntoView {
             }
         })
         .collect_view();
+    let metrics = Metric::ALL
+        .into_iter()
+        .map(|choice| {
+            view! {
+                <button class="quiet" type="button"
+                    aria-pressed=move || (metric.get() == choice).to_string()
+                    on:click=move |_| select_metric(choice)>{choice.label()}</button>
+            }
+        })
+        .collect_view();
 
     view! {
         <section class="module-panel" aria-labelledby="perf-history-heading">
@@ -214,15 +232,7 @@ pub(super) fn PerfHistory() -> impl IntoView {
                     on:click=move |_| update(window.get_untracked())>"刷新历史"</button>
             </div>
             <div class="list-toolbar" role="group" aria-label="历史指标">
-                <button class="quiet" type="button"
-                    aria-pressed=move || (metric.get() == Metric::HostCpu).to_string()
-                    on:click=move |_| select_metric(Metric::HostCpu)>{Metric::HostCpu.label()}</button>
-                <button class="quiet" type="button"
-                    aria-pressed=move || (metric.get() == Metric::HostLoad1).to_string()
-                    on:click=move |_| select_metric(Metric::HostLoad1)>{Metric::HostLoad1.label()}</button>
-                <button class="quiet" type="button"
-                    aria-pressed=move || (metric.get() == Metric::ProcRss).to_string()
-                    on:click=move |_| select_metric(Metric::ProcRss)>{Metric::ProcRss.label()}</button>
+                {metrics}
             </div>
             {move || state.with(|value| match value {
                 HistoryState::Loading => view! {
@@ -235,6 +245,7 @@ pub(super) fn PerfHistory() -> impl IntoView {
                     let selected = metric.get();
                     let series = match selected {
                         Metric::HostCpu => &series.host_cpu,
+                        Metric::HostMem => &series.host_mem,
                         Metric::HostLoad1 => &series.host_load1,
                         Metric::ProcRss => &series.proc_rss,
                     };
@@ -268,11 +279,11 @@ fn render_series(
         }
         .into_any();
     };
-    let max = max.max(if metric == Metric::HostCpu {
-        100.0
-    } else {
-        1.0
-    });
+    let max = match metric {
+        Metric::HostMem => 100.0,
+        Metric::HostCpu => max.max(100.0),
+        Metric::HostLoad1 | Metric::ProcRss => max.max(1.0),
+    };
     let scale = format!(
         "{} 量尺上限 {}。",
         metric.label(),
@@ -336,6 +347,13 @@ mod tests {
                     {"at":"2026-12-01T00:00:00Z","value":null},
                     {"at":"2026-12-01T00:00:05Z","value":0}
                 ],"peak":[null,0]},
+                "hostMem":{"points":[
+                    {"at":"2026-12-01T00:00:00Z","value":null},
+                    {"at":"2026-12-01T00:00:05Z","value":0},
+                    {"at":"2026-12-01T00:00:10Z","value":76.25},
+                    {"at":"2026-12-01T00:00:15Z","value":100},
+                    {"at":"2026-12-01T00:00:20Z","value":101}
+                ]},
                 "hostLoad1":{"points":[
                     {"at":"2026-12-01T00:00:00Z","value":null},
                     {"at":"2026-12-01T00:00:05Z","value":0},
@@ -349,6 +367,21 @@ mod tests {
         assert_eq!(points[0].at, "2026-12-01T00:00:00Z");
         assert_eq!(Metric::HostCpu.reading(points[0].value), None);
         assert_eq!(Metric::HostCpu.reading(points[1].value), Some(0.0));
+        let memory = Metric::HostMem;
+        let points = recent_points(&data.series.host_mem, Window::Minute);
+        assert_eq!(
+            points
+                .iter()
+                .map(|point| memory.reading(point.value))
+                .collect::<Vec<_>>(),
+            [None, Some(0.0), Some(76.25), Some(100.0), None]
+        );
+        assert_eq!(
+            format_metric(memory.reading(points[1].value), memory.unit()),
+            "0.00%"
+        );
+        assert_eq!(memory.reading(Some(-1.0)), None);
+        assert_eq!(memory.reading(Some(f64::INFINITY)), None);
         let load = Metric::HostLoad1;
         let points = recent_points(&data.series.host_load1, Window::Minute);
         assert_eq!(load.reading(points[0].value), None);
