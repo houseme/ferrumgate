@@ -2,11 +2,10 @@
 //! statuses and machine parameters.
 
 use std::{
-    collections::BTreeMap,
     io,
     net::IpAddr,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -18,7 +17,7 @@ use serde::Serialize;
 use tokio::{net::TcpListener, sync::Semaphore};
 
 use crate::{ApiError, ApiRouter, RouteModels, http::run_blocking};
-use fg_core::check::{CheckEnv, CheckResult, Status};
+use fg_core::check::{BoxFut, CheckEnv, CheckResult};
 
 /// Overlay interface names that should not count as direct or carrier NAT.
 const OVERLAY_PREFIXES: [&str; 11] = [
@@ -38,6 +37,9 @@ const OVERLAY_PREFIXES: [&str; 11] = [
 /// Ports whose availability decides whether the host can serve public
 /// traffic directly.
 const SERVED_PORTS: [(u16, &str); 2] = [(80, "port.80"), (443, "port.443")];
+const CLOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub type ClockLookup = Arc<dyn Fn() -> BoxFut<'static, Option<SystemTime>> + Send + Sync>;
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -45,8 +47,9 @@ pub struct SelfcheckResponse {
     pub results: Vec<CheckResult>,
 }
 
-pub(super) fn mount(router: ApiRouter) -> ApiRouter {
+pub(super) fn mount(router: ApiRouter, clock: Option<ClockLookup>) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(1));
+    let clock_slot = Arc::new(Semaphore::new(1));
     router.modeled_route(
         Method::POST,
         "/api/system/selfcheck",
@@ -59,7 +62,14 @@ pub(super) fn mount(router: ApiRouter) -> ApiRouter {
                 || sampled_address_checks(local_interfaces()),
             )
             .await?;
-            results.push(clock_check(None));
+            let skew = if let Some(sample) = clock
+                && let Ok(_permit) = clock_slot.try_acquire_owned()
+            {
+                sample_clock(&sample).await
+            } else {
+                None
+            };
+            results.push(clock_check(skew));
             results.extend(port_checks().await);
             Ok::<_, ApiError>(Json(SelfcheckResponse { results }))
         },
@@ -196,38 +206,25 @@ fn port_check_result(id: &'static str, bound: io::Result<()>) -> CheckResult {
     }
 }
 
-/// Estimates clock skew from an HTTP `Date` header captured by the caller;
-/// the probe's response hook supplies the header once wired end to end.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn skew_from_date_header(header: &str, now: SystemTime) -> Option<Duration> {
-    let parsed = time::OffsetDateTime::parse(
-        header.trim(),
-        &time::format_description::well_known::Rfc3339,
+async fn sample_clock(sample: &ClockLookup) -> Option<Duration> {
+    let wall = SystemTime::now();
+    let started = Instant::now();
+    let remote = tokio::time::timeout(CLOCK_TIMEOUT, sample()).await.ok()??;
+    let elapsed = started.elapsed();
+    if wall.elapsed().ok()?.abs_diff(elapsed) >= Duration::from_secs(1) {
+        return None;
+    }
+    Some(
+        wall.checked_add(elapsed / 2)?
+            .duration_since(remote)
+            .unwrap_or_else(|error| error.duration()),
     )
-    .ok()?;
-    let server = parsed.into();
-    now.duration_since(server).ok().or_else(|| {
-        server
-            .duration_since(now)
-            .ok()
-            .map(|delta| Duration::from_secs(delta.as_secs()))
-    })
-}
-
-/// Parameters stay deterministic for tests.
-#[allow(dead_code)]
-fn _params_shape() -> BTreeMap<&'static str, String> {
-    BTreeMap::new()
-}
-
-#[allow(dead_code)]
-fn _status_shape() -> Status {
-    Status::Ok
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fg_core::check::Status;
 
     #[test]
     fn failed_interface_sampling_reports_unavailable() {
@@ -366,21 +363,5 @@ mod tests {
             clock_check(Some(Duration::from_secs(700))).status,
             Status::Fail
         );
-    }
-
-    #[test]
-    fn date_header_skew_is_measured() {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
-        let fresh = "1970-01-12T13:46:40Z"; // 1_000_000 seconds
-        assert_eq!(
-            skew_from_date_header(fresh, now),
-            Some(Duration::from_secs(0))
-        );
-        let stale = "1970-01-12T13:46:30Z"; // ten seconds behind
-        assert_eq!(
-            skew_from_date_header(stale, now),
-            Some(Duration::from_secs(10))
-        );
-        assert_eq!(skew_from_date_header("not a date", now), None);
     }
 }

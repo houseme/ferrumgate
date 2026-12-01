@@ -34,6 +34,8 @@ pub struct SystemRoutes {
     pub public_ip: publicip::Lookup,
     /// Performs one HEAD request for the probe; the host crate owns TLS.
     pub probe_head: probe::HeadLookup,
+    /// Samples an explicitly configured time reference during self-check.
+    pub clock: Option<selfcheck::ClockLookup>,
     /// Configuration storage for onboarding state.
     pub onboarding_store: Arc<fg_config::ConfigStore>,
     /// The batch-apply hold shared with the modules.
@@ -93,7 +95,7 @@ impl SystemRoutes {
         let public_ip = publicip::PublicIpCache::new(self.public_ip);
         let onboarding_store = self.onboarding_store;
         let router = probe::mount(router, self.probe_head);
-        let router = selfcheck::mount(router);
+        let router = selfcheck::mount(router, self.clock);
         let external_logs = PathBuf::from(&source.settings.log_dir);
         let external_logs = (!source.settings.disable_log_persist && external_logs.is_absolute())
             .then_some(external_logs);

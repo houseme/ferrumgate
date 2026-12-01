@@ -197,6 +197,7 @@ fg-net.workspace = true
 fg-service.workspace = true
 getrandom.workspace = true
 http-body-util.workspace = true
+httpdate.workspace = true
 hyper.workspace = true
 hyper-rustls.workspace = true
 hyper-util.workspace = true

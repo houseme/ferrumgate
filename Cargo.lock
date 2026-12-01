@@ -1236,6 +1236,7 @@ dependencies = [
  "h2",
  "hickory-proto",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-rustls",
  "hyper-util",

@@ -1,13 +1,22 @@
 //! Default public-address lookup: try each public echo service for the
 //! family until one answers with a parseable address.
 
-use std::{net::IpAddr, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    net::IpAddr,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use anyhow::Result;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Bytes;
+use hyper::{Uri, body::Bytes, header};
 
-use fg_admin::publicip::{Family, Lookup};
+use fg_admin::{
+    ClockLookup,
+    publicip::{Family, Lookup},
+};
+use fg_core::settings::Settings;
 
 /// Third-party echo services, mirroring the upstream defaults; users can
 /// point these elsewhere once the settings surface them.
@@ -24,10 +33,9 @@ const IPV6_URLS: [&str; 4] = [
     "https://v6.ident.me",
 ];
 
-/// Builds the probe's HEAD lookup: a pooled client that accepts any
-/// certificate, reporting only the status code.
+/// Builds the probe's HEAD lookup, reporting only the status code.
 pub fn probe_head() -> Result<fg_admin::probe::HeadLookup> {
-    let client = fg_gateway_client()?;
+    let client = fg_gateway_client(false)?;
     Ok(Arc::new(move |hostport: String, https: bool| {
         let client = client.clone();
         let authority = format!("{}://{hostport}/", if https { "https" } else { "http" });
@@ -50,7 +58,7 @@ pub fn probe_head() -> Result<fg_admin::probe::HeadLookup> {
 
 /// Builds the production lookup used by the management process.
 pub fn lookup() -> Result<Lookup> {
-    let client = fg_gateway_client()?;
+    let client = fg_gateway_client(false)?;
     Ok(Arc::new(move |family: Family| {
         let client = client.clone();
         Box::pin(async move {
@@ -75,6 +83,81 @@ pub fn lookup() -> Result<Lookup> {
     }))
 }
 
+/// Optional operator-selected time reference. Configuration never comes
+/// from the self-check request, and restricted instances skip the HEAD.
+pub fn clock_lookup(
+    settings: tokio::sync::watch::Receiver<Arc<Settings>>,
+) -> Result<Option<ClockLookup>> {
+    let Some(value) = std::env::var_os("FERRUMGATE_CLOCK_URL") else {
+        return Ok(None);
+    };
+    let Some(uri) = value.to_str().and_then(clock_uri) else {
+        tracing::warn!("FERRUMGATE_CLOCK_URL is not a valid clock reference");
+        return Ok(None);
+    };
+    let client = fg_gateway_client(uri.scheme_str() == Some("http"))?;
+    Ok(Some(clock_lookup_at(uri, client, settings)))
+}
+
+fn clock_uri(value: &str) -> Option<Uri> {
+    if value.len() > 2048 || value.contains('#') {
+        return None;
+    }
+    let uri = value.parse::<Uri>().ok()?;
+    if uri.authority()?.as_str().contains('@') || uri.query().is_some() {
+        return None;
+    }
+    let host = uri.host()?;
+    match uri.scheme_str()? {
+        "https" => Some(uri),
+        "http"
+            if host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()) =>
+        {
+            Some(uri)
+        }
+        _ => None,
+    }
+}
+
+fn clock_lookup_at(
+    uri: Uri,
+    client: HttpClient,
+    settings: tokio::sync::watch::Receiver<Arc<Settings>>,
+) -> ClockLookup {
+    Arc::new(move || {
+        let restricted = settings.borrow().restrict_outbound;
+        let client = client.clone();
+        let uri = uri.clone();
+        Box::pin(async move {
+            if restricted {
+                return None;
+            }
+            let request = hyper::Request::head(uri)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .body(Full::new(Bytes::new()))
+                .ok()?;
+            let response = client.request(request).await.ok()?;
+            if !response.status().is_success() || response.headers().contains_key(header::AGE) {
+                return None;
+            }
+            single_http_date(response.headers())
+        })
+    })
+}
+
+fn single_http_date(headers: &hyper::HeaderMap) -> Option<SystemTime> {
+    let all = headers.get_all(header::DATE);
+    let mut dates = all.iter();
+    let date = dates.next()?.to_str().ok()?;
+    if dates.next().is_some() {
+        return None;
+    }
+    httpdate::parse_http_date(date).ok()
+}
+
 fn matches_family(address: IpAddr, family: Family) -> bool {
     match family {
         Family::Ipv4 => address.is_ipv4(),
@@ -87,7 +170,7 @@ type HttpClient = hyper_util::client::legacy::Client<
     Full<Bytes>,
 >;
 
-fn fg_gateway_client() -> Result<HttpClient> {
+fn fg_gateway_client(allow_plain: bool) -> Result<HttpClient> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -96,11 +179,13 @@ fn fg_gateway_client() -> Result<HttpClient> {
     .expect("default protocol versions")
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_only()
-        .enable_http1()
-        .build();
+    let connector = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(tls);
+    let connector = if allow_plain {
+        connector.https_or_http()
+    } else {
+        connector.https_only()
+    };
+    let https = connector.enable_http1().build();
     Ok(
         hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
             .retry_canceled_requests(false)
@@ -127,4 +212,30 @@ async fn fetch(client: &HttpClient, url: &str) -> Result<IpAddr> {
         .find_map(|token| token.parse::<IpAddr>().ok())
         .ok_or_else(|| anyhow::anyhow!("响应不含地址"))?;
     Ok(address)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clock_uri;
+
+    #[test]
+    fn clock_reference_requires_tls_or_literal_loopback() {
+        for valid in [
+            "https://reference.test/time",
+            "http://127.0.0.1:123/time",
+            "http://[::1]:123/time",
+        ] {
+            assert!(clock_uri(valid).is_some(), "rejected {valid}");
+        }
+        for invalid in [
+            "/time",
+            "http://reference.test/time",
+            "http://localhost/time",
+            "https://user:secret@reference.test/time",
+            "https://reference.test/?secret=1",
+            "https://reference.test/#label",
+        ] {
+            assert!(clock_uri(invalid).is_none(), "accepted {invalid}");
+        }
+    }
 }

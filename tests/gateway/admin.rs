@@ -23,6 +23,130 @@ use super::common::{
 
 #[cfg(unix)]
 #[tokio::test]
+async fn management_selfcheck_uses_the_configured_clock_reference() -> Result<()> {
+    use std::time::{Duration, SystemTime};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let reference = Origin::spawn(move |stream| {
+        let observed = observed.clone();
+        serve_http(stream, move |request| {
+            let sample = observed.fetch_add(1, Ordering::Relaxed);
+            async move {
+                assert_eq!(request.method(), Method::HEAD);
+                assert_eq!(request.uri().path(), "/clock");
+                assert_eq!(request.headers()[header::CACHE_CONTROL], "no-cache");
+                let mut response = hyper::Response::builder().header(
+                    header::DATE,
+                    httpdate::fmt_http_date(SystemTime::now() - Duration::from_secs(120)),
+                );
+                if sample == 1 {
+                    response = response.header(header::AGE, "25");
+                }
+                response.body(full("")).unwrap()
+            }
+        })
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    let (accounts, _) = fg_auth::AccountManager::open(store, Some("clock-check-initial$1"))?;
+    accounts.change_credentials("clock-check-initial$1", "operator", "clock-check-fixture$1")?;
+    drop(accounts);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .arg("run")
+        .arg("-c")
+        .arg(directory.path())
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env(
+            "FERRUMGATE_CLOCK_URL",
+            format!("http://{}/clock", reference.addr),
+        )
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut logs = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+    let address = wait_listener(&mut logs, "management ready").await?;
+    let access = |cookie: Option<&str>| -> Result<_> {
+        let mut req = request(Method::POST, "/api/system/selfcheck", "localhost", full(""));
+        if let Some(cookie) = cookie {
+            req.headers_mut().insert(header::COOKIE, cookie.parse()?);
+        }
+        Ok(req)
+    };
+    let mut client = http_client(connect(address).await?).await?;
+    let response = send(&mut client, access(None)?).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+
+    let mut login = request(
+        Method::POST,
+        "/api/login",
+        "localhost",
+        full(json!({"username":"operator","password":"clock-check-fixture$1"}).to_string()),
+    );
+    login
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    let response = send(&mut client, login).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    for expected in ["time.drift", "time.unavailable"] {
+        let response = send(&mut client, access(Some(&cookie))?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        let clock = value["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|result| result["id"] == expected)
+            .context("expected clock result")?;
+        if expected == "time.drift" {
+            assert_eq!(clock["status"], "warn");
+            let skew = clock["params"]["skewSeconds"]
+                .as_str()
+                .context("clock skew")?
+                .parse::<u64>()?;
+            assert!((119..=122).contains(&skew), "clock skew: {skew}");
+        }
+    }
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    let (status, saved) = get_admin_settings(&mut client, &cookie).await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut saved = saved;
+    saved["restrictOutbound"] = json!(true);
+    let mut put = request(
+        Method::PUT,
+        "/api/system/settings",
+        "localhost",
+        full(saved.to_string()),
+    );
+    put.headers_mut().insert(header::COOKIE, cookie.parse()?);
+    put.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    assert_eq!(send(&mut client, put).await?.status(), StatusCode::OK);
+    let response = send(&mut client, access(Some(&cookie))?).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert!(
+        value["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|result| result["id"] == "time.unavailable")
+    );
+    assert_eq!(requests.load(Ordering::Relaxed), 2);
+    stop_management(&mut child).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_run_starts_management_on_first_boot_and_drains() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 

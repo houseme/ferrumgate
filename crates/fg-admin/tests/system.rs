@@ -63,6 +63,7 @@ fn system_routes(config_dir: PathBuf, settings: Settings) -> SystemRoutes {
             Box::pin(async { Err("测试中不探测".to_owned()) })
                 as std::pin::Pin<Box<dyn std::future::Future<Output = Result<u16, String>> + Send>>
         }),
+        clock: None,
         onboarding_store: {
             let dir = tempfile::tempdir().unwrap();
             fg_config::ConfigStore::open(dir.path()).unwrap()
@@ -269,6 +270,7 @@ async fn configuration_history_reports_bounded_metadata_to_administrator_session
         settings: Arc::new(Settings::default()),
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
+        clock: None,
         onboarding_store: store,
         hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse()?,
@@ -816,6 +818,7 @@ async fn onboarding_scenes_done_and_dismiss_follow_the_validation_rules() -> Res
         settings: Arc::new(Settings::default()),
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
+        clock: None,
         onboarding_store: store.clone(),
         hold: std::sync::Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse().unwrap(),
@@ -960,6 +963,7 @@ async fn confirmation_status_is_bounded_read_only_and_admin_session_only() -> Re
         settings: Arc::new(Settings::default()),
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
+        clock: None,
         onboarding_store: store,
         hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse()?,
@@ -1297,6 +1301,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         settings: Arc::new(Settings::default()),
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
+        clock: None,
         onboarding_store: store.clone(),
         hold: hold.clone(),
         admin_listen: "127.0.0.2:16680".parse().unwrap(),
