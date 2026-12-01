@@ -10,6 +10,7 @@ use crate::{
 };
 
 const CONTAINERS_PATH: &str = "api/docker/containers";
+const CONTAINER_LIST_NOT_FOUND: &str = "此实例未提供 Docker 清单接口。";
 const IMAGES_PATH: &str = "api/docker/images";
 const IMAGE_DISK_USAGE_PATH: &str = "api/docker/disk-usage/images";
 const VOLUMES_PATH: &str = "api/docker/volumes";
@@ -32,18 +33,18 @@ impl Container {
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| self.id.get(..12).unwrap_or("未命名容器"))
     }
+}
 
-    fn state_label(&self) -> &'static str {
-        match self.state.as_str() {
-            "created" => "已创建",
-            "restarting" => "重启中",
-            "running" => "运行中",
-            "removing" => "移除中",
-            "paused" => "已暂停",
-            "exited" => "已退出",
-            "dead" => "已停止",
-            _ => "未知",
-        }
+fn container_state_label(state: &str) -> &'static str {
+    match state {
+        "created" => "已创建",
+        "restarting" => "重启中",
+        "running" => "运行中",
+        "removing" => "移除中",
+        "paused" => "已暂停",
+        "exited" => "已退出",
+        "dead" => "已停止",
+        _ => "未知",
     }
 }
 
@@ -59,6 +60,38 @@ struct Stats {
     blk_read_bytes: u64,
     blk_write_bytes: u64,
     pids: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerDetails {
+    id: String,
+    state: ContainerDetailState,
+    restart_count: u64,
+    resources: ResourceLimits,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerDetailState {
+    status: String,
+    oom_killed: bool,
+    exit_code: i64,
+    health: Option<ContainerHealth>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContainerHealth {
+    status: String,
+    failing_streak: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceLimits {
+    memory: Option<i64>,
+    nano_cpus: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -125,10 +158,46 @@ enum InventoryRead {
     Failed(&'static str),
 }
 
-struct Selection {
+#[derive(Clone, PartialEq, Eq)]
+struct ContainerTarget {
+    id: String,
     name: String,
-    path: String,
-    snapshot: Load<Stats>,
+    kind: ContainerRead,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContainerRead {
+    Details,
+    Stats,
+}
+
+impl ContainerRead {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Details => "详情",
+            Self::Stats => "统计",
+        }
+    }
+
+    fn path(self, id: &str) -> Option<String> {
+        valid_container_id(id).then(|| {
+            let suffix = match self {
+                Self::Details => "",
+                Self::Stats => "/stats",
+            };
+            format!("{CONTAINERS_PATH}/{id}{suffix}")
+        })
+    }
+}
+
+enum ContainerSnapshot {
+    Details(ContainerDetails),
+    Stats(Stats),
+}
+
+struct Selection {
+    target: ContainerTarget,
+    snapshot: Load<ContainerSnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -149,9 +218,16 @@ struct ImageDiskUsage {
     image_count: u64,
 }
 
-fn stats_path(id: &str) -> Option<String> {
-    ((12..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| format!("{CONTAINERS_PATH}/{id}/stats"))
+fn valid_container_id(id: &str) -> bool {
+    (12..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn matching_container_id(actual: &str, requested: &str) -> bool {
+    actual.len() == 64
+        && valid_container_id(actual)
+        && actual
+            .get(..requested.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(requested))
 }
 
 fn image_history_path(id: &str) -> Option<String> {
@@ -237,29 +313,64 @@ fn remember_inventory_page(filtered: Option<&[usize]>, requested_page: RwSignal<
     }
 }
 
-fn load_stats(
+fn load_container_selection(
+    target: ContainerTarget,
     selected: RwSignal<Option<Selection>>,
     busy: RwSignal<bool>,
-    name: String,
-    path: String,
+    containers: RwSignal<Option<Vec<Container>>>,
+    read: RwSignal<InventoryRead>,
 ) {
+    if read.get_untracked() != InventoryRead::Ready || busy.get_untracked() {
+        return;
+    }
+    let Some(path) = target.kind.path(&target.id) else {
+        return;
+    };
     busy.set(true);
     selected.set(Some(Selection {
-        name: name.clone(),
-        path: path.clone(),
+        target: target.clone(),
         snapshot: Load::Pending,
     }));
     spawn_local(async move {
-        let snapshot = match api::get(&path).await {
-            Ok(stats) => Load::Ready(stats),
-            Err(error) => Load::Failed(notice(error, "容器或统计接口不存在。")),
+        let result = match target.kind {
+            ContainerRead::Details => {
+                api::get::<ContainerDetails>(&path)
+                    .await
+                    .and_then(|details| {
+                        if matching_container_id(&details.id, &target.id) {
+                            Ok(ContainerSnapshot::Details(details))
+                        } else {
+                            Err(Error::BadResponse)
+                        }
+                    })
+            }
+            ContainerRead::Stats => api::get(&path).await.map(ContainerSnapshot::Stats),
         };
-        let _ = selected.try_set(Some(Selection {
-            name,
-            path,
-            snapshot,
-        }));
-        let _ = busy.try_set(false);
+        batch(|| {
+            match result {
+                Err(error @ Error::Http(401 | 403)) => {
+                    let _ = selected.try_set(None);
+                    finish_inventory_read(containers, read, Err(error), CONTAINER_LIST_NOT_FOUND);
+                }
+                result => {
+                    let _ = selected.try_update(|selection| {
+                        if let Some(selection) = selection
+                            && selection.target == target
+                        {
+                            let not_found = match target.kind {
+                                ContainerRead::Details => "容器或详情接口不存在。",
+                                ContainerRead::Stats => "容器或统计接口不存在。",
+                            };
+                            selection.snapshot = match result {
+                                Ok(snapshot) => Load::Ready(snapshot),
+                                Err(error) => Load::Failed(notice(error, not_found)),
+                            };
+                        }
+                    });
+                }
+            }
+            let _ = busy.try_set(false);
+        });
     });
 }
 
@@ -296,9 +407,12 @@ pub fn DockerView() -> impl IntoView {
     let containers = RwSignal::new(None::<Vec<Container>>);
     let read = RwSignal::new(InventoryRead::Idle);
     let selected = RwSignal::new(None::<Selection>);
-    let stats_busy = RwSignal::new(false);
-    let can_read_stats =
-        Memo::new(move |_| read.get() == InventoryRead::Ready && !stats_busy.get());
+    let selection_busy = RwSignal::new(false);
+    let can_read_selection =
+        Memo::new(move |_| read.get() == InventoryRead::Ready && !selection_busy.get());
+    let select = Callback::new(move |target| {
+        load_container_selection(target, selected, selection_busy, containers, read)
+    });
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
@@ -315,7 +429,7 @@ pub fn DockerView() -> impl IntoView {
                             &row.id,
                             &row.image,
                             &row.state,
-                            row.state_label(),
+                            container_state_label(&row.state),
                         ]
                     },
                     |(_, left), (_, right)| {
@@ -331,23 +445,17 @@ pub fn DockerView() -> impl IntoView {
     Effect::new(move |_| {
         matching.with(|filtered| remember_inventory_page(filtered.as_deref(), requested_page));
     });
-    let refresh = move || {
-        load_inventory(
-            containers,
-            read,
-            CONTAINERS_PATH,
-            "此实例未提供 Docker 清单接口。",
-        )
-    };
+    let refresh =
+        move || load_inventory(containers, read, CONTAINERS_PATH, CONTAINER_LIST_NOT_FOUND);
     refresh();
 
     view! {
         <section class="overview configuration-view">
             <div class="overview-heading">
                 <h1>"Docker"</h1>
-                <button type="button" class="quiet" disabled=move || read.get() == InventoryRead::Pending || stats_busy.get()
+                <button type="button" class="quiet" disabled=move || read.get() == InventoryRead::Pending || selection_busy.get()
                     on:click=move |_| {
-                        if read.get_untracked() != InventoryRead::Pending && !stats_busy.get_untracked() {
+                        if read.get_untracked() != InventoryRead::Pending && !selection_busy.get_untracked() {
                             selected.set(None);
                             refresh();
                         }
@@ -368,31 +476,30 @@ pub fn DockerView() -> impl IntoView {
                     {move || inventory_status(read.get(), containers.with(Option::is_some), "正在读取容器…")}
                 </div>
                 {move || matching.with(|filtered| containers.with(|rows| rows.as_ref().map(|rows|
-                    container_table(rows, filtered.as_deref().unwrap_or_default(), requested_page, selected, stats_busy, can_read_stats),
+                    container_table(rows, filtered.as_deref().unwrap_or_default(), requested_page, select, can_read_selection),
                 )))}
             </section>
             {move || selected.with(|selection| {
                 selection.as_ref().map(|selection| {
-                    let name = selection.name.clone();
-                    let path = selection.path.clone();
+                    let target = selection.target.clone();
+                    let resource = target.kind.label();
+                    let heading = format!("容器{resource} · {}", target.name);
+                    let refresh_label = format!("刷新{resource}");
                     let snapshot = match &selection.snapshot {
-                        Load::Pending => view! { <p role="status">"正在读取统计…"</p> }.into_any(),
+                        Load::Pending => view! { <p role="status">{format!("正在读取{resource}…")}</p> }.into_any(),
                         Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
-                        Load::Ready(stats) => stats_view(stats).into_any(),
+                        Load::Ready(ContainerSnapshot::Details(details)) => details_view(details).into_any(),
+                        Load::Ready(ContainerSnapshot::Stats(stats)) => stats_view(stats).into_any(),
                     };
-                    let refresh_name = name.clone();
                     view! {
                         <section class="module-panel configuration-panel">
-                            <h2>"容器统计 · "{name}</h2>
-                            <div class="perf-card-body">
-                                <button type="button" class="quiet" disabled=move || !can_read_stats.get()
-                                    on:click=move |_| {
-                                        if can_read_stats.get_untracked() {
-                                            load_stats(selected, stats_busy, refresh_name.clone(), path.clone());
-                                        }
-                                    }>"刷新统计"</button>
-                                {snapshot}
+                            <h2>{heading}</h2>
+                            <div class="list-toolbar">
+                                <button type="button" class="quiet" disabled=move || !can_read_selection.get()
+                                    on:click=move |_| select.run(target.clone())>{refresh_label}</button>
+                                <button type="button" class="quiet" on:click=move |_| selected.set(None)>"关闭"</button>
                             </div>
+                            <div class="perf-card-body">{snapshot}</div>
                         </section>
                     }
                 })
@@ -826,9 +933,8 @@ fn container_table(
     rows: &[Container],
     filtered: &[usize],
     requested: RwSignal<usize>,
-    selected: RwSignal<Option<Selection>>,
-    stats_busy: RwSignal<bool>,
-    can_read_stats: Memo<bool>,
+    select: Callback<ContainerTarget>,
+    can_read_selection: Memo<bool>,
 ) -> AnyView {
     if rows.is_empty() {
         return view! { <p class="list-empty" role="status">"暂无容器。"</p> }.into_any();
@@ -843,24 +949,37 @@ fn container_table(
         .map(|&index| &rows[index])
         .map(|item| {
             let name = item.label().chars().take(255).collect::<String>();
-            let selected_name = name.clone();
             let image = item.image.chars().take(255).collect::<String>();
-            let state = item.state_label();
-            let path = stats_path(&item.id);
-            let valid = path.is_some();
-            let action_label = format!("读取统计 · {name}");
+            let state = container_state_label(&item.state);
+            let id = valid_container_id(&item.id).then(|| item.id.clone());
+            let actions = [ContainerRead::Details, ContainerRead::Stats]
+                .into_iter()
+                .map(|kind| {
+                    let target = id.as_ref().map(|id| ContainerTarget {
+                        id: id.clone(),
+                        name: name.clone(),
+                        kind,
+                    });
+                    let valid = target.is_some();
+                    let action = format!("读取{}", kind.label());
+                    let action_label = format!("{action} · {name}");
+                    view! {
+                        <td>
+                            <button type="button" class="quiet" aria-label=action_label
+                                disabled=move || !valid || !can_read_selection.get()
+                                on:click=move |_| {
+                                    if let Some(target) = &target {
+                                        select.run(target.clone());
+                                    }
+                                }>{action}</button>
+                        </td>
+                    }
+                })
+                .collect_view();
             view! {
                 <tr>
                     <th scope="row">{name}</th><td>{image}</td><td>{state}</td>
-                    <td>
-                        <button type="button" class="quiet" aria-label=action_label
-                            disabled=move || !valid || !can_read_stats.get()
-                            on:click=move |_| {
-                                if can_read_stats.get_untracked() && let Some(path) = &path {
-                                    load_stats(selected, stats_busy, selected_name.clone(), path.clone());
-                                }
-                            }>"读取统计"</button>
-                    </td>
+                    {actions}
                 </tr>
             }
         })
@@ -869,7 +988,7 @@ fn container_table(
         <div class="table-scroll configuration-panel">
             <table>
                 <thead><tr><th scope="col">"容器名称"</th><th scope="col">"镜像"</th>
-                    <th scope="col">"状态"</th><th scope="col">"统计"</th></tr></thead>
+                    <th scope="col">"状态"</th><th scope="col">"详情"</th><th scope="col">"统计"</th></tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
@@ -910,6 +1029,61 @@ fn bytes_label(bytes: u64) -> String {
             || format!("{bytes} B"),
             |(scale, unit)| format!("{:.1} {unit}", bytes as f64 / scale as f64),
         )
+}
+
+fn details_view(details: &ContainerDetails) -> impl IntoView + use<> {
+    let state = container_state_label(&details.state.status);
+    let restarts = details.restart_count;
+    let exit_code = matches!(details.state.status.as_str(), "exited" | "dead")
+        .then_some(details.state.exit_code);
+    let oom = if details.state.oom_killed {
+        "是"
+    } else {
+        "否"
+    };
+    let health = match details
+        .state
+        .health
+        .as_ref()
+        .map(|health| health.status.as_str())
+    {
+        None | Some("none") => "未配置",
+        Some("starting") => "启动中",
+        Some("healthy") => "健康",
+        Some("unhealthy") => "不健康",
+        Some(_) => "未知",
+    };
+    let failures = details
+        .state
+        .health
+        .as_ref()
+        .map(|health| health.failing_streak);
+    let memory = match details
+        .resources
+        .memory
+        .and_then(|bytes| u64::try_from(bytes).ok())
+    {
+        Some(0) => "未设置".to_owned(),
+        Some(bytes) => bytes_label(bytes),
+        None => "未知".to_owned(),
+    };
+    let cpu = match details.resources.nano_cpus {
+        Some(0) => "未设置".to_owned(),
+        Some(nano_cpus @ 1..) => format!("{:.3} 核", nano_cpus as f64 / 1_000_000_000.0),
+        _ => "未知".to_owned(),
+    };
+    view! {
+        <dl class="perf-readings">
+            <div><dt>"状态"</dt><dd>{state}</dd></div>
+            <div><dt>"健康检查"</dt><dd>{health}</dd></div>
+            {failures.map(|count| view! { <div><dt>"健康检查连续失败次数"</dt><dd>{count}</dd></div> })}
+            <div><dt>"重启次数"</dt><dd>{restarts}</dd></div>
+            {exit_code.map(|code| view! { <div><dt>"退出码"</dt><dd>{code}</dd></div> })}
+            <div><dt>"因内存不足终止"</dt><dd>{oom}</dd></div>
+            <div><dt>"内存限额"</dt><dd>{memory}</dd></div>
+            <div><dt>"CPU 核数限额"</dt><dd>{cpu}</dd></div>
+        </dl>
+    }
 }
 
 fn stats_view(stats: &Stats) -> impl IntoView + use<> {
@@ -998,22 +1172,41 @@ mod tests {
     }
 
     #[test]
-    fn stats_requests_only_use_hexadecimal_container_ids() {
+    fn details_and_stats_requests_only_use_hexadecimal_container_ids() {
         assert_eq!(
-            stats_path("0123456789ab").as_deref(),
+            ContainerRead::Details.path("0123456789ab").as_deref(),
+            Some("api/docker/containers/0123456789ab")
+        );
+        assert_eq!(
+            ContainerRead::Stats.path("0123456789ab").as_deref(),
             Some("api/docker/containers/0123456789ab/stats")
         );
-        assert!(stats_path(&"F".repeat(64)).is_some());
-        for bad in [
-            "",
-            "0123456789a",
-            "0123456789a/extra",
-            "0123456789a%2f",
-            "0123456789ag",
-        ] {
-            assert!(stats_path(bad).is_none());
+        for kind in [ContainerRead::Details, ContainerRead::Stats] {
+            assert!(kind.path(&"F".repeat(64)).is_some());
+            for bad in [
+                "",
+                "0123456789a",
+                "0123456789a/extra",
+                "0123456789a%2f",
+                "0123456789ag",
+                &"0".repeat(65),
+            ] {
+                assert!(kind.path(bad).is_none());
+            }
         }
-        assert!(stats_path(&"0".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn detail_identity_requires_a_complete_matching_reply_id() {
+        let id = "0123456789abcdef".repeat(4);
+        assert!(matching_container_id(&id, &id));
+        assert!(matching_container_id(&id, "0123456789AB"));
+        assert!(!matching_container_id(&id[..12], &id[..12]));
+        assert!(!matching_container_id(&id, "123456789abc"));
+        assert!(!matching_container_id(
+            &format!("{}?", &id[..63]),
+            &id[..12]
+        ));
     }
 
     #[test]
