@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    net::SocketAddr,
     sync::Arc,
 };
 
@@ -41,28 +42,47 @@ pub(super) fn check_batch_listeners(
     store: &ConfigStore,
     body: &serde_json::Value,
 ) -> Result<Vec<PathRisk>, ApiError> {
+    check_batch_listeners_with(store, body, |tcp| {
+        super::listener_preflight::probe(CONFIG, &["listenIp", "port"], tcp, Vec::new())
+    })
+}
+
+fn check_batch_listeners_with(
+    store: &ConfigStore,
+    body: &serde_json::Value,
+    probe: impl FnOnce(Vec<SocketAddr>) -> Vec<PathRisk>,
+) -> Result<Vec<PathRisk>, ApiError> {
     let batch = BatchEnable::deserialize(body).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid Web listener batch candidate",
         )
     })?;
-    let config = match store.load::<FileConfig>(CONFIG).map_err(|_| internal())? {
-        Loaded::Found(config) => config,
-        Loaded::Missing => FileConfig::default(),
-    };
-    let tcp = routes::batch_enable_listeners(config, batch).map_err(|error| match error {
-        routes::Failure::Api(status, message) => ApiError::new(status, message),
-        routes::Failure::Problems(_) => {
-            ApiError::new(StatusCode::BAD_REQUEST, "invalid Web configuration")
-        }
-    })?;
-    Ok(super::listener_preflight::probe(
-        CONFIG,
-        &["listenIp", "port"],
-        tcp,
-        Vec::new(),
-    ))
+    let raw = store.load_raw(CONFIG).map_err(|_| internal())?;
+    let config = raw
+        .as_deref()
+        .map(serde_json::from_slice::<FileConfig>)
+        .transpose()
+        .map_err(|_| internal())?
+        .unwrap_or_default();
+    let findings = routes::batch_enable_listeners(config, batch)
+        .map(probe)
+        .map_err(|error| match error {
+            routes::Failure::Api(status, message) => ApiError::new(status, message),
+            routes::Failure::Problems(_) => {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid Web configuration")
+            }
+        });
+    if !store
+        .raw_matches(CONFIG, raw.as_deref())
+        .map_err(|_| internal())?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Web configuration changed during preflight",
+        ));
+    }
+    findings
 }
 
 pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
@@ -663,6 +683,51 @@ fn internal() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_batch_preflight_rejects_same_length_changes_during_bind() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(10, &[]);
+        let config = |name| {
+            serde_json::json!({
+                "settings":{"enable":true},
+                "listeners":[{"key":"draft","name":name,"listenIp":"127.0.0.1","port":16681}]
+            })
+        };
+        store.save(CONFIG, &config("before"))?;
+        let original = store.load_raw(CONFIG)?.expect("initial config");
+        let candidate = serde_json::json!({"keys":["draft"],"enable":true});
+        let address: SocketAddr = "127.0.0.1:16681".parse()?;
+        assert!(
+            check_batch_listeners_with(&store, &candidate, |tcp| {
+                assert_eq!(tcp, [address]);
+                Vec::new()
+            })
+            .expect("unchanged candidate")
+            .is_empty()
+        );
+        assert!(store.raw_matches(CONFIG, Some(&original))?);
+        assert!(store.versions(CONFIG)?.is_empty());
+
+        let stale = check_batch_listeners_with(&store, &candidate, |tcp| {
+            assert_eq!(tcp, [address]);
+            store
+                .save(CONFIG, &config("afterx"))
+                .expect("concurrent save");
+            Vec::new()
+        });
+        assert!(matches!(stale, Err(error) if error.status == StatusCode::CONFLICT));
+        let updated = store.load_raw(CONFIG)?.expect("newer config");
+        assert_eq!(updated.len(), original.len());
+        assert_ne!(updated, original);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&updated)?,
+            config("afterx")
+        );
+        assert_eq!(store.versions(CONFIG)?.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn group_sites_rejects_ambiguous_stored_keys_without_changing_groups() -> anyhow::Result<()> {
