@@ -9,7 +9,7 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions},
     hash::{BuildHasher, RandomState},
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -17,7 +17,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{self, IgnoredAny, MapAccess, Visitor},
+    de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
 
 use crate::{
@@ -543,15 +543,45 @@ impl<'de> Deserialize<'de> for StatusFiles {
 /// Reads only bounded, regular pending-state files and skips archived
 /// configuration contents during decoding.
 pub fn read_status(dir: &Path) -> Result<Option<PendingStatus>> {
-    let Some(file) = open_state(dir)? else {
-        return Ok(None);
-    };
+    open_state(dir)?.map(decode_status).transpose()
+}
+
+impl ConfigStore {
+    /// Reads the current management status. If an ordinary settings save
+    /// superseded an unactivated guarded candidate, treat it as inactive.
+    /// Rolling back and already activated changes retain their status.
+    pub fn confirmation_status(&self) -> Result<Option<PendingStatus>> {
+        let Some(mut file) = open_state(self.dir())? else {
+            return Ok(None);
+        };
+        let status: PendingStatus = decode_status(&mut file)?;
+        if status.guarded_restart_id().is_some() {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct GuardedValue {
+                guarded_settings: String,
+            }
+
+            // Use the same file generation and decode just the candidate.
+            // The archived configuration contents are skipped on both reads.
+            file.rewind()?;
+            let candidate: GuardedValue = decode_status(file)?;
+            let _settings = self.lock.lock().expect("config store lock poisoned");
+            if !matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(status))
+    }
+}
+
+fn decode_status<T: DeserializeOwned>(file: impl Read) -> Result<T> {
     let mut reader = BufReader::new(file.take(MAX_BYTES as u64 + 1));
     let status = serde_json::from_reader(&mut reader)?;
     if reader.get_ref().limit() == 0 {
         bail!("pending state exceeds the status size limit");
     }
-    Ok(Some(status))
+    Ok(status)
 }
 
 fn open_state(dir: &Path) -> Result<Option<File>> {
