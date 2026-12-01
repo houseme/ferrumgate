@@ -1,3 +1,5 @@
+use std::cmp::Ordering;
+
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
@@ -5,7 +7,7 @@ use web_sys::SubmitEvent;
 
 use crate::{
     api::{self, Error},
-    list::{DEFAULT_PAGE_SIZE, paginate},
+    list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
 const MAX_PREFLIGHT_ENTRIES: usize = 256;
@@ -132,17 +134,23 @@ struct BackupList {
 }
 
 impl BackupList {
-    fn matching(&self, encrypted: Option<bool>) -> impl Iterator<Item = &BackupEntry> {
-        self.backups
-            .iter()
-            .filter(move |entry| encrypted.is_none_or(|state| entry.encrypted == state))
+    fn matching(&self, query: &ArchiveQuery) -> Vec<&BackupEntry> {
+        let mut matches = filter_sorted(
+            &self.backups,
+            &query.name,
+            |entry| [entry.name.as_str()],
+            |_, _| Ordering::Equal,
+        );
+        matches.retain(|entry| query.encrypted.is_none_or(|state| entry.encrypted == state));
+        matches
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ArchiveQuery {
     page: usize,
     encrypted: Option<bool>,
+    name: String,
 }
 
 #[derive(Default)]
@@ -152,13 +160,13 @@ struct ArchiveInventory {
 }
 
 impl ArchiveInventory {
-    fn apply(&mut self, result: Result<BackupList, Error>, query: ArchiveQuery) -> usize {
+    fn apply(&mut self, result: Result<BackupList, Error>, query: &ArchiveQuery) -> usize {
         match result {
             Ok(mut list) => {
                 list.backups.retain(|entry| safe_archive_name(&entry.name));
                 let pages = list
-                    .matching(query.encrypted)
-                    .count()
+                    .matching(query)
+                    .len()
                     .div_ceil(DEFAULT_PAGE_SIZE)
                     .max(1);
                 self.snapshot = Some(list);
@@ -470,6 +478,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
     let archive_query = RwSignal::new(ArchiveQuery {
         page: 1,
         encrypted: None,
+        name: String::new(),
     });
     let inventory = RwSignal::new(ArchiveInventory::default());
     let archives = Action::new_local(move |_: &()| async move {
@@ -478,7 +487,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             return;
         };
         batch(|| {
-            if let Some(next_page) = inventory.try_update(|list| list.apply(result, query)) {
+            if let Some(next_page) = inventory.try_update(|list| list.apply(result, &query)) {
                 let _ = archive_query.try_update(|query| query.page = next_page);
             }
         });
@@ -521,8 +530,22 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                 aria-busy=move || if archives.pending().get() { "true" } else { "false" }>
                 <h2 id="backup-archive-heading">"本地归档"</h2>
                 <div class="configuration-toolbar">
+                    <label for="backup-archive-name-filter">"归档名称"</label>
+                    <input id="backup-archive-name-filter" type="search" maxlength="128"
+                        prop:value=move || archive_query.with(|query| query.name.clone())
+                        on:input=move |event| {
+                            let name = event_target_value(&event);
+                            batch(|| {
+                                archive_query.update(|query| {
+                                    query.name = name;
+                                    query.page = 1;
+                                });
+                                selection.set(None);
+                                verification.archive.set(None);
+                            });
+                        }/>
                     <label for="backup-archive-encryption">"加密状态"</label>
-                    <select id="backup-archive-encryption" prop:value=move || match archive_query.get().encrypted {
+                    <select id="backup-archive-encryption" prop:value=move || match archive_query.with(|query| query.encrypted) {
                         Some(true) => "encrypted",
                         Some(false) => "plain",
                         None => "",
@@ -533,7 +556,10 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                             _ => None,
                         };
                         batch(|| {
-                            archive_query.set(ArchiveQuery { page: 1, encrypted });
+                            archive_query.update(|query| {
+                                query.encrypted = encrypted;
+                                query.page = 1;
+                            });
                             selection.set(None);
                             verification.archive.set(None);
                         });
@@ -781,12 +807,11 @@ fn archive_table(
     archives_pending: Memo<bool>,
     verification: VerificationState,
 ) -> impl IntoView + use<> {
-    let requested = query.get();
-    let entries = list.matching(requested.encrypted).collect::<Vec<_>>();
+    let (entries, requested) = query.with(|query| (list.matching(query), query.page));
     if entries.is_empty() {
         return view! { <p class="list-empty" role="status">"暂无匹配的归档。"</p> }.into_any();
     }
-    let window = paginate(&entries, requested.page, DEFAULT_PAGE_SIZE);
+    let window = paginate(&entries, requested, DEFAULT_PAGE_SIZE);
     let current = window.number;
     let count = window.count;
     let page_status = format!("第 {current} / {count} 页，共 {} 项", entries.len());
@@ -1310,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn archive_inventory_filters_in_order_and_clamps_pages_after_refresh() {
+    fn archive_inventory_combines_name_and_encryption_and_clamps_after_refresh() {
         let list = |length| BackupList {
             backups: (0..length)
                 .rev()
@@ -1328,22 +1353,40 @@ mod tests {
         let query = ArchiveQuery {
             page: 2,
             encrypted: Some(true),
+            name: " ARCHIVE- ".into(),
         };
         let size = DEFAULT_PAGE_SIZE * 4;
-        assert_eq!(inventory.apply(Ok(list(size)), query), 2);
-        assert_eq!(inventory.apply(Err(Error::Http(503)), query), 2);
+        assert_eq!(inventory.apply(Ok(list(size)), &query), 2);
+        assert_eq!(inventory.apply(Err(Error::Http(503)), &query), 2);
         assert!(matches!(inventory.error, Some(Error::Http(503))));
         let saved = inventory.snapshot.as_ref().unwrap();
-        let encrypted = saved.matching(Some(true)).collect::<Vec<_>>();
+        let encrypted = saved.matching(&query);
         assert_eq!(encrypted.len(), size / 2);
         assert_eq!(
             encrypted.first().unwrap().name,
             format!("archive-{:03}.zip", size - 2)
         );
         assert_eq!(encrypted.last().unwrap().name, "archive-000.zip");
-        assert_eq!(saved.matching(Some(false)).count(), size / 2);
-        assert_eq!(saved.matching(None).count(), size);
-        assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE * 2)), query), 1);
+        let plain = ArchiveQuery {
+            encrypted: Some(false),
+            ..query.clone()
+        };
+        assert_eq!(saved.matching(&plain).len(), size / 2);
+        let exact = ArchiveQuery {
+            name: "ARCHIVE-000.ZIP".into(),
+            ..query.clone()
+        };
+        assert_eq!(saved.matching(&exact).len(), 1);
+        assert!(
+            saved
+                .matching(&ArchiveQuery {
+                    encrypted: Some(false),
+                    ..exact.clone()
+                })
+                .is_empty()
+        );
+        assert_eq!(inventory.apply(Ok(list(size)), &exact), 1);
+        assert_eq!(inventory.apply(Ok(list(DEFAULT_PAGE_SIZE * 2)), &query), 1);
         assert!(inventory.error.is_none());
         for error in [
             Error::Http(401),
@@ -1351,8 +1394,8 @@ mod tests {
             Error::Http(404),
             Error::BadResponse,
         ] {
-            assert_eq!(inventory.apply(Ok(list(size)), query), 2);
-            assert_eq!(inventory.apply(Err(error), query), 1);
+            assert_eq!(inventory.apply(Ok(list(size)), &query), 2);
+            assert_eq!(inventory.apply(Err(error), &query), 1);
             assert!(inventory.snapshot.is_none());
         }
     }
