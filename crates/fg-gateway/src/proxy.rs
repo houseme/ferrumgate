@@ -72,6 +72,10 @@ type UpgradedTunnel = (Tunnel, Option<Permit>);
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Disconnect;
 
+/// Attached by a same-port TLS listener to an admitted plaintext request.
+#[derive(Clone, Copy)]
+pub(crate) struct RedirectPlainHttp;
+
 impl std::fmt::Display for Disconnect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("site closed the HTTP exchange")
@@ -506,6 +510,20 @@ impl Proxy {
                 // responses and upstream responses may also carry status 444.
                 let mut response = reply(DISCONNECT_STATUS);
                 response.extensions_mut().insert(Disconnect);
+                return response;
+            }
+            if request.extensions().get::<RedirectPlainHttp>().is_some() {
+                let Ok(location) = HeaderValue::from_str(&format!("https://{authority}{target}"))
+                else {
+                    return reply(StatusCode::BAD_REQUEST);
+                };
+                let status = if matches!(*request.method(), Method::GET | Method::HEAD) {
+                    StatusCode::MOVED_PERMANENTLY
+                } else {
+                    StatusCode::PERMANENT_REDIRECT
+                };
+                let mut response = reply(status);
+                response.headers_mut().insert(LOCATION, location);
                 return response;
             }
             if let Some(limiter) = &route.limiter {

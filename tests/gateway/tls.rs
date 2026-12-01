@@ -5,6 +5,109 @@ use super::common::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_tls_listener_dispatches_same_port_plaintext_and_reloads_mode() -> Result<()> {
+    use http_body_util::BodyExt as _;
+    use hyper::{Response, header::LOCATION};
+    use serde_json::{Value, json};
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        time::timeout,
+    };
+
+    const HOST: &str = "mixed.test";
+    let origin = Origin::spawn(|stream| {
+        serve_http(stream, |request| async move {
+            let scheme = request.headers()["x-forwarded-proto"].to_str().unwrap();
+            Response::new(full(scheme.to_owned()))
+        })
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let identity = ca.identity(HOST)?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "remark":"fixture", "enable":true, "source":"upload",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    let mut config = json!({
+        "settings":{"enable":true},
+        "listeners":[
+            {"key":"edge", "enable":true, "listenIp":"127.0.0.1", "port":0,
+             "tls":true, "plainHttp":true, "sites":[
+                {"key":"app", "domains":[HOST], "siteType":"proxy",
+                 "targets":[format!("http://{}", origin.addr)]},
+                {"key":"close", "domains":["close.test"], "siteType":"close"}
+             ]}
+        ]
+    });
+    let write = |dir: &std::path::Path, config: &Value| -> Result<()> {
+        let path = dir.join("next-webservice.json");
+        std::fs::write(&path, serde_json::to_vec(config)?)?;
+        std::fs::rename(path, dir.join("webservice.json"))?;
+        Ok(())
+    };
+    write(directory.path(), &config)?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    let mut stalled = connect(gateway.addr).await?;
+    let mut secure = http_client(ca.connect(gateway.addr, HOST, b"http/1.1").await?).await?;
+    assert_eq!(get(&mut secure, HOST, "/").await?.1, "https");
+    let mut plain = http_client(connect(gateway.addr).await?).await?;
+    for (method, status) in [(Method::GET, 301), (Method::HEAD, 301), (Method::POST, 308)] {
+        let mut redirect = request(method, "/a%2Fb?q=ok", "mixed.test:8443", full(""));
+        redirect
+            .headers_mut()
+            .insert("x-forwarded-proto", "https".parse()?);
+        let reply = send(&mut plain, redirect).await?;
+        assert_eq!(reply.status().as_u16(), status);
+        assert_eq!(
+            reply.headers()[LOCATION],
+            "https://mixed.test:8443/a%2Fb?q=ok"
+        );
+        reply.into_body().collect().await?;
+    }
+    assert_eq!(get(&mut plain, "unknown.test", "/").await?.0, 404);
+    let mut closing = connect(gateway.addr).await?;
+    closing
+        .write_all(b"GET / HTTP/1.1\r\nHost: close.test\r\n\r\n")
+        .await?;
+    assert_eq!(timeout(DEADLINE, closing.read(&mut [0])).await??, 0);
+
+    config["listeners"][0]["plainHttp"] = json!("redirect");
+    config["listeners"][0]["sites"][1]["domains"] = json!(["*"]);
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    let mut closing = connect(gateway.addr).await?;
+    closing
+        .write_all(b"GET / HTTP/1.1\r\nHost: unknown.test\r\n\r\n")
+        .await?;
+    assert_eq!(timeout(DEADLINE, closing.read(&mut [0])).await??, 0);
+    assert_eq!(get(&mut plain, HOST, "/").await?.0, 301);
+
+    config["listeners"][0]["plainHttp"] = json!("serve");
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    assert_eq!(get(&mut plain, HOST, "/").await?.1, "http");
+    assert_eq!(get(&mut secure, HOST, "/").await?.1, "https");
+
+    config["listeners"][0]["plainHttp"] = json!("");
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    assert!(get(&mut plain, HOST, "/").await.is_err());
+    assert_eq!(get(&mut secure, HOST, "/").await?.1, "https");
+    gateway.signal("-INT").await?;
+    gateway.wait_exit().await?;
+    assert_eq!(timeout(DEADLINE, stalled.read(&mut [0])).await??, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_multiple_listeners_reload_atomically_and_drain_together() -> Result<()> {
     use std::sync::Arc;
 
