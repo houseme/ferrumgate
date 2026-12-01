@@ -669,8 +669,15 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
 
     let metadata_path = "/api/ddns/tasks/012345abcdef/metadata";
     let metadata = Some(r#"{"name":" 家庭网关 ","remark":" 备用接入 "}"#);
+    let guarded_metadata = json!({
+        "name":" 家庭网关 ","remark":" 备用接入 ",
+        "expected":{"name":home_summary["name"],"remark":home_summary["remark"]},
+    })
+    .to_string();
     let oversized = json!({"name":"家".repeat(129),"remark":""}).to_string();
     let oversized_remark = json!({"name":"家","remark":"注".repeat(513)}).to_string();
+    let oversized_expected =
+        json!({"name":"改名","expected":{"name":"home","remark":"注".repeat(513)}}).to_string();
     let oversized_body = " ".repeat(8193);
     let raw = store.load_raw("ddns")?;
     for (path, credential, payload, expected_status) in [
@@ -708,6 +715,40 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         (
             metadata_path,
             Some(writer.as_str()),
+            Some(r#"{"name":"改名","expected":null}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(r#"{"name":"改名","expected":{"name":"home"}}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(r#"{"name":"改名","expected":["home",""]}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(
+                r#"{"name":"改名","expected":{"name":"home","name":"fixture-ddns-duplicate","remark":""}}"#,
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(
+                r#"{"name":"改名","expected":{"name":"home","remark":"","token":"fixture-ddns-private"}}"#,
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
             Some(oversized.as_str()),
             StatusCode::BAD_REQUEST,
         ),
@@ -715,6 +756,12 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
             metadata_path,
             Some(writer.as_str()),
             Some(oversized_remark.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            metadata_path,
+            Some(writer.as_str()),
+            Some(oversized_expected.as_str()),
             StatusCode::BAD_REQUEST,
         ),
         (
@@ -739,8 +786,14 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(store.load_raw("ddns")?, raw);
     assert_eq!(store.versions("ddns")?.len(), 4);
 
-    let (status, headers, body) =
-        request_with_body(address, Method::PUT, metadata_path, Some(&writer), metadata).await?;
+    let (status, headers, body) = request_with_body(
+        address,
+        Method::PUT,
+        metadata_path,
+        Some(&writer),
+        Some(&guarded_metadata),
+    )
+    .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["x-ferrumgate-activation"], "restart");
     assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"ok":true}));
@@ -748,6 +801,24 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     expected["tasks"][1]["remark"] = "备用接入".into();
     let saved = store.load_raw("ddns")?.context("saved task metadata")?;
     assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
+    for stale in [
+        guarded_metadata.as_str(),
+        r#"{"remark":"fixture-ddns-overwrite","expected":{"name":"家庭网关","remark":"旧备注"}}"#,
+    ] {
+        let (status, headers, error) = request_with_body(
+            address,
+            Method::PUT,
+            metadata_path,
+            Some(&writer),
+            Some(stale),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&error)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(saved.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), 5);
     let (status, tasks) = request(address, Method::GET, "/api/ddns/tasks", Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
     let tasks: Vec<Value> = serde_json::from_slice(&tasks)?;
@@ -1071,7 +1142,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     for (payload, field, value, revision_count) in [
         (r#"{"name":"  Home lab  "}"#, "name", "Home lab", 10),
         (
-            r#"{"remark":"  Secondary uplink  "}"#,
+            r#"{"remark":"  Secondary uplink  ","expected":{"name":" Home lab ","remark":" "}}"#,
             "remark",
             "Secondary uplink",
             11,

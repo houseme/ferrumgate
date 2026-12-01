@@ -52,6 +52,7 @@ struct Task {
     group: String,
     provider: String,
     record_count: usize,
+    remark: Option<String>,
     status: Option<TaskRuntime>,
 }
 
@@ -681,6 +682,7 @@ fn SavedTasksView() -> impl IntoView {
                         <div><dt>"任务标识"</dt><dd>{task.key.clone()}</dd></div>
                         <div><dt>"DNS 提供商"</dt><dd>{task.provider.clone()}</dd></div>
                         <div><dt>"分组"</dt><dd>{task.group.clone()}</dd></div>
+                        <div><dt>"备注"</dt><dd>{task.remark.as_deref().filter(|remark| !remark.is_empty()).unwrap_or("—").to_owned()}</dd></div>
                         <div><dt>"记录数"</dt><dd>{task.record_count}</dd></div>
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
@@ -1295,7 +1297,7 @@ mod tests {
     fn saved_task_projection_keeps_disabled_draft_metadata() {
         let task: Task = serde_json::from_str(
             r#"{"key":"new-edge","name":"Edge draft","provider":"cloudflare","group":"sites",
-                "enable":false,"recordCount":0,"remark":"not displayed","interval":300}"#,
+                "enable":false,"recordCount":0,"remark":"Standby uplink","interval":300}"#,
         )
         .unwrap();
         assert_eq!(task.key, "new-edge");
@@ -1303,6 +1305,7 @@ mod tests {
         assert_eq!(task.provider, "cloudflare");
         assert_eq!(task.group, "sites");
         assert_eq!(task.record_count, 0);
+        assert_eq!(task.remark.as_deref(), Some("Standby uplink"));
         assert!(!task.enable);
         assert!(task.status.is_none());
     }

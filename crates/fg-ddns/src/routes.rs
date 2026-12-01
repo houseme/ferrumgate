@@ -24,7 +24,7 @@
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
 //! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` — managed staging only supports unused, disabled task drafts |
 //! | PUT | `/api/ddns/tasks/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
-//! | PUT | `/api/ddns/tasks/{key}/metadata` | `{"name"?:string,"remark"?:string}` (at least one) | `{"ok":true}` — managed staging for the next restart |
+//! | PUT | `/api/ddns/tasks/{key}/metadata` | `{"name"?:string,"remark"?:string,"expected"?:{"name":string,"remark":string}}` (name or remark required) | `{"ok":true}` — managed staging for the next restart, or `409` when expected metadata differs |
 //! | PUT | `/api/ddns/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
 //! | PUT | `/api/ddns/tasks-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` |
 //! | PUT | `/api/ddns/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
@@ -54,6 +54,11 @@
 //! regenerated on copy. `PUT /api/ddns/tasks/{key}` does not offer remote
 //! deletion implicitly: the UI calls `remote-delete` for the removed
 //! record keys first and saves only when that succeeded.
+//!
+//! A conditional metadata update takes both `name` and `remark` from the
+//! saved task summary in `expected`. The comparison uses trimmed values and
+//! runs before no-op detection. Clients may omit `expected` for an
+//! unconditional metadata update.
 //!
 //! Authentication is NOT performed here: [`mount`] routes are meant to be
 //! mounted under the management router built by the assembler, whose
@@ -1314,6 +1319,10 @@ fn stage_task_metadata(
 ) -> Result<bool, ApiError> {
     let name = metadata.name.as_deref().map(str::trim);
     let remark = metadata.remark.as_deref().map(str::trim);
+    let expected = metadata
+        .expected
+        .as_ref()
+        .map(|ExpectedTaskMetadata::Fields { name, remark }| (name.trim(), remark.trim()));
     if name.is_none() && remark.is_none() {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1322,6 +1331,8 @@ fn stage_task_metadata(
     }
     if name.is_some_and(|name| !valid_task_name(name))
         || remark.is_some_and(|remark| !valid_task_remark(remark))
+        || expected
+            .is_some_and(|(name, remark)| !valid_task_name(name) || !valid_task_remark(remark))
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1329,6 +1340,14 @@ fn stage_task_metadata(
         ));
     }
     let (index, task) = unique_managed_task(config.tasks, key)?;
+    if expected
+        .is_some_and(|(name, remark)| task.name.trim() != name || task.remark.trim() != remark)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "DDNS task metadata changed; read the saved task again",
+        ));
+    }
     if name.is_none_or(|name| task.name.trim() == name)
         && remark.is_none_or(|remark| task.remark.trim() == remark)
     {
@@ -2583,14 +2602,26 @@ struct Enable {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskMetadata {
-    #[serde(default, deserialize_with = "metadata_string")]
+    #[serde(default, deserialize_with = "metadata_value")]
     name: Option<String>,
-    #[serde(default, deserialize_with = "metadata_string")]
+    #[serde(default, deserialize_with = "metadata_value")]
     remark: Option<String>,
+    #[serde(default, deserialize_with = "metadata_value")]
+    expected: Option<ExpectedTaskMetadata>,
 }
 
-fn metadata_string<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
-    String::deserialize(value).map(Some)
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum ExpectedTaskMetadata {
+    Fields { name: String, remark: String },
+}
+
+fn metadata_value<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -3307,6 +3338,7 @@ mod tests {
         let metadata = || TaskMetadata {
             name: Some("after".to_owned()),
             remark: Some("  note  ".to_owned()),
+            expected: None,
         };
         assert!(
             stage_task_metadata(
