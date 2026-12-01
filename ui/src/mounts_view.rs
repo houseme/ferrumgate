@@ -312,12 +312,49 @@ struct RootRead {
     name: String,
     operation: RootOperation,
     outcome: Option<Result<RootResult, Error>>,
+    retained_entries: Option<Vec<MountRootListEntry>>,
 }
 
 impl RootRead {
+    fn start(previous: Option<Self>, key: &str, name: &str, operation: RootOperation) -> Self {
+        let retained_entries = previous
+            .filter(|read| {
+                read.key == key
+                    && matches!(
+                        (read.operation, operation),
+                        (RootOperation::List, RootOperation::List)
+                    )
+            })
+            .and_then(|read| match read.outcome {
+                Some(Ok(RootResult::Entries(entries))) => Some(entries),
+                _ => read.retained_entries,
+            });
+        Self {
+            key: key.to_owned(),
+            name: name.to_owned(),
+            operation,
+            outcome: None,
+            retained_entries,
+        }
+    }
+
+    fn finish(&mut self, outcome: Result<RootResult, Error>) {
+        if !matches!(
+            &outcome,
+            Err(Error::Connection | Error::Http(408 | 429 | 500 | 502 | 503 | 504))
+        ) {
+            self.retained_entries = None;
+        }
+        self.outcome = Some(outcome);
+    }
+
     fn entries(&self) -> Option<&[MountRootListEntry]> {
-        match self.outcome.as_ref()? {
-            Ok(RootResult::Entries(entries)) => Some(entries),
+        self.current_entries().or(self.retained_entries.as_deref())
+    }
+
+    fn current_entries(&self) -> Option<&[MountRootListEntry]> {
+        match self.outcome.as_ref() {
+            Some(Ok(RootResult::Entries(entries))) => Some(entries),
             _ => None,
         }
     }
@@ -401,6 +438,18 @@ impl DirectoryPage {
             read(paginate(indices.as_slice(), self.page.get(), DEFAULT_PAGE_SIZE).rows)
         })
     }
+
+    fn clamp_page(self) {
+        let Some(requested) = self.page.try_get_untracked().filter(|&page| page > 1) else {
+            return;
+        };
+        if let Some(page) = self.indices.try_with_untracked(|indices| {
+            paginate(indices.as_slice(), requested, DEFAULT_PAGE_SIZE).number
+        }) && page != requested
+        {
+            let _ = self.page.try_set(page);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -434,6 +483,7 @@ struct DirectoryView<'a> {
     parent: Option<&'a str>,
     root: RootPanel,
     pending: Memo<bool>,
+    actions: bool,
 }
 
 fn saved_pending(selection: &Option<Selection>) -> bool {
@@ -838,17 +888,30 @@ fn root_read_button(
                 if pending.get_untracked() {
                     return;
                 }
-                root.directory.reset();
-                root.entry.set(None);
-                root.child.set(None);
-                root.child_entry.set(None);
-                root.read.set(Some(RootRead { key: key.clone(), name: name.clone(), operation, outcome: None }));
+                batch(|| {
+                    let retains_directory = root.read.try_update(|slot| {
+                        let next = RootRead::start(slot.take(), &key, &name, operation);
+                        let retains = next.retained_entries.is_some();
+                        *slot = Some(next);
+                        retains
+                    }) == Some(true);
+                    if !retains_directory {
+                        root.directory.reset();
+                    }
+                    root.entry.set(None);
+                    root.child.set(None);
+                    root.child_entry.set(None);
+                });
                 let path = path.clone();
                 spawn_local(async move {
                     let outcome = operation.load(&path).await;
-                    let _ = root.read.try_update(|item| {
-                        if let Some(item) = item {
-                            item.outcome = Some(outcome);
+                    let refreshed_directory = matches!(&outcome, Ok(RootResult::Entries(_)));
+                    batch(|| {
+                        let updated = root.read.try_update(|item| {
+                            item.as_mut().map(|item| item.finish(outcome)).is_some()
+                        });
+                        if updated == Some(true) && refreshed_directory {
+                            root.directory.clamp_page();
                         }
                     });
                 });
@@ -892,21 +955,29 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
             </dl>
         }
         .into_any(),
-        Some(Ok(RootResult::Entries(entries))) => directory_list_view(
+        Some(Ok(RootResult::Entries(_))) => ().into_any(),
+    };
+    let directory = read.entries().map(|entries| {
+        directory_list_view(
             entries,
             DirectoryView {
                 key: &read.key,
                 parent: None,
                 root,
                 pending,
+                actions: read.current_entries().is_some(),
             },
-        ),
-    };
+        )
+    });
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="mount-root-check-heading"
             aria-live="polite">
             <h2 id="mount-root-check-heading">{title}</h2>
             {details}
+            {read.retained_entries.is_some().then(|| view! {
+                <p class="configuration-message" role="status">"显示上次读取的清单，条目操作暂不可用。"</p>
+            })}
+            {directory}
             {move || root.entry.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
             {move || root.child.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
             {move || root.child_entry.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
@@ -1022,7 +1093,12 @@ fn directory_list_view(entries: &[MountRootListEntry], source: DirectoryView<'_>
     }
     let key = source.key.to_owned();
     let parent = source.parent.map(str::to_owned);
-    let DirectoryView { root, pending, .. } = source;
+    let DirectoryView {
+        root,
+        pending,
+        actions,
+        ..
+    } = source;
     view! {
         <div class="list-toolbar">
             <label for=input_id>{filter_label}</label>
@@ -1077,7 +1153,7 @@ fn directory_list_view(entries: &[MountRootListEntry], source: DirectoryView<'_>
         {move || {
             let render = |entries: &[MountRootListEntry]| directory.indices.with(|indices| {
                 directory_table(entries, indices.as_slice(), directory.page, label, pagination_label,
-                    DirectoryView { key: &key, parent: parent.as_deref(), root, pending })
+                    DirectoryView { key: &key, parent: parent.as_deref(), root, pending, actions })
             });
             if parent.is_some() {
                 root.child.with(|loaded| loaded.as_ref()
@@ -1110,10 +1186,13 @@ fn directory_table(
             let entry = entries.get(index)?;
             let name = entry.display_name().to_owned();
             let entry_type = if entry.is_dir { "目录" } else { "非目录" };
-            let metadata = entry_read_button(source, index, entry, RootOperation::Stat);
-            let directory = entry_read_button(source, index, entry, RootOperation::List);
+            let operations = source.actions.then(|| {
+                let metadata = entry_read_button(source, index, entry, RootOperation::Stat);
+                let directory = entry_read_button(source, index, entry, RootOperation::List);
+                view! { <td>{metadata}{directory}</td> }
+            });
             Some(view! {
-                <tr><th scope="row">{name}</th><td>{entry_type}</td><td>{metadata}{directory}</td></tr>
+                <tr><th scope="row">{name}</th><td>{entry_type}</td>{operations}</tr>
             })
         })
         .collect_view();
@@ -1122,7 +1201,7 @@ fn directory_table(
             <table aria-label=label>
                 <thead><tr>
                     <th scope="col">"名称"</th><th scope="col">"类型"</th>
-                    <th scope="col">"条目操作"</th>
+                    {source.actions.then(|| view! { <th scope="col">"条目操作"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -1134,8 +1213,10 @@ fn directory_table(
 
 fn current_entry(read: &RootRead, key: &str, index: usize, target: &str, is_dir: bool) -> bool {
     read.key == key
-        && matches!(read.outcome.as_ref(), Some(Ok(RootResult::Entries(entries)))
-        if entries.get(index).is_some_and(|entry| entry.read_target(None) == Some(target) && entry.is_dir == is_dir))
+        && read
+            .current_entries()
+            .and_then(|entries| entries.get(index))
+            .is_some_and(|entry| entry.read_target(None) == Some(target) && entry.is_dir == is_dir)
 }
 
 fn current_child_entry(
@@ -1230,10 +1311,7 @@ fn visible_download_target<'a>(
         return None;
     }
     let Some(parent) = read.parent.as_deref() else {
-        let Some(Ok(RootResult::Entries(entries))) = current.outcome.as_ref() else {
-            return None;
-        };
-        let entry = entries.get(read.index)?;
+        let entry = current.current_entries()?.get(read.index)?;
         return if root_rows.contains(&read.index) && !entry.is_dir && entry.name == read.name {
             entry.read_target(None)
         } else {
@@ -1389,6 +1467,7 @@ fn entry_read_view(
                 parent: Some(&read.name),
                 root,
                 pending,
+                actions: true,
             },
         ),
     };
@@ -1537,6 +1616,106 @@ fn comparison_view(state: &ComparisonLoad) -> AnyView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn root_list(key: &str, names: impl IntoIterator<Item = String>) -> RootRead {
+        let entries = names
+            .into_iter()
+            .map(|name| MountRootListEntry {
+                path: name.clone(),
+                name,
+                is_dir: false,
+            })
+            .collect();
+        let mut read = RootRead::start(None, key, "Mount", RootOperation::List);
+        read.finish(Ok(RootResult::Entries(entries)));
+        read
+    }
+
+    #[test]
+    fn root_listing_retains_browsable_rows_but_rejects_actions_until_refreshed() {
+        let previous = root_list("local", ["old.txt".into()]);
+        let stat = EntryRead {
+            key: "local".into(),
+            index: 0,
+            name: "old.txt".into(),
+            parent: None,
+            operation: RootOperation::Stat,
+            outcome: Some(Ok(EntryResult::File(10))),
+        };
+        let mut read = RootRead::start(Some(previous), "local", "Mount", RootOperation::List);
+        assert_eq!(read.entries().unwrap()[0].name, "old.txt");
+        assert!(read.current_entries().is_none());
+        assert!(!current_entry(&read, "local", 0, "old.txt", false));
+        assert!(visible_download_target(&stat, &read, &[0], None).is_none());
+        read.finish(Err(Error::Http(503)));
+        assert_eq!(read.entries().unwrap()[0].name, "old.txt");
+        assert!(visible_download_target(&stat, &read, &[0], None).is_none());
+
+        let mut retried = RootRead::start(Some(read), "local", "Mount", RootOperation::List);
+        assert_eq!(retried.entries().unwrap()[0].name, "old.txt");
+        retried.finish(root_list("local", ["new.txt".into()]).outcome.unwrap());
+        assert!(retried.retained_entries.is_none());
+        assert!(current_entry(&retried, "local", 0, "new.txt", false));
+        assert!(visible_download_target(&stat, &retried, &[0], None).is_none());
+    }
+
+    #[test]
+    fn root_listing_drops_previous_rows_on_access_loss_unusable_responses_and_target_changes() {
+        for error in [
+            Error::Http(401),
+            Error::Http(403),
+            Error::Http(404),
+            Error::Http(501),
+            Error::BadResponse,
+        ] {
+            let previous = root_list("local", ["old.txt".into()]);
+            let mut read = RootRead::start(Some(previous), "local", "Mount", RootOperation::List);
+            read.finish(Err(error));
+            assert!(read.entries().is_none());
+        }
+        for (key, operation) in [
+            ("different", RootOperation::List),
+            ("local", RootOperation::Stat),
+        ] {
+            let previous = root_list("local", ["old.txt".into()]);
+            assert!(
+                RootRead::start(Some(previous), key, "Mount", operation)
+                    .entries()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn root_listing_refresh_clamps_a_shorter_filtered_page_without_resetting_filters() {
+        Owner::new().with(|| {
+            let root = RootPanel::new();
+            root.read.set(Some(root_list(
+                "local",
+                (0..=DEFAULT_PAGE_SIZE).map(|index| format!("report-{index}")),
+            )));
+            root.directory.query.set("report".into());
+            root.directory.is_dir_filter.set(Some(false));
+            root.directory.order.set(DirectoryOrder::NameDescending);
+            root.directory.page.set(2);
+            assert_eq!(root.directory.with_visible_rows(|rows| rows.len()), 1);
+            batch(|| {
+                root.read.set(Some(root_list(
+                    "local",
+                    ["report-1".into(), "other".into()],
+                )));
+                root.directory.clamp_page();
+            });
+            assert_eq!(root.directory.page.get_untracked(), 1);
+            assert_eq!(root.directory.query.get_untracked(), "report");
+            assert_eq!(root.directory.is_dir_filter.get_untracked(), Some(false));
+            assert!(matches!(
+                root.directory.order.get_untracked(),
+                DirectoryOrder::NameDescending
+            ));
+            assert_eq!(root.directory.with_visible_rows(|rows| rows.to_vec()), [0]);
+        });
+    }
 
     fn matching_source_indices(
         entries: &[MountRootListEntry],
@@ -1717,6 +1896,7 @@ mod tests {
             name: "Mount".into(),
             operation: RootOperation::List,
             outcome: Some(Ok(RootResult::Entries(vec![entry]))),
+            retained_entries: None,
         };
         assert!(current_entry(&root, "Local_A", 0, name, false));
         assert!(!current_entry(&root, "local_a", 0, name, false));
@@ -1807,6 +1987,7 @@ mod tests {
             name: "Mount".into(),
             operation: RootOperation::List,
             outcome: Some(Ok(RootResult::Entries(entries))),
+            retained_entries: None,
         };
         let first = (0..DEFAULT_PAGE_SIZE).collect::<Vec<_>>();
         let second = [DEFAULT_PAGE_SIZE];
@@ -1871,6 +2052,7 @@ mod tests {
             name: "Mount".into(),
             operation: RootOperation::List,
             outcome: Some(Ok(RootResult::Entries(page_entries(parent, parent, true)))),
+            retained_entries: None,
         };
         let listing = EntryRead {
             key: "local".into(),
@@ -2119,6 +2301,7 @@ mod tests {
                 path: parent.into(),
                 is_dir: true,
             }]))),
+            retained_entries: None,
         };
         let mut listing = EntryRead {
             key: "local".into(),
