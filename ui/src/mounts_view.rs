@@ -228,6 +228,8 @@ enum EntryResult {
 }
 
 struct EntryRead {
+    key: String,
+    index: usize,
     name: String,
     operation: RootOperation,
     outcome: Option<Result<EntryResult, Error>>,
@@ -772,8 +774,8 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
             aria-live="polite">
             <h2 id="mount-root-check-heading">{title}</h2>
             {details}
-            {move || root.entry.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root.child_page)))}
-            {move || root.child.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root.child_page)))}
+            {move || root.entry.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
+            {move || root.child.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
         </section>
     }
 }
@@ -877,7 +879,9 @@ fn entry_read_button(
                         root.child
                     }
                 };
-                selected.set(Some(EntryRead { name: target.clone(), operation, outcome: None }));
+                selected.set(Some(EntryRead {
+                    key: key.clone(), index, name: target.clone(), operation, outcome: None,
+                }));
                 spawn_local(async move {
                     let outcome = operation.load_entry(&path, &target, is_dir).await;
                     let _ = selected.try_update(|read| {
@@ -890,7 +894,70 @@ fn entry_read_button(
     })
 }
 
-fn entry_read_view(read: &EntryRead, child_page: RwSignal<usize>) -> impl IntoView + use<> {
+fn visible_download_file(read: &EntryRead, current: &RootRead, page: usize) -> bool {
+    matches!(read.outcome.as_ref(), Some(Ok(EntryResult::File(_))))
+        && read.index / DEFAULT_PAGE_SIZE + 1 == page
+        && current_entry(current, &read.key, read.index, &read.name, false)
+}
+
+fn entry_download_href(key: &str, name: &str) -> Option<String> {
+    if !valid_mount_key(key) {
+        return None;
+    }
+    let encoded = String::from(web_sys::js_sys::encode_uri_component(name));
+    let path = format!("api/storage/files/{key}/download?path={encoded}");
+    let window = web_sys::window()?;
+    let base = window.document()?.base_uri().ok()??;
+    let url = web_sys::Url::new_with_base(&path, &base).ok()?;
+    (matches!(url.protocol().as_str(), "http:" | "https:")
+        && url.origin() == window.location().origin().ok()?
+        && url.username().is_empty()
+        && url.password().is_empty())
+    .then(|| url.href())
+}
+
+fn entry_download_link(
+    read: &EntryRead,
+    root: RootPanel,
+    pending: Memo<bool>,
+) -> Option<impl IntoView + use<>> {
+    let href = entry_download_href(&read.key, &read.name)?;
+    let key = read.key.clone();
+    let index = read.index;
+    let name = read.name.clone();
+    let label = format!("下载文件 · {name}");
+    let ready = Memo::new(move |_| {
+        !pending.get()
+            && root.entry.with(|selection| {
+                selection.as_ref().is_some_and(|entry| {
+                    entry.key == key
+                        && entry.index == index
+                        && entry.name == name
+                        && root.read.with(|current| {
+                            current.as_ref().is_some_and(|current| {
+                                visible_download_file(entry, current, root.page.get())
+                            })
+                        })
+                })
+            })
+    });
+    Some(view! {
+        <Show when=move || ready.get()>
+            <a href=href.clone() target="_blank" rel="noopener noreferrer" aria-label=label.clone()
+                on:click=move |event| {
+                    if !ready.get_untracked() {
+                        event.prevent_default();
+                    }
+                }>"下载文件"</a>
+        </Show>
+    })
+}
+
+fn entry_read_view(
+    read: &EntryRead,
+    root: RootPanel,
+    pending: Memo<bool>,
+) -> impl IntoView + use<> {
     let (heading, title, loading, forbidden) = match read.operation {
         RootOperation::Stat => (
             "mount-root-entry-heading",
@@ -925,9 +992,12 @@ fn entry_read_view(read: &EntryRead, child_page: RwSignal<usize>) -> impl IntoVi
                 <div><dt>"类型"</dt><dd>"普通文件"</dd></div>
                 <div><dt>"逻辑大小"</dt><dd>{format!("{bytes} 字节")}</dd></div>
             </dl>
+            {entry_download_link(read, root, pending)}
         }
         .into_any(),
-        Some(Ok(EntryResult::Entries(entries))) => directory_list_view(entries, child_page, None),
+        Some(Ok(EntryResult::Entries(entries))) => {
+            directory_list_view(entries, root.child_page, None)
+        }
     };
     view! {
         <section aria-labelledby=heading>
@@ -1300,6 +1370,49 @@ mod tests {
             different.for_target("report.txt", false),
             Err(Error::BadResponse)
         ));
+    }
+
+    #[test]
+    fn downloads_require_verified_regular_files_on_the_current_root_page() {
+        let entries = (0..=DEFAULT_PAGE_SIZE)
+            .map(|index| {
+                let name = if index == DEFAULT_PAGE_SIZE {
+                    "报告 +?= #.txt".to_owned()
+                } else {
+                    format!("entry-{index}")
+                };
+                MountRootListEntry {
+                    path: name.clone(),
+                    name,
+                    is_dir: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut selected = EntryRead {
+            key: "Local_1".into(),
+            index: DEFAULT_PAGE_SIZE,
+            name: entries[DEFAULT_PAGE_SIZE].name.clone(),
+            operation: RootOperation::Stat,
+            outcome: Some(Ok(EntryResult::File(7))),
+        };
+        let current = RootRead {
+            key: selected.key.clone(),
+            name: "Mount".into(),
+            operation: RootOperation::List,
+            outcome: Some(Ok(RootResult::Entries(entries))),
+        };
+        assert!(visible_download_file(&selected, &current, 2));
+        assert!(!visible_download_file(&selected, &current, 1));
+        selected.key = "other-mount".into();
+        assert!(!visible_download_file(&selected, &current, 2));
+        selected.key = "Local_1".into();
+        selected.name = "another-file.txt".into();
+        assert!(!visible_download_file(&selected, &current, 2));
+        selected.name = "报告 +?= #.txt".into();
+        selected.outcome = Some(Ok(EntryResult::Directory));
+        assert!(!visible_download_file(&selected, &current, 2));
+        selected.outcome = None;
+        assert!(!visible_download_file(&selected, &current, 2));
     }
 
     #[test]

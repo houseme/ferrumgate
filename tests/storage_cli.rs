@@ -298,6 +298,19 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(metadata["entry"]["name"], encoded_name);
     assert_eq!(metadata["entry"]["path"], encoded_name);
     assert_eq!(metadata["entry"]["size"], 7);
+    let encoded_download = format!("{LOCAL_FILES}/download?path={encoded_target}");
+    assert_eq!(
+        get(admin, &encoded_download, Some(&reader), None).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, headers, data) = get(admin, &encoded_download, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_LENGTH], "7");
+    assert_eq!(
+        headers[header::CONTENT_DISPOSITION].to_str()?,
+        format!("attachment; filename=\"notes +?= # __.txt\"; filename*=UTF-8''{encoded_target}")
+    );
+    assert_eq!(data, "content");
     std::fs::remove_file(&encoded_file)?;
 
     std::fs::create_dir(&encoded_file)?;
