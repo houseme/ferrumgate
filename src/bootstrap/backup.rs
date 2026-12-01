@@ -57,6 +57,15 @@ struct RetentionPreviewQuery {
     details: bool,
 }
 
+#[cfg(unix)]
+impl RetentionPreviewQuery {
+    fn details_requested(query: Result<Query<Self>, QueryRejection>) -> Result<bool, ApiError> {
+        query
+            .map(|Query(query)| query.details)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid retention preview query"))
+    }
+}
+
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
     settings: &SettingsState,
@@ -100,10 +109,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                 "Preview local backup retention",
                 RouteModels::default().query::<RetentionPreviewQuery>(),
                 move |query: Result<Query<RetentionPreviewQuery>, QueryRejection>| async move {
-                    let Query(query) = query.map_err(|_| {
-                        ApiError::new(StatusCode::BAD_REQUEST, "invalid retention preview query")
-                    })?;
-                    let result = if query.details {
+                    let result = if RetentionPreviewQuery::details_requested(query)? {
                         preview.detailed_local_retention_preview().await
                     } else {
                         preview.local_retention_preview().await
@@ -111,17 +117,22 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                     result.map(Json).map_err(retention_error)
                 },
             )
-            .upload_route(
+            .modeled_upload_route(
                 Method::POST,
                 RETENTION_PATH,
                 "Preview proposed local backup retention without saving it",
                 1024,
-                move |ApiJson(policy): ApiJson<fg_backup::RetentionPolicy>| async move {
-                    propose
-                        .proposed_local_retention_preview(policy)
-                        .await
-                        .map(Json)
-                        .map_err(retention_error)
+                RouteModels::default().query::<RetentionPreviewQuery>(),
+                move |query: Result<Query<RetentionPreviewQuery>, QueryRejection>,
+                      ApiJson(policy): ApiJson<fg_backup::RetentionPolicy>| async move {
+                    let result = if RetentionPreviewQuery::details_requested(query)? {
+                        propose
+                            .detailed_proposed_local_retention_preview(policy)
+                            .await
+                    } else {
+                        propose.proposed_local_retention_preview(policy).await
+                    };
+                    result.map(Json).map_err(retention_error)
                 },
             );
         let preflight = manager.clone();

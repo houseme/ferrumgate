@@ -910,7 +910,25 @@ impl BackupManager {
     #[cfg(unix)]
     pub async fn proposed_local_retention_preview(
         &self,
+        policy: RetentionPolicy,
+    ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
+        self.preview_proposed_retention(policy, false).await
+    }
+
+    /// Includes metadata and matched limits for candidates under the proposed local policy.
+    #[cfg(unix)]
+    pub async fn detailed_proposed_local_retention_preview(
+        &self,
+        policy: RetentionPolicy,
+    ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
+        self.preview_proposed_retention(policy, true).await
+    }
+
+    #[cfg(unix)]
+    async fn preview_proposed_retention(
+        &self,
         mut policy: RetentionPolicy,
+        include_details: bool,
     ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
         if policy.keep_count == 0 {
             policy.keep_count = limits::DEFAULT_KEEP_COUNT;
@@ -920,7 +938,7 @@ impl BackupManager {
         if !problems.is_empty() {
             return Err(ManagerError::Validation(problems));
         }
-        self.preview_retention(Some(policy), false).await
+        self.preview_retention(Some(policy), include_details).await
     }
 
     #[cfg(unix)]

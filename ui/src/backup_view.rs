@@ -17,7 +17,7 @@ const MAX_PREFLIGHT_ENTRIES: usize = 256;
 const MAX_PREFLIGHT_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const LOCAL_ARCHIVE_PATH: &str = "api/backup/local/";
 const MANUAL_BACKUP_PATH: &str = "api/backup/run";
-const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview";
+const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview?details=true";
 const MAX_RETENTION_CANDIDATES: usize = 4096;
 const MAX_RETENTION_COUNT: u32 = 365;
 const MAX_RETENTION_DAYS: u32 = 3650;
@@ -281,6 +281,26 @@ struct RetentionPreview {
     keep_days: u32,
     candidates: Vec<String>,
     candidate_bytes: Option<u64>,
+    candidate_details: Option<Vec<RetentionCandidateDetail>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetentionCandidateDetail {
+    name: String,
+    over_count: bool,
+    over_age: bool,
+}
+
+impl RetentionCandidateDetail {
+    fn reason(&self) -> Option<&'static str> {
+        match (self.over_count, self.over_age) {
+            (true, true) => Some("超过保留份数和天数"),
+            (true, false) => Some("超过保留份数"),
+            (false, true) => Some("超过保留天数"),
+            (false, false) => None,
+        }
+    }
 }
 
 struct RetentionQuery {
@@ -315,25 +335,39 @@ impl RetentionPreview {
                     && !name.chars().any(char::is_control)
                     && (name.ends_with(".zip") || name.ends_with(".zip.enc"))
             })
+            || self.candidate_details.as_ref().is_some_and(|details| {
+                details.len() != self.candidates.len()
+                    || details
+                        .iter()
+                        .zip(&self.candidates)
+                        .any(|(detail, name)| detail.name != *name || detail.reason().is_none())
+            })
         {
             return Err(Error::BadResponse);
         }
         Ok(self)
     }
 
-    fn matching(&self, query: &RetentionQuery) -> Vec<&String> {
-        let mut candidates = filter_sorted(
-            &self.candidates,
-            &query.name,
-            |name| [name.as_str()],
-            |_, _| Ordering::Equal,
-        );
-        candidates.retain(|name| {
-            query
-                .encrypted
-                .is_none_or(|encrypted| name.ends_with(".zip.enc") == encrypted)
-        });
-        candidates
+    fn matching(&self, query: &RetentionQuery) -> Vec<(usize, &String)> {
+        let search = query.name.trim().to_lowercase();
+        let ascii = search.is_ascii();
+        self.candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                query
+                    .encrypted
+                    .is_none_or(|encrypted| name.ends_with(".zip.enc") == encrypted)
+                    && (search.is_empty()
+                        || if ascii && name.is_ascii() {
+                            name.as_bytes()
+                                .windows(search.len())
+                                .any(|window| window.eq_ignore_ascii_case(search.as_bytes()))
+                        } else {
+                            name.to_lowercase().contains(&search)
+                        })
+            })
+            .collect()
     }
 }
 
@@ -1255,10 +1289,11 @@ fn retention_table(
         matches.len()
     );
     let can_download = download_base.is_some();
+    let details = result.candidate_details.as_deref();
     let rows = window
         .rows
         .iter()
-        .map(|&name| {
+        .map(|&(index, name)| {
             let download = download_base
                 .and_then(|base| local_download_href(base, name))
                 .map(|href| local_download_link(href, name));
@@ -1267,10 +1302,14 @@ fn retention_table(
             } else {
                 "未加密"
             };
+            let reason = details
+                .and_then(|details| details.get(index))
+                .and_then(RetentionCandidateDetail::reason);
             view! {
                 <tr>
                     <th scope="row">{name.clone()}</th>
                     <td>{encryption}</td>
+                    {reason.map(|reason| view! { <td>{reason}</td> })}
                     {can_download.then(|| view! { <td>{download}</td> })}
                 </tr>
             }
@@ -1282,6 +1321,7 @@ fn retention_table(
                 <thead><tr>
                     <th scope="col">"候选归档（最旧优先）"</th>
                     <th scope="col">"加密状态"</th>
+                    {details.is_some().then(|| view! { <th scope="col">"清理原因"</th> })}
                     {can_download.then(|| view! { <th scope="col">"下载"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>
@@ -1760,6 +1800,7 @@ mod tests {
             keep_days: 3650,
             candidates: Vec::new(),
             candidate_bytes: None,
+            candidate_details: None,
         };
         assert!(preview(365).validate_policy(policy).is_ok());
         assert!(matches!(
@@ -1814,6 +1855,7 @@ mod tests {
             keep_days: 0,
             candidates: [legacy, first, second, third].map(String::from).to_vec(),
             candidate_bytes: Some(42),
+            candidate_details: None,
         }
         .validate()
         .unwrap();
@@ -1821,7 +1863,7 @@ mod tests {
             result
                 .matching(&query)
                 .into_iter()
-                .map(String::as_str)
+                .map(|(_, name)| name.as_str())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -1855,6 +1897,56 @@ mod tests {
     }
 
     #[test]
+    fn retention_reason_details_require_exact_candidate_order_and_supported_flags() {
+        let first = "ferrumgate-backup-20261101-000000.zip";
+        let second = "ferrumgate-backup-20261102-000000.zip.enc";
+        let third = "ferrumgate-backup-20261103-000000.zip";
+        let mut payload = serde_json::json!({
+            "evaluatedAt": "2026-12-01T00:00:00Z", "keepCount": 1, "keepDays": 10,
+            "candidates": [first, second, third], "candidateBytes": 42,
+        });
+        let read = |payload: &serde_json::Value| {
+            serde_json::from_value::<RetentionPreview>(payload.clone())
+                .unwrap()
+                .validate()
+        };
+        assert!(read(&payload).unwrap().candidate_details.is_none());
+        let valid = serde_json::json!([
+            {"name": first, "overCount": true, "overAge": true},
+            {"name": second, "overCount": true, "overAge": false},
+            {"name": third, "overCount": false, "overAge": true},
+        ]);
+        payload["candidateDetails"] = valid.clone();
+        let preview = read(&payload).unwrap();
+        let details = preview.candidate_details.as_deref().unwrap();
+        assert_eq!(
+            details
+                .iter()
+                .filter_map(RetentionCandidateDetail::reason)
+                .collect::<Vec<_>>(),
+            ["超过保留份数和天数", "超过保留份数", "超过保留天数"]
+        );
+        let encrypted_rows = preview.matching(&RetentionQuery {
+            encrypted: Some(true),
+            ..RetentionQuery::default()
+        });
+        assert_eq!(encrypted_rows, [(1, &preview.candidates[1])]);
+        assert_eq!(details[encrypted_rows[0].0].reason(), Some("超过保留份数"));
+
+        payload["candidateDetails"] = serde_json::json!([]);
+        assert!(matches!(read(&payload), Err(Error::BadResponse)));
+        payload["candidateDetails"] = valid.clone();
+        payload["candidateDetails"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+        assert!(matches!(read(&payload), Err(Error::BadResponse)));
+        payload["candidateDetails"] = valid;
+        payload["candidateDetails"][1]["overCount"] = false.into();
+        assert!(matches!(read(&payload), Err(Error::BadResponse)));
+    }
+
+    #[test]
     fn retention_candidates_require_bounded_local_archive_names() {
         let preview = |candidates| RetentionPreview {
             evaluated_at: "2026-12-01T00:00:00Z".into(),
@@ -1862,6 +1954,7 @@ mod tests {
             keep_days: 0,
             candidates,
             candidate_bytes: None,
+            candidate_details: None,
         };
         assert!(
             preview(vec!["ferrumgate-backup-旧归档.zip.enc".into()])
