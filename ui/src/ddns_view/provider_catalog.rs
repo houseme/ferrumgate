@@ -7,7 +7,7 @@ use crate::api::{self, Error};
 const PROVIDERS_PATH: &str = "api/ddns/providers";
 
 // These are the public identifiers in fg_dns::ALL_NAMES.
-const PROVIDER_NAMES: [&str; 36] = [
+pub(super) const PROVIDER_NAMES: [&str; 36] = [
     "alidns",
     "aliesa",
     "baiducloud",
