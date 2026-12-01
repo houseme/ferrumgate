@@ -494,32 +494,63 @@ impl std::error::Error for BanError {}
 
 #[derive(Default)]
 struct Snapshot {
-    exact: HashMap<BanKey, Option<SystemTime>>,
-    ipv4_networks: Vec<(Ipv4Net, Option<SystemTime>)>,
-    ipv6_networks: Vec<(Ipv6Net, Option<SystemTime>)>,
+    by_key: HashMap<BanKey, Option<SystemTime>>,
+    ipv4_prefixes: Vec<u8>,
+    ipv6_prefixes: Vec<u8>,
 }
 
 impl Snapshot {
     fn build(entries: &BTreeMap<BanKey, Entry>) -> Self {
-        let mut snapshot = Self::default();
-        snapshot.exact.reserve(entries.len());
-        for (key, entry) in entries {
-            match key {
-                BanKey::Net(IpNet::V4(net)) => snapshot.ipv4_networks.push((*net, entry.until)),
-                BanKey::Net(IpNet::V6(net))
-                    if net.prefix_len() != 64 || net.addr() != net.network() =>
-                {
-                    snapshot.ipv6_networks.push((*net, entry.until));
+        let mut by_key = HashMap::with_capacity(entries.len());
+        let mut ipv4_prefixes = [false; 33];
+        let mut ipv6_prefixes = [false; 129];
+        for (&key, entry) in entries {
+            let key = match key {
+                BanKey::Net(IpNet::V4(net)) => {
+                    let prefix = net.prefix_len();
+                    if prefix == 32 {
+                        BanKey::V4(net.network())
+                    } else {
+                        ipv4_prefixes[usize::from(prefix)] = true;
+                        BanKey::Net(IpNet::V4(net.trunc()))
+                    }
                 }
-                _ => {
-                    // IPv4 hosts and canonical IPv6 /64 bans use the same
-                    // key as incoming addresses. Keep them out of the CIDR scan.
-                    snapshot.exact.insert(*key, entry.until);
+                BanKey::Net(IpNet::V6(net)) => {
+                    // The initial hash lookup already checks the peer's /64.
+                    if net.prefix_len() != 64 {
+                        ipv6_prefixes[usize::from(net.prefix_len())] = true;
+                    }
+                    BanKey::Net(IpNet::V6(net.trunc()))
                 }
-            }
+                BanKey::V4(_) => key,
+            };
+            // Legacy records can describe the same network with different
+            // host bits. Keep it active until all matching records expire.
+            by_key
+                .entry(key)
+                .and_modify(|until: &mut Option<SystemTime>| {
+                    *until = match (*until, entry.until) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        _ => None,
+                    };
+                })
+                .or_insert(entry.until);
         }
-        snapshot
+        Self {
+            by_key,
+            ipv4_prefixes: present_prefixes(&ipv4_prefixes),
+            ipv6_prefixes: present_prefixes(&ipv6_prefixes),
+        }
     }
+}
+
+fn present_prefixes(present: &[bool]) -> Vec<u8> {
+    present
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(prefix, &present)| present.then_some(prefix as u8))
+        .collect()
 }
 
 struct SaveSignal {
@@ -637,27 +668,30 @@ impl BanTable {
         Ok(())
     }
 
-    /// Lock-free lookup used on every connection, packet and request: an
-    /// exact key hit first, then a same-family scan over other banned networks.
-    /// Expired entries read as not banned until the next write prunes
-    /// them.
+    /// Lock-free lookup on the data path. Check the host key first, then
+    /// probe only the distinct prefix lengths used by its address family.
+    /// Expired entries are ignored immediately.
     pub fn is_banned(&self, ip: IpAddr, now: SystemTime) -> bool {
         let ip = unwrap_v4_mapped(ip);
-        let key = BanKey::from_ip(ip);
         let snapshot = self.snapshot.load();
-        let active = |until: Option<SystemTime>| until.is_none_or(|until| now < until);
-        if snapshot.exact.get(&key).is_some_and(|until| active(*until)) {
+        let banned = |key| {
+            snapshot
+                .by_key
+                .get(&key)
+                .is_some_and(|until| until.is_none_or(|until| now < until))
+        };
+        if banned(BanKey::from_ip(ip)) {
             return true;
         }
         match ip {
-            IpAddr::V4(ip) => snapshot
-                .ipv4_networks
-                .iter()
-                .any(|(net, until)| net.contains(&ip) && active(*until)),
-            IpAddr::V6(ip) => snapshot
-                .ipv6_networks
-                .iter()
-                .any(|(net, until)| net.contains(&ip) && active(*until)),
+            IpAddr::V4(ip) => snapshot.ipv4_prefixes.iter().any(|&prefix| {
+                let net = Ipv4Net::new(ip, prefix).expect("indexed IPv4 prefix");
+                banned(BanKey::Net(IpNet::V4(net.trunc())))
+            }),
+            IpAddr::V6(ip) => snapshot.ipv6_prefixes.iter().any(|&prefix| {
+                let net = Ipv6Net::new(ip, prefix).expect("indexed IPv6 prefix");
+                banned(BanKey::Net(IpNet::V6(net.trunc())))
+            }),
         }
     }
 
@@ -1713,15 +1747,88 @@ mod tests {
             )
             .unwrap();
         let snapshot = table.snapshot.load();
-        assert_eq!(snapshot.exact.len(), 1);
-        assert_eq!(snapshot.ipv4_networks.len(), 1);
-        assert_eq!(snapshot.ipv6_networks.len(), 2);
+        assert_eq!(snapshot.by_key.len(), 4);
+        assert_eq!(snapshot.ipv4_prefixes, [16]);
+        assert_eq!(snapshot.ipv6_prefixes, [48]);
         assert!(table.is_banned("2001:db8:1::abcd".parse().unwrap(), at(1002)));
         assert!(table.is_banned("2001:db8:2::abcd".parse().unwrap(), at(1002)));
         assert!(!table.is_banned("2001:db9::1".parse().unwrap(), at(1002)));
         // Expired entries read as not banned.
         fake.set(1001 + 3600 + 1);
         assert!(!table.is_banned("10.8.3.4".parse().unwrap(), at(4602)));
+        assert!(table.is_banned("2001:db8:2::abcd".parse().unwrap(), at(4600)));
+        assert!(!table.is_banned("2001:db8:2::abcd".parse().unwrap(), at(4601)));
+    }
+
+    #[test]
+    fn cidr_index_keeps_overlapping_expiry_and_legacy_host_bits() {
+        let (table, _) = make_table(BanPolicy::default(), 0);
+        // These two legacy keys cover the same network. The longer-lived
+        // one remains active after the first expires.
+        table
+            .ban_manual(
+                "192.0.2.31/24".parse().unwrap(),
+                Some(Duration::from_secs(10)),
+                false,
+                at(0),
+            )
+            .unwrap();
+        table
+            .ban_manual(
+                "192.0.2.20/24".parse().unwrap(),
+                Some(Duration::from_secs(20)),
+                false,
+                at(0),
+            )
+            .unwrap();
+        // A narrower permanent range covers part of that prefix too.
+        table
+            .ban_manual("192.0.2.128/25".parse().unwrap(), None, true, at(0))
+            .unwrap();
+        let snapshot = table.snapshot.load();
+        assert_eq!(snapshot.by_key.len(), 2);
+        assert_eq!(snapshot.ipv4_prefixes, [25, 24]);
+        assert!(table.is_banned("::ffff:192.0.2.2".parse().unwrap(), at(15)));
+        assert!(!table.is_banned("192.0.2.2".parse().unwrap(), at(20)));
+        assert!(table.is_banned("192.0.2.200".parse().unwrap(), at(30)));
+        assert!(!table.is_banned("192.0.3.200".parse().unwrap(), at(30)));
+    }
+
+    #[test]
+    fn cidr_index_probes_each_prefix_length_once_for_many_entries() {
+        let (table, _) = make_table(BanPolicy::default(), 0);
+        {
+            let mut inner = table.inner.lock().unwrap();
+            for index in 0u16..4096 {
+                let [second, third] = index.to_be_bytes();
+                let ipv4 = Ipv4Net::new(Ipv4Addr::new(10, second, third, 0), 24).unwrap();
+                let address = Ipv6Addr::new(0x2001, 0xdb8, index, 0, 0, 0, 0, 0);
+                let ipv6 = Ipv6Net::new(address, 48).unwrap();
+                for network in [IpNet::V4(ipv4), IpNet::V6(ipv6)] {
+                    let key = BanKey::Net(network);
+                    inner.entries.insert(
+                        key,
+                        Entry {
+                            key,
+                            until: None,
+                            created: at(0),
+                            reason: String::new(),
+                            source: Source::Manual,
+                            count: 1,
+                        },
+                    );
+                }
+            }
+            table.publish(&inner);
+        }
+        let snapshot = table.snapshot.load();
+        assert_eq!(snapshot.by_key.len(), 8192);
+        assert_eq!(snapshot.ipv4_prefixes, [24]);
+        assert_eq!(snapshot.ipv6_prefixes, [48]);
+        assert!(table.is_banned("10.15.255.2".parse().unwrap(), at(0)));
+        assert!(!table.is_banned("10.16.255.2".parse().unwrap(), at(0)));
+        assert!(table.is_banned("2001:db8:fff:1::2".parse().unwrap(), at(0)));
+        assert!(!table.is_banned("2001:db8:1000:1::2".parse().unwrap(), at(0)));
     }
 
     #[test]
