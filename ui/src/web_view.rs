@@ -1277,6 +1277,25 @@ fn panel_appearance_update(
     Ok(update)
 }
 
+enum AppearanceSaveFailure {
+    Correct(&'static str),
+    Reread(&'static str),
+}
+
+fn appearance_save_failure(error: Error) -> AppearanceSaveFailure {
+    let reason = match error {
+        Error::Http(400) => {
+            return AppearanceSaveFailure::Correct("外观未通过配置校验。请核对输入后重新确认。");
+        }
+        Error::Http(401) => "会话已失效。请刷新页面后重新登录。",
+        Error::Http(403) => "当前会话无权保存面板外观。请重新读取面板。",
+        Error::Http(404) => "面板已不存在。请刷新清单。",
+        Error::Http(409) => "面板已启用或配置已变更。请重新读取面板后再试。",
+        _ => "无法确认保存结果。请重新读取面板外观。",
+    };
+    AppearanceSaveFailure::Reread(reason)
+}
+
 fn panel_appearance_editor(
     current: &PanelAppearance,
     path: String,
@@ -1328,22 +1347,33 @@ fn panel_appearance_editor(
         notice.set(Some("正在保存面板外观…".into()));
         let path = path.clone();
         spawn_local(async move {
-            let message = match api::put::<PanelSummary>(&path, &update).await {
-                Ok(panel) if !panel.enable => {
+            let outcome = match api::put::<PanelSummary>(&path, &update).await {
+                Ok(panel)
+                    if !panel.enable
+                        && panel_path(&panel.key, "/appearance").as_deref()
+                            == Some(path.as_str()) =>
+                {
                     let _ = editing.try_set(false);
                     if appearance.try_set(Load::Pending).is_none() {
                         let _ = appearance.try_set(fetch_load(&path).await);
                     }
-                    "停用面板外观已保存。"
+                    Ok("停用面板外观已保存。")
                 }
-                Ok(_) => Error::BadResponse.notice(),
-                Err(Error::Http(401)) => "会话已失效。请刷新页面后重新登录。",
-                Err(Error::Http(404)) => "面板已不存在。请刷新清单。",
-                Err(Error::Http(409)) => "面板已启用或配置已变更。请重新读取面板后再试。",
-                Err(error) => error.notice(),
+                other => Err(appearance_save_failure(
+                    other.err().unwrap_or(Error::BadResponse),
+                )),
             };
             batch(|| {
-                let _ = notice.try_set(Some(message.into()));
+                match outcome {
+                    Ok(message) | Err(AppearanceSaveFailure::Correct(message)) => {
+                        let _ = notice.try_set(Some(message.into()));
+                    }
+                    Err(AppearanceSaveFailure::Reread(reason)) => {
+                        let _ = editing.try_set(false);
+                        let _ = appearance.try_set(Load::Failed(reason));
+                        let _ = notice.try_set(None);
+                    }
+                }
                 let _ = busy.try_set(false);
             });
         });
@@ -1992,6 +2022,28 @@ mod tests {
         assert!(update("", &"工".repeat(201), "12", "1").is_err());
         assert!(update("", "", "13", "1").is_err());
         assert!(update("", "", "1", "0").is_err());
+    }
+
+    #[test]
+    fn appearance_save_failure_only_keeps_the_editor_after_validation_rejection() {
+        assert!(matches!(
+            appearance_save_failure(Error::Http(400)),
+            AppearanceSaveFailure::Correct(_)
+        ));
+        for failure in [
+            Error::Http(409),
+            Error::Http(404),
+            Error::Http(401),
+            Error::Http(403),
+            Error::Connection,
+            Error::BadResponse,
+            Error::Http(503),
+        ] {
+            assert!(matches!(
+                appearance_save_failure(failure),
+                AppearanceSaveFailure::Reread(_)
+            ));
+        }
     }
 
     #[test]
