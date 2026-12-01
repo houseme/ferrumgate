@@ -113,10 +113,17 @@ async fn runtime_uptime_survives_an_independent_wall_clock() -> Result<()> {
         .expect("summary file");
     let summary: serde_json::Value =
         serde_json::from_str(summary["content"].as_str().expect("summary JSON"))?;
+    assert_eq!(summary["startedAt"].as_str(), Some(timestamp));
     let second = summary["uptimeSeconds"]
         .as_u64()
         .expect("diagnostic uptime");
     assert!(second >= first);
+
+    let (status, _, archive) = get_raw(&admin, "/api/system/diagnostics?preview=0").await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut archive = zip::ZipArchive::new(Cursor::new(archive))?;
+    let exported: serde_json::Value = serde_json::from_reader(archive.by_name("summary.json")?)?;
+    assert_eq!(exported["startedAt"].as_str(), Some(timestamp));
 
     let (status, _, body) = get_raw(&admin, "/api/metrics").await?;
     assert_eq!(status, StatusCode::OK);

@@ -9,7 +9,7 @@ use axum::{
 use fg_core::sysstat::resident_bytes;
 use schemars::JsonSchema;
 use serde::Serialize;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::Semaphore;
 
 use super::{ModuleState, SummarySource, Uptime};
@@ -59,12 +59,16 @@ pub struct StatusView {
 }
 
 impl SummarySource {
+    pub(super) fn started_at_rfc3339(&self) -> String {
+        OffsetDateTime::from(self.started_at)
+            .format(&Rfc3339)
+            .unwrap_or_default()
+    }
+
     pub(super) fn status_view(&self, rss_sample: u64, uptime_seconds: u64) -> StatusView {
         StatusView {
             version: env!("CARGO_PKG_VERSION"),
-            started_at: OffsetDateTime::from(self.started_at)
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_default(),
+            started_at: self.started_at_rfc3339(),
             uptime_seconds,
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,

@@ -34,6 +34,8 @@ struct DiagnosticFile {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DiagnosticSummary {
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    started_at: Option<String>,
     uptime_seconds: u64,
     proc_rss_bytes: u64,
     proc_threads: Option<u64>,
@@ -185,6 +187,13 @@ pub fn DiagnosticsView() -> impl IntoView {
 
 fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
     let summary = &snapshot.summary;
+    let started_at = summary.started_at.clone().map_or_else(
+        || "未记录".into_any(),
+        |timestamp| {
+            let text = timestamp[..19].replace('T', " ");
+            view! { <time datetime=timestamp>{text}</time> }.into_any()
+        },
+    );
     let uptime = format_uptime(summary.uptime_seconds);
     let rss = match summary.proc_rss_bytes {
         0 => "未采集".to_owned(),
@@ -207,6 +216,7 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
 
     view! {
         <dl class="metrics system-details">
+            <div><dt>"进程启动时间（UTC）"</dt><dd id="system-diagnostics-started-at">{started_at}</dd></div>
             <div><dt>"运行时间"</dt><dd>{uptime}</dd></div>
             <div><dt>"进程常驻内存"</dt><dd>{rss}</dd></div>
             <div><dt>"启用模块"</dt><dd>{enabled}</dd></div>
@@ -312,7 +322,7 @@ mod tests {
 
     #[test]
     fn diagnostic_preview_projects_only_bounded_known_files_and_numeric_facts() {
-        let summary = r#"{"uptimeSeconds":300,"procRssBytes":4096,
+        let summary = r#"{"startedAt":"2026-12-01T00:00:00.123456Z","uptimeSeconds":300,"procRssBytes":4096,
             "configFilesystem":{"totalBytes":1048576,"availableBytes":0,"path":"/private/fixture"},
             "moduleCounts":{"enabled":2,"disabled":1,"absent":24},"unrecognized":"discarded"}"#;
         let fixture = |summary: &str| DiagnosticsPreview {
@@ -333,6 +343,10 @@ mod tests {
         let snapshot = fixture(summary).snapshot().unwrap();
         assert_eq!(snapshot.file_sizes, [6, summary.len(), 2]);
         assert_eq!(snapshot.total_file_bytes, 6 + summary.len() + 2);
+        assert_eq!(
+            snapshot.summary.started_at.as_deref(),
+            Some("2026-12-01T00:00:00.123456Z")
+        );
         assert_eq!(snapshot.summary.uptime_seconds, 300);
         assert_eq!(snapshot.summary.module_counts.disabled, 1);
         assert!(snapshot.modules.is_none());
@@ -341,13 +355,17 @@ mod tests {
         assert_eq!(filesystem.total_bytes, 1048576);
         assert_eq!(filesystem.available_bytes, 0);
 
-        let mut without_filesystem: serde_json::Value = serde_json::from_str(summary).unwrap();
-        without_filesystem
-            .as_object_mut()
-            .unwrap()
-            .remove("configFilesystem");
-        let snapshot = fixture(&without_filesystem.to_string()).snapshot().unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_str(summary).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("configFilesystem");
+        fields.remove("startedAt");
+        let snapshot = fixture(&legacy.to_string()).snapshot().unwrap();
         assert!(snapshot.summary.config_filesystem.is_none());
+        assert!(snapshot.summary.started_at.is_none());
+
+        legacy["startedAt"] = serde_json::json!("2026-02-29T00:00:00Z");
+        let snapshot = fixture(&legacy.to_string()).snapshot().unwrap();
+        assert!(snapshot.summary.started_at.is_none());
 
         let mut duplicate = fixture(summary);
         duplicate.files[1].name = "modules.json".into();

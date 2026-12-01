@@ -29,7 +29,7 @@ const MAX_INFLIGHT: usize = 2;
 const MAX_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_ARCHIVE_BYTES: usize = 32 * 1024;
 const README: &str = "FerrumGate diagnostics\n\n\
-    summary.json describes the build, current process counters, and module totals.\n\
+    summary.json describes the build, process start time, current process counters, and module totals.\n\
     When available, configFilesystem reports the configuration volume's total and available bytes.\n\
     modules.json lists individual module states.\n\
     The bundle is generated locally from selected runtime facts.\n";
@@ -138,6 +138,7 @@ fn collect(source: &SummarySource, uptime_seconds: u64) -> Result<DiagnosticsPre
     let process = Procfs.proc();
     let mut summary = json!({
         "generatedAt": OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default(),
+        "startedAt": source.started_at_rfc3339(),
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
