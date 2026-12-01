@@ -338,6 +338,165 @@ async fn check_pending_save_on_start(wait_restart: bool) -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> Result<()> {
+    use std::net::SocketAddr;
+
+    use anyhow::Context as _;
+    use fg_auth::AccountManager;
+    use http_body_util::{BodyExt, Empty};
+    use hyper::{Request, StatusCode, body::Bytes, client::conn::http1, header};
+    use hyper_util::rt::TokioIo;
+    use serde_json::Value;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader, Lines},
+        net::TcpStream,
+        process::ChildStderr,
+        time::timeout,
+    };
+
+    async fn management_ready(
+        logs: &mut Lines<BufReader<ChildStderr>>,
+        mut observe: impl FnMut(&str),
+    ) -> Result<SocketAddr> {
+        timeout(DEADLINE, async {
+            while let Some(line) = logs.next_line().await? {
+                observe(&line);
+                if line.contains("management ready") {
+                    return Ok(line
+                        .split_whitespace()
+                        .find_map(|word| word.strip_prefix("listen="))
+                        .context("management address")?
+                        .parse()?);
+                }
+            }
+            anyhow::bail!("fgate exited before management was ready");
+        })
+        .await?
+    }
+
+    async fn settings(address: SocketAddr, cookie: &str) -> Result<Value> {
+        timeout(DEADLINE, async {
+            let stream = TcpStream::connect(address).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            let response = sender
+                .send_request(
+                    Request::get("/api/system/settings")
+                        .header(header::HOST, address.to_string())
+                        .header(header::COOKIE, cookie)
+                        .header(header::CONNECTION, "close")
+                        .body(Empty::<Bytes>::new())?,
+                )
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            Ok(serde_json::from_slice(
+                &response.into_body().collect().await?.to_bytes(),
+            )?)
+        })
+        .await?
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    let original = b"{\n  \"confirmTimeout\": 30, \"disabledModules\": []\n}\n";
+    let candidate = b"{\"confirmTimeout\":30,\"disabledModules\":[\"webservice\"]}\n";
+    store.write_raw("ferrumgate", original)?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Initial-expiry$Fixture123"))?;
+    accounts.change_credentials(
+        "Initial-expiry$Fixture123",
+        "operator",
+        "Active-expiry$Fixture123",
+    )?;
+    let admin = accounts
+        .login("operator", "Active-expiry$Fixture123")?
+        .context("administrator session")?;
+    drop(accounts);
+    let cookie = format!("gately_token={}", admin.token);
+
+    // The settings API accepts at least 30 seconds. Persist a shorter guarded
+    // record through the store so the smoke test exercises a real deadline.
+    let window = Duration::from_secs(5);
+    assert!(
+        store
+            .save_settings_wait_restart(Some(original), candidate, window)?
+            .context("guarded settings not registered")?
+            .changed
+    );
+    assert!(
+        fg_config::confirm::read_state(directory.path())
+            .context("pending before startup")?
+            .wait_restart
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(directory.path())
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_AUTO_UPDATE_CHECK")
+        .env_remove("FERRUMGATE_DEMO")
+        .env_remove("FERRUMGATE_INITIAL_PASSWORD")
+        .env("FERRUMGATE_LOG_LEVEL", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id().context("fgate pid")?;
+    let mut logs = BufReader::new(child.stderr.take().context("fgate startup log")?).lines();
+    let address = management_ready(&mut logs, |_| {})
+        .await
+        .context("initial management listener")?;
+    let pending = fg_config::confirm::read_state(directory.path()).context("armed deadline")?;
+    assert!(!pending.wait_restart && !pending.rollback);
+    assert_eq!(pending.boots, 1);
+    assert_eq!(pending.deadline, pending.applied + window);
+    assert_eq!(
+        store.load_raw("ferrumgate")?.as_deref(),
+        Some(candidate.as_slice())
+    );
+    let applied = settings(address, &cookie).await?;
+    assert_eq!(applied["disabledModules"], json!(["webservice"]));
+    assert_eq!(applied["restartRequired"], false);
+
+    let mut draining = false;
+    let mut recovered = false;
+    let address = management_ready(&mut logs, |line| {
+        if line.contains("gateway draining connections") {
+            draining = true;
+        }
+        if line.contains("unconfirmed save rolled back on startup") {
+            assert!(draining, "restart must begin with the gateway drain");
+            assert!(line.contains("reason=\"timeout\""), "{line}");
+            recovered = true;
+        }
+    })
+    .await
+    .context("management listener did not return after confirmation expiry")?;
+    assert!(
+        recovered,
+        "the next process image recovered the expired candidate"
+    );
+    assert_eq!(child.id(), Some(pid));
+    assert!(
+        child.try_wait()?.is_none(),
+        "the original PID is still serving"
+    );
+    assert_eq!(
+        store.load_raw("ferrumgate")?.as_deref(),
+        Some(original.as_slice())
+    );
+    assert!(!directory.path().join("pending-confirm.state").exists());
+    let restored = settings(address, &cookie).await?;
+    assert_eq!(restored["disabledModules"], json!([]));
+    assert_eq!(restored["restartRequired"], false);
+
+    nix_kill(pid).await?;
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection() -> Result<()> {
     use std::{
         collections::BTreeMap,

@@ -2,7 +2,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -19,7 +19,7 @@ use fg_admin::{
     access::{AccessConfig, DenyMode, GuardConfig, sanitize_deny_page},
 };
 use fg_auth::{AccountManager, LoginLimits, passkey::Url, token::TokenManager};
-use fg_config::ConfigStore;
+use fg_config::{ConfigStore, confirm::GuardedRuntimeDeadline};
 use fg_core::{
     events::EventBus,
     settings::{
@@ -195,7 +195,7 @@ pub async fn serve(
     let setup_events = events.clone();
     let apply_dir = options.apply_dir.take();
     let data_config = config.clone();
-    let (accounts, tokens, settings, store, shared_config_dir, modules, update_cache) = tokio::task::spawn_blocking(move || {
+    let (accounts, tokens, settings, store, shared_config_dir, modules, update_cache, guarded_deadline) = tokio::task::spawn_blocking(move || {
         let store = ConfigStore::open(&directory)?;
         let tightened = store.tighten_startup().context("secure configuration permissions")?;
         if tightened != 0 {
@@ -207,7 +207,7 @@ pub async fn serve(
         // Roll back an unconfirmed save before any configuration is read:
         // this is WP-04's recover step, so modules never start on doomed
         // configuration.
-        match fg_config::confirm::recover(store.dir(), std::time::SystemTime::now()) {
+        let guarded_deadline = match fg_config::confirm::recover(store.dir(), SystemTime::now()) {
             Ok(recovery) => {
                 if !recovery.rolled_back.is_empty() {
                     tracing::warn!(
@@ -217,12 +217,23 @@ pub async fn serve(
                         errors = ?recovery.errors,
                         "unconfirmed save rolled back on startup"
                     );
-                } else if let Some(pending) = recovery.resume {
+                } else if let Some(pending) = &recovery.resume {
                     tracing::info!(
                         target: "fgate::bootstrap",
                         deadline = ?pending.deadline,
                         "pending confirmation resumed on startup"
                     );
+                }
+                if cfg!(unix) && !demo && recovery.resume.is_some() {
+                    match store.guarded_runtime_deadline() {
+                        Ok(deadline) => deadline,
+                        Err(error) => {
+                            tracing::warn!(%error, "guarded confirmation deadline could not be scheduled");
+                            None
+                        }
+                    }
+                } else {
+                    None
                 }
             }
             // A partial rollback retries on the next boot; refuse a half-
@@ -231,7 +242,7 @@ pub async fn serve(
                 let _ = error;
                 anyhow::bail!("pending-confirm rollback is incomplete; startup refuses to continue until it succeeds");
             }
-        }
+        };
         // Declarative files state the operator's intent: apply them before
         // any configuration, account or settings is read.
         if let Some(apply_dir) = &apply_dir {
@@ -275,6 +286,7 @@ pub async fn serve(
             shared_config_dir,
             modules,
             update_cache,
+            guarded_deadline,
         ))
     })
     .await??;
@@ -339,8 +351,13 @@ pub async fn serve(
             .await
         };
         let restarted = restart.clone();
+        let automatic = guarded_deadline.map(|deadline| (store.clone(), deadline));
         let request_restart = async move {
-            restarted.notified().await;
+            tokio::select! {
+                biased;
+                () = restarted.notified() => {},
+                () = wait_for_guarded_expiry(automatic) => {},
+            }
             let _ = request_shutdown.send(());
         };
         let management = async {
@@ -403,6 +420,52 @@ pub async fn serve(
         .and_then(|saved| saved.context("flush API token usage on shutdown"));
     flushed?;
     Ok(outcome)
+}
+
+/// Completes only after recording a durable rollback for the startup generation.
+async fn wait_for_guarded_expiry(armed: Option<(Arc<ConfigStore>, GuardedRuntimeDeadline)>) {
+    const RETRY_DELAY: Duration = Duration::from_millis(250);
+    const MAX_ATTEMPTS: u8 = 4;
+    if let Some((store, deadline)) = armed {
+        let mut failures = 0;
+        loop {
+            if let Ok(remaining) = deadline.deadline.duration_since(SystemTime::now())
+                && !remaining.is_zero()
+            {
+                let Some(wake) = tokio::time::Instant::now().checked_add(remaining) else {
+                    tracing::warn!(
+                        "guarded confirmation deadline is outside the supported timer range"
+                    );
+                    break;
+                };
+                tokio::time::sleep_until(wake).await;
+                continue;
+            }
+            let attempt_store = store.clone();
+            let expected = deadline.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                attempt_store.latch_guarded_expiry(&expected, SystemTime::now)
+            })
+            .await;
+            match result {
+                Ok(Ok(true)) => {
+                    tracing::warn!("guarded confirmation expired; restarting to restore settings");
+                    return;
+                }
+                Ok(Ok(false)) if SystemTime::now() < deadline.deadline => continue,
+                Ok(Ok(false)) => break,
+                _ => {
+                    failures += 1;
+                    if failures >= MAX_ATTEMPTS {
+                        tracing::error!("guarded confirmation expiry could not be recorded");
+                        break;
+                    }
+                    tokio::time::sleep(RETRY_DELAY).await;
+                }
+            }
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 struct ManagementService {

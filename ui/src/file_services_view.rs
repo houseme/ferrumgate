@@ -11,11 +11,23 @@ enum Service {
 }
 
 impl Service {
-    fn card(self) -> (&'static str, &'static str) {
+    fn card(self) -> (&'static str, &'static str, &'static str) {
         match self {
-            Self::Ftp => ("FTP", "file-service-ftp-heading"),
-            Self::Webdav => ("WebDAV", "file-service-webdav-heading"),
-            Self::Smb => ("SMB", "file-service-smb-heading"),
+            Self::Ftp => (
+                "FTP",
+                "file-service-ftp-heading",
+                "file-service-ftp-policy-heading",
+            ),
+            Self::Webdav => (
+                "WebDAV",
+                "file-service-webdav-heading",
+                "file-service-webdav-policy-heading",
+            ),
+            Self::Smb => (
+                "SMB",
+                "file-service-smb-heading",
+                "file-service-smb-policy-heading",
+            ),
         }
     }
 
@@ -35,7 +47,7 @@ impl Service {
             Self::Webdav => api::get("api/webdav/settings")
                 .await
                 .map(SavedPolicy::Webdav),
-            Self::Smb => Err(Error::BadResponse),
+            Self::Smb => api::get("api/smb/settings").await.map(SavedPolicy::Smb),
         }
     }
 
@@ -54,11 +66,7 @@ impl Service {
                 None,
             ),
             Self::Smb => (
-                if status.require_encryption.ok_or(Error::BadResponse)? {
-                    "要求加密"
-                } else {
-                    "未要求加密"
-                },
+                smb_encryption_label(status.require_encryption.ok_or(Error::BadResponse)?),
                 "活动共享",
                 status.active_shares,
                 Some(status.restarts.ok_or(Error::BadResponse)?),
@@ -96,6 +104,14 @@ fn webdav_tls_label(enabled: bool) -> &'static str {
     }
 }
 
+fn smb_encryption_label(required: bool) -> &'static str {
+    if required {
+        "要求加密"
+    } else {
+        "未要求加密"
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeStatus {
@@ -125,6 +141,7 @@ struct Snapshot {
 enum SavedPolicy {
     Ftp(FtpPolicy),
     Webdav(WebdavPolicy),
+    Smb(SmbPolicy),
 }
 
 #[derive(Deserialize)]
@@ -143,6 +160,14 @@ struct FtpPolicy {
 struct WebdavPolicy {
     enable: bool,
     tls: bool,
+    shared_users: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SmbPolicy {
+    enable: bool,
+    require_encryption: bool,
     shared_users: bool,
 }
 
@@ -178,14 +203,9 @@ pub fn FileServicesView() -> impl IntoView {
 
 #[component]
 fn ServiceCard(service: Service) -> impl IntoView {
-    let (name, heading) = service.card();
+    let (name, heading, policy_heading) = service.card();
     let button_label = format!("读取 {name} 状态");
     let status = Action::new_local(move |_: &()| async move { service.read().await });
-    let policy_heading = match service {
-        Service::Ftp => Some("file-service-ftp-policy-heading"),
-        Service::Webdav => Some("file-service-webdav-policy-heading"),
-        Service::Smb => None,
-    };
     view! {
         <section class="module-panel" aria-labelledby=heading
             aria-busy=move || if status.pending().get() { "true" } else { "false" }>
@@ -210,7 +230,7 @@ fn ServiceCard(service: Service) -> impl IntoView {
                     })
                 }}
             </div>
-            {policy_heading.map(|heading| view! { <SavedPolicyPanel service name heading/> })}
+            <SavedPolicyPanel service name heading=policy_heading/>
         </section>
     }
 }
@@ -293,6 +313,12 @@ fn saved_policy_details(policy: &SavedPolicy) -> impl IntoView + use<> {
             webdav_tls_label(policy.tls),
             None,
         ),
+        SavedPolicy::Smb(policy) => (
+            policy.enable,
+            policy.shared_users,
+            smb_encryption_label(policy.require_encryption),
+            None,
+        ),
     };
     view! {
         <dl class="metrics">
@@ -361,5 +387,14 @@ mod tests {
         .unwrap();
         assert!(dav.enable && !dav.shared_users);
         assert_eq!(webdav_tls_label(dav.tls), "启用 TLS");
+
+        let smb: SmbPolicy = serde_json::from_str(
+            r#"{"enable":false,"requireEncryption":true,"sharedUsers":true,"port":445,"mdns":false,
+                "smbdPath":"/private/smbd","users":[{"name":"fixture-account","password":"********",
+                    "root":"/private/share"}]}"#,
+        )
+        .unwrap();
+        assert!(!smb.enable && smb.shared_users);
+        assert_eq!(smb_encryption_label(smb.require_encryption), "要求加密");
     }
 }

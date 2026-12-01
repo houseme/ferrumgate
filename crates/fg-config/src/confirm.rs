@@ -20,6 +20,7 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, DeserializeOwned, IgnoredAny, MapAccess, Visitor},
 };
+use sha2::{Digest, Sha256};
 
 use crate::{
     ConfigStore, MAX_BYTES, Saved, check_size, open_config, read_limited, same_contents, stage,
@@ -217,6 +218,14 @@ pub struct PendingGeneration {
     bytes: Vec<u8>,
 }
 
+/// A deadline for one activated guarded settings generation.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GuardedRuntimeDeadline {
+    pub deadline: SystemTime,
+    directory: PathBuf,
+    digest: [u8; 32],
+}
+
 impl PendingGeneration {
     fn authenticator(&self, key: &[u8]) -> SimpleHmac<sha2::Sha256> {
         let mut mac = SimpleHmac::new_from_slice(key).expect("HMAC accepts any key length");
@@ -232,6 +241,10 @@ impl PendingGeneration {
 
     pub fn matches_proof(&self, key: &[u8], proof: &[u8]) -> bool {
         self.authenticator(key).verify_slice(proof).is_ok()
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        Sha256::digest(&self.bytes).into()
     }
 }
 
@@ -397,6 +410,70 @@ impl ConfigStore {
         Ok(Some((status, generation)))
     }
 
+    /// Captures an exact deadline for the activated guarded settings session.
+    /// The candidate must still be current, including when the deadline is due.
+    pub fn guarded_runtime_deadline(&self) -> Result<Option<GuardedRuntimeDeadline>> {
+        let dir = self.dir();
+        let Some(_transaction) = lock_state(dir, false)? else {
+            return Ok(None);
+        };
+        let Some(generation) = self.pending_generation()? else {
+            return Ok(None);
+        };
+        let stored = parse_pending(&generation.bytes)?;
+        let Some(candidate) = guarded_runtime_candidate(&stored) else {
+            return Ok(None);
+        };
+        let digest = generation.digest();
+        let _settings = self.lock.lock().expect("config store lock poisoned");
+        if !matches_settings(dir, Some(candidate))? {
+            return Ok(None);
+        }
+        Ok(Some(GuardedRuntimeDeadline {
+            deadline: stored.pending.deadline,
+            directory: generation.directory,
+            digest,
+        }))
+    }
+
+    /// Durably latches rollback when the exact guarded generation expired.
+    /// Startup recovery restores the archived contents on the next start.
+    pub fn latch_guarded_expiry(
+        &self,
+        expected: &GuardedRuntimeDeadline,
+        now: impl FnOnce() -> SystemTime,
+    ) -> Result<bool> {
+        let dir = self.dir();
+        if dir != expected.directory.as_path() {
+            return Ok(false);
+        }
+        let Some(_transaction) = lock_state(dir, false)? else {
+            return Ok(false);
+        };
+        let Some(generation) = self.pending_generation()? else {
+            return Ok(false);
+        };
+        if generation.digest() != expected.digest {
+            return Ok(false);
+        }
+        let mut stored = parse_pending(&generation.bytes)?;
+        let Some(candidate) = guarded_runtime_candidate(&stored) else {
+            return Ok(false);
+        };
+        if stored.pending.deadline != expected.deadline {
+            return Ok(false);
+        }
+        // Serialize with normal settings writes from the byte check through
+        // the durable update, taking the pending transaction lock first.
+        let _settings = self.lock.lock().expect("config store lock poisoned");
+        if !matches_settings(dir, Some(candidate))? || !stored.pending.expired(now()) {
+            return Ok(false);
+        }
+        stored.pending.rollback = true;
+        write_state_locked(dir, &stored).context("persist expired guarded settings rollback")?;
+        Ok(true)
+    }
+
     /// Confirms only the captured generation using the server's socket accept time.
     pub fn confirm_pending(
         &self,
@@ -468,6 +545,20 @@ impl ConfigStore {
         sync_directory(self.dir()).context("sync confirmed state removal")?;
         Ok(ConfirmResult::Confirmed)
     }
+}
+
+fn guarded_runtime_candidate(stored: &StoredConfirm) -> Option<&[u8]> {
+    let pending = &stored.pending;
+    let candidate = stored.guarded_settings.as_deref()?;
+    // parse_pending already requires exactly the one settings archive.
+    (!pending.wait_restart
+        && !pending.hold
+        && !pending.rollback
+        && valid_guarded_id(&pending.id)
+        && !is_zero_time(&pending.applied)
+        && pending.applied >= pending.created
+        && pending.applied < pending.deadline)
+        .then_some(candidate.as_bytes())
 }
 
 /// Only the lifecycle fields needed by the management status response.
@@ -1123,6 +1214,94 @@ mod tests {
     }
 
     #[test]
+    fn guarded_runtime_expiry_latches_only_the_observed_generation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        assert!(store.guarded_runtime_deadline()?.is_none());
+        assert!(!dir.path().join(LOCK_FILE).exists());
+        let original = b"{ \"disabledModules\" : [] }\n";
+        let proposal = b"{\"disabledModules\":[\"ddns\"]}\n";
+        store.write_raw(SETTINGS, original)?;
+        store.save_settings_wait_restart(Some(original), proposal, DEFAULT_TIMEOUT)?;
+        let deferred = read_state(dir.path()).context("waiting restart")?;
+        assert!(store.guarded_runtime_deadline()?.is_none());
+
+        let started = recover(dir.path(), deferred.created)?
+            .resume
+            .context("activated guarded settings")?;
+        let expected = store
+            .guarded_runtime_deadline()?
+            .context("armed deadline")?;
+        assert_eq!(expected.deadline, started.deadline);
+        assert!(
+            !store.latch_guarded_expiry(&expected, || {
+                started.deadline - Duration::from_secs(1)
+            })?
+        );
+        assert_eq!(read_state(dir.path()), Some(started.clone()));
+
+        // Re-arming on another boot keeps the ID and deadline, but changes
+        // the persisted generation, so the old timer must not latch it.
+        let resumed = recover(dir.path(), started.applied + Duration::from_secs(1))?
+            .resume
+            .context("later guarded generation")?;
+        assert_eq!(resumed.id, started.id);
+        assert_eq!(resumed.deadline, started.deadline);
+        assert!(!store.latch_guarded_expiry(&expected, || resumed.deadline)?);
+        assert_eq!(read_state(dir.path()), Some(resumed.clone()));
+
+        let active = store
+            .guarded_runtime_deadline()?
+            .context("resumed deadline")?;
+        assert!(store.latch_guarded_expiry(&active, || active.deadline)?);
+        let mut latched = resumed;
+        latched.rollback = true;
+        assert_eq!(read_state(dir.path()), Some(latched));
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(proposal.as_slice())
+        );
+        assert!(store.guarded_runtime_deadline()?.is_none());
+        assert!(!store.latch_guarded_expiry(&active, || active.deadline)?);
+        let rollback = recover(dir.path(), active.deadline - Duration::from_secs(1))?;
+        assert_eq!(rollback.reason, Some(RollbackReason::Timeout));
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(original.as_slice())
+        );
+        assert!(read_state(dir.path()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_runtime_expiry_ignores_a_confirmed_generation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let proposal = b"{\"disabledModules\":[\"ddns\"]}\n";
+        store.save_settings_wait_restart(None, proposal, DEFAULT_TIMEOUT)?;
+        let deferred = read_state(dir.path()).context("waiting restart")?;
+        let started = recover(dir.path(), deferred.created)?
+            .resume
+            .context("activated guarded settings")?;
+        let expected = store
+            .guarded_runtime_deadline()?
+            .context("armed deadline")?;
+        let pending = store.pending_generation()?.context("observed generation")?;
+        let fresh = started.applied + Duration::from_secs(1);
+        assert_eq!(
+            store.confirm_pending_at(&pending, fresh, || fresh)?,
+            ConfirmResult::Confirmed
+        );
+        assert!(!store.latch_guarded_expiry(&expected, || started.deadline)?);
+        assert!(read_state(dir.path()).is_none());
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(proposal.as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn guarded_rollback_retries_after_restored_bytes_and_preserves_a_newer_write() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = ConfigStore::open(dir.path())?;
@@ -1180,10 +1359,16 @@ mod tests {
         let running = recover(dir.path(), armed.created)?
             .resume
             .expect("armed after restart");
+        let expiry = store
+            .guarded_runtime_deadline()?
+            .context("armed deadline")?;
         let captured = store.pending_generation()?.expect("captured generation");
         // An ordinary save is deliberately allowed to supersede a guarded save.
         let replacement = b"{\"language\":\"zh\"}\n";
         store.write_raw(SETTINGS, replacement)?;
+        assert!(store.guarded_runtime_deadline()?.is_none());
+        assert!(!store.latch_guarded_expiry(&expiry, || running.deadline)?);
+        assert_eq!(read_state(dir.path()).as_ref(), Some(&running));
         let fresh = running.applied + Duration::from_secs(1);
         assert_eq!(
             store.confirm_pending_at(&captured, fresh, || fresh)?,
