@@ -1813,8 +1813,47 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         &[VERSIONED_SOCKET, LEGACY_SOCKET],
     )?;
 
+    let settings_file = directory.path().join("ferrumgate.json");
+    let pending_file = directory.path().join("pending-confirm.state");
+    for saved in [
+        json!({"language":"en","listen":"127.0.0.1:16999"}),
+        json!({"language":"en","safePath":"/fixture-later-entry"}),
+        json!({"language":"en","upstreamCaFile":"fixture-later-ca.pem"}),
+        json!({"language":"en","shutdownTimeoutMs":4500}),
+    ] {
+        let (status, response) = put(address, &admin_cookie, None, false, saved.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let disk_before = std::fs::read(&settings_file)?;
+        assert_eq!(
+            put(address, &admin_cookie, None, true, saved.clone())
+                .await?
+                .0,
+            StatusCode::OK,
+            "an unchanged guarded save should not require a restart"
+        );
+        let mut staged = saved;
+        staged["disabledModules"] = json!(["ddns"]);
+        let (status, response) = put(address, &admin_cookie, None, true, staged).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert_eq!(
+            response,
+            json!({"error":"apply or undo the previously saved management access or restart settings first"})
+        );
+        assert_eq!(std::fs::read(&settings_file)?, disk_before);
+        assert!(!pending_file.exists());
+    }
+    let (status, response) = put(
+        address,
+        &admin_cookie,
+        None,
+        false,
+        json!({"language":"en"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
     let proposal = json!({"language":"en","disabledModules":["ddns"]});
-    let originals = std::fs::read(directory.path().join("ferrumgate.json"))?;
+    let originals = std::fs::read(settings_file)?;
     for (cookie, bearer, body, expected) in [
         (
             readonly_cookie.as_str(),

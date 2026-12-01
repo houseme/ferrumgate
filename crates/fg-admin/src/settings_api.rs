@@ -225,19 +225,7 @@ impl SettingsState {
         }
     }
 
-    fn check_guarded_http_listener(&self, old: &Settings, next: &Settings) -> Result<(), ApiError> {
-        if !self.guarded_http_listener {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "guarded HTTP listener staging is unavailable for this launch",
-            ));
-        }
-        if old.changed_with_effect(&self.started, Effect::NeedsRestart) {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "apply or undo the previously saved restart settings first",
-            ));
-        }
+    fn check_guarded_http_listener(old: &Settings, next: &Settings) -> Result<(), ApiError> {
         let valid =
             |address: &std::net::SocketAddr| address.ip().is_loopback() && address.port() != 0;
         let current = management_bind_address(&old.listen).ok().filter(valid);
@@ -316,6 +304,7 @@ impl SettingsState {
             )
             .into_response();
         }
+        let changed = next != *old;
         let guarded_timeout = if guarded {
             let mut comparable = old.as_ref().clone();
             let listener_changed = next.listen != old.listen;
@@ -339,7 +328,28 @@ impl SettingsState {
                 return ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled")
                     .into_response();
             };
-            if listener_changed && let Err(error) = self.check_guarded_http_listener(&old, &next) {
+            if listener_changed && !self.guarded_http_listener {
+                return ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "guarded HTTP listener staging is unavailable for this launch",
+                )
+                .into_response();
+            }
+            // The rollback archive must describe the running access posture
+            // and startup inputs, even for a module-only candidate.
+            if changed
+                && (old.changed_with_effect(&self.started, Effect::NeedsRestart)
+                    || old.changed_with_effect(&self.started, Effect::NeedsConfirm)
+                    || old.upstream_ca_file != self.started.upstream_ca_file
+                    || old.shutdown_timeout_ms != self.started.shutdown_timeout_ms)
+            {
+                return ApiError::new(
+                    StatusCode::CONFLICT,
+                    "apply or undo the previously saved management access or restart settings first",
+                )
+                .into_response();
+            }
+            if listener_changed && let Err(error) = Self::check_guarded_http_listener(&old, &next) {
                 return error.into_response();
             }
             Some(timeout)
@@ -357,7 +367,6 @@ impl SettingsState {
             )
             .into_response();
         }
-        let changed = next != *old;
         let next = if changed {
             let Ok(mut bytes) = serde_json::to_vec_pretty(&next) else {
                 return ApiError::internal().into_response();
