@@ -43,6 +43,9 @@ async fn management_backend_probe_uses_one_http_connection_and_does_not_redirect
     let store = fg_config::ConfigStore::open(directory.path())?;
     let (accounts, _) = fg_auth::AccountManager::open(store, Some("probe-initial$71"))?;
     accounts.change_credentials("probe-initial$71", "operator", "probe-password$71")?;
+    let session = accounts
+        .login("operator", "probe-password$71")?
+        .context("probe fixture session")?;
     drop(accounts);
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .arg("run")
@@ -53,35 +56,26 @@ async fn management_backend_probe_uses_one_http_connection_and_does_not_redirect
         .kill_on_drop(true)
         .spawn()?;
     let mut logs = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
-    let address = wait_listener(&mut logs, "management ready").await?;
+    let address = wait_listener(&mut logs, "management ready")
+        .await
+        .context("start probe fixture management endpoint")?;
     let mut client = http_client(connect(address).await?).await?;
-    let mut login = request(
-        Method::POST,
-        "/api/login",
-        "localhost",
-        full(json!({"username":"operator","password":"probe-password$71"}).to_string()),
-    );
-    login
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, "application/json".parse()?);
-    let response = send(&mut client, login).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let cookie = response.headers()[header::SET_COOKIE]
-        .to_str()?
-        .split(';')
-        .next()
-        .unwrap();
     let mut probe = request(
         Method::POST,
         "/api/system/probe",
         "localhost",
         full(json!({"target":format!("http://{}",backend.addr)}).to_string()),
     );
-    probe.headers_mut().insert(header::COOKIE, cookie.parse()?);
+    probe.headers_mut().insert(
+        header::COOKIE,
+        format!("gately_token={}", session.token).parse()?,
+    );
     probe
         .headers_mut()
         .insert(header::CONTENT_TYPE, "application/json".parse()?);
-    let response = send(&mut client, probe).await?;
+    let response = send(&mut client, probe)
+        .await
+        .context("request the probe")?;
     assert_eq!(response.status(), StatusCode::OK);
     let result: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     assert_eq!(result["reachable"], true);
