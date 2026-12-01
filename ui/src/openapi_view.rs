@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use leptos::prelude::*;
-use serde::{Deserialize, de::IgnoredAny};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
 
@@ -100,7 +100,67 @@ struct Response {
     #[serde(default)]
     description: String,
     #[serde(default)]
-    content: BTreeMap<String, IgnoredAny>,
+    content: BTreeMap<String, ResponseMedia>,
+}
+
+#[derive(Deserialize)]
+struct ResponseMedia {
+    schema: Option<ResponseShape>,
+}
+
+#[derive(Deserialize)]
+struct ResponseShape {
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_schema_token"
+    )]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_schema_token")]
+    format: Option<String>,
+    items: Option<ResponseItem>,
+}
+
+#[derive(Deserialize)]
+struct ResponseItem {
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "deserialize_schema_token"
+    )]
+    kind: Option<String>,
+}
+
+impl ResponseShape {
+    fn label(&self) -> Option<String> {
+        let kind = self.kind.as_deref()?;
+        if kind == "array"
+            && let Some(item) = self.items.as_ref().and_then(|item| item.kind.as_deref())
+        {
+            return Some(format!("array · 成员 {item}"));
+        }
+        Some(match self.format.as_deref() {
+            Some(format) => format!("{kind} ({format})"),
+            None => kind.to_owned(),
+        })
+    }
+}
+
+fn deserialize_schema_token<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(value)
+            if !value.is_empty()
+                && value.len() <= 32
+                && value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
+                }) =>
+        {
+            Some(value)
+        }
+        _ => None,
+    })
 }
 
 struct Entry {
@@ -434,11 +494,25 @@ fn details(operation: &Operation) -> impl IntoView + use<> {
             let label = format!("{code} {}", response.description);
             let media = response
                 .content
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(" / ");
-            view! { <li>{label} {(!media.is_empty()).then(|| format!(" · {media}"))}</li> }
+                .iter()
+                .map(|(mime, response)| {
+                    let mime = mime.clone();
+                    let shape = response
+                        .schema
+                        .as_ref()
+                        .and_then(ResponseShape::label)
+                        .unwrap_or_else(|| "未提供简要类型".into());
+                    view! { <li><code>{mime}</code>" · "{shape}</li> }
+                })
+                .collect_view();
+            let has_media = !media.is_empty();
+            view! {
+                <li>
+                    {label}
+                    {has_media.then(|| view! { <ul>{media}</ul> })}
+                    {(!has_media).then_some(" · 未声明正文媒体类型")}
+                </li>
+            }
         })
         .collect_view();
     view! {
@@ -490,6 +564,37 @@ fn requirement(required: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_media_uses_only_declared_shallow_schema_labels() {
+        let response: Response = serde_json::from_str(r#"{"description":"Success","content":{
+            "application/json":{"schema":{"type":"array","items":{"type":"string","example":"ignored"}}},
+            "application/octet-stream":{"schema":{"type":"string","format":"binary"}},
+            "text/plain":{},
+            "text/csv":{"schema":{"type":"string","format":"/private/fixture"}},
+            "application/example":{"schema":{"type":["object","array"]}}
+        }}"#).unwrap();
+        let label = |mime: &str| {
+            response.content[mime]
+                .schema
+                .as_ref()
+                .and_then(ResponseShape::label)
+        };
+        assert_eq!(
+            label("application/json").as_deref(),
+            Some("array · 成员 string")
+        );
+        assert_eq!(
+            label("application/octet-stream").as_deref(),
+            Some("string (binary)")
+        );
+        assert_eq!(label("text/plain"), None);
+        assert_eq!(label("text/csv").as_deref(), Some("string"));
+        assert_eq!(label("application/example"), None);
+        let unmodeled: Response =
+            serde_json::from_str(r#"{"description":"Authentication required"}"#).unwrap();
+        assert!(unmodeled.content.is_empty());
+    }
 
     #[test]
     fn filters_generated_operations_and_distinguishes_access_modes() {
