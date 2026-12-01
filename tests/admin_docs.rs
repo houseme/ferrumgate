@@ -798,6 +798,57 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn api_docs_exports_all_available_modules_in_one_catalog() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    let unrelated = config.path().join("storage.json");
+    std::fs::write(&unrelated, b"invalid deployment configuration")?;
+    let command = |path: &Path| {
+        let mut app = Command::new(env!("CARGO_BIN_EXE_fgate"));
+        app.arg("api-docs")
+            .arg(path)
+            .env("FERRUMGATE_CONFIG_DIR", config.path())
+            .arg("--all-modules");
+        app
+    };
+    let result = command(output.path()).output()?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let spec: Value = serde_json::from_slice(&std::fs::read(output.path().join("openapi.json"))?)?;
+    assert!(spec["paths"]["/api/status"].is_object());
+    for (path, expected) in [
+        ("/api/ddns/tasks", cfg!(feature = "mod-ddns")),
+        (
+            "/api/docker/images",
+            cfg!(all(unix, feature = "mod-docker")),
+        ),
+        ("/api/guard/status", cfg!(feature = "mod-guard")),
+        ("/api/storage/mounts", cfg!(feature = "mod-storage")),
+        (
+            "/api/backup/list",
+            cfg!(all(feature = "mod-storage", feature = "mod-backup")),
+        ),
+        ("/api/webdav/settings", cfg!(feature = "mod-webdav")),
+    ] {
+        assert_eq!(spec["paths"][path].is_object(), expected, "{path}");
+    }
+
+    let rejected = output.path().join("conflicting-selection");
+    let result = command(&rejected).args(["--module", "storage"]).output()?;
+    assert_eq!(result.status.code(), Some(2));
+    assert!(!rejected.exists());
+    assert_eq!(
+        std::fs::read(unrelated)?,
+        b"invalid deployment configuration"
+    );
+    assert_eq!(std::fs::read_dir(config.path())?.count(), 1);
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.

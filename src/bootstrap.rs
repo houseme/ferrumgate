@@ -524,7 +524,25 @@ fn mount_restart_route(router: ApiRouter, restart: RestartTrigger) -> ApiRouter 
     )
 }
 
-pub(crate) fn export_api_docs(directory: &Path, modules: &[String]) -> Result<()> {
+pub(crate) fn export_api_docs(
+    directory: &Path,
+    modules: &[String],
+    all_modules: bool,
+) -> Result<()> {
+    let selected;
+    let modules = if all_modules {
+        let built = MANAGEMENT_REGISTRY.resolve_enabled(&[], false);
+        selected = fg_core::registry::CATALOG
+            .iter()
+            .filter(|module| {
+                !module.core && built.contains(module.id) && (cfg!(unix) || module.id != "docker")
+            })
+            .map(|module| module.id.to_owned())
+            .collect::<Vec<_>>();
+        selected.as_slice()
+    } else {
+        modules
+    };
     let disabled = if modules.is_empty() {
         Vec::new()
     } else {

@@ -76,6 +76,9 @@ enum Command {
         /// Include an optional module using a local fixture. This flag can be repeated.
         #[arg(long = "module", value_parser = ["backup", "cloudflared", "cron", "ddns", "docker", "easytier", "filebrowser", "frp", "ftp", "guard", "knock", "netbird", "nettools", "notify", "perf", "protoroute", "smb", "storage", "stun", "tailscale", "waf", "webdav", "webterminal", "wol"])]
         modules: Vec<String>,
+        /// Include every optional management module available in this build and on this platform.
+        #[arg(long, conflicts_with = "modules")]
+        all_modules: bool,
     },
     /// Validate and compile the configuration without opening listeners.
     Check {
@@ -267,7 +270,11 @@ struct McpArgs {
 async fn main() -> Result<()> {
     let Cli { run, command } = Cli::parse();
     match command.unwrap_or(Command::Run(run)) {
-        Command::ApiDocs { directory, modules } => bootstrap::export_api_docs(&directory, &modules),
+        Command::ApiDocs {
+            directory,
+            modules,
+            all_modules,
+        } => bootstrap::export_api_docs(&directory, &modules, all_modules),
         Command::Check {
             config,
             dir,
