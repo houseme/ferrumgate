@@ -95,6 +95,7 @@ enum PanelLinkEdit {
     Existing(usize),
     Append,
     Remove(usize),
+    Swap { position: usize, neighbor: usize },
 }
 
 impl PanelLinkList {
@@ -120,6 +121,15 @@ impl PanelLinkList {
     ) -> Option<PanelLinksUpdate> {
         if !valid_panel_link_revision(revision) || self.revision.as_deref() != Some(revision) {
             return None;
+        }
+        if let (PanelLinkEdit::Swap { position, neighbor }, None) = (edit, replacement.as_ref()) {
+            self.adjacent_links(position, neighbor)?;
+            let mut links = self.links.clone();
+            links.swap(position - 1, neighbor - 1);
+            return Some(PanelLinksUpdate {
+                links,
+                revision: revision.to_owned(),
+            });
         }
         let index = match (edit, replacement.as_ref()) {
             (PanelLinkEdit::Existing(position), Some(replacement)) => {
@@ -150,6 +160,15 @@ impl PanelLinkList {
             links,
             revision: revision.to_owned(),
         })
+    }
+
+    fn adjacent_links(&self, position: usize, neighbor: usize) -> Option<[&PanelLink; 2]> {
+        if position.abs_diff(neighbor) != 1 {
+            return None;
+        }
+        let first = self.links.get(position.checked_sub(1)?)?;
+        let second = self.links.get(neighbor.checked_sub(1)?)?;
+        (first != second).then_some([first, second])
     }
 }
 
@@ -817,13 +836,6 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
             {move || editing.get().and_then(|edit| result.with(|state| {
                 let Some(Load::Ready(list)) = state else { return None; };
                 let revision = list.revision.clone()?;
-                let (position, current) = match edit {
-                    PanelLinkEdit::Existing(position) | PanelLinkEdit::Remove(position) =>
-                        (position, Some(list.links.get(position.checked_sub(1)?)?.clone())),
-                    PanelLinkEdit::Append if list.links.len() < MAX_PANEL_LINKS =>
-                        (list.links.len() + 1, None),
-                    PanelLinkEdit::Append => return None,
-                };
                 let request = request.clone();
                 let save = Callback::new(move |replacement| {
                     if busy.get_untracked() || editing.get_untracked() != Some(edit) {
@@ -837,6 +849,19 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                         request(Some(update));
                     }
                 });
+                let (position, current) = match edit {
+                    PanelLinkEdit::Existing(position) | PanelLinkEdit::Remove(position) =>
+                        (position, Some(list.links.get(position.checked_sub(1)?)?.clone())),
+                    PanelLinkEdit::Append if list.links.len() < MAX_PANEL_LINKS =>
+                        (list.links.len() + 1, None),
+                    PanelLinkEdit::Append => return None,
+                    PanelLinkEdit::Swap { position, neighbor } => {
+                        let [first, second] = list.adjacent_links(position, neighbor)?;
+                        return Some(confirm_panel_link_swap(
+                            (position, first), (neighbor, second), busy, editing, save,
+                        ));
+                    }
+                };
                 Some(panel_link_editor(edit, position, current, busy, editing, save))
             }))}
             {move || result.with(|result| match result {
@@ -873,6 +898,20 @@ fn PanelLinksView(path: String, busy: RwSignal<bool>) -> impl IntoView {
                                         on:click=move |_| select(PanelLinkEdit::Existing(position))>
                                         "编辑"
                                     </button>
+                                    {[(position - 1, "前移"), (position + 1, "后移")]
+                                        .into_iter().map(|(neighbor, action)| {
+                                            let available = list.adjacent_links(position, neighbor).is_some();
+                                            view! {
+                                                <button type="button" class="quiet"
+                                                    aria-label=format!("{action}第 {position} 条普通链接")
+                                                    disabled=move || !available || busy.get()
+                                                    on:click=move |_| {
+                                                        if available {
+                                                            select(PanelLinkEdit::Swap { position, neighbor });
+                                                        }
+                                                    }>{action}</button>
+                                            }
+                                        }).collect_view()}
                                     <button type="button" class="quiet"
                                         aria-label=format!("移除第 {position} 条普通链接")
                                         disabled=move || busy.get()
@@ -964,6 +1003,47 @@ fn proposed_panel_link(
     })
 }
 
+fn confirm_panel_link_swap(
+    first: (usize, &PanelLink),
+    second: (usize, &PanelLink),
+    busy: RwSignal<bool>,
+    editing: RwSignal<Option<PanelLinkEdit>>,
+    save: Callback<Option<PanelLink>>,
+) -> AnyView {
+    let cancel = NodeRef::<leptos::html::Button>::new();
+    cancel.on_load(|button| {
+        let _ = button.focus();
+    });
+    let heading = format!("交换第 {} 条与第 {} 条普通链接", first.0, second.0);
+    let entries = [(first, second), (second, first)]
+        .into_iter()
+        .map(|((from, link), (to, _))| {
+            let name = link.name.clone();
+            let url = link.url.clone();
+            view! {
+                <div>
+                    <dt>{format!("第 {from} 条 → 第 {to} 条")}</dt>
+                    <dd>{name}</dd>
+                    <dd><bdi dir="ltr"><code>{url}</code></bdi></dd>
+                </div>
+            }
+        })
+        .collect_view();
+    view! {
+        <section aria-labelledby="panel-link-edit-heading">
+            <h4 id="panel-link-edit-heading">{heading}</h4>
+            <dl class="metrics system-details">{entries}</dl>
+            <div class="configuration-toolbar">
+                <button type="button" class="quiet" node_ref=cancel disabled=move || busy.get()
+                    on:click=move |_| editing.set(None)>"取消移动链接"</button>
+                <button type="button" disabled=move || busy.get()
+                    on:click=move |_| save.run(None)>"确认移动链接"</button>
+            </div>
+        </section>
+    }
+    .into_any()
+}
+
 fn panel_link_editor(
     edit: PanelLinkEdit,
     position: usize,
@@ -1007,6 +1087,7 @@ fn panel_link_editor(
                 </section>
             }.into_any();
         }
+        PanelLinkEdit::Swap { .. } => return ().into_any(),
     };
     let name = RwSignal::new(
         current
@@ -1715,6 +1796,65 @@ mod tests {
                 "revision":revision, "links":[]
             })
         );
+    }
+
+    #[test]
+    fn plain_link_swap_uses_original_neighbors_and_preserves_other_positions() {
+        let revision = "a1".repeat(32);
+        let mut list = PanelLinkList {
+            revision: None,
+            links: (1..=52)
+                .map(|position| PanelLink {
+                    name: if matches!(position, 50 | 52) {
+                        "Match".into()
+                    } else {
+                        format!("保存\n条目 {position}")
+                    },
+                    url: format!("https://fixture.invalid/Path/{position}"),
+                })
+                .collect(),
+        };
+        let matched = matching_panel_links(&list.links, "match");
+        assert_eq!(
+            matched
+                .iter()
+                .map(|(position, _)| *position)
+                .collect::<Vec<_>>(),
+            [50, 52]
+        );
+        let edit = PanelLinkEdit::Swap {
+            position: matched[0].0,
+            neighbor: 51,
+        };
+        assert!(list.update(edit, &revision, None).is_none());
+        list.revision = Some(revision.clone());
+        assert!(list.update(edit, &"b1".repeat(32), None).is_none());
+        assert!(
+            list.update(edit, &revision, Some(list.links[0].clone()))
+                .is_none()
+        );
+        for (position, neighbor) in [(0, 1), (1, 0), (52, 53), (50, 52), (51, 51)] {
+            assert!(
+                list.update(PanelLinkEdit::Swap { position, neighbor }, &revision, None)
+                    .is_none()
+            );
+        }
+        let [first, second] = list.adjacent_links(50, 51).expect("saved neighboring rows");
+        assert_eq!(first.url, "https://fixture.invalid/Path/50");
+        assert_eq!(second.url, "https://fixture.invalid/Path/51");
+        let update = list.update(edit, &revision, None).expect("adjacent swap");
+        assert_eq!(update.revision, revision);
+        assert!(update.links[..49] == list.links[..49]);
+        assert!(update.links[49] == list.links[50]);
+        assert!(update.links[50] == list.links[49]);
+        assert!(update.links[51..] == list.links[51..]);
+        let reverse = PanelLinkEdit::Swap {
+            position: 51,
+            neighbor: 50,
+        };
+        assert!(list.update(reverse, &revision, None).unwrap().links == update.links);
+        list.links[50] = list.links[49].clone();
+        assert!(list.update(edit, &revision, None).is_none());
     }
 
     #[test]
