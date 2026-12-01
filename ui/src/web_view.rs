@@ -12,6 +12,7 @@ mod site_stats;
 const LISTENERS_PATH: &str = "api/webservice/listeners";
 const DISPLAY_DOMAINS: usize = 6;
 const PANELS_PATH: &str = "api/webservice/panels";
+const PANEL_APPEARANCE_REVISION: &str = "x-ferrumgate-panel-appearance-revision";
 const MAX_PANELS: usize = 50;
 const MAX_PANEL_LINKS: usize = 500;
 const PANEL_LINK_REVISION: &str = "x-ferrumgate-panel-links-revision";
@@ -69,6 +70,8 @@ struct PanelAppearance {
     mobile_columns: u8,
     #[serde(default)]
     plain_links_editable: bool,
+    #[serde(skip)]
+    revision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +188,13 @@ struct PanelAppearanceUpdate {
     columns: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mobile_columns: Option<u8>,
+}
+
+#[derive(Serialize)]
+struct GuardedPanelAppearanceUpdate {
+    #[serde(flatten)]
+    changes: PanelAppearanceUpdate,
+    revision: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -600,7 +610,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                                 confirmation.set(None);
                                                 editing.set(false);
                                                 notice.set(None);
-                                                load(appearance, busy, path.clone());
+                                                load_panel_appearance(appearance, busy, path.clone());
                                             });
                                         }
                                     }>{text}</button>
@@ -630,8 +640,10 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                 view! {
                     <div class="configuration-toolbar"><h3>{heading}</h3></div>
                     {move || appearance.with(|result| {
-                        if let (true, Some(path), Load::Ready(current)) = (editing.get(), &editor_path, result) {
-                            return panel_appearance_editor(current, path.clone(), appearance, busy, editing, notice);
+                        if let (true, Some(path), Load::Ready(current)) = (editing.get(), &editor_path, result)
+                            && let Some(revision) = current.revision.clone()
+                        {
+                            return panel_appearance_editor(current, path.clone(), revision, appearance, busy, editing, notice);
                         }
                         panel_appearance(result)
                     })}
@@ -677,7 +689,8 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                         }>{text}</button>
                                 }).collect_view();
                             let (can_edit, can_read_links) = appearance.with(|result| match result {
-                                Load::Ready(appearance) if disabled_panel => (true, appearance.plain_links_editable),
+                                Load::Ready(appearance) if disabled_panel =>
+                                    (appearance.revision.is_some(), appearance.plain_links_editable),
                                 _ => (false, false),
                             });
                             view! {
@@ -1214,6 +1227,34 @@ fn panel_action_error(action: PanelAction, error: Error) -> &'static str {
     }
 }
 
+fn load_panel_appearance(
+    appearance: RwSignal<Load<PanelAppearance>>,
+    busy: RwSignal<bool>,
+    path: String,
+) {
+    busy.set(true);
+    appearance.set(Load::Pending);
+    spawn_local(async move {
+        let _ = appearance.try_set(read_panel_appearance(&path).await);
+        let _ = busy.try_set(false);
+    });
+}
+
+async fn read_panel_appearance(path: &str) -> Load<PanelAppearance> {
+    match api::get_with_header::<PanelAppearance>(path, PANEL_APPEARANCE_REVISION).await {
+        Ok((mut appearance, revision)) => {
+            appearance.revision = revision.filter(|value| valid_appearance_revision(value));
+            Load::Ready(appearance)
+        }
+        Err(Error::Http(401)) => Load::Failed("会话已失效。请刷新页面后重新登录。"),
+        Err(error) => Load::Failed(error.notice()),
+    }
+}
+
+fn valid_appearance_revision(revision: &str) -> bool {
+    revision.len() == 324 && revision.split('.').all(valid_panel_link_revision)
+}
+
 fn panel_appearance(result: &Load<PanelAppearance>) -> AnyView {
     let appearance = match result {
         Load::Pending => return status("正在读取面板外观…").into_any(),
@@ -1291,6 +1332,7 @@ fn appearance_save_failure(error: Error) -> AppearanceSaveFailure {
         Error::Http(403) => "当前会话无权保存面板外观。请重新读取面板。",
         Error::Http(404) => "面板已不存在。请刷新清单。",
         Error::Http(409) => "面板已启用或配置已变更。请重新读取面板后再试。",
+        Error::Http(412) => "已提交的面板外观字段发生变更。请重新读取面板后再试。",
         _ => "无法确认保存结果。请重新读取面板外观。",
     };
     AppearanceSaveFailure::Reread(reason)
@@ -1299,6 +1341,7 @@ fn appearance_save_failure(error: Error) -> AppearanceSaveFailure {
 fn panel_appearance_editor(
     current: &PanelAppearance,
     path: String,
+    revision: String,
     appearance: RwSignal<Load<PanelAppearance>>,
     busy: RwSignal<bool>,
     editing: RwSignal<bool>,
@@ -1312,20 +1355,25 @@ fn panel_appearance_editor(
     let pending = RwSignal::new(None::<PanelAppearanceUpdate>);
     let reviewing = move || pending.with(Option::is_some);
     let locked = move || busy.get() || reviewing();
+    let review_revision = revision.clone();
     let prepare = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         if busy.get_untracked() || pending.with_untracked(Option::is_some) {
             return;
         }
         let update = appearance.with_untracked(|result| match result {
-            Load::Ready(current) => panel_appearance_update(
-                current,
-                &title.get_untracked(),
-                &subtitle.get_untracked(),
-                &description.get_untracked(),
-                &columns.get_untracked(),
-                &mobile_columns.get_untracked(),
-            ),
+            Load::Ready(current)
+                if current.revision.as_deref() == Some(review_revision.as_str()) =>
+            {
+                panel_appearance_update(
+                    current,
+                    &title.get_untracked(),
+                    &subtitle.get_untracked(),
+                    &description.get_untracked(),
+                    &columns.get_untracked(),
+                    &mobile_columns.get_untracked(),
+                )
+            }
             _ => Err("请重新读取面板外观。"),
         });
         match update {
@@ -1340,8 +1388,17 @@ fn panel_appearance_editor(
         if busy.get_untracked() || !editing.get_untracked() {
             return;
         }
-        let Some(update) = pending.try_update(Option::take).flatten() else {
+        if !appearance.with_untracked(|result| {
+            matches!(result, Load::Ready(current) if current.revision.as_deref() == Some(revision.as_str()))
+        }) {
             return;
+        }
+        let Some(changes) = pending.try_update(Option::take).flatten() else {
+            return;
+        };
+        let update = GuardedPanelAppearanceUpdate {
+            changes,
+            revision: revision.clone(),
         };
         busy.set(true);
         notice.set(Some("正在保存面板外观…".into()));
@@ -1355,7 +1412,7 @@ fn panel_appearance_editor(
                 {
                     let _ = editing.try_set(false);
                     if appearance.try_set(Load::Pending).is_none() {
-                        let _ = appearance.try_set(fetch_load(&path).await);
+                        let _ = appearance.try_set(read_panel_appearance(&path).await);
                     }
                     Ok("停用面板外观已保存。")
                 }
@@ -1994,6 +2051,7 @@ mod tests {
             columns: 6,
             mobile_columns: 2,
             plain_links_editable: false,
+            revision: None,
         };
         let update = |title: &str, subtitle: &str, columns: &str, mobile: &str| {
             panel_appearance_update(
@@ -2032,6 +2090,7 @@ mod tests {
         ));
         for failure in [
             Error::Http(409),
+            Error::Http(412),
             Error::Http(404),
             Error::Http(401),
             Error::Http(403),
@@ -2047,6 +2106,33 @@ mod tests {
     }
 
     #[test]
+    fn appearance_revision_requires_a_valid_header_and_is_sent_with_sparse_fields() {
+        let segment = "a5".repeat(32);
+        let revision = [segment.as_str(); 5].join(".");
+        assert!(valid_appearance_revision(&revision));
+        assert!(!valid_appearance_revision(&[segment.as_str(); 4].join(".")));
+        assert!(!valid_appearance_revision(&revision.to_uppercase()));
+        assert!(!valid_appearance_revision(&revision.replace('.', ",")));
+        let appearance: PanelAppearance = serde_json::from_value(serde_json::json!({
+            "title":"Original","subtitle":"","description":"","columns":5,"mobileColumns":2,
+            "revision":revision
+        }))
+        .unwrap();
+        assert!(appearance.revision.is_none());
+
+        let update = GuardedPanelAppearanceUpdate {
+            changes: panel_appearance_update(&appearance, "Changed", "", "", "5", "2").unwrap(),
+            revision: revision.clone(),
+        };
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            serde_json::json!({
+                "title":"Changed","revision":revision
+            })
+        );
+    }
+
+    #[test]
     fn appearance_description_patch_preserves_lines_and_may_clear_text() {
         let current = PanelAppearance {
             title: "Draft".into(),
@@ -2055,6 +2141,7 @@ mod tests {
             columns: 6,
             mobile_columns: 2,
             plain_links_editable: false,
+            revision: None,
         };
         let update = |description: &str| {
             panel_appearance_update(&current, "Draft", "", description, "6", "2")

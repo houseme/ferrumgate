@@ -36,6 +36,8 @@ use super::{ConfigChange, WebAdmin, busy, change_config, edit_config, internal, 
 
 const PANELS: &str = "/api/webservice/panels";
 const APPEARANCE: &str = "/api/webservice/panels/{key}/appearance";
+const APPEARANCE_REVISION_HEADER: &str = "x-ferrumgate-panel-appearance-revision";
+const APPEARANCE_FIELDS: usize = 5;
 const LINKS: &str = "/api/webservice/panels/{key}/links";
 const LINKS_REVISION_HEADER: &str = "x-ferrumgate-panel-links-revision";
 const PANEL_PREVIEW_LIMIT: u64 = 128 * 1024;
@@ -127,6 +129,8 @@ struct PanelAppearance {
     description: Option<String>,
     columns: Option<u8>,
     mobile_columns: Option<u8>,
+    #[serde(default, deserialize_with = "deserialize_appearance_revision")]
+    revision: Option<String>,
 }
 
 #[derive(Serialize, schemars::JsonSchema)]
@@ -312,15 +316,23 @@ async fn read_appearance(state: Arc<WebAdmin>, key: String, writable_admin: bool
     {
         return internal().into_response();
     }
-    Json(PanelAppearanceView {
+    let view = Json(PanelAppearanceView {
         title: &panel.title,
         subtitle: &panel.subtitle,
         description: &panel.description,
         columns: panel.columns,
         mobile_columns: panel.mobile_columns,
         plain_links_editable: writable_admin.then(|| plain_links_editable(panel)),
-    })
-    .into_response()
+    });
+    if panel.enable {
+        view.into_response()
+    } else {
+        (
+            [(APPEARANCE_REVISION_HEADER, appearance_revision(panel))],
+            view,
+        )
+            .into_response()
+    }
 }
 
 async fn read_plain_links(state: Arc<WebAdmin>, key: String) -> Response {
@@ -604,16 +616,38 @@ fn set_appearance(
             "disable the panel before editing its appearance",
         ));
     }
-    if update.title.is_none()
-        && update.subtitle.is_none()
-        && update.description.is_none()
-        && update.columns.is_none()
-        && update.mobile_columns.is_none()
-    {
+    let submitted = [
+        update.title.is_some(),
+        update.subtitle.is_some(),
+        update.description.is_some(),
+        update.columns.is_some(),
+        update.mobile_columns.is_some(),
+    ];
+    if !submitted.contains(&true) {
         return Err(Failure::Api(
             StatusCode::BAD_REQUEST,
             "specify a panel appearance field",
         ));
+    }
+    if let Some(expected) = update.revision {
+        let mut current = String::with_capacity(64);
+        for (index, ((submitted, saved), expected)) in submitted
+            .into_iter()
+            .zip(appearance_values(panel))
+            .zip(expected.split('.'))
+            .enumerate()
+        {
+            if submitted {
+                current.clear();
+                append_appearance_field_revision(&mut current, panel, index, saved);
+                if expected != current {
+                    return Err(Failure::Api(
+                        StatusCode::PRECONDITION_FAILED,
+                        "panel appearance has changed; read it again",
+                    ));
+                }
+            }
+        }
     }
 
     let mut changed = false;
@@ -643,6 +677,63 @@ fn set_appearance(
     }
 
     Ok((Json(Summary::from(&*panel)), changed))
+}
+
+fn appearance_values(panel: &Panel) -> [&[u8]; APPEARANCE_FIELDS] {
+    [
+        panel.title.as_bytes(),
+        panel.subtitle.as_bytes(),
+        panel.description.as_bytes(),
+        std::slice::from_ref(&panel.columns),
+        std::slice::from_ref(&panel.mobile_columns),
+    ]
+}
+
+fn appearance_revision(panel: &Panel) -> String {
+    let mut revision = String::with_capacity(65 * APPEARANCE_FIELDS - 1);
+    for (index, saved) in appearance_values(panel).into_iter().enumerate() {
+        if index > 0 {
+            revision.push('.');
+        }
+        append_appearance_field_revision(&mut revision, panel, index, saved);
+    }
+    revision
+}
+
+fn append_appearance_field_revision(
+    output: &mut String,
+    panel: &Panel,
+    index: usize,
+    saved: &[u8],
+) {
+    let mut hash = Sha256::new();
+    hash.update(b"ferrumgate/panel-appearance-field/v1\0");
+    hash.update([index as u8, u8::from(panel.enable)]);
+    hash.update((panel.key.len() as u64).to_be_bytes());
+    hash.update(panel.key.as_bytes());
+    hash.update(saved);
+    for byte in hash.finalize() {
+        let _ = write!(output, "{byte:02x}");
+    }
+}
+
+fn deserialize_appearance_revision<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let revision = String::deserialize(deserializer)?;
+    let valid = revision.len() == 65 * APPEARANCE_FIELDS - 1
+        && revision.split('.').all(|part| {
+            part.len() == 64
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        });
+    if !valid {
+        return Err(serde::de::Error::custom(
+            "invalid panel appearance revision",
+        ));
+    }
+    Ok(Some(revision))
 }
 
 fn plain_links(inputs: Vec<PlainLink>) -> Result<Vec<PanelLink>, Failure> {

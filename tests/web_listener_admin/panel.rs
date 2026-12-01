@@ -452,6 +452,128 @@ async fn panel_links_revision_guards_the_read_and_replace_cycle() -> Result<()> 
 }
 
 #[tokio::test]
+async fn panel_appearance_revision_checks_only_submitted_fields_on_the_same_draft() -> Result<()> {
+    const APPEARANCE: &str = "/api/webservice/panels/draft/appearance";
+    const ACTIVE: &str = "/api/webservice/panels/active/appearance";
+    const REVISION: &str = "x-ferrumgate-panel-appearance-revision";
+
+    async fn read(address: SocketAddr, path: &str, token: &str) -> Result<(Option<String>, Value)> {
+        let mut client = http_client(connect(address).await?).await?;
+        let mut request = request(Method::GET, path, "localhost", full(""));
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        let response = send(&mut client, request).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let revision = response
+            .headers()
+            .get(REVISION)
+            .map(|value| value.to_str().map(str::to_owned))
+            .transpose()?;
+        let bytes = response.into_body().collect().await?.to_bytes();
+        Ok((revision, serde_json::from_slice(&bytes)?))
+    }
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let reader = token(&tokens, "read")?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    store.save(
+        "webservice",
+        &json!({
+            "panels":[
+                {"key":"draft","name":"Draft","enable":false,"title":"Original","subtitle":"Before"},
+                {"key":"other","name":"Other","enable":false,"title":"Original","subtitle":"Before"},
+                {"key":"active","name":"Active","enable":true,"title":"Original","subtitle":"Before"}
+            ]
+        }),
+    )?;
+    let (mut child, _lines, address) = start(directory.path()).await?;
+    let (revision, original) = read(address, APPEARANCE, &reader).await?;
+    let revision = revision.context("disabled appearance revision")?;
+    assert_eq!(revision.len(), 324);
+    assert!(original.get("revision").is_none());
+    assert!(read(address, ACTIVE, &reader).await?.0.is_none());
+    let (other, _) = read(address, "/api/webservice/panels/other/appearance", &reader).await?;
+    assert_ne!(other.as_deref(), Some(revision.as_str()));
+
+    let mut client = http_client(connect(address).await?).await?;
+    for input in [
+        json!({"subtitle":"Updated by peer"}),
+        json!({"title":"新标题","revision":revision}),
+        json!({"mobileColumns":3,"revision":revision}),
+    ] {
+        let (status, activation, body) =
+            api(&mut client, Method::PUT, APPEARANCE, Some(&writer), input).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(activation);
+    }
+    let saved = store
+        .load_raw("webservice")?
+        .context("updated appearance")?;
+    let versions = store.versions("webservice")?;
+    for (path, input, expected) in [
+        (
+            APPEARANCE,
+            json!({"title":"Stale","columns":8,"revision":revision}),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        (
+            "/api/webservice/panels/other/appearance",
+            json!({"title":"Wrong panel","revision":revision}),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+        (
+            ACTIVE,
+            json!({"title":"Active panel","revision":revision}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            APPEARANCE,
+            json!({"title":"Invalid revision","revision":"a".repeat(324)}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            APPEARANCE,
+            json!({"title":"Null revision","revision":null}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            APPEARANCE,
+            json!({"revision":revision}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, activation, body) =
+            api(&mut client, Method::PUT, path, Some(&writer), input).await?;
+        assert_eq!(status, expected, "{path}: {body}");
+        assert!(!activation);
+    }
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(saved.as_slice())
+    );
+    assert_eq!(store.versions("webservice")?.len(), versions.len());
+    let (current_revision, current) = read(address, APPEARANCE, &reader).await?;
+    let current_revision = current_revision.context("current appearance revision")?;
+    assert_eq!(current["title"], "新标题");
+    assert_eq!(current["subtitle"], "Updated by peer");
+    assert_eq!(current["mobileColumns"], 3);
+    assert_eq!(current["columns"], original["columns"]);
+    let changed: Vec<_> = revision
+        .split('.')
+        .zip(current_revision.split('.'))
+        .map(|(previous, current)| previous != current)
+        .collect();
+    assert_eq!(changed, [true, true, false, false, true]);
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn panel_delete_requires_disabled_unreferenced_draft() -> Result<()> {
     use fg_gateway::web::FileConfig;
 
