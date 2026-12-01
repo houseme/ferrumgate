@@ -373,9 +373,19 @@ fn conditional_status(
     modified: Option<SystemTime>,
     etag: Option<&HeaderValue>,
 ) -> Option<StatusCode> {
-    if let Some(modified) = modified
+    let mut matches = headers.get_all(IF_MATCH).iter();
+    if let Some(first) = matches.next() {
+        let result = etag_condition(first, matches, |value| {
+            fg_core::http_validators::strong_etag_list_matches(
+                value.as_bytes(),
+                etag.map(HeaderValue::as_bytes),
+            )
+        });
+        if result == Some(false) {
+            return Some(StatusCode::PRECONDITION_FAILED);
+        }
+    } else if let Some(modified) = modified
         && header_date(headers, IF_UNMODIFIED_SINCE).is_some_and(|since| modified > since)
-        && !headers.contains_key(IF_MATCH)
     {
         return Some(StatusCode::PRECONDITION_FAILED);
     }
@@ -551,26 +561,41 @@ fn not_modified(
 ) -> bool {
     let mut tags = headers.get_all(IF_NONE_MATCH).iter();
     if let Some(first) = tags.next() {
-        if first.as_bytes().trim_ascii() == b"*" {
-            return tags.next().is_none();
-        }
-        let Some(etag) = etag else {
-            return false;
-        };
-        let mut matched = false;
-        for value in std::iter::once(first).chain(tags) {
-            let Some(found) =
-                fg_core::http_validators::weak_etag_list_matches(value.as_bytes(), etag.as_bytes())
-            else {
-                return false;
-            };
-            matched |= found;
-        }
-        return matched;
+        return etag_condition(first, tags, |value| {
+            fg_core::http_validators::weak_etag_list_matches(
+                value.as_bytes(),
+                etag.map_or(&[], HeaderValue::as_bytes),
+            )
+        })
+        .unwrap_or(false);
     }
     modified.is_some_and(|modified| {
         header_date(headers, IF_MODIFIED_SINCE).is_some_and(|since| modified <= since)
     })
+}
+
+fn etag_condition<'a>(
+    first: &'a HeaderValue,
+    mut rest: impl Iterator<Item = &'a HeaderValue>,
+    compare: impl Fn(&HeaderValue) -> Option<bool>,
+) -> Option<bool> {
+    if first.as_bytes().trim_ascii() == b"*" {
+        return rest.next().is_none().then_some(true);
+    }
+    let mut matched = false;
+    let mut has_tag = false;
+    for header in std::iter::once(first).chain(rest) {
+        if header
+            .as_bytes()
+            .iter()
+            .all(|byte| *byte == b',' || byte.is_ascii_whitespace())
+        {
+            continue;
+        }
+        matched |= compare(header)?;
+        has_tag = true;
+    }
+    has_tag.then_some(matched)
 }
 
 fn header_date(headers: &HeaderMap, name: HeaderName) -> Option<SystemTime> {

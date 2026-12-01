@@ -643,6 +643,7 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
             IF_NONE_MATCH,
             format!("\"different,tag\", {strong}").parse()?,
         );
+        req.headers_mut().append(IF_NONE_MATCH, ",".parse()?);
         req.headers_mut()
             .insert(IF_MODIFIED_SINCE, "Mon, 13 Nov 2023 22:13:20 GMT".parse()?);
         let reply = send(&mut client, req).await?;
@@ -701,6 +702,24 @@ async fn serves_static_indexes_clean_urls_ranges_and_head() -> Result<()> {
     let reply = send(&mut client, tagged).await?;
     assert_eq!(reply.status(), 200);
     assert_eq!(reply.into_body().collect().await?.to_bytes(), "0123456789");
+
+    let mut stale = request(Method::HEAD, path, "app.test", full(""));
+    stale.headers_mut().insert("if-match", "\"other\"".parse()?);
+    stale.headers_mut().append("if-match", ",".parse()?);
+    stale.headers_mut().insert(IF_NONE_MATCH, "*".parse()?);
+    let reply = send(&mut client, stale).await?;
+    assert_eq!(reply.status(), 412);
+    assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+
+    #[cfg(unix)]
+    {
+        let mut weak = request(Method::GET, path, "app.test", full(""));
+        weak.headers_mut().insert("if-match", etag.clone());
+        let reply = send(&mut client, weak).await?;
+        assert_eq!(reply.status(), 412);
+        assert_eq!(reply.headers()[ETAG], etag);
+        assert!(reply.into_body().collect().await?.to_bytes().is_empty());
+    }
 
     for method in [Method::GET, Method::HEAD] {
         let mut req = request(method, path, "app.test", full(""));
