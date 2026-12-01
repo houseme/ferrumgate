@@ -397,10 +397,12 @@ pub fn risks(
                     target.clone(),
                     String::new(),
                 ));
-                let error = if listen.ip().is_loopback() {
-                    bind(listen).err()
-                } else {
+                let error = if !listen.ip().is_loopback() {
                     Some("management listener must bind to loopback".to_owned())
+                } else if listen.port() == 0 {
+                    Some("port 0 selects a dynamic port and cannot be preflighted".to_owned())
+                } else {
+                    bind(listen).err()
                 };
                 unavailable =
                     error.map(|error| finding(RiskKind::ListenUnavailable, target, error));
@@ -765,6 +767,31 @@ mod tests {
             assert_eq!(found[0].kind, RiskKind::ListenUnavailable);
             assert!(found[0].addr.is_empty());
             assert_eq!(found[0].error, "expected :port or an IP socket address");
+        }
+    }
+
+    #[test]
+    fn admin_listen_preflight_reports_dynamic_ports_without_binding() {
+        let current = saved();
+        let path = AccessPath::default();
+        for (listen, address) in [(":0", "127.0.0.1:0"), ("[::1]:0", "[::1]:0")] {
+            let candidate = change(
+                "PUT",
+                "/api/system/settings",
+                serde_json::json!({"listen": listen}),
+            );
+            let found = risks(&path, &candidate, &current, true, false, &|_| {
+                panic!("binding a dynamic port cannot verify the candidate address");
+            });
+            assert_eq!(found.len(), 2);
+            assert_eq!(found[0].kind, RiskKind::AdminListen);
+            assert_eq!(found[0].addr, address);
+            assert_eq!(found[1].kind, RiskKind::ListenUnavailable);
+            assert_eq!(found[1].addr, address);
+            assert_eq!(
+                found[1].error,
+                "port 0 selects a dynamic port and cannot be preflighted"
+            );
         }
     }
 

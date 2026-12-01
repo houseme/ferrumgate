@@ -1225,6 +1225,17 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
     assert_eq!(body[0]["kind"], "adminListen");
     assert_eq!(body[0]["addr"], default.to_string());
 
+    probe["body"]["listen"] = serde_json::json!(":0");
+    let (status, body) = post_json(&admin, PATH_CHECK, &serde_json::to_string(&probe)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["kind"], "adminListen");
+    assert_eq!(body[1]["kind"], "listenUnavailable");
+    assert_eq!(body[1]["addr"], "127.0.0.1:0");
+    assert_eq!(
+        body[1]["error"],
+        "port 0 selects a dynamic port and cannot be preflighted"
+    );
+
     probe["body"]["listen"] = serde_json::json!("fixture-private-candidate");
     let (status, body) = post_json(&admin, PATH_CHECK, &serde_json::to_string(&probe)?).await?;
     assert_eq!(status, StatusCode::OK);
