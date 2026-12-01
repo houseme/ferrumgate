@@ -10,6 +10,8 @@ const MAX_DONE: usize = 32;
 const PATH: &str = "api/system/onboarding";
 const SCENES_PATH: &str = "api/system/onboarding/scenes";
 const DISMISS_PATH: &str = "api/system/onboarding/dismiss";
+const DONE_PATH: &str = "api/system/onboarding/done";
+const NETWORK_CHECK: &str = "network-check";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +53,14 @@ impl Onboarding {
 
     fn confirms_scenes(&self, chosen: &[Scene]) -> bool {
         self.pending && !self.scene_pending && self.scenes == chosen
+    }
+
+    fn checklist_visible(&self) -> bool {
+        self.pending && !self.scene_pending
+    }
+
+    fn network_check_done(&self) -> bool {
+        self.done.iter().any(|item| item == NETWORK_CHECK)
     }
 
     fn scene_labels(&self) -> Vec<&'static str> {
@@ -111,8 +121,14 @@ struct Scenes<'a> {
     scenes: &'a [Scene],
 }
 
+#[derive(Serialize)]
+struct Done {
+    item: &'static str,
+}
+
 enum Change {
     Scenes(Vec<Scene>),
+    NetworkCheck,
     Dismiss,
 }
 
@@ -120,6 +136,7 @@ impl Change {
     fn applicable(&self, state: &Onboarding) -> bool {
         match self {
             Self::Scenes(_) => state.awaiting_scenes(),
+            Self::NetworkCheck => state.checklist_visible() && !state.network_check_done(),
             Self::Dismiss => state.pending,
         }
     }
@@ -127,6 +144,7 @@ impl Change {
     fn confirmed(&self, state: &Onboarding) -> bool {
         match self {
             Self::Scenes(chosen) => state.confirms_scenes(chosen),
+            Self::NetworkCheck => state.checklist_visible() && state.network_check_done(),
             Self::Dismiss => !state.pending && !state.scene_pending,
         }
     }
@@ -134,6 +152,15 @@ impl Change {
     async fn apply(&self) -> Result<Onboarding, Error> {
         let state = match self {
             Self::Scenes(chosen) => api::post(SCENES_PATH, &Scenes { scenes: chosen }).await?,
+            Self::NetworkCheck => {
+                api::post(
+                    DONE_PATH,
+                    &Done {
+                        item: NETWORK_CHECK,
+                    },
+                )
+                .await?
+            }
             Self::Dismiss => api::post_without_body(DISMISS_PATH).await?,
         };
         self.confirmed(&state)
@@ -144,6 +171,8 @@ impl Change {
     fn completion(&self, saved: bool) -> &'static str {
         match self {
             Self::Dismiss if saved => "已关闭首次运行引导。",
+            Self::NetworkCheck if saved => "已记录本机自检完成。",
+            Self::NetworkCheck => "引导清单已变化，已刷新当前状态。",
             Self::Dismiss => "引导已在其他操作中关闭，已刷新当前状态。",
             Self::Scenes(_) if !saved => "场景选择已在其他操作中结束，已刷新当前引导状态。",
             Self::Scenes(chosen) if chosen.is_empty() => "已跳过场景选择。",
@@ -173,10 +202,10 @@ pub fn OnboardingView() -> impl IntoView {
             return;
         }
         saving.set(true);
-        notice.set(Some(if dismissing {
-            "正在关闭首次运行引导…"
-        } else {
-            "正在保存场景选择…"
+        notice.set(Some(match &change {
+            Change::Dismiss => "正在关闭首次运行引导…",
+            Change::NetworkCheck => "正在记录本机自检完成…",
+            Change::Scenes(_) => "正在保存场景选择…",
         }));
         spawn_local(async move {
             let result = match api::get::<Onboarding>(PATH).await {
@@ -240,9 +269,12 @@ pub fn OnboardingView() -> impl IntoView {
                     Some(Ok(state)) => {
                         let pending = state.pending;
                         let awaiting = state.awaiting_scenes();
+                        let checklist = state.checklist_visible();
+                        let network_check_done = state.network_check_done();
                         view! {
                             {details(state)}
                             {move || (awaiting && !reviewing_dismiss.get()).then(|| scene_picker(selection, saving, save))}
+                            {move || (checklist && !reviewing_dismiss.get()).then(|| network_check_item(network_check_done, saving, save))}
                             {pending.then(|| dismiss_controls(reviewing_dismiss, saving, save))}
                         }.into_any()
                     },
@@ -298,6 +330,25 @@ fn scene_picker(
                     on:click=move |_| save.run(Change::Scenes(Vec::new()))>"跳过场景选择"</button>
             </div>
         </form>
+    }
+}
+
+fn network_check_item(done: bool, saving: RwSignal<bool>, save: Callback<Change>) -> impl IntoView {
+    view! {
+        <section class="perf-card-body" aria-labelledby="onboarding-checklist-heading">
+            <h3 id="onboarding-checklist-heading">"开始使用"</h3>
+            <div class="overview-heading">
+                <span>"本机自检"</span>
+                {if done {
+                    view! { <span class="module-status enabled">"已完成"</span> }.into_any()
+                } else {
+                    view! {
+                        <button type="button" class="quiet" disabled=move || saving.get()
+                            on:click=move |_| save.run(Change::NetworkCheck)>"标记自检已完成"</button>
+                    }.into_any()
+                }}
+            </div>
+        </section>
     }
 }
 
@@ -363,6 +414,33 @@ fn details(state: &Onboarding) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_self_check_requires_an_open_checklist_and_the_exact_completion_record() {
+        let change = Change::NetworkCheck;
+        let mut state = Onboarding {
+            pending: true,
+            scene_pending: true,
+            scenes: vec![Scene::Web],
+            done: vec!["network-check-other".to_owned()],
+        };
+        assert!(!change.applicable(&state));
+        state.scene_pending = false;
+        assert!(change.applicable(&state));
+        assert!(!change.confirmed(&state));
+        state.done.push(NETWORK_CHECK.to_owned());
+        assert!(!change.applicable(&state));
+        assert!(change.confirmed(&state));
+        state.pending = false;
+        assert!(!change.confirmed(&state));
+        assert_eq!(
+            serde_json::to_value(Done {
+                item: NETWORK_CHECK
+            })
+            .unwrap(),
+            serde_json::json!({"item": "network-check"}),
+        );
+    }
 
     #[test]
     fn dismiss_requires_pending_onboarding_and_confirms_both_flags_are_cleared() {
