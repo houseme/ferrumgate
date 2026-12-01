@@ -16,11 +16,68 @@ struct InstanceList {
 
 #[derive(Deserialize)]
 struct Instance {
+    #[serde(default)]
+    key: String,
     name: String,
     enable: bool,
     running: bool,
     #[serde(default, deserialize_with = "failure_present")]
     failed: bool,
+    restarts: Option<u32>,
+    #[serde(rename = "authMethod")]
+    auth_method: Option<AuthMethod>,
+    #[serde(rename = "disableWebDav")]
+    disable_web_dav: Option<bool>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum AuthMethod {
+    Password,
+    Proxy,
+    NoAuth,
+    #[serde(other)]
+    Unknown,
+}
+
+impl AuthMethod {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Password => "账号密码",
+            Self::Proxy => "反向代理认证",
+            Self::NoAuth => "免登录",
+            Self::Unknown => "未知",
+        }
+    }
+}
+
+struct SelectedInstance {
+    index: usize,
+    key: String,
+}
+
+fn valid_instance_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn selected_instance<'a>(
+    instances: &'a [Instance],
+    page: usize,
+    selection: &SelectedInstance,
+) -> Option<&'a Instance> {
+    let window = paginate(instances, page, DEFAULT_PAGE_SIZE);
+    let offset = (window.number - 1) * DEFAULT_PAGE_SIZE;
+    if !valid_instance_key(&selection.key) {
+        return None;
+    }
+    window
+        .rows
+        .get(selection.index.checked_sub(offset)?)
+        .filter(|instance| instance.key == selection.key)
 }
 
 fn failure_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -29,11 +86,42 @@ fn failure_present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D
 }
 
 impl Instance {
+    fn display_name(&self) -> String {
+        let name: String = self
+            .name
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(MAX_NAME_CHARS)
+            .collect();
+        if name.is_empty() {
+            "未命名实例".into()
+        } else {
+            name
+        }
+    }
+
+    fn configuration_label(&self) -> &'static str {
+        if self.enable {
+            "已启用"
+        } else {
+            "已停用"
+        }
+    }
+
     fn runtime_label(&self) -> &'static str {
         match (self.running, self.failed) {
             (true, _) => "运行中",
             (false, true) => "运行异常",
             (false, false) => "未运行",
+        }
+    }
+
+    fn runtime_note(&self) -> Option<&'static str> {
+        match (self.enable, self.running) {
+            (true, false) => Some("当前配置已启用，但进程未运行。"),
+            (false, true) => Some("当前配置已停用，但进程仍在运行。"),
+            _ => None,
         }
     }
 }
@@ -52,6 +140,7 @@ pub fn FileBrowserView() -> impl IntoView {
     let instances =
         Action::new_local(|_: &()| async { api::get::<InstanceList>(INSTANCES_PATH).await });
     let page = RwSignal::new(1_usize);
+    let selected = RwSignal::new(None::<SelectedInstance>);
     instances.dispatch(());
 
     view! {
@@ -61,6 +150,7 @@ pub fn FileBrowserView() -> impl IntoView {
                 <button type="button" class="quiet" disabled=move || instances.pending().get()
                     on:click=move |_| {
                         if !instances.pending().get_untracked() {
+                            selected.set(None);
                             instances.dispatch(());
                         }
                     }>"刷新实例"</button>
@@ -79,45 +169,62 @@ pub fn FileBrowserView() -> impl IntoView {
                         Some(Ok(list)) if list.instances.is_empty() => view! {
                             <p class="list-empty" role="status">"暂无 File Browser 实例。"</p>
                         }.into_any(),
-                        Some(Ok(list)) => instance_table(&list.instances, page).into_any(),
+                        Some(Ok(list)) => instance_table(&list.instances, page, selected, instances.pending()).into_any(),
                     })
                 }}
             </section>
+            {move || {
+                if instances.pending().get() {
+                    return None;
+                }
+                instances.value().with(|value| {
+                    let list = value.as_ref()?.as_ref().ok()?;
+                    selected.with(|selection| selected_instance(&list.instances, page.get(), selection.as_ref()?)
+                        .map(instance_details))
+                })
+            }}
         </section>
     }
 }
 
-fn instance_table(instances: &[Instance], page: RwSignal<usize>) -> impl IntoView + use<> {
+fn instance_table(
+    instances: &[Instance],
+    page: RwSignal<usize>,
+    selected: RwSignal<Option<SelectedInstance>>,
+    pending: Memo<bool>,
+) -> impl IntoView + use<> {
     let window = paginate(instances, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
     let count = window.count;
+    let offset = (current - 1) * DEFAULT_PAGE_SIZE;
     let summary = format!("第 {current} / {count} 页，共 {} 项", instances.len());
     let rows = window
         .rows
         .iter()
-        .map(|instance| {
-            let name: String = instance
-                .name
-                .trim()
-                .chars()
-                .filter(|character| !character.is_control())
-                .take(MAX_NAME_CHARS)
-                .collect();
-            let name = if name.is_empty() {
-                "未命名实例".into()
-            } else {
-                name
-            };
-            let configured = if instance.enable {
-                "已启用"
-            } else {
-                "已停用"
-            };
+        .enumerate()
+        .map(|(index, instance)| {
+            let name = instance.display_name();
+            let configured = instance.configuration_label();
             let status = instance.runtime_label();
+            let detail = valid_instance_key(&instance.key).then(|| {
+                let index = offset + index;
+                let key = instance.key.clone();
+                let label = format!("查看运行与访问策略 · {name}");
+                view! {
+                    <button type="button" class="quiet" aria-label=label
+                        disabled=move || pending.get()
+                        on:click=move |_| {
+                            if !pending.get_untracked() {
+                                selected.set(Some(SelectedInstance { index, key: key.clone() }));
+                            }
+                        }>"查看详情"</button>
+                }
+            });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
                     <td>{configured}</td><td>{status}</td>
+                    <td>{detail}</td>
                 </tr>
             }
         })
@@ -129,6 +236,7 @@ fn instance_table(instances: &[Instance], page: RwSignal<usize>) -> impl IntoVie
                 <thead><tr>
                     <th scope="col">"名称"</th>
                     <th scope="col">"配置状态"</th><th scope="col">"运行状态"</th>
+                    <th scope="col">"详情"</th>
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -136,10 +244,42 @@ fn instance_table(instances: &[Instance], page: RwSignal<usize>) -> impl IntoVie
         <div class="list-pagination" aria-label="File Browser 实例分页">
             <span role="status">{summary}</span>
             <button type="button" class="quiet" disabled={current <= 1}
-                on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+                on:click=move |_| {
+                    selected.set(None);
+                    page.set(current.saturating_sub(1));
+                }>"上一页"</button>
             <button type="button" class="quiet" disabled={current >= count}
-                on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+                on:click=move |_| {
+                    selected.set(None);
+                    page.set(current.saturating_add(1));
+                }>"下一页"</button>
         </div>
+    }
+}
+
+fn instance_details(instance: &Instance) -> impl IntoView + use<> {
+    let title = format!("运行与访问策略 · {}", instance.display_name());
+    let configured = instance.configuration_label();
+    let runtime = instance.runtime_label();
+    let note = instance.runtime_note();
+    let restarts = instance.restarts;
+    let auth = instance.auth_method.map(AuthMethod::label);
+    let web_dav = instance
+        .disable_web_dav
+        .map(|disabled| if disabled { "已停用" } else { "已启用" });
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="filebrowser-instance-detail"
+            aria-live="polite">
+            <h2 id="filebrowser-instance-detail">{title}</h2>
+            {note.map(|note| view! { <p class="configuration-message">{note}</p> })}
+            <dl class="metrics">
+                <div><dt>"当前配置"</dt><dd>{configured}</dd></div>
+                <div><dt>"运行状态"</dt><dd>{runtime}</dd></div>
+                {restarts.map(|count| view! { <div><dt>"进程重启次数"</dt><dd>{count}</dd></div> })}
+                {auth.map(|mode| view! { <div><dt>"配置的认证方式"</dt><dd>{mode}</dd></div> })}
+                {web_dav.map(|status| view! { <div><dt>"配置的 WebDAV"</dt><dd>{status}</dd></div> })}
+            </dl>
+        </section>
     }
 }
 
@@ -167,5 +307,76 @@ mod tests {
         assert_eq!(active.runtime_label(), "运行中");
         assert_eq!(stopped.runtime_label(), "未运行");
         assert_eq!(failed.runtime_label(), "运行异常");
+    }
+
+    #[test]
+    fn instance_details_distinguish_runtime_health_and_configured_access() {
+        let list: InstanceList = serde_json::from_str(
+            r#"{"instances":[
+            {"key":"files_1","name":"Archive","enable":true,"running":false,"failed":"/private/bin",
+                "restarts":3,"authMethod":"proxy","disableWebDav":true,"adminUser":"private",
+                "tokenHours":123,"sources":[{"path":"/private/share"}]},
+            {"key":"files_2","name":"Stopped","enable":false,"running":true,
+                "authMethod":"noauth","disableWebDav":false},
+            {"key":"files_3","name":"Legacy","enable":true,"running":true},
+            {"key":"files_4","name":"Future","enable":false,"running":false,"authMethod":"future"}
+        ]}"#,
+        )
+        .unwrap();
+        let [failed, still_running, legacy, future] = list.instances.as_slice() else {
+            panic!("expected four instances");
+        };
+        assert_eq!(failed.runtime_label(), "运行异常");
+        assert_eq!(
+            failed.runtime_note(),
+            Some("当前配置已启用，但进程未运行。")
+        );
+        assert_eq!(failed.restarts, Some(3));
+        assert_eq!(
+            failed.auth_method.map(AuthMethod::label),
+            Some("反向代理认证")
+        );
+        assert_eq!(failed.disable_web_dav, Some(true));
+        assert_eq!(
+            still_running.runtime_note(),
+            Some("当前配置已停用，但进程仍在运行。")
+        );
+        assert_eq!(
+            still_running.auth_method.map(AuthMethod::label),
+            Some("免登录")
+        );
+        assert_eq!(legacy.runtime_note(), None);
+        assert!(
+            legacy.auth_method.is_none()
+                && legacy.restarts.is_none()
+                && legacy.disable_web_dav.is_none()
+        );
+        assert_eq!(future.auth_method.map(AuthMethod::label), Some("未知"));
+    }
+
+    #[test]
+    fn instance_detail_selection_requires_current_page_and_exact_key() {
+        let instances = (0..=DEFAULT_PAGE_SIZE)
+            .map(|index| Instance {
+                key: format!("File-{index}"),
+                name: format!("Instance {index}"),
+                enable: true,
+                running: true,
+                failed: false,
+                restarts: None,
+                auth_method: None,
+                disable_web_dav: None,
+            })
+            .collect::<Vec<_>>();
+        let mut selection = SelectedInstance {
+            index: DEFAULT_PAGE_SIZE,
+            key: format!("File-{DEFAULT_PAGE_SIZE}"),
+        };
+        assert!(selected_instance(&instances, 2, &selection).is_some());
+        assert!(selected_instance(&instances, 1, &selection).is_none());
+        selection.key = selection.key.to_lowercase();
+        assert!(selected_instance(&instances, 2, &selection).is_none());
+        selection.key = "../instance".into();
+        assert!(selected_instance(&instances, 2, &selection).is_none());
     }
 }
