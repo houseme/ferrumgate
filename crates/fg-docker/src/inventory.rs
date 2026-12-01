@@ -80,6 +80,21 @@ struct ImageHistoryEntry {
     size: i64,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all(deserialize = "PascalCase"))]
+struct ImageDetails {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<String>,
+    size: u64,
+}
+
 #[derive(Deserialize)]
 struct EngineImageDiskUsage {
     #[serde(default, rename = "LayersSize")]
@@ -190,6 +205,17 @@ fn valid_container_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
+fn parse_image_digest(id: &str) -> Result<&str, ApiError> {
+    let digest = id.strip_prefix("sha256:").unwrap_or(id);
+    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "Docker image ID must be a full SHA-256 digest",
+        ));
+    }
+    Ok(digest)
+}
+
 impl Inventory {
     /// Prepares read-only access when an enabled `docker.json` names a Unix socket.
     /// Startup does not connect to the Docker Engine.
@@ -220,6 +246,7 @@ impl Inventory {
         let detail = self.clone();
         let stats = self.clone();
         let images = self.clone();
+        let image = self.clone();
         let image_history = self.clone();
         let image_disk_usage = self.clone();
         let volumes = self.clone();
@@ -256,6 +283,12 @@ impl Inventory {
                 "/api/docker/images",
                 "List bounded Docker image summaries from the local Engine",
                 move || async move { images.images().await.map(Json) },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/images/{id}",
+                "Read redacted platform, creation time and size metadata for a local Docker image",
+                move |Path(id): Path<String>| async move { image.image(&id).await.map(Json) },
             )
             .route(
                 Method::GET,
@@ -401,15 +434,32 @@ impl Inventory {
         .await
     }
 
+    async fn image(&self, id: &str) -> Result<ImageDetails, ApiError> {
+        let id = format!("sha256:{}", parse_image_digest(id)?.to_ascii_lowercase());
+        let path = format!("/images/{id}/json");
+        self.read(async {
+            let details: ImageDetails =
+                match self.client.inventory_json(&path, MAX_INFO_BYTES).await {
+                    Ok(details) => details,
+                    Err(DockerError::Api { status: 404, .. }) => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+            if details.id != id {
+                return Err(DockerError::Protocol(
+                    "Invalid Docker image identity".into(),
+                ));
+            }
+            Ok(Some(details))
+        })
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker image not found"))
+    }
+
     async fn image_history(&self, id: &str) -> Result<Vec<ImageHistoryEntry>, ApiError> {
-        let id = id.strip_prefix("sha256:").unwrap_or(id);
-        if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "Docker image ID must be a full SHA-256 digest",
-            ));
-        }
-        let path = format!("/images/sha256:{}/history", id.to_ascii_lowercase());
+        let path = format!(
+            "/images/sha256:{}/history",
+            parse_image_digest(id)?.to_ascii_lowercase()
+        );
         self.read(async {
             let entries: Vec<ImageHistoryEntry> = match self
                 .client

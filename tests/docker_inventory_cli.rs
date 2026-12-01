@@ -31,6 +31,7 @@ const CONTAINERS: &str = "/api/docker/containers";
 const DETAIL: &str = "/api/docker/containers/0123456789ab";
 const STATS: &str = "/api/docker/containers/0123456789ab/stats";
 const IMAGES: &str = "/api/docker/images";
+const IMAGE_DETAIL_ROUTE: &str = "/api/docker/images/{id}";
 const IMAGE_HISTORY_ROUTE: &str = "/api/docker/images/{id}/history";
 const IMAGE_ID: &str = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 const IMAGE_DISK_USAGE: &str = "/api/docker/disk-usage/images";
@@ -184,6 +185,30 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                         {"Id":"image-two", "RepoTags":["<none>:<none>"], "Containers":-1},
                                         {"Id":"image-three", "RepoTags":null, "RepoDigests":null},
                                     ])).unwrap())),
+                                }
+                            }
+                            "/images/sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789/json" => {
+                                assert!(req.uri().query().is_none());
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::NOT_FOUND, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 256 * 1024 + 1])),
+                                    3 => (StatusCode::OK, Bytes::from_static(br#"{"Id":"sha256:engine-private-other-image","Size":1}"#)),
+                                    4 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!({"Id":IMAGE_ID,"Size":"engine-private-size"})).unwrap())),
+                                    5 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!({"Id":IMAGE_ID,"Size":32768})).unwrap())),
+                                    _ => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!({
+                                        "Id": IMAGE_ID, "Os":"linux", "Architecture":"arm64", "Variant":"v8",
+                                        "Created":"2026-10-01T10:00:00Z", "Size":32768,
+                                        "Config": {
+                                            "Env": ["VALUE=engine-private-env"],
+                                            "Cmd": ["engine-private-command"],
+                                            "Entrypoint": ["engine-private-entrypoint"],
+                                            "Labels": {"private":"engine-private-label"}
+                                        },
+                                        "GraphDriver": {"Data":{"UpperDir":"/engine-private-path"}},
+                                        "RootFS": {"Layers":["engine-private-layer"]},
+                                        "Author": "engine-private-author",
+                                        "Descriptor": {"annotations":{"private":"engine-private-annotation"}},
+                                    })).unwrap())),
                                 }
                             }
                             "/images/sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789/history" => {
@@ -392,8 +417,16 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         .0,
         StatusCode::BAD_REQUEST
     );
-    let image_history = format!("{IMAGES}/{IMAGE_ID}/history");
-    for path in [IMAGES, VOLUMES, NETWORKS, &image_history, IMAGE_DISK_USAGE] {
+    let image_detail = format!("{IMAGES}/{IMAGE_ID}");
+    let image_history = format!("{image_detail}/history");
+    for path in [
+        IMAGES,
+        VOLUMES,
+        NETWORKS,
+        &image_detail,
+        &image_history,
+        IMAGE_DISK_USAGE,
+    ] {
         for (credential, expected) in [
             (None, StatusCode::UNAUTHORIZED),
             (Some(wrong_scope.as_str()), StatusCode::FORBIDDEN),
@@ -416,12 +449,20 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         "sha512:abcdef",
         "local%2Ffixture",
     ] {
-        let path = format!("{IMAGES}/{id}/history");
-        assert_eq!(
-            call(address, Method::GET, &path, Some(&reader)).await?.0,
-            StatusCode::BAD_REQUEST,
-        );
+        for suffix in ["", "/history"] {
+            let path = format!("{IMAGES}/{id}{suffix}");
+            assert_eq!(
+                call(address, Method::GET, &path, Some(&reader)).await?.0,
+                StatusCode::BAD_REQUEST,
+            );
+        }
     }
+    assert!(
+        call(address, Method::DELETE, &image_detail, Some(&writer))
+            .await?
+            .0
+            .is_client_error()
+    );
     assert_eq!(reads.load(Ordering::Relaxed), 0);
 
     let (status, document) = call(address, Method::GET, "/api/openapi.json", Some(&reader)).await?;
@@ -441,6 +482,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     );
     for path in [
         IMAGES,
+        IMAGE_DETAIL_ROUTE,
         IMAGE_HISTORY_ROUTE,
         VOLUMES,
         NETWORKS,
@@ -452,6 +494,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         );
         assert!(document["paths"][path]["post"].is_null());
     }
+    assert!(document["paths"][IMAGE_DETAIL_ROUTE]["delete"].is_null());
 
     let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
@@ -585,6 +628,40 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
 
     container_mode.store(0, Ordering::Relaxed);
     let bare_id = IMAGE_ID.trim_start_matches("sha256:").to_ascii_uppercase();
+    for (path, credential) in [
+        (format!("{image_detail}?platform=ignored"), &reader),
+        (format!("{IMAGES}/{bare_id}"), &writer),
+    ] {
+        let (status, body) = call(address, Method::GET, &path, Some(credential)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({
+                "id":IMAGE_ID, "os":"linux", "architecture":"arm64", "variant":"v8",
+                "created":"2026-10-01T10:00:00Z", "size":32768,
+            }),
+        );
+    }
+    for (mode, expected) in [
+        (1, StatusCode::NOT_FOUND),
+        (2, StatusCode::BAD_GATEWAY),
+        (3, StatusCode::BAD_GATEWAY),
+        (4, StatusCode::BAD_GATEWAY),
+    ] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, &image_detail, Some(&reader)).await?;
+        assert_eq!(status, expected);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-"));
+    }
+    container_mode.store(5, Ordering::Relaxed);
+    let (status, body) = call(address, Method::GET, &image_detail, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"id":IMAGE_ID,"size":32768})
+    );
+
+    container_mode.store(0, Ordering::Relaxed);
     for (path, credential) in [
         (format!("{image_history}?platform=ignored"), &reader),
         (format!("{IMAGES}/{bare_id}/history"), &writer),
