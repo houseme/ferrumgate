@@ -561,7 +561,10 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     );
     for method in ["POST", "PATCH", "DELETE"] {
         for (mut candidate, message) in [
-            (preview(&["probe-occupied"], true), "batch listener preflight requires PUT"),
+            (
+                preview(&["probe-occupied"], true),
+                "batch listener preflight requires PUT",
+            ),
             (
                 single("probe-occupied", json!({"enable":true})),
                 "single-rule listener preflight requires PUT",
