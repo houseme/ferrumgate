@@ -1,7 +1,10 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, fmt, net::IpAddr};
 
 use leptos::prelude::*;
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, SeqAccess, Visitor},
+};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::js_sys::Date;
@@ -40,6 +43,89 @@ struct Certificate {
     days_remaining: Option<u64>,
     needs_renewal: bool,
     acme_renewal: Option<AcmeRenewal>,
+    acme: Option<AcmeIdentifiers>,
+}
+
+#[derive(Deserialize)]
+struct AcmeIdentifiers {
+    domains: Option<ConfiguredIdentifiers>,
+}
+
+#[derive(Default)]
+struct ConfiguredIdentifiers {
+    shown: Vec<String>,
+    total: usize,
+}
+
+impl ConfiguredIdentifiers {
+    fn preview(&self) -> String {
+        let mut preview = self.shown.join("、");
+        if self.total > self.shown.len() {
+            preview.push_str(&format!(" 等 {} 项", self.total));
+        }
+        preview
+    }
+}
+
+impl<'de> Deserialize<'de> for ConfiguredIdentifiers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IdentifiersVisitor;
+
+        impl<'de> Visitor<'de> for IdentifiersVisitor {
+            type Value = ConfiguredIdentifiers;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a list of configured certificate identifiers")
+            }
+
+            fn visit_seq<S: SeqAccess<'de>>(self, mut values: S) -> Result<Self::Value, S::Error> {
+                let mut preview = ConfiguredIdentifiers::default();
+                while let Some(value) = values.next_element::<String>()? {
+                    if let Some(identifier) = configured_identifier(&value) {
+                        preview.total += 1;
+                        if preview.shown.len() < DOMAIN_PREVIEW {
+                            preview.shown.push(identifier.to_owned());
+                        }
+                    }
+                }
+                Ok(preview)
+            }
+        }
+        deserializer.deserialize_seq(IdentifiersVisitor)
+    }
+}
+
+fn configured_identifier(value: &str) -> Option<&str> {
+    let identifier = value.trim();
+    if identifier.len() > 255 {
+        return None;
+    }
+    if let Some(inner) = identifier
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+    {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok()
+            .then_some(identifier);
+    }
+    if identifier.parse::<IpAddr>().is_ok() {
+        return Some(identifier);
+    }
+    let host = identifier.strip_prefix("*.").unwrap_or(identifier);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let (_, suffix) = host.rsplit_once('.')?;
+    (host.len() <= 253
+        && suffix.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        }))
+    .then_some(identifier)
 }
 
 #[derive(Deserialize)]
@@ -151,6 +237,16 @@ impl Certificate {
             preview.push_str(&format!(" 等 {} 项", self.domains.len()));
         }
         preview
+    }
+
+    fn configured_domain_preview(&self) -> Option<String> {
+        matches!(self.source, Source::Acme).then(|| {
+            self.acme
+                .as_ref()
+                .and_then(|acme| acme.domains.as_ref())
+                .filter(|identifiers| identifiers.total > 0)
+                .map_or_else(|| "未提供".to_owned(), ConfiguredIdentifiers::preview)
+        })
     }
 
     fn expiry_status(&self) -> Option<&'static str> {
@@ -467,6 +563,7 @@ fn certificate_table(
             let name = cert.label().to_owned();
             let source = cert.source.label();
             let domains = cert.domain_preview();
+            let configured = cert.configured_domain_preview();
             let date = expiry_date(&cert.not_after);
             let expiry_status = cert.expiry_status();
             let renewal_status = cert.renewal_status().filter(|reason| Some(*reason) != expiry_status);
@@ -483,7 +580,15 @@ fn certificate_table(
                 <tr>
                     <th scope="row">{name}</th>
                     <td>{source}</td>
-                    <td>{domains}</td>
+                    <td>
+                        {domains}
+                        {configured.map(|identifiers| view! {
+                            <details class="help cert-configured-identifiers">
+                                <summary>"已配置域名或 IP"</summary>
+                                <p>{identifiers}</p>
+                            </details>
+                        })}
+                    </td>
                     <td>
                         {if let Some(date) = date {
                             let text = date.trim_end_matches(".000Z").replace('T', " ");
@@ -532,6 +637,36 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_identifiers_project_only_bounded_dns_and_ip_metadata() {
+        let mut payload = serde_json::json!({
+            "key":"fixture","remark":"","source":"acme","enable":false,
+            "domains":["issued.fixture.test"],"notAfter":"","needsRenewal":true,
+            "acme":{"domains":[
+                " First.fixture.test. ","*.fixture.test","192.0.2.1","[2001:db8::1]",
+                "xn--example.fixture.test","last-shown.test","seventh.test",
+                "https://private.fixture.test","user@fixture.test","*.192.0.2.1","bad..test"
+            ], "email":"fixture-private", "directoryUrl":"https://ignored.test"}
+        });
+        let certificate: Certificate = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(certificate.domain_preview(), "issued.fixture.test");
+        assert_eq!(
+            certificate.configured_domain_preview().as_deref(),
+            Some(
+                "First.fixture.test.、*.fixture.test、192.0.2.1、[2001:db8::1]、xn--example.fixture.test、last-shown.test 等 7 项"
+            )
+        );
+        payload["acme"] = serde_json::Value::Null;
+        let legacy: Certificate = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(
+            legacy.configured_domain_preview().as_deref(),
+            Some("未提供")
+        );
+        payload["source"] = "upload".into();
+        let upload: Certificate = serde_json::from_value(payload).unwrap();
+        assert_eq!(upload.configured_domain_preview(), None);
+    }
 
     #[test]
     fn renewal_policy_projects_only_the_switch_and_thresholds() {
