@@ -2,5 +2,7 @@
   "通知测试": "通知測試",
   "这是一条来自 FerrumGate 的测试通知。": "這是一則來自 FerrumGate 的測試通知。",
   "配置备份完成": "設定備份完成",
-  "已创建配置备份 {filename}，目标为 {target}。": "已建立設定備份 {filename}，目標為 {target}。"
+  "已创建配置备份 {filename}，目标为 {target}。": "已建立設定備份 {filename}，目標為 {target}。",
+  "配置备份失败": "設定備份失敗",
+  "无法创建配置备份，目标为 {target}。{error}": "無法建立設定備份，目標為 {target}。{error}"
 }

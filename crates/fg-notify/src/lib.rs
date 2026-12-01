@@ -764,8 +764,13 @@ fn channel_enabled(config: &FileConfig, key: &str) -> bool {
 }
 
 fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str) -> Message {
+    enum BackupFallback<'a> {
+        Done { filename: &'a str, target: &'a str },
+        Failed { target: &'a str, error: &'a str },
+    }
+
     let info = event.kind.info();
-    let backup = if event.kind == Kind::BackupDone
+    let backup = if matches!(event.kind, Kind::BackupDone | Kind::BackupFailed)
         && event.message_key == info.description_key
         && template == limits::DEFAULT_TEMPLATE
     {
@@ -777,16 +782,24 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                 .map(|(_, value)| value.as_str())
                 .filter(|value| !value.is_empty())
         };
-        arg("filename").zip(arg("target"))
+        match event.kind {
+            Kind::BackupDone => arg("filename")
+                .zip(arg("target"))
+                .map(|(filename, target)| BackupFallback::Done { filename, target }),
+            Kind::BackupFailed => arg("target")
+                .zip(arg("error"))
+                .map(|(target, error)| BackupFallback::Failed { target, error }),
+            _ => None,
+        }
     } else {
         None
     };
     let mut title = fg_i18n::tr(lang, info.title_key);
     if title == info.title_key {
-        title = if backup.is_some() {
-            fg_i18n::tr!(lang, "配置备份完成")
-        } else {
-            info.name.to_owned()
+        title = match &backup {
+            Some(BackupFallback::Done { .. }) => fg_i18n::tr!(lang, "配置备份完成"),
+            Some(BackupFallback::Failed { .. }) => fg_i18n::tr!(lang, "配置备份失败"),
+            None => info.name.to_owned(),
         };
     }
     if !settings.server_name.is_empty() {
@@ -794,23 +807,27 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
     }
     let mut body = fg_i18n::tr_args(lang, event.message_key, &event.args);
     if body == event.message_key {
-        if let Some((filename, target)) = backup {
-            body = fg_i18n::tr!(
+        body = match backup {
+            Some(BackupFallback::Done { filename, target }) => fg_i18n::tr!(
                 lang,
                 "已创建配置备份 {filename}，目标为 {target}。",
                 filename = filename,
                 target = target,
-            );
-        } else if event.args.is_empty() {
-            body = info.name.to_owned();
-        } else {
-            body = event
+            ),
+            Some(BackupFallback::Failed { target, error }) => fg_i18n::tr!(
+                lang,
+                "无法创建配置备份，目标为 {target}。{error}",
+                target = target,
+                error = error,
+            ),
+            None if event.args.is_empty() => info.name.to_owned(),
+            None => event
                 .args
                 .iter()
                 .map(|(name, value)| format!("{name}={value}"))
                 .collect::<Vec<_>>()
-                .join("、");
-        }
+                .join("、"),
+        };
     }
     let mut vars = BTreeMap::new();
     for (name, value) in &event.args {
@@ -1184,6 +1201,55 @@ mod tests {
         let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
         assert_eq!(incomplete.title, "[srv] backup.done");
         assert_eq!(incomplete.body, "filename=fixture.zip");
+    }
+
+    #[test]
+    fn backup_failure_localizes_only_the_complete_default_event() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::BackupFailed, "backup");
+        event.args = vec![
+            ("target", "local".into()),
+            ("error", "Synthetic failure".into()),
+        ];
+
+        let source = build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+        assert_eq!(source.title, "配置备份失败");
+        assert_eq!(
+            source.body,
+            "无法创建配置备份，目标为 local。Synthetic failure"
+        );
+        let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        if fg_i18n::BUILT.contains(&"en") {
+            assert_eq!(english.title, "Configuration backup failed");
+            assert_eq!(
+                english.body,
+                "Could not create the configuration backup for local. Synthetic failure"
+            );
+        } else {
+            assert_eq!(english.title, source.title);
+            assert_eq!(english.body, source.body);
+        }
+        assert_eq!(english.vars.len(), 2);
+        assert_eq!(english.vars["error"], "Synthetic failure");
+
+        let template = "Own message {message}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "backup.failed");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message target=local、error=Synthetic failure"
+        );
+
+        event.message_key = "Backup at {target} failed";
+        let custom = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(custom.title, "backup.failed");
+        assert_eq!(custom.body, "Backup at local failed");
+
+        event.message_key = Kind::BackupFailed.info().description_key;
+        event.args.pop();
+        let incomplete = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(incomplete.title, "backup.failed");
+        assert_eq!(incomplete.body, "target=local");
     }
 
     #[test]
