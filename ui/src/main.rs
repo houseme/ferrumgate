@@ -22,6 +22,7 @@ mod perf_view;
 mod protocol_view;
 mod runtime_settings_view;
 mod storage_view;
+mod stun_view;
 mod system_view;
 mod tokens_view;
 mod update_state_view;
@@ -51,6 +52,7 @@ enum Route {
     Cron,
     Notify,
     Wol,
+    Stun,
     System,
     Backup,
     ApiDocs,
@@ -60,7 +62,7 @@ enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -75,6 +77,7 @@ impl Route {
         Self::Cron,
         Self::Notify,
         Self::Wol,
+        Self::Stun,
         Self::System,
         Self::Backup,
         Self::ApiDocs,
@@ -99,6 +102,7 @@ impl Route {
             Self::Cron => "#/cron",
             Self::Notify => "#/notify",
             Self::Wol => "#/wol",
+            Self::Stun => "#/stun",
             Self::System => "#/system",
             Self::Backup => "#/backup",
             Self::ApiDocs => "#/api-docs",
@@ -124,6 +128,7 @@ impl Route {
             Self::Cron => "计划任务",
             Self::Notify => "通知历史",
             Self::Wol => "网络唤醒",
+            Self::Stun => "STUN 状态",
             Self::System => "系统",
             Self::Backup => "备份",
             Self::ApiDocs => "API 文档",
@@ -529,6 +534,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),
             Route::Notify => view! { <notify_view::NotifyView/> }.into_any(),
             Route::Wol => view! { <wol_view::WolView/> }.into_any(),
+            Route::Stun => view! { <stun_view::StunView/> }.into_any(),
             Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
             Route::ApiDocs => view! { <openapi_view::OpenApiView/> }.into_any(),
