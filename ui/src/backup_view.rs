@@ -144,6 +144,7 @@ struct RetentionPreview {
     keep_count: u32,
     keep_days: u32,
     candidates: Vec<String>,
+    candidate_bytes: Option<u64>,
 }
 
 impl RetentionPreview {
@@ -722,6 +723,9 @@ fn retention_details(
     let at = result.evaluated_at.clone();
     let keep_count = retention_value(result.keep_count, "份");
     let keep_days = retention_value(result.keep_days, "天");
+    let candidate_bytes = result
+        .candidate_bytes
+        .map_or_else(|| "未知".into(), |bytes| format!("{bytes} 字节"));
     let window = paginate(&result.candidates, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
     let pages = window.count;
@@ -742,6 +746,7 @@ fn retention_details(
             <div><dt>"最多保留"</dt><dd>{keep_count}</dd></div>
             <div><dt>"保留时间"</dt><dd>{keep_days}</dd></div>
             <div><dt>"评估时间"</dt><dd><time datetime=at>{time_text}</time></dd></div>
+            <div><dt>"候选归档总大小"</dt><dd>{candidate_bytes}</dd></div>
         </dl>
         {if result.candidates.is_empty() {
             view! { <p class="list-empty" role="status">"当前没有清理候选。"</p> }.into_any()
@@ -946,6 +951,7 @@ mod tests {
             keep_count: count,
             keep_days: 3650,
             candidates: Vec::new(),
+            candidate_bytes: None,
         };
         assert!(preview(365).validate_policy(policy).is_ok());
         assert!(matches!(
@@ -995,6 +1001,7 @@ mod tests {
             keep_count: 7,
             keep_days: 0,
             candidates,
+            candidate_bytes: None,
         };
         assert!(
             preview(vec!["ferrumgate-backup-旧归档.zip.enc".into()])

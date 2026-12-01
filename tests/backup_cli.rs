@@ -208,6 +208,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(initial_preview["keepCount"], 7);
         assert_eq!(initial_preview["keepDays"], 0);
         assert_eq!(initial_preview["candidates"], json!([]));
+        assert_eq!(initial_preview["candidateBytes"], 0);
         assert!(!dir.path().join("backups").exists());
 
         for (token, cookie, expected) in [
@@ -490,6 +491,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(preview["keepCount"], 7);
         assert_eq!(preview["keepDays"], 0);
         assert_eq!(preview["candidates"], json!(&older[..2]));
+        let fixture_size = b"fixture-archived-content".len();
+        assert_eq!(preview["candidateBytes"], fixture_size * 2);
 
         let proposal = |token: Option<&str>, cookie: Option<&str>, body: Value| -> Result<_> {
             let mut req = request(Method::POST, RETENTION_PATH, token)?;
@@ -549,6 +552,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             assert_eq!(result["keepCount"], count);
             assert_eq!(result["keepDays"], policy["keepDays"]);
             assert_eq!(result["candidates"], json!(candidates));
+            assert_eq!(result["candidateBytes"], fixture_size * candidates.len());
         }
         assert_eq!(
             store.load_raw("backup")?.as_deref(),

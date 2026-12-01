@@ -66,13 +66,27 @@ pub fn select_to_prune(
     policy: RetentionPolicy,
     now: OffsetDateTime,
 ) -> Vec<String> {
-    let mut own: Vec<&RetentionCandidate> = candidates
-        .iter()
-        .filter(|c| archive::is_own_backup_name(&c.name))
+    select_prune_entries(
+        candidates.iter().map(|candidate| (candidate, ())),
+        policy,
+        now,
+        |()| {},
+    )
+}
+
+/// Observes per-file metadata only for selected candidates.
+pub(crate) fn select_prune_entries<'a, T>(
+    candidates: impl Iterator<Item = (&'a RetentionCandidate, T)>,
+    policy: RetentionPolicy,
+    now: OffsetDateTime,
+    mut observe: impl FnMut(T),
+) -> Vec<String> {
+    let mut own: Vec<_> = candidates
+        .filter(|(candidate, _)| archive::is_own_backup_name(&candidate.name))
         .collect();
 
     // Sort newest first; break ties deterministically by filename descending.
-    own.sort_by(|a, b| {
+    own.sort_by(|(a, _), (b, _)| {
         b.created_at
             .cmp(&a.created_at)
             .then_with(|| b.name.cmp(&a.name))
@@ -88,10 +102,11 @@ pub fn select_to_prune(
     let mut to_prune = Vec::new();
     let mut seen = HashSet::new();
 
-    for (idx, candidate) in own.iter().enumerate() {
+    for (idx, (candidate, metadata)) in own.into_iter().enumerate() {
         let over_count = policy.keep_count > 0 && idx >= policy.keep_count as usize;
         let over_age = cutoff.is_some_and(|c| candidate.created_at < c);
         if (over_count || over_age) && seen.insert(candidate.name.as_str()) {
+            observe(metadata);
             to_prune.push(candidate.name.clone());
         }
     }

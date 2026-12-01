@@ -946,12 +946,23 @@ impl BackupManager {
             let (_permit, _lock) = (permit, lock);
             let now = (clock)();
             let existing = downloads.retention_candidates()?;
-            let candidates = retention::select_to_prune(&existing, policy, now);
+            let mut candidate_bytes = Some(0_u64);
+            let candidates = retention::select_prune_entries(
+                existing.iter().map(|(entry, size)| (entry, *size)),
+                policy,
+                now,
+                |size| {
+                    candidate_bytes = candidate_bytes
+                        .zip(size)
+                        .and_then(|(total, size)| total.checked_add(size));
+                },
+            );
             Ok(crate::model::RetentionPreview {
                 evaluated_at: format_rfc3339(now),
                 keep_count: policy.keep_count,
                 keep_days: policy.keep_days,
                 candidates,
+                candidate_bytes,
             })
         })
         .await

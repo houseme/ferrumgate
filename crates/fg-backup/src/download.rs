@@ -295,12 +295,17 @@ impl LocalDownloads {
     }
 
     /// Reads directory entries and metadata without opening archive files.
-    pub(crate) fn retention_candidates(&self) -> Result<Vec<RetentionCandidate>, ManagerError> {
-        self.scan_local_archives(parse_backup_timestamp, |name, created_at, _| {
-            RetentionCandidate {
-                name: name.into(),
-                created_at,
-            }
+    pub(crate) fn retention_candidates(
+        &self,
+    ) -> Result<Vec<(RetentionCandidate, Option<u64>)>, ManagerError> {
+        self.scan_local_archives(parse_backup_timestamp, |name, created_at, stat| {
+            (
+                RetentionCandidate {
+                    name: name.into(),
+                    created_at,
+                },
+                u64::try_from(stat.st_size).ok(),
+            )
         })
     }
 
@@ -614,7 +619,8 @@ mod tests {
             .open(&archive)?;
         let candidates = downloads.retention_candidates()?;
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].name, NAME);
+        assert_eq!(candidates[0].0.name, NAME);
+        assert_eq!(candidates[0].1, Some(0));
 
         for index in 0..limits::MAX_LOCAL_DIRECTORY_ENTRIES {
             File::create(directory.join(format!("foreign-{index}")))?;
@@ -656,7 +662,8 @@ mod tests {
         assert!(metadata[1].sha256.is_empty());
         let retention = downloads.retention_candidates()?;
         assert_eq!(retention.len(), 1);
-        assert_eq!(retention[0].name, NAME);
+        assert_eq!(retention[0].0.name, NAME);
+        assert_eq!(retention[0].1, Some(6));
         Ok(())
     }
 

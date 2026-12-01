@@ -176,6 +176,9 @@ pub struct RetentionPreview {
     pub keep_count: u32,
     pub keep_days: u32,
     pub candidates: Vec<String>,
+    /// Sum of candidate file lengths during the scan. Unavailable for unknown
+    /// sizes or overflow. Filesystem allocation may differ from file length.
+    pub candidate_bytes: Option<u64>,
 }
 
 /// Options controlling how a backup archive is restored.
