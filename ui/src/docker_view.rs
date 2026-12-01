@@ -172,19 +172,6 @@ fn notice(error: Error, not_found: &'static str) -> &'static str {
     }
 }
 
-fn load_containers(state: RwSignal<Load<Vec<Container>>>, busy: RwSignal<bool>) {
-    busy.set(true);
-    state.set(Load::Pending);
-    spawn_local(async move {
-        let result = match api::get(CONTAINERS_PATH).await {
-            Ok(rows) => Load::Ready(rows),
-            Err(error) => Load::Failed(notice(error, "此实例未提供 Docker 清单接口。")),
-        };
-        let _ = state.try_set(result);
-        let _ = busy.try_set(false);
-    });
-}
-
 fn load_inventory<T: DeserializeOwned + Send + Sync + 'static>(
     snapshot: RwSignal<Option<T>>,
     read: RwSignal<InventoryRead>,
@@ -306,50 +293,63 @@ fn load_image_history(
 
 #[component]
 pub fn DockerView() -> impl IntoView {
-    let containers = RwSignal::new(Load::<Vec<Container>>::Pending);
+    let containers = RwSignal::new(None::<Vec<Container>>);
+    let read = RwSignal::new(InventoryRead::Idle);
     let selected = RwSignal::new(None::<Selection>);
-    let busy = RwSignal::new(false);
+    let stats_busy = RwSignal::new(false);
+    let can_read_stats =
+        Memo::new(move |_| read.get() == InventoryRead::Ready && !stats_busy.get());
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
-        let query = query.get();
-        containers.with(|load| {
-            let Load::Ready(rows) = load else {
-                return Vec::new();
-            };
-            let indexed = rows.iter().enumerate().collect::<Vec<_>>();
-            filter_sorted(
-                &indexed,
-                &query,
-                |(_, row)| {
-                    [
-                        row.label(),
-                        &row.id,
-                        &row.image,
-                        &row.state,
-                        row.state_label(),
-                    ]
-                },
-                |(_, left), (_, right)| {
-                    left.label().cmp(right.label()).then(left.id.cmp(&right.id))
-                },
-            )
-            .into_iter()
-            .map(|(index, _)| *index)
-            .collect::<Vec<_>>()
+        containers.with(|rows| {
+            rows.as_ref().map(|rows| {
+                let query = query.get();
+                let indexed = rows.iter().enumerate().collect::<Vec<_>>();
+                filter_sorted(
+                    &indexed,
+                    &query,
+                    |(_, row)| {
+                        [
+                            row.label(),
+                            &row.id,
+                            &row.image,
+                            &row.state,
+                            row.state_label(),
+                        ]
+                    },
+                    |(_, left), (_, right)| {
+                        left.label().cmp(right.label()).then(left.id.cmp(&right.id))
+                    },
+                )
+                .into_iter()
+                .map(|(index, _)| *index)
+                .collect::<Vec<_>>()
+            })
         })
     });
-    load_containers(containers, busy);
+    Effect::new(move |_| {
+        matching.with(|filtered| remember_inventory_page(filtered.as_deref(), requested_page));
+    });
+    let refresh = move || {
+        load_inventory(
+            containers,
+            read,
+            CONTAINERS_PATH,
+            "此实例未提供 Docker 清单接口。",
+        )
+    };
+    refresh();
 
     view! {
         <section class="overview configuration-view">
             <div class="overview-heading">
                 <h1>"Docker"</h1>
-                <button type="button" class="quiet" disabled=move || busy.get()
+                <button type="button" class="quiet" disabled=move || read.get() == InventoryRead::Pending || stats_busy.get()
                     on:click=move |_| {
-                        if !busy.get_untracked() {
+                        if read.get_untracked() != InventoryRead::Pending && !stats_busy.get_untracked() {
                             selected.set(None);
-                            load_containers(containers, busy);
+                            refresh();
                         }
                     }>"刷新容器"</button>
             </div>
@@ -358,16 +358,18 @@ pub fn DockerView() -> impl IntoView {
                 <div class="list-toolbar">
                     <label for="docker-container-filter">"筛选容器"</label>
                     <input id="docker-container-filter" type="search" maxlength="128"
-                        on:input=move |event| {
+                        prop:value=move || query.get()
+                        on:input=move |event| batch(|| {
                             query.set(event_target_value(&event));
                             requested_page.set(1);
-                        }/>
+                        })/>
                 </div>
-                {move || matching.with(|matching| containers.with(|result| match result {
-                    Load::Pending => view! { <p class="list-empty" role="status">"正在读取容器…"</p> }.into_any(),
-                    Load::Failed(reason) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
-                    Load::Ready(rows) => container_table(rows, matching, requested_page, selected, busy),
-                }))}
+                <div role="status">
+                    {move || inventory_status(read.get(), containers.with(Option::is_some), "正在读取容器…")}
+                </div>
+                {move || matching.with(|filtered| containers.with(|rows| rows.as_ref().map(|rows|
+                    container_table(rows, filtered.as_deref().unwrap_or_default(), requested_page, selected, stats_busy, can_read_stats),
+                )))}
             </section>
             {move || selected.with(|selection| {
                 selection.as_ref().map(|selection| {
@@ -383,10 +385,10 @@ pub fn DockerView() -> impl IntoView {
                         <section class="module-panel configuration-panel">
                             <h2>"容器统计 · "{name}</h2>
                             <div class="perf-card-body">
-                                <button type="button" class="quiet" disabled=move || busy.get()
+                                <button type="button" class="quiet" disabled=move || !can_read_stats.get()
                                     on:click=move |_| {
-                                        if !busy.get_untracked() {
-                                            load_stats(selected, busy, refresh_name.clone(), path.clone());
+                                        if can_read_stats.get_untracked() {
+                                            load_stats(selected, stats_busy, refresh_name.clone(), path.clone());
                                         }
                                     }>"刷新统计"</button>
                                 {snapshot}
@@ -825,7 +827,8 @@ fn container_table(
     filtered: &[usize],
     requested: RwSignal<usize>,
     selected: RwSignal<Option<Selection>>,
-    busy: RwSignal<bool>,
+    stats_busy: RwSignal<bool>,
+    can_read_stats: Memo<bool>,
 ) -> AnyView {
     if rows.is_empty() {
         return view! { <p class="list-empty" role="status">"暂无容器。"</p> }.into_any();
@@ -851,10 +854,10 @@ fn container_table(
                     <th scope="row">{name}</th><td>{image}</td><td>{state}</td>
                     <td>
                         <button type="button" class="quiet" aria-label=action_label
-                            disabled=move || !valid || busy.get()
+                            disabled=move || !valid || !can_read_stats.get()
                             on:click=move |_| {
-                                if !busy.get_untracked() && let Some(path) = &path {
-                                    load_stats(selected, busy, selected_name.clone(), path.clone());
+                                if can_read_stats.get_untracked() && let Some(path) = &path {
+                                    load_stats(selected, stats_busy, selected_name.clone(), path.clone());
                                 }
                             }>"读取统计"</button>
                     </td>
