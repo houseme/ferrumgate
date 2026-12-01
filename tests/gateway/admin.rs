@@ -2337,6 +2337,30 @@ async fn demo_mode_refuses_writes_and_sensitive_reads_for_everyone() -> Result<(
         send(&mut client, read).await?.status(),
         StatusCode::FORBIDDEN
     );
+    for (method, path) in [
+        (Method::GET, "/api/logs/export"),
+        (Method::POST, "/api/system/restore/preflight"),
+        (Method::POST, "/api/storage/files/example/rename"),
+        (Method::POST, "/api/storage/files/example/upload"),
+        (Method::POST, "/api/notify/channels"),
+    ] {
+        let mut request = request(method.clone(), path, "localhost", full(""));
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse()?);
+        let response = send(&mut client, request).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(body["error"], "演示模式下不可用", "{method} {path}");
+    }
+    let mut preview = request(Method::GET, "/api/logs?limit=1", "localhost", full(""));
+    preview
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse()?);
+    let response = send(&mut client, preview).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await?;
     let mut session = request(Method::GET, "/api/session", "localhost", full(""));
     session
         .headers_mut()

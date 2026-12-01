@@ -72,7 +72,13 @@ pub fn blocked_with(on: bool, method: &Method, path: &str) -> bool {
         if path == "/api/system/update/state" {
             return false;
         }
-        return BLOCKED_READ_PREFIXES
+        return matches!(
+            path,
+            "/api/logs/export"
+                | "/api/webservice/logs/export"
+                | "/api/ssl/logs/export"
+                | "/api/portforward/logs/export"
+        ) || BLOCKED_READ_PREFIXES
             .iter()
             .any(|prefix| path == prefix.trim_end_matches('/') || path.starts_with(prefix));
     }
@@ -104,6 +110,14 @@ mod tests {
         assert!(blocked_with(true, &Method::POST, "/api/ddns/rules"));
         assert!(blocked_with(true, &Method::PUT, "/api/system/settings"));
         assert!(blocked_with(true, &Method::DELETE, "/api/account/users/x"));
+        for path in [
+            "/api/system/restore/preflight",
+            "/api/storage/files/example/rename",
+            "/api/storage/files/example/upload",
+            "/api/notify/channels",
+        ] {
+            assert!(blocked_with(true, &Method::POST, path), "{path}");
+        }
     }
 
     #[test]
@@ -116,10 +130,15 @@ mod tests {
             "/api/history/compare",
             "/api/backup/local/2026.zip",
             "/api/system/update",
+            "/api/logs/export",
+            "/api/webservice/logs/export",
+            "/api/ssl/logs/export",
+            "/api/portforward/logs/export",
             "/api/webterminal/ws",
             "/api/docker/containers",
         ] {
             assert!(blocked_with(true, &Method::GET, path), "{path}");
+            assert!(blocked_with(true, &Method::HEAD, path), "{path}");
         }
         for path in [
             "/api/ddns/rules",
