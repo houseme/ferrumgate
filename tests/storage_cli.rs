@@ -232,6 +232,25 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(status, StatusCode::OK);
     let listing: Value = serde_json::from_slice(&data)?;
     assert_eq!(listing["readOnly"], true);
+    assert_eq!(listing["renameAvailable"], false);
+    let (status, _, data) = get(
+        admin,
+        "/api/storage/files/writable/list",
+        Some(&writer),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let writable_listing: Value = serde_json::from_slice(&data)?;
+    assert_eq!(writable_listing["readOnly"], false);
+    assert_eq!(
+        writable_listing["renameAvailable"],
+        cfg!(any(
+            target_os = "linux",
+            target_os = "android",
+            target_vendor = "apple"
+        ))
+    );
     let names: Vec<_> = listing["entries"]
         .as_array()
         .context("listing entries")?
@@ -330,6 +349,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(status, StatusCode::OK);
     let child: Value = serde_json::from_slice(&data)?;
     assert_eq!(child["path"], encoded_name);
+    assert_eq!(child["renameAvailable"], false);
     let entries = child["entries"].as_array().context("child entries")?;
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["name"], child_name);

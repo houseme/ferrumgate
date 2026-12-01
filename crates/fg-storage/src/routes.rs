@@ -287,7 +287,10 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 };
                 managed_read(async move {
                     let _permit = permit;
-                    file_list(listing, path, parse_path_query(&uri)).await
+                    file_list(
+                        listing, path, parse_path_query(&uri),
+                        cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple")),
+                    ).await
                 })
                 .await
             },
@@ -843,7 +846,7 @@ pub fn mount(router: Router, manager: Arc<StorageManager>) -> Router {
             "/api/storage/mounts/{key}/list",
             get(
                 move |path: Result<Path<String>, PathRejection>, uri: Uri| async move {
-                    file_list(fm_list_1, path, parse_path_query(&uri)).await
+                    file_list(fm_list_1, path, parse_path_query(&uri), false).await
                 },
             ),
         )
@@ -916,7 +919,7 @@ pub fn mount(router: Router, manager: Arc<StorageManager>) -> Router {
             "/api/storage/files/{key}/list",
             get(
                 move |path: Result<Path<String>, PathRejection>, uri: Uri| async move {
-                    file_list(fm_list_2, path, parse_path_query(&uri)).await
+                    file_list(fm_list_2, path, parse_path_query(&uri), false).await
                 },
             ),
         )
@@ -1309,6 +1312,7 @@ async fn file_list(
     manager: Arc<StorageManager>,
     path: Result<Path<String>, PathRejection>,
     q: PathQuery,
+    atomic_rename: bool,
 ) -> Response {
     let key = match extract_key(path) {
         Ok(k) => k,
@@ -1323,10 +1327,12 @@ async fn file_list(
         Ok(fs) => fs,
         Err(err) => return fs_error_response(err),
     };
+    let read_only = fs.read_only();
     match fs.list(&clean).await {
         Ok(entries) => Json(json!({
             "path": clean,
-            "readOnly": fs.read_only(),
+            "readOnly": read_only,
+            "renameAvailable": atomic_rename && clean.is_empty() && !read_only,
             "entries": entries,
         }))
         .into_response(),
