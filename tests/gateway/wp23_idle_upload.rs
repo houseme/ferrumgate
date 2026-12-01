@@ -81,7 +81,7 @@ async fn directory_proxy_upload_idle_times_out_streams_and_replay_buffers() -> R
     // configured idle limit, but each individual gap remains shorter.
     let mut client = connect(gateway.addr).await?;
     client.write_all(b"POST / HTTP/1.1\r\nHost: stream.test\r\nContent-Length: 3\r\nConnection: close\r\n\r\na").await?;
-    for byte in [b'b', b'c'] {
+    for byte in *b"bc" {
         sleep(Duration::from_millis(600)).await;
         client.write_all(&[byte]).await?;
     }
