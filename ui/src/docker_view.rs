@@ -1039,11 +1039,16 @@ fn NetworkInventory() -> impl IntoView {
     let networks = RwSignal::new(None::<Vec<Network>>);
     let read = RwSignal::new(InventoryRead::Idle);
     let query = RwSignal::new(String::new());
+    let driver = RwSignal::new(String::new());
+    let internal = RwSignal::new(None::<bool>);
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
         networks.with(|rows| {
-            rows.as_ref()
-                .map(|rows| query.with(|query| matching_networks(rows, query)))
+            rows.as_ref().map(|rows| {
+                query.with(|query| {
+                    driver.with(|driver| matching_networks(rows, query, driver, internal.get()))
+                })
+            })
         })
     });
     Effect::new(move |_| {
@@ -1067,6 +1072,33 @@ fn NetworkInventory() -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested_page.set(1);
                         })/>
+                    <label for="docker-network-driver">"网络驱动（完全匹配）"</label>
+                    <input id="docker-network-driver" type="search" maxlength="255"
+                        prop:value=move || driver.get()
+                        on:input=move |event| batch(|| {
+                            driver.set(event_target_value(&event));
+                            requested_page.set(1);
+                        })/>
+                    <label for="docker-network-internal">"内部网络"</label>
+                    <select id="docker-network-internal" prop:value=move || match internal.get() {
+                        None => "all",
+                        Some(true) => "internal",
+                        Some(false) => "external",
+                    } on:change=move |event| {
+                        let selected = match event_target_value(&event).as_str() {
+                            "internal" => Some(true),
+                            "external" => Some(false),
+                            _ => None,
+                        };
+                        batch(|| {
+                            internal.set(selected);
+                            requested_page.set(1);
+                        });
+                    }>
+                        <option value="all">"全部"</option>
+                        <option value="internal">"是"</option>
+                        <option value="external">"否"</option>
+                    </select>
                 </Show>
             </div>
             <div role="status">
@@ -1079,8 +1111,21 @@ fn NetworkInventory() -> impl IntoView {
     }
 }
 
-fn matching_networks(networks: &[Network], query: &str) -> Vec<usize> {
-    let indexed = networks.iter().enumerate().collect::<Vec<_>>();
+fn matching_networks(
+    networks: &[Network],
+    query: &str,
+    driver: &str,
+    internal: Option<bool>,
+) -> Vec<usize> {
+    let driver = driver.trim();
+    let indexed = networks
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| {
+            (driver.is_empty() || row.driver.eq_ignore_ascii_case(driver))
+                && internal.is_none_or(|internal| internal == row.internal)
+        })
+        .collect::<Vec<_>>();
     filter_sorted(
         &indexed,
         query,
@@ -1626,15 +1671,22 @@ mod tests {
                 {"name":"z-public","driver":"bridge","scope":"local","internal":false},
                 {"name":"a-overlay","driver":"overlay","scope":"swarm","internal":true,
                     "ipam":{"subnet":"192.0.2.0/24"},"containers":["private-fixture"]},
-                {"name":"a-local","driver":"bridge","scope":"local","internal":true}
+                {"name":"a-local","driver":"bridge","scope":"local","internal":true},
+                {"name":"b-alternate","driver":"bridge-fast","scope":"swarm","internal":true}
             ]"#,
         )
         .unwrap();
-        assert_eq!(matching_networks(&rows, ""), [2, 1, 0]);
-        assert_eq!(matching_networks(&rows, " BRIDGE "), [2, 0]);
-        assert_eq!(matching_networks(&rows, "SWARM"), [1]);
-        assert_eq!(matching_networks(&rows, "是"), [2, 1]);
-        assert!(matching_networks(&rows, "192.0.2").is_empty());
-        assert!(matching_networks(&rows, "fixture").is_empty());
+        assert_eq!(matching_networks(&rows, "", "", None), [2, 1, 3, 0]);
+        assert_eq!(matching_networks(&rows, " BRIDGE ", "", None), [2, 3, 0]);
+        assert_eq!(matching_networks(&rows, "SWARM", "", None), [1, 3]);
+        assert_eq!(matching_networks(&rows, "是", "", None), [2, 1, 3]);
+        assert_eq!(
+            matching_networks(&rows, "local", " BRIDGE ", Some(true)),
+            [2]
+        );
+        assert_eq!(matching_networks(&rows, "", "bridge", Some(false)), [0]);
+        assert!(matching_networks(&rows, "swarm", "bridge", Some(true)).is_empty());
+        assert!(matching_networks(&rows, "192.0.2", "", None).is_empty());
+        assert!(matching_networks(&rows, "fixture", "", None).is_empty());
     }
 }
