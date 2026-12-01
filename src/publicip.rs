@@ -1,7 +1,7 @@
-//! Default public-address lookup: try each public echo service for the
-//! family until one answers with a parseable address.
+//! Public-address lookup with fixed per-family echo sources.
 
 use std::{
+    ffi::OsStr,
     net::IpAddr,
     pin::Pin,
     sync::Arc,
@@ -9,8 +9,9 @@ use std::{
 };
 
 use anyhow::Result;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Uri, body::Bytes, header};
+use tokio::sync::watch;
 
 use fg_admin::{
     ClockLookup,
@@ -18,8 +19,7 @@ use fg_admin::{
 };
 use fg_core::settings::Settings;
 
-/// Third-party echo services, mirroring the upstream defaults; users can
-/// point these elsewhere once the settings surface them.
+/// Third-party echo services, mirroring the upstream defaults.
 const IPV4_URLS: [&str; 4] = [
     "https://ipv4.ddnspod.com",
     "https://api.ipify.org",
@@ -32,6 +32,8 @@ const IPV6_URLS: [&str; 4] = [
     "https://ipv6.icanhazip.com",
     "https://v6.ident.me",
 ];
+const MAX_ECHO_BYTES: usize = 1024;
+const RESTRICTED_ECHO: &str = "公网地址查询已受出站策略限制";
 
 /// Builds the probe's HEAD lookup, reporting only the status code.
 pub fn probe_head() -> Result<fg_admin::probe::HeadLookup> {
@@ -56,42 +58,74 @@ pub fn probe_head() -> Result<fg_admin::probe::HeadLookup> {
     }))
 }
 
-/// Builds the production lookup used by the management process.
-pub fn lookup() -> Result<Lookup> {
-    let client = fg_gateway_client(false)?;
+/// Builds the management lookup from startup sources and live outbound policy.
+pub fn lookup(settings: watch::Receiver<Arc<Settings>>) -> Result<Lookup> {
+    let ipv4 = echo_sources("FERRUMGATE_PUBLIC_IPV4_URL", &IPV4_URLS);
+    let ipv6 = echo_sources("FERRUMGATE_PUBLIC_IPV6_URL", &IPV6_URLS);
+    let allow_plain = ipv4
+        .iter()
+        .chain(ipv6.iter())
+        .any(|uri| uri.scheme_str() == Some("http"));
+    let client = fg_gateway_client(allow_plain)?;
     Ok(Arc::new(move |family: Family| {
         let client = client.clone();
+        let mut settings = settings.clone();
+        let urls = match family {
+            Family::Ipv4 => ipv4.clone(),
+            Family::Ipv6 => ipv6.clone(),
+        };
         Box::pin(async move {
-            let urls = match family {
-                Family::Ipv4 => IPV4_URLS,
-                Family::Ipv6 => IPV6_URLS,
-            };
-            let mut last_error = String::from("没有可用的查询地址");
-            for url in urls {
-                match fetch(&client, url).await {
-                    Ok(address) => {
-                        if matches_family(address, family) {
-                            return Ok(address);
-                        }
-                        last_error = format!("{url} 返回了错误地址族的地址 {address}");
-                    }
-                    Err(error) => last_error = format!("{url}: {error}"),
-                }
+            let mut last_error = "没有启用的查询地址";
+            for uri in urls.iter() {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = settings.wait_for(|config| config.restrict_outbound) => return Err(RESTRICTED_ECHO.to_owned()),
+                    result = fetch(&client, uri.clone()) => result,
+                };
+                last_error = match outcome {
+                    Ok(address) if matches_family(address, family) => return Ok(address),
+                    Ok(_) => "查询服务返回了错误地址族",
+                    Err(error) => error,
+                };
             }
-            Err(last_error)
+            Err(last_error.to_owned())
         }) as Pin<Box<dyn std::future::Future<Output = _> + Send>>
     }))
 }
 
+fn echo_sources(name: &str, defaults: &[&str]) -> Arc<[Uri]> {
+    let value = std::env::var_os(name);
+    source_urls(value.as_deref(), defaults).unwrap_or_else(|| {
+        tracing::warn!(
+            variable = name,
+            "invalid public address reference; lookup disabled"
+        );
+        Arc::from([])
+    })
+}
+
+fn source_urls(value: Option<&OsStr>, defaults: &[&str]) -> Option<Arc<[Uri]>> {
+    match value {
+        None => Some(
+            defaults
+                .iter()
+                .map(|url| url.parse().expect("static echo URL"))
+                .collect(),
+        ),
+        Some(value) => match value.to_str()?.trim() {
+            "off" => Some(Arc::from([])),
+            url => Some(Arc::from([reference_uri(url)?])),
+        },
+    }
+}
+
 /// Optional operator-selected time reference. Configuration never comes
 /// from the self-check request, and restricted instances skip the HEAD.
-pub fn clock_lookup(
-    settings: tokio::sync::watch::Receiver<Arc<Settings>>,
-) -> Result<Option<ClockLookup>> {
+pub fn clock_lookup(settings: watch::Receiver<Arc<Settings>>) -> Result<Option<ClockLookup>> {
     let Some(value) = std::env::var_os("FERRUMGATE_CLOCK_URL") else {
         return Ok(None);
     };
-    let Some(uri) = value.to_str().and_then(clock_uri) else {
+    let Some(uri) = value.to_str().and_then(reference_uri) else {
         tracing::warn!("FERRUMGATE_CLOCK_URL is not a valid clock reference");
         return Ok(None);
     };
@@ -99,7 +133,7 @@ pub fn clock_lookup(
     Ok(Some(clock_lookup_at(uri, client, settings)))
 }
 
-fn clock_uri(value: &str) -> Option<Uri> {
+fn reference_uri(value: &str) -> Option<Uri> {
     if value.len() > 2048 || value.contains('#') {
         return None;
     }
@@ -125,7 +159,7 @@ fn clock_uri(value: &str) -> Option<Uri> {
 fn clock_lookup_at(
     uri: Uri,
     client: HttpClient,
-    settings: tokio::sync::watch::Receiver<Arc<Settings>>,
+    settings: watch::Receiver<Arc<Settings>>,
 ) -> ClockLookup {
     Arc::new(move || {
         let restricted = settings.borrow().restrict_outbound;
@@ -193,30 +227,33 @@ fn fg_gateway_client(allow_plain: bool) -> Result<HttpClient> {
     )
 }
 
-async fn fetch(client: &HttpClient, url: &str) -> Result<IpAddr> {
-    let response = tokio::time::timeout(
-        Duration::from_secs(10),
-        client.get(hyper::Uri::try_from(url)?),
-    )
-    .await??;
-    let status = response.status();
-    let body = response.into_body().collect().await?.to_bytes();
-    if !status.is_success() {
-        anyhow::bail!("HTTP {status}");
-    }
-    let text = String::from_utf8_lossy(&body);
-    // Services answer with the bare address, sometimes with a trailing
-    // newline or a sentence; find the address token within.
-    let address = text
-        .split_whitespace()
-        .find_map(|token| token.parse::<IpAddr>().ok())
-        .ok_or_else(|| anyhow::anyhow!("响应不含地址"))?;
-    Ok(address)
+async fn fetch(client: &HttpClient, uri: Uri) -> Result<IpAddr, &'static str> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let response = client.get(uri).await.map_err(|_| "查询服务不可达")?;
+        if !response.status().is_success() {
+            return Err("查询服务返回 HTTP 错误");
+        }
+        let body = Limited::new(response.into_body(), MAX_ECHO_BYTES)
+            .collect()
+            .await
+            .map_err(|_| "无法读取查询响应或响应超出上限")?
+            .to_bytes();
+        std::str::from_utf8(&body)
+            .ok()
+            .and_then(|text| {
+                text.split_whitespace()
+                    .find_map(|token| token.parse::<IpAddr>().ok())
+            })
+            .ok_or("响应不含地址")
+    })
+    .await
+    .map_err(|_| "查询超时")?
 }
 
 #[cfg(test)]
 mod tests {
-    use super::clock_uri;
+    use super::{reference_uri, source_urls};
+    use std::ffi::OsStr;
 
     #[test]
     fn clock_reference_requires_tls_or_literal_loopback() {
@@ -225,7 +262,7 @@ mod tests {
             "http://127.0.0.1:123/time",
             "http://[::1]:123/time",
         ] {
-            assert!(clock_uri(valid).is_some(), "rejected {valid}");
+            assert!(reference_uri(valid).is_some(), "rejected {valid}");
         }
         for invalid in [
             "/time",
@@ -235,7 +272,20 @@ mod tests {
             "https://reference.test/?secret=1",
             "https://reference.test/#label",
         ] {
-            assert!(clock_uri(invalid).is_none(), "accepted {invalid}");
+            assert!(reference_uri(invalid).is_none(), "accepted {invalid}");
         }
+    }
+
+    #[test]
+    fn configured_echo_sources_do_not_fall_back_to_public_services() {
+        let defaults = ["https://default.test/echo"];
+        let configured = |value| source_urls(Some(OsStr::new(value)), &defaults);
+        assert_eq!(source_urls(None, &defaults).unwrap()[0], defaults[0]);
+        assert_eq!(
+            configured("http://127.0.0.1:9999/echo").unwrap()[0],
+            "http://127.0.0.1:9999/echo"
+        );
+        assert!(configured("off").unwrap().is_empty());
+        assert!(configured("http://untrusted.test/echo").is_none());
     }
 }

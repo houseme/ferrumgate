@@ -1138,7 +1138,7 @@ impl ManagementService {
             modules: module_status,
             started_at: process_start.0,
             settings: settings_snapshot,
-            public_ip: crate::publicip::lookup()?,
+            public_ip: crate::publicip::lookup(settings.subscribe())?,
             probe_head: crate::publicip::probe_head()?,
             clock: if fg_admin::demo::enabled() {
                 None

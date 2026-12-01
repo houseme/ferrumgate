@@ -23,6 +23,105 @@ use super::common::{
 
 #[cfg(unix)]
 #[tokio::test]
+async fn management_public_ip_uses_only_configured_bounded_sources() -> Result<()> {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let echo = Origin::spawn(move |stream| {
+        let observed = observed.clone();
+        serve_http(stream, move |request| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            let oversized = request.uri().path() == "/oversized";
+            async move {
+                assert_eq!(request.method(), Method::GET);
+                let body = if oversized {
+                    format!("203.0.113.10 {}", "x".repeat(1024))
+                } else {
+                    "203.0.113.10\n".to_owned()
+                };
+                hyper::Response::new(full(body))
+            }
+        })
+    })
+    .await?;
+
+    for (restricted, path, expected_delta) in [
+        (false, "echo", 1),
+        (false, "oversized", 1),
+        (true, "echo", 0),
+    ] {
+        let before = requests.load(Ordering::Relaxed);
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        store.save("ferrumgate", &json!({"restrictOutbound": restricted}))?;
+        let (accounts, _) = fg_auth::AccountManager::open(store, Some("echo-check-initial$1"))?;
+        accounts.change_credentials("echo-check-initial$1", "operator", "echo-check-fixture$1")?;
+        drop(accounts);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .arg("run")
+            .arg("-c")
+            .arg(directory.path())
+            .args(["--admin-listen", "127.0.0.1:0"])
+            .env(
+                "FERRUMGATE_PUBLIC_IPV4_URL",
+                format!("http://{}/{path}", echo.addr),
+            )
+            .env("FERRUMGATE_PUBLIC_IPV6_URL", "off")
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut logs = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+        let address = wait_listener(&mut logs, "management ready").await?;
+        let mut client = http_client(connect(address).await?).await?;
+        let mut login = request(
+            Method::POST,
+            "/api/login",
+            "localhost",
+            full(json!({"username":"operator","password":"echo-check-fixture$1"}).to_string()),
+        );
+        login
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse()?);
+        let response = send(&mut client, login).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let cookie = response.headers()[header::SET_COOKIE]
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let access = |method| -> Result<_> {
+            let mut request = request(method, "/api/system/public-ip", "localhost", full(""));
+            request
+                .headers_mut()
+                .insert(header::COOKIE, cookie.parse()?);
+            Ok(request)
+        };
+        assert_eq!(
+            send(&mut client, access(Method::GET)?).await?.status(),
+            StatusCode::OK
+        );
+        assert_eq!(requests.load(Ordering::Relaxed), before);
+        let response = send(&mut client, access(Method::POST)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(result["errors"]["ipv6"], "没有启用的查询地址");
+        if restricted {
+            assert_eq!(result["errors"]["ipv4"], "公网地址查询已受出站策略限制");
+        } else if path == "oversized" {
+            assert!(result["ipv4"].is_null());
+            assert_eq!(result["errors"]["ipv4"], "无法读取查询响应或响应超出上限");
+        } else {
+            assert_eq!(result["ipv4"], "203.0.113.10");
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), before + expected_delta);
+        stop_management(&mut child).await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn management_selfcheck_uses_the_configured_clock_reference() -> Result<()> {
     use std::time::{Duration, SystemTime};
 
