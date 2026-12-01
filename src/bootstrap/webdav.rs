@@ -11,7 +11,7 @@ use fg_config::ConfigStore;
 use fg_core::events::EventBus;
 use fg_webdav::{
     CONFIG_NAME, FileUsersStore, LocalUser, Module, RoutesState, RuntimeStatus, Settings,
-    StagePasswordError, StageRemarkError, routes,
+    StagePasswordError, StageReadOnlyError, StageRemarkError, routes,
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tokio::sync::Semaphore;
@@ -133,6 +133,8 @@ fn mount_fileusers(
     let summary = users.clone();
     let remarks = users.clone();
     let remark_workers = workers.clone();
+    let policy = users.clone();
+    let policy_workers = workers.clone();
     router
         .route(
             Method::GET,
@@ -192,6 +194,29 @@ fn mount_fileusers(
                 Ok::<_, ApiError>((headers, Json(serde_json::json!({ "ok": true }))))
             },
         )
+        .upload_route(
+            Method::PUT,
+            "/api/fileusers/{name}/read-only",
+            "Stage the read-only policy for a single-root shared file user",
+            1024,
+            move |Path(name): Path<String>, ApiJson(update): ApiJson<ReadOnlyUpdate>| async move {
+                let read_only = update.read_only;
+                let changed = edit_fileuser(policy_workers, move || {
+                    policy
+                        .stage_read_only(&name, read_only)
+                        .map_err(read_only_error)
+                })
+                .await?;
+                let mut headers = HeaderMap::new();
+                if changed {
+                    headers.insert(
+                        "x-ferrumgate-activation",
+                        HeaderValue::from_static("restart"),
+                    );
+                }
+                Ok::<_, ApiError>((headers, Json(serde_json::json!({ "readOnly": read_only }))))
+            },
+        )
 }
 
 async fn edit_fileuser<T: Send + 'static>(
@@ -227,6 +252,32 @@ struct RemarkUpdate {
 #[serde(deny_unknown_fields)]
 struct PasswordUpdate {
     password: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReadOnlyUpdate {
+    read_only: bool,
+}
+
+fn read_only_error(error: StageReadOnlyError) -> ApiError {
+    match error {
+        StageReadOnlyError::NotFound => {
+            ApiError::new(StatusCode::NOT_FOUND, "shared file user not found")
+        }
+        StageReadOnlyError::HasNamedMounts => ApiError::new(
+            StatusCode::CONFLICT,
+            "named mounts have individual read-only policies",
+        ),
+        StageReadOnlyError::Conflict => ApiError::new(
+            StatusCode::CONFLICT,
+            "shared file user configuration changed; read it and retry",
+        ),
+        StageReadOnlyError::Unavailable => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared file user configuration unavailable",
+        ),
+    }
 }
 
 fn password_error(error: StagePasswordError) -> ApiError {
