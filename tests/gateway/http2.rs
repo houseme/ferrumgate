@@ -89,6 +89,59 @@ async fn h2_client(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_proxy_upload_idle_preserves_other_h2_streams() -> Result<()> {
+    use http_body_util::BodyExt as _;
+    use serde_json::json;
+
+    let origin = Origin::spawn(|socket| {
+        serve_http(socket, |request| async move {
+            if request.into_body().collect().await.is_ok() {
+                response("ok")
+            } else {
+                Response::builder().status(400).body(full("")).unwrap()
+            }
+        })
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let identity = ca.identity("idle.test")?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "enable":true, "source":"upload", "remark":"idle-upload",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "listeners":[{"enable":true, "listenIp":"127.0.0.1", "port":0, "tls":true,
+                "sites":[{"domains":["idle.test"], "siteType":"proxy",
+                          "targets":[format!("http://{}", origin.addr)], "clientIdleReadSecs":1}]}],
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut sender = h2_client(ca.connect(gateway.addr, "idle.test", b"h2").await?).await?;
+    let request = Request::builder()
+        .method("POST")
+        .uri("https://idle.test/upload")
+        .header("content-length", "4")
+        .body(())?;
+    let (response, mut stalled) = sender.send_request(request, false)?;
+    stalled.send_data(Bytes::from_static(b"a"), false)?;
+    let reply = timeout(DEADLINE, response).await??;
+    assert_eq!(reply.status(), 408);
+    assert!(!reply.headers().contains_key("connection"));
+    let (next, _) = sender.send_request(h2_request("idle.test", false), true)?;
+    let next = timeout(DEADLINE, next).await??;
+    assert_eq!(next.status(), 200);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn close_site_resets_http2_stream_without_closing_the_connection() -> Result<()> {
     use serde_json::json;
 

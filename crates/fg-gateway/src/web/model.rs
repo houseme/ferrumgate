@@ -178,8 +178,9 @@ pub struct Site {
     pub timeouts_tls_secs: u32,
     /// 0 = unlimited.
     pub timeouts_response_secs: u32,
-    /// Visitor idle timeouts; 0 = the default 60s.
+    /// Idle upload reads in seconds; 0 keeps the existing proxy behavior.
     pub client_idle_read_secs: u32,
+    /// Visitor write idle timeout, reserved for transport integration.
     pub client_idle_write_secs: u32,
     /// WP-23 traffic features.
     pub rewrites: Vec<RewriteSite>,
