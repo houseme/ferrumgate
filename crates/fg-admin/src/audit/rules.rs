@@ -20,7 +20,14 @@ pub fn classify(method: &Method, path: &str) -> Option<Category> {
 }
 
 fn sensitive_read(path: &str) -> bool {
-    if matches!(path, "/api/system/backup" | "/api/system/diagnostics") {
+    if matches!(
+        path,
+        "/api/system/backup"
+            | "/api/system/diagnostics"
+            | "/api/history"
+            | "/api/history/versions"
+            | "/api/history/compare"
+    ) {
         return true;
     }
     // The backup file list is polled by the interface and is not sensitive;
@@ -98,6 +105,9 @@ mod tests {
             "/api/system/backup",
             "/api/system/diagnostics",
             "/api/backup/local/2026.zip",
+            "/api/history",
+            "/api/history/versions",
+            "/api/history/compare",
         ] {
             assert_eq!(classify("GET", path), Some(Category::Access), "{path}");
             assert_eq!(classify("HEAD", path), Some(Category::Access), "{path}");
@@ -112,7 +122,13 @@ mod tests {
 
     #[test]
     fn classify_plain_get_is_none() {
-        for path in ["/api/ddns/rules", "/api/system/info", "/api/logs"] {
+        for path in [
+            "/api/ddns/rules",
+            "/api/system/info",
+            "/api/logs",
+            "/api/history/compare-preview",
+            "/api/history/versions/unknown",
+        ] {
             assert_eq!(classify("GET", path), None, "{path}");
         }
         assert_eq!(classify("OPTIONS", "/api/ddns/rules"), None);

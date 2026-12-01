@@ -205,9 +205,11 @@ async fn configuration_history_reports_bounded_metadata_to_administrator_session
         OffsetDateTime::now_utc(),
     )?;
     let bearer = format!("Bearer {token}");
+    let audit = fg_admin::AuditLog::open(store.dir())?;
     let registry = Registry::new(&["webservice"]);
     let enabled = registry.resolve_enabled(&[], false);
     let router = ApiRouter::new(|_| None)
+        .with_audit(audit.clone())
         .with_token_authentication(tokens)
         .with_accounts(accounts.clone(), "", false)?;
     let admin = SystemRoutes {
@@ -275,6 +277,40 @@ async fn configuration_history_reports_bounded_metadata_to_administrator_session
     assert_eq!(versions.last().unwrap()["id"], "20000101T000001.000000000Z");
     assert!(!String::from_utf8_lossy(&body).contains("content-fixture"));
 
+    let (status, response_headers, body) =
+        get_raw_with_headers(&admin, &comparison, &headers).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(response_headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"currentExists":true,"added":1,"removed":1,"changed":1,"unchanged":1})
+    );
+
+    audit.flush();
+    let log = std::fs::read_to_string(dir.path().join("audit.log"))?;
+    let entries = log
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(entries.len(), 3);
+    for (entry, path) in entries.iter().zip([CATALOG, VERSIONS, COMPARE]) {
+        let time = entry["time"].as_str().unwrap();
+        OffsetDateTime::parse(time, &Rfc3339)?;
+        assert_eq!(
+            *entry,
+            json!({
+                "time":time,
+                "actor":"operator",
+                "ip":"127.0.0.1",
+                "category":"access",
+                "module":"history",
+                "method":"GET",
+                "path":path,
+                "status":200,
+            })
+        );
+    }
+
     for name in [
         "account",
         "tokens",
@@ -304,15 +340,6 @@ async fn configuration_history_reports_bounded_metadata_to_administrator_session
             json!({"error":"invalid configuration history query"})
         );
     }
-
-    let (status, response_headers, body) =
-        get_raw_with_headers(&admin, &comparison, &headers).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(response_headers[header::CACHE_CONTROL], "no-store");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body)?,
-        json!({"currentExists":true,"added":1,"removed":1,"changed":1,"unchanged":1})
-    );
 
     for path in [
         COMPARE,
