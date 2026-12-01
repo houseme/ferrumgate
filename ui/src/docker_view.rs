@@ -1,6 +1,8 @@
 use leptos::prelude::*;
 use serde::{Deserialize, de::DeserializeOwned};
+use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
+use web_sys::js_sys::Date;
 
 use crate::{
     api::{self, Error},
@@ -120,9 +122,26 @@ struct Selection {
     snapshot: Load<Stats>,
 }
 
+#[derive(Deserialize)]
+struct ImageHistoryEntry {
+    created: i64,
+    size: i64,
+}
+
+struct ImageHistory {
+    image_index: usize,
+    entries: Load<Vec<ImageHistoryEntry>>,
+}
+
 fn stats_path(id: &str) -> Option<String> {
     ((12..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| format!("{CONTAINERS_PATH}/{id}/stats"))
+}
+
+fn image_history_path(id: &str) -> Option<String> {
+    let id = id.strip_prefix("sha256:").unwrap_or(id);
+    (id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| format!("{IMAGES_PATH}/sha256:{}/history", id.to_ascii_lowercase()))
 }
 
 fn notice(error: Error, not_found: &'static str) -> &'static str {
@@ -199,6 +218,34 @@ fn load_stats(
             path,
             snapshot,
         }));
+        let _ = busy.try_set(false);
+    });
+}
+
+fn load_image_history(
+    history: RwSignal<Option<ImageHistory>>,
+    busy: RwSignal<bool>,
+    image_index: usize,
+    path: String,
+) {
+    busy.set(true);
+    history.set(Some(ImageHistory {
+        image_index,
+        entries: Load::Pending,
+    }));
+    spawn_local(async move {
+        let entries = match api::get(&path).await {
+            Ok(entries) => Load::Ready(entries),
+            Err(error) => Load::Failed(notice(error, "镜像不存在或此实例未提供层历史。")),
+        };
+        // Close and refresh may clear the selection while this request finishes.
+        let _ = history.try_update(|history| {
+            if let Some(history) = history
+                && history.image_index == image_index
+            {
+                history.entries = entries;
+            }
+        });
         let _ = busy.try_set(false);
     });
 }
@@ -304,6 +351,9 @@ pub fn DockerView() -> impl IntoView {
 #[component]
 fn ImageInventory() -> impl IntoView {
     let images = RwSignal::new(None::<Load<Vec<Image>>>);
+    let history = RwSignal::new(None::<ImageHistory>);
+    let history_busy = RwSignal::new(false);
+    let history_page = RwSignal::new(1_usize);
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
@@ -322,7 +372,10 @@ fn ImageInventory() -> impl IntoView {
             <h2 id="docker-images-heading">"镜像"</h2>
             <div class="list-toolbar">
                 <button type="button" class="quiet" disabled=busy
-                    on:click=move |_| load_inventory(images, IMAGES_PATH, "此实例未提供镜像清单接口。")>
+                    on:click=move |_| {
+                        history.set(None);
+                        load_inventory(images, IMAGES_PATH, "此实例未提供镜像清单接口。");
+                    }>
                     {move || if images.with(Option::is_none) { "读取镜像" } else { "刷新镜像" }}
                 </button>
                 <Show when=move || images.with(Option::is_some)>
@@ -330,6 +383,7 @@ fn ImageInventory() -> impl IntoView {
                     <input id="docker-image-filter" type="search" maxlength="128"
                         prop:value=move || query.get()
                         on:input=move |event| batch(|| {
+                            history.set(None);
                             query.set(event_target_value(&event));
                             requested_page.set(1);
                         })/>
@@ -339,7 +393,10 @@ fn ImageInventory() -> impl IntoView {
                 None => ().into_any(),
                 Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取镜像…"</p> }.into_any(),
                 Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
-                Some(Load::Ready(rows)) => image_table(rows, filtered.as_deref().unwrap_or_default(), requested_page),
+                Some(Load::Ready(rows)) => image_table(
+                    rows, filtered.as_deref().unwrap_or_default(), requested_page,
+                    history, history_busy, history_page,
+                ),
             }))}
         </section>
     }
@@ -366,7 +423,14 @@ fn matching_images(images: &[Image], query: &str) -> Vec<usize> {
     .collect()
 }
 
-fn image_table(rows: &[Image], filtered: &[usize], requested: RwSignal<usize>) -> AnyView {
+fn image_table(
+    rows: &[Image],
+    filtered: &[usize],
+    requested: RwSignal<usize>,
+    history: RwSignal<Option<ImageHistory>>,
+    history_busy: RwSignal<bool>,
+    history_page: RwSignal<usize>,
+) -> AnyView {
     if rows.is_empty() {
         return view! { <p class="list-empty" role="status">"暂无镜像。"</p> }.into_any();
     }
@@ -380,6 +444,15 @@ fn image_table(rows: &[Image], filtered: &[usize], requested: RwSignal<usize>) -
         .map(|&index| {
             let row = &rows[index];
             let id = row.id.chars().take(128).collect::<String>();
+            let history_path = image_history_path(&row.id);
+            let valid_id = history_path.is_some();
+            let label_id = id.clone();
+            let expanded = move || {
+                history.with(|selection| {
+                    selection.as_ref().is_some_and(|item| item.image_index == index)
+                })
+            };
+            let action = move || if expanded() { "关闭层历史" } else { "读取层历史" };
             let tags = row
                 .visible_tags()
                 .into_iter()
@@ -403,7 +476,26 @@ fn image_table(rows: &[Image], filtered: &[usize], requested: RwSignal<usize>) -
                     <th scope="row">{id}</th>
                     <td>{tags}{more.then(|| view! { <small>"（另有标签）"</small> })}</td>
                     <td>{size}</td><td>{containers}</td><td>{row.state_label()}</td>
+                    <td>
+                        <button type="button" class="quiet"
+                            aria-label=move || format!("{} · {label_id}", action())
+                            aria-expanded=move || expanded().to_string()
+                            disabled=move || !valid_id || (history_busy.get() && !expanded())
+                            on:click=move |_| batch(|| {
+                                if expanded() {
+                                    history.set(None);
+                                } else if !history_busy.get_untracked() && let Some(path) = &history_path {
+                                    history_page.set(1);
+                                    load_image_history(history, history_busy, index, path.clone());
+                                }
+                            })>{action}</button>
+                    </td>
                 </tr>
+                {move || history.with(|selection| selection.as_ref()
+                    .filter(|item| item.image_index == index)
+                    .map(|item| view! {
+                        <tr><td colspan="6">{image_history_view(&item.entries, history_page)}</td></tr>
+                    }))}
             }
         })
         .collect_view();
@@ -411,13 +503,58 @@ fn image_table(rows: &[Image], filtered: &[usize], requested: RwSignal<usize>) -
         <div class="table-scroll configuration-panel">
             <table>
                 <thead><tr><th scope="col">"镜像 ID"</th><th scope="col">"标签"</th>
-                    <th scope="col">"大小"</th><th scope="col">"容器数"</th><th scope="col">"状态"</th></tr></thead>
+                    <th scope="col">"大小"</th><th scope="col">"容器数"</th><th scope="col">"状态"</th>
+                    <th scope="col">"层历史"</th></tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
         {list_pagination(requested, page.number, page.count, filtered.len(), "镜像分页")}
     }
     .into_any()
+}
+
+fn image_history_view(
+    entries: &Load<Vec<ImageHistoryEntry>>,
+    requested: RwSignal<usize>,
+) -> AnyView {
+    let entries = match entries {
+        Load::Pending => return view! { <p role="status">"正在读取镜像层历史…"</p> }.into_any(),
+        Load::Failed(reason) => return view! { <p role="status">{*reason}</p> }.into_any(),
+        Load::Ready(entries) if entries.is_empty() => {
+            return view! { <p role="status">"暂无镜像层历史。"</p> }.into_any();
+        }
+        Load::Ready(entries) => entries,
+    };
+    let page = paginate(entries, requested.get(), DEFAULT_PAGE_SIZE);
+    let rendered = page
+        .rows
+        .iter()
+        .map(|entry| {
+            let seconds = entry.created;
+            let created = (seconds != 0 && seconds.unsigned_abs() <= 8_640_000_000_000)
+                .then(|| Date::new(&JsValue::from_f64(seconds as f64 * 1000.0)))
+                .and_then(|date| date.to_iso_string().as_string());
+            let size = u64::try_from(entry.size)
+                .map(bytes_label)
+                .unwrap_or_else(|_| "未知".to_owned());
+            view! {
+                <tr><td>{created.map_or_else(
+                    || "未知".into_any(),
+                    |created| {
+                        let label = created.clone();
+                        view! { <time datetime=created>{label}</time> }.into_any()
+                    },
+                )}</td><td>{size}</td></tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <table aria-label="镜像层历史">
+            <thead><tr><th scope="col">"创建时间（UTC）"</th><th scope="col">"大小"</th></tr></thead>
+            <tbody>{rendered}</tbody>
+        </table>
+        {list_pagination(requested, page.number, page.count, entries.len(), "镜像层历史分页")}
+    }.into_any()
 }
 
 #[component]
@@ -769,6 +906,30 @@ mod tests {
             assert!(stats_path(bad).is_none());
         }
         assert!(stats_path(&"0".repeat(65)).is_none());
+    }
+
+    #[test]
+    fn image_history_requests_only_use_full_sha256_ids() {
+        let hex = "aF".repeat(32);
+        let expected = format!(
+            "api/docker/images/sha256:{}/history",
+            hex.to_ascii_lowercase()
+        );
+        assert_eq!(image_history_path(&hex).as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            image_history_path(&format!("sha256:{hex}")).as_deref(),
+            Some(expected.as_str())
+        );
+        for invalid in [
+            "local/image:latest".to_owned(),
+            format!("sha512:{hex}"),
+            hex[..63].to_owned(),
+            format!("{hex}/history"),
+            format!("{}%2f", &hex[..61]),
+            format!("{}?", &hex[..63]),
+        ] {
+            assert!(image_history_path(&invalid).is_none());
+        }
     }
 
     #[test]
