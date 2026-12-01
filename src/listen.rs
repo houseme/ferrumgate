@@ -30,7 +30,7 @@ use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 
 /// How long in-flight connections may finish after the drain signal
 /// before they are aborted (the caller bounds the whole drain again).
-const DRAIN_WINDOW: Duration = Duration::from_secs(3);
+pub(crate) const DRAIN_WINDOW: Duration = Duration::from_secs(3);
 
 /// Accept-time posture resolved from the startup settings snapshot.
 pub struct ServeOptions {
@@ -64,6 +64,7 @@ pub async fn serve_tcp(
     };
     let mut connections: Vec<JoinHandle<()>> = Vec::new();
     let mut holds: Vec<JoinHandle<()>> = Vec::new();
+    let connection_signals = drain.clone();
     loop {
         tokio::select! {
             biased;
@@ -95,11 +96,21 @@ pub async fn serve_tcp(
                     AcceptAction::Serve => {
                         let service = RouterService::new(with_connection(&router, peer, accepted_at));
                         let builder = builder.clone();
+                        let mut connection_drain = connection_signals.clone();
                         connections.push(tokio::spawn(async move {
-                            // Upgrades: management pages speak WebSocket.
-                            let _ = builder
-                                .serve_connection_with_upgrades(TokioIo::new(stream), service)
-                                .await;
+                            let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+                            tokio::pin!(connection);
+                            let shutting_down = async {
+                                let _ = connection_drain.wait_for(|&draining| draining).await;
+                            };
+                            tokio::select! {
+                                biased;
+                                () = shutting_down => {
+                                    connection.as_mut().graceful_shutdown();
+                                    let _ = connection.await;
+                                }
+                                _ = &mut connection => {}
+                            }
                         }));
                     }
                 }
@@ -192,6 +203,29 @@ mod tests {
             .await?;
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         response.into_body().collect().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_drain_closes_idle_keep_alive_before_the_drain_deadline() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (drain, stopped) = watch::channel(false);
+        let server = tokio::spawn(serve_tcp(
+            listener,
+            Router::new().route("/", get(|| async { StatusCode::NO_CONTENT })),
+            ServeOptions {
+                lan_only: false,
+                deny_mode: DenyMode::Default,
+            },
+            stopped,
+        ));
+        let mut client = connect(address).await?;
+        request(&mut client, "1970-01-01T00:00:00Z").await?;
+
+        drain.send_replace(true);
+        timeout(Duration::from_secs(2), server).await???;
+        drop(client);
         Ok(())
     }
 

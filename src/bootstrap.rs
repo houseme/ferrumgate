@@ -421,7 +421,9 @@ pub async fn serve(
                 () = &mut request_restart, if !restarting => restarting = true,
                 result = &mut gateway => {
                     result?;
-                    break tokio::time::timeout(Duration::from_secs(3), management).await
+                    // Leave time for management cleanup after the connection
+                    // drain window has elapsed.
+                    break tokio::time::timeout(crate::listen::DRAIN_WINDOW + Duration::from_secs(1), management).await
                         .context("management drain deadline expired")
                         .and_then(std::convert::identity);
                 }

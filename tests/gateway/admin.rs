@@ -1353,7 +1353,11 @@ async fn stop_management(child: &mut Child) -> Result<()> {
             .await?
             .success()
     );
-    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    let status = timeout(DEADLINE, child.wait()).await??;
+    assert!(
+        status.success(),
+        "management exited after SIGINT with {status}"
+    );
     Ok(())
 }
 
