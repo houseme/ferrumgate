@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use leptos::{html, prelude::*};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::SubmitEvent;
 
@@ -14,7 +14,7 @@ mod provider_catalog;
 
 const TASKS_PATH: &str = "api/ddns/tasks";
 const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
-const SAVED_RECORD_LIMIT: usize = 1_000;
+const RECORD_LIMIT: usize = 1_000;
 const DNS_RECORD_TYPES: [&str; 8] = ["A", "AAAA", "CNAME", "TXT", "NS", "MX", "SRV", "CAA"];
 const SAVED_TASK_SEARCH_MAX_CHARS: usize = 64;
 const TASK_NAME_MAX_CHARS: usize = 128;
@@ -250,34 +250,29 @@ struct Record {
 }
 
 #[derive(Default)]
-struct SavedRecordInventory {
+struct RecordInventory {
     snapshot: Option<Vec<Record>>,
     reading: bool,
     error: Option<Error>,
 }
 
-impl SavedRecordInventory {
+impl RecordInventory {
     fn finish(
         &mut self,
         response: Result<Vec<Record>, Error>,
         requested: usize,
-        typ: &str,
-        query: &str,
+        count_matches: impl FnOnce(&[Record]) -> usize,
     ) -> usize {
         self.reading = false;
         let response = response.and_then(|records| {
-            (records.len() <= SAVED_RECORD_LIMIT)
+            (records.len() <= RECORD_LIMIT)
                 .then_some(records)
                 .ok_or(Error::BadResponse)
         });
         match response {
             Ok(records) => {
                 let page = if requested > 1 {
-                    let count = if typ.is_empty() && query.trim().is_empty() {
-                        records.len()
-                    } else {
-                        matching_saved_records(&records, typ, query).count()
-                    };
+                    let count = count_matches(&records);
                     requested.min(count.div_ceil(DEFAULT_PAGE_SIZE).max(1))
                 } else {
                     requested
@@ -309,8 +304,8 @@ struct RecordComparison {
 
 impl RecordComparison {
     fn validate(self) -> Result<Self, Error> {
-        if self.added.len() + self.changed.len() > SAVED_RECORD_LIMIT
-            || self.removed.len() + self.changed.len() > SAVED_RECORD_LIMIT
+        if self.added.len() + self.changed.len() > RECORD_LIMIT
+            || self.removed.len() + self.changed.len() > RECORD_LIMIT
             || (!self.active_task
                 && (!self.removed.is_empty() || !self.changed.is_empty() || self.order_changed))
         {
@@ -411,25 +406,30 @@ fn ddns_notice(error: Error, not_found: &'static str) -> &'static str {
     }
 }
 
-fn load_rows<T: DeserializeOwned + Send + Sync + 'static>(
-    rows: RwSignal<Load<Vec<T>>>,
+fn load_record_inventory(
+    inventory: RwSignal<RecordInventory>,
     busy: RwSignal<bool>,
+    page: RwSignal<usize>,
     path: String,
+    count_matches: impl FnOnce(&[Record]) -> usize + 'static,
 ) {
     if busy.get_untracked() {
         return;
     }
     batch(|| {
         busy.set(true);
-        rows.set(Load::Pending);
+        inventory.update(|state| state.reading = true);
     });
     spawn_local(async move {
-        let result = match api::get(&path).await {
-            Ok(items) => Load::Ready(items),
-            Err(error) => Load::Failed(ddns_notice(error, "当前 DDNS 数据不可用。")),
-        };
+        let response = api::get::<Vec<Record>>(&path).await;
         batch(|| {
-            let _ = rows.try_set(result);
+            if let Some(requested) = page.try_get_untracked()
+                && let Some(current) =
+                    inventory.try_update(|state| state.finish(response, requested, count_matches))
+                && current != requested
+            {
+                let _ = page.try_set(current);
+            }
             let _ = busy.try_set(false);
         });
     });
@@ -438,7 +438,7 @@ fn load_rows<T: DeserializeOwned + Send + Sync + 'static>(
 #[component]
 pub fn DdnsView(administrator: bool) -> impl IntoView {
     let tasks = RwSignal::new(Load::<Vec<Task>>::Pending);
-    let records = RwSignal::new(Load::<Vec<Record>>::Pending);
+    let records = RwSignal::new(RecordInventory::default());
     let busy = RwSignal::new(false);
     let selected = RwSignal::new(None::<SelectedTask>);
     let task_query = RwSignal::new(String::new());
@@ -447,8 +447,59 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
     let task_page = RwSignal::new(1_usize);
     let record_page = RwSignal::new(1_usize);
     let record_type_disabled = Memo::new(move |_| {
-        !records.with(|result| matches!(result, Load::Ready(rows) if !rows.is_empty()))
+        records.with(|state| state.reading || state.snapshot.as_ref().is_none_or(Vec::is_empty))
     });
+    let clear_records = move || {
+        let _ = records.try_set(RecordInventory::default());
+        let _ = record_query.try_set(String::new());
+        let _ = record_type.try_set(String::new());
+        let _ = record_page.try_set(1);
+    };
+    let load_active_records = move |path: String| {
+        if !selected.with_untracked(|task| task.as_ref().is_some_and(|task| task.path == path)) {
+            return;
+        }
+        load_record_inventory(records, busy, record_page, path, move |rows| {
+            record_query.with_untracked(|query| {
+                record_type.with_untracked(|typ| {
+                    if typ.is_empty() && query.trim().is_empty() {
+                        rows.len()
+                    } else {
+                        filter_records(rows, query, typ).len()
+                    }
+                })
+            })
+        });
+    };
+    let refresh_tasks = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        batch(|| {
+            busy.set(true);
+            tasks.set(Load::Pending);
+        });
+        spawn_local(async move {
+            let result = api::get::<Vec<Task>>(TASKS_PATH).await;
+            batch(|| {
+                let result = match result {
+                    Ok(tasks) => Load::Ready(tasks),
+                    Err(error) => {
+                        if matches!(
+                            error,
+                            Error::Http(401 | 403 | 404 | 409) | Error::BadResponse
+                        ) {
+                            clear_records();
+                            let _ = selected.try_set(None);
+                        }
+                        Load::Failed(ddns_notice(error, "当前 DDNS 数据不可用。"))
+                    }
+                };
+                let _ = tasks.try_set(result);
+                let _ = busy.try_set(false);
+            });
+        });
+    };
 
     Effect::new(move |_| {
         let previous = selected.get_untracked();
@@ -478,42 +529,20 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
             }
             if next != previous {
                 if next.is_none() {
-                    records.set(Load::Pending);
-                    record_query.set(String::new());
-                    record_type.set(String::new());
-                    record_page.set(1);
+                    clear_records();
                 }
                 selected.set(next);
             }
         });
     });
-    Effect::new(move |_| {
-        let requested = record_page.get_untracked();
-        let page = records.with(|result| match result {
-            Load::Ready(rows) if requested > 1 => record_query.with_untracked(|query| {
-                record_type.with_untracked(|typ| {
-                    paginate(
-                        &filter_records(rows, query, typ),
-                        requested,
-                        DEFAULT_PAGE_SIZE,
-                    )
-                    .number
-                })
-            }),
-            _ => requested,
-        });
-        if page != requested {
-            record_page.set(page);
-        }
-    });
-    load_rows(tasks, busy, TASKS_PATH.to_owned());
+    refresh_tasks();
 
     view! {
         <section class="overview configuration-view">
             <div class="overview-heading">
                 <h1>"动态域名"</h1>
                 <button class="quiet" type="button" disabled=move || busy.get()
-                    on:click=move |_| load_rows(tasks, busy, TASKS_PATH.to_owned())
+                    on:click=move |_| refresh_tasks()
                 >"刷新任务"</button>
             </div>
             <GlobalSettingsView/>
@@ -554,12 +583,10 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                                                     if !selected.with_untracked(|current| {
                                                         current.as_ref().is_some_and(|current| current.key == item.key)
                                                     }) {
-                                                        record_query.set(String::new());
-                                                        record_type.set(String::new());
-                                                        record_page.set(1);
+                                                        clear_records();
                                                         selected.set(Some(item.clone()));
                                                     }
-                                                    load_rows(records, busy, item.path.clone());
+                                                    load_active_records(item.path.clone());
                                                 });
                                             }
                                         }>{name}</button>
@@ -609,13 +636,13 @@ pub fn DdnsView(administrator: bool) -> impl IntoView {
                         <div class="configuration-toolbar">
                             <p>{item.name.clone()}</p>
                             <button type="button" class="quiet" disabled=move || busy.get()
-                                on:click=move |_| load_rows(records, busy, path.clone())>"刷新记录"</button>
+                                on:click=move |_| load_active_records(path.clone())>"刷新记录"</button>
                             {filter_input("ddns-record-filter", "筛选记录", record_query, record_page)}
                             {record_type_filter("ddns-active-record-type", "当前记录类型", record_type, record_page, record_type_disabled)}
                         </div>
-                        {move || records.with(|result| record_query.with(|query| record_type.with(|typ| {
-                            records_table(result, query, typ, record_page)
-                        })))}
+                        {move || records.with(|state| record_inventory_view(state, RecordSource::Active, |rows| {
+                            record_query.with(|query| record_type.with(|typ| records_table(rows, query, typ, record_page)))
+                        }))}
                     }.into_any()
                 })}
             </section>
@@ -1115,7 +1142,7 @@ fn SavedRecords(
     summary_busy: Memo<bool>,
     pending: RwSignal<bool>,
 ) -> impl IntoView {
-    let inventory = RwSignal::new(SavedRecordInventory::default());
+    let inventory = RwSignal::new(RecordInventory::default());
     let page = RwSignal::new(1_usize);
     let record_type = RwSignal::new(String::new());
     let query = RwSignal::new(String::new());
@@ -1129,24 +1156,16 @@ fn SavedRecords(
             return;
         }
         let Some(path) = path.clone() else { return };
-        let requested = page.get_untracked();
-        let selected_type = record_type.get_untracked();
-        let lookup = query.get_untracked();
-        batch(|| {
-            pending.set(true);
-            inventory.update(|state| state.reading = true);
-        });
-        spawn_local(async move {
-            let response = api::get::<Vec<Record>>(&path).await;
-            batch(|| {
-                if let Some(current) = inventory
-                    .try_update(|state| state.finish(response, requested, &selected_type, &lookup))
-                    && current != requested
-                {
-                    let _ = page.try_set(current);
-                }
-                let _ = pending.try_set(false);
-            });
+        load_record_inventory(inventory, pending, page, path, move |records| {
+            record_type.with_untracked(|typ| {
+                query.with_untracked(|query| {
+                    if typ.is_empty() && query.trim().is_empty() {
+                        records.len()
+                    } else {
+                        matching_saved_records(records, typ, query).count()
+                    }
+                })
+            })
         });
     };
 
@@ -1176,41 +1195,10 @@ fn SavedRecords(
                     }/>
                 {record_type_filter("ddns-saved-record-type", "已保存记录类型", record_type, page, filter_disabled)}
             </div>
-            {move || inventory.with(|state| {
-                if state.reading {
-                    return status("正在读取已保存的 DNS 记录…");
-                }
-                let snapshot = state.snapshot.as_deref();
-                let notice = state.error.as_ref().map(|error| view! {
-                    <p class="configuration-message" role="status">
-                        {saved_record_read_notice(error)}
-                        {snapshot.is_some_and(|records| !records.is_empty()).then_some(" 当前显示上次成功读取的清单。")}
-                    </p>
-                });
-                let content = snapshot.map(|records| {
-                    if records.is_empty() {
-                        return status(if state.error.is_some() {
-                            "上次读取时此任务尚无已保存的 DNS 记录。"
-                        } else {
-                            "此任务尚无已保存的 DNS 记录。"
-                        });
-                    }
-                    record_type.with(|selected| query.with(|query| saved_records_table(records, selected, query, page)))
-                });
-                view! {{notice}{content}}.into_any()
-            })}
+            {move || inventory.with(|state| record_inventory_view(state, RecordSource::Saved, |records| {
+                record_type.with(|selected| query.with(|query| saved_records_table(records, selected, query, page)))
+            }))}
         </section>
-    }
-}
-
-fn saved_record_read_notice(error: &Error) -> &'static str {
-    match error {
-        Error::Http(401) => "会话已失效。请刷新页面后重新登录。",
-        Error::Http(403) => "当前会话无权读取已保存的 DNS 记录。",
-        Error::Http(404) => "找不到已保存任务，或此实例未提供记录检视接口。",
-        Error::Http(409) => "已保存记录超限，或任务及记录配置无效。",
-        Error::Http(503) => "已保存配置读取繁忙，请稍后重试。",
-        error => error.notice(),
     }
 }
 
@@ -1496,18 +1484,7 @@ fn filter_records<'a>(rows: &'a [Record], query: &str, typ: &str) -> Vec<&'a Rec
     filtered
 }
 
-fn records_table(
-    result: &Load<Vec<Record>>,
-    query: &str,
-    typ: &str,
-    requested: RwSignal<usize>,
-) -> AnyView {
-    let rows = match result {
-        Load::Pending => return status("正在读取 DNS 记录…"),
-        Load::Failed(reason) => return status(reason),
-        Load::Ready(rows) if rows.is_empty() => return status("当前任务暂无 DNS 记录。"),
-        Load::Ready(rows) => rows,
-    };
+fn records_table(rows: &[Record], query: &str, typ: &str, requested: RwSignal<usize>) -> AnyView {
     let filtered = filter_records(rows, query, typ);
     let page = paginate(&filtered, requested.get(), DEFAULT_PAGE_SIZE);
     if page.rows.is_empty() {
@@ -1517,6 +1494,58 @@ fn records_table(
         {record_grid(page.rows.iter().copied(), "当前 DNS 记录")}
         {page_controls("记录分页", page.number, page.count, None, move |number| requested.set(number))}
     }.into_any()
+}
+
+#[derive(Clone, Copy)]
+enum RecordSource {
+    Active,
+    Saved,
+}
+
+fn record_inventory_view(
+    state: &RecordInventory,
+    source: RecordSource,
+    table: impl FnOnce(&[Record]) -> AnyView,
+) -> AnyView {
+    if state.reading {
+        return status(match source {
+            RecordSource::Active => "正在读取 DNS 记录…",
+            RecordSource::Saved => "正在读取已保存的 DNS 记录…",
+        });
+    }
+    let snapshot = state.snapshot.as_deref();
+    let notice = state.error.as_ref().map(|error| view! {
+        <p class="configuration-message" role="status">
+            {record_read_notice(error, source)}
+            {snapshot.is_some_and(|rows| !rows.is_empty()).then_some(" 当前显示上次成功读取的清单。")}
+        </p>
+    });
+    let content = snapshot.map(|rows| {
+        if rows.is_empty() {
+            return status(match (source, state.error.is_some()) {
+                (RecordSource::Active, false) => "当前任务暂无 DNS 记录。",
+                (RecordSource::Active, true) => "上次读取时此任务尚无活动 DNS 记录。",
+                (RecordSource::Saved, false) => "此任务尚无已保存的 DNS 记录。",
+                (RecordSource::Saved, true) => "上次读取时此任务尚无已保存的 DNS 记录。",
+            });
+        }
+        table(rows)
+    });
+    view! {{notice}{content}}.into_any()
+}
+
+fn record_read_notice(error: &Error, source: RecordSource) -> &'static str {
+    match (error, source) {
+        (Error::Http(401), _) => "会话已失效。请刷新页面后重新登录。",
+        (Error::Http(403), RecordSource::Saved) => "当前会话无权读取已保存的 DNS 记录。",
+        (Error::Http(403), RecordSource::Active) => "当前会话无权读取活动 DNS 记录。",
+        (Error::Http(404), RecordSource::Saved) => "找不到已保存任务，或此实例未提供记录检视接口。",
+        (Error::Http(404), RecordSource::Active) => "找不到活动任务，或此实例未提供记录检视接口。",
+        (Error::Http(409), RecordSource::Saved) => "已保存记录超限，或任务及记录配置无效。",
+        (Error::Http(409), RecordSource::Active) => "活动记录超限，或任务及记录配置无效。",
+        (Error::Http(503), RecordSource::Saved) => "已保存配置读取繁忙，请稍后重试。",
+        (error, _) => error.notice(),
+    }
 }
 
 fn record_grid<'a>(rows: impl Iterator<Item = &'a Record>, label: &'static str) -> AnyView {
@@ -1693,8 +1722,8 @@ fn page_controls(
 #[cfg(test)]
 mod tests {
     use super::{
-        Error, GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate, Record,
-        RecordComparison, SAVED_RECORD_LIMIT, SavedRecordInventory, SavedTasksPage, SelectedTask,
+        Error, GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate,
+        RECORD_LIMIT, Record, RecordComparison, RecordInventory, SavedTasksPage, SelectedTask,
         Task, TaskComparison, filter_records, matching_saved_records, records_path,
         saved_records_comparison_path, saved_records_path, saved_task_comparison_path,
         saved_task_path, task_metadata_path, utc_runtime_time,
@@ -1702,7 +1731,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn saved_record_refresh_retains_only_transient_snapshots() {
+    fn record_refresh_retains_only_transient_snapshots() {
         let record = |key: &str, typ: &str| Record {
             key: key.into(),
             typ: typ.into(),
@@ -1712,10 +1741,12 @@ mod tests {
             ttl: 60,
             group: String::new(),
         };
-        let mut inventory = SavedRecordInventory::default();
-        assert_eq!(inventory.finish(Err(Error::Connection), 1, "", ""), 1);
+        let all = |records: &[Record]| records.len();
+        let current_matches = |records: &[Record]| filter_records(records, "before", "A").len();
+        let mut inventory = RecordInventory::default();
+        assert_eq!(inventory.finish(Err(Error::Connection), 1, all), 1);
         assert!(inventory.snapshot.is_none());
-        inventory.finish(Ok(vec![record("before", "A")]), 1, "A", "before");
+        inventory.finish(Ok(vec![record("before", "A")]), 1, current_matches);
         for error in [
             Error::Connection,
             Error::Http(429),
@@ -1724,14 +1755,14 @@ mod tests {
             Error::Http(504),
         ] {
             inventory.reading = true;
-            assert_eq!(inventory.finish(Err(error), 2, "A", "before"), 2);
+            assert_eq!(inventory.finish(Err(error), 2, current_matches), 2);
             assert!(!inventory.reading);
             assert!(inventory.error.is_some());
             assert_eq!(inventory.snapshot.as_ref().unwrap()[0].key, "before");
         }
 
         assert_eq!(
-            inventory.finish(Ok(vec![record("after", "AAAA")]), 2, "A", "before"),
+            inventory.finish(Ok(vec![record("after", "AAAA")]), 2, current_matches),
             1
         );
         assert!(inventory.error.is_none());
@@ -1745,17 +1776,17 @@ mod tests {
             Error::Http(500),
             Error::BadResponse,
         ] {
-            inventory.finish(Ok(vec![record("before", "A")]), 1, "", "");
-            inventory.finish(Err(error), 1, "", "");
+            inventory.finish(Ok(vec![record("before", "A")]), 1, all);
+            inventory.finish(Err(error), 1, all);
             assert!(inventory.snapshot.is_none());
             assert!(inventory.error.is_some());
         }
 
-        inventory.finish(Ok(vec![]), 1, "", "");
+        inventory.finish(Ok(vec![]), 1, all);
         let oversized = std::iter::repeat_with(|| record("oversized", "A"))
-            .take(SAVED_RECORD_LIMIT + 1)
+            .take(RECORD_LIMIT + 1)
             .collect();
-        inventory.finish(Ok(oversized), 1, "", "");
+        inventory.finish(Ok(oversized), 1, all);
         assert!(inventory.snapshot.is_none());
         assert!(matches!(inventory.error, Some(Error::BadResponse)));
     }
