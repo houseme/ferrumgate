@@ -39,7 +39,7 @@ TLS 监听器通过 ALPN 提供 HTTP/2 和 HTTP/1.1。明文 HTTP/2 后端的路
 
 为 `fgate serve --config <TOML>` 加上 `--log-dir <绝对路径>` 可启用运行日志落盘，保存当前和上一份日志，并在重启后恢复近期记录。[运行日志验证](docs/EXECUTION.md#wp-09-运行日志基础链路)
 
-运行中的 `GET /api/openapi.json` 提供该实例已注册的管理路由。`fgate api-docs <目录>` 可离线导出核心目录、系统、账户、令牌和日志接口。[管理 API 导出](docs/EXECUTION.md#wp-11-离线管理-api-目录)
+运行中的 `GET /api/openapi.json` 提供该实例已注册的管理路由。`fgate api-docs <目录>` 默认离线导出核心管理接口。可重复传入 `--module ddns`、`--module docker` 或 `--module storage` 导出已编译的可选路由，Docker 选择仅支持 Unix。[可选模块导出](docs/EXECUTION.md#wp-11-可选模块离线-api-目录)
 
 在根目录运行 `cargo test --workspace --locked`，可执行 Rust 单元测试和真实回环端到端测试。
 
