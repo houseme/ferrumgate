@@ -2,6 +2,8 @@
 mod perf_alerts_view;
 #[path = "perf_history.rs"]
 mod perf_history;
+#[path = "perf_rules_view.rs"]
+mod perf_rules_view;
 #[path = "proc_view.rs"]
 mod proc_view;
 
@@ -130,6 +132,7 @@ pub fn PerfView() -> impl IntoView {
             </div>
             <proc_view::ProcView/>
             <perf_alerts_view::PerfAlertsView/>
+            <perf_rules_view::PerfRulesView/>
         </section>
     }
 }

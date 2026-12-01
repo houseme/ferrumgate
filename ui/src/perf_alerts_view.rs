@@ -40,7 +40,7 @@ impl State {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Level {
+pub(super) enum Level {
     Warn,
     Error,
     #[serde(other)]
@@ -48,7 +48,7 @@ enum Level {
 }
 
 impl Level {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::Warn => "警告",
             Self::Error => "错误",
@@ -59,7 +59,7 @@ impl Level {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Metric {
+pub(super) enum Metric {
     HostCpu,
     HostMem,
     HostDisk,
@@ -75,7 +75,7 @@ enum Metric {
 }
 
 impl Metric {
-    fn labels(self) -> (&'static str, &'static str) {
+    pub(super) fn labels(self) -> (&'static str, &'static str) {
         match self {
             Self::HostCpu => ("主机 CPU", "%"),
             Self::HostMem => ("主机内存", "%"),
