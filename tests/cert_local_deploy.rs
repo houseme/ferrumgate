@@ -117,3 +117,106 @@ async fn directory_local_certificate_deploy_preflight_checks_without_publishing(
     assert_eq!(destination.path().read_dir()?.count(), 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn migration_preserves_local_targets_as_disabled_drafts() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let source_file = source.path().join("legacy.toml");
+    let local_dir = source.path().join("installed");
+    std::fs::create_dir(&local_dir)?;
+    let marker = local_dir.join("deployed");
+    std::fs::write(&marker, b"legacy deployment")?;
+    let legacy = r#"
+schema_version = 1
+[server]
+listen = "127.0.0.1:18443"
+tls = true
+[acme]
+domains = ["migration.example.test"]
+email = "operator@example.test"
+accept_terms = true
+state_dir = "state"
+challenge_listen = "127.0.0.1:18080"
+[[acme.deploy]]
+directory = "installed"
+fullchain_name = "chain.crt"
+key_name = "identity.key"
+[[acme.deploy]]
+directory = "pending"
+"#;
+    std::fs::write(&source_file, legacy)?;
+    let migrate = async |report: &std::path::Path| -> Result<std::process::Output> {
+        Ok(timeout(
+            Duration::from_secs(10),
+            Command::new(env!("CARGO_BIN_EXE_fgate"))
+                .args(["migrate", "--config"])
+                .arg(&source_file)
+                .arg("--dir")
+                .arg(target.path())
+                .arg("--report")
+                .arg(report)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??)
+    };
+
+    let rejected = migrate(&marker).await?;
+    assert!(!rejected.status.success());
+    assert_eq!(std::fs::read(&marker)?, b"legacy deployment");
+    assert_eq!(target.path().read_dir()?.count(), 0);
+
+    let report = source.path().join("report.json");
+    let migration = migrate(&report).await?;
+    assert!(
+        migration.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migration.stderr)
+    );
+    let config: Value = serde_json::from_slice(&std::fs::read(target.path().join("ssl.json"))?)?;
+    assert_eq!(
+        config["certs"][0]["deploys"],
+        json!([
+            {"key": "legacy-local-1", "type": "local", "enable": false, "dir": local_dir,
+             "certName": "chain.crt", "keyName": "identity.key"},
+            {"key": "legacy-local-2", "type": "local", "enable": false, "dir": source.path().join("pending"),
+             "certName": "fullchain.pem", "keyName": "privkey.pem"}
+        ])
+    );
+    let report: Value = serde_json::from_slice(&std::fs::read(&report)?)?;
+    assert!(
+        report["mapped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["from"] == "acme.deploy")
+    );
+    assert!(
+        !report["dropped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["field"] == "acme.deploy")
+    );
+    assert_eq!(std::fs::read_to_string(&source_file)?, legacy);
+    assert_eq!(std::fs::read(&marker)?, b"legacy deployment");
+    assert_eq!(local_dir.read_dir()?.count(), 1);
+    assert!(!source.path().join("pending").exists());
+
+    let check = timeout(
+        Duration::from_secs(10),
+        Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["check", "--dir"])
+            .arg(target.path())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    Ok(())
+}

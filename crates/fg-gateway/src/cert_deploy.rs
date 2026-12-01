@@ -23,7 +23,40 @@ fn default_key() -> String {
 }
 
 impl DeployTarget {
+    pub(crate) fn migration_draft(
+        &self,
+        config_dir: &Path,
+        key: String,
+    ) -> Result<crate::certs::model::Deploy> {
+        use crate::certs::model::{Deploy, DeployKind};
+
+        self.validate_layout()?;
+        let directory = std::path::absolute(config_dir.join(&self.directory))?;
+        let dir = directory
+            .to_str()
+            .context("ACME deployment directory must be UTF-8")?
+            .to_owned();
+        Ok(Deploy {
+            key,
+            enable: false,
+            kind: Some(DeployKind::Local),
+            dir,
+            cert_name: self.fullchain_name.clone(),
+            key_name: self.key_name.clone(),
+        })
+    }
+
     pub async fn compile(mut self, config_dir: &Path, state_dir: &Path) -> Result<Self> {
+        self.validate_layout()?;
+        self.directory = checked_directory(&config_dir.join(&self.directory)).await?;
+        ensure!(
+            !self.directory.starts_with(state_dir) && !state_dir.starts_with(&self.directory),
+            "ACME deployment and state directories must be separate"
+        );
+        Ok(self)
+    }
+
+    fn validate_layout(&self) -> Result<()> {
         ensure!(
             valid_file_pair(&self.fullchain_name, &self.key_name),
             "ACME deployment requires distinct simple certificate and key filenames"
@@ -32,12 +65,7 @@ impl DeployTarget {
             !self.directory.as_os_str().is_empty(),
             "ACME deployment directory is required"
         );
-        self.directory = checked_directory(&config_dir.join(&self.directory)).await?;
-        ensure!(
-            !self.directory.starts_with(state_dir) && !state_dir.starts_with(&self.directory),
-            "ACME deployment and state directories must be separate"
-        );
-        Ok(self)
+        Ok(())
     }
 }
 

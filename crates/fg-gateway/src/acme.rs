@@ -52,6 +52,7 @@ use crate::{
 const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 const STAGING_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 const ACCOUNT_FILE: &str = "account.json";
+const MAX_DEPLOY_TARGETS: usize = 16;
 const IDENTITY_FILE: &str = "identity.pem";
 const PROFILE_MARKER: &str = "# ferrumgate-acme-profile=";
 
@@ -87,6 +88,26 @@ pub struct MigratedIdentity {
 }
 
 impl RawAcme {
+    /// Preserve the local destination layout as disabled directory targets.
+    pub fn migration_deploy_targets(
+        &self,
+        config_dir: &Path,
+    ) -> Result<Vec<crate::certs::model::Deploy>> {
+        ensure!(
+            self.deploy.len() <= MAX_DEPLOY_TARGETS,
+            "ACME supports up to {MAX_DEPLOY_TARGETS} deployment targets"
+        );
+        self.deploy
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                target
+                    .migration_draft(config_dir, format!("legacy-local-{}", index + 1))
+                    .with_context(|| format!("acme.deploy[{index}]"))
+            })
+            .collect()
+    }
+
     /// Reads just the installed certificate identity from the legacy state.
     /// Migration does not load the ACME account, pending DNS state or credentials.
     pub fn migration_state(&self, config_dir: &Path) -> Result<Option<MigrationState>> {
@@ -445,8 +466,8 @@ impl AcmeConfig {
         };
         crate::dns01::validate_journal(dns01.as_ref(), &state_dir).await?;
         ensure!(
-            raw.deploy.len() <= 16,
-            "ACME supports up to 16 deployment targets"
+            raw.deploy.len() <= MAX_DEPLOY_TARGETS,
+            "ACME supports up to {MAX_DEPLOY_TARGETS} deployment targets"
         );
         let mut deploy = Vec::<DeployTarget>::with_capacity(raw.deploy.len());
         for target in raw.deploy {

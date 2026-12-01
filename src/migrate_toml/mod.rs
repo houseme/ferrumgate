@@ -150,7 +150,7 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
     ensure_no_duplicate_domains(&converted)?;
     let source = std::fs::canonicalize(&options.config).context("解析旧配置路径失败")?;
     let mut protected = vec![source];
-    let legacy_acme_state = certs::carry_issued_identity(
+    let legacy_acme_dirs = certs::carry_legacy_acme_state(
         &raw,
         &mut converted,
         options.config.parent().context("旧配置必须是文件")?,
@@ -193,10 +193,10 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
                 "静态站点根目录包含旧配置或 TLS 源文件"
             );
             anyhow::ensure!(
-                legacy_acme_state
-                    .as_ref()
-                    .is_none_or(|state| { !state.starts_with(&root) && !root.starts_with(state) }),
-                "静态站点根目录与旧 ACME 状态目录重叠"
+                !legacy_acme_dirs
+                    .iter()
+                    .any(|directory| fg_core::fsperm::overlap(directory, &root)),
+                "静态站点根目录与旧 ACME 状态或部署目录重叠"
             );
         }
     }
@@ -240,10 +240,10 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
     let outcome = (|| -> anyhow::Result<()> {
         let target_dir = dir.canonicalize()?;
         anyhow::ensure!(
-            legacy_acme_state
-                .as_ref()
-                .is_none_or(|state| !target_dir.starts_with(state)),
-            "目标目录与旧 ACME 状态目录重叠"
+            !legacy_acme_dirs
+                .iter()
+                .any(|directory| target_dir.starts_with(directory)),
+            "目标目录与旧 ACME 状态或部署目录重叠"
         );
         let report = options
             .report
@@ -257,9 +257,9 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
                 let target = parent.canonicalize()?.join(filename);
                 anyhow::ensure!(
                     !protected.contains(&target)
-                        && legacy_acme_state
-                            .as_ref()
-                            .is_none_or(|state| !target.starts_with(state))
+                        && !legacy_acme_dirs
+                            .iter()
+                            .any(|directory| target.starts_with(directory))
                         && !documents
                             .iter()
                             .any(|(name, _)| target == target_dir.join(name)),
