@@ -10,6 +10,7 @@ use crate::{
 
 const MAX_TOKENS: usize = 100;
 const MAX_SCOPES: usize = 128;
+const MAX_SCOPE_DOMAINS: usize = 64;
 const PAGE_SIZE: usize = 20;
 
 #[derive(Deserialize)]
@@ -22,6 +23,67 @@ struct TokenRow {
     disabled: bool,
     expired: bool,
     expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeDomain {
+    id: String,
+    title: String,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    write_only: bool,
+    #[serde(default)]
+    can_exec: bool,
+    #[serde(default)]
+    can_files: bool,
+}
+
+impl ScopeDomain {
+    fn grants(&self) -> String {
+        if self.read_only {
+            format!("{}:read", self.id)
+        } else if self.write_only {
+            format!("{}:write", self.id)
+        } else {
+            format!("{}:read、{}:write", self.id, self.id)
+        }
+    }
+
+    fn capabilities(&self) -> &'static str {
+        match (self.can_exec, self.can_files) {
+            (true, true) => "涉及命令执行、文件操作",
+            (true, false) => "涉及命令执行",
+            (false, true) => "涉及文件操作",
+            (false, false) => "—",
+        }
+    }
+}
+
+fn bounded_domains(domains: Vec<ScopeDomain>) -> Vec<ScopeRow> {
+    domains
+        .into_iter()
+        .filter(|domain| valid_scope_domain(&domain.id) && !(domain.read_only && domain.write_only))
+        .take(MAX_SCOPE_DOMAINS)
+        .map(|mut domain| {
+            let title = &domain.title;
+            if title.chars().take(81).count() > 80
+                || title.chars().any(char::is_control)
+                || contains_token_material(title)
+            {
+                domain.title.clear();
+            }
+            let grants = domain.grants();
+            let capabilities = domain.capabilities();
+            ScopeRow {
+                id: domain.id,
+                title: domain.title,
+                grants,
+                capabilities,
+            }
+        })
+        .collect()
 }
 
 fn contains_token_material(value: &str) -> bool {
@@ -59,17 +121,17 @@ fn decode_scopes<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Err
 fn valid_scope(scope: &str) -> bool {
     scope == "*"
         || scope.split_once(':').is_some_and(|(domain, access)| {
-            matches!(access, "read" | "write")
-                && (domain == "*"
-                    || (!domain.is_empty()
-                        && domain.len() <= 64
-                        && domain.bytes().all(|byte| {
-                            byte.is_ascii_lowercase()
-                                || byte.is_ascii_digit()
-                                || matches!(byte, b'-' | b'_')
-                        })
-                        && !contains_token_material(domain)))
+            matches!(access, "read" | "write") && (domain == "*" || valid_scope_domain(domain))
         })
+}
+
+fn valid_scope_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 64
+        && domain.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+        && !contains_token_material(domain)
 }
 
 fn valid_expiry(value: &str) -> bool {
@@ -128,8 +190,123 @@ pub fn TokensView() -> impl IntoView {
                     })
                 }}
             </section>
+            <ScopeCatalog/>
         </section>
     }
+}
+
+#[component]
+fn ScopeCatalog() -> impl IntoView {
+    let domains = Action::new_local(|_: &()| async {
+        api::get::<Vec<ScopeDomain>>("api/tokens/scopes")
+            .await
+            .map(bounded_domains)
+    });
+    let query = RwSignal::new(String::new());
+    let requested = RwSignal::new(false);
+    let show_filter = move || {
+        !domains.pending().get()
+            && domains
+                .value()
+                .with(|result| matches!(result, Some(Ok(domains)) if !domains.is_empty()))
+    };
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="token-scopes-heading"
+            aria-busy=move || domains.pending().get().to_string()>
+            <div class="overview-heading">
+                <h2 id="token-scopes-heading">"权限目录"</h2>
+                <button type="button" class="quiet" disabled=move || domains.pending().get()
+                    on:click=move |_| {
+                        if !domains.pending().get_untracked() {
+                            requested.set(true);
+                            domains.dispatch(());
+                        }
+                    }>{move || if requested.get() { "刷新权限目录" } else { "查看权限目录" }}</button>
+            </div>
+            {move || show_filter().then(|| view! {
+                <div class="list-toolbar">
+                    <label for="token-scopes-filter">"筛选权限域"</label>
+                    <input type="search" id="token-scopes-filter" maxlength="128"
+                        prop:value=move || query.get()
+                        on:input=move |event| {
+                            query.set(event_target_value(&event).chars().take(128).collect());
+                        }/>
+                </div>
+            })}
+            {move || {
+                if domains.pending().get() {
+                    return view! {
+                        <p class="list-empty" role="status">"正在读取令牌权限目录…"</p>
+                    }.into_any();
+                }
+                domains.value().with(|result| match result.as_ref() {
+                    None => ().into_any(),
+                    Some(Err(error)) => view! {
+                        <p class="list-empty" role="status">{read_notice(error)}</p>
+                    }.into_any(),
+                    Some(Ok(domains)) if domains.is_empty() => view! {
+                        <p class="list-empty" role="status">"暂无可用的权限域。"</p>
+                    }.into_any(),
+                    Some(Ok(domains)) => scope_table(domains, &query.get()),
+                })
+            }}
+        </section>
+    }
+}
+
+struct ScopeRow {
+    id: String,
+    title: String,
+    grants: String,
+    capabilities: &'static str,
+}
+
+fn scope_table(domains: &[ScopeRow], query: &str) -> AnyView {
+    let matching = list::filter_sorted(
+        domains,
+        query,
+        |domain| {
+            [
+                domain.id.as_str(),
+                domain.title.as_str(),
+                domain.grants.as_str(),
+            ]
+        },
+        |_, _| Ordering::Equal,
+    );
+    if matching.is_empty() {
+        return view! { <p class="list-empty" role="status">"没有匹配的权限域。"</p> }.into_any();
+    }
+    let rows = matching
+        .into_iter()
+        .map(|domain| {
+            let (id, title, grants) = (
+                domain.id.clone(),
+                domain.title.clone(),
+                domain.grants.clone(),
+            );
+            let capabilities = domain.capabilities;
+            view! {
+                <tr>
+                    <th scope="row"><code>{id}</code>" "{title}</th>
+                    <td><code>{grants}</code></td>
+                    <td>{capabilities}</td>
+                </tr>
+            }
+        })
+        .collect_view();
+    view! {
+        <div class="table-scroll">
+            <table aria-label="API 令牌权限目录">
+                <thead><tr>
+                    <th scope="col">"权限域"</th><th scope="col">"可用权限"</th><th scope="col">"能力"</th>
+                </tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
 }
 
 fn token_table(rows: &[TokenRow], query: &str, page: RwSignal<usize>) -> impl IntoView + use<> {
@@ -227,6 +404,26 @@ fn read_notice(error: &Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scope_catalog_projects_only_valid_domains_and_allowed_grants() {
+        let domains: Vec<ScopeDomain> = serde_json::from_value(serde_json::json!([
+            {"id":"status","title":"System status","builtin":true,"readOnly":true},
+            {"id":"import","title":"Lucky configuration import","builtin":true,"writeOnly":true},
+            {"id":"fileusers","title":"Shared file-service users","builtin":true,"canFiles":true},
+            {"id":"cron","title":"Cron","builtin":false,"canExec":true},
+            {"id":"../private","title":"unsafe"},
+            {"id":"invalid","title":"invalid","readOnly":true,"writeOnly":true}
+        ]))
+        .unwrap();
+        let bounded = bounded_domains(domains);
+        assert_eq!(bounded.len(), 4);
+        assert_eq!(bounded[0].grants, "status:read");
+        assert_eq!(bounded[1].grants, "import:write");
+        assert_eq!(bounded[2].grants, "fileusers:read、fileusers:write");
+        assert_eq!(bounded[2].capabilities, "涉及文件操作");
+        assert_eq!(bounded[3].capabilities, "涉及命令执行");
+    }
 
     #[test]
     fn token_projection_keeps_safe_labels_and_status() {
