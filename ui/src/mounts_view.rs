@@ -166,32 +166,40 @@ struct MountRootListEntry {
 
 impl MountRootListEntry {
     fn display_name(&self) -> &str {
-        self.safe_name().unwrap_or("名称不可显示")
-    }
-
-    fn safe_name(&self) -> Option<&str> {
-        if self.name.trim().is_empty()
-            || matches!(self.name.as_str(), "." | "..")
-            || self.name.chars().any(|character| {
-                character.is_control()
-                    || matches!(character, '/' | '\\' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            })
-        {
-            None
+        if safe_entry_name(&self.name) {
+            &self.name
         } else {
-            Some(&self.name)
+            "名称不可显示"
         }
     }
 
-    fn read_target(&self) -> Option<&str> {
-        let name = self.safe_name()?;
-        // Check what the URL normalizer and lossy directory listing could otherwise reinterpret.
-        (self.path == name
-            && name.len() <= MAX_ENTRY_PATH_BYTES
-            && !name.contains(['%', '\u{fffd}'])
-            && !matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()))
-        .then_some(name)
+    fn read_target(&self, parent: Option<&str>) -> Option<&str> {
+        if self.path.len() > MAX_ENTRY_PATH_BYTES || !valid_entry_segment(&self.name) {
+            return None;
+        }
+        let leaf = match parent {
+            Some(parent) if valid_entry_segment(parent) => {
+                self.path.strip_prefix(parent)?.strip_prefix('/')?
+            }
+            Some(_) => return None,
+            None => &self.path,
+        };
+        (leaf == self.name).then_some(&self.path)
     }
+}
+
+fn safe_entry_name(name: &str) -> bool {
+    !name.trim().is_empty() && !matches!(name, "." | "..") && !name.chars().any(|character| {
+        character.is_control()
+            || matches!(character, '/' | '\\' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
+}
+
+fn valid_entry_segment(name: &str) -> bool {
+    // Check what the URL normalizer and lossy directory listing could otherwise reinterpret.
+    safe_entry_name(name)
+        && !name.contains(['%', '\u{fffd}'])
+        && !matches!(name.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
 }
 
 #[derive(Deserialize)]
@@ -209,8 +217,8 @@ struct EntryStat {
 }
 
 impl EntryStatResponse {
-    fn for_target(self, target: &str, is_dir: bool) -> Result<EntryResult, Error> {
-        if self.entry.name != target || self.entry.path != target || self.entry.is_dir != is_dir {
+    fn for_target(self, name: &str, target: &str, is_dir: bool) -> Result<EntryResult, Error> {
+        if self.entry.name != name || self.entry.path != target || self.entry.is_dir != is_dir {
             return Err(Error::BadResponse);
         }
         Ok(if is_dir {
@@ -231,6 +239,7 @@ struct EntryRead {
     key: String,
     index: usize,
     name: String,
+    in_child: bool,
     operation: RootOperation,
     outcome: Option<Result<EntryResult, Error>>,
 }
@@ -262,23 +271,28 @@ impl RootOperation {
         }
     }
 
-    fn entry_target(self, entry: &MountRootListEntry) -> Option<&str> {
-        if matches!(self, Self::List) && !entry.is_dir {
+    fn entry_target<'a>(
+        self,
+        entry: &'a MountRootListEntry,
+        parent: Option<&str>,
+    ) -> Option<&'a str> {
+        if matches!(self, Self::List) && (parent.is_some() || !entry.is_dir) {
             return None;
         }
-        entry.read_target()
+        entry.read_target(parent)
     }
 
     async fn load_entry(
         self,
         path: &str,
+        name: &str,
         target: &str,
         is_dir: bool,
     ) -> Result<EntryResult, Error> {
         match self {
             Self::Stat => api::get::<EntryStatResponse>(path)
                 .await
-                .and_then(|response| response.for_target(target, is_dir)),
+                .and_then(|response| response.for_target(name, target, is_dir)),
             Self::List => api::get::<MountRootList>(path)
                 .await
                 .and_then(|response| response.for_directory(target))
@@ -305,7 +319,16 @@ struct RootPanel {
     page: RwSignal<usize>,
     entry: RwSignal<Option<EntryRead>>,
     child: RwSignal<Option<EntryRead>>,
+    child_entry: RwSignal<Option<EntryRead>>,
     child_page: RwSignal<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryView<'a> {
+    key: &'a str,
+    parent: Option<&'a str>,
+    root: RootPanel,
+    pending: Memo<bool>,
 }
 
 fn saved_pending(selection: &Option<Selection>) -> bool {
@@ -419,6 +442,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
         page: RwSignal::new(1_usize),
         entry: RwSignal::new(None::<EntryRead>),
         child: RwSignal::new(None::<EntryRead>),
+        child_entry: RwSignal::new(None::<EntryRead>),
         child_page: RwSignal::new(1_usize),
     });
     let pending = Memo::new(move |_| {
@@ -434,6 +458,9 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                         .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
                     || root
                         .child
+                        .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
+                    || root
+                        .child_entry
                         .with(|read| read.as_ref().is_some_and(|item| item.outcome.is_none()))
             })
     });
@@ -457,6 +484,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                                 root.read.set(None);
                                 root.entry.set(None);
                                 root.child.set(None);
+                                root.child_entry.set(None);
                             }
                             mounts.dispatch(());
                         }
@@ -715,6 +743,7 @@ fn root_read_button(
                 root.page.set(1);
                 root.entry.set(None);
                 root.child.set(None);
+                root.child_entry.set(None);
                 root.read.set(Some(RootRead { key: key.clone(), name: name.clone(), operation, outcome: None }));
                 let path = path.clone();
                 spawn_local(async move {
@@ -765,9 +794,15 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
             </dl>
         }
         .into_any(),
-        Some(Ok(RootResult::Entries(entries))) => {
-            directory_list_view(entries, root.page, Some((&read.key, root, pending)))
-        }
+        Some(Ok(RootResult::Entries(entries))) => directory_list_view(
+            entries,
+            DirectoryView {
+                key: &read.key,
+                parent: None,
+                root,
+                pending,
+            },
+        ),
     };
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="mount-root-check-heading"
@@ -776,19 +811,26 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
             {details}
             {move || root.entry.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
             {move || root.child.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
+            {move || root.child_entry.with(|entry| entry.as_ref().map(|read| entry_read_view(read, root, pending)))}
         </section>
     }
 }
 
-fn directory_list_view(
-    entries: &[MountRootListEntry],
-    page: RwSignal<usize>,
-    actions: Option<(&str, RootPanel, Memo<bool>)>,
-) -> AnyView {
-    let (label, pagination_label, empty) = if actions.is_some() {
-        ("根目录条目", "根目录清单分页", "根目录没有可显示的条目。")
+fn directory_list_view(entries: &[MountRootListEntry], source: DirectoryView<'_>) -> AnyView {
+    let (label, pagination_label, empty, page) = if source.parent.is_none() {
+        (
+            "根目录条目",
+            "根目录清单分页",
+            "根目录没有可显示的条目。",
+            source.root.page,
+        )
     } else {
-        ("子目录条目", "子目录清单分页", "子目录没有可显示的条目。")
+        (
+            "子目录条目",
+            "子目录清单分页",
+            "子目录没有可显示的条目。",
+            source.root.child_page,
+        )
     };
     if entries.is_empty() {
         return view! { <p class="list-empty" role="status">{empty}</p> }.into_any();
@@ -802,26 +844,11 @@ fn directory_list_view(
         .map(|(index, entry)| {
             let name = entry.display_name().to_owned();
             let entry_type = if entry.is_dir { "目录" } else { "非目录" };
-            let operations = actions.map(|(key, root, pending)| {
-                let metadata = entry_read_button(
-                    key,
-                    offset + index,
-                    entry,
-                    RootOperation::Stat,
-                    root,
-                    pending,
-                );
-                let directory = entry_read_button(
-                    key,
-                    offset + index,
-                    entry,
-                    RootOperation::List,
-                    root,
-                    pending,
-                );
-                view! { <td>{metadata}{directory}</td> }
-            });
-            view! { <tr><th scope="row">{name}</th><td>{entry_type}</td>{operations}</tr> }
+            let metadata = entry_read_button(source, offset + index, entry, RootOperation::Stat);
+            let directory = entry_read_button(source, offset + index, entry, RootOperation::List);
+            view! {
+                <tr><th scope="row">{name}</th><td>{entry_type}</td><td>{metadata}{directory}</td></tr>
+            }
         })
         .collect_view();
     view! {
@@ -829,7 +856,7 @@ fn directory_list_view(
             <table aria-label=label>
                 <thead><tr>
                     <th scope="col">"名称"</th><th scope="col">"类型"</th>
-                    {actions.is_some().then(|| view! { <th scope="col">"条目操作"</th> })}
+                    <th scope="col">"条目操作"</th>
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -842,48 +869,75 @@ fn directory_list_view(
 fn current_entry(read: &RootRead, key: &str, index: usize, target: &str, is_dir: bool) -> bool {
     read.key == key
         && matches!(read.outcome.as_ref(), Some(Ok(RootResult::Entries(entries)))
-        if entries.get(index).is_some_and(|entry| entry.read_target() == Some(target) && entry.is_dir == is_dir))
+        if entries.get(index).is_some_and(|entry| entry.read_target(None) == Some(target) && entry.is_dir == is_dir))
+}
+
+fn current_child_entry(
+    root: &RootRead,
+    listing: &EntryRead,
+    key: &str,
+    parent: &str,
+    index: usize,
+    target: &str,
+    is_dir: bool,
+) -> bool {
+    !listing.in_child
+        && listing.key == key
+        && listing.name == parent
+        && current_entry(root, key, listing.index, parent, true)
+        && matches!(listing.outcome.as_ref(), Some(Ok(EntryResult::Entries(entries)))
+            if entries.get(index).is_some_and(|entry| entry.read_target(Some(parent)) == Some(target) && entry.is_dir == is_dir))
 }
 
 fn entry_read_button(
-    key: &str,
+    source: DirectoryView<'_>,
     index: usize,
     entry: &MountRootListEntry,
     operation: RootOperation,
-    root: RootPanel,
-    pending: Memo<bool>,
 ) -> Option<impl IntoView + use<>> {
-    let target = operation.entry_target(entry)?.to_owned();
+    let target = operation.entry_target(entry, source.parent)?.to_owned();
     let is_dir = entry.is_dir;
-    let base = local_file_path(key, operation)?;
-    let key = key.to_owned();
+    let base = local_file_path(source.key, operation)?;
+    let key = source.key.to_owned();
+    let parent = source.parent.map(str::to_owned);
+    let name = entry.name.clone();
+    let DirectoryView { root, pending, .. } = source;
     let (text, label) = match operation {
-        RootOperation::Stat => ("查看元数据", format!("查看条目元数据 · {target}")),
-        RootOperation::List => ("读取子目录", format!("读取子目录 · {target}")),
+        RootOperation::Stat => ("查看元数据", format!("查看条目元数据 · {name}")),
+        RootOperation::List => ("读取子目录", format!("读取子目录 · {name}")),
     };
     Some(view! {
         <button type="button" class="quiet" aria-label=label disabled=move || pending.get()
             on:click=move |_| {
                 if pending.get_untracked() || !root.read.with_untracked(|read| {
-                    read.as_ref().is_some_and(|read| current_entry(read, &key, index, &target, is_dir))
+                    read.as_ref().is_some_and(|read| match parent.as_deref() {
+                        None => current_entry(read, &key, index, &target, is_dir),
+                        Some(parent) => index / DEFAULT_PAGE_SIZE + 1 == root.child_page.get_untracked()
+                            && root.child.with_untracked(|child| child.as_ref().is_some_and(|child| {
+                                current_child_entry(read, child, &key, parent, index, &target, is_dir)
+                            })),
+                    })
                 }) {
                     return;
                 }
                 let encoded = String::from(web_sys::js_sys::encode_uri_component(&target));
                 let path = format!("{base}?path={encoded}");
                 let target = target.clone();
-                let selected = match operation {
-                    RootOperation::Stat => root.entry,
-                    RootOperation::List => {
+                let name = name.clone();
+                let selected = match (operation, parent.is_some()) {
+                    (RootOperation::Stat, false) => root.entry,
+                    (RootOperation::Stat, true) => root.child_entry,
+                    (RootOperation::List, _) => {
                         root.child_page.set(1);
+                        root.child_entry.set(None);
                         root.child
                     }
                 };
                 selected.set(Some(EntryRead {
-                    key: key.clone(), index, name: target.clone(), operation, outcome: None,
+                    key: key.clone(), index, name: name.clone(), in_child: parent.is_some(), operation, outcome: None,
                 }));
                 spawn_local(async move {
-                    let outcome = operation.load_entry(&path, &target, is_dir).await;
+                    let outcome = operation.load_entry(&path, &name, &target, is_dir).await;
                     let _ = selected.try_update(|read| {
                         if let Some(read) = read {
                             read.outcome = Some(outcome);
@@ -895,7 +949,8 @@ fn entry_read_button(
 }
 
 fn visible_download_file(read: &EntryRead, current: &RootRead, page: usize) -> bool {
-    matches!(read.outcome.as_ref(), Some(Ok(EntryResult::File(_))))
+    !read.in_child
+        && matches!(read.outcome.as_ref(), Some(Ok(EntryResult::File(_))))
         && read.index / DEFAULT_PAGE_SIZE + 1 == page
         && current_entry(current, &read.key, read.index, &read.name, false)
 }
@@ -958,14 +1013,20 @@ fn entry_read_view(
     root: RootPanel,
     pending: Memo<bool>,
 ) -> impl IntoView + use<> {
-    let (heading, title, loading, forbidden) = match read.operation {
-        RootOperation::Stat => (
+    let (heading, title, loading, forbidden) = match (read.operation, read.in_child) {
+        (RootOperation::Stat, false) => (
             "mount-root-entry-heading",
             "条目元数据",
             "正在读取条目元数据…",
             "无权读取此条目的元数据。",
         ),
-        RootOperation::List => (
+        (RootOperation::Stat, true) => (
+            "mount-child-entry-heading",
+            "子项元数据",
+            "正在读取子项元数据…",
+            "无权读取此子项的元数据。",
+        ),
+        (RootOperation::List, _) => (
             "mount-child-directory-heading",
             "子目录清单",
             "正在读取子目录…",
@@ -992,12 +1053,18 @@ fn entry_read_view(
                 <div><dt>"类型"</dt><dd>"普通文件"</dd></div>
                 <div><dt>"逻辑大小"</dt><dd>{format!("{bytes} 字节")}</dd></div>
             </dl>
-            {entry_download_link(read, root, pending)}
+            {if read.in_child { None } else { entry_download_link(read, root, pending) }}
         }
         .into_any(),
-        Some(Ok(EntryResult::Entries(entries))) => {
-            directory_list_view(entries, root.child_page, None)
-        }
+        Some(Ok(EntryResult::Entries(entries))) => directory_list_view(
+            entries,
+            DirectoryView {
+                key: &read.key,
+                parent: Some(&read.name),
+                root,
+                pending,
+            },
+        ),
     };
     view! {
         <section aria-labelledby=heading>
@@ -1305,7 +1372,7 @@ mod tests {
             is_dir: false,
             path: name.into(),
         };
-        assert_eq!(entry.read_target(), Some(name));
+        assert_eq!(entry.read_target(None), Some(name));
         let root = RootRead {
             key: "Local_A".into(),
             name: "Mount".into(),
@@ -1337,7 +1404,7 @@ mod tests {
                 path: path.into(),
                 is_dir: false,
             };
-            assert!(entry.read_target().is_none(), "{name:?} {path:?}");
+            assert!(entry.read_target(None).is_none(), "{name:?} {path:?}");
         }
     }
 
@@ -1351,15 +1418,15 @@ mod tests {
             .unwrap()
         };
         assert!(matches!(
-            response().for_target("report.txt", false),
+            response().for_target("report.txt", "report.txt", false),
             Ok(EntryResult::File(12))
         ));
         assert!(matches!(
-            response().for_target("Report.txt", false),
+            response().for_target("Report.txt", "report.txt", false),
             Err(Error::BadResponse)
         ));
         assert!(matches!(
-            response().for_target("report.txt", true),
+            response().for_target("report.txt", "report.txt", true),
             Err(Error::BadResponse)
         ));
         let different: EntryStatResponse = serde_json::from_str(
@@ -1367,7 +1434,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            different.for_target("report.txt", false),
+            different.for_target("report.txt", "report.txt", false),
             Err(Error::BadResponse)
         ));
     }
@@ -1392,6 +1459,7 @@ mod tests {
             key: "Local_1".into(),
             index: DEFAULT_PAGE_SIZE,
             name: entries[DEFAULT_PAGE_SIZE].name.clone(),
+            in_child: false,
             operation: RootOperation::Stat,
             outcome: Some(Ok(EntryResult::File(7))),
         };
@@ -1422,12 +1490,15 @@ mod tests {
             path: "档案 + ?".into(),
             is_dir: true,
         };
-        assert_eq!(RootOperation::List.entry_target(&listed), Some("档案 + ?"));
+        assert_eq!(
+            RootOperation::List.entry_target(&listed, None),
+            Some("档案 + ?")
+        );
         listed.is_dir = false;
-        assert!(RootOperation::List.entry_target(&listed).is_none());
+        assert!(RootOperation::List.entry_target(&listed, None).is_none());
         listed.is_dir = true;
         listed.path = "nested/档案 + ?".into();
-        assert!(RootOperation::List.entry_target(&listed).is_none());
+        assert!(RootOperation::List.entry_target(&listed, None).is_none());
 
         let response = || {
             serde_json::from_str::<MountRootList>(
@@ -1450,6 +1521,113 @@ mod tests {
                 entries: Vec::new()
             }
             .for_directory("档案 + ?"),
+            Err(Error::BadResponse)
+        ));
+    }
+
+    #[test]
+    fn child_stat_requires_the_exact_parent_and_leaf_in_current_listings() {
+        let parent = "档案 + ?";
+        let leaf = "报告.txt";
+        let path = format!("{parent}/{leaf}");
+        let mut entry = MountRootListEntry {
+            name: leaf.into(),
+            path: path.clone(),
+            is_dir: false,
+        };
+        assert_eq!(
+            RootOperation::Stat.entry_target(&entry, Some(parent)),
+            Some(path.as_str())
+        );
+        assert!(
+            RootOperation::List
+                .entry_target(&entry, Some(parent))
+                .is_none()
+        );
+        for wrong in [
+            "/档案 + ?/报告.txt",
+            "档案 + ?//报告.txt",
+            "档案 + ?/./报告.txt",
+            "档案 + ?/nested/报告.txt",
+            "档案 + ?/elsewhere",
+        ] {
+            entry.path = wrong.into();
+            assert!(entry.read_target(Some(parent)).is_none(), "{wrong}");
+        }
+        entry.path = path.clone();
+        for wrong in [
+            "..",
+            ".",
+            "nested/档案 + ?",
+            "C:archive",
+            "percent%20",
+            "档案",
+        ] {
+            assert!(entry.read_target(Some(wrong)).is_none(), "{wrong}");
+        }
+        let oversized_name = "a".repeat(MAX_ENTRY_PATH_BYTES);
+        let oversized = MountRootListEntry {
+            path: format!("{parent}/{oversized_name}"),
+            name: oversized_name,
+            is_dir: false,
+        };
+        assert!(oversized.read_target(Some(parent)).is_none());
+        let root = RootRead {
+            key: "local".into(),
+            name: "Mount".into(),
+            operation: RootOperation::List,
+            outcome: Some(Ok(RootResult::Entries(vec![MountRootListEntry {
+                name: parent.into(),
+                path: parent.into(),
+                is_dir: true,
+            }]))),
+        };
+        let mut listing = EntryRead {
+            key: "local".into(),
+            index: 0,
+            name: parent.into(),
+            in_child: false,
+            operation: RootOperation::List,
+            outcome: Some(Ok(EntryResult::Entries(vec![entry]))),
+        };
+        assert!(current_child_entry(
+            &root, &listing, "local", parent, 0, &path, false
+        ));
+        assert!(!current_child_entry(
+            &root, &listing, "other", parent, 0, &path, false
+        ));
+        assert!(!current_child_entry(
+            &root, &listing, "local", parent, 1, &path, false
+        ));
+        assert!(!current_child_entry(
+            &root, &listing, "local", parent, 0, &path, true
+        ));
+        listing.index = 1;
+        assert!(!current_child_entry(
+            &root, &listing, "local", parent, 0, &path, false
+        ));
+    }
+
+    #[test]
+    fn child_stat_validates_the_leaf_and_full_relative_path_independently() {
+        let response = || {
+            serde_json::from_str::<EntryStatResponse>(
+                r#"{"entry":{
+            "name":"report.txt","path":"parent/report.txt","isDir":false,"size":17
+        }}"#,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            response().for_target("report.txt", "parent/report.txt", false),
+            Ok(EntryResult::File(17))
+        ));
+        assert!(matches!(
+            response().for_target("report.txt", "other/report.txt", false),
+            Err(Error::BadResponse)
+        ));
+        assert!(matches!(
+            response().for_target("Report.txt", "parent/report.txt", false),
             Err(Error::BadResponse)
         ));
     }

@@ -331,6 +331,31 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["name"], "entry.txt");
     assert_eq!(entries[0]["path"], format!("{encoded_name}/entry.txt"));
+    let child_stat = format!("{stat}?path={encoded_target}%2Fentry.txt");
+    assert_eq!(
+        get(admin, &child_stat, Some(&reader), None).await?.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, data) = get(admin, &child_stat, Some(&writer), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let entry: Value = serde_json::from_slice(&data)?;
+    assert_eq!(entry["entry"]["name"], "entry.txt");
+    assert_eq!(entry["entry"]["path"], format!("{encoded_name}/entry.txt"));
+    assert_eq!(entry["entry"]["size"], 5);
+    let parent_alias = fixture.path().join("parent-alias");
+    std::os::unix::fs::symlink(&encoded_file, &parent_alias)?;
+    assert!(
+        !get(
+            admin,
+            &format!("{stat}?path=parent-alias%2Fentry.txt"),
+            Some(&writer),
+            None
+        )
+        .await?
+        .0
+        .is_success()
+    );
+    std::fs::remove_file(parent_alias)?;
     std::fs::remove_file(child_alias)?;
     std::fs::remove_file(child_file)?;
     std::fs::remove_dir(encoded_file)?;
