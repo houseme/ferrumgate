@@ -5,6 +5,7 @@
 //! vouched (trusted) sources.
 
 pub mod banlist;
+pub mod bind;
 pub mod client_addr;
 pub mod fwopen;
 pub mod ip_list;

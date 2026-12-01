@@ -393,8 +393,7 @@ fn change_method(name: &str) -> Result<&'static str, ApiError> {
 }
 
 fn bind_probe(address: SocketAddr) -> Result<(), String> {
-    // Only availability matters; the socket is released immediately.
-    std::net::TcpListener::bind(address)
+    fg_net::bind::bind_tcp_candidate(address)
         .map(drop)
         .map_err(|error| error.to_string())
 }
