@@ -5,7 +5,7 @@ use serde::Deserialize;
 
 use crate::{
     api::{self, Error},
-    list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
+    list::{Pager, filter_sorted},
 };
 
 #[derive(Deserialize)]
@@ -76,7 +76,14 @@ pub fn ProtocolView() -> impl IntoView {
     let rules =
         Action::new_local(|_: &()| async { api::get::<Vec<Rule>>("api/protoroute/rules").await });
     let query = RwSignal::new(String::new());
-    let requested = RwSignal::new(1_usize);
+    let pager = Pager::new("gately.pageSize.protoroute");
+    Effect::new(move |_| {
+        rules.value().with(|snapshot| {
+            if let Some(Ok(rules)) = snapshot {
+                pager.clamp(|| query.with_untracked(|query| filter_rules(rules, query).len()));
+            }
+        });
+    });
     rules.dispatch(());
 
     view! {
@@ -97,23 +104,25 @@ pub fn ProtocolView() -> impl IntoView {
                     <label for="protocol-rule-filter">"筛选规则"</label>
                     <input id="protocol-rule-filter" type="search" maxlength="128"
                         on:input=move |event| {
-                            query.set(event_target_value(&event));
-                            requested.set(1);
+                            batch(|| {
+                                query.set(event_target_value(&event));
+                                pager.reset();
+                            });
                         }/>
                 </div>
                 {move || rules.value().with(|snapshot| match snapshot.as_ref() {
                     None => status("正在读取分流规则…").into_any(),
                     Some(Err(error)) => status(notice(error)).into_any(),
                     Some(Ok(rules)) if rules.is_empty() => status("暂无分流规则。").into_any(),
-                    Some(Ok(rules)) => rule_table(rules, &query.get(), requested),
+                    Some(Ok(rules)) => rule_table(rules, &query.get(), pager),
                 })}
             </section>
         </section>
     }
 }
 
-fn rule_table(rules: &[Rule], query: &str, requested: RwSignal<usize>) -> AnyView {
-    let matching = filter_sorted(
+fn filter_rules<'a>(rules: &'a [Rule], query: &str) -> Vec<&'a Rule> {
+    filter_sorted(
         rules,
         query,
         |rule| {
@@ -124,12 +133,15 @@ fn rule_table(rules: &[Rule], query: &str, requested: RwSignal<usize>) -> AnyVie
             ]
         },
         |_, _| Ordering::Equal,
-    );
+    )
+}
+
+fn rule_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
+    let matching = filter_rules(rules, query);
     if matching.is_empty() {
         return status("没有匹配的分流规则。").into_any();
     }
-    let page = paginate(&matching, requested.get(), DEFAULT_PAGE_SIZE);
-    let (number, count) = (page.number, page.count);
+    let page = pager.page(&matching);
     let rows = page
         .rows
         .iter()
@@ -159,15 +171,7 @@ fn rule_table(rules: &[Rule], query: &str, requested: RwSignal<usize>) -> AnyVie
                 <tbody>{rows}</tbody>
             </table>
         </div>
-        {(count > 1).then(|| view! {
-            <nav aria-label="分流规则分页" class="list-pagination">
-                <button type="button" class="quiet" disabled={number <= 1}
-                    on:click=move |_| requested.set(number.saturating_sub(1))>"上一页"</button>
-                <span role="status">{format!("第 {number}/{count} 页")}</span>
-                <button type="button" class="quiet" disabled={number >= count}
-                    on:click=move |_| requested.set(number.saturating_add(1))>"下一页"</button>
-            </nav>
-        })}
+        {pager.controls("分流规则分页", matching.len(), page.number, page.count)}
     }
     .into_any()
 }

@@ -10,7 +10,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api::{self, Error},
-    list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
+    list::{Pager, filter_sorted},
 };
 
 #[derive(Deserialize)]
@@ -77,7 +77,14 @@ fn load_rules(state: RwSignal<Load>) {
 pub fn ForwardView() -> impl IntoView {
     let state = RwSignal::new(Load::Pending);
     let query = RwSignal::new(String::new());
-    let requested = RwSignal::new(1_usize);
+    let pager = Pager::new("gately.pageSize.portforward");
+    Effect::new(move |_| {
+        state.with(|load| {
+            if let Load::Ready(rules) = load {
+                pager.clamp(|| query.with_untracked(|query| filter_rules(rules, query).len()));
+            }
+        });
+    });
     load_rules(state);
 
     view! {
@@ -98,34 +105,39 @@ pub fn ForwardView() -> impl IntoView {
                     <label for="forward-rule-filter">"筛选规则"</label>
                     <input id="forward-rule-filter" type="search" maxlength="128"
                         on:input=move |event| {
-                            query.set(event_target_value(&event));
-                            requested.set(1);
+                            batch(|| {
+                                query.set(event_target_value(&event));
+                                pager.reset();
+                            });
                         }/>
                 </div>
                 {move || state.with(|load| match load {
                     Load::Pending => status("正在读取转发规则…").into_any(),
                     Load::Failed(reason) => status(reason).into_any(),
                     Load::Ready(rules) if rules.is_empty() => status("暂无转发规则。").into_any(),
-                    Load::Ready(rules) => rules_table(rules, &query.get(), requested),
+                    Load::Ready(rules) => rules_table(rules, &query.get(), pager),
                 })}
             </section>
         </section>
     }
 }
 
-fn rules_table(rules: &[Rule], query: &str, requested: RwSignal<usize>) -> AnyView {
+fn filter_rules<'a>(rules: &'a [Rule], query: &str) -> Vec<&'a Rule> {
     // Keep the configured rule order when filtering the list.
-    let matching = filter_sorted(
+    filter_sorted(
         rules,
         query,
         |rule| [rule.label(), rule.protocol_label()],
         |_, _| Ordering::Equal,
-    );
+    )
+}
+
+fn rules_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
+    let matching = filter_rules(rules, query);
     if matching.is_empty() {
         return status("没有匹配的转发规则。").into_any();
     }
-    let page = paginate(&matching, requested.get(), DEFAULT_PAGE_SIZE);
-    let (number, count) = (page.number, page.count);
+    let page = pager.page(&matching);
     let rows = page
         .rows
         .iter()
@@ -155,15 +167,7 @@ fn rules_table(rules: &[Rule], query: &str, requested: RwSignal<usize>) -> AnyVi
                 <tbody>{rows}</tbody>
             </table>
         </div>
-        {(count > 1).then(|| view! {
-            <nav aria-label="转发规则分页" class="list-pagination">
-                <button type="button" class="quiet" disabled={number <= 1}
-                    on:click=move |_| requested.set(number.saturating_sub(1))>"上一页"</button>
-                <span role="status">{format!("第 {number}/{count} 页")}</span>
-                <button type="button" class="quiet" disabled={number >= count}
-                    on:click=move |_| requested.set(number.saturating_add(1))>"下一页"</button>
-            </nav>
-        })}
+        {pager.controls("转发规则分页", matching.len(), page.number, page.count)}
     }
     .into_any()
 }
