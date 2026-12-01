@@ -19,6 +19,8 @@ struct Rule {
     enable: bool,
     metric: Metric,
     level: Level,
+    op: Option<Comparison>,
+    threshold: Option<f64>,
     duration_minutes: u32,
     min_requests: u32,
 }
@@ -26,6 +28,53 @@ struct Rule {
 impl Rule {
     fn minimum_requests(&self) -> Option<u32> {
         matches!(self.metric, Metric::Site5xx | Metric::SiteLatencyP95).then_some(self.min_requests)
+    }
+
+    fn condition(&self) -> String {
+        let (Some(symbol), Some(value)) = (
+            self.op.and_then(Comparison::symbol),
+            self.threshold.filter(|value| value.is_finite()),
+        ) else {
+            return "未知条件".to_owned();
+        };
+        let unit = match self.metric {
+            Metric::ProcRss => " 字节",
+            Metric::Unknown => return "未知条件".to_owned(),
+            metric => metric.labels().1,
+        };
+        let magnitude = value.abs();
+        let value = if magnitude != 0.0 && !(0.0001..=1e12).contains(&magnitude) {
+            format!("{value:e}")
+        } else {
+            value.to_string()
+        };
+        format!("{symbol} {value}{unit}")
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+enum Comparison {
+    #[serde(rename = ">")]
+    Greater,
+    #[serde(rename = ">=")]
+    AtLeast,
+    #[serde(rename = "<")]
+    Less,
+    #[serde(rename = "<=")]
+    AtMost,
+    #[serde(other)]
+    Unknown,
+}
+
+impl Comparison {
+    fn symbol(self) -> Option<&'static str> {
+        match self {
+            Self::Greater => Some(">"),
+            Self::AtLeast => Some(">="),
+            Self::Less => Some("<"),
+            Self::AtMost => Some("<="),
+            Self::Unknown => None,
+        }
     }
 }
 
@@ -88,6 +137,7 @@ fn rule_summary(rules: &[Rule], requested: RwSignal<usize>) -> AnyView {
         .map(|rule| {
             let (metric, _) = rule.metric.labels();
             let level = rule.level.label();
+            let condition = rule.condition();
             let duration = format!("{} 分钟", rule.duration_minutes);
             let minimum_requests = rule
                 .minimum_requests()
@@ -96,7 +146,7 @@ fn rule_summary(rules: &[Rule], requested: RwSignal<usize>) -> AnyView {
             view! {
                 <tr>
                     <th scope="row">{metric}</th><td>{level}</td>
-                    <td>{duration}</td><td>{minimum_requests}</td>
+                    <td>{condition}</td><td>{duration}</td><td>{minimum_requests}</td>
                     <td><span class="module-status" class:enabled=enabled>
                         {if enabled { "已启用" } else { "已停用" }}
                     </span></td>
@@ -113,7 +163,8 @@ fn rule_summary(rules: &[Rule], requested: RwSignal<usize>) -> AnyView {
         <div class="configuration-table">
             <table aria-label="性能告警策略">
                 <thead><tr><th scope="col">"指标"</th><th scope="col">"级别"</th>
-                    <th scope="col">"持续时间"</th><th scope="col">"最低请求数"</th>
+                    <th scope="col">"触发条件"</th><th scope="col">"持续时间"</th>
+                    <th scope="col">"最低请求数"</th>
                     <th scope="col">"配置状态"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -154,7 +205,39 @@ mod tests {
         assert_eq!(rules[0].metric.labels().0, "站点 5xx 比例");
         assert_eq!(rules[0].level.label(), "警告");
         assert_eq!(rules[0].duration_minutes, 8);
+        assert_eq!(rules[0].condition(), "> 91%");
         assert_eq!(rules[0].minimum_requests(), Some(37));
         assert_eq!(rules[1].minimum_requests(), None);
+        assert_eq!(rules[1].condition(), "未知条件");
+    }
+
+    #[test]
+    fn condition_keeps_exact_thresholds_and_rejects_unknown_values() {
+        for (metric, op, threshold, expected) in [
+            ("hostCpu", ">=", 0.0, ">= 0%"),
+            ("procCpu", "<=", -0.5, "<= -0.5%"),
+            ("procRss", ">", 1_048_577.0, "> 1048577 字节"),
+            ("siteQps", "<", 0.00000001, "< 1e-8 次/秒"),
+            ("siteLatencyP95", ">", 1e14, "> 1e14 毫秒"),
+            ("hostDisk", "unknown", 4.0, "未知条件"),
+            ("custom", "<=", 4.0, "未知条件"),
+        ] {
+            let rule: Rule = serde_json::from_value(serde_json::json!({
+                "enable":true, "metric":metric, "level":"warn", "op":op, "threshold":threshold,
+                "durationMinutes":2, "minRequests":20
+            }))
+            .unwrap();
+            assert_eq!(rule.condition(), expected);
+        }
+        let rule = Rule {
+            enable: false,
+            metric: Metric::HostMem,
+            level: Level::Warn,
+            op: Some(Comparison::AtLeast),
+            threshold: Some(f64::INFINITY),
+            duration_minutes: 1,
+            min_requests: 0,
+        };
+        assert_eq!(rule.condition(), "未知条件");
     }
 }
