@@ -73,6 +73,8 @@ struct PanelAppearanceUpdate {
     #[serde(skip_serializing_if = "Option::is_none")]
     subtitle: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     columns: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mobile_columns: Option<u8>,
@@ -587,11 +589,21 @@ fn panel_appearance(result: &Load<PanelAppearance>) -> AnyView {
         Load::Failed(reason) => return status(reason).into_any(),
         Load::Ready(appearance) => appearance,
     };
+    let description = label(&appearance.description, "—")
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            view! {
+                {(index > 0).then(|| view! { <br/> })}
+                {line.to_owned()}
+            }
+        })
+        .collect_view();
     view! {
         <dl class="metrics system-details">
             <div><dt>"标题"</dt><dd>{label(&appearance.title, "—").to_owned()}</dd></div>
             <div><dt>"副标题"</dt><dd>{label(&appearance.subtitle, "—").to_owned()}</dd></div>
-            <div><dt>"描述"</dt><dd>{label(&appearance.description, "—").to_owned()}</dd></div>
+            <div><dt>"描述"</dt><dd>{description}</dd></div>
             <div><dt>"桌面列数"</dt><dd>{appearance.columns}</dd></div>
             <div><dt>"移动端列数"</dt><dd>{appearance.mobile_columns}</dd></div>
         </dl>
@@ -603,13 +615,18 @@ fn panel_appearance_update(
     current: &PanelAppearance,
     title: &str,
     subtitle: &str,
+    description: &str,
     columns: &str,
     mobile_columns: &str,
 ) -> Result<PanelAppearanceUpdate, &'static str> {
     let title = title.trim();
     let subtitle = subtitle.trim();
+    let description = description.trim();
     if title.chars().count() > 100 || subtitle.chars().count() > 200 {
         return Err("标题最多 100 个字符，副标题最多 200 个字符。");
+    }
+    if description.chars().count() > 200 {
+        return Err("描述最多 200 个字符。");
     }
     let (Ok(columns @ 1..=12), Ok(mobile_columns @ 1..=8)) =
         (columns.parse::<u8>(), mobile_columns.parse::<u8>())
@@ -619,6 +636,7 @@ fn panel_appearance_update(
     let update = PanelAppearanceUpdate {
         title: (title != current.title.trim()).then(|| title.to_owned()),
         subtitle: (subtitle != current.subtitle.trim()).then(|| subtitle.to_owned()),
+        description: (description != current.description.trim()).then(|| description.to_owned()),
         columns: (columns != current.columns).then_some(columns),
         mobile_columns: (mobile_columns != current.mobile_columns).then_some(mobile_columns),
     };
@@ -638,6 +656,7 @@ fn panel_appearance_editor(
 ) -> AnyView {
     let title = RwSignal::new(current.title.clone());
     let subtitle = RwSignal::new(current.subtitle.clone());
+    let description = RwSignal::new(current.description.clone());
     let columns = RwSignal::new(current.columns.to_string());
     let mobile_columns = RwSignal::new(current.mobile_columns.to_string());
     let pending = RwSignal::new(None::<PanelAppearanceUpdate>);
@@ -653,6 +672,7 @@ fn panel_appearance_editor(
                 current,
                 &title.get_untracked(),
                 &subtitle.get_untracked(),
+                &description.get_untracked(),
                 &columns.get_untracked(),
                 &mobile_columns.get_untracked(),
             ),
@@ -705,6 +725,9 @@ fn panel_appearance_editor(
             <label for="panel-subtitle">"副标题"</label>
             <input id="panel-subtitle" type="text" readonly=locked prop:value=move || subtitle.get()
                 on:input=move |event| subtitle.set(event_target_value(&event))/>
+            <label for="panel-description">"描述（最多 200 个字符）"</label>
+            <textarea id="panel-description" rows="3" readonly=locked prop:value=move || description.get()
+                on:input=move |event| description.set(event_target_value(&event))></textarea>
             <label for="panel-columns">"桌面列数"</label>
             <input id="panel-columns" type="number" min="1" max="12" step="1" required
                 readonly=locked prop:value=move || columns.get()
@@ -922,24 +945,63 @@ mod tests {
             columns: 6,
             mobile_columns: 2,
         };
-        let patch = panel_appearance_update(&current, &current.title, &current.subtitle, "6", "8")
-            .expect("mobile column change");
+        let update = |title: &str, subtitle: &str, columns: &str, mobile: &str| {
+            panel_appearance_update(
+                &current,
+                title,
+                subtitle,
+                &current.description,
+                columns,
+                mobile,
+            )
+        };
+        let patch =
+            update(&current.title, &current.subtitle, "6", "8").expect("mobile column change");
         assert_eq!(
             serde_json::to_value(patch).unwrap(),
             serde_json::json!({"mobileColumns": 8}),
         );
-        let patch = panel_appearance_update(&current, "Draft", " ", "6", "2")
-            .expect("subtitle can be cleared");
+        let patch = update("Draft", " ", "6", "2").expect("subtitle can be cleared");
         assert_eq!(
             serde_json::to_value(patch).unwrap(),
             serde_json::json!({"subtitle": ""})
         );
-        assert!(panel_appearance_update(&current, "Draft", &current.subtitle, "6", "2").is_err());
-        assert!(panel_appearance_update(&current, &"🌍".repeat(100), "", "12", "1").is_ok());
-        assert!(panel_appearance_update(&current, &"🌍".repeat(101), "", "12", "1").is_err());
-        assert!(panel_appearance_update(&current, "", &"工".repeat(201), "12", "1").is_err());
-        assert!(panel_appearance_update(&current, "", "", "13", "1").is_err());
-        assert!(panel_appearance_update(&current, "", "", "1", "0").is_err());
+        assert!(update("Draft", &current.subtitle, "6", "2").is_err());
+        assert!(update(&"🌍".repeat(100), "", "12", "1").is_ok());
+        assert!(update(&"🌍".repeat(101), "", "12", "1").is_err());
+        assert!(update("", &"工".repeat(201), "12", "1").is_err());
+        assert!(update("", "", "13", "1").is_err());
+        assert!(update("", "", "1", "0").is_err());
+    }
+
+    #[test]
+    fn appearance_description_patch_preserves_lines_and_may_clear_text() {
+        let current = PanelAppearance {
+            title: "Draft".into(),
+            subtitle: String::new(),
+            description: " First\r\nSecond ".into(),
+            columns: 6,
+            mobile_columns: 2,
+        };
+        let update = |description: &str| {
+            panel_appearance_update(&current, "Draft", "", description, "6", "2")
+        };
+        assert!(update("First\r\nSecond").is_err());
+        let patch = update("  第一行\n第二行  ").expect("preserve interior line breaks");
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            serde_json::json!({"description": "第一行\n第二行"})
+        );
+        let patch = update(" \n ").expect("may clear the description");
+        assert_eq!(
+            serde_json::to_value(patch).unwrap(),
+            serde_json::json!({"description": ""})
+        );
+        assert!(update(&"🌍".repeat(200)).is_ok());
+        assert_eq!(
+            update(&"🌍".repeat(201)).err(),
+            Some("描述最多 200 个字符。")
+        );
     }
 
     #[test]
