@@ -2,5 +2,7 @@
   "通知测试": "Notification test",
   "这是一条来自 FerrumGate 的测试通知。": "This is a test notification from FerrumGate.",
   "配置备份完成": "Configuration backup complete",
-  "已创建配置备份 {filename}，目标为 {target}。": "Created configuration backup {filename} for {target}."
+  "已创建配置备份 {filename}，目标为 {target}。": "Created configuration backup {filename} for {target}.",
+  "配置备份失败": "Configuration backup failed",
+  "无法创建配置备份，目标为 {target}。{error}": "Could not create the configuration backup for {target}. {error}"
 }

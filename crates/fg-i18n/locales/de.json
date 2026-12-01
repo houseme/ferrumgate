@@ -2,5 +2,7 @@
   "通知测试": "Benachrichtigungstest",
   "这是一条来自 FerrumGate 的测试通知。": "Dies ist eine Testbenachrichtigung von FerrumGate.",
   "配置备份完成": "Konfigurationssicherung abgeschlossen",
-  "已创建配置备份 {filename}，目标为 {target}。": "Die Konfigurationssicherung {filename} wurde für das Ziel {target} erstellt."
+  "已创建配置备份 {filename}，目标为 {target}。": "Die Konfigurationssicherung {filename} wurde für das Ziel {target} erstellt.",
+  "配置备份失败": "Konfigurationssicherung fehlgeschlagen",
+  "无法创建配置备份，目标为 {target}。{error}": "Die Konfigurationssicherung für das Ziel {target} konnte nicht erstellt werden. {error}"
 }
