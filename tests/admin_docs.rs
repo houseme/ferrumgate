@@ -944,6 +944,47 @@ fn api_docs_preserves_existing_artifacts_when_a_destination_is_blocked() -> Resu
     Ok(())
 }
 
+#[test]
+fn api_docs_check_accepts_current_artifacts_and_does_not_rewrite_drift() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    export(config.path(), output.path(), &[])?;
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .arg("api-docs")
+            .arg(output.path())
+            .arg("--check")
+            .env("FERRUMGATE_CONFIG_DIR", config.path())
+            .output()
+    };
+    let json = output.path().join("openapi.json");
+    let markdown = output.path().join("API.md");
+    let original_json = std::fs::read(&json)?;
+    let mut changed_markdown = std::fs::read(&markdown)?;
+    let status = check()?;
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    changed_markdown[0] ^= 1;
+    std::fs::write(&markdown, &changed_markdown)?;
+    let status = check()?;
+    assert!(!status.status.success());
+    assert!(String::from_utf8_lossy(&status.stderr).contains("artifact is out of date"));
+    assert_eq!(std::fs::read(&markdown)?, changed_markdown);
+    assert_eq!(std::fs::read(&json)?, original_json);
+
+    std::fs::remove_file(&json)?;
+    let status = check()?;
+    assert!(!status.status.success());
+    assert!(!json.exists());
+    assert_eq!(std::fs::read(&markdown)?, changed_markdown);
+    assert_eq!(std::fs::read_dir(output.path())?.count(), 1);
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.

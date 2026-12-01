@@ -81,8 +81,11 @@ enum Command {
         #[arg(long, conflicts_with = "modules")]
         all_modules: bool,
         /// List optional module IDs and build availability as JSON.
-        #[arg(long, conflicts_with_all = ["directory", "modules", "all_modules"])]
+        #[arg(long, conflicts_with_all = ["directory", "modules", "all_modules", "check"])]
         list_modules: bool,
+        /// Verify both existing documents against the selected catalogue without rewriting them.
+        #[arg(long)]
+        check: bool,
     },
     /// Validate and compile the configuration without opening listeners.
     Check {
@@ -279,13 +282,14 @@ async fn main() -> Result<()> {
             modules,
             all_modules,
             list_modules,
+            check,
         } => {
             if list_modules {
                 bootstrap::list_api_docs_modules()
             } else {
                 let directory =
                     directory.context("API documentation requires an output directory")?;
-                bootstrap::export_api_docs(&directory, &modules, all_modules)
+                bootstrap::export_api_docs(&directory, &modules, all_modules, check)
             }
         }
         Command::Check {

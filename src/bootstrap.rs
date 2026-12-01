@@ -580,6 +580,7 @@ pub(crate) fn export_api_docs(
     directory: &Path,
     modules: &[String],
     all_modules: bool,
+    check: bool,
 ) -> Result<()> {
     let selected;
     let modules = if all_modules {
@@ -641,7 +642,7 @@ pub(crate) fn export_api_docs(
         fg_admin::update::UpdateCache::default(),
         env!("CARGO_PKG_VERSION"),
     );
-    fg_admin::SystemRoutes {
+    let admin = fg_admin::SystemRoutes {
         config_dir: store.dir().to_owned(),
         modules: Arc::new((MANAGEMENT_REGISTRY, enabled)),
         started_at: std::time::SystemTime::now(),
@@ -657,8 +658,12 @@ pub(crate) fn export_api_docs(
         accounts,
     }
     .register(router)
-    .finish()
-    .export(directory)
+    .finish();
+    if check {
+        admin.check_export(directory)
+    } else {
+        admin.export(directory)
+    }
 }
 
 fn mount_api_docs_modules(

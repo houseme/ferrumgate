@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeSet,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::Path,
     sync::Arc,
 };
@@ -708,11 +708,33 @@ impl Admin {
             );
         }
         let mut json_file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(&mut json_file, self.document())?;
-        writeln!(json_file)?;
+        self.write_json(&mut json_file)?;
         let mut markdown = tempfile::NamedTempFile::new_in(directory)?;
+        self.write_markdown(&mut markdown)?;
+        json_file.persist(json_path)?;
+        markdown.persist(markdown_path)?;
+        Ok(())
+    }
+
+    /// Verifies the existing generated files against this catalogue without replacing them.
+    pub fn check_export(&self, directory: &Path) -> Result<()> {
+        let mut expected = Vec::new();
+        self.write_json(&mut expected)?;
+        check_export_file(&directory.join("openapi.json"), &expected)?;
+        expected.clear();
+        self.write_markdown(&mut expected)?;
+        check_export_file(&directory.join("API.md"), &expected)
+    }
+
+    fn write_json(&self, output: &mut impl Write) -> Result<()> {
+        serde_json::to_writer_pretty(&mut *output, self.document())?;
+        writeln!(output)?;
+        Ok(())
+    }
+
+    fn write_markdown(&self, output: &mut impl Write) -> Result<()> {
         writeln!(
-            markdown,
+            output,
             "# FerrumGate Management API\n\n| Method | Path | Summary | Token scope |\n|---|---|---|---|"
         )?;
         for route in self.operations.iter().filter(|route| route.documented()) {
@@ -723,15 +745,58 @@ impl Admin {
                 &access
             };
             writeln!(
-                markdown,
+                output,
                 "| {} | `{}` | {} | {} |",
                 route.method, route.path, route.summary, access
             )?;
         }
-        json_file.persist(json_path)?;
-        markdown.persist(markdown_path)?;
         Ok(())
     }
+}
+
+fn check_export_file(path: &Path, expected: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(std::fs::File::from)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        ensure!(
+            std::fs::symlink_metadata(path)?.is_file(),
+            "API documentation artifact must be a regular file: {}",
+            path.display()
+        );
+        std::fs::File::open(path)
+    };
+    let mut file =
+        file.with_context(|| format!("open API documentation artifact {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "API documentation artifact must be a regular file: {}",
+        path.display()
+    );
+    let mismatch = || {
+        format!(
+            "API documentation artifact is out of date: {}",
+            path.display()
+        )
+    };
+    ensure!(metadata.len() == expected.len() as u64, "{}", mismatch());
+    let mut buffer = [0; 8 * 1024];
+    for chunk in expected.chunks(buffer.len()) {
+        let observed = &mut buffer[..chunk.len()];
+        file.read_exact(observed).with_context(mismatch)?;
+        ensure!(observed == chunk, "{}", mismatch());
+    }
+    ensure!(file.read(&mut [0])? == 0, "{}", mismatch());
+    Ok(())
 }
 
 fn document<'a>(operations: impl Iterator<Item = &'a Operation>) -> Value {
