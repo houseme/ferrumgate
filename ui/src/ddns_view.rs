@@ -249,6 +249,54 @@ struct Record {
     group: String,
 }
 
+#[derive(Default)]
+struct SavedRecordInventory {
+    snapshot: Option<Vec<Record>>,
+    reading: bool,
+    error: Option<Error>,
+}
+
+impl SavedRecordInventory {
+    fn finish(
+        &mut self,
+        response: Result<Vec<Record>, Error>,
+        requested: usize,
+        typ: &str,
+        query: &str,
+    ) -> usize {
+        self.reading = false;
+        let response = response.and_then(|records| {
+            (records.len() <= SAVED_RECORD_LIMIT)
+                .then_some(records)
+                .ok_or(Error::BadResponse)
+        });
+        match response {
+            Ok(records) => {
+                let page = if requested > 1 {
+                    let count = if typ.is_empty() && query.trim().is_empty() {
+                        records.len()
+                    } else {
+                        matching_saved_records(&records, typ, query).count()
+                    };
+                    requested.min(count.div_ceil(DEFAULT_PAGE_SIZE).max(1))
+                } else {
+                    requested
+                };
+                self.snapshot = Some(records);
+                self.error = None;
+                page
+            }
+            Err(error) => {
+                if !matches!(error, Error::Connection | Error::Http(429 | 502..=504)) {
+                    self.snapshot = None;
+                }
+                self.error = Some(error);
+                requested
+            }
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordComparison {
@@ -1067,12 +1115,12 @@ fn SavedRecords(
     summary_busy: Memo<bool>,
     pending: RwSignal<bool>,
 ) -> impl IntoView {
-    let rows = RwSignal::new(None::<Load<Vec<Record>>>);
+    let inventory = RwSignal::new(SavedRecordInventory::default());
     let page = RwSignal::new(1_usize);
     let record_type = RwSignal::new(String::new());
     let query = RwSignal::new(String::new());
     let filter_disabled = Memo::new(move |_| {
-        !rows.with(|state| matches!(state, Some(Load::Ready(records)) if !records.is_empty()))
+        inventory.with(|state| state.reading || state.snapshot.as_ref().is_none_or(Vec::is_empty))
     });
     let path = saved_records_path(&task_key);
     let has_path = path.is_some();
@@ -1086,34 +1134,17 @@ fn SavedRecords(
         let lookup = query.get_untracked();
         batch(|| {
             pending.set(true);
-            rows.set(Some(Load::Pending));
+            inventory.update(|state| state.reading = true);
         });
         spawn_local(async move {
-            let response = match api::get::<Vec<Record>>(&path).await {
-                Ok(records) if records.len() <= SAVED_RECORD_LIMIT => Load::Ready(records),
-                Ok(_) => Load::Failed(Error::BadResponse.notice()),
-                Err(Error::Http(409)) => Load::Failed("已保存记录超限，或任务及记录配置无效。"),
-                Err(Error::Http(503)) => Load::Failed("已保存配置读取繁忙，请稍后重试。"),
-                Err(error) => Load::Failed(ddns_notice(
-                    error,
-                    "找不到已保存任务，或此实例未提供记录检视接口。",
-                )),
-            };
+            let response = api::get::<Vec<Record>>(&path).await;
             batch(|| {
-                if requested > 1
-                    && let Load::Ready(records) = &response
+                if let Some(current) = inventory
+                    .try_update(|state| state.finish(response, requested, &selected_type, &lookup))
+                    && current != requested
                 {
-                    let count = if selected_type.is_empty() && lookup.trim().is_empty() {
-                        records.len()
-                    } else {
-                        matching_saved_records(records, &selected_type, &lookup).count()
-                    };
-                    let current = requested.min(count.div_ceil(DEFAULT_PAGE_SIZE).max(1));
-                    if current != requested {
-                        let _ = page.try_set(current);
-                    }
+                    let _ = page.try_set(current);
                 }
-                let _ = rows.try_set(Some(response));
                 let _ = pending.try_set(false);
             });
         });
@@ -1125,7 +1156,11 @@ fn SavedRecords(
             <div class="configuration-toolbar">
                 <button type="button" class="quiet" disabled=move || !has_path || summary_busy.get() || pending.get()
                     on:click=load>
-                    {move || if rows.with(Option::is_none) { "读取已保存记录" } else { "刷新已保存记录" }}
+                    {move || if inventory.with(|state| state.snapshot.is_none() && state.error.is_none()) {
+                        "读取已保存记录"
+                    } else {
+                        "刷新已保存记录"
+                    }}
                 </button>
                 <label for="ddns-saved-record-query">"查找已保存记录"</label>
                 <input id="ddns-saved-record-query" type="search" maxlength="253"
@@ -1141,16 +1176,41 @@ fn SavedRecords(
                     }/>
                 {record_type_filter("ddns-saved-record-type", "已保存记录类型", record_type, page, filter_disabled)}
             </div>
-            {move || rows.with(|rows| match rows {
-                None => ().into_any(),
-                Some(Load::Pending) => status("正在读取已保存的 DNS 记录…"),
-                Some(Load::Failed(reason)) => status(reason),
-                Some(Load::Ready(records)) if records.is_empty() => status("此任务尚无已保存的 DNS 记录。"),
-                Some(Load::Ready(records)) => record_type.with(|selected| {
-                    query.with(|query| saved_records_table(records, selected, query, page))
-                }),
+            {move || inventory.with(|state| {
+                if state.reading {
+                    return status("正在读取已保存的 DNS 记录…");
+                }
+                let snapshot = state.snapshot.as_deref();
+                let notice = state.error.as_ref().map(|error| view! {
+                    <p class="configuration-message" role="status">
+                        {saved_record_read_notice(error)}
+                        {snapshot.is_some_and(|records| !records.is_empty()).then_some(" 当前显示上次成功读取的清单。")}
+                    </p>
+                });
+                let content = snapshot.map(|records| {
+                    if records.is_empty() {
+                        return status(if state.error.is_some() {
+                            "上次读取时此任务尚无已保存的 DNS 记录。"
+                        } else {
+                            "此任务尚无已保存的 DNS 记录。"
+                        });
+                    }
+                    record_type.with(|selected| query.with(|query| saved_records_table(records, selected, query, page)))
+                });
+                view! {{notice}{content}}.into_any()
             })}
         </section>
+    }
+}
+
+fn saved_record_read_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效。请刷新页面后重新登录。",
+        Error::Http(403) => "当前会话无权读取已保存的 DNS 记录。",
+        Error::Http(404) => "找不到已保存任务，或此实例未提供记录检视接口。",
+        Error::Http(409) => "已保存记录超限，或任务及记录配置无效。",
+        Error::Http(503) => "已保存配置读取繁忙，请稍后重试。",
+        error => error.notice(),
     }
 }
 
@@ -1633,12 +1693,72 @@ fn page_controls(
 #[cfg(test)]
 mod tests {
     use super::{
-        GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate, Record,
-        RecordComparison, SavedTasksPage, SelectedTask, Task, TaskComparison, filter_records,
-        matching_saved_records, records_path, saved_records_comparison_path, saved_records_path,
-        saved_task_comparison_path, saved_task_path, task_metadata_path, utc_runtime_time,
+        Error, GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate, Record,
+        RecordComparison, SAVED_RECORD_LIMIT, SavedRecordInventory, SavedTasksPage, SelectedTask,
+        Task, TaskComparison, filter_records, matching_saved_records, records_path,
+        saved_records_comparison_path, saved_records_path, saved_task_comparison_path,
+        saved_task_path, task_metadata_path, utc_runtime_time,
     };
     use serde_json::json;
+
+    #[test]
+    fn saved_record_refresh_retains_only_transient_snapshots() {
+        let record = |key: &str, typ: &str| Record {
+            key: key.into(),
+            typ: typ.into(),
+            enable: false,
+            zone: "example.test".into(),
+            sub: "@".into(),
+            ttl: 60,
+            group: String::new(),
+        };
+        let mut inventory = SavedRecordInventory::default();
+        assert_eq!(inventory.finish(Err(Error::Connection), 1, "", ""), 1);
+        assert!(inventory.snapshot.is_none());
+        inventory.finish(Ok(vec![record("before", "A")]), 1, "A", "before");
+        for error in [
+            Error::Connection,
+            Error::Http(429),
+            Error::Http(502),
+            Error::Http(503),
+            Error::Http(504),
+        ] {
+            inventory.reading = true;
+            assert_eq!(inventory.finish(Err(error), 2, "A", "before"), 2);
+            assert!(!inventory.reading);
+            assert!(inventory.error.is_some());
+            assert_eq!(inventory.snapshot.as_ref().unwrap()[0].key, "before");
+        }
+
+        assert_eq!(
+            inventory.finish(Ok(vec![record("after", "AAAA")]), 2, "A", "before"),
+            1
+        );
+        assert!(inventory.error.is_none());
+        assert_eq!(inventory.snapshot.as_ref().unwrap()[0].key, "after");
+        for error in [
+            Error::Http(400),
+            Error::Http(401),
+            Error::Http(403),
+            Error::Http(404),
+            Error::Http(409),
+            Error::Http(500),
+            Error::BadResponse,
+        ] {
+            inventory.finish(Ok(vec![record("before", "A")]), 1, "", "");
+            inventory.finish(Err(error), 1, "", "");
+            assert!(inventory.snapshot.is_none());
+            assert!(inventory.error.is_some());
+        }
+
+        inventory.finish(Ok(vec![]), 1, "", "");
+        let oversized = std::iter::repeat_with(|| record("oversized", "A"))
+            .take(SAVED_RECORD_LIMIT + 1)
+            .collect();
+        inventory.finish(Ok(oversized), 1, "", "");
+        assert!(inventory.snapshot.is_none());
+        assert!(matches!(inventory.error, Some(Error::BadResponse)));
+    }
 
     #[test]
     fn active_record_filter_combines_exact_type_and_existing_text_order() {
