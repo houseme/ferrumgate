@@ -895,7 +895,15 @@ impl BackupManager {
     pub async fn local_retention_preview(
         &self,
     ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
-        self.preview_retention(None).await
+        self.preview_retention(None, false).await
+    }
+
+    /// Includes the metadata and matched limits of each active local retention candidate.
+    #[cfg(unix)]
+    pub async fn detailed_local_retention_preview(
+        &self,
+    ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
+        self.preview_retention(None, true).await
     }
 
     /// Applies a proposed retention policy to existing local archive metadata without saving it.
@@ -912,13 +920,14 @@ impl BackupManager {
         if !problems.is_empty() {
             return Err(ManagerError::Validation(problems));
         }
-        self.preview_retention(Some(policy)).await
+        self.preview_retention(Some(policy), false).await
     }
 
     #[cfg(unix)]
     async fn preview_retention(
         &self,
         proposed: Option<RetentionPolicy>,
+        include_details: bool,
     ) -> std::result::Result<crate::model::RetentionPreview, ManagerError> {
         let settings = self.settings();
         if settings.target != BackupTarget::Local {
@@ -947,22 +956,36 @@ impl BackupManager {
             let now = (clock)();
             let existing = downloads.retention_candidates()?;
             let mut candidate_bytes = Some(0_u64);
+            let mut candidate_details = include_details.then(Vec::new);
             let candidates = retention::select_prune_entries(
                 existing.iter().map(|(entry, size)| (entry, *size)),
                 policy,
                 now,
-                |size| {
+                |candidate, size, over_count, over_age| {
                     candidate_bytes = candidate_bytes
                         .zip(size)
                         .and_then(|(total, size)| total.checked_add(size));
+                    if let Some(details) = &mut candidate_details {
+                        details.push(crate::model::RetentionCandidateDetails {
+                            name: candidate.name.clone(),
+                            created_at: format_rfc3339(candidate.created_at),
+                            size,
+                            over_count,
+                            over_age,
+                        });
+                    }
                 },
             );
+            if let Some(details) = &mut candidate_details {
+                details.reverse();
+            }
             Ok(crate::model::RetentionPreview {
                 evaluated_at: format_rfc3339(now),
                 keep_count: policy.keep_count,
                 keep_days: policy.keep_days,
                 candidates,
                 candidate_bytes,
+                candidate_details,
             })
         })
         .await
