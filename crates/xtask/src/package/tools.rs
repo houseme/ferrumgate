@@ -90,14 +90,16 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 
 /// Computes the lowercase hex SHA-256 digest of a file on disk using streaming I/O.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)
+    let file = File::open(path)
         .with_context(|| format!("failed to open {} for SHA-256 verification", path.display()))?;
+    sha256_reader(file).with_context(|| format!("failed to read {}", path.display()))
+}
+
+pub(crate) fn sha256_reader(mut input: impl Read) -> std::io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
-        let read = file
-            .read(&mut buf)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+        let read = input.read(&mut buf)?;
         if read == 0 {
             break;
         }

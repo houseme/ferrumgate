@@ -554,3 +554,86 @@ fn verifies_exact_set_of_signed_artifacts_without_partial_success() -> anyhow::R
     assert!(String::from_utf8(unsafe_name.stderr)?.contains("reserved device"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn verifies_the_complete_flat_release_directory_without_following_links() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let scratch = tempfile::tempdir()?;
+    let release = scratch.path().join("release");
+    fs::create_dir(&release)?;
+    let key = SecretKey::from_seed(KeyId([12; 8]), [13; 32]);
+    let trusted = scratch.path().join("trusted.pub");
+    fs::write(&trusted, key.public_key().to_pub_file("fixture key"))?;
+    let archive = release.join("fgate.tar.gz");
+    let installer = release.join("fgate.fpk");
+    fs::write(&archive, b"tar payload")?;
+    fs::write(&installer, b"fpk payload")?;
+    let checksums = format!(
+        "{}  fgate.fpk\n{}  fgate.tar.gz\n",
+        sha256_bytes(b"fpk payload"),
+        sha256_bytes(b"tar payload")
+    );
+    let signature = release.join(fg_release_sig::SIGNATURE_FILE);
+    let valid_signature = key.sign(checksums.as_bytes(), "fixture signature", "fixture release")?;
+    fs::write(release.join("checksums.txt"), checksums)?;
+    fs::write(&signature, &valid_signature)?;
+
+    let run = |directory: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "verify-dir", "--dir"])
+            .arg(directory)
+            .arg("--public-key")
+            .arg(&trusted)
+            .output()
+    };
+    let verified = run(&release)?;
+    assert!(verified.status.success(), "{verified:?}");
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("2 signed artifacts"));
+
+    let extra = release.join("unsigned.ipk");
+    fs::write(&extra, b"unsigned")?;
+    let rejected = run(&release)?;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unsigned.ipk"));
+    fs::remove_file(extra)?;
+
+    fs::remove_file(&installer)?;
+    let missing = run(&release)?;
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("fgate.fpk` is absent"));
+    fs::create_dir(&installer)?;
+    assert!(!run(&release)?.status.success());
+    fs::remove_dir(&installer)?;
+    let backing = scratch.path().join("outside.fpk");
+    fs::write(&backing, b"fpk payload")?;
+    symlink(backing, &installer)?;
+    assert!(!run(&release)?.status.success());
+    fs::remove_file(&installer)?;
+    fs::write(&installer, b"changed artifact")?;
+    let tampered = run(&release)?;
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("SHA-256 mismatch"));
+    fs::write(&installer, b"fpk payload")?;
+
+    let detached = scratch.path().join("signature-copy");
+    fs::write(&detached, &valid_signature)?;
+    fs::remove_file(&signature)?;
+    symlink(detached, &signature)?;
+    assert!(!run(&release)?.status.success());
+    fs::remove_file(&signature)?;
+    fs::write(&signature, valid_signature)?;
+    let link = scratch.path().join("release-link");
+    symlink(&release, &link)?;
+    assert!(
+        !run(Path::new(&format!("{}/", link.display())))?
+            .status
+            .success()
+    );
+    assert!(run(&release)?.status.success());
+    Ok(())
+}
