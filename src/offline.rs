@@ -4,12 +4,13 @@
 use std::{
     io::{BufRead, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use fg_config::{
     ConfigStore,
+    confirm::GuardedRollbackPhase,
     rollback::{self, RollbackRequest},
 };
 
@@ -51,6 +52,7 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
     let store = ConfigStore::open(&config_dir)?;
     if list {
         list_candidates(&candidates(&store)?);
+        list_guarded_candidate(&store);
         return Ok(0);
     }
     if pending {
@@ -180,6 +182,27 @@ fn list_candidates(candidates: &[Candidate]) {
                 .map(ToString::to_string)
                 .unwrap_or_default()
         );
+    }
+}
+
+fn list_guarded_candidate(store: &ConfigStore) {
+    match store.guarded_rollback_summary(SystemTime::now()) {
+        Ok(Some(summary)) => {
+            let phase = match summary.phase {
+                GuardedRollbackPhase::AwaitingRestart => "尚未重启生效",
+                GuardedRollbackPhase::AwaitingConfirmation => "等待确认",
+                GuardedRollbackPhase::Expired => "确认已超时",
+            };
+            let scheduled = if summary.scheduled {
+                "已登记"
+            } else {
+                "未登记"
+            };
+            println!("守护设置候选：{phase}");
+            println!("下次启动回滚：{scheduled}");
+        }
+        Ok(None) => {}
+        Err(_) => eprintln!("无法核对守护设置候选状态。"),
     }
 }
 

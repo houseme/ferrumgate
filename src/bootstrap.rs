@@ -607,6 +607,27 @@ fn mount_api_docs_modules(
 ) -> Result<ApiRouter> {
     // Mount production routes without launching schedulers or contacting external hosts.
     let _ = (store, settings, modules);
+    #[cfg(feature = "mod-waf")]
+    let router = if modules.iter().any(|id| id == fg_waf::CONFIG_NAME) {
+        store.save(fg_waf::CONFIG_NAME, &fg_waf::FileConfig::default())?;
+        let inventory =
+            waf::prepare(store, settings, false)?.context("prepare WAF documentation fixture")?;
+        waf::mount(router, &inventory)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-webterminal")]
+    let router = if modules.iter().any(|id| id == fg_webterminal::CONFIG_NAME) {
+        store.save(
+            fg_webterminal::CONFIG_NAME,
+            &fg_webterminal::model::FileConfig::default(),
+        )?;
+        let inventory = webterminal::prepare(store, settings, false)?
+            .context("prepare Web Terminal documentation fixture")?;
+        webterminal::mount(router, &inventory)
+    } else {
+        router
+    };
     #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
     let router = if modules.iter().any(|id| id == fg_backup::CONFIG_NAME) {
         store.save(fg_backup::CONFIG_NAME, &fg_backup::FileConfig::default())?;

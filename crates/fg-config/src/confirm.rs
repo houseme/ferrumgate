@@ -114,6 +114,19 @@ pub enum GuardedRollback {
     Conflict,
 }
 
+/// Lifecycle phase of a current independent guarded settings candidate.
+pub enum GuardedRollbackPhase {
+    AwaitingRestart,
+    AwaitingConfirmation,
+    Expired,
+}
+
+/// Read-only projection for listing a guarded settings candidate.
+pub struct GuardedRollbackSummary {
+    pub phase: GuardedRollbackPhase,
+    pub scheduled: bool,
+}
+
 impl ConfirmResult {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -692,13 +705,17 @@ impl PendingStatus {
     pub fn guarded_restart_id(&self) -> Option<&str> {
         (self.wait_restart
             && !self.rollback
-            && !self.hold
             && is_zero_time(&self.applied)
+            && self.is_standalone_guarded())
+        .then_some(self.id.as_str())
+    }
+
+    fn is_standalone_guarded(&self) -> bool {
+        !self.hold
             && self.guarded_settings.is_some()
             && self.files.ferrumgate
             && !self.files.has_other
-            && valid_guarded_id(&self.id))
-        .then_some(self.id.as_str())
+            && valid_guarded_id(&self.id)
     }
 
     pub fn modules(&self) -> impl Iterator<Item = &'static str> {
@@ -786,6 +803,44 @@ pub fn read_status(dir: &Path) -> Result<Option<PendingStatus>> {
 }
 
 impl ConfigStore {
+    /// Observes a current guarded candidate without acquiring the pending-state
+    /// transaction lock or opening any file for writing.
+    pub fn guarded_rollback_summary(
+        &self,
+        now: SystemTime,
+    ) -> Result<Option<GuardedRollbackSummary>> {
+        let Some(mut file) = open_state(self.dir())? else {
+            return Ok(None);
+        };
+        let status: PendingStatus = decode_status(&mut file)?;
+        if !status.is_standalone_guarded() {
+            return Ok(None);
+        }
+        let phase = if status.wait_restart && is_zero_time(&status.applied) {
+            GuardedRollbackPhase::AwaitingRestart
+        } else if !status.wait_restart
+            && !is_zero_time(&status.applied)
+            && status
+                .created
+                .is_some_and(|created| status.applied >= created)
+            && status.applied < status.deadline
+        {
+            if now >= status.deadline {
+                GuardedRollbackPhase::Expired
+            } else {
+                GuardedRollbackPhase::AwaitingConfirmation
+            }
+        } else {
+            return Ok(None);
+        };
+        Ok(self
+            .guarded_candidate_matches(file)?
+            .then_some(GuardedRollbackSummary {
+                phase,
+                scheduled: status.rollback,
+            }))
+    }
+
     /// Reads the current management status. A superseded, unactivated
     /// guarded candidate is inactive. An activated candidate keeps its
     /// lifecycle status and requires a current settings match to confirm.
@@ -798,19 +853,22 @@ impl ConfigStore {
         if awaiting_restart
             || (status.guarded_settings.is_some() && status.is_applying(SystemTime::now()))
         {
-            // Use the same file generation and decode just the candidate.
-            // The archived configuration contents are skipped on both reads.
-            file.rewind()?;
-            let candidate: GuardedValue = decode_status(file)?;
-            let _settings = self.lock.lock().expect("config store lock poisoned");
-            let matches =
-                matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))?;
+            let matches = self.guarded_candidate_matches(file)?;
             if awaiting_restart && !matches {
                 return Ok(None);
             }
             status.guarded_candidate_matches = matches;
         }
         Ok(Some(status))
+    }
+
+    fn guarded_candidate_matches(&self, mut file: File) -> Result<bool> {
+        // Decode the candidate from the very same state file generation,
+        // without decoding any archived configuration.
+        file.rewind()?;
+        let candidate: GuardedValue = decode_status(file)?;
+        let _settings = self.lock.lock().expect("config store lock poisoned");
+        matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))
     }
 }
 

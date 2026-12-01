@@ -6278,6 +6278,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "fg-release-sig",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.3",

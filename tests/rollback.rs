@@ -147,6 +147,120 @@ async fn rollback_requires_yes_or_a_terminal() -> Result<()> {
 }
 
 #[tokio::test]
+async fn rollback_list_reports_only_current_guarded_settings_without_writing_state() -> Result<()> {
+    use std::{fs, time::SystemTime};
+
+    let directory = tempfile::tempdir()?;
+    let dir = directory.path();
+    let store = fg_config::ConfigStore::open(dir)?;
+    let original = br#"{"probe":"archived-content-marker"}"#;
+    let candidate = br#"{"probe":"https://fixture-user:secret-marker@fixture.invalid/"}"#;
+    store.write_raw("ferrumgate", original)?;
+    let pending = dir.join("pending-confirm.state");
+    let lock_path = dir.join(".pending-confirm.lock");
+    let list = || async {
+        let output =
+            tokio::time::timeout(DEADLINE, rollback_command(dir, &["--list"]).output()).await??;
+        assert!(output.status.success(), "{:?}", output.stderr);
+        assert!(output.stderr.is_empty());
+        let stdout = String::from_utf8(output.stdout)?;
+        for hidden in [
+            "archived-content-marker",
+            "secret-marker",
+            "fixture.invalid",
+            dir.to_str().unwrap(),
+        ] {
+            assert!(
+                !stdout.contains(hidden),
+                "guarded listing disclosed fixture data"
+            );
+        }
+        Ok::<_, anyhow::Error>(stdout)
+    };
+
+    assert_eq!(list().await?.trim(), "没有可回滚的配置历史");
+    assert!(!pending.exists());
+    assert!(!lock_path.exists());
+    store.save_settings_wait_restart(
+        Some(original),
+        candidate,
+        fg_config::confirm::DEFAULT_TIMEOUT,
+    )?;
+    let before = fs::read(&pending)?;
+    let lock_before = fs::read(&lock_path)?;
+    let id = fg_config::confirm::read_state(dir).unwrap().id;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock.try_lock()?;
+    let waiting = list().await?;
+    assert!(waiting.contains("守护设置候选：尚未重启生效"));
+    assert!(waiting.contains("下次启动回滚：未登记"));
+    assert!(!waiting.contains(&id));
+    assert_eq!(fs::read(&pending)?, before);
+    assert_eq!(
+        store.load_raw("ferrumgate")?.as_deref(),
+        Some(candidate.as_slice())
+    );
+    assert!(!dir.join("rollback-request.state").exists());
+    drop(lock);
+    assert_eq!(fs::read(&lock_path)?, lock_before);
+
+    let generation = store.pending_generation()?.unwrap();
+    assert!(store.schedule_guarded_rollback(&generation)?);
+    let scheduled_before = fs::read(&pending)?;
+    let scheduled = list().await?;
+    assert!(scheduled.contains("守护设置候选：尚未重启生效"));
+    assert!(scheduled.contains("下次启动回滚：已登记"));
+    assert!(!scheduled.contains(&id));
+    assert_eq!(fs::read(&pending)?, scheduled_before);
+    assert_eq!(fs::read(&lock_path)?, lock_before);
+
+    let replacement = br#"{"probe":"newer-settings-marker"}"#;
+    store.write_raw("ferrumgate", replacement)?;
+    assert_eq!(list().await?.trim(), "没有可回滚的配置历史");
+    assert_eq!(fs::read(&pending)?, scheduled_before);
+    assert_eq!(
+        store.load_raw("ferrumgate")?.as_deref(),
+        Some(replacement.as_slice())
+    );
+
+    // Keep the same guarded record while exercising the activated phases
+    // against explicit past and future deadlines.
+    store.write_raw("ferrumgate", candidate)?;
+    let now = SystemTime::now();
+    let mut activated: serde_json::Value = serde_json::from_slice(&before)?;
+    activated["waitRestart"] = json!(false);
+    activated["created"] = json!(now - Duration::from_secs(120));
+    activated["applied"] = json!(now - Duration::from_secs(60));
+    for (deadline, phase) in [
+        (now + DEADLINE, "等待确认"),
+        (now - Duration::from_secs(1), "确认已超时"),
+    ] {
+        activated["deadline"] = json!(deadline);
+        let active_before = serde_json::to_vec(&activated)?;
+        fs::write(&pending, &active_before)?;
+        let listing = list().await?;
+        assert!(
+            listing.contains(&format!("守护设置候选：{phase}")),
+            "{listing}"
+        );
+        assert!(listing.contains("下次启动回滚：未登记"));
+        assert_eq!(fs::read(&pending)?, active_before);
+    }
+
+    activated["hold"] = json!(true);
+    let batch = serde_json::to_vec(&activated)?;
+    fs::write(&pending, &batch)?;
+    assert_eq!(list().await?.trim(), "没有可回滚的配置历史");
+    assert_eq!(fs::read(&pending)?, batch);
+    assert_eq!(fs::read(&lock_path)?, lock_before);
+    assert!(!dir.join("rollback-request.state").exists());
+    Ok(())
+}
+
+#[tokio::test]
 async fn rollback_pending_schedules_startup_recovery_without_changing_the_settings() -> Result<()> {
     use anyhow::Context as _;
     use tokio::io::{AsyncBufReadExt, BufReader};

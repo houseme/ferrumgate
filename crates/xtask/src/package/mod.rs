@@ -30,7 +30,7 @@ use crate::package::docker::{
 use crate::package::fpk::{FpkPlatform, build_fpk, fpk_filename, stage_fpk_project};
 use crate::package::luci::stage_luci_tree;
 use crate::package::openwrt::{build_openwrt_packages, find_openwrt_arch, stage_openwrt_tree};
-use crate::package::tar::build_tar_gz;
+use crate::package::tar::{ArchiveOptions, build_tar_gz};
 use crate::package::targets::{Kind, TARGETS, find_target, parse_targets};
 
 pub fn run(root: &Path, args: &[String]) -> Result<()> {
@@ -184,6 +184,7 @@ fn run_tar(root: &Path, args: &[String]) -> Result<()> {
     let mut target_id: Option<String> = None;
     let mut out_dir = root.join("dist");
     let mut profile: Option<String> = None;
+    let mut admin_ui_dir: Option<PathBuf> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -197,6 +198,7 @@ fn run_tar(root: &Path, args: &[String]) -> Result<()> {
             "--target" => target_id = Some(value.clone()),
             "--out" => out_dir = PathBuf::from(value),
             "--profile" => profile = Some(value.clone()),
+            "--admin-ui-dir" => admin_ui_dir = Some(PathBuf::from(value)),
             other => bail!("package tar: unknown flag `{other}`"),
         }
         i += 2;
@@ -214,7 +216,10 @@ fn run_tar(root: &Path, args: &[String]) -> Result<()> {
         &root.join("README.md"),
         &version,
         target,
-        profile.as_deref(),
+        ArchiveOptions {
+            profile: profile.as_deref(),
+            admin_ui_dir: admin_ui_dir.as_deref(),
+        },
         &out_dir,
     )?;
     println!("package tar: wrote {}", archive.display());
@@ -423,6 +428,7 @@ fn print_help() {
     println!("  resolve [flags]           resolve modules/features/profile (WP-90)");
     println!("  build [flags]             compile release binaries with version metadata");
     println!("  tar [flags]               create deterministic .tar.gz release archive");
+    println!("    --admin-ui-dir <path>   add a published xtask ui-build bundle to a Unix tar");
     println!("  fpk [flags]               stage and build fnOS .fpk package");
     println!("  openwrt [flags]           stage and build OpenWrt .ipk/.apk packages");
     println!("  luci [flags]              stage arch-independent luci-app-ferrumgate");
