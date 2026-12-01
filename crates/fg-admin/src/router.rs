@@ -1,6 +1,11 @@
-use std::{collections::BTreeSet, io::Write, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    io::{ErrorKind, Write},
+    path::Path,
+    sync::Arc,
+};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     body::{Bytes, HttpBody},
@@ -683,6 +688,25 @@ impl Admin {
 
     pub fn export(&self, directory: &Path) -> Result<()> {
         std::fs::create_dir_all(directory)?;
+        let json_path = directory.join("openapi.json");
+        let markdown_path = directory.join("API.md");
+        // Reject a pre-existing incompatible destination before publishing either artifact.
+        for path in [&json_path, &markdown_path] {
+            let file_type = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => metadata.file_type(),
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("inspect API documentation destination {}", path.display())
+                    });
+                }
+            };
+            ensure!(
+                file_type.is_file() || file_type.is_symlink(),
+                "API documentation destination must be a file: {}",
+                path.display()
+            );
+        }
         let mut json_file = tempfile::NamedTempFile::new_in(directory)?;
         serde_json::to_writer_pretty(&mut json_file, self.document())?;
         writeln!(json_file)?;
@@ -704,8 +728,8 @@ impl Admin {
                 route.method, route.path, route.summary, access
             )?;
         }
-        json_file.persist(directory.join("openapi.json"))?;
-        markdown.persist(directory.join("API.md"))?;
+        json_file.persist(json_path)?;
+        markdown.persist(markdown_path)?;
         Ok(())
     }
 }

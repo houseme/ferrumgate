@@ -917,6 +917,33 @@ fn api_docs_lists_optional_module_availability_without_a_directory() -> Result<(
     Ok(())
 }
 
+#[test]
+fn api_docs_preserves_existing_artifacts_when_a_destination_is_blocked() -> Result<()> {
+    for (blocked, previous) in [("API.md", "openapi.json"), ("openapi.json", "API.md")] {
+        let directory = tempfile::tempdir()?;
+        let blocked = directory.path().join(blocked);
+        let previous = directory.path().join(previous);
+        std::fs::create_dir(&blocked)?;
+        let contents = b"earlier export\n";
+        std::fs::write(&previous, contents)?;
+
+        let result = Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .arg("api-docs")
+            .arg(directory.path())
+            .output()?;
+        assert!(!result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("API documentation destination must be a file"),
+            "{stderr}"
+        );
+        assert!(blocked.is_dir());
+        assert_eq!(std::fs::read(previous)?, contents);
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 2);
+    }
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.
