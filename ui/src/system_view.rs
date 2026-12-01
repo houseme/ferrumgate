@@ -151,7 +151,7 @@ fn read_notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn SystemView(administrator: bool, on_enrolled: Callback<()>) -> impl IntoView {
+pub fn SystemView(administrator: bool, on_factor_changed: Callback<bool>) -> impl IntoView {
     let info = LocalResource::new(|| api::get::<BuildInfo>("api/system/info"));
     let logs = Action::new_local(|_: &()| async {
         api::get::<Vec<LogEntry>>(&format!("api/logs?limit={LOG_LIMIT}")).await
@@ -172,7 +172,7 @@ pub fn SystemView(administrator: bool, on_enrolled: Callback<()>) -> impl IntoVi
             <UpdateStateView/>
             <PublicAddressView/>
             <SecurityView/>
-            {administrator.then(|| view! { <TwoFactorView on_enrolled/> })}
+            {administrator.then(|| view! { <TwoFactorView on_factor_changed/> })}
             {administrator.then(|| view! { <ReadonlyAccountsView/> })}
             <LogSourcesView/>
             <section class="module-panel">
