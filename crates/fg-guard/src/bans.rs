@@ -309,6 +309,11 @@ impl GuardService {
         self.table.count(SystemTime::now(), filter)
     }
 
+    /// Returns the filtered page and its total from the same table read.
+    pub fn page(&self, filter: &BanFilter) -> (Vec<Entry>, usize) {
+        self.table.page(SystemTime::now(), filter)
+    }
+
     /// Lock-free hot path query for other modules (web service
     /// accessCheck, L4 source rules, knock packet handling).
     pub fn is_banned(&self, ip: IpAddr) -> bool {

@@ -884,17 +884,24 @@ impl BanTable {
     /// Filtered, paged listing, newest first. Expired entries are skipped
     /// unless `include_expired` is set.
     pub fn list(&self, now: SystemTime, filter: &BanFilter) -> Vec<Entry> {
+        self.page(now, filter).0
+    }
+
+    /// Returns the page and the total number of matches from one table read.
+    pub fn page(&self, now: SystemTime, filter: &BanFilter) -> (Vec<Entry>, usize) {
         let matches = self.collect(now, filter);
+        let total = matches.len();
         let limit = if filter.limit == 0 {
             DEFAULT_PAGE_LIMIT
         } else {
             filter.limit.min(MAX_PAGE_LIMIT)
         };
-        matches
+        let page = matches
             .into_iter()
             .skip(filter.offset)
             .take(limit)
-            .collect()
+            .collect();
+        (page, total)
     }
 
     /// Number of entries matching the filter, ignoring pagination.
@@ -929,6 +936,7 @@ impl BanTable {
             })
             .cloned()
             .collect();
+        drop(inner);
         matches.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.key.cmp(&b.key)));
         matches
     }

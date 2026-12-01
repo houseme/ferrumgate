@@ -7,15 +7,29 @@ use axum::{
     http::{Method, StatusCode},
     response::IntoResponse,
 };
-use fg_admin::{ApiError, ApiRouter, SettingsState};
+use fg_admin::{ApiError, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
 use fg_guard::{
     ManagedGuard,
     routes::{BansQuery, bans_view},
 };
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::Semaphore;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UnbanQuery {
+    /// A host IP or a CIDR containing all entries to remove.
+    target: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct UnbanResult {
+    removed: usize,
+}
 
 pub(super) fn prepare(
     store: &ConfigStore,
@@ -46,7 +60,9 @@ pub(super) fn mount(
     let configured = guard.config();
     let engine = guard.engine();
     let service = guard.engine().service().clone();
+    let unban = service.clone();
     let readers = Arc::new(Semaphore::new(2));
+    let writer = Arc::new(Semaphore::new(1));
 
     router
         .route(
@@ -124,6 +140,36 @@ pub(super) fn mount(
                             .into_response()
                     }
                 }
+            },
+        )
+        .modeled_route(
+            Method::DELETE,
+            "/api/guard/bans",
+            "Remove bans covered by the specified IP or CIDR",
+            RouteModels::default()
+                .query::<UnbanQuery>()
+                .response::<UnbanResult>(),
+            move |query: Result<Query<UnbanQuery>, QueryRejection>| async move {
+                let Query(query) =
+                    query.map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid query"))?;
+                let permit = writer.try_acquire_owned().map_err(|_| {
+                    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "guard updates are busy")
+                })?;
+                let removed = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    unban.unban(&query.target)
+                })
+                .await
+                .map_err(|_| {
+                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "guard update failed")
+                })?
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "target must be an IP address or CIDR network",
+                    )
+                })?;
+                Ok::<_, ApiError>(Json(UnbanResult { removed }))
             },
         )
 }

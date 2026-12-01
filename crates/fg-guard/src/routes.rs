@@ -288,8 +288,7 @@ pub fn bans_view(
         offset: params.offset.unwrap_or(0),
         limit: params.limit.unwrap_or(0),
     };
-    let bans = service.list(&filter);
-    let total = service.count(&filter);
+    let (bans, total) = service.page(&filter);
     Json(json!({ "bans": bans, "total": total })).into_response()
 }
 

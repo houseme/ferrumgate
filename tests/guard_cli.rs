@@ -127,12 +127,21 @@ async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
 }
 
 async fn get(addr: SocketAddr, path: &str, token: Option<&str>) -> Result<(StatusCode, Value)> {
+    admin_request(Method::GET, addr, path, token).await
+}
+
+async fn admin_request(
+    method: Method,
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+) -> Result<(StatusCode, Value)> {
     timeout(DEADLINE, async {
         let io = TokioIo::new(TcpStream::connect(addr).await?);
         let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
         tokio::spawn(connection);
         let mut builder = Request::builder()
-            .method(Method::GET)
+            .method(method)
             .uri(path)
             .header(header::HOST, addr.to_string())
             .header(header::CONNECTION, "close");
@@ -172,6 +181,7 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
         )
     };
     let (_, guard_read) = token("guard", "guard:read")?;
+    let (_, guard_write) = token("guard-write", "guard:write")?;
     let (_, status_read) = token("status", "status:read")?;
     drop(tokens);
 
@@ -212,6 +222,10 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     let (_, spec) = get(address, "/api/openapi.json", Some(&guard_read)).await?;
     assert!(spec["paths"]["/api/guard/bans"]["get"].is_object());
     assert!(spec["paths"]["/api/guard/bans"]["post"].is_null());
+    let unban = &spec["paths"]["/api/guard/bans"]["delete"];
+    assert_eq!(unban["x-required-scope"], "guard:write");
+    assert_eq!(unban["parameters"][0]["name"], "target");
+    assert_eq!(unban["parameters"][0]["required"], true);
     child.kill().await?;
     assert!(!store.data_dir("guard")?.exists());
 
@@ -226,7 +240,9 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     )?;
     let guard = fg_guard::ManagedGuard::configured(&store, fg_core::events::EventBus::default())?
         .context("load guard fixture")?;
-    guard.engine().service().ban_manual("192.0.2.42", -1)?;
+    for target in ["192.0.2.41", "192.0.2.42", "192.0.2.0/24", "198.51.100.17"] {
+        guard.engine().service().ban_manual(target, -1)?;
+    }
     guard.engine().service().flush()?;
     drop(guard);
     let (mut child, address) = start(&store).await?;
@@ -235,10 +251,81 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert_eq!(view["persistent"], true);
     assert_eq!(view["trafficEnforcement"], false);
     assert_eq!(view["webEnforcement"], false);
-    assert_eq!(view["bans"], 1);
-    let (status, view) = get(address, "/api/guard/bans", Some(&guard_read)).await?;
+    assert_eq!(view["bans"], 4);
+    let remove = "/api/guard/bans?target=192.0.2.32%2F27";
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(guard_read.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            admin_request(Method::DELETE, address, remove, credential)
+                .await?
+                .0,
+            expected
+        );
+    }
+    for malformed in [
+        "/api/guard/bans?target=invalid",
+        "/api/guard/bans?target=192.0.2.41&target=192.0.2.42",
+    ] {
+        assert_eq!(
+            admin_request(Method::DELETE, address, malformed, Some(&guard_write))
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (_, before) = get(address, "/api/guard/bans", Some(&guard_read)).await?;
+    assert_eq!(before["total"], 4);
+
+    for count in [2, 0] {
+        let (status, result) =
+            admin_request(Method::DELETE, address, remove, Some(&guard_write)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, json!({"removed": count}));
+    }
+    let (status, after) = get(address, "/api/guard/bans", Some(&guard_read)).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(view["bans"][0]["key"], "192.0.2.42");
+    assert_eq!(after["total"], 2);
+    let left: Vec<_> = after["bans"]
+        .as_array()
+        .context("ban entries")?
+        .iter()
+        .filter_map(|ban| ban["key"].as_str())
+        .collect();
+    assert!(left.contains(&"192.0.2.0/24"));
+    assert!(left.contains(&"198.51.100.17"));
+
+    let bans_path = store.data_dir("guard")?.join("bans.json");
+    timeout(DEADLINE, async {
+        loop {
+            let file: fg_net::banlist::BanFile =
+                serde_json::from_slice(&tokio::fs::read(&bans_path).await?)?;
+            if file.bans.len() == 2 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    child.kill().await?;
+
+    let audit = std::fs::read_to_string(dir.path().join("audit.log"))?;
+    let audit = audit
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert!(audit.iter().any(|entry| {
+        entry["actor"] == "api-token:guard-write"
+            && entry["method"] == "DELETE"
+            && entry["path"] == "/api/guard/bans"
+            && entry["category"] == "change"
+            && entry["status"] == 200
+    }));
+    let (mut child, address) = start(&store).await?;
+    let (status, restored) = get(address, "/api/guard/bans", Some(&guard_read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(restored, after);
     child.kill().await?;
     Ok(())
 }
