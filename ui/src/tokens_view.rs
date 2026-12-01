@@ -42,6 +42,43 @@ impl TokenRow {
 struct TokenScopes {
     display: String,
     readonly: Option<String>,
+    grants: Box<[String]>,
+    truncated: bool,
+}
+
+impl TokenScopes {
+    fn from_grants(mut grants: Vec<String>) -> Self {
+        let readonly = match grants.as_slice() {
+            [scope] if issuance::read_scope(scope) => Some(scope.clone()),
+            _ => None,
+        };
+        grants.retain(|scope| valid_scope(scope));
+        let truncated = grants.len() > MAX_SCOPES;
+        grants.truncate(MAX_SCOPES);
+        let mut display = grants.join("、");
+        if truncated {
+            display.push('…');
+        }
+        Self {
+            display,
+            readonly,
+            grants: grants.into_boxed_slice(),
+            truncated,
+        }
+    }
+
+    fn matches_grant(&self, domain: &str, level: GrantFilter) -> bool {
+        if domain.is_empty() && matches!(level, GrantFilter::Any) {
+            return true;
+        }
+        self.grants.iter().any(|scope| {
+            scope == "*"
+                || scope.split_once(':').is_some_and(|(granted, access)| {
+                    (domain.is_empty() || granted == "*" || granted == domain)
+                        && (!matches!(level, GrantFilter::Write) || access == "write")
+                })
+        })
+    }
 }
 
 struct TokenList {
@@ -88,6 +125,21 @@ impl UsageFilter {
             Self::Unrecorded => row.last_used_at.is_none(),
         }
     }
+}
+
+#[derive(Clone, Copy, Default)]
+enum GrantFilter {
+    #[default]
+    Any,
+    Read,
+    Write,
+}
+
+struct TokenFilters<'a> {
+    query: &'a str,
+    usage: UsageFilter,
+    domain: &'a str,
+    grant: GrantFilter,
 }
 
 #[derive(Deserialize)]
@@ -173,22 +225,7 @@ fn decode_name<'de, D: Deserializer<'de>>(decoder: D) -> Result<Option<String>, 
 }
 
 fn decode_scopes<'de, D: Deserializer<'de>>(decoder: D) -> Result<TokenScopes, D::Error> {
-    let mut scopes = Vec::<String>::deserialize(decoder)?;
-    let readonly = match scopes.as_slice() {
-        [scope] if issuance::read_scope(scope) => Some(scope.clone()),
-        _ => None,
-    };
-    scopes.retain(|scope| valid_scope(scope));
-    let truncated = scopes.len() > MAX_SCOPES;
-    scopes.truncate(MAX_SCOPES);
-    let mut label = scopes.join("、");
-    if truncated {
-        label.push('…');
-    }
-    Ok(TokenScopes {
-        display: label,
-        readonly,
-    })
+    Vec::<String>::deserialize(decoder).map(TokenScopes::from_grants)
 }
 
 fn valid_scope(scope: &str) -> bool {
@@ -232,6 +269,8 @@ pub fn TokensView() -> impl IntoView {
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1_usize);
     let usage = RwSignal::new(UsageFilter::default());
+    let domain = RwSignal::new(String::new());
+    let grant = RwSignal::new(GrantFilter::default());
     let issue_state = RwSignal::new(issuance::State::Closed);
     let busy = move || tokens.pending().get() || issue_state.with(issuance::State::submitting);
     let token_list = tokens.value();
@@ -369,6 +408,26 @@ pub fn TokensView() -> impl IntoView {
                         <option value="recorded">"有使用记录"</option>
                         <option value="unrecorded">"暂无使用记录"</option>
                     </select>
+                    <label for="tokens-grant-domain">"授权域（精确匹配）"</label>
+                    <input id="tokens-grant-domain" type="search" maxlength="64"
+                        placeholder="留空不限，* 表示全域授权"
+                        on:input=move |event| {
+                            domain.set(event_target_value(&event).trim().to_owned());
+                            page.set(1);
+                        }/>
+                    <label for="tokens-grant-level">"授权级别"</label>
+                    <select id="tokens-grant-level" on:change=move |event| {
+                        grant.set(match event_target_value(&event).as_str() {
+                            "read" => GrantFilter::Read,
+                            "write" => GrantFilter::Write,
+                            _ => GrantFilter::Any,
+                        });
+                        page.set(1);
+                    }>
+                        <option value="">"全部"</option>
+                        <option value="read">"涵盖读取"</option>
+                        <option value="write">"包含写授权"</option>
+                    </select>
                 </div>
                 {move || {
                     if tokens.pending().get() {
@@ -382,7 +441,11 @@ pub fn TokensView() -> impl IntoView {
                         Some(Ok(list)) if list.rows.is_empty() => view! {
                             <p class="list-empty" role="status">"暂无 API 令牌。"</p>
                         }.into_any(),
-                        Some(Ok(list)) => token_table(list, &query.get(), usage.get(), page, rotate_open, revoke_open, issue_state),
+                        Some(Ok(list)) => token_table(
+                            list,
+                            TokenFilters { query: &query.get(), usage: usage.get(), domain: &domain.get(), grant: grant.get() },
+                            page, rotate_open, revoke_open, issue_state,
+                        ),
                     })
                 }}
             </section>
@@ -552,22 +615,38 @@ fn scope_table(domains: &[ScopeRow], query: &str) -> AnyView {
 
 fn token_table(
     tokens: &TokenList,
-    query: &str,
-    usage: UsageFilter,
+    filters: TokenFilters<'_>,
     page: RwSignal<usize>,
     rotate_open: Callback<String>,
     revoke_open: Callback<String>,
     state: RwSignal<issuance::State>,
 ) -> AnyView {
+    if !filters.domain.is_empty() && filters.domain != "*" && !valid_scope_domain(filters.domain) {
+        return view! { <p class="list-empty" role="status">"请输入小写权限域，或使用 * 匹配全域授权。"</p> }.into_any();
+    }
     let mut matching = list::filter_sorted(
         &tokens.rows,
-        query,
+        filters.query,
         |row| [row.display_name(), row.scopes.display.as_str()],
         |_, _| Ordering::Equal,
     );
-    matching.retain(|row| usage.matches(row));
+    let grant_filter_active =
+        !filters.domain.is_empty() || !matches!(filters.grant, GrantFilter::Any);
+    let mut incomplete = false;
+    matching.retain(|row| {
+        if !filters.usage.matches(row) {
+            return false;
+        }
+        incomplete |= grant_filter_active && row.scopes.truncated;
+        row.scopes.matches_grant(filters.domain, filters.grant)
+    });
     if matching.is_empty() {
-        return view! { <p class="list-empty" role="status">"没有匹配的令牌。"</p> }.into_any();
+        let message = if incomplete {
+            "在可核对的权限中没有找到匹配令牌。"
+        } else {
+            "没有匹配的令牌。"
+        };
+        return view! { <p class="list-empty" role="status">{message}</p> }.into_any();
     }
     let window = list::paginate(&matching, page.get(), PAGE_SIZE);
     let current = window.number;
@@ -632,6 +711,7 @@ fn token_table(
         })
         .collect_view();
     view! {
+        {incomplete.then(|| view! { <p class="list-empty" role="status">"部分令牌的权限清单已截断，只按可核对项筛选。"</p> })}
         <div class="table-scroll">
             <table aria-label="API 令牌状态">
                 <thead><tr>
@@ -750,6 +830,55 @@ mod tests {
         assert!(rows[1].expires_at.is_none());
         assert!(UsageFilter::Unrecorded.matches(&rows[1]));
         assert!(!UsageFilter::Recorded.matches(&rows[1]));
+    }
+
+    #[test]
+    fn exact_grant_filter_keeps_domain_and_access_bound_to_the_same_grant() {
+        let grants = |values: &[&str]| {
+            TokenScopes::from_grants(values.iter().map(|value| (*value).into()).collect())
+        };
+        let combined = grants(&["webservice:read", "storage:write", "webservice-extra:write"]);
+        assert!(combined.matches_grant("webservice", GrantFilter::Read));
+        assert!(!combined.matches_grant("webservice", GrantFilter::Write));
+        assert!(combined.matches_grant("storage", GrantFilter::Read));
+        assert!(combined.matches_grant("storage", GrantFilter::Write));
+        assert!(!combined.matches_grant("web", GrantFilter::Any));
+        assert!(!combined.matches_grant("*", GrantFilter::Any));
+        assert!(combined.matches_grant("", GrantFilter::Write));
+
+        let full_read = grants(&["*:read", "webservice:write"]);
+        assert!(full_read.matches_grant("*", GrantFilter::Read));
+        assert!(full_read.matches_grant("other-domain", GrantFilter::Read));
+        assert!(!full_read.matches_grant("*", GrantFilter::Write));
+        assert!(!full_read.matches_grant("other-domain", GrantFilter::Write));
+        assert!(full_read.matches_grant("webservice", GrantFilter::Write));
+
+        for scope in ["*", "*:write"] {
+            let global = grants(&[scope]);
+            assert!(global.matches_grant("*", GrantFilter::Write));
+            assert!(global.matches_grant("another-domain", GrantFilter::Read));
+            assert!(global.matches_grant("another-domain", GrantFilter::Write));
+        }
+
+        let invalid = grants(&["bad:exec", "webservice:write:read"]);
+        assert!(invalid.matches_grant("", GrantFilter::Any));
+        assert!(!invalid.matches_grant("", GrantFilter::Read));
+        assert!(!invalid.matches_grant("webservice", GrantFilter::Any));
+    }
+
+    #[test]
+    fn grant_filter_does_not_promote_incomplete_or_secret_shaped_scope_data() {
+        let secret_scope = format!("gtl_{}:write", "a".repeat(48));
+        let mut grants = vec!["logs:read".to_owned(); MAX_SCOPES];
+        grants.extend([secret_scope, "storage:write".into()]);
+        let scopes = TokenScopes::from_grants(grants);
+        assert!(scopes.truncated);
+        assert_eq!(scopes.grants.len(), MAX_SCOPES);
+        assert!(scopes.display.ends_with('…'));
+        assert!(!scopes.display.contains("gtl_"));
+        assert!(scopes.matches_grant("logs", GrantFilter::Read));
+        assert!(!scopes.matches_grant("storage", GrantFilter::Write));
+        assert!(!scopes.matches_grant("*", GrantFilter::Write));
     }
 
     #[test]

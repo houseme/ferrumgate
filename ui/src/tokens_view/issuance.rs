@@ -210,10 +210,7 @@ impl Issued {
         let row = TokenRow {
             id: self.token.id,
             name: Some(self.token.name),
-            scopes: TokenScopes {
-                display: scope.to_owned(),
-                readonly: Some(scope.to_owned()),
-            },
+            scopes: TokenScopes::from_grants(vec![scope.to_owned()]),
             disabled: false,
             expired: false,
             legacy: Some(false),
