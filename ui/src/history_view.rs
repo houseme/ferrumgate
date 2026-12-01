@@ -2,10 +2,14 @@ use leptos::prelude::*;
 use serde::Deserialize;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::{self, Error};
+use crate::{
+    api::{self, Error},
+    list::{Page, paginate},
+};
 
 const MAX_CONFIGS: usize = 256;
 const MAX_VERSIONS: usize = 30;
+const VERSIONS_PER_PAGE: usize = 10;
 
 #[derive(Deserialize)]
 struct ConfigList {
@@ -62,6 +66,10 @@ impl VersionList {
         self.versions.truncate(MAX_VERSIONS);
         self.versions.retain(Version::has_safe_labels);
         self
+    }
+
+    fn page(&self, requested: usize) -> Page<'_, Version> {
+        paginate(&self.versions, requested, VERSIONS_PER_PAGE)
     }
 }
 
@@ -150,10 +158,26 @@ pub fn HistoryView() -> impl IntoView {
         }
     });
     let selected = RwSignal::new(String::new());
+    let page = RwSignal::new(1_usize);
     let comparison = RwSignal::new(None);
     let busy =
         move || configs.pending().get() || versions.pending().get() || comparison.with(comparing);
     configs.dispatch(());
+    Effect::new(move |_| {
+        if versions.pending().get() {
+            return;
+        }
+        let requested = page.get_untracked();
+        let current = versions.value().with(|value| {
+            value
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .map(|list| list.page(requested).number)
+        });
+        if let Some(current) = current.filter(|current| *current != requested) {
+            page.set(current);
+        }
+    });
 
     view! {
         <section class="overview" aria-labelledby="history-heading">
@@ -164,14 +188,17 @@ pub fn HistoryView() -> impl IntoView {
                         if !configs.pending().get_untracked() && !versions.pending().get_untracked()
                             && !comparison.with_untracked(comparing)
                         {
-                            comparison.set(None);
-                            selected.set(String::new());
-                            versions.value().set(None);
-                            configs.dispatch(());
+                            batch(|| {
+                                comparison.set(None);
+                                selected.set(String::new());
+                                versions.value().set(None);
+                                page.set(1);
+                                configs.dispatch(());
+                            });
                         }
                     }>"刷新配置列表"</button>
             </div>
-            <section class="module-panel configuration-panel" aria-busy=move || busy().to_string()>
+            <section class="module-panel configuration-panel">
                 {move || {
                     let loading = view! { <p class="list-empty" role="status">"正在读取配置列表…"</p> };
                     if configs.pending().get() {
@@ -206,10 +233,13 @@ pub fn HistoryView() -> impl IntoView {
                                                 && !versions.pending().get_untracked()
                                                 && !comparison.with_untracked(comparing)
                                             {
-                                                comparison.set(None);
-                                                versions.value().set(None);
-                                                selected.set(name.clone());
-                                                versions.dispatch(name);
+                                                batch(|| {
+                                                    comparison.set(None);
+                                                    versions.value().set(None);
+                                                    page.set(1);
+                                                    selected.set(name.clone());
+                                                    versions.dispatch(name);
+                                                });
                                             }
                                         }>
                                         <option value="" disabled>"请选择配置"</option>
@@ -248,10 +278,12 @@ pub fn HistoryView() -> impl IntoView {
                         Some(Ok(list)) if list.versions.is_empty() => view! {
                             <p class="list-empty" role="status">"此配置暂无历史版本。"</p>
                         }.into_any(),
-                        Some(Ok(list)) => version_table(list, &selected.get_untracked(), comparison).into_any(),
+                        Some(Ok(list)) => version_table(list, &selected.get_untracked(), page, comparison).into_any(),
                     })
                 }}
-                {move || comparison.with(|state| state.as_ref().map(comparison_view))}
+                <div id="history-comparison">
+                    {move || comparison.with(|state| state.as_ref().map(comparison_view))}
+                </div>
             </section>
         </section>
     }
@@ -260,11 +292,15 @@ pub fn HistoryView() -> impl IntoView {
 fn version_table(
     list: &VersionList,
     name: &str,
+    page: RwSignal<usize>,
     comparison: RwSignal<Option<ComparisonLoad>>,
 ) -> impl IntoView + use<> {
     let truncated = list.truncated;
-    let rows = list
-        .versions
+    let window = list.page(page.get());
+    let current = window.number;
+    let count = window.count;
+    let total = list.versions.len();
+    let rows = window.rows
         .iter()
         .map(|version| {
             let id = version.id.clone();
@@ -273,7 +309,11 @@ fn version_table(
             let size = format!("{} 字节", version.size);
             let query_name = name.to_owned();
             let query_version = id.clone();
+            let selected_id = id.clone();
             let compare_label = format!("对比当前配置 · {id}");
+            let selected = Memo::new(move |_| {
+                comparison.with(|state| state.as_ref().is_some_and(|load| load.version == selected_id))
+            });
             view! {
                 <tr>
                     <th scope="row"><code>{id}</code></th>
@@ -281,9 +321,11 @@ fn version_table(
                     <td>{size}</td>
                     <td>
                         <button class="quiet" type="button" aria-label=compare_label
+                            aria-controls="history-comparison" aria-current=move || selected.get().then_some("true")
                             disabled=move || comparison.with(comparing)
                             on:click=move |_| compare_version(comparison, &query_name, &query_version)
                         >"对比当前配置"</button>
+                        {move || selected.get().then(|| view! { <small class="help">"当前对比版本"</small> })}
                     </td>
                 </tr>
             }
@@ -302,6 +344,15 @@ fn version_table(
                 <tbody>{rows}</tbody>
             </table>
         </div>
+        {(count > 1).then(|| view! {
+            <nav class="list-pagination" aria-label="历史版本分页">
+                <button type="button" class="quiet" disabled={current <= 1}
+                    on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
+                <span role="status">{format!("第 {current}/{count} 页，共 {total} 个版本")}</span>
+                <button type="button" class="quiet" disabled={current >= count}
+                    on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
+            </nav>
+        })}
     }
 }
 
@@ -342,7 +393,7 @@ fn comparison_view(load: &ComparisonLoad) -> impl IntoView + use<> {
         }
     };
     view! {
-        <section id="history-comparison" aria-labelledby="history-comparison-heading">
+        <section aria-labelledby="history-comparison-heading">
             <h2 id="history-comparison-heading">"配置对比摘要"</h2>
             <p class="help">"当前配置相对此历史版本的顶层字段变化 "<code>{version}</code></p>
             {details}
@@ -435,5 +486,33 @@ mod tests {
         assert_eq!(list.versions[0].id, "20261201T012345.000000030Z");
         assert_eq!(list.versions[0].size, 30);
         assert_eq!(list.versions[1].id, "20261201T012345.000000028Z");
+    }
+
+    #[test]
+    fn history_pages_keep_version_order_and_clamp_after_refresh() {
+        let mut list = VersionList {
+            versions: (1..=MAX_VERSIONS)
+                .rev()
+                .map(|index| Version {
+                    id: format!("20261201T012345.{index:09}Z"),
+                    time: "2026-12-01T01:23:45Z".into(),
+                    size: index as u64,
+                })
+                .collect(),
+            truncated: true,
+        };
+        assert_eq!(list.page(1).rows.len(), VERSIONS_PER_PAGE);
+        assert_eq!(list.page(1).rows[0].size, 30);
+        assert_eq!(list.page(3).rows[0].size, 10);
+
+        let removed = list.versions.split_off(17);
+        let clamped = list.page(3);
+        assert_eq!(
+            (clamped.number, clamped.count, clamped.rows.len()),
+            (2, 2, 7)
+        );
+        let remembered = clamped.number;
+        list.versions.extend(removed);
+        assert_eq!(list.page(remembered).rows[0].size, 20);
     }
 }
