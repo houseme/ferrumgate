@@ -742,6 +742,61 @@ fn api_docs_rejects_uncompiled_inventory_modules() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn api_docs_lists_optional_module_availability_without_a_directory() -> Result<()> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Availability {
+        id: String,
+        available: bool,
+    }
+
+    let workspace = tempfile::tempdir()?;
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .current_dir(workspace.path())
+            .env("FERRUMGATE_CONFIG_DIR", workspace.path().join("deployment"))
+            .arg("api-docs")
+            .args(args)
+            .output()
+    };
+    let output = run(&["--list-modules"])?;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    let modules: Vec<Availability> = serde_json::from_slice(&output.stdout)?;
+    assert!(modules.windows(2).all(|pair| pair[0].id < pair[1].id));
+    for (id, available) in [
+        (
+            "backup",
+            cfg!(all(feature = "mod-backup", feature = "mod-storage")),
+        ),
+        ("cron", cfg!(feature = "mod-cron")),
+        ("docker", cfg!(all(unix, feature = "mod-docker"))),
+        ("storage", cfg!(feature = "mod-storage")),
+        ("waf", cfg!(feature = "mod-waf")),
+    ] {
+        let found = modules.iter().find(|module| module.id == id);
+        assert_eq!(
+            found.map(|module| module.available),
+            Some(available),
+            "{id}"
+        );
+    }
+    assert!(modules.iter().all(|module| module.id != "portforward"));
+
+    for args in [
+        &[][..],
+        &["--module", "cron"][..],
+        &["--list-modules", "unused-output"][..],
+        &["--list-modules", "--module", "cron"][..],
+    ] {
+        let result = run(args)?;
+        assert!(!result.status.success(), "{args:?}");
+        assert!(result.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(std::fs::read_dir(workspace.path())?.count(), 0);
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.

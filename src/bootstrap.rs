@@ -22,6 +22,7 @@ use fg_auth::{AccountManager, LoginLimits, passkey::Url, token::TokenManager};
 use fg_config::{ConfigStore, confirm::GuardedRuntimeDeadline};
 use fg_core::{
     events::EventBus,
+    registry::Enabled,
     settings::{
         DEFAULT_LOCK_MINUTES, DEFAULT_LOGIN_GLOBAL_LIMIT, DEFAULT_MAX_LOGIN_FAILURES, Settings,
         management_bind_address,
@@ -524,6 +525,53 @@ fn mount_restart_route(router: ApiRouter, restart: RestartTrigger) -> ApiRouter 
     )
 }
 
+pub(crate) const API_DOCS_MODULES: [&str; 20] = [
+    "backup",
+    "cloudflared",
+    "cron",
+    "ddns",
+    "docker",
+    "easytier",
+    "filebrowser",
+    "frp",
+    "ftp",
+    "netbird",
+    "nettools",
+    "notify",
+    "perf",
+    "smb",
+    "storage",
+    "tailscale",
+    "waf",
+    "webdav",
+    "webterminal",
+    "wol",
+];
+
+fn check_api_docs_module(enabled: &Enabled, id: &str) -> Result<()> {
+    ensure!(
+        enabled.contains(id),
+        "API documentation module {id} is not built"
+    );
+    ensure!(
+        cfg!(unix) || id != "docker",
+        "Docker API documentation requires Unix socket support"
+    );
+    Ok(())
+}
+
+pub(crate) fn list_api_docs_modules() -> Result<()> {
+    let enabled = MANAGEMENT_REGISTRY.resolve_enabled(&[], false);
+    let modules = API_DOCS_MODULES.map(|id| {
+        serde_json::json!({
+            "id": id,
+            "available": check_api_docs_module(&enabled, id).is_ok(),
+        })
+    });
+    println!("{}", serde_json::to_string(&modules)?);
+    Ok(())
+}
+
 pub(crate) fn export_api_docs(directory: &Path, modules: &[String]) -> Result<()> {
     let disabled = if modules.is_empty() {
         Vec::new()
@@ -536,14 +584,7 @@ pub(crate) fn export_api_docs(directory: &Path, modules: &[String]) -> Result<()
     };
     let enabled = MANAGEMENT_REGISTRY.resolve_enabled(&disabled, false);
     for id in modules {
-        ensure!(
-            enabled.contains(id),
-            "API documentation module {id} is not built"
-        );
-        ensure!(
-            cfg!(unix) || id != "docker",
-            "Docker API documentation requires Unix socket support"
-        );
+        check_api_docs_module(&enabled, id)?;
     }
     // Handler state is built against a disposable store. Exporting the
     // catalogue never opens the operator's config or starts any listener.
