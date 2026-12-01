@@ -69,17 +69,14 @@ impl Task {
         }
     }
 
-    fn remark_expectation(&self) -> Option<RemarkExpectation> {
+    fn metadata_expectation(&self) -> Option<MetadataExpectation> {
         let remark = self.remark.as_deref()?;
-        if normalize_remark(remark) != Some(remark)
-            || self.name.is_empty()
-            || self.name.trim() != self.name
-            || self.name.chars().count() > TASK_NAME_MAX_CHARS
-            || self.name.chars().any(char::is_control)
+        if MetadataField::Remark.normalize(remark) != Some(remark)
+            || MetadataField::Name.normalize(&self.name) != Some(self.name.as_str())
         {
             return None;
         }
-        Some(RemarkExpectation {
+        Some(MetadataExpectation {
             name: self.name.clone(),
             remark: remark.to_owned(),
         })
@@ -87,26 +84,71 @@ impl Task {
 }
 
 #[derive(Clone, Serialize)]
-struct RemarkExpectation {
+struct MetadataExpectation {
     name: String,
     remark: String,
 }
 
 #[derive(Serialize)]
-struct RemarkUpdate<'a> {
-    remark: &'a str,
-    expected: &'a RemarkExpectation,
+struct MetadataUpdate<'a> {
+    #[serde(flatten)]
+    change: MetadataChange<'a>,
+    expected: &'a MetadataExpectation,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum MetadataChange<'a> {
+    Name(&'a str),
+    Remark(&'a str),
 }
 
 #[derive(Deserialize)]
-struct RemarkAck {
+struct MetadataAck {
     ok: bool,
 }
 
-enum RemarkEdit {
+#[derive(Clone, Copy)]
+enum MetadataField {
+    Name,
+    Remark,
+}
+
+impl MetadataField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Name => "名称",
+            Self::Remark => "备注",
+        }
+    }
+
+    fn max_chars(self) -> usize {
+        match self {
+            Self::Name => TASK_NAME_MAX_CHARS,
+            Self::Remark => TASK_REMARK_MAX_CHARS,
+        }
+    }
+
+    fn normalize(self, value: &str) -> Option<&str> {
+        let value = value.trim();
+        ((!value.is_empty() || matches!(self, Self::Remark))
+            && value.chars().count() <= self.max_chars()
+            && !value.chars().any(char::is_control))
+        .then_some(value)
+    }
+
+    fn value(self, expected: &MetadataExpectation) -> &str {
+        match self {
+            Self::Name => &expected.name,
+            Self::Remark => &expected.remark,
+        }
+    }
+}
+
+enum MetadataEdit {
     Closed,
-    Editing,
-    Review(String),
+    Editing(MetadataField),
+    Review(MetadataField, String),
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -298,12 +340,6 @@ fn saved_task_path(key: &str) -> Option<String> {
 
 fn task_metadata_path(key: &str) -> Option<String> {
     valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/metadata"))
-}
-
-fn normalize_remark(remark: &str) -> Option<&str> {
-    let remark = remark.trim();
-    (remark.chars().count() <= TASK_REMARK_MAX_CHARS && !remark.chars().any(char::is_control))
-        .then_some(remark)
 }
 
 fn saved_task_comparison_path(key: &str) -> Option<String> {
@@ -596,13 +632,13 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
     let input = NodeRef::<html::Input>::new();
     let result = RwSignal::new(None::<Load<Task>>);
     let detail_pending = RwSignal::new(false);
-    let saving_remark = RwSignal::new(false);
-    let remark_notice = RwSignal::new(None::<(String, &'static str)>);
+    let saving_metadata = RwSignal::new(false);
+    let metadata_notice = RwSignal::new(None::<(String, &'static str)>);
     let busy = Memo::new(move |_| {
         list.with(|state| matches!(state, Some(Load::Pending)))
             || result.with(|state| matches!(state, Some(Load::Pending)))
             || detail_pending.get()
-            || saving_remark.get()
+            || saving_metadata.get()
     });
     let read_page = move |page: usize| {
         if busy.get_untracked() {
@@ -617,7 +653,7 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
         batch(|| {
             requested_page.set(page);
             result.set(None);
-            remark_notice.set(None);
+            metadata_notice.set(None);
             list.set(Some(Load::Pending));
         });
         spawn_local(async move {
@@ -655,7 +691,7 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
         {
             batch(|| {
                 result.set(None);
-                remark_notice.set(None);
+                metadata_notice.set(None);
                 list.set(Some(Load::Failed(INVALID_SAVED_SEARCH)));
             });
             return;
@@ -675,7 +711,7 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
         if busy.get_untracked() {
             return;
         }
-        remark_notice.set(None);
+        metadata_notice.set(None);
         let Some(path) = saved_task_path(&key) else {
             result.set(Some(Load::Failed("任务标识无效。")));
             return;
@@ -734,13 +770,13 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
                         if !busy.get_untracked() {
                             batch(|| {
                                 result.set(None);
-                                remark_notice.set(None);
+                                metadata_notice.set(None);
                             });
                         }
                     }/>
                 <button type="submit" class="quiet" disabled=move || busy.get()>"查看已保存任务"</button>
             </form>
-            {move || remark_notice.with(|notice| notice.as_ref().map(|(key, message)| {
+            {move || metadata_notice.with(|notice| notice.as_ref().map(|(key, message)| {
                 let key = key.clone();
                 let message = *message;
                 view! {
@@ -765,7 +801,7 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
                         <div><dt>"记录数"</dt><dd>{task.record_count}</dd></div>
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
-                    {administrator.then(|| saved_remark_editor(task, busy, saving_remark, result, remark_notice))}
+                    {administrator.then(|| saved_metadata_editor(task, busy, saving_metadata, result, list, metadata_notice))}
                     <SavedTaskComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                     <SavedRecords task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                     <SavedRecordsComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
@@ -775,47 +811,56 @@ fn SavedTasksView(administrator: bool) -> impl IntoView {
     }
 }
 
-fn saved_remark_editor(
+fn saved_metadata_editor(
     task: &Task,
     busy: Memo<bool>,
     saving: RwSignal<bool>,
     loaded: RwSignal<Option<Load<Task>>>,
+    list: RwSignal<Option<Load<SavedTasksPage>>>,
     notice: RwSignal<Option<(String, &'static str)>>,
 ) -> AnyView {
-    let (Some(path), Some(expected)) = (task_metadata_path(&task.key), task.remark_expectation())
+    let (Some(path), Some(expected)) = (task_metadata_path(&task.key), task.metadata_expectation())
     else {
         return ().into_any();
     };
-    let draft = RwSignal::new(expected.remark.clone());
+    let draft = RwSignal::new(String::new());
     let expected = StoredValue::new(expected);
     let key = StoredValue::new(task.key.clone());
     let path = StoredValue::new(path);
-    let edit = RwSignal::new(RemarkEdit::Closed);
+    let edit = RwSignal::new(MetadataEdit::Closed);
     let validation = RwSignal::new(None::<&'static str>);
     let review = move |event: SubmitEvent| {
         event.prevent_default();
-        if busy.get_untracked()
-            || !edit.with_untracked(|state| matches!(state, RemarkEdit::Editing))
-        {
+        if busy.get_untracked() {
             return;
         }
-        let Some(remark) = draft.with_untracked(|value| normalize_remark(value).map(str::to_owned))
-        else {
-            validation.set(Some("备注最多 512 个字符，请移除控制字符。"));
+        let Some(field) = edit.with_untracked(|state| match state {
+            MetadataEdit::Editing(field) => Some(*field),
+            _ => None,
+        }) else {
             return;
         };
-        if expected.with_value(|expected| expected.remark == remark) {
-            validation.set(Some("备注尚未修改。"));
+        let Some(proposed) =
+            draft.with_untracked(|value| field.normalize(value).map(str::to_owned))
+        else {
+            validation.set(Some(match field {
+                MetadataField::Name => "请输入名称，最多 128 个字符，且不可包含控制字符。",
+                MetadataField::Remark => "备注最多 512 个字符，请移除控制字符。",
+            }));
+            return;
+        };
+        if expected.with_value(|expected| field.value(expected) == proposed) {
+            validation.set(Some("尚未修改。"));
             return;
         }
-        edit.set(RemarkEdit::Review(remark));
+        edit.set(MetadataEdit::Review(field, proposed));
     };
     let save = move |_| {
         if saving.get_untracked() || busy.get_untracked() {
             return;
         }
-        let Some(remark) = edit.with_untracked(|state| match state {
-            RemarkEdit::Review(remark) => Some(remark.clone()),
+        let Some((field, proposed)) = edit.with_untracked(|state| match state {
+            MetadataEdit::Review(field, proposed) => Some((*field, proposed.clone())),
             _ => None,
         }) else {
             return;
@@ -831,23 +876,33 @@ fn saved_remark_editor(
         let path = path.get_value();
         saving.set(true);
         spawn_local(async move {
-            let message = match api::put::<RemarkAck>(
+            let change = match field {
+                MetadataField::Name => MetadataChange::Name(&proposed),
+                MetadataField::Remark => MetadataChange::Remark(&proposed),
+            };
+            let message = match api::put::<MetadataAck>(
                 &path,
-                &RemarkUpdate {
-                    remark: &remark,
+                &MetadataUpdate {
+                    change,
                     expected: &expected,
                 },
             )
             .await
             {
-                Ok(ack) if ack.ok => "备注已保存，将在重启后生效。请重新读取任务核对。",
+                Ok(ack) if ack.ok => match field {
+                    MetadataField::Name => "名称已保存，将在重启后生效。请重新读取任务核对。",
+                    MetadataField::Remark => "备注已保存，将在重启后生效。请重新读取任务核对。",
+                },
                 Ok(_) => Error::BadResponse.notice(),
                 Err(Error::Http(409)) => "任务名称或备注已变更。请重新读取后再编辑。",
-                Err(Error::Http(403)) => "当前会话无权保存任务备注。",
+                Err(Error::Http(403)) => "当前会话无权保存任务元数据。",
                 Err(error) => ddns_notice(error, "已保存任务不存在或无法编辑。"),
             };
             batch(|| {
                 let _ = loaded.try_set(None);
+                if matches!(field, MetadataField::Name) {
+                    let _ = list.try_set(None);
+                }
                 let _ = notice.try_set(Some((key, message)));
                 let _ = saving.try_set(false);
             });
@@ -855,49 +910,64 @@ fn saved_remark_editor(
     };
 
     view! {
-        <section aria-labelledby="ddns-remark-edit-heading">
-            <h3 id="ddns-remark-edit-heading">"任务备注"</h3>
+        <section aria-labelledby="ddns-metadata-edit-heading">
+            <h3 id="ddns-metadata-edit-heading">"编辑任务名称与备注"</h3>
             {move || {
                 if saving.get() {
-                    return status("正在保存备注…");
+                    return status("正在保存任务…");
                 }
                 edit.with(|state| match state {
-                    RemarkEdit::Closed => view! {
-                        <button type="button" class="quiet" disabled=move || busy.get()
-                            on:click=move |_| {
-                                if !busy.get_untracked() {
-                                    draft.set(expected.get_value().remark);
-                                    validation.set(None);
-                                    edit.set(RemarkEdit::Editing);
-                                }
-                            }>"编辑备注"</button>
-                    }.into_any(),
-                    RemarkEdit::Editing => view! {
-                        <form class="perf-card-body" on:submit=review>
-                            <label for="ddns-task-remark">"新备注"</label>
-                            <input id="ddns-task-remark" type="text" maxlength="1024"
-                                prop:value=move || draft.get() disabled=move || busy.get()
-                                on:input=move |event| {
-                                    draft.set(event_target_value(&event));
-                                    validation.set(None);
-                                }/>
-                            {move || validation.get().map(status)}
-                            <button type="submit" disabled=move || busy.get()>"核对修改"</button>
+                    MetadataEdit::Closed => [MetadataField::Name, MetadataField::Remark].into_iter().map(|field| {
+                        let label = format!("编辑{}", field.label());
+                        view! {
                             <button type="button" class="quiet" disabled=move || busy.get()
-                                on:click=move |_| edit.set(RemarkEdit::Closed)>"取消"</button>
-                        </form>
-                    }.into_any(),
-                    RemarkEdit::Review(proposed) => {
-                        let previous = expected.get_value().remark;
+                                on:click=move |_| {
+                                    if !busy.get_untracked() {
+                                        draft.set(expected.with_value(|expected| field.value(expected).to_owned()));
+                                        validation.set(None);
+                                        edit.set(MetadataEdit::Editing(field));
+                                    }
+                                }>{label}</button>
+                        }
+                    }).collect_view().into_any(),
+                    MetadataEdit::Editing(field) => {
+                        let label = format!("新{}", field.label());
+                        let maxlength = (field.max_chars() * 2).to_string();
+                        let id = match field {
+                            MetadataField::Name => "ddns-task-name",
+                            MetadataField::Remark => "ddns-task-remark",
+                        };
+                        view! {
+                            <form class="perf-card-body" on:submit=review>
+                                <label for=id>{label}</label>
+                                <input id=id type="text" maxlength=maxlength
+                                    prop:value=move || draft.get() disabled=move || busy.get()
+                                    on:input=move |event| {
+                                        draft.set(event_target_value(&event));
+                                        validation.set(None);
+                                    }/>
+                                {move || validation.get().map(status)}
+                                <button type="submit" disabled=move || busy.get()>"核对修改"</button>
+                                <button type="button" class="quiet" disabled=move || busy.get()
+                                    on:click=move |_| edit.set(MetadataEdit::Closed)>"取消"</button>
+                            </form>
+                        }.into_any()
+                    }
+                    MetadataEdit::Review(field, proposed) => {
+                        let field = *field;
+                        let previous = expected.with_value(|expected| field.value(expected).to_owned());
                         let proposed = proposed.clone();
+                        let before = format!("原{}", field.label());
+                        let after = format!("新{}", field.label());
+                        let confirm = format!("确认保存{}", field.label());
                         view! {
                             <dl class="metrics">
-                                <div><dt>"原备注"</dt><dd>{if previous.is_empty() { "—".to_owned() } else { previous }}</dd></div>
-                                <div><dt>"新备注"</dt><dd>{if proposed.is_empty() { "—".to_owned() } else { proposed }}</dd></div>
+                                <div><dt>{before}</dt><dd>{if previous.is_empty() { "—".to_owned() } else { previous }}</dd></div>
+                                <div><dt>{after}</dt><dd>{if proposed.is_empty() { "—".to_owned() } else { proposed }}</dd></div>
                             </dl>
-                            <button type="button" disabled=move || busy.get() on:click=save>"确认保存备注"</button>
+                            <button type="button" disabled=move || busy.get() on:click=save>{confirm}</button>
                             <button type="button" class="quiet" disabled=move || busy.get()
-                                on:click=move |_| edit.set(RemarkEdit::Editing)>"返回编辑"</button>
+                                on:click=move |_| edit.set(MetadataEdit::Editing(field))>"返回编辑"</button>
                         }.into_any()
                     }
                 })
@@ -1411,10 +1481,10 @@ fn page_controls(
 #[cfg(test)]
 mod tests {
     use super::{
-        GlobalSettingsComparison, RecordComparison, RemarkUpdate, SavedTasksPage, SelectedTask,
-        Task, TaskComparison, normalize_remark, records_path, saved_records_comparison_path,
-        saved_records_path, saved_task_comparison_path, saved_task_path, task_metadata_path,
-        utc_runtime_time,
+        GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate, RecordComparison,
+        SavedTasksPage, SelectedTask, Task, TaskComparison, records_path,
+        saved_records_comparison_path, saved_records_path, saved_task_comparison_path,
+        saved_task_path, task_metadata_path, utc_runtime_time,
     };
     use serde_json::json;
 
@@ -1531,36 +1601,57 @@ mod tests {
     }
 
     #[test]
-    fn remark_update_uses_saved_baseline_and_edits_only_the_remark() {
+    fn metadata_update_uses_saved_baseline_and_edits_only_one_field() {
         let mut response = json!({
             "key":"wan","name":"WAN","enable":false,"group":"ops","provider":"cloudflare",
             "recordCount":1,"remark":"Old remark","credentials":{"secret":"fixture-ignored"},
         });
         let saved: Task = serde_json::from_value(response.clone()).unwrap();
-        let expected = saved.remark_expectation().unwrap();
-        let update = RemarkUpdate {
-            remark: normalize_remark("  备用接入  ").unwrap(),
+        let expected = saved.metadata_expectation().unwrap();
+        let rename = MetadataUpdate {
+            change: MetadataChange::Name(MetadataField::Name.normalize("  新网关  ").unwrap()),
+            expected: &expected,
+        };
+        assert_eq!(
+            serde_json::to_value(rename).unwrap(),
+            json!({"name":"新网关","expected":{"name":"WAN","remark":"Old remark"}})
+        );
+        let update = MetadataUpdate {
+            change: MetadataChange::Remark(
+                MetadataField::Remark.normalize("  备用接入  ").unwrap(),
+            ),
             expected: &expected,
         };
         assert_eq!(
             serde_json::to_value(update).unwrap(),
             json!({"remark":"备用接入","expected":{"name":"WAN","remark":"Old remark"}})
         );
-        assert_eq!(normalize_remark(" \t "), Some(""));
+        assert_eq!(MetadataField::Remark.normalize(" \t "), Some(""));
         assert_eq!(
-            normalize_remark(&"界".repeat(512)).map(str::len),
+            MetadataField::Remark
+                .normalize(&"界".repeat(512))
+                .map(str::len),
             Some(1536)
         );
-        assert!(normalize_remark(&"界".repeat(513)).is_none());
-        assert!(normalize_remark("line\nline").is_none());
+        assert!(MetadataField::Remark.normalize(&"界".repeat(513)).is_none());
+        assert!(MetadataField::Remark.normalize("line\nline").is_none());
+        assert_eq!(MetadataField::Name.normalize(" \t "), None);
+        assert_eq!(
+            MetadataField::Name
+                .normalize(&"界".repeat(128))
+                .map(str::len),
+            Some(384)
+        );
+        assert!(MetadataField::Name.normalize(&"界".repeat(129)).is_none());
+        assert!(MetadataField::Name.normalize("name\0name").is_none());
 
         response["remark"] = json!(null);
         let without_remark: Task = serde_json::from_value(response.clone()).unwrap();
-        assert!(without_remark.remark_expectation().is_none());
+        assert!(without_remark.metadata_expectation().is_none());
         response["remark"] = json!("");
         response["name"] = json!(" invalid baseline ");
         let invalid_name: Task = serde_json::from_value(response).unwrap();
-        assert!(invalid_name.remark_expectation().is_none());
+        assert!(invalid_name.metadata_expectation().is_none());
     }
 
     #[test]
