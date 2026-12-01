@@ -309,7 +309,20 @@ pub fn PasskeysView() -> impl IntoView {
                     .map(Saved::Password),
             };
             drop(typed_password);
+            let refresh_session = matches!(&result, Ok(Saved::Password(saved)) if !saved.disabled)
+                && api::session().await.map_or(true, |session| {
+                    session.role != api::Role::Admin || session.requires_password_change()
+                });
             if writing.try_set(false).is_some() {
+                return;
+            }
+            if refresh_session {
+                let _ = passkeys.value().try_set(None);
+                let _ = password.value().try_set(None);
+                let _ = notice.try_set(Some("密码登录已恢复。正在重新核对管理员会话…"));
+                if let Some(window) = web_sys::window() {
+                    let _ = window.location().reload();
+                }
                 return;
             }
             match result {
