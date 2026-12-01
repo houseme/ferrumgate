@@ -150,6 +150,11 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
     ensure_no_duplicate_domains(&converted)?;
     let source = std::fs::canonicalize(&options.config).context("解析旧配置路径失败")?;
     let mut protected = vec![source];
+    let legacy_acme_state = certs::carry_issued_identity(
+        &raw,
+        &mut converted,
+        options.config.parent().context("旧配置必须是文件")?,
+    )?;
     if let Some((path, canonical)) =
         resolve_upstream_ca(&options.config, raw.upstream_ca_file.as_deref())?
     {
@@ -186,6 +191,12 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
             anyhow::ensure!(
                 !protected.iter().any(|path| path.starts_with(&root)),
                 "静态站点根目录包含旧配置或 TLS 源文件"
+            );
+            anyhow::ensure!(
+                legacy_acme_state
+                    .as_ref()
+                    .is_none_or(|state| { !state.starts_with(&root) && !root.starts_with(state) }),
+                "静态站点根目录与旧 ACME 状态目录重叠"
             );
         }
     }
@@ -227,6 +238,13 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
     let mut written = Vec::new();
     let mut backup = None;
     let outcome = (|| -> anyhow::Result<()> {
+        let target_dir = dir.canonicalize()?;
+        anyhow::ensure!(
+            legacy_acme_state
+                .as_ref()
+                .is_none_or(|state| !target_dir.starts_with(state)),
+            "目标目录与旧 ACME 状态目录重叠"
+        );
         let report = options
             .report
             .as_ref()
@@ -237,9 +255,11 @@ pub fn run(options: &MigrateOptions) -> anyhow::Result<()> {
                     .unwrap_or_else(|| Path::new("."));
                 let filename = path.file_name().context("迁移报告必须指定文件名")?;
                 let target = parent.canonicalize()?.join(filename);
-                let target_dir = dir.canonicalize()?;
                 anyhow::ensure!(
                     !protected.contains(&target)
+                        && legacy_acme_state
+                            .as_ref()
+                            .is_none_or(|state| !target.starts_with(state))
                         && !documents
                             .iter()
                             .any(|(name, _)| target == target_dir.join(name)),

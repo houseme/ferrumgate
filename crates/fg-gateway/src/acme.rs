@@ -75,6 +75,156 @@ pub struct RawAcme {
     deploy: Vec<DeployTarget>,
 }
 
+pub struct MigrationState {
+    pub directory: PathBuf,
+    pub identity: Option<MigratedIdentity>,
+}
+
+pub struct MigratedIdentity {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub issued_profile: String,
+}
+
+impl RawAcme {
+    /// Reads just the installed certificate identity from the legacy state.
+    /// Migration does not load the ACME account, pending DNS state or credentials.
+    pub fn migration_state(&self, config_dir: &Path) -> Result<Option<MigrationState>> {
+        use std::{
+            fs::OpenOptions,
+            io::{ErrorKind, Read as _},
+        };
+
+        ensure!(
+            !self.state_dir.as_os_str().is_empty(),
+            "legacy ACME state directory is required"
+        );
+        let directory = config_dir.join(&self.state_dir);
+        let metadata = match std::fs::symlink_metadata(&directory) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).context("inspect legacy ACME state directory"),
+        };
+        ensure!(
+            metadata.is_dir(),
+            "legacy ACME state must be a real directory"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                metadata.permissions().mode() & 0o077 == 0,
+                "legacy ACME state directory must be private"
+            );
+        }
+        let directory = directory
+            .canonicalize()
+            .context("resolve legacy ACME state directory")?;
+        let path = directory.join(IDENTITY_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => ensure!(
+                metadata.is_file(),
+                "legacy ACME identity must be a regular file"
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Ok(Some(MigrationState {
+                    directory,
+                    identity: None,
+                }));
+            }
+            Err(error) => return Err(error).context("inspect legacy ACME identity"),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path).context("open legacy ACME identity")?;
+        let metadata = file
+            .metadata()
+            .context("inspect open legacy ACME identity")?;
+        ensure!(
+            metadata.is_file(),
+            "legacy ACME identity must be a regular file"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                metadata.permissions().mode() & 0o077 == 0,
+                "legacy ACME identity must be private"
+            );
+        }
+        const LIMIT: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
+        file.take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .context("read legacy ACME identity")?;
+        ensure!(
+            bytes.len() as u64 <= LIMIT,
+            "legacy ACME identity exceeds 1 MiB"
+        );
+        let domains = normalized_domains(self)?;
+        // Keep parser details out of migration diagnostics. They describe a private bundle.
+        validate_identity(&bytes, &domains).map_err(|_| {
+            anyhow::anyhow!(
+                "legacy ACME identity is invalid or does not cover the configured identifiers"
+            )
+        })?;
+        let mut cert_pem = String::new();
+        let mut key_pem = None;
+        let sections = pem::parse_many(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid legacy ACME PEM bundle"))?;
+        for item in sections {
+            match item.tag() {
+                "CERTIFICATE" => cert_pem.push_str(&pem::encode(&item)),
+                "PRIVATE KEY" | "EC PRIVATE KEY" | "RSA PRIVATE KEY" => {
+                    ensure!(
+                        key_pem.is_none(),
+                        "legacy ACME identity contains multiple private keys"
+                    );
+                    key_pem = Some(pem::encode(&item));
+                }
+                _ => {}
+            }
+        }
+        // The directory index covers every SAN in an entry. A legacy
+        // identity selected only for a subset cannot be migrated equally.
+        let info = crate::certs::info::CertInfo::parse(&cert_pem)
+            .map_err(|_| anyhow::anyhow!("invalid legacy ACME certificate chain"))?;
+        let mut names: Vec<_> = info
+            .dns_names
+            .iter()
+            .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
+            .chain(info.ip_addresses.into_iter().map(|ip| match ip {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            }))
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        ensure!(
+            names == domains,
+            "legacy ACME identity contains identifiers outside the configured selection"
+        );
+        let issued_profile = stored_profile(&bytes).unwrap_or_default();
+        ensure!(
+            issued_profile.is_empty() || valid_profile(issued_profile),
+            "invalid legacy ACME identity profile"
+        );
+        Ok(Some(MigrationState {
+            directory,
+            identity: Some(MigratedIdentity {
+                cert_pem,
+                key_pem: key_pem.context("legacy ACME identity does not contain a private key")?,
+                issued_profile: issued_profile.to_owned(),
+            }),
+        }))
+    }
+}
+
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[derive(serde::Serialize)]
@@ -131,6 +281,63 @@ impl Drop for OrderChallenges<'_> {
     }
 }
 
+fn normalized_domains(raw: &RawAcme) -> Result<Vec<String>> {
+    ensure!(
+        (1..=20).contains(&raw.domains.len()),
+        "ACME supports 1..=20 identifiers"
+    );
+    let mut domains = Vec::with_capacity(raw.domains.len());
+    for name in &raw.domains {
+        let wildcard = name.strip_prefix("*.");
+        ensure!(
+            wildcard.is_none() || raw.dns01.is_some(),
+            "ACME wildcard requires DNS-01"
+        );
+        let host = canonical_host(wildcard.unwrap_or(name))
+            .context("ACME needs a DNS name or an IP address")?;
+        if let Some(ip) = tls::ip_literal(&host) {
+            ensure!(
+                wildcard.is_none() && raw.dns01.is_none(),
+                "ACME IP addresses require HTTP-01"
+            );
+            ensure!(
+                !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
+                "invalid ACME IP address"
+            );
+            ensure!(
+                ip.to_canonical() == ip,
+                "ACME IP addresses must not use mapped IPv6 notation"
+            );
+            ensure!(
+                raw.profile.as_deref() == Some("shortlived"),
+                "ACME IP addresses require profile = shortlived"
+            );
+        } else {
+            ensure!(host.contains('.'), "invalid ACME DNS name");
+        }
+        domains.push(if wildcard.is_some() {
+            format!("*.{host}")
+        } else {
+            host.into_owned()
+        });
+    }
+    domains.sort_unstable();
+    ensure!(
+        domains.windows(2).all(|names| names[0] != names[1]),
+        "duplicate ACME domain"
+    );
+    Ok(domains)
+}
+
+fn valid_profile(profile: &str) -> bool {
+    (1..=64).contains(&profile.len())
+        && profile
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
 impl AcmeConfig {
     pub async fn compile(raw: RawAcme, dir: &Path) -> Result<Self> {
         ensure!(raw.accept_terms, "ACME requires accept_terms = true");
@@ -147,52 +354,7 @@ impl AcmeConfig {
                         && !domain.contains('@')),
             "ACME email must be a valid mail address"
         );
-        ensure!(
-            (1..=20).contains(&raw.domains.len()),
-            "ACME supports 1..=20 identifiers"
-        );
-        let mut domains = Vec::with_capacity(raw.domains.len());
-        for name in raw.domains {
-            let wildcard = name.strip_prefix("*.");
-            ensure!(
-                wildcard.is_none() || raw.dns01.is_some(),
-                "ACME wildcard requires DNS-01"
-            );
-            let host = canonical_host(wildcard.unwrap_or(&name))
-                .context("ACME needs a DNS name or an IP address")?;
-            if let Some(ip) = tls::ip_literal(&host) {
-                ensure!(
-                    wildcard.is_none() && raw.dns01.is_none(),
-                    "ACME IP addresses require HTTP-01"
-                );
-                ensure!(
-                    !ip.is_unspecified()
-                        && !ip.is_multicast()
-                        && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
-                    "invalid ACME IP address"
-                );
-                ensure!(
-                    ip.to_canonical() == ip,
-                    "ACME IP addresses must not use mapped IPv6 notation"
-                );
-                ensure!(
-                    raw.profile.as_deref() == Some("shortlived"),
-                    "ACME IP addresses require profile = shortlived"
-                );
-            } else {
-                ensure!(host.contains('.'), "invalid ACME DNS name");
-            }
-            domains.push(if wildcard.is_some() {
-                format!("*.{host}")
-            } else {
-                host.into_owned()
-            });
-        }
-        domains.sort_unstable();
-        ensure!(
-            domains.windows(2).all(|names| names[0] != names[1]),
-            "duplicate ACME domain"
-        );
+        let domains = normalized_domains(&raw)?;
         let directory = raw
             .directory
             .unwrap_or_else(|| STAGING_DIRECTORY.to_owned());
@@ -212,14 +374,7 @@ impl AcmeConfig {
         };
         let renew_before_hours = raw.renew_before_hours.unwrap_or(default_lead);
         if let Some(profile) = &raw.profile {
-            ensure!(
-                (1..=64).contains(&profile.len())
-                    && profile
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric()
-                            || matches!(byte, b'-' | b'_' | b'.')),
-                "invalid ACME profile name"
-            );
+            ensure!(valid_profile(profile), "invalid ACME profile name");
         }
         ensure!(
             (1..=720).contains(&renew_before_hours),
@@ -600,44 +755,47 @@ impl AcmeConfig {
     }
 
     fn parse_identity(&self, bytes: &[u8]) -> Result<(ManagedCertificate, i64)> {
-        let chain =
-            CertificateDer::pem_slice_iter(bytes).collect::<std::result::Result<Vec<_>, _>>()?;
-        let key = PrivateKeyDer::from_pem_slice(bytes)?;
-        let key = CertifiedKey::from_der(chain, key, &aws_lc_rs::default_provider())?;
-        key.keys_match()?;
-        let mut verifier = ResolvesServerCertUsingSni::new();
-        for domain in &self.domains {
-            if let Some(ip) = tls::ip_literal(domain) {
-                tls::verify_ip(&key, ip)
-                    .context("ACME certificate does not cover a configured IP")?;
-            } else if domain.starts_with("*.") {
-                tls::verify_wildcard(&key, domain)
-                    .context("ACME certificate does not cover a configured wildcard")?;
-            } else {
-                verifier
-                    .add(domain, key.clone())
-                    .context("ACME certificate does not cover a configured domain")?;
-            }
-        }
-        let (_, leaf) = X509Certificate::from_der(key.end_entity_cert()?.as_ref())
-            .map_err(|_| anyhow::anyhow!("invalid ACME leaf certificate"))?;
-        let start = leaf.validity().not_before.timestamp();
-        let end = leaf.validity().not_after.timestamp();
-        let now = unix_now();
-        ensure!(
-            start <= now && end > now,
-            "ACME certificate is outside its validity period"
-        );
+        let certificate = validate_identity(bytes, &self.domains)?;
         let lead = i64::from(self.renew_before_hours) * 3600;
-        Ok((
-            ManagedCertificate {
-                key: Arc::new(key),
-                starts: start,
-                expires: end,
-            },
-            end - lead.min((end - start) / 3),
-        ))
+        let renew_at =
+            certificate.expires - lead.min((certificate.expires - certificate.starts) / 3);
+        Ok((certificate, renew_at))
     }
+}
+
+fn validate_identity(bytes: &[u8], domains: &[String]) -> Result<ManagedCertificate> {
+    let chain =
+        CertificateDer::pem_slice_iter(bytes).collect::<std::result::Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(bytes)?;
+    let key = CertifiedKey::from_der(chain, key, &aws_lc_rs::default_provider())?;
+    key.keys_match()?;
+    let mut verifier = ResolvesServerCertUsingSni::new();
+    for domain in domains {
+        if let Some(ip) = tls::ip_literal(domain) {
+            tls::verify_ip(&key, ip).context("ACME certificate does not cover a configured IP")?;
+        } else if domain.starts_with("*.") {
+            tls::verify_wildcard(&key, domain)
+                .context("ACME certificate does not cover a configured wildcard")?;
+        } else {
+            verifier
+                .add(domain, key.clone())
+                .context("ACME certificate does not cover a configured domain")?;
+        }
+    }
+    let (_, leaf) = X509Certificate::from_der(key.end_entity_cert()?.as_ref())
+        .map_err(|_| anyhow::anyhow!("invalid ACME leaf certificate"))?;
+    let starts = leaf.validity().not_before.timestamp();
+    let expires = leaf.validity().not_after.timestamp();
+    let now = unix_now();
+    ensure!(
+        starts <= now && expires > now,
+        "ACME certificate is outside its validity period"
+    );
+    Ok(ManagedCertificate {
+        key: Arc::new(key),
+        starts,
+        expires,
+    })
 }
 
 pub(crate) async fn persist_private(

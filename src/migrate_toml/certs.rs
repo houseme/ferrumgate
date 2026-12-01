@@ -2,9 +2,14 @@
 //! `[acme]` into `ssl.json` (spec: docs/plan/WP-39-migrate-toml.md §3.3).
 #![allow(dead_code)]
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
+};
 
-use super::report::{DefaultChange, DroppedField, FieldMap, MigrateReport, Warning};
+use anyhow::Context as _;
+
+use super::report::{Converted, DefaultChange, DroppedField, FieldMap, MigrateReport, Warning};
 use fg_gateway::certs::model::{Cert, CertSource, Settings};
 use fg_gateway::certs::validate::preflight_acme;
 use fg_gateway::legacy_config::RawConfig;
@@ -179,12 +184,12 @@ fn acme_entry(
     drop_field(
         report,
         "acme.state_dir",
-        "不会复制旧 ACME 账户、订单或证书",
-        "保留旧状态目录，切换前通过上传或文件来源配置现有证书",
+        "不会复制旧 ACME 账户或订单",
+        "保留旧状态目录以备回退",
     );
     report.warnings.push(Warning {
         field: "acme".into(),
-        message: "目录配置仅用于保存 ACME 参数和离线预检，旧证书不会随签发设置转换".into(),
+        message: "目录模式可提供现有证书与签发参数预检，ACME 签发仍未接入".into(),
     });
     let mut cert = Cert {
         enable: true,
@@ -240,6 +245,43 @@ pub fn convert(
         preflight_acme(&file, tls_port).map_err(|error| format!("{error:#}"))?;
     }
     Ok(file)
+}
+
+pub(super) fn carry_issued_identity(
+    raw: &RawConfig,
+    converted: &mut Converted,
+    config_dir: &Path,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(acme) = &raw.acme else {
+        return Ok(None);
+    };
+    let (directory, identity) = acme
+        .migration_state(config_dir)?
+        .map_or((None, None), |state| {
+            (Some(state.directory), state.identity)
+        });
+    if let Some(identity) = identity {
+        let cert = converted
+            .ssl
+            .certs
+            .iter_mut()
+            .find(|cert| cert.source == CertSource::Acme)
+            .context("missing converted ACME entry")?;
+        cert.cert_pem = identity.cert_pem;
+        cert.key_pem = identity.key_pem;
+        cert.issued_profile = identity.issued_profile;
+        map(
+            "acme.state_dir/identity.pem",
+            &mut converted.report,
+            "ssl.certs[].certPem、keyPem、issuedProfile",
+        );
+    } else {
+        converted.report.warnings.push(Warning {
+            field: "acme.state_dir/identity.pem".into(),
+            message: "旧状态目录没有签发证书。切换前按需配置上传或文件来源证书".into(),
+        });
+    }
+    Ok(directory)
 }
 
 #[cfg(test)]

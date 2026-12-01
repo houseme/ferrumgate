@@ -134,6 +134,129 @@ renew_before_hours = 50
 }
 
 #[tokio::test]
+async fn migrates_private_acme_identity_and_serves_it_in_directory_mode() -> Result<()> {
+    let source = tempfile::tempdir()?;
+    let target = tempfile::tempdir()?;
+    let source_path = source.path().join("legacy.toml");
+    let state_path = source.path().join("state");
+    std::fs::create_dir(&state_path)?;
+    std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o700))?;
+    let identity_path = state_path.join("identity.pem");
+    let account_path = state_path.join("account.json");
+    let account = "fixture-private-account";
+    std::fs::write(&account_path, account)?;
+    let config = r#"
+schema_version = 1
+[server]
+listen = "127.0.0.1:0"
+tls = true
+[acme]
+domains = ["migrate.test"]
+email = "operator@example.test"
+profile = "shortlived"
+accept_terms = true
+state_dir = "state"
+challenge_listen = "127.0.0.1:18080"
+"#;
+    std::fs::write(&source_path, config)?;
+    let ca = Ca::new()?;
+    let identity = ca.identity("migrate.test")?;
+    let wrong_key = ca.identity("migrate.test")?;
+    let bundle = |key: &Identity| {
+        format!(
+            "# ferrumgate-acme-profile=shortlived\n{}\n{}",
+            identity.cert.pem(),
+            key.key.serialize_pem(),
+        )
+    };
+    let correct = bundle(&identity);
+    let mismatched = bundle(&wrong_key);
+    let extra_key = rcgen::KeyPair::generate()?;
+    let extra_cert =
+        rcgen::CertificateParams::new(vec!["migrate.test".into(), "extra.test".into()])?
+            .self_signed(&extra_key)?;
+    let extra_identifiers = format!("{}\n{}", extra_cert.pem(), extra_key.serialize_pem());
+    let report_path = source.path().join("report.json");
+    let migrate = async |report: &Path| -> Result<std::process::Output> {
+        Ok(timeout(
+            DEADLINE,
+            Command::new(env!("CARGO_BIN_EXE_fgate"))
+                .args(["migrate", "--config"])
+                .arg(&source_path)
+                .arg("--dir")
+                .arg(target.path())
+                .arg("--report")
+                .arg(report)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??)
+    };
+    for (source, mode, reason) in [
+        (correct.as_str(), 0o644, "identity must be private"),
+        (mismatched.as_str(), 0o600, "identity is invalid"),
+        (
+            extra_identifiers.as_str(),
+            0o600,
+            "identifiers outside the configured selection",
+        ),
+    ] {
+        std::fs::write(&identity_path, source)?;
+        std::fs::set_permissions(&identity_path, std::fs::Permissions::from_mode(mode))?;
+        let rejected = migrate(&report_path).await?;
+        assert!(!rejected.status.success());
+        let stderr = String::from_utf8(rejected.stderr)?;
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!stderr.contains("-----BEGIN"));
+        assert_eq!(std::fs::read_dir(target.path())?.count(), 0);
+        assert!(!report_path.exists());
+    }
+
+    std::fs::write(&identity_path, &correct)?;
+    let rejected = migrate(&account_path).await?;
+    assert!(!rejected.status.success());
+    assert_eq!(std::fs::read_dir(target.path())?.count(), 0);
+    assert_eq!(std::fs::read_to_string(&account_path)?, account);
+    let migrated = migrate(&report_path).await?;
+    assert!(
+        migrated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrated.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(source_path)?, config);
+    assert_eq!(std::fs::read_to_string(identity_path)?, correct);
+    assert_eq!(std::fs::read_to_string(account_path)?, account);
+    let report = std::fs::read_to_string(report_path)?;
+    assert!(report.contains("acme.state_dir/identity.pem"));
+    for output in [
+        report.as_str(),
+        std::str::from_utf8(&migrated.stdout)?,
+        std::str::from_utf8(&migrated.stderr)?,
+    ] {
+        assert!(!output.contains("-----BEGIN"));
+        assert!(!output.contains(account));
+    }
+    let ssl_path = target.path().join("ssl.json");
+    assert_eq!(
+        std::fs::metadata(&ssl_path)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let ssl: Value = serde_json::from_slice(&std::fs::read(ssl_path)?)?;
+    assert_eq!(ssl["certs"][0]["issuedProfile"], "shortlived");
+    assert!(ssl.get("accounts").is_none() || ssl["accounts"] == json!({}));
+
+    let gateway = Gateway::spawn_directory(target).await?;
+    let stream = ca
+        .connect(gateway.addr, "migrate.test", b"http/1.1")
+        .await?;
+    assert_eq!(
+        stream.get_ref().1.peer_certificates().unwrap()[0],
+        *identity.cert.der()
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_http01_preflight_rejects_invalid_prerequisites_without_secrets() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let web = json!({"settings":{"enable":true},"listeners":[{
