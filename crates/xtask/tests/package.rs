@@ -276,6 +276,80 @@ fn tar_contains_exe_license_readme_in_order() {
 }
 
 #[cfg(unix)]
+#[test]
+fn package_build_stages_binaries_in_clean_target_directories() {
+    use std::{env, fs, os::unix::fs::symlink};
+
+    const FIXTURE: &str = "FERRUMGATE_STAGING_TEST_WORKSPACE";
+    if let Some(root) = env::var_os(FIXTURE) {
+        let root = PathBuf::from(root);
+        let out = root.join("dist/bin");
+        let args = [
+            "build",
+            "--modules",
+            "",
+            "--targets",
+            "linux-amd64,windows-amd64",
+            "--out",
+            out.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let mut dry_run = args.to_vec();
+        dry_run.push("--dry-run".to_owned());
+        xtask::package::run(&root, &dry_run).unwrap();
+        assert!(!out.exists());
+        xtask::package::run(&root, &args).unwrap();
+        return;
+    }
+
+    let fixture = TempDir::new().unwrap();
+    let root = fixture.path();
+    fs::copy(
+        repo_root().join("features.toml"),
+        root.join("features.toml"),
+    )
+    .unwrap();
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    // Cargo's outputs are seeded below. A no-op executable isolates staging
+    // from compiler and cross-toolchain availability for both targets.
+    let no_op = [Path::new("/usr/bin/true"), Path::new("/bin/true")]
+        .into_iter()
+        .find(|path| path.is_file())
+        .expect("POSIX true executable");
+    symlink(no_op, tools.join("cargo")).unwrap();
+
+    let targets = [("linux-amd64", "fgate"), ("windows-amd64", "fgate.exe")];
+    for (id, executable) in targets {
+        let target = find_target(id).unwrap();
+        let build_dir = root.join("target").join(target.triple).join("release");
+        fs::create_dir_all(&build_dir).unwrap();
+        fs::write(build_dir.join(executable), id.as_bytes()).unwrap();
+    }
+    let output = Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "package_build_stages_binaries_in_clean_target_directories",
+        ])
+        .env(FIXTURE, root)
+        .env("PATH", &tools)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (id, executable) in targets {
+        assert_eq!(
+            fs::read(root.join("dist/bin").join(id).join(executable)).unwrap(),
+            id.as_bytes(),
+        );
+    }
+}
+
+#[cfg(unix)]
 const ADMIN_UI_FILES: [&str; 5] = [
     "assets/fg-ui.js",
     "assets/fg-ui_bg.wasm",

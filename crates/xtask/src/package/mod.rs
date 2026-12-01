@@ -172,6 +172,8 @@ fn run_build(root: &Path, args: &[String]) -> Result<()> {
             continue;
         }
         let dest_dir = out_dir.join(target.id);
+        std::fs::create_dir_all(&dest_dir)
+            .with_context(|| format!("create target output directory {}", dest_dir.display()))?;
         let built = build_binary(root, &spec, target, &dest_dir, driver)?;
         println!("package build: {} -> {}", target.id, built.display());
     }

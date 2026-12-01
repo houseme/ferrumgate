@@ -7,6 +7,7 @@ use crate::confirm_view::ConfirmView;
 use crate::diagnostics_view::DiagnosticsView;
 use crate::listen_preview_view::ListenPreviewView;
 use crate::log_sources_view::LogSourcesView;
+use crate::nettools_view::NetToolsView;
 use crate::onboarding_view::OnboardingView;
 use crate::passkeys_view::PasskeysView;
 use crate::public_address_view::PublicAddressView;
@@ -179,7 +180,11 @@ fn read_notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn SystemView(administrator: bool, on_factor_changed: Callback<bool>) -> impl IntoView {
+pub fn SystemView(
+    administrator: bool,
+    on_factor_changed: Callback<bool>,
+    nettools_enabled: bool,
+) -> impl IntoView {
     let info = LocalResource::new(|| api::get::<BuildInfo>("api/system/info"));
     let logs = Action::new_local(|_: &()| async {
         api::get::<Vec<LogEntry>>(&format!("api/logs?limit={LOG_LIMIT}")).await
@@ -199,6 +204,7 @@ pub fn SystemView(administrator: bool, on_factor_changed: Callback<bool>) -> imp
             {administrator.then(|| view! { <OnboardingView/> })}
             <UpdateStateView/>
             <PublicAddressView/>
+            {nettools_enabled.then(|| view! { <NetToolsView/> })}
             <SecurityView/>
             {administrator.then(|| view! { <TwoFactorView on_factor_changed/> })}
             {administrator.then(|| view! { <PasskeysView/> })}
