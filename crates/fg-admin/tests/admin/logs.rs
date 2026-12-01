@@ -17,6 +17,113 @@ fn log_principal(headers: &HeaderMap) -> Option<Principal> {
 }
 
 #[tokio::test]
+async fn exact_log_level_selects_the_retained_source_before_the_limit() -> Result<()> {
+    const PATH: &str = "/api/logs";
+    const VIEWER: [(&str, &str); 1] = [("x-test-id", "viewer")];
+    let dir = tempfile::tempdir()?;
+    let persisted = [
+        (1, "auth-fixture", "warn"),
+        (2, "other-source", "warn"),
+        (3, "auth-fixture", "info"),
+        (4, "auth-fixture", "error"),
+    ]
+    .map(|(seq, source, level)| {
+        json!({
+            "seq": seq, "time": "2026-11-26T00:00:00Z",
+            "source": source, "level": level, "message": "fixture message",
+            "fields": {"token": "fixture-token"}
+        })
+        .to_string()
+            + "\n"
+    })
+    .concat();
+    fs::write(dir.path().join("gately.log"), persisted)?;
+    let logs = Logs::start(
+        Options {
+            directory: Some(dir.path().to_owned()),
+            lines: 1,
+            ..Options::default()
+        },
+        std::io::sink(),
+    )?;
+    let admin = ApiRouter::new(log_principal)
+        .with_logs(logs.handle())
+        .finish();
+    let parameters = admin.document()["paths"][PATH]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert!(parameters.iter().any(|param| param["name"] == "exactLevel"
+        && param["in"] == "query"
+        && param["required"] == false));
+    let server = Server::start(admin.router).await?;
+    let query = format!("{PATH}?source=auth-fixture&exactLevel=warn&limit=1");
+    for (identity, expected) in [
+        (&[][..], StatusCode::UNAUTHORIZED),
+        (&READ[..], StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            server.call("GET", &query, identity, Body::empty()).await?.0,
+            expected
+        );
+    }
+    let (status, _, rows) = server.call("GET", &query, &VIEWER, Body::empty()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["seq"], 1);
+    assert_eq!(rows[0]["level"], "warn");
+    assert_eq!(rows[0]["fields"]["token"], SECRET_MASK);
+
+    let (status, _, minimum) = server
+        .call(
+            "GET",
+            &format!("{PATH}?source=auth-fixture&level=warn&limit=1"),
+            &VIEWER,
+            Body::empty(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(minimum[0]["seq"], 4);
+    let (status, _, intersection) = server
+        .call(
+            "GET",
+            &format!("{query}&level=error"),
+            &VIEWER,
+            Body::empty(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(intersection, json!([]));
+
+    for invalid in ["", "all", "Warning", "warn,error"] {
+        assert_eq!(
+            server
+                .call(
+                    "GET",
+                    &format!("{PATH}?exactLevel={invalid}"),
+                    &VIEWER,
+                    Body::empty()
+                )
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    let (status, _, exported) = server
+        .call_raw(
+            "GET",
+            &format!("{PATH}/export?source=auth-fixture&exactLevel=warn"),
+            &VIEWER,
+            Body::empty(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let exported: Value = serde_json::from_slice(&exported)?;
+    assert_eq!(exported, rows[0]);
+    logs.shutdown(Duration::from_secs(3))?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn log_queries_exports_and_clear_enforce_the_same_scope() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let record = |seq, source, message, fields| {
