@@ -63,10 +63,11 @@ impl Sysstat for Procfs {
 
     fn proc(&self) -> ProcStats {
         let started = Process::start_time();
+        let (rss_bytes, threads) = resident_bytes_and_threads();
         ProcStats {
-            rss_bytes: resident_bytes(),
+            rss_bytes,
             open_fds: open_fds(),
-            threads: threads(),
+            threads,
             uptime: SystemTime::now()
                 .duration_since(started)
                 .unwrap_or_default(),
@@ -239,22 +240,23 @@ fn open_fds() -> Option<u64> {
     }
 }
 
-fn threads() -> u64 {
+fn resident_bytes_and_threads() -> (u64, u64) {
     #[cfg(target_os = "linux")]
     {
-        fs::read_to_string("/proc/self/status")
-            .ok()
-            .and_then(|status| {
-                status.lines().find_map(|line| {
-                    let value = line.strip_prefix("Threads:")?;
-                    value.trim().parse().ok()
-                })
-            })
-            .unwrap_or(0)
+        let Ok(status) = fs::read_to_string("/proc/self/status") else {
+            return (0, 0);
+        };
+        (
+            resident_bytes_from_status(&status).unwrap_or(0),
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Threads:")?.trim().parse().ok())
+                .unwrap_or(0),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
-        0
+        (0, 0)
     }
 }
 
