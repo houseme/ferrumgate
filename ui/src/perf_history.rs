@@ -73,24 +73,32 @@ enum Metric {
     HostCpu,
     HostMem,
     HostLoad1,
+    ProcCpu,
     ProcRss,
 }
 
 impl Metric {
-    const ALL: [Self; 4] = [Self::HostCpu, Self::HostMem, Self::HostLoad1, Self::ProcRss];
+    const ALL: [Self; 5] = [
+        Self::HostCpu,
+        Self::HostMem,
+        Self::HostLoad1,
+        Self::ProcCpu,
+        Self::ProcRss,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::HostCpu => "主机 CPU",
             Self::HostMem => "主机内存使用率",
             Self::HostLoad1 => "主机负载（1 分钟）",
+            Self::ProcCpu => "FerrumGate 进程 CPU",
             Self::ProcRss => "进程 RSS",
         }
     }
 
     fn unit(self) -> &'static str {
         match self {
-            Self::HostCpu | Self::HostMem => "%",
+            Self::HostCpu | Self::HostMem | Self::ProcCpu => "%",
             Self::HostLoad1 => "",
             Self::ProcRss => " MiB",
         }
@@ -100,9 +108,17 @@ impl Metric {
         sample_value(value)
             .filter(|value| self != Self::HostMem || *value <= 100.0)
             .map(|value| match self {
-                Self::HostCpu | Self::HostMem | Self::HostLoad1 => value,
                 Self::ProcRss => value / 1_048_576.0,
+                _ => value,
             })
+    }
+
+    fn scale(self, max_reading: f64) -> f64 {
+        match self {
+            Self::HostMem => 100.0,
+            Self::HostCpu | Self::ProcCpu => max_reading.max(100.0),
+            Self::HostLoad1 | Self::ProcRss => max_reading.max(1.0),
+        }
     }
 }
 
@@ -126,6 +142,8 @@ struct Metrics {
     host_mem: Series,
     #[serde(default)]
     host_load1: Series,
+    #[serde(default)]
+    proc_cpu: Series,
     #[serde(default)]
     proc_rss: Series,
 }
@@ -247,6 +265,7 @@ pub(super) fn PerfHistory() -> impl IntoView {
                         Metric::HostCpu => &series.host_cpu,
                         Metric::HostMem => &series.host_mem,
                         Metric::HostLoad1 => &series.host_load1,
+                        Metric::ProcCpu => &series.proc_cpu,
                         Metric::ProcRss => &series.proc_rss,
                     };
                     render_series(series, selected, window.get(), page).into_any()
@@ -279,11 +298,7 @@ fn render_series(
         }
         .into_any();
     };
-    let max = match metric {
-        Metric::HostMem => 100.0,
-        Metric::HostCpu => max.max(100.0),
-        Metric::HostLoad1 | Metric::ProcRss => max.max(1.0),
-    };
+    let max = metric.scale(max);
     let scale = format!(
         "{} 量尺上限 {}。",
         metric.label(),
@@ -413,6 +428,27 @@ mod tests {
         assert_eq!(hour.len(), 60);
         assert_eq!(hour[0].at, "10");
         assert_eq!(hour[59].at, "69");
+    }
+
+    #[test]
+    fn process_cpu_preserves_missing_zero_and_multicore_readings() {
+        let data: Overview = serde_json::from_str(
+            r#"{"range":"24h","step":300,"series":{
+                "procCpu":{"points":[
+                    {"at":"2026-12-02T00:00:00Z","value":null},
+                    {"at":"2026-12-02T00:05:00Z","value":0},
+                    {"at":"2026-12-02T00:10:00Z","value":165.25}
+                ]}
+            }}"#,
+        )
+        .unwrap();
+        let readings = recent_points(&data.series.proc_cpu, Window::Day)
+            .iter()
+            .map(|point| Metric::ProcCpu.reading(point.value))
+            .collect::<Vec<_>>();
+        assert_eq!(readings, [None, Some(0.0), Some(165.25)]);
+        assert_eq!(Metric::ProcCpu.scale(165.25), 165.25);
+        assert_eq!(Metric::ProcCpu.scale(0.0), 100.0);
     }
 
     #[test]
