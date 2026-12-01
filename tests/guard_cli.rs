@@ -76,7 +76,7 @@ fn safe_startup_error(line: &str) -> String {
         | "parse guard.json"
         | "compile guard jails"
         | "managed guard requires firewall, decoy ports and scan detection disabled"
-        | "managed guard supports only auth.failed and web.auth.failed event jails" => {
+        | "managed guard supports only auth.failed, web.auth.failed and fileauth.failed event jails" => {
             line.to_owned()
         }
         _ => "[details withheld]".to_owned(),
@@ -216,7 +216,8 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
         "settings": {"enable":true},
         "jails": [
             {"key":"cafecafe1234","name":"Failed logins","enable":true,"source":"event","target":"auth.failed"},
-            {"key":"fedcafedcafe","name":"Inactive source","enable":false,"source":"command","target":"fixture-private-source","filter":"sample <HOST>"}
+            {"key":"fedcafedcafe","name":"Inactive source","enable":false,"source":"command","target":"fixture-private-source","filter":"sample <HOST>"},
+            {"key":"file-auth","name":"File logins","enable":true,"source":"event","target":"fileauth.failed"}
         ],
     }))?;
     let (mut child, address) = start(&store).await?;
@@ -233,7 +234,7 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert_eq!(view["firewall"], false);
     assert_eq!(view["persistent"], false);
     assert_eq!(view["trafficEnforcement"], false);
-    assert_eq!(view["jails"]["enabled"], 1);
+    assert_eq!(view["jails"]["enabled"], 2);
     assert_eq!(
         get(address, SELFCHECK, None).await?.0,
         StatusCode::UNAUTHORIZED
@@ -269,6 +270,9 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert!(jails[1]["event"].is_null());
     assert!(jails[1]["eventsMatched"].is_null());
     assert!(jails[1]["bans"].is_null());
+    assert_eq!(jails[2]["compiled"], true);
+    assert_eq!(jails[2]["event"], "fileauth.failed");
+    assert_eq!(jails[2]["eventsMatched"], 0);
     assert!(!jails.to_string().contains("fixture-private"));
     let (_, spec) = get(address, "/api/openapi.json", Some(&guard_read)).await?;
     assert!(spec["paths"]["/api/guard/bans"]["get"].is_object());

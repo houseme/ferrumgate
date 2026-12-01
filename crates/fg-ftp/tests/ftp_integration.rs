@@ -1274,7 +1274,19 @@ async fn auth_throttled_after_10_failures_and_emits_event() {
     let v6_a: IpAddr = IpAddr::V6("2001:db8:cafe:1234::1".parse::<Ipv6Addr>().unwrap());
     let v6_b: IpAddr = IpAddr::V6("2001:db8:cafe:1234::ff".parse::<Ipv6Addr>().unwrap());
 
-    for i in 0..10 {
+    let (stream, handle) = spawn_duplex_session(&rt, v6_a, CancellationToken::new());
+    let mut cli = TestFtpClient::new(stream);
+    assert_eq!(cli.read_reply().await.0, 220);
+    assert_eq!(cli.login("u", "").await.0, 530);
+    assert_eq!(cli.cmd("QUIT").await.0, 221);
+    handle.await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), ev_rx.recv())
+            .await
+            .is_err()
+    );
+
+    for i in 0..9 {
         let peer = if i % 2 == 0 { v6_a } else { v6_b };
         let (stream, handle) = spawn_duplex_session(&rt, peer, CancellationToken::new());
         let mut cli = TestFtpClient::new(stream);

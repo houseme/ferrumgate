@@ -293,6 +293,12 @@ struct TaskKey {
     spec: String,
 }
 
+#[derive(Default)]
+struct FileAuthSeen {
+    sources: BTreeMap<(String, BanKey), SystemTime>,
+    last_sweep: Option<SystemTime>,
+}
+
 /// The jail engine: owns the compiled snapshot, the source tasks and the
 /// event subscription. Cheap to share (`Arc`), hot paths take no locks
 /// beyond the snapshot load and the per-rule counters of matched hits.
@@ -302,7 +308,7 @@ pub struct JailEngine {
     clock: Clock,
     stats: JailStats,
     tasks: Mutex<HashMap<TaskKey, tokio::task::AbortHandle>>,
-    fileauth_seen: Mutex<BTreeMap<(String, BanKey), SystemTime>>,
+    fileauth_seen: Mutex<FileAuthSeen>,
     docker: Mutex<Option<Arc<dyn docker_source::DockerFollow>>>,
     subscription: Mutex<Option<fg_core::events::Subscription>>,
 }
@@ -320,7 +326,7 @@ impl JailEngine {
             clock,
             stats: JailStats::default(),
             tasks: Mutex::new(HashMap::new()),
-            fileauth_seen: Mutex::new(BTreeMap::new()),
+            fileauth_seen: Mutex::new(FileAuthSeen::default()),
             docker: Mutex::new(None),
             subscription: Mutex::new(None),
         }
@@ -595,7 +601,8 @@ impl JailEngine {
             // stay one offense). The publishers guarantee this for their
             // own events; the engine enforces it defensively.
             if compiled.jail.target == "fileauth.failed"
-                && !self.fileauth_allow(&compiled.jail.key, ip, at)
+                && (snapshot.ignore.contains(ip.to_canonical())
+                    || !self.fileauth_allow(&compiled.jail.key, ip, at))
             {
                 continue;
             }
@@ -681,19 +688,27 @@ impl JailEngine {
         const CAP: usize = 32768;
         let key = (jail_key.to_owned(), BanKey::from_ip(ip));
         let mut seen = self.fileauth_seen.lock().expect("guard fileauth dedup");
-        if seen.len() >= CAP {
-            seen.retain(|_, last| at.duration_since(*last).is_ok_and(|age| age <= WINDOW));
-            if seen.len() >= CAP {
-                seen.clear();
+        let expired = |last| at.duration_since(last).is_ok_and(|age| age >= WINDOW);
+        if let Some(last) = seen.sources.get_mut(&key) {
+            if !expired(*last) {
+                return false;
+            }
+            *last = at;
+            return true;
+        }
+        if seen.sources.len() >= CAP {
+            if seen.last_sweep.is_none_or(expired) {
+                seen.sources.retain(|_, last| !expired(*last));
+                seen.last_sweep = Some(at);
+            }
+            if seen.sources.len() >= CAP {
+                // Keep existing cooldowns intact and bound cleanup work
+                // when a window is full.
+                return false;
             }
         }
-        let allowed = seen
-            .get(&key)
-            .is_none_or(|last| at.duration_since(*last).is_ok_and(|age| age > WINDOW));
-        if allowed {
-            seen.insert(key, at);
-        }
-        allowed
+        seen.sources.insert(key, at);
+        true
     }
 
     /// Counts one match and bans when the window threshold is reached.
@@ -1030,11 +1045,11 @@ mod tests {
             !engine.service().is_banned(ip),
             "parallel retries within 5 s count once"
         );
-        engine.on_event("fileauth.failed", ip, t0 + Duration::from_secs(6));
-        engine.on_event("fileauth.failed", ip, t0 + Duration::from_secs(12));
+        engine.on_event("fileauth.failed", ip, t0 + Duration::from_secs(5));
+        engine.on_event("fileauth.failed", ip, t0 + Duration::from_secs(10));
         assert!(
             engine.service().is_banned(ip),
-            "bursts more than 5 s apart count again"
+            "a new attempt counts at the five-second boundary"
         );
     }
 
