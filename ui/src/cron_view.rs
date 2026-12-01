@@ -10,6 +10,8 @@ use crate::{
 };
 
 const TASKS_PATH: &str = "api/cron/tasks";
+const RUN_LOG_SOURCE: &str = "fg_core::cron";
+const RUN_LOG_LIMIT: usize = 20;
 const REMARK_MAX_CHARS: usize = 512;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 
@@ -43,6 +45,70 @@ struct HistoryRecord {
     success: bool,
     manual: bool,
     skipped: bool,
+}
+
+#[derive(Deserialize)]
+struct RunLogEntry {
+    time: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    fields: RunLogFields,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RunLogFields {
+    kind: String,
+    source: String,
+    status: String,
+}
+
+impl RunLogEntry {
+    fn summary(&self) -> Option<(&str, [&'static str; 3])> {
+        if self.source != RUN_LOG_SOURCE || !is_run_log_time(&self.time) {
+            return None;
+        }
+        let kind = match self.fields.kind.as_str() {
+            "command" => "命令",
+            "http" => "HTTP",
+            _ => return None,
+        };
+        let trigger = match self.fields.source.as_str() {
+            "manual" => "手动",
+            "scheduled" => "定时",
+            _ => return None,
+        };
+        let outcome = match self.fields.status.as_str() {
+            "succeeded" => "成功",
+            "failed" => "失败",
+            "skipped" => "已跳过",
+            _ => return None,
+        };
+        Some((&self.time, [kind, trigger, outcome]))
+    }
+}
+
+fn is_run_log_time(value: &str) -> bool {
+    let Some(stamp) = value.strip_suffix('Z') else {
+        return false;
+    };
+    let (seconds, fraction) = stamp
+        .split_once('.')
+        .map_or((stamp, None), |(whole, nanos)| (whole, Some(nanos)));
+    seconds.len() == 19
+        && seconds
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                10 => byte == b'T',
+                13 | 16 => byte == b':',
+                _ => byte.is_ascii_digit(),
+            })
+        && fraction.is_none_or(|nanos| {
+            (1..=9).contains(&nanos.len()) && nanos.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 
 #[derive(Serialize)]
@@ -208,8 +274,79 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                 Some(remark_editor(task, path, index, tasks, editing, saving, notice))
             }))}
             {administrator.then(|| view! { <SchedulePreview/> })}
+            <RunLogView/>
         </section>
     }
+}
+
+#[component]
+fn RunLogView() -> impl IntoView {
+    let logs = Action::new_local(|_: &()| async {
+        let path = format!("api/logs?source=fg_core%3A%3Acron&limit={RUN_LOG_LIMIT}");
+        let entries: Vec<RunLogEntry> = api::get(&path).await?;
+        if entries.len() > RUN_LOG_LIMIT {
+            return Err(Error::BadResponse);
+        }
+        Ok(entries)
+    });
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="cron-run-log-heading"
+            aria-busy=move || if logs.pending().get() { "true" } else { "false" }>
+            <div class="overview-heading">
+                <h2 id="cron-run-log-heading">"计划任务运行事件"</h2>
+                <button type="button" class="quiet" disabled=move || logs.pending().get()
+                    on:click=move |_| {
+                        if !logs.pending().get_untracked() {
+                            logs.dispatch(());
+                        }
+                    }>
+                    {move || if logs.value().with(Option::is_none) { "读取运行事件" } else { "刷新运行事件" }}
+                </button>
+            </div>
+            {move || {
+                if logs.pending().get() {
+                    return run_log_notice("正在读取计划任务运行事件…");
+                }
+                logs.value().with(|value| match value.as_ref() {
+                    None => ().into_any(),
+                    Some(Err(Error::Http(403))) => run_log_notice("当前会话无权读取系统日志。"),
+                    Some(Err(Error::Http(404))) => run_log_notice("此实例未提供系统日志接口。"),
+                    Some(Err(error)) => run_log_notice(read_notice(error)),
+                    Some(Ok(entries)) => run_log_table(entries),
+                })
+            }}
+        </section>
+    }
+}
+
+fn run_log_notice(message: &'static str) -> AnyView {
+    view! { <p class="list-empty" role="status">{message}</p> }.into_any()
+}
+
+fn run_log_table(entries: &[RunLogEntry]) -> AnyView {
+    let mut rows = entries
+        .iter()
+        .rev()
+        .filter_map(RunLogEntry::summary)
+        .peekable();
+    if rows.peek().is_none() {
+        return run_log_notice("最近保留的计划任务日志中没有运行事件。");
+    }
+    let body = rows.map(|(time, [kind, trigger, outcome])| {
+        let time = time.to_owned();
+        let date = time.clone();
+        view! { <tr><td><time datetime=date>{time}</time></td><td>{kind}</td><td>{trigger}</td><td>{outcome}</td></tr> }
+    }).collect_view();
+    view! {
+        <div class="table-scroll">
+            <table aria-label="计划任务运行事件">
+                <thead><tr><th scope="col">"记录时间 (UTC)"</th><th scope="col">"任务类型"</th>
+                   <th scope="col">"触发方式"</th><th scope="col">"结果"</th></tr></thead>
+                <tbody>{body}</tbody>
+            </table>
+        </div>
+    }
+    .into_any()
 }
 
 fn task_row(
@@ -516,5 +653,42 @@ mod tests {
         request.time_zone = Some("Asia/Kathmandu");
         expected["timeZone"] = serde_json::json!("Asia/Kathmandu");
         assert_eq!(serde_json::to_value(&request).unwrap(), expected);
+    }
+
+    #[test]
+    fn cron_run_logs_project_only_known_structured_events() {
+        let mut event = serde_json::json!({
+            "source":"fg_core::cron",
+            "time":"2026-12-01T03:04:05.123Z",
+            "level":"warn",
+            "message":"fixture-private-command http://fixture.test/secret",
+            "fields":{"kind":"http","source":"scheduled","status":"failed","token":"fixture-private-token"},
+        });
+        let payload = |value: &serde_json::Value| -> RunLogEntry {
+            serde_json::from_value(value.clone()).unwrap()
+        };
+        assert_eq!(
+            payload(&event).summary(),
+            Some(("2026-12-01T03:04:05.123Z", ["HTTP", "定时", "失败"]))
+        );
+        event["fields"] =
+            serde_json::json!({"kind":"command","source":"manual","status":"skipped"});
+        assert_eq!(
+            payload(&event).summary(),
+            Some(("2026-12-01T03:04:05.123Z", ["命令", "手动", "已跳过"]))
+        );
+
+        for (field, text) in [
+            ("time", "fixture-private-command"),
+            ("source", "fg_core::different-module"),
+        ] {
+            let mut invalid = event.clone();
+            invalid[field] = text.into();
+            assert!(payload(&invalid).summary().is_none());
+        }
+        event["fields"]["status"] = "fixture-private-output".into();
+        assert!(payload(&event).summary().is_none());
+        event.as_object_mut().unwrap().remove("fields");
+        assert!(payload(&event).summary().is_none());
     }
 }
