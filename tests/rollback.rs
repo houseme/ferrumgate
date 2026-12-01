@@ -616,6 +616,17 @@ async fn check_pending_save_on_start(wait_restart: bool) -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> Result<()> {
+    guarded_settings_restore_after_restart(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn guarded_settings_manual_rollback_restarts_the_active_generation() -> Result<()> {
+    guarded_settings_restore_after_restart(true).await
+}
+
+#[cfg(unix)]
+async fn guarded_settings_restore_after_restart(manual: bool) -> Result<()> {
     use std::net::SocketAddr;
 
     use anyhow::Context as _;
@@ -651,24 +662,33 @@ async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> 
         .await?
     }
 
-    async fn settings(address: SocketAddr, cookie: &str) -> Result<Value> {
+    async fn request(
+        address: SocketAddr,
+        cookie: &str,
+        path: &str,
+        rollback_version: Option<&str>,
+    ) -> Result<(StatusCode, Value)> {
         timeout(DEADLINE, async {
             let stream = TcpStream::connect(address).await?;
             let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
             tokio::spawn(connection);
+            let mut request = Request::get(path)
+                .header(header::HOST, address.to_string())
+                .header(header::COOKIE, cookie)
+                .header(header::CONNECTION, "close");
+            if let Some(version) = rollback_version {
+                request = request
+                    .method(hyper::Method::POST)
+                    .header(header::ORIGIN, format!("http://{address}"))
+                    .header(header::IF_MATCH, format!("\"{version}\""));
+            }
             let response = sender
-                .send_request(
-                    Request::get("/api/system/settings")
-                        .header(header::HOST, address.to_string())
-                        .header(header::COOKIE, cookie)
-                        .header(header::CONNECTION, "close")
-                        .body(Empty::<Bytes>::new())?,
-                )
+                .send_request(request.body(Empty::<Bytes>::new())?)
                 .await?;
-            assert_eq!(response.status(), StatusCode::OK);
-            Ok(serde_json::from_slice(
-                &response.into_body().collect().await?.to_bytes(),
-            )?)
+            Ok((
+                response.status(),
+                serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?,
+            ))
         })
         .await?
     }
@@ -692,7 +712,7 @@ async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> 
 
     // The settings API accepts at least 30 seconds. Persist a shorter guarded
     // record through the store so the smoke test exercises a real deadline.
-    let window = Duration::from_secs(5);
+    let window = Duration::from_secs(if manual { 60 } else { 5 });
     assert!(
         store
             .save_settings_wait_restart(Some(original), candidate, window)?
@@ -731,10 +751,38 @@ async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> 
         store.load_raw("ferrumgate")?.as_deref(),
         Some(candidate.as_slice())
     );
-    let applied = settings(address, &cookie).await?;
+    let (status, applied) = request(address, &cookie, "/api/system/settings", None).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(applied["disabledModules"], json!(["webservice"]));
     assert_eq!(applied["restartRequired"], false);
 
+    if manual {
+        let (status, active) = request(address, &cookie, "/api/system/confirm", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        let version = format!("active-{}", pending.id);
+        let origin = format!("http://{address}");
+        assert_eq!(active["status"], "applying");
+        assert_eq!(active["id"], version);
+        assert_eq!(active["confirmationOrigin"], origin);
+        assert_eq!(active["rollbackOrigin"], origin);
+        let rollback = "/api/system/confirm/rollback";
+        for stale in [pending.id.as_str(), "active-0000000000000000"] {
+            assert_eq!(
+                request(address, &cookie, rollback, Some(stale)).await?.0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                fg_config::confirm::read_state(directory.path()).as_ref(),
+                Some(&pending)
+            );
+        }
+        assert_eq!(
+            request(address, &cookie, rollback, Some(&version)).await?,
+            (StatusCode::OK, json!({"result":"restartScheduled"}))
+        );
+    }
+
+    let reason = if manual { "manual" } else { "timeout" };
     let mut draining = false;
     let mut recovered = false;
     let address = management_ready(&mut logs, |line| {
@@ -743,15 +791,15 @@ async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> 
         }
         if line.contains("unconfirmed save rolled back on startup") {
             assert!(draining, "restart must begin with the gateway drain");
-            assert!(line.contains("reason=\"timeout\""), "{line}");
+            assert!(line.contains(&format!("reason=\"{reason}\"")), "{line}");
             recovered = true;
         }
     })
     .await
-    .context("management listener did not return after confirmation expiry")?;
+    .context("management listener did not return after guarded rollback")?;
     assert!(
         recovered,
-        "the next process image recovered the expired candidate"
+        "the next process image recovered the guarded candidate"
     );
     assert_eq!(child.id(), Some(pid));
     assert!(
@@ -763,7 +811,8 @@ async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> 
         Some(original.as_slice())
     );
     assert!(!directory.path().join("pending-confirm.state").exists());
-    let restored = settings(address, &cookie).await?;
+    let (status, restored) = request(address, &cookie, "/api/system/settings", None).await?;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(restored["disabledModules"], json!([]));
     assert_eq!(restored["restartRequired"], false);
 

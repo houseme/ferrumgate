@@ -33,6 +33,24 @@ impl Confirmation {
             None
         }
     }
+
+    fn rollback_version(&self) -> Option<&str> {
+        if !self.active {
+            return None;
+        }
+        let id = match self.status {
+            Phase::WaitRestart => self.id.as_str(),
+            Phase::Applying | Phase::Expired | Phase::RollingBack => {
+                self.id.strip_prefix("active-")?
+            }
+            _ => return None,
+        };
+        ((16..=48).contains(&id.len())
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .then_some(self.id.as_str())
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -72,6 +90,7 @@ struct Rollback {
 enum RollbackResult {
     None,
     RolledBack,
+    RestartScheduled,
 }
 
 #[derive(Deserialize)]
@@ -181,22 +200,28 @@ pub fn ConfirmView() -> impl IntoView {
                         <p class="help" role="status">{read_notice(error)}</p>
                     }.into_any(),
                     Some(Ok(confirmation)) => {
-                        let eligible = confirmation.active
-                            && confirmation.status == Phase::WaitRestart
-                            && !confirmation.id.is_empty()
-                            && confirmation.rollback_origin.as_deref().is_some_and(is_direct_origin);
-                        let id = confirmation.id.clone();
+                        let rollback_id = confirmation
+                            .rollback_version()
+                            .filter(|_| confirmation.rollback_origin.as_deref().is_some_and(is_direct_origin))
+                            .map(str::to_owned);
+                        let before_restart = confirmation.status == Phase::WaitRestart;
+                        let rollback_label = if before_restart { "撤销待重启变更" } else { "回退并重启" };
+                        let rollback_prompt = if before_restart {
+                            "撤销这项待重启的设置将恢复此次保存前的模块开关。"
+                        } else {
+                            "服务将排空现有连接并重启，恢复此次保存前的模块开关。"
+                        };
                         let active_origin = confirmation.direct_confirmation_origin().map(str::to_owned);
                         view! {
                             {confirmation_details(confirmation)}
-                            {active_origin.map(|origin| view! {
+                            {move || (!armed.get()).then(|| active_origin.clone()).flatten().map(|origin| view! {
                                 <ActiveConfirmation origin busy=active_busy notice=active_notice reread/>
                             })}
-                            {eligible.then(|| view! {
+                            {rollback_id.map(|id| view! {
                                 {move || if armed.get() {
                                     let id = id.clone();
                                     view! {
-                                        <p class="help">"撤销这项待重启的设置将恢复此次保存前的模块开关。"</p>
+                                        <p class="help">{rollback_prompt}</p>
                                         <div class="overview-heading">
                                             <button class="quiet" type="button"
                                                 on:click=move |_| armed.set(false)>"取消"</button>
@@ -209,13 +234,17 @@ pub fn ConfirmView() -> impl IntoView {
                                                     armed.set(false);
                                                     rollback.dispatch(id.clone());
                                                 }
-                                            }>"确认撤销"</button>
+                                            }>"确认回退"</button>
                                         </div>
                                     }.into_any()
                                 } else {
                                     view! {
-                                        <button class="quiet" type="button"
-                                            on:click=move |_| armed.set(true)>"撤销待重启变更"</button>
+                                        <button class="quiet" type="button" disabled=busy
+                                            on:click=move |_| {
+                                                if !busy() {
+                                                    armed.set(true);
+                                                }
+                                            }>{rollback_label}</button>
                                     }.into_any()
                                 }}
                             })}
@@ -532,6 +561,9 @@ fn rollback_notice(result: &Result<Rollback, Error>) -> &'static str {
             result: RollbackResult::RolledBack,
         }) => "已撤销待重启的配置变更。",
         Ok(Rollback {
+            result: RollbackResult::RestartScheduled,
+        }) => "已安排重启并恢复保存前的设置。",
+        Ok(Rollback {
             result: RollbackResult::None,
         }) => "这项变更已不存在，请刷新确认状态。",
         Err(Error::Http(409)) => "当前变更无法撤销，请刷新确认状态。",
@@ -569,6 +601,38 @@ mod tests {
                 .result
                 .notice(),
             "已确认并保留此次配置变更。"
+        );
+    }
+
+    #[test]
+    fn rollback_revision_distinguishes_staged_and_activated_settings() {
+        let mut confirmation = Confirmation {
+            active: true,
+            status: Phase::WaitRestart,
+            id: "0".repeat(16),
+            deadline: String::new(),
+            seconds_left: 0,
+            modules: vec!["ferrumgate".to_owned()],
+            rollback_origin: None,
+            confirmation_origin: None,
+        };
+        assert_eq!(
+            confirmation.rollback_version(),
+            Some(confirmation.id.as_str())
+        );
+        confirmation.status = Phase::Applying;
+        assert_eq!(confirmation.rollback_version(), None);
+        confirmation.id.insert_str(0, "active-");
+        assert_eq!(
+            confirmation.rollback_version(),
+            Some(confirmation.id.as_str())
+        );
+        confirmation.status = Phase::WaitRestart;
+        assert_eq!(confirmation.rollback_version(), None);
+        let response = serde_json::from_str::<Rollback>(r#"{"result":"restartScheduled"}"#);
+        assert_eq!(
+            rollback_notice(&response.map_err(|_| Error::BadResponse)),
+            "已安排重启并恢复保存前的设置。"
         );
     }
 }

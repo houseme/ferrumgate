@@ -23,7 +23,7 @@ use url::Url;
 use crate::{
     ApiError, ApiRouter, RouteModels, SECRET_MASK,
     access::listener::TcpAcceptedAt,
-    confirm::{CONFIRM_HEADER, forwarded_request, writable_session},
+    confirm::{ACTIVE_ROLLBACK_PREFIX, CONFIRM_HEADER, forwarded_request, writable_session},
     http::{JsonBody, confirmation_origin_matches, invalid_json, run_blocking, single_header},
     item_json, keep_secret,
     login::{COOKIE_NAME, cookie},
@@ -394,7 +394,12 @@ fn matches_origin(settings: &ThirdLoginSettings, origin: Option<&Url>) -> bool {
 }
 
 impl ApiRouter {
-    pub fn with_settings(self, state: Arc<SettingsState>, accounts: Arc<AccountManager>) -> Self {
+    pub fn with_settings(
+        self,
+        state: Arc<SettingsState>,
+        accounts: Arc<AccountManager>,
+        on_guarded_restart: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let get = state.clone();
         let get_accounts = accounts.clone();
         let put = state.clone();
@@ -469,7 +474,7 @@ impl ApiRouter {
         .route(
             Method::POST,
             "/api/system/confirm/rollback",
-            "Cancel a guarded settings save awaiting restart",
+            "Roll back a guarded settings save",
             move |accepted: Option<Extension<TcpAcceptedAt>>,
                   source: Option<Extension<fg_net::ClientAddr>>,
                   uri: Uri,
@@ -499,7 +504,11 @@ impl ApiRouter {
                                 header
                                     .and_then(|tag| tag.strip_prefix('"'))
                                     .and_then(|tag| tag.strip_suffix('"'))
-                                    .filter(|id| valid_guarded_id(id))
+                                    .filter(|id| {
+                                        valid_guarded_id(
+                                            id.strip_prefix(ACTIVE_ROLLBACK_PREFIX).unwrap_or(id),
+                                        )
+                                    })
                                     .ok_or_else(|| {
                                         ApiError::new(
                                             StatusCode::BAD_REQUEST,
@@ -508,6 +517,23 @@ impl ApiRouter {
                                     })
                             })
                             .transpose()?;
+                        if let Some(id) =
+                            expected_id.and_then(|id| id.strip_prefix(ACTIVE_ROLLBACK_PREFIX))
+                        {
+                            if let Some(restart) = on_guarded_restart
+                                && rollback
+                                    .store
+                                    .schedule_active_guarded_rollback(id)
+                                    .map_err(|_| ApiError::internal())?
+                            {
+                                restart();
+                                return Ok(Json(serde_json::json!({"result":"restartScheduled"})));
+                            }
+                            return Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "no matching active guarded settings save",
+                            ));
+                        }
                         rollback.rollback_guarded_settings(expected_id)
                     },
                 )
@@ -601,7 +627,7 @@ mod tests {
         let (accounts, _) = AccountManager::open(store.clone(), None)?;
         let settings = Arc::new(SettingsState::open(store.clone(), Registry::new(&[]))?);
         let router = ApiRouter::new(|_| Some(Principal::Session { read_only: false }))
-            .with_settings(settings.clone(), Arc::new(accounts))
+            .with_settings(settings.clone(), Arc::new(accounts), None)
             .finish()
             .router;
         let _permit = settings.writer.try_acquire()?;

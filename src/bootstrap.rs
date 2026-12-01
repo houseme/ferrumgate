@@ -101,6 +101,14 @@ impl RestartTrigger {
         self.0.notify_one();
     }
 
+    fn notify_after_response(&self) {
+        let restart = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            restart.notify();
+        });
+    }
+
     async fn notified(&self) {
         self.0.notified().await;
     }
@@ -514,11 +522,7 @@ fn mount_restart_route(router: ApiRouter, restart: RestartTrigger) -> ApiRouter 
         move || {
             let restart = restart.clone();
             async move {
-                // Let the response leave before the process is replaced.
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    restart.notify();
-                });
+                restart.notify_after_response();
                 axum::Json(serde_json::json!({"ok": true}))
             }
         },
@@ -633,7 +637,7 @@ pub(crate) fn export_api_docs(
                 passkey_rp: None,
             },
         )
-        .with_settings(settings.clone(), accounts.clone());
+        .with_settings(settings.clone(), accounts.clone(), None);
     let router = mount_restart_route(router, RestartTrigger::default());
     let router = mount_directory_routes(router, &store);
     let router = mount_api_docs_modules(router, &store, &settings, modules)?;
@@ -1016,13 +1020,17 @@ impl ManagementService {
             let translated = fg_i18n::tr(language, text);
             (translated != text).then_some(translated)
         })?;
+        let restart_guarded = restart.clone();
+        let on_guarded_restart = cfg!(unix).then(|| {
+            Arc::new(move || restart_guarded.notify_after_response()) as Arc<dyn Fn() + Send + Sync>
+        });
         let router = router
             .with_localizer(localizer)
             .with_logs(logs.handle())
             .with_security_status(accounts.clone(), exposure)
             .with_token_management(tokens.clone())
             .with_managed_third_login(third_login.clone())
-            .with_settings(settings.clone(), accounts.clone());
+            .with_settings(settings.clone(), accounts.clone(), on_guarded_restart);
         let router = mount_restart_route(router, restart.clone());
         let router = if shared_config_dir {
             mount_directory_routes(router, &store)

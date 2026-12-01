@@ -37,6 +37,7 @@ pub const CONFIRM_HEADER: &str = "x-gately-confirm";
 
 const PROOF_BYTES: usize = 32;
 const PROOF_PREFIX: &str = "confirm:";
+pub(super) const ACTIVE_ROLLBACK_PREFIX: &str = "active-";
 const VERSIONED_MESSAGE_BYTES: usize = PROOF_PREFIX.len() + PROOF_BYTES * 2;
 const STATUS_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "confirmation status busy");
@@ -72,7 +73,7 @@ pub struct ConfirmView {
     pub modules: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub errors: Option<Vec<String>>,
-    /// The direct browser origin eligible to request cancellation before restart.
+    /// The direct browser origin eligible to request a guarded rollback.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rollback_origin: Option<String>,
     /// The direct browser origin eligible to open a versioned confirmation socket.
@@ -109,7 +110,13 @@ fn mount_status(router: ApiRouter, state: ConfirmState, external_admin_origin: b
                     let now = SystemTime::now();
                     let mut view = pending_view(&pending, now);
                     let rollback_id = pending.guarded_restart_id();
-                    if (rollback_id.is_some() || pending.can_offer_confirmation(now))
+                    let active_rollback_id = if cfg!(unix) {
+                        pending.active_rollback_id()
+                    } else {
+                        None
+                    };
+                    let can_confirm = pending.can_offer_confirmation(now);
+                    if (rollback_id.is_some() || active_rollback_id.is_some() || can_confirm)
                         && let Some((_, origin)) = confirmation_page_session(
                             &state.accounts,
                             external_admin_origin,
@@ -119,10 +126,14 @@ fn mount_status(router: ApiRouter, state: ConfirmState, external_admin_origin: b
                             &headers,
                         )
                     {
-                        if let Some(id) = rollback_id {
-                            view.id = id.to_owned();
-                            view.rollback_origin = Some(origin);
-                        } else {
+                        let version = rollback_id.map(str::to_owned).or_else(|| {
+                            active_rollback_id.map(|id| format!("{ACTIVE_ROLLBACK_PREFIX}{id}"))
+                        });
+                        if let Some(version) = version {
+                            view.id = version;
+                            view.rollback_origin = Some(origin.clone());
+                        }
+                        if can_confirm {
                             view.confirmation_origin = Some(origin);
                         }
                     }

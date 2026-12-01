@@ -48,7 +48,7 @@ async fn settings_routes_protect_secrets_validate_and_publish_only_saved_setting
         })
     })
     .with_accounts(accounts.clone(), "", false)?
-    .with_settings(state, accounts)
+    .with_settings(state, accounts, None)
     .finish();
     let schema = admin.document();
     let operation = &schema["paths"][PATH]["put"];

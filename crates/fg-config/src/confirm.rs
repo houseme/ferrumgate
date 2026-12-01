@@ -188,6 +188,8 @@ struct StoredConfirm {
     /// the candidate was never published or has since been superseded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guarded_settings: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    manual_rollback: bool,
 }
 
 fn read_state_checked(dir: &Path) -> Result<Option<StoredConfirm>> {
@@ -333,6 +335,7 @@ impl ConfigStore {
         let state = StoredConfirm {
             pending,
             guarded_settings: Some(candidate.to_owned()),
+            manual_rollback: false,
         };
         write_state_locked(self.dir(), &state)?;
         let result = self.write_locked(SETTINGS, &self.path(SETTINGS)?, replacement, &mut history);
@@ -453,11 +456,25 @@ impl ConfigStore {
         }
         if !stored.pending.rollback {
             stored.pending.rollback = true;
+            stored.manual_rollback = true;
             publish_state_locked(dir, &stored, Some(file))
                 .context("publish guarded rollback request")?;
         }
         sync_directory(dir).context("sync guarded rollback request")?;
         Ok(true)
+    }
+
+    /// Schedules a previously activated guarded settings save for startup
+    /// recovery. The generation must still match at the time of publication.
+    pub fn schedule_active_guarded_rollback(&self, expected_id: &str) -> Result<bool> {
+        let Some(generation) = self.pending_generation()? else {
+            return Ok(false);
+        };
+        let status: PendingStatus = serde_json::from_slice(&generation.bytes)?;
+        if status.guarded_active_id() != Some(expected_id) {
+            return Ok(false);
+        }
+        self.schedule_guarded_rollback(&generation)
     }
 
     /// Captures offer metadata and the exact generation from the same read.
@@ -712,6 +729,22 @@ impl PendingStatus {
         .then_some(self.id.as_str())
     }
 
+    fn guarded_active_id(&self) -> Option<&str> {
+        (!self.wait_restart
+            && !is_zero_time(&self.applied)
+            && self.created.is_some_and(|created| self.applied >= created)
+            && self.applied < self.deadline
+            && self.is_standalone_guarded())
+        .then_some(self.id.as_str())
+    }
+
+    /// The activated candidate can be rolled back while its exact settings
+    /// remain current, even after its confirmation deadline has elapsed.
+    pub fn active_rollback_id(&self) -> Option<&str> {
+        self.guarded_active_id()
+            .filter(|_| self.guarded_candidate_matches)
+    }
+
     fn is_standalone_guarded(&self) -> bool {
         !self.hold
             && self.guarded_settings.is_some()
@@ -820,13 +853,7 @@ impl ConfigStore {
         }
         let phase = if status.wait_restart && is_zero_time(&status.applied) {
             GuardedRollbackPhase::AwaitingRestart
-        } else if !status.wait_restart
-            && !is_zero_time(&status.applied)
-            && status
-                .created
-                .is_some_and(|created| status.applied >= created)
-            && status.applied < status.deadline
-        {
+        } else if status.guarded_active_id().is_some() {
             if now >= status.deadline {
                 GuardedRollbackPhase::Expired
             } else {
@@ -852,9 +879,7 @@ impl ConfigStore {
         };
         let mut status: PendingStatus = decode_status(&mut file)?;
         let awaiting_restart = status.guarded_restart_id().is_some();
-        if awaiting_restart
-            || (status.is_standalone_guarded() && status.is_applying(SystemTime::now()))
-        {
+        if awaiting_restart || status.guarded_active_id().is_some() {
             let matches = self.guarded_candidate_matches(file)?;
             if awaiting_restart && !matches {
                 return Ok(None);
@@ -1050,14 +1075,15 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
     // confirmed nor arm a running deadline. Recover before loading it.
     let unusable_guarded_window =
         stored.guarded_settings.is_some() && !pending.hold && activation < pending.created;
-    let reason =
-        if pending.rollback || unusable_guarded_window || (!deferred && pending.expired(now)) {
-            Some(RollbackReason::Timeout)
-        } else if pending.boots >= MAX_BOOTS - 1 {
-            Some(RollbackReason::Boots)
-        } else {
-            None
-        };
+    let reason = if pending.rollback && stored.manual_rollback {
+        Some(RollbackReason::Manual)
+    } else if pending.rollback || unusable_guarded_window || (!deferred && pending.expired(now)) {
+        Some(RollbackReason::Timeout)
+    } else if pending.boots >= MAX_BOOTS - 1 {
+        Some(RollbackReason::Boots)
+    } else {
+        None
+    };
     let Some(reason) = reason else {
         pending.boots += 1;
         if deferred {
@@ -1362,6 +1388,7 @@ mod tests {
         let mut stored = StoredConfirm {
             pending,
             guarded_settings: Some(candidate.to_owned()),
+            manual_rollback: false,
         };
 
         for allowed in [false, true] {
@@ -1423,10 +1450,9 @@ mod tests {
         assert!(store.schedule_guarded_rollback(&latched)?);
         assert_eq!(fs::read(dir.path().join(STATE_FILE))?, latched.bytes);
         assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(first.as_slice()));
-        assert_eq!(
-            recover(dir.path(), SystemTime::now())?.rolled_back,
-            [SETTINGS]
-        );
+        let recovery = recover(dir.path(), SystemTime::now())?;
+        assert_eq!(recovery.rolled_back, [SETTINGS]);
+        assert_eq!(recovery.reason, Some(RollbackReason::Manual));
         assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
         Ok(())
     }
@@ -1866,6 +1892,7 @@ mod tests {
             &StoredConfirm {
                 pending,
                 guarded_settings: Some("{\"disabledModules\":[\"ddns\"]}\n".to_owned()),
+                manual_rollback: false,
             },
         )?;
         assert!(recover(dir.path(), now())?.resume.is_none());
