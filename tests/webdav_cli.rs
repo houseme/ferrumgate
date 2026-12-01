@@ -1,6 +1,7 @@
 #![cfg(all(unix, feature = "mod-webdav"))]
 
 use std::{
+    io,
     net::SocketAddr,
     path::Path,
     process::Stdio,
@@ -120,7 +121,11 @@ async fn stop(child: &mut Child) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_listener(admin: SocketAddr, target: SocketAddr, bearer: &str) -> Result<()> {
+async fn listener_failure(
+    admin: SocketAddr,
+    target: SocketAddr,
+    bearer: &str,
+) -> Result<Option<Value>> {
     timeout(DEADLINE, async {
         loop {
             let (code, body) = call(admin, Method::GET, "/api/webdav/status", Some(bearer)).await?;
@@ -128,13 +133,48 @@ async fn wait_for_listener(admin: SocketAddr, target: SocketAddr, bearer: &str) 
             let status: Value = serde_json::from_slice(&body)?;
             if status["running"] == true {
                 assert_eq!(status["listen"], target.to_string());
-                return Ok::<(), anyhow::Error>(());
+                return Ok(None);
             }
-            assert!(status.get("lastError").is_none(), "{status}");
+            if status.get("lastError").is_some() {
+                return Ok(Some(status));
+            }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await?
+}
+
+async fn wait_for_listener(admin: SocketAddr, target: SocketAddr, bearer: &str) -> Result<()> {
+    if let Some(status) = listener_failure(admin, target, bearer).await? {
+        anyhow::bail!("WebDAV listener did not start: {status}");
+    }
+    Ok(())
+}
+
+fn listener_address_in_use(status: &Value, address: SocketAddr) -> bool {
+    let prefix = format!("bind WebDAV listener on {address}: ");
+    status["lastError"]
+        .as_str()
+        .and_then(|error| error.strip_prefix(&prefix))
+        .and_then(|error| error.rsplit_once(" (os error "))
+        .and_then(|(_, suffix)| suffix.strip_suffix(')'))
+        .and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| io::Error::from_raw_os_error(code).kind() == io::ErrorKind::AddrInUse)
+}
+
+#[test]
+fn listener_collision_matches_the_requested_address_and_os_error() -> Result<()> {
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = reserved.local_addr()?;
+    let collision = std::net::TcpListener::bind(address).expect_err("fixture port is reserved");
+    let status = json!({"lastError": format!("bind WebDAV listener on {address}: {collision}")});
+    assert!(listener_address_in_use(&status, address));
+    assert!(!listener_address_in_use(&status, "127.0.0.1:0".parse()?));
+    assert!(!listener_address_in_use(
+        &json!({"lastError":"TLS enabled but no certificate provider configured"}),
+        address,
+    ));
+    Ok(())
 }
 
 #[tokio::test]
@@ -144,16 +184,11 @@ async fn webdav_directory_tls_uses_live_gateway_sni_certificates() -> Result<()>
     let directory = temporary.path().join("private");
     let store = ConfigStore::open(&directory)?;
     std::fs::write(temporary.path().join("visible.txt"), "fixture TLS file")?;
-    let reserved = TcpListener::bind("127.0.0.1:0").await?;
-    let address = reserved.local_addr()?;
-    store.save(
-        "webdav",
-        &json!({
-            "enable": true, "tls": true, "port": address.port(),
-            "users": [{"name": "shared", "root": temporary.path(), "readOnly": true,
-                "password": bcrypt::hash("Fixture-WebDAV-credential", 4)?}]
-        }),
-    )?;
+    let mut webdav = json!({
+        "enable": true, "tls": true,
+        "users": [{"name": "shared", "root": temporary.path(), "readOnly": true,
+            "password": bcrypt::hash("Fixture-WebDAV-credential", 4)?}]
+    });
     let key = KeyPair::generate()?;
     let certificate =
         CertificateParams::new(vec![NAME.into(), "127.0.0.1".into()])?.self_signed(&key)?;
@@ -182,10 +217,26 @@ async fn webdav_directory_tls_uses_live_gateway_sni_certificates() -> Result<()>
         OffsetDateTime::now_utc(),
     )?;
     drop(tokens);
-    drop(reserved);
-    let (mut fgate, admin) = start(&directory).await?;
     let bearer = format!("Bearer {token}");
-    wait_for_listener(admin, address, &bearer).await?;
+    // Managed WebDAV requires a concrete port. Retry only a confirmed bind
+    // collision between releasing the reservation and the child binding it.
+    let mut retries = 2;
+    let (mut fgate, admin, address) = loop {
+        let reserved = TcpListener::bind("127.0.0.1:0").await?;
+        let address = reserved.local_addr()?;
+        webdav["port"] = json!(address.port());
+        store.save("webdav", &webdav)?;
+        drop(reserved);
+        let (mut child, admin) = start(&directory).await?;
+        let Some(status) = listener_failure(admin, address, &bearer).await? else {
+            break (child, admin, address);
+        };
+        if retries == 0 || !listener_address_in_use(&status, address) {
+            anyhow::bail!("WebDAV listener did not start: {status}");
+        }
+        stop(&mut child).await?;
+        retries -= 1;
+    };
 
     let mut roots = RootCertStore::empty();
     roots.add(certificate.der().clone())?;
