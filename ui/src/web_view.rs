@@ -7,6 +7,8 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod site_stats;
+
 const LISTENERS_PATH: &str = "api/webservice/listeners";
 const DISPLAY_DOMAINS: usize = 6;
 const PANELS_PATH: &str = "api/webservice/panels";
@@ -189,7 +191,8 @@ pub fn WebView(administrator: bool) -> impl IntoView {
     let busy = RwSignal::new(false);
     let listeners = RwSignal::new(Load::<Vec<Listener>>::Pending);
     let sites = RwSignal::new(Load::<Vec<Site>>::Pending);
-    let selected = RwSignal::new(None::<(String, String)>);
+    let selected = RwSignal::new(None::<(String, String, bool)>);
+    let statistics_site = RwSignal::new(None::<(String, String)>);
     let listener_query = RwSignal::new(String::new());
     let site_query = RwSignal::new(String::new());
     let listener_page = RwSignal::new(1_usize);
@@ -202,10 +205,16 @@ pub fn WebView(administrator: bool) -> impl IntoView {
             let Load::Ready(rows) = result else {
                 return None;
             };
-            let next = previous.as_ref().and_then(|(key, _)| {
+            let next = previous.as_ref().and_then(|(key, _, _)| {
                 rows.iter()
                     .find(|listener| listener.key == *key)
-                    .map(|listener| (listener.key.clone(), listener.label().to_owned()))
+                    .map(|listener| {
+                        (
+                            listener.key.clone(),
+                            listener.label().to_owned(),
+                            listener.enable,
+                        )
+                    })
             });
             let page = if requested > 1 {
                 listener_query.with_untracked(|query| {
@@ -222,6 +231,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                 listener_page.set(page);
             }
             if next != previous {
+                statistics_site.set(None);
                 if next.is_none() {
                     sites.set(Load::Pending);
                     site_query.set(String::new());
@@ -252,6 +262,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                 <button class="quiet" type="button" disabled=move || busy.get()
                     on:click=move |_| {
                         if !busy.get_untracked() {
+                            statistics_site.set(None);
                             load(listeners, busy, LISTENERS_PATH.to_owned());
                         }
                     }>"刷新监听器"</button>
@@ -288,21 +299,23 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                             let text = name.clone();
                             let protocol = if listener.tls { "HTTPS" } else { "HTTP" };
                             let address = listener.address();
+                            let enabled = listener.enable;
                             view! {
                                 <tr>
                                     <th scope="row">
                                         <button type="button" class="quiet"
                                             disabled=move || !valid || busy.get()
                                             aria-pressed=move || selected.with(|item| {
-                                                item.as_ref().is_some_and(|(key, _)| key == &pressed_key)
+                                                item.as_ref().is_some_and(|(key, _, _)| key == &pressed_key)
                                             }).to_string()
                                             on:click=move |_| {
                                                 if !busy.get_untracked() && let Some(path) = &path {
                                                     batch(|| {
+                                                        statistics_site.set(None);
                                                         if !selected.with_untracked(|current| {
-                                                            current.as_ref().is_some_and(|(current_key, _)| current_key == &key)
+                                                            current.as_ref().is_some_and(|(current_key, _, _)| current_key == &key)
                                                         }) {
-                                                            selected.set(Some((key.clone(), name.clone())));
+                                                            selected.set(Some((key.clone(), name.clone(), enabled)));
                                                             site_query.set(String::new());
                                                             site_page.set(1);
                                                         }
@@ -334,17 +347,20 @@ pub fn WebView(administrator: bool) -> impl IntoView {
             <section class="module-panel configuration-panel">
                 <h2>"站点"</h2>
                 {move || selected.with(|selection| {
-                    let Some((key, name)) = selection else {
+                    let Some((key, name, enabled)) = selection else {
                         return status("请选择监听器查看站点。").into_any();
                     };
                     let path = sites_path(key);
                     let name = name.clone();
+                    let listener = key.clone();
+                    let enabled = *enabled;
                     view! {
                         <div class="configuration-toolbar">
                             <p>{name}</p>
                             <button type="button" class="quiet" disabled=move || busy.get()
                                 on:click=move |_| {
                                     if !busy.get_untracked() && let Some(path) = &path {
+                                        statistics_site.set(None);
                                         load(sites, busy, path.clone());
                                     }
                                 }>"刷新站点"</button>
@@ -358,7 +374,12 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                     });
                                 }/>
                         </div>
-                        {move || sites.with(|result| sites_table(result, &site_query.get(), site_page))}
+                        {move || sites.with(|result| {
+                            sites_table(result, &site_query.get(), site_page, enabled, statistics_site)
+                        })}
+                        {move || statistics_site.get().map(|(site, name)| {
+                            view! { <site_stats::SiteStats listener=listener.clone() site name/> }
+                        })}
                     }.into_any()
                 })}
             </section>
@@ -991,7 +1012,13 @@ fn filter_sites<'a>(rows: &'a [Site], query: &str) -> Vec<&'a Site> {
     )
 }
 
-fn sites_table(result: &Load<Vec<Site>>, query: &str, requested: RwSignal<usize>) -> AnyView {
+fn sites_table(
+    result: &Load<Vec<Site>>,
+    query: &str,
+    requested: RwSignal<usize>,
+    listener_enabled: bool,
+    statistics_site: RwSignal<Option<(String, String)>>,
+) -> AnyView {
     let rows = match result {
         Load::Pending => return status("正在读取站点…").into_any(),
         Load::Failed(reason) => return status(reason).into_any(),
@@ -1010,12 +1037,32 @@ fn sites_table(result: &Load<Vec<Site>>, query: &str, requested: RwSignal<usize>
             let name = label(&site.name, &site.key).to_owned();
             let kind = site.site_type.clone();
             let domains = domain_preview(&site.domains);
+            let statistics = (listener_enabled && site.enable && site_stats::valid_key(&site.key))
+                .then(|| {
+                    let key = site.key.clone();
+                    let pressed_key = key.clone();
+                    let site_name = name.clone();
+                    view! {
+                        <button class="quiet" type="button"
+                            aria-pressed=move || statistics_site.with(|selected| {
+                                selected.as_ref().is_some_and(|(key, _)| key == &pressed_key)
+                            }).to_string()
+                            on:click=move |_| {
+                                if !statistics_site.with_untracked(|selected| {
+                                    selected.as_ref().is_some_and(|(selected_key, _)| selected_key == &key)
+                                }) {
+                                    statistics_site.set(Some((key.clone(), site_name.clone())));
+                                }
+                            }>"查看统计"</button>
+                    }
+                });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
                     <td class="site-domains">{domains}</td>
                     <td>{kind}</td>
                     <td>{enabled_badge(site.enable)}</td>
+                    <td>{statistics}</td>
                 </tr>
             }
         })
@@ -1024,7 +1071,7 @@ fn sites_table(result: &Load<Vec<Site>>, query: &str, requested: RwSignal<usize>
         <div class="configuration-table">
             <table>
                 <thead><tr><th scope="col">"名称"</th><th scope="col">"域名"</th>
-                    <th scope="col">"类型"</th><th scope="col">"状态"</th></tr></thead>
+                        <th scope="col">"类型"</th><th scope="col">"状态"</th><th scope="col">"统计"</th></tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
