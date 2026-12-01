@@ -1,3 +1,4 @@
+mod password_login;
 mod registration;
 
 use std::sync::Arc;
@@ -77,6 +78,7 @@ struct PasswordStatus {
 enum Edit {
     Register(Arc<Proof>),
     Remove(Passkey),
+    Password(password_login::Change),
 }
 
 impl Edit {
@@ -84,6 +86,7 @@ impl Edit {
         match (self, other) {
             (Self::Register(first), Self::Register(second)) => Arc::ptr_eq(first, second),
             (Self::Remove(first), Self::Remove(second)) => first == second,
+            (Self::Password(first), Self::Password(second)) => first == second,
             _ => false,
         }
     }
@@ -93,6 +96,12 @@ struct Submission {
     edit: Edit,
     name: String,
     password: String,
+}
+
+enum Saved {
+    Registration(Vec<Passkey>),
+    Removal,
+    Password(PasswordStatus),
 }
 
 #[derive(Serialize)]
@@ -135,8 +144,7 @@ fn status(message: &'static str) -> impl IntoView {
 #[component]
 pub fn PasskeysView() -> impl IntoView {
     let passkeys = Action::new_local(|_: &()| async { bounded(api::get(PASSKEYS_PATH).await?) });
-    let password =
-        Action::new_local(|_: &()| api::get::<PasswordStatus>("api/account/password-login"));
+    let password = Action::new_local(|_: &()| api::get::<PasswordStatus>(password_login::PATH));
     let edit = RwSignal::new(None::<Edit>);
     let writing = RwSignal::new(false);
     let notice = RwSignal::new(None::<&'static str>);
@@ -144,6 +152,7 @@ pub fn PasskeysView() -> impl IntoView {
     let action_disabled = Signal::derive(move || busy() || edit.with(Option::is_some));
     let requested = RwSignal::new(false);
     let offered = webauthn::available(Ceremony::Registration);
+    let can_verify = webauthn::available(Ceremony::Authentication);
     let can_write = move |candidate: Option<&Edit>| {
         if passkeys.pending().get_untracked()
             || password.pending().get_untracked()
@@ -151,9 +160,16 @@ pub fn PasskeysView() -> impl IntoView {
         {
             return false;
         }
-        passkeys.value().with_untracked(|keys| {
-            password.value().with_untracked(|status| {
-                let (Some(Ok(keys)), Some(Ok(status))) = (keys.as_ref(), status.as_ref()) else {
+        password.value().with_untracked(|status| {
+            let Some(Ok(status)) = status else {
+                return false;
+            };
+            passkeys.value().with_untracked(|keys| {
+                if let Some(Edit::Password(change)) = candidate {
+                    return change
+                        .permits(status, keys.as_ref().and_then(|keys| keys.as_deref().ok()));
+                }
+                let Some(Ok(keys)) = keys else {
                     return false;
                 };
                 if keys.len() != status.passkeys {
@@ -166,6 +182,7 @@ pub fn PasskeysView() -> impl IntoView {
                     Some(Edit::Register(proof)) => {
                         keys.len() < MAX_PASSKEYS && !keys.iter().any(|key| key.id == proof.id)
                     }
+                    Some(Edit::Password(_)) => false,
                     None => keys.len() < MAX_PASSKEYS,
                 }
             })
@@ -197,6 +214,47 @@ pub fn PasskeysView() -> impl IntoView {
             let _ = writing.try_set(false);
         });
     };
+    let start_enable = move |_| {
+        let next = Edit::Password(password_login::Change::Enable);
+        if edit.with_untracked(Option::is_none) && can_write(Some(&next)) {
+            notice.set(None);
+            edit.set(Some(next));
+        }
+    };
+    let start_disable = move |_| {
+        if !can_verify
+            || !edit.with_untracked(Option::is_none)
+            || passkeys.pending().get_untracked()
+            || password.pending().get_untracked()
+            || writing.get_untracked()
+        {
+            return;
+        }
+        let ready = password.value().with_untracked(|value| {
+            passkeys.value().with_untracked(|rows| match (value, rows) {
+                (Some(Ok(value)), Some(Ok(rows))) => can_verify_disable(value, rows),
+                _ => false,
+            })
+        });
+        if !ready {
+            return;
+        }
+        writing.set(true);
+        notice.set(Some("请在当前管理入口完成 Passkey 验证。"));
+        spawn_local(async move {
+            match password_login::verify_disable().await {
+                Ok(key) => {
+                    let _ = notice.try_set(None);
+                    let _ =
+                        edit.try_set(Some(Edit::Password(password_login::Change::Disable(key))));
+                }
+                Err(message) => {
+                    let _ = notice.try_set(Some(message));
+                }
+            }
+            let _ = writing.try_set(false);
+        });
+    };
     let submit = Callback::new(move |submission: Submission| {
         if !edit.with_untracked(|edit| {
             edit.as_ref()
@@ -210,13 +268,12 @@ pub fn PasskeysView() -> impl IntoView {
             name,
             password: typed_password,
         } = submission;
-        let removing = matches!(&operation, Edit::Remove(_));
         edit.set(None);
         writing.set(true);
-        notice.set(Some(if removing {
-            "正在删除 Passkey…"
-        } else {
-            "正在保存 Passkey…"
+        notice.set(Some(match &operation {
+            Edit::Register(_) => "正在保存 Passkey…",
+            Edit::Remove(_) => "正在删除 Passkey…",
+            Edit::Password(_) => "正在切换密码登录…",
         }));
         spawn_local(async move {
             let result = match operation {
@@ -228,7 +285,7 @@ pub fn PasskeysView() -> impl IntoView {
                             unique_key(&keys, &proof.id)
                                 .filter(|key| key.name == name)
                                 .ok_or(Error::BadResponse)?;
-                            Ok(keys)
+                            Ok(Saved::Registration(keys))
                         })
                 }
                 Edit::Remove(key) => {
@@ -243,17 +300,20 @@ pub fn PasskeysView() -> impl IntoView {
                     .and_then(bounded)
                     .and_then(|keys| {
                         (!keys.iter().any(|remaining| remaining.id == key.id))
-                            .then_some(keys)
+                            .then_some(Saved::Removal)
                             .ok_or(Error::BadResponse)
                     })
                 }
+                Edit::Password(change) => password_login::save(&change, &typed_password)
+                    .await
+                    .map(Saved::Password),
             };
             drop(typed_password);
             if writing.try_set(false).is_some() {
                 return;
             }
             match result {
-                Ok(_) if removing => {
+                Ok(Saved::Removal) => {
                     let _ = passkeys.value().try_set(None);
                     let _ = password.value().try_set(None);
                     let _ = notice.try_set(Some("Passkey 已删除，会话已失效。请重新登录。"));
@@ -261,10 +321,19 @@ pub fn PasskeysView() -> impl IntoView {
                         let _ = window.location().reload();
                     }
                 }
-                Ok(keys) => {
+                Ok(Saved::Registration(keys)) => {
                     let _ = passkeys.value().try_set(Some(Ok(keys)));
                     let _ = notice.try_set(Some("Passkey 已登记。"));
                     password.dispatch(());
+                }
+                Ok(Saved::Password(saved)) => {
+                    let message = if saved.disabled {
+                        "密码登录已停用。"
+                    } else {
+                        "密码登录已恢复。"
+                    };
+                    let _ = password.value().try_set(Some(Ok(saved)));
+                    let _ = notice.try_set(Some(message));
                 }
                 Err(error) => {
                     if !matches!(&error, Error::Http(400 | 403 | 429)) {
@@ -311,6 +380,10 @@ pub fn PasskeysView() -> impl IntoView {
                         && matches!(keys, Ok(keys) if keys.len() < MAX_PASSKEYS);
                     let allow_remove = consistent
                         && matches!(password_status, Ok(status) if !status.disabled);
+                    let allow_enable = matches!(password_status, Ok(status) if status.disabled);
+                    let allow_disable = can_verify && matches!(
+                        (password_status, keys), (Ok(password), Ok(keys)) if can_verify_disable(password, keys)
+                    );
                     let password_status = match password_status {
                         Ok(password_status) => password_details(password_status).into_any(),
                         Err(Error::Http(404)) => status("密码登录状态不可用。").into_any(),
@@ -328,6 +401,14 @@ pub fn PasskeysView() -> impl IntoView {
                         {(consistent && !allow_remove).then(|| status(
                             "密码登录已停用。删除会使当前会话失效，请先恢复密码登录。"
                         ))}
+                        {allow_enable.then(|| view! {
+                            <button type="button" class="quiet" disabled=move || action_disabled.get()
+                                on:click=start_enable>"恢复密码登录"</button>
+                        })}
+                        {allow_disable.then(|| view! {
+                            <button type="button" class="quiet" disabled=move || action_disabled.get()
+                                on:click=start_disable>"验证 Passkey 后停用密码登录"</button>
+                        })}
                         {(show_register && offered).then(|| view! {
                             <button class="quiet" type="button"
                                 disabled=move || busy() || edit.with(Option::is_some)
@@ -343,6 +424,12 @@ pub fn PasskeysView() -> impl IntoView {
             {move || notice.get().map(status)}
         </section>
     }
+}
+
+fn can_verify_disable(password: &PasswordStatus, keys: &[Passkey]) -> bool {
+    !password.disabled
+        && keys.len() == password.passkeys
+        && keys.iter().any(|key| unique_key(keys, &key.id).is_some())
 }
 
 fn password_details(password: &PasswordStatus) -> impl IntoView + use<> {
@@ -368,15 +455,31 @@ fn credentials_form(
     let name = NodeRef::<html::Input>::new();
     let password = NodeRef::<html::Input>::new();
     let notice = RwSignal::new(None);
-    let (heading, button, target) = match &operation {
-        Edit::Register(_) => ("保存新 Passkey", "保存 Passkey", None),
-        Edit::Remove(key) => (
-            "确认删除 Passkey",
-            "删除 Passkey",
-            Some(key.name().to_owned()),
-        ),
-    };
-    let registering = target.is_none();
+    let (heading, button, detail) =
+        match &operation {
+            Edit::Register(_) => ("保存新 Passkey", "保存 Passkey", ().into_any()),
+            Edit::Remove(key) => {
+                let name = key.name().to_owned();
+                ("确认删除 Passkey", "删除 Passkey", view! {
+                <p>"目标 Passkey "<bdi>{name}</bdi>"。删除后现有会话会失效，需要重新登录。"</p>
+            }.into_any())
+            }
+            Edit::Password(password_login::Change::Enable) => (
+                "确认恢复密码登录",
+                "恢复密码登录",
+                view! {
+                    <p>"恢复后可以使用管理员密码登录，现有 Passkey 仍可使用。"</p>
+                }
+                .into_any(),
+            ),
+            Edit::Password(password_login::Change::Disable(key)) => {
+                let name = key.name().to_owned();
+                ("确认停用密码登录", "停用密码登录", view! {
+                <p>"当前入口已验证 "<bdi>{name}</bdi>"。停用后请保留此 Passkey 用于登录。"</p>
+            }.into_any())
+            }
+        };
+    let registering = matches!(operation, Edit::Register(_));
     view! {
         <form class="configuration-panel" method="post" aria-labelledby="passkey-edit-heading"
             on:submit=move |event: leptos::ev::SubmitEvent| {
@@ -399,9 +502,7 @@ fn credentials_form(
                 });
             }>
             <h3 id="passkey-edit-heading">{heading}</h3>
-            {target.map(|name| view! {
-                <p>"目标 Passkey "<bdi>{name}</bdi>"。删除后现有会话会失效，需要重新登录。"</p>
-            })}
+            {detail}
             {registering.then(|| view! {
                 <label for="passkey-name">"Passkey 名称"</label>
                 <input id="passkey-name" type="text" maxlength="80" node_ref=name required/>

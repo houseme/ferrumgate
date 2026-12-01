@@ -391,7 +391,7 @@ fn SignIn(app: AppState) -> impl IntoView {
         app.notice.set(Some("请完成 Passkey 验证。"));
         spawn_local(async move {
             match webauthn::sign_in().await {
-                Ok(()) => {
+                Ok(_) => {
                     app.notice.set(None);
                     app.totp.set(false);
                     app.load_session().await;

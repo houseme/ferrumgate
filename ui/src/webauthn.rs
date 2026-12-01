@@ -164,7 +164,7 @@ fn sign_in_error(error: &Error) -> &'static str {
     }
 }
 
-pub(crate) async fn sign_in() -> Result<(), &'static str> {
+pub(crate) async fn sign_in() -> Result<String, &'static str> {
     if !available(Ceremony::Authentication) {
         return Err("当前浏览器或地址无法使用 Passkey。");
     }
@@ -183,7 +183,8 @@ pub(crate) async fn sign_in() -> Result<(), &'static str> {
         credential: &proof.credential,
     })
     .await
-    .map_err(|error| sign_in_error(&error))
+    .map_err(|error| sign_in_error(&error))?;
+    Ok(proof.id)
 }
 
 #[cfg(test)]

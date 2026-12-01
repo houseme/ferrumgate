@@ -597,7 +597,9 @@ fn browser_write_authority(
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
             });
-    if !account_action && !cron_remark {
+    let guarded_write =
+        cron_remark || (*request.method() == Method::PUT && path == "/api/account/password-login");
+    if !account_action && !guarded_write {
         return None;
     }
     let field = |name| crate::http::single_header(request.headers(), name).flatten();
@@ -627,7 +629,7 @@ fn browser_write_authority(
     {
         return None;
     }
-    if cron_remark
+    if guarded_write
         && (request.headers().contains_key(header::AUTHORIZATION)
             || !crate::login::session_token(request.headers())
                 .and_then(|token| accounts.identify(token))
@@ -1706,7 +1708,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_cron_remarks_require_same_origin_and_an_admin_cookie() {
+    async fn gateway_guarded_writes_require_same_origin_and_an_admin_cookie() {
         let (state, _dir) = guard_state();
         state
             .accounts
@@ -1722,6 +1724,16 @@ mod tests {
             .expect("login")
             .expect("session");
         let cookie = format!("gately_token={}", session.token);
+        state
+            .accounts
+            .add_readonly_user(&session.token, "viewer", "Readonly-Authority-42!")
+            .expect("set readonly fixture credentials");
+        let viewer = state
+            .accounts
+            .login("viewer", "Readonly-Authority-42!")
+            .expect("readonly login")
+            .expect("readonly session");
+        let view_cookie = format!("gately_token={}", viewer.token);
         let addr = serve(guard_app(state.clone())).await;
         let cases = [
             (
@@ -1775,6 +1787,62 @@ mod tests {
             (
                 "POST",
                 "/api/cron/tasks/fixture/run",
+                "same-origin",
+                Some(cookie.as_str()),
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/account/password-login",
+                "same-origin",
+                Some(cookie.as_str()),
+                false,
+                hyper::StatusCode::OK,
+            ),
+            (
+                "PUT",
+                "/api/account/password-login",
+                "same-origin",
+                None,
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/account/password-login",
+                "same-origin",
+                Some(view_cookie.as_str()),
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/account/password-login",
+                "same-origin",
+                Some(cookie.as_str()),
+                true,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/account/password-login",
+                "same-site",
+                Some(cookie.as_str()),
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "POST",
+                "/api/account/password-login",
+                "same-origin",
+                Some(cookie.as_str()),
+                false,
+                hyper::StatusCode::FORBIDDEN,
+            ),
+            (
+                "PUT",
+                "/api/account/password-login/other",
                 "same-origin",
                 Some(cookie.as_str()),
                 false,
