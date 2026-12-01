@@ -8,6 +8,7 @@ use crate::diagnostics_view::DiagnosticsView;
 use crate::listen_preview_view::ListenPreviewView;
 use crate::log_sources_view::LogSourcesView;
 use crate::onboarding_view::OnboardingView;
+use crate::passkeys_view::PasskeysView;
 use crate::public_address_view::PublicAddressView;
 use crate::readonly_accounts_view::ReadonlyAccountsView;
 use crate::runtime_settings_view::RuntimeSettingsView;
@@ -200,6 +201,7 @@ pub fn SystemView(administrator: bool, on_factor_changed: Callback<bool>) -> imp
                 </div>
                 {move || logs.value().with(|value| match value.as_ref() {
                     None => view! {
+            {administrator.then(|| view! { <PasskeysView/> })}
                         <p class="help" role="status">"正在读取日志…"</p>
                     }.into_any(),
                     Some(Err(error)) => view! {

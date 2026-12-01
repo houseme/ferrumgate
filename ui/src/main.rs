@@ -20,6 +20,7 @@ mod mounts_view;
 mod notify_view;
 mod onboarding_view;
 mod openapi_view;
+mod passkeys_view;
 mod perf_view;
 mod protocol_view;
 mod public_address_view;
