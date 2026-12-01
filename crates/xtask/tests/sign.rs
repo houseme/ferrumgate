@@ -252,6 +252,120 @@ fn signed_bundle_requires_the_independent_public_key_and_publishes_both_files() 
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn release_signing_requires_the_complete_set_and_explicit_trust() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflow = fs::read_to_string(root.join("../../.github/workflows/release.yml"))?;
+    let (_, job) = workflow
+        .split_once("\n  sign-manifest:\n")
+        .context("signing job")?;
+    let (job, _) = job.split_once("\n  image:\n").context("signing job end")?;
+    assert!(job.contains("vars.FERRUMGATE_SIGNING_PUBKEY != ''"));
+    assert!(job.contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"));
+    assert_eq!(job.matches("digest-mismatch: error").count(), 3);
+    let (_, step) = job
+        .split_once("SIGNING_PUBLIC_KEY: ${{ vars.FERRUMGATE_SIGNING_PUBKEY }}\n")
+        .context("independent key input")?;
+    let (_, script) = step
+        .split_once("\n        run: |\n")
+        .context("signing script")?;
+    let (script, _) = script
+        .split_once("\n      - ")
+        .context("manifest upload step")?;
+
+    let scratch = tempfile::tempdir()?;
+    let runner = scratch.path();
+    let mut artifacts = Vec::new();
+    for (family, suffix, count) in [
+        ("archives", "tar.gz", 5),
+        ("macos", "tar.gz", 2),
+        ("openwrt", "ipk", 3),
+        ("openwrt", "apk", 3),
+    ] {
+        let directory = runner.join("release-to-sign").join(family);
+        fs::create_dir_all(&directory)?;
+        for index in 0..count {
+            let name = format!("{family}-{index}.{suffix}");
+            let artifact = directory.join(&name);
+            fs::write(&artifact, &name)?;
+            artifacts.push(artifact);
+        }
+    }
+    fs::create_dir(runner.join("release-to-sign/archives/stage-luci"))?;
+    let tool = runner.join("release-sign-tool/debug");
+    fs::create_dir_all(&tool)?;
+    symlink(env!("CARGO_BIN_EXE_xtask"), tool.join("xtask"))?;
+    let output = runner.join("signed-release-manifest");
+    let key = SecretKey::from_seed(KeyId([10; 8]), [10; 32]);
+    let wrong = SecretKey::from_seed(KeyId([10; 8]), [11; 32]);
+    let trusted = key.public_key().to_pub_file("test key");
+    let password = "fixture-only-release-signing";
+    let private = key.encode_encrypted(
+        password,
+        fg_release_sig::KDF_OPSLIMIT_MIN,
+        fg_release_sig::KDF_MEMLIMIT_MIN,
+    )?;
+    let sign = |private: &str, public: &str| {
+        Command::new("bash")
+            .args(["-eo", "pipefail", "-c", script])
+            .env("RUNNER_TEMP", runner)
+            .env("RELEASE_VERSION", "v0.1.0")
+            .env("SIGNING_PRIVATE_KEY", private)
+            .env("SIGNING_PASSWORD", password)
+            .env("SIGNING_PUBLIC_KEY", public)
+            .output()
+    };
+    for (secret, public, error) in [
+        ("", trusted.clone(), "private key and password secrets"),
+        (
+            private.as_str(),
+            wrong.public_key().to_pub_file("wrong key"),
+            "verify release checksum signature",
+        ),
+    ] {
+        let failed = sign(secret, &public)?;
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains(error));
+        assert!(!output.exists());
+    }
+    let last = artifacts.last().unwrap();
+    let bytes = fs::read(last)?;
+    fs::remove_file(last)?;
+    let incomplete = sign(&private, &trusted)?;
+    assert!(!incomplete.status.success());
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("3 IPKs and 3 APKs"));
+    assert!(!output.exists());
+    fs::write(last, bytes)?;
+
+    let signed = sign(&private, &trusted)?;
+    assert!(signed.status.success(), "{signed:?}");
+    assert_eq!(fs::read_dir(&output)?.count(), 2);
+    let checksums = fs::read(output.join("checksums.txt"))?;
+    let signature = fs::read(output.join(fg_release_sig::SIGNATURE_FILE))?;
+    fg_release_sig::verify(&[&trusted], &checksums, &signature)?;
+    let entries = fg_release_sig::verify_checksums_file(std::str::from_utf8(&checksums)?)?;
+    assert_eq!(entries.len(), artifacts.len());
+    for artifact in artifacts {
+        let name = artifact.file_name().unwrap().to_str().unwrap();
+        let entry = entries.iter().find(|entry| entry.filename == name).unwrap();
+        assert_eq!(entry.sha256, sha256_bytes(&fs::read(artifact)?));
+    }
+    for entry in fs::read_dir(runner)? {
+        assert!(
+            !entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with("release-sign-keys.")
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn verifies_explicit_artifact_against_signed_checksums() {
     let directory = tempfile::tempdir().unwrap();
