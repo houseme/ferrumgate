@@ -16,7 +16,7 @@ use xtask::package::openwrt::{
     find_openwrt_arch, render_apk_pkginfo, render_ipk_control, render_preinst_script,
     stage_openwrt_tree,
 };
-use xtask::package::tar::{build_tar_gz, inspect_tar_gz};
+use xtask::package::tar::{ArchiveOptions, build_tar_gz, inspect_tar_gz};
 use xtask::package::targets::{
     DOCKER_PLATFORMS, Kind, Runner, TARGETS, find_target, local_asset_name, tar_asset_name,
 };
@@ -229,7 +229,7 @@ fn tar_contains_exe_license_readme_in_order() {
         &readme,
         "v0.5.4",
         linux_target,
-        None,
+        ArchiveOptions::default(),
         &out_dir,
     )
     .expect("build linux tar.gz");
@@ -259,7 +259,10 @@ fn tar_contains_exe_license_readme_in_order() {
         &readme,
         "v0.5.4",
         win_target,
-        Some("38c0084cbdde"),
+        ArchiveOptions {
+            profile: Some("38c0084cbdde"),
+            ..ArchiveOptions::default()
+        },
         &out_dir,
     )
     .expect("build windows tar.gz");
@@ -270,6 +273,190 @@ fn tar_contains_exe_license_readme_in_order() {
     let win_entries = inspect_tar_gz(&win_archive).expect("inspect windows tar.gz");
     let win_names: Vec<&str> = win_entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(win_names, ["fgate.exe", "LICENSE", "README.md"]);
+}
+
+#[cfg(unix)]
+const ADMIN_UI_FILES: [&str; 5] = [
+    "assets/fg-ui.js",
+    "assets/fg-ui_bg.wasm",
+    "boot.mjs",
+    "index.html",
+    "style.css",
+];
+
+#[cfg(unix)]
+fn write_admin_ui_fixture(root: &Path) {
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    for name in ADMIN_UI_FILES {
+        std::fs::write(root.join(name), name.as_bytes()).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_cli_adds_published_ui_members_in_order_and_preserves_bytes() {
+    let temp = TempDir::new().unwrap();
+    let binary = temp.path().join("binary");
+    let bundle = temp.path().join("published-ui");
+    let out = temp.path().join("dist");
+    std::fs::write(&binary, b"fixture executable").unwrap();
+    write_admin_ui_fixture(&bundle);
+    let gzip = Command::new("gzip")
+        .args(["-n", "-c"])
+        .arg(bundle.join("assets/fg-ui.js"))
+        .output()
+        .expect("compress fixture asset");
+    assert!(gzip.status.success());
+    std::fs::write(bundle.join("assets/fg-ui.js.gz"), gzip.stdout).unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .current_dir(repo_root())
+        .args(["package", "tar", "--binary"])
+        .arg(&binary)
+        .args(["--version", "v0.5.4", "--target", "darwin-arm64", "--out"])
+        .arg(&out)
+        .arg("--admin-ui-dir")
+        .arg(&bundle)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let archive = out.join(tar_asset_name("v0.5.4", "darwin-arm64"));
+    let entries = inspect_tar_gz(&archive).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "fgate",
+            "LICENSE",
+            "README.md",
+            "admin-ui/assets/fg-ui.js",
+            "admin-ui/assets/fg-ui.js.gz",
+            "admin-ui/assets/fg-ui_bg.wasm",
+            "admin-ui/boot.mjs",
+            "admin-ui/index.html",
+            "admin-ui/style.css",
+        ],
+    );
+    assert!(
+        entries[3..]
+            .iter()
+            .all(|entry| entry.mode.contains("rw-r--r--"))
+    );
+    let extracted = temp.path().join("extracted");
+    std::fs::create_dir(&extracted).unwrap();
+    assert!(
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&extracted)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for name in ADMIN_UI_FILES.into_iter().chain(["assets/fg-ui.js.gz"]) {
+        assert_eq!(
+            std::fs::read(extracted.join("admin-ui").join(name)).unwrap(),
+            std::fs::read(bundle.join(name)).unwrap(),
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn tar_rejects_invalid_ui_inputs_without_replacing_the_published_archive() {
+    use std::{fs, os::unix::fs::symlink};
+    use xtask::package::targets::Target;
+
+    let temp = TempDir::new().unwrap();
+    let binary = temp.path().join("binary");
+    let bundle = temp.path().join("published-ui");
+    let out = temp.path().join("dist");
+    let linux = find_target("linux-amd64").unwrap();
+    fs::write(&binary, b"fixture executable").unwrap();
+    write_admin_ui_fixture(&bundle);
+    let build = |target: &Target, options: ArchiveOptions<'_>| {
+        build_tar_gz(&binary, &binary, &binary, "v0.5.4", target, options, &out)
+    };
+    let archive = build(linux, ArchiveOptions::default()).unwrap();
+    let original = fs::read(&archive).unwrap();
+    let reject = |target: &Target, source: &Path| {
+        build(
+            target,
+            ArchiveOptions {
+                profile: None,
+                admin_ui_dir: Some(source),
+            },
+        )
+        .unwrap_err()
+        .to_string()
+    };
+
+    assert!(reject(find_target("windows-amd64").unwrap(), &bundle).contains("Unix tar target"));
+    assert!(reject(find_target("fnos-arm").unwrap(), &bundle).contains("Unix tar target"));
+    let alias = temp.path().join("linked-ui");
+    symlink(&bundle, &alias).unwrap();
+    assert!(reject(linux, &alias.join("")).contains("real directory"));
+
+    let assets = bundle.join("assets");
+    let assets_source = temp.path().join("assets-source");
+    fs::rename(&assets, &assets_source).unwrap();
+    symlink(&assets_source, &assets).unwrap();
+    assert!(reject(linux, &bundle).contains("real directory"));
+    fs::remove_file(&assets).unwrap();
+    fs::rename(&assets_source, &assets).unwrap();
+
+    let boot = bundle.join("boot.mjs");
+    fs::remove_file(&boot).unwrap();
+    assert!(reject(linux, &bundle).contains("read management UI asset boot.mjs"));
+    symlink(&binary, &boot).unwrap();
+    assert!(reject(linux, &bundle).contains("regular file"));
+    fs::remove_file(&boot).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&boot)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(reject(linux, &bundle).contains("regular file"));
+    fs::remove_file(&boot).unwrap();
+    fs::hard_link(&binary, &boot).unwrap();
+    assert!(reject(linux, &bundle).contains("one link"));
+    fs::remove_file(&boot).unwrap();
+    fs::write(&boot, b"").unwrap();
+    assert!(reject(linux, &bundle).contains("non-empty"));
+    fs::write(&boot, b"boot.mjs").unwrap();
+
+    let extra = bundle.join("index.html.gz");
+    fs::write(&extra, b"unsupported companion").unwrap();
+    assert!(reject(linux, &bundle).contains("unexpected management UI asset"));
+    fs::remove_file(extra).unwrap();
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&boot)
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    assert!(reject(linux, &bundle).contains("exceeds 16 MiB"));
+    for relative in ADMIN_UI_FILES {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(bundle.join(relative))
+            .unwrap()
+            .set_len(13 << 20)
+            .unwrap();
+    }
+    assert!(reject(linux, &bundle).contains("exceeds 64 MiB"));
+    assert_eq!(fs::read(&archive).unwrap(), original);
+    assert_eq!(fs::read_dir(out).unwrap().count(), 1);
 }
 
 #[test]
