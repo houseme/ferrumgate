@@ -1104,18 +1104,21 @@ async fn access_path_preflight_uses_trusted_request_provenance() -> Result<()> {
     use serde_json::json;
 
     const CHECK: &str = "/api/system/access-path/check";
-    const PROPOSED: &str =
-        r#"{"method":"PUT","path":"/api/system/settings","body":{"lanOnly":true}}"#;
+    const PROPOSED: &str = r#"{"method":"PUT","path":"/api/system/settings","body":{"lanOnly":true,"forceHTTPS":true}}"#;
     let dir = tempfile::tempdir()?;
     let mut admin = router_with(dir.path().to_owned(), Settings::default(), |_| {
         Some(Principal::Session { read_only: false })
     });
     let base = admin.router.clone();
+    let https = json!({
+        "kind": "forceHttps", "hop": 0, "module": "settings",
+        "fields": ["forceHTTPS"], "addr": "", "error": "",
+    });
     let outside = json!([{
         "kind": "lanOnly", "hop": 0, "module": "settings",
         "fields": ["lanOnly"], "addr": "", "error": "",
-    }]);
-    let inside = json!([]);
+    }, https.clone()]);
+    let inside = json!([https]);
 
     // The HTTP transport is always loopback. Only the request metadata
     // provided by the listener or gateway differs between test cases.

@@ -264,10 +264,8 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                     peer.map(|Extension(ConnectInfo(peer))| peer),
                     gateway.is_some(),
                 );
-                let risks = run_blocking(&path_checks, PATH_CHECK_BUSY, move || {
-                    check_change(&path_check, request, method, client_is_lan)
-                })
-                .await?;
+                let risks =
+                    check_change(path_check, &path_checks, request, method, client_is_lan).await?;
                 Ok::<_, ApiError>(Json(risks.iter().map(RiskView::from).collect::<Vec<_>>()))
             },
         )
@@ -294,23 +292,49 @@ pub struct AccessCheckRequest {
     pub body: serde_json::Value,
 }
 
-fn check_change(
-    state: &ChangesetState,
+async fn check_change(
+    state: Arc<ChangesetState>,
+    path_checks: &Arc<Semaphore>,
     request: AccessCheckRequest,
     method: &'static str,
     client_is_lan: bool,
-) -> Vec<PathRisk> {
-    let saved = saved_config(&state.settings, &state.admin_listen);
+) -> Result<Vec<PathRisk>, ApiError> {
     let change = Change {
         method,
         path: request.path,
         body: request.body,
     };
-    // Keep the listener projection until this request has a traced hop chain.
-    let path: AccessPath =
-        access_path::trace(&state.hops, None, 0, state.admin_listen, &state.signing_key);
-    // Neither the listener projection nor the request extensions prove TLS.
-    access_path::risks(&path, &change, &saved, client_is_lan, false, &bind_probe)
+    if is_policy_preview(&change) {
+        // These settings flags have no rule key, enable switch or listener.
+        // Their risks do not depend on any hop or on a socket probe.
+        let saved = saved_config(&state.settings, &state.admin_listen);
+        return Ok(access_path::risks(
+            &AccessPath::default(),
+            &change,
+            &saved,
+            client_is_lan,
+            false,
+            &|_| Err("candidate has no listener probe".to_owned()),
+        ));
+    }
+    run_blocking(path_checks, PATH_CHECK_BUSY, move || {
+        let saved = saved_config(&state.settings, &state.admin_listen);
+        // Keep the listener projection until this request has a traced hop chain.
+        let path = access_path::trace(&state.hops, None, 0, state.admin_listen, &state.signing_key);
+        // Neither the listener projection nor the request extensions prove TLS.
+        access_path::risks(&path, &change, &saved, client_is_lan, false, &bind_probe)
+    })
+    .await
+}
+
+fn is_policy_preview(change: &Change) -> bool {
+    change.method == "PUT"
+        && change.path == "/api/system/settings"
+        && (change.body.is_null()
+            || change.body.as_object().is_some_and(|body| {
+                body.keys()
+                    .all(|field| matches!(field.as_str(), "lanOnly" | "forceHTTPS"))
+            }))
 }
 
 fn candidate_client_is_lan(
@@ -366,6 +390,54 @@ fn saved_config(settings: &fg_core::settings::Settings, admin: &SocketAddr) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn policy_preview_does_not_spend_the_listener_probe_budget() -> anyhow::Result<()> {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(dir.path())?;
+        let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+        let state = Arc::new(ChangesetState {
+            hold: Arc::new(ApplyHold::new()),
+            confirm: ConfirmState {
+                store,
+                accounts: Arc::new(accounts),
+            },
+            admin_listen: "127.0.0.1:16680".parse()?,
+            settings: Arc::default(),
+            hops: Arc::default(),
+            signing_key: Arc::default(),
+        });
+        let request = |body| AccessCheckRequest {
+            method: "PUT".to_owned(),
+            path: "/api/system/settings".to_owned(),
+            body,
+        };
+        let budget = Arc::new(Semaphore::new(1));
+        let _occupied = budget.clone().try_acquire_owned()?;
+        let risks = check_change(
+            state.clone(),
+            &budget,
+            request(json!({"lanOnly":true, "forceHTTPS":true})),
+            "PUT",
+            false,
+        )
+        .await
+        .unwrap();
+        let kinds: Vec<_> = risks.iter().map(|risk| risk.kind.as_str()).collect();
+        assert_eq!(kinds, ["lanOnly", "forceHttps"]);
+
+        for body in [json!({"listen":":16681"}), json!({"listen":null})] {
+            let rejected = check_change(state.clone(), &budget, request(body), "PUT", true)
+                .await
+                .unwrap_err();
+            assert_eq!(rejected.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(rejected.message, PATH_CHECK_BUSY.message);
+        }
+        assert_eq!(budget.available_permits(), 0);
+        Ok(())
+    }
 
     #[test]
     fn candidate_lan_requires_verified_source_or_actual_tcp_peer() {
