@@ -26,6 +26,8 @@ pub struct Settings {
     pub enable: bool,
     /// Persist passive bans and repeat-offense counts across restarts.
     pub persist_bans: bool,
+    /// Apply the current ban table to directory-mode TCP and UDP port forwarding.
+    pub enforce_port_forward_bans: bool,
     /// Mirror bans into nftables (WP-51); reserved here.
     pub firewall: bool,
     /// Default ban duration in seconds; 0 normalizes to
@@ -53,6 +55,7 @@ impl Default for Settings {
         Self {
             enable: false,
             persist_bans: false,
+            enforce_port_forward_bans: false,
             firewall: false,
             ban_seconds: 0,
             increment: true,

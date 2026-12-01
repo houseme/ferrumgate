@@ -290,6 +290,20 @@ impl ManagementModules {
         })
     }
 
+    pub(super) fn portforward_bans(&self) -> Option<Arc<fg_net::banlist::BanTable>> {
+        #[cfg(feature = "mod-guard")]
+        {
+            let guard = self.guard.as_ref()?;
+            guard
+                .config()
+                .settings
+                .enforce_port_forward_bans
+                .then(|| guard.engine().service().table())
+        }
+        #[cfg(not(feature = "mod-guard"))]
+        None
+    }
+
     #[cfg(feature = "mod-perf")]
     pub(super) fn attach_perf_sites(&self, observations: fg_gateway::WebObservations) {
         if let Some(module) = &self.perf {
@@ -364,7 +378,7 @@ impl ManagementModules {
         MANAGEMENT_REGISTRY.resolve_enabled(&disabled, false)
     }
 
-    pub(super) fn mount(&self, router: ApiRouter) -> ApiRouter {
+    pub(super) fn mount(&self, router: ApiRouter, _portforward_bans_active: bool) -> ApiRouter {
         #[cfg(feature = "mod-cron")]
         let router = match &self.cron {
             Some(module) => module.mount_admin(router),
@@ -439,7 +453,7 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-guard")]
         let router = match &self.guard {
-            Some(module) => guard::mount(router, module),
+            Some(module) => guard::mount(router, module, _portforward_bans_active),
             None => router,
         };
         #[cfg(feature = "mod-waf")]

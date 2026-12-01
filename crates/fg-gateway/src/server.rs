@@ -7,6 +7,7 @@ use fg_core::{
     module::Module,
     registry::{Enabled, Registry},
 };
+use fg_net::banlist::BanTable;
 use tokio::{
     net::TcpListener,
     sync::{oneshot, watch},
@@ -61,7 +62,7 @@ impl Generation {
 
 /// Run the configured data plane until a process shutdown signal arrives.
 pub async fn serve(path: PathBuf) -> Result<()> {
-    serve_gateway(path, &[], None, None, None).await
+    serve_gateway(path, &[], None, None, None, None).await
 }
 
 pub struct ManagementReady {
@@ -70,6 +71,7 @@ pub struct ManagementReady {
     pub drain: watch::Receiver<bool>,
     pub web_observations: Option<WebObservations>,
     pub directory_certificates: Option<DirectoryCertificates>,
+    pub portforward_bans_active: bool,
 }
 
 /// DNS certificate lookup in the current directory configuration generation.
@@ -170,7 +172,7 @@ pub async fn serve_with_management(
     disabled: &[String],
     ready: oneshot::Sender<ManagementReady>,
 ) -> Result<()> {
-    serve_gateway(path, disabled, Some(ready), None, None).await
+    serve_gateway(path, disabled, Some(ready), None, None, None).await
 }
 
 /// Runs the data plane using the management process's event bus.
@@ -180,7 +182,7 @@ pub async fn serve_with_management_events(
     ready: oneshot::Sender<ManagementReady>,
     events: EventBus,
 ) -> Result<()> {
-    serve_gateway(path, disabled, Some(ready), Some(events), None).await
+    serve_gateway(path, disabled, Some(ready), Some(events), None, None).await
 }
 
 /// Coordinates management readiness and shutdown without loading a data plane.
@@ -196,10 +198,19 @@ pub async fn serve_managed(
     ready: oneshot::Sender<ManagementReady>,
     events: EventBus,
     shutdown: oneshot::Receiver<()>,
+    portforward_bans: Option<Arc<BanTable>>,
 ) -> Result<()> {
     match path {
         Some(path) => {
-            serve_gateway(path, disabled, Some(ready), Some(events), Some(shutdown)).await
+            serve_gateway(
+                path,
+                disabled,
+                Some(ready),
+                Some(events),
+                Some(shutdown),
+                portforward_bans,
+            )
+            .await
         }
         None => serve_management_only_until(ready, Some(shutdown)).await,
     }
@@ -221,6 +232,7 @@ async fn serve_management_only_until(
             drain: drain_rx,
             web_observations: None,
             directory_certificates: None,
+            portforward_bans_active: false,
         })
         .is_err()
     {
@@ -274,6 +286,7 @@ async fn serve_gateway(
     ready: Option<oneshot::Sender<ManagementReady>>,
     events: Option<EventBus>,
     shutdown: Option<oneshot::Receiver<()>>,
+    portforward_bans: Option<Arc<BanTable>>,
 ) -> Result<()> {
     let managed = Arc::new(Managed::default());
     // WP-39: the path is either the legacy TOML file or the new
@@ -324,6 +337,10 @@ async fn serve_gateway(
 
     let state = Arc::new(ArcSwap::from_pointee(Generation::new(config)));
     let (publications, generations) = watch::channel(state.load_full());
+    let portforward_bans = portforward_bans.filter(|_| directory_config);
+    let portforward_bans_active = portforward_bans.is_some()
+        && enabled.contains(L4::ID)
+        && (!tcp_rules.is_empty() || !udp_rules.is_empty());
     let l4 = if enabled.contains(L4::ID) {
         Some(
             L4::prepare(
@@ -331,6 +348,7 @@ async fn serve_gateway(
                 &udp_rules,
                 settings.metrics_listen,
                 state.clone(),
+                portforward_bans,
             )
             .await
             .context("prepare portforward")?,
@@ -406,6 +424,7 @@ async fn serve_gateway(
             web_observations: (http_addr.is_some() && state.load().proxy.observations().is_some())
                 .then(|| WebObservations(state.clone())),
             directory_certificates,
+            portforward_bans_active,
         });
     }
 

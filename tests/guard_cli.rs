@@ -1,6 +1,11 @@
 #![cfg(feature = "mod-guard")]
 
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{
+    io::ErrorKind,
+    net::{IpAddr, SocketAddr},
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use fg_auth::{
@@ -13,8 +18,8 @@ use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-    net::TcpStream,
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
     process::{Child, Command},
     time::timeout,
 };
@@ -182,7 +187,9 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
 
     store.save(
         "guard",
-        &json!({"settings": {"enable": true, "persistBans": true}}),
+        &json!({
+            "settings": {"enable": true, "persistBans": true, "enforcePortForwardBans": true}
+        }),
     )?;
     let guard = fg_guard::ManagedGuard::configured(&store, fg_core::events::EventBus::default())?
         .context("load guard fixture")?;
@@ -198,6 +205,126 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     let (status, view) = get(address, "/api/guard/bans", Some(&guard_read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(view["bans"][0]["key"], "192.0.2.42");
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn opted_in_guard_applies_persisted_bans_to_tcp_and_udp_forwarding() -> Result<()> {
+    let Some(local) = if_addrs::get_if_addrs()?.into_iter().find_map(|interface| {
+        let IpAddr::V4(ip) = interface.ip() else {
+            return None;
+        };
+        (!ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified()).then_some(ip)
+    }) else {
+        eprintln!("guard forwarding fixture requires a local non-loopback IPv4 address");
+        return Ok(());
+    };
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    AccountManager::open(store.clone(), Some("Fixture-forward-guard$321"))?;
+    let tokens = TokenManager::open(store.clone(), ["guard".into()], std::time::Instant::now())?;
+    let (_, read) = tokens.create(
+        TokenInput {
+            name: "guard".into(),
+            scopes: vec!["guard:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+    let tcp_backend = TcpListener::bind("127.0.0.1:0").await?;
+    let udp_backend = UdpSocket::bind(tcp_backend.local_addr()?).await?;
+    let reserve = TcpListener::bind((local, 0)).await?;
+    let edge = reserve.local_addr()?;
+    let reserve_udp = UdpSocket::bind(edge).await?;
+    store.save(
+        "portforward",
+        &json!({
+            "rules": [{
+                "key": "edge",
+                "name": "Local test forwarding",
+                "enable": true,
+                "protocols": ["tcp", "udp"],
+                "listen_address": local,
+                "listen_ports": edge.port().to_string(),
+                "target_addresses": [tcp_backend.local_addr()?.to_string()],
+            }],
+        }),
+    )?;
+    store.save(
+        "guard",
+        &json!({"settings": {"enable": true, "persistBans": true}}),
+    )?;
+    let guard = fg_guard::ManagedGuard::configured(&store, fg_core::events::EventBus::default())?
+        .context("load guard fixture")?;
+    guard
+        .engine()
+        .service()
+        .ban_manual(&local.to_string(), -1)?;
+    guard.engine().service().flush()?;
+    drop(guard);
+    drop(reserve_udp);
+    drop(reserve);
+
+    let (mut child, admin) = start(&store)
+        .await
+        .context("start passive forwarding fixture")?;
+    let (status, guard) = get(admin, STATUS, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(guard["bans"], 1);
+    assert_eq!(guard["trafficEnforcement"], false);
+    let payload = b"guard forwarding";
+    let mut received = [0; 16];
+    let tcp_socket = TcpSocket::new_v4()?;
+    tcp_socket.bind((local, 0).into())?;
+    let mut tcp = timeout(DEADLINE, tcp_socket.connect(edge)).await??;
+    tcp.write_all(payload).await?;
+    let (mut upstream, _) = timeout(DEADLINE, tcp_backend.accept()).await??;
+    timeout(DEADLINE, upstream.read_exact(&mut received)).await??;
+    assert_eq!(&received, payload);
+    drop(upstream);
+    drop(tcp);
+    let udp = UdpSocket::bind((local, 0)).await?;
+    udp.send_to(payload, edge).await?;
+    let (size, _) = timeout(DEADLINE, udp_backend.recv_from(&mut received)).await??;
+    assert_eq!(&received[..size], payload);
+    child.kill().await?;
+
+    store.save(
+        "guard",
+        &json!({
+            "settings": {"enable": true, "persistBans": true, "enforcePortForwardBans": true}
+        }),
+    )?;
+    let (mut child, admin) = start(&store)
+        .await
+        .context("start enforcing forwarding fixture")?;
+    let (status, guard) = get(admin, STATUS, Some(&read)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(guard["bans"], 1);
+    assert_eq!(guard["trafficEnforcement"], true);
+    let tcp_socket = TcpSocket::new_v4()?;
+    tcp_socket.bind((local, 0).into())?;
+    let mut tcp = timeout(DEADLINE, tcp_socket.connect(edge)).await??;
+    let closed = timeout(DEADLINE, tcp.read(&mut received)).await?;
+    assert!(
+        matches!(closed, Ok(0))
+            || closed.is_err_and(|error| matches!(
+                error.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ))
+    );
+    udp.send_to(payload, edge).await?;
+    let no_relay = Duration::from_millis(250);
+    let (tcp_upstream, udp_upstream) = tokio::join!(
+        timeout(no_relay, tcp_backend.accept()),
+        timeout(no_relay, udp_backend.recv_from(&mut received))
+    );
+    assert!(tcp_upstream.is_err());
+    assert!(udp_upstream.is_err());
     child.kill().await?;
     Ok(())
 }

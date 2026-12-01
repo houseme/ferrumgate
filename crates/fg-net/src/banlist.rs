@@ -28,7 +28,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Maximum number of entries in the table (upstream `DefaultLimit`).
@@ -494,22 +494,31 @@ impl std::error::Error for BanError {}
 
 #[derive(Default)]
 struct Snapshot {
-    exact: HashMap<BanKey, Entry>,
-    /// Network entries for containment lookups (every `BanKey::Net`).
-    nets: Vec<(IpNet, Entry)>,
+    exact: HashMap<BanKey, Option<SystemTime>>,
+    ipv4_networks: Vec<(Ipv4Net, Option<SystemTime>)>,
+    ipv6_networks: Vec<(Ipv6Net, Option<SystemTime>)>,
 }
 
 impl Snapshot {
     fn build(entries: &BTreeMap<BanKey, Entry>) -> Self {
-        let mut exact = HashMap::with_capacity(entries.len());
-        let mut nets = Vec::new();
+        let mut snapshot = Self::default();
+        snapshot.exact.reserve(entries.len());
         for (key, entry) in entries {
-            exact.insert(*key, entry.clone());
-            if let BanKey::Net(net) = key {
-                nets.push((*net, entry.clone()));
+            match key {
+                BanKey::Net(IpNet::V4(net)) => snapshot.ipv4_networks.push((*net, entry.until)),
+                BanKey::Net(IpNet::V6(net))
+                    if net.prefix_len() != 64 || net.addr() != net.network() =>
+                {
+                    snapshot.ipv6_networks.push((*net, entry.until));
+                }
+                _ => {
+                    // IPv4 hosts and canonical IPv6 /64 bans use the same
+                    // key as incoming addresses. Keep them out of the CIDR scan.
+                    snapshot.exact.insert(*key, entry.until);
+                }
             }
         }
-        Self { exact, nets }
+        snapshot
     }
 }
 
@@ -629,24 +638,27 @@ impl BanTable {
     }
 
     /// Lock-free lookup used on every connection, packet and request: an
-    /// exact key hit first, then a scan over the manually banned networks.
+    /// exact key hit first, then a same-family scan over other banned networks.
     /// Expired entries read as not banned until the next write prunes
     /// them.
     pub fn is_banned(&self, ip: IpAddr, now: SystemTime) -> bool {
         let ip = unwrap_v4_mapped(ip);
         let key = BanKey::from_ip(ip);
         let snapshot = self.snapshot.load();
-        if snapshot
-            .exact
-            .get(&key)
-            .is_some_and(|entry| entry.active(now))
-        {
+        let active = |until: Option<SystemTime>| until.is_none_or(|until| now < until);
+        if snapshot.exact.get(&key).is_some_and(|until| active(*until)) {
             return true;
         }
-        snapshot
-            .nets
-            .iter()
-            .any(|(net, entry)| net.contains(&ip) && entry.active(now))
+        match ip {
+            IpAddr::V4(ip) => snapshot
+                .ipv4_networks
+                .iter()
+                .any(|(net, until)| net.contains(&ip) && active(*until)),
+            IpAddr::V6(ip) => snapshot
+                .ipv6_networks
+                .iter()
+                .any(|(net, until)| net.contains(&ip) && active(*until)),
+        }
     }
 
     /// Automatic ban entry point (jails, decoy ports, scan detection, web
@@ -1676,9 +1688,23 @@ mod tests {
         assert!(!table.is_banned("10.9.0.1".parse().unwrap(), at(1000)));
         assert!(table.is_banned("2001:db8::dead".parse().unwrap(), at(1000)));
         assert!(!table.is_banned("2001:db9::1".parse().unwrap(), at(1000)));
-        // Auto bans of a bare v6 address cover the whole /64.
-        auto(&table, "2001:db8::1", 1001);
-        assert!(table.is_banned("2001:db8::abcd".parse().unwrap(), at(1002)));
+        // An automatic /64 is checked by the exact index, while a manual
+        // /64 with host bits keeps its explicit containment behavior.
+        auto(&table, "2001:db8:1::1", 1001);
+        table
+            .ban_manual(
+                IpNet::new("2001:db8:2::123".parse().unwrap(), 64).unwrap(),
+                Some(Duration::from_secs(3600)),
+                false,
+                at(1001),
+            )
+            .unwrap();
+        let snapshot = table.snapshot.load();
+        assert_eq!(snapshot.exact.len(), 1);
+        assert_eq!(snapshot.ipv4_networks.len(), 1);
+        assert_eq!(snapshot.ipv6_networks.len(), 2);
+        assert!(table.is_banned("2001:db8:1::abcd".parse().unwrap(), at(1002)));
+        assert!(table.is_banned("2001:db8:2::abcd".parse().unwrap(), at(1002)));
         assert!(!table.is_banned("2001:db9::1".parse().unwrap(), at(1002)));
         // Expired entries read as not banned.
         fake.set(1001 + 3600 + 1);

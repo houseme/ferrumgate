@@ -35,7 +35,11 @@ pub(super) fn prepare(
     ManagedGuard::configured(store, events)
 }
 
-pub(super) fn mount(router: ApiRouter, guard: &ManagedGuard) -> ApiRouter {
+pub(super) fn mount(
+    router: ApiRouter,
+    guard: &ManagedGuard,
+    portforward_bans_active: bool,
+) -> ApiRouter {
     let settings = guard.config();
     let jails = guard.config();
     let configured = guard.config();
@@ -53,13 +57,13 @@ pub(super) fn mount(router: ApiRouter, guard: &ManagedGuard) -> ApiRouter {
         .route(
             Method::GET,
             "/api/guard/status",
-            "Get passive guard state",
+            "Get guard state",
             move || async move {
                 let counts = engine.service().counts();
                 Json(json!({
                     "enable": true,
                     "firewall": false,
-                    "trafficEnforcement": false,
+                    "trafficEnforcement": portforward_bans_active,
                     "persistent": configured.settings.persist_bans,
                     "bans": counts.bans,
                     "limit": engine.service().limit(),
@@ -99,7 +103,7 @@ pub(super) fn mount(router: ApiRouter, guard: &ManagedGuard) -> ApiRouter {
         .route(
             Method::GET,
             "/api/guard/bans",
-            "List passive ban entries",
+            "List ban entries",
             move |query: Result<Query<BansQuery>, QueryRejection>| async move {
                 let Ok(permit) = readers.try_acquire_owned() else {
                     return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "guard query is busy")

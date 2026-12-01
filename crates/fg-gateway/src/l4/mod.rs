@@ -3,6 +3,7 @@ use std::{io, net::SocketAddr, sync::Arc};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use fg_core::module::Module;
+use fg_net::banlist::BanTable;
 use tokio::{
     net::{TcpListener, UdpSocket},
     sync::watch,
@@ -21,6 +22,7 @@ pub(crate) struct L4 {
     udp: Vec<(UdpForward, UdpSocket)>,
     metrics: Option<TcpListener>,
     state: Arc<ArcSwap<Generation>>,
+    bans: Option<Arc<BanTable>>,
 }
 
 impl L4 {
@@ -29,6 +31,7 @@ impl L4 {
         udp: &[UdpForward],
         metrics_listen: Option<SocketAddr>,
         state: Arc<ArcSwap<Generation>>,
+        bans: Option<Arc<BanTable>>,
     ) -> Result<Self> {
         let mut tcp_listeners = Vec::with_capacity(tcp.len());
         for (index, rule) in tcp.iter().enumerate() {
@@ -57,6 +60,7 @@ impl L4 {
             udp: udp_sockets,
             metrics,
             state,
+            bans,
         })
     }
 
@@ -94,24 +98,29 @@ impl Module for L4 {
             })
         };
         let tcp_count = self.tcp.len();
+        let state = self.state;
+        let bans = self.bans;
+        let permits = move |slot: usize, ip| {
+            state.load().forward_sources[slot].permits(ip)
+                && bans
+                    .as_ref()
+                    .is_none_or(|table| !table.is_banned(ip, table.now()))
+        };
         for (index, (rule, socket)) in self.udp.into_iter().enumerate() {
             let slot = tcp_count + index;
-            let state = self.state.clone();
+            let permits = permits.clone();
             let listen = socket.local_addr()?;
             let stats = counters("udp", listen);
             tracing::info!(%listen, "UDP forward ready");
-            forwarding.spawn(rule.serve(socket, drain.clone(), stats, move |ip| {
-                state.load().forward_sources[slot].permits(ip)
-            }));
+            forwarding.spawn(rule.serve(socket, drain.clone(), stats, move |ip| permits(slot, ip)));
         }
         for (index, (rule, listener)) in self.tcp.into_iter().enumerate() {
-            let state = self.state.clone();
+            let permits = permits.clone();
             let listen = listener.local_addr()?;
             let stats = counters("tcp", listen);
             tracing::info!(%listen, "TCP forward ready");
-            forwarding.spawn(rule.serve(listener, drain.clone(), stats, move |ip| {
-                state.load().forward_sources[index].permits(ip)
-            }));
+            forwarding
+                .spawn(rule.serve(listener, drain.clone(), stats, move |ip| permits(index, ip)));
         }
         let metrics = self
             .metrics
