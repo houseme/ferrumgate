@@ -166,6 +166,7 @@ async fn harness() -> Harness {
         .save(
             fg_easytier::CONFIG_NAME,
             &fg_easytier::FileConfig {
+                manage_instance: false,
                 settings: fg_easytier::ProgramSettings {
                     program_path: String::new(),
                     download_proxy: String::new(),

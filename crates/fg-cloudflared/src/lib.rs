@@ -38,12 +38,13 @@ use fg_config::{ConfigStore, Loaded};
 use tokio::sync::{Mutex, RwLock, watch};
 
 pub use cf_api::{CfClient, CfError, DnsRecord, DnsResult, DnsStatus, FetchFn, RemoteConfig};
+pub use fg_proc::ProcessStatus as ConnectorStatus;
 pub use ingress::{
     IngressUpdate, IngressView, Rule, Service, build_ingress, default_catch_all, normalize_rules,
     split_ingress, validate_service,
 };
 pub use inventory::CloudflaredInventory;
-pub use managed::{ConnectorStatus, ManagedConnector};
+pub use managed::ManagedConnector;
 pub use model::{FileConfig, InstallConfig, Settings, Tunnel, TunnelKind};
 pub use routes::{LatestInfo, PersistFn, RoutesState};
 pub use token::{TokenError, TokenInfo, parse_token};

@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod install;
+mod managed;
 pub mod registry;
 pub mod resolve;
 pub mod supervise;
@@ -41,6 +42,7 @@ pub use install::{
     ArchiveKind, AutoChecker, Backup, ChecksumSource, HttpGetter, HttpResponse, InstallError,
     InstallTarget, Installed, Installer, Platform, ProgramSpec, ProxyUrl, ReleaseSource, Stage,
 };
+pub use managed::{ManagedProcess, ProcessStatus};
 pub use registry::{Owner, RunningProc};
 pub use resolve::{ResolvedFrom, resolve};
 pub use supervise::{ExitInfo, LogHandle, Spec, State, SuperviseError, Supervisor};

@@ -3,7 +3,7 @@ use std::{net::SocketAddr, process::Stdio, time::Duration};
 use anyhow::{Context, Result};
 use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
@@ -25,6 +25,7 @@ pub async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
         .env_remove("FERRUMGATE_APPLY_DIR")
         .env_remove("FERRUMGATE_LOG_LEVEL")
         .env_remove("FERRUMGATE_DEMO")
+        .env("FERRUMGATE_FIXTURE_INHERITED", "sentinel")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -55,6 +56,17 @@ pub async fn request(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Value)> {
+    let credentials = token.map(|token| (header::AUTHORIZATION, format!("Bearer {token}")));
+    request_with_credentials(admin, method, path, credentials, None).await
+}
+
+pub async fn request_with_credentials(
+    admin: SocketAddr,
+    method: Method,
+    path: &str,
+    credentials: Option<(header::HeaderName, String)>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value)> {
     timeout(DEADLINE, async move {
         let stream = TcpStream::connect(admin).await?;
         let (mut sender, connection) =
@@ -65,12 +77,16 @@ pub async fn request(
             .uri(path)
             .header(header::HOST, admin.to_string())
             .header(header::CONNECTION, "close");
-        if let Some(token) = token {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some((name, value)) = credentials {
+            builder = builder.header(name, value);
         }
-        let response = sender
-            .send_request(builder.body(Empty::<Bytes>::new())?)
-            .await?;
+        let bytes = if let Some(body) = body {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Bytes::from(serde_json::to_vec(&body)?)
+        } else {
+            Bytes::new()
+        };
+        let response = sender.send_request(builder.body(Full::new(bytes))?).await?;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();
         let json = if bytes.is_empty() {

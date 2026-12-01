@@ -866,7 +866,7 @@ fn mount_api_docs_modules(
         )?;
         let inventory = fg_easytier::EasyTierInventory::configured(store)?
             .context("prepare EasyTier documentation fixture")?;
-        easytier::mount(router, &inventory)
+        easytier::mount(router, &inventory, None)
     } else {
         router
     };

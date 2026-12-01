@@ -1,33 +1,17 @@
-use std::{
-    ffi::OsString,
-    io::Write as _,
-    path::Path,
-    sync::{Arc, Mutex, Weak},
-};
+use std::{ffi::OsString, io::Write as _, path::Path, sync::Arc};
 
 use anyhow::{Context as _, Result, ensure};
 use fg_config::ConfigStore;
 use fg_core::settings::Settings;
-use fg_proc::{LogHandle, Owner, Spec, Supervisor, resolve::trusted_executable};
-use serde::Serialize;
+use fg_proc::{ManagedProcess, Owner, ProcessStatus, Spec, resolve::trusted_executable};
 use tokio::sync::watch;
 
 use crate::{FileConfig, MODULE_ID, TunnelKind, model::limits, token::connector_token};
 
 /// A startup-configured Cloudflare connector with an isolated child environment.
 pub struct ManagedConnector {
-    spec: Spec,
-    active: Mutex<Weak<Supervisor>>,
+    process: ManagedProcess,
     _config: tempfile::NamedTempFile,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConnectorStatus {
-    pub running: bool,
-    pub pid: Option<u32>,
-    pub restarts: u32,
-    pub failed: bool,
 }
 
 impl ManagedConnector {
@@ -84,59 +68,21 @@ impl ManagedConnector {
         ];
         spec.env = vec![(OsString::from(limits::TOKEN_ENV), token.into())];
         Ok(Self {
-            spec,
-            active: Mutex::new(Weak::new()),
+            process: ManagedProcess::new(spec),
             _config: empty_config,
         })
     }
 
-    pub fn status(&self) -> ConnectorStatus {
-        let state = self
-            .active
-            .lock()
-            .expect("managed cloudflared supervisor")
-            .upgrade()
-            .map(|supervisor| supervisor.state())
-            .unwrap_or_default();
-        ConnectorStatus {
-            running: state.running,
-            pid: state.pid,
-            restarts: state.restarts,
-            failed: state.failed.is_some(),
-        }
+    pub fn status(&self) -> ProcessStatus {
+        self.process.status()
     }
 
     pub async fn run(
         &self,
-        mut outbound: watch::Receiver<Arc<Settings>>,
-        mut drain: watch::Receiver<bool>,
+        outbound: watch::Receiver<Arc<Settings>>,
+        drain: watch::Receiver<bool>,
     ) -> Result<()> {
-        while !*drain.borrow_and_update() && outbound.has_changed().is_ok() {
-            let restricted = outbound.borrow_and_update().restrict_outbound;
-            if restricted {
-                tokio::select! {
-                    biased;
-                    _ = drain.wait_for(|stopping| *stopping) => break,
-                    _ = outbound.changed() => {}
-                }
-                continue;
-            }
-            // cloudflared can print sensitive values in diagnostics. Only
-            // the process state is exposed by this connector.
-            let supervisor = Supervisor::new(self.spec.clone(), LogHandle::new(|_, _| {}));
-            *self.active.lock().expect("managed cloudflared supervisor") =
-                Arc::downgrade(&supervisor);
-            tokio::select! {
-                biased;
-                _ = drain.wait_for(|stopping| *stopping) => {}
-                _ = outbound.wait_for(|settings| settings.restrict_outbound) => {}
-                () = async {
-                    let _ = supervisor.start().await;
-                    std::future::pending().await
-                } => {}
-            }
-            supervisor.stop().await?;
-        }
+        self.process.run(outbound, drain).await?;
         Ok(())
     }
 }

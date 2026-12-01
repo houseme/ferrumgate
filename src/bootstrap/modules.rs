@@ -152,7 +152,7 @@ pub(super) struct ManagementModules {
     #[cfg(feature = "mod-netbird")]
     netbird: Option<fg_netbird::NetBirdInventory>,
     #[cfg(feature = "mod-easytier")]
-    easytier: Option<fg_easytier::EasyTierInventory>,
+    easytier: Option<easytier::Module>,
     #[cfg(feature = "mod-cloudflared")]
     cloudflared: Option<cloudflared::Module>,
 }
@@ -499,7 +499,7 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-easytier")]
         let router = match &self.easytier {
-            Some(module) => easytier::mount(router, module),
+            Some(module) => module.mount(router),
             None => router,
         };
         #[cfg(feature = "mod-cloudflared")]
@@ -562,6 +562,10 @@ impl ManagementModules {
         }
         #[cfg(feature = "mod-cloudflared")]
         if let Some(module) = self.cloudflared {
+            tasks.spawn(module.run(drain.clone()));
+        }
+        #[cfg(feature = "mod-easytier")]
+        if let Some(module) = self.easytier {
             tasks.spawn(module.run(drain.clone()));
         }
         #[cfg(feature = "mod-smb")]

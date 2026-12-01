@@ -4,14 +4,34 @@ use anyhow::Result;
 use axum::{Json, http::Method, response::IntoResponse as _};
 use fg_admin::{ApiRouter, SettingsState};
 use fg_config::ConfigStore;
-use fg_easytier::EasyTierInventory;
+use fg_easytier::{EasyTierInventory, ManagedInstance};
 use serde_json::json;
+use tokio::sync::watch;
+
+pub(super) struct Module {
+    inventory: EasyTierInventory,
+    managed: Option<Arc<ManagedInstance>>,
+    outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
+}
+
+impl Module {
+    pub(super) fn mount(&self, router: ApiRouter) -> ApiRouter {
+        mount(router, &self.inventory, self.managed.clone())
+    }
+
+    pub(super) async fn run(self, drain: watch::Receiver<bool>) -> Result<()> {
+        if let Some(instance) = self.managed {
+            instance.run(self.outbound, drain).await?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) fn prepare(
     store: &ConfigStore,
     settings: &SettingsState,
     demo: bool,
-) -> Result<Option<EasyTierInventory>> {
+) -> Result<Option<Module>> {
     if demo
         || settings
             .snapshot()
@@ -21,10 +41,20 @@ pub(super) fn prepare(
     {
         return Ok(None);
     }
-    EasyTierInventory::configured(store)
+    Ok(
+        EasyTierInventory::prepare(store)?.map(|(inventory, managed)| Module {
+            inventory,
+            managed: managed.map(Arc::new),
+            outbound: settings.subscribe(),
+        }),
+    )
 }
 
-pub(super) fn mount(router: ApiRouter, inventory: &EasyTierInventory) -> ApiRouter {
+pub(super) fn mount(
+    router: ApiRouter,
+    inventory: &EasyTierInventory,
+    managed: Option<Arc<ManagedInstance>>,
+) -> ApiRouter {
     let inventory = Arc::new(inventory.clone());
     let instance_count = inventory.instances().len();
     let enabled_count = inventory.enabled_count();
@@ -40,13 +70,17 @@ pub(super) fn mount(router: ApiRouter, inventory: &EasyTierInventory) -> ApiRout
             "/api/easytier/status",
             "Get EasyTier inventory status",
             move || async move {
-                Json(json!({
+                let mut status = json!({
                     "configured": true,
                     "readOnly": true,
-                    "runtimeAvailable": false,
+                    "runtimeAvailable": managed.is_some(),
                     "instanceCount": instance_count,
                     "enabledCount": enabled_count,
-                }))
+                });
+                if let Some(instance) = managed {
+                    status["instance"] = json!(instance.status());
+                }
+                Json(status)
             },
         )
 }

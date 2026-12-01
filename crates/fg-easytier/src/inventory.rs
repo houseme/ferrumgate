@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow, ensure};
 use fg_config::ConfigStore;
 use serde::Serialize;
 
-use crate::{CONFIG_NAME, FileConfig, Instance, model::limits};
+use crate::{CONFIG_NAME, FileConfig, Instance, ManagedInstance, managed, model::limits};
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
@@ -24,28 +24,27 @@ pub struct InstanceView {
 impl EasyTierInventory {
     /// Loads the inventory at startup, accepting at most 1 MiB and 64 instances.
     pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
-        let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
+        Ok(load_config(store)?.as_ref().map(Self::from_config))
+    }
+
+    /// Prepares an explicitly requested managed instance from the inventory snapshot.
+    pub fn prepare(store: &ConfigStore) -> Result<Option<(Self, Option<ManagedInstance>)>> {
+        let Some(config) = load_config(store)? else {
             return Ok(None);
         };
-        ensure!(
-            bytes.len() <= MAX_CONFIG_BYTES,
-            "easytier.json exceeds the 1 MiB inventory limit"
-        );
-        let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
-            anyhow!(
-                "invalid easytier.json at line {}, column {}",
-                error.line(),
-                error.column()
-            )
-        })?;
-        ensure!(
-            config.instances.len() <= limits::INSTANCES_MAX,
-            "easytier.json exceeds the {}-instance inventory limit",
-            limits::INSTANCES_MAX
-        );
-        Ok(Some(Self {
+        let inventory = Self::from_config(&config);
+        let managed = if config.manage_instance {
+            Some(managed::prepare(store, config)?)
+        } else {
+            None
+        };
+        Ok(Some((inventory, managed)))
+    }
+
+    fn from_config(config: &FileConfig) -> Self {
+        Self {
             instances: config.instances.iter().map(InstanceView::from).collect(),
-        }))
+        }
     }
 
     pub fn instances(&self) -> &[InstanceView] {
@@ -55,6 +54,29 @@ impl EasyTierInventory {
     pub fn enabled_count(&self) -> usize {
         self.instances.iter().filter(|entry| entry.enable).count()
     }
+}
+
+fn load_config(store: &ConfigStore) -> Result<Option<FileConfig>> {
+    let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
+        return Ok(None);
+    };
+    ensure!(
+        bytes.len() <= MAX_CONFIG_BYTES,
+        "easytier.json exceeds the 1 MiB inventory limit"
+    );
+    let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow!(
+            "invalid easytier.json at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    ensure!(
+        config.instances.len() <= limits::INSTANCES_MAX,
+        "easytier.json exceeds the {}-instance inventory limit",
+        limits::INSTANCES_MAX
+    );
+    Ok(Some(config))
 }
 
 impl From<&Instance> for InstanceView {
