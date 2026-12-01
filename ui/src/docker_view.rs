@@ -27,6 +27,9 @@ struct Container {
     id: String,
     names: Vec<String>,
     image: String,
+    #[serde(default, rename = "imageId", deserialize_with = "read_image_digest")]
+    image_id: Option<String>,
+    created: Option<i64>,
     state: String,
     #[serde(default, deserialize_with = "classify_container_status")]
     status: ContainerStatus,
@@ -486,6 +489,12 @@ fn image_digest(id: &str) -> Option<String> {
         .then(|| format!("sha256:{}", id.to_ascii_lowercase()))
 }
 
+fn read_image_digest<'de, D: Deserializer<'de>>(value: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(value)?
+        .as_deref()
+        .and_then(image_digest))
+}
+
 fn image_read_matches_row(read: InventoryRead, rows: &[Image], index: usize, id: &str) -> bool {
     read == InventoryRead::Ready
         && rows
@@ -787,10 +796,9 @@ pub fn DockerView() -> impl IntoView {
                         Load::Pending => view! { <p role="status">{format!("正在读取{resource}…")}</p> }.into_any(),
                         Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
                         Load::Ready(ContainerSnapshot::Details(details)) => containers.with(|rows| {
-                            let ports = rows.as_deref()
-                                .and_then(|rows| rows.iter().find(|row| row.id == target.id))
-                                .and_then(|row| row.ports.as_ref());
-                            details_view(details, ports).into_any()
+                            let summary = rows.as_deref()
+                                .and_then(|rows| rows.iter().find(|row| row.id == target.id));
+                            details_view(details, summary).into_any()
                         }),
                         Load::Ready(ContainerSnapshot::Stats(stats)) => stats_view(stats).into_any(),
                     };
@@ -1288,10 +1296,7 @@ fn image_history_view(entries: &[ImageHistoryEntry], requested: RwSignal<usize>)
         .rows
         .iter()
         .map(|entry| {
-            let seconds = entry.created;
-            let created = (seconds != 0 && seconds.unsigned_abs() <= 8_640_000_000_000)
-                .then(|| Date::new(&JsValue::from_f64(seconds as f64 * 1000.0)))
-                .and_then(|date| date.to_iso_string().as_string());
+            let created = docker_unix_date(entry.created);
             let size = u64::try_from(entry.size)
                 .map(bytes_label)
                 .unwrap_or_else(|_| "未知".to_owned());
@@ -1313,6 +1318,12 @@ fn image_history_view(entries: &[ImageHistoryEntry], requested: RwSignal<usize>)
         </table>
         {list_pagination(requested, page.number, page.count, entries.len(), "镜像层历史分页")}
     }.into_any()
+}
+
+fn docker_unix_date(seconds: i64) -> Option<String> {
+    (seconds != 0 && seconds.unsigned_abs() <= 8_640_000_000_000)
+        .then(|| Date::new(&JsValue::from_f64(seconds as f64 * 1000.0)))
+        .and_then(|date| date.to_iso_string().as_string())
 }
 
 #[component]
@@ -1698,10 +1709,26 @@ fn bytes_label(bytes: u64) -> String {
         )
 }
 
-fn details_view(
-    details: &ContainerDetails,
-    ports: Option<&ContainerPorts>,
-) -> impl IntoView + use<> {
+fn details_view(details: &ContainerDetails, summary: Option<&Container>) -> impl IntoView + use<> {
+    let id = details.id.clone();
+    let same_container = summary.filter(|row| row.id.eq_ignore_ascii_case(&id));
+    let image = same_container
+        .and_then(|row| row.image_id.clone())
+        .map_or_else(
+            || "未提供".into_any(),
+            |digest| view! { <code>{digest}</code> }.into_any(),
+        );
+    let created = same_container
+        .and_then(|row| row.created)
+        .and_then(docker_unix_date)
+        .map_or_else(
+            || "未提供".into_any(),
+            |datetime| {
+                let label = datetime.clone();
+                view! { <time datetime=datetime>{label}</time> }.into_any()
+            },
+        );
+    let ports = summary.and_then(|row| row.ports.as_ref());
     let state = container_state_label(&details.state.status);
     let restarts = details.restart_count;
     let exit_code = matches!(details.state.status.as_str(), "exited" | "dead")
@@ -1744,6 +1771,9 @@ fn details_view(
     };
     view! {
         <dl class="perf-readings">
+            <div><dt>"容器 ID"</dt><dd style="overflow-wrap:anywhere"><code>{id}</code></dd></div>
+            <div><dt>"镜像 ID（来自容器清单）"</dt><dd style="overflow-wrap:anywhere">{image}</dd></div>
+            <div><dt>"创建时间（UTC）"</dt><dd style="overflow-wrap:anywhere">{created}</dd></div>
             <div><dt>"状态"</dt><dd>{state}</dd></div>
             <div><dt>"健康检查"</dt><dd>{health}</dd></div>
             {failures.map(|count| view! { <div><dt>"健康检查连续失败次数"</dt><dd>{count}</dd></div> })}
@@ -1820,6 +1850,29 @@ fn stats_view(stats: &Stats) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_identity_projection_keeps_only_canonical_image_ids_and_optional_time() {
+        let id = "a".repeat(64);
+        let digest = format!("sha256:{}", "B".repeat(64));
+        let row: Container = serde_json::from_value(serde_json::json!({
+            "id": &id, "names": ["/fixture"], "image": "fixture:latest", "state": "running",
+            "imageId": digest, "created": 1700000000, "command": "private-fixture",
+        }))
+        .unwrap();
+        assert_eq!(row.image_id, Some(format!("sha256:{}", "b".repeat(64))));
+        assert_eq!(row.created, Some(1_700_000_000));
+
+        let invalid: Container = serde_json::from_value(serde_json::json!({
+            "id": &id, "names": [], "image": "", "state": "exited",
+            "imageId": "registry/fixture@sha256:not-an-image-id",
+        }))
+        .unwrap();
+        assert!(invalid.image_id.is_none() && invalid.created.is_none());
+        for seconds in [0, i64::MIN, i64::MAX] {
+            assert!(docker_unix_date(seconds).is_none());
+        }
+    }
 
     #[test]
     fn container_port_projection_keeps_unique_scalar_rows_and_bounds_output() {
