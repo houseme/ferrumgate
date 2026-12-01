@@ -44,6 +44,7 @@ pub(crate) struct WebGeneration {
     pub proxy: Proxy,
     pub tls: Option<ServerTls>,
     pub plain_http: crate::web::model::PlainHttpMode,
+    pub extra_https_port: Option<u16>,
 }
 
 impl Generation {
@@ -62,6 +63,7 @@ impl Generation {
                     proxy,
                     tls: listener.tls.server,
                     plain_http: listener.plain_http,
+                    extra_https_port: listener.extra_https_port,
                 }
             })
             .collect();
@@ -430,6 +432,23 @@ async fn serve_gateway(
     } else {
         None
     };
+    // Optional plaintext ports must never displace a main Web or L4 bind.
+    let mut extra_http = Vec::with_capacity(http.len());
+    for slot in 0..http.len() {
+        let binding = state.load().web[slot].startup.extra_http;
+        let socket = if let Some(binding) = binding {
+            match bind_web_listener(binding).await {
+                Ok(socket) => Some(socket),
+                Err(error) => {
+                    tracing::warn!(address = %binding.address, %error, "extra HTTP listener unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        extra_http.push(socket);
+    }
     let ready_addr = if let Some(addr) = http_addr {
         Some(addr)
     } else if let Some(l4) = &l4 {
@@ -478,10 +497,11 @@ async fn serve_gateway(
     let events = events.unwrap_or_default();
     let shared_connections =
         (http.len() > 1).then(|| Arc::new(Semaphore::new(settings.max_connections)));
-    for (slot, listener) in http.into_iter().enumerate() {
+    for (slot, (listener, extra)) in http.into_iter().zip(extra_http).enumerate() {
         let web = Web {
             slot,
             listener,
+            extra,
             settings: settings.clone(),
             state: state.clone(),
             generations: generations.clone(),
@@ -665,6 +685,7 @@ mod tests {
             let web = Web {
                 slot,
                 listener,
+                extra: None,
                 settings: settings.clone(),
                 state: state.clone(),
                 generations: generations.clone(),

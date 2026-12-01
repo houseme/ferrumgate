@@ -54,6 +54,7 @@ pub(crate) struct Config {
 pub(crate) struct WebStartup {
     pub key: String,
     pub binding: crate::web::model::ListenerBind,
+    pub extra_http: Option<crate::web::model::ListenerBind>,
     pub tls: bool,
 }
 
@@ -63,6 +64,8 @@ pub(crate) struct WebConfig {
     pub tls: Tls,
     pub authenticator: Option<Arc<crate::web::auth::Authenticator>>,
     pub plain_http: crate::web::model::PlainHttpMode,
+    /// An extra HTTP redirect uses the bound TLS port when this is `Some(0)`.
+    pub extra_https_port: Option<u16>,
 }
 
 pub(crate) struct Routes {
@@ -591,6 +594,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
                     address: settings.listen,
                     ipv6_only: false,
                 },
+                extra_http: None,
                 tls: settings.tls,
             },
             tls,
@@ -605,6 +609,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             },
             authenticator: None,
             plain_http: crate::web::model::PlainHttpMode::Off,
+            extra_https_port: None,
         }],
         settings,
         certs,

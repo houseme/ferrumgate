@@ -91,8 +91,11 @@ pub struct Listener {
     pub min_tls: String,
     /// Plain HTTP handling on the same port as TLS.
     pub plain_http: PlainHttp,
-    /// Extra plain HTTP port ("" disables).
+    /// Extra plaintext HTTP port. Empty or 0 disables it.
+    #[serde(deserialize_with = "deserialize_http_port")]
     pub http_port: String,
+    /// The extra port redirects by default for a TLS listener; `serve` is opt-in.
+    pub http_port_mode: PlainHttpMode,
     pub accept_proxy_protocol: bool,
     /// Access scheme the interface uses to build links: "" | http | https.
     pub access_scheme: String,
@@ -140,6 +143,45 @@ impl Listener {
             ipv6_only,
         })
     }
+
+    pub fn extra_http_binding(&self) -> Result<Option<ListenerBind>, (&'static str, &'static str)> {
+        if self.http_port.is_empty() {
+            return Ok(None);
+        }
+        let port = self.http_port.parse::<u16>().map_err(|_| {
+            (
+                "httpPort",
+                "httpPort must be empty or a TCP port in 0..=65535",
+            )
+        })?;
+        if port == 0 {
+            return Ok(None);
+        }
+        if port == self.port {
+            return Err((
+                "httpPort",
+                "httpPort must differ from the main listener port",
+            ));
+        }
+        let mut binding = self.binding()?;
+        binding.address.set_port(port);
+        Ok(Some(binding))
+    }
+}
+
+fn deserialize_http_port<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Port {
+        Number(u16),
+        String(String),
+    }
+    Ok(match Port::deserialize(deserializer)? {
+        Port::Number(port) => port.to_string(),
+        Port::String(port) => port,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -747,6 +789,7 @@ mod tests {
                     min_tls: "1.2".into(),
                     plain_http: PlainHttp::Legacy(true),
                     http_port: "80".into(),
+                    http_port_mode: PlainHttpMode::Off,
                     accept_proxy_protocol: true,
                     access_scheme: "https".into(),
                     access_port: 8443,

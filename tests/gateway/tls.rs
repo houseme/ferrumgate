@@ -5,6 +5,115 @@ use super::common::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_extra_http_port_redirects_to_tls_and_reloads_serve_mode() -> Result<()> {
+    use http_body_util::BodyExt as _;
+    use hyper::header::LOCATION;
+    use serde_json::{Value, json};
+
+    const HOST: &str = "extra.test";
+    let ports = free_tcp_ports(3)?;
+    let extra = ([127, 0, 0, 1], ports[0]).into();
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let identity = ca.identity(HOST)?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "remark":"fixture", "enable":true, "source":"upload",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    let mut config = json!({
+        "settings":{"enable":true},
+        "listeners":[{
+            "key":"edge", "enable":true, "listenIp":"127.0.0.1", "port":ports[2],
+            "tls":true, "httpPort":ports[0],
+            "sites":[{"domains":[HOST], "siteType":"text", "textBody":"shared site"}],
+        }],
+    });
+    let write = |dir: &std::path::Path, config: &Value| -> Result<()> {
+        let path = dir.join("next-webservice.json");
+        std::fs::write(&path, serde_json::to_vec(config)?)?;
+        std::fs::rename(path, dir.join("webservice.json"))?;
+        Ok(())
+    };
+    write(directory.path(), &config)?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    let mut http = http_client(connect(extra).await?).await?;
+    let mut https = http_client(ca.connect(gateway.addr, HOST, b"http/1.1").await?).await?;
+    for (method, status) in [(Method::GET, 301), (Method::HEAD, 301), (Method::POST, 308)] {
+        let response = send(
+            &mut http,
+            request(method, "/a%2Fb?q=x%26y", "extra.test:80", full("")),
+        )
+        .await?;
+        assert_eq!(response.status().as_u16(), status);
+        assert_eq!(
+            response.headers()[LOCATION].to_str()?,
+            format!("https://{HOST}:{}/a%2Fb?q=x%26y", gateway.addr.port()),
+        );
+        response.into_body().collect().await?;
+    }
+    assert_eq!(get(&mut http, "unknown.test", "/").await?.0, 404);
+    assert_eq!(get(&mut https, HOST, "/").await?.1, "shared site");
+
+    config["listeners"][0]["accessPort"] = json!(443);
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    let response = send(&mut http, request(Method::GET, "/", HOST, full(""))).await?;
+    assert_eq!(response.headers()[LOCATION], "https://extra.test/");
+    response.into_body().collect().await?;
+
+    config["listeners"][0]["httpPortMode"] = json!("serve");
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    assert_eq!(get(&mut http, HOST, "/").await?.1, "shared site");
+    assert_eq!(get(&mut https, HOST, "/").await?.1, "shared site");
+
+    config["listeners"][0]["httpPort"] = json!(ports[1].to_string());
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    let rejected = gateway.wait_log("configuration reload rejected").await?;
+    assert!(
+        rejected.contains("listener topology requires restart"),
+        "{rejected}"
+    );
+    assert_eq!(get(&mut http, HOST, "/").await?.1, "shared site");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_busy_extra_http_port_leaves_the_main_listener_serving() -> Result<()> {
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    let occupied = TcpListener::bind("127.0.0.1:0").await?;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "listeners":[{
+                "key":"edge", "enable":true, "listenIp":"127.0.0.1", "port":0,
+                "httpPort":occupied.local_addr()?.port().to_string(),
+                "sites":[{"domains":["main.test"], "siteType":"text", "textBody":"main still serving"}],
+            }],
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut primary = http_client(connect(gateway.addr).await?).await?;
+    assert_eq!(
+        get(&mut primary, "main.test", "/").await?.1,
+        "main still serving"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_tls_listener_dispatches_same_port_plaintext_and_reloads_mode() -> Result<()> {
     use http_body_util::BodyExt as _;
     use hyper::{Response, header::LOCATION};

@@ -600,7 +600,14 @@ where
                     .listeners
                     .iter()
                     .filter(|listener| listener.enable)
-                    .map(|listener| (listener.key.clone(), listener.binding().ok(), listener.tls))
+                    .map(|listener| {
+                        (
+                            listener.key.clone(),
+                            listener.binding().ok(),
+                            listener.extra_http_binding().ok().flatten(),
+                            listener.tls,
+                        )
+                    })
                     .collect::<Vec<_>>(),
             )
         };
@@ -682,6 +689,25 @@ fn internal() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_batch_preflight_checks_the_extra_http_port() -> anyhow::Result<()> {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let extra = occupied.local_addr()?;
+        let primary = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.save(CONFIG, &serde_json::json!({
+            "settings":{"enable":true},
+            "listeners":[{
+                "key":"draft", "listenIp":"127.0.0.1", "port":primary.port(), "httpPort":extra.port()
+            }],
+        }))?;
+        let candidate = serde_json::json!({"keys":["draft"],"enable":true});
+        let findings = check_batch_listeners(&store, &candidate).unwrap();
+        assert!(findings.iter().any(|risk| risk.addr == extra.to_string()));
+        Ok(())
+    }
 
     #[test]
     fn web_batch_preflight_checks_ipv6_only_with_an_occupied_ipv4_port() -> anyhow::Result<()> {

@@ -31,6 +31,7 @@ use crate::{
 pub(crate) struct Web {
     pub slot: usize,
     pub listener: TcpListener,
+    pub extra: Option<TcpListener>,
     pub settings: Settings,
     pub state: Arc<ArcSwap<Generation>>,
     pub generations: watch::Receiver<Arc<Generation>>,
@@ -45,12 +46,18 @@ impl Module for Web {
         let Self {
             slot,
             listener,
+            extra,
             settings,
             state,
             mut generations,
             events,
             shared_connections,
         } = self;
+        let main_port = if extra.is_some() {
+            listener.local_addr()?.port()
+        } else {
+            0
+        };
         let mut connections = JoinSet::new();
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())
@@ -90,7 +97,7 @@ impl Module for Web {
             // most one waiting socket. An idle listener owns no allowance.
             let mut pending = None;
             'accept: loop {
-                let ((stream, peer), deadline, permit) = loop {
+                let ((stream, peer, from_extra), deadline, permit) = loop {
                     let pending_deadline = pending.as_ref().map(|(_, deadline)| *deadline);
                     tokio::select! {
                         biased;
@@ -115,7 +122,16 @@ impl Module for Web {
                             let (accepted, deadline) = pending.take().expect("socket is waiting");
                             break (accepted, deadline, Some(permit));
                         }
-                        accepted = listener.accept(), if pending.is_none() && connections.len() < settings.max_connections => {
+                        accepted = async {
+                            let main = listener.accept();
+                            let Some(extra) = &extra else {
+                                return main.await.map(|(stream, peer)| (stream, peer, false));
+                            };
+                            tokio::select! {
+                                accepted = main => accepted.map(|(stream, peer)| (stream, peer, false)),
+                                accepted = extra.accept() => accepted.map(|(stream, peer)| (stream, peer, true)),
+                            }
+                        }, if pending.is_none() && connections.len() < settings.max_connections => {
                             let accepted = match accepted {
                                 Ok(accepted) => accepted,
                                 Err(error) => {
@@ -145,7 +161,10 @@ impl Module for Web {
                 connections.spawn(async move {
                     let _permit = permit;
                     let _ = timeout_at(deadline, async {
-                        if let Some(tls) = tls {
+                        if from_extra {
+                            serve_http(&http, stream, &state, slot, peer, Http1Ingress::ExtraPlain(main_port), drain)
+                                .await;
+                        } else if let Some(tls) = tls {
                             if plain_http != PlainHttpMode::Off {
                                 // Keep the first byte in the socket for the selected parser.
                                 let mut first = [0];
@@ -199,6 +218,7 @@ impl Module for Web {
             }
         }
         drop(listener);
+        drop(extra);
         while connections.join_next().await.is_some() {}
         Ok(())
     }
@@ -208,6 +228,7 @@ impl Module for Web {
 enum Http1Ingress<'a> {
     Plain,
     MixedPlain,
+    ExtraPlain(u16),
     Tls(&'a ConnectionIdentity),
 }
 
@@ -232,9 +253,24 @@ async fn serve_http(
                     match listener.plain_http {
                         PlainHttpMode::Off => return Err(Disconnect),
                         PlainHttpMode::Redirect => {
-                            request.extensions_mut().insert(RedirectPlainHttp);
+                            request
+                                .extensions_mut()
+                                .insert(RedirectPlainHttp { https_port: None });
                         }
                         PlainHttpMode::Serve => {}
+                    }
+                    None
+                }
+                Http1Ingress::ExtraPlain(main_port) => {
+                    if let Some(configured) = listener.extra_https_port {
+                        let port = if configured == 0 {
+                            main_port
+                        } else {
+                            configured
+                        };
+                        request.extensions_mut().insert(RedirectPlainHttp {
+                            https_port: Some(port),
+                        });
                     }
                     None
                 }

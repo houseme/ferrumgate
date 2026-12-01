@@ -693,12 +693,20 @@ pub fn batch_enable_listeners(
 ) -> Result<Vec<super::model::ListenerBind>, Failure> {
     use super::validate::active_listeners;
 
+    let bindings = |listener: &Listener| {
+        [
+            listener.binding().ok(),
+            listener.extra_http_binding().ok().flatten(),
+        ]
+        .into_iter()
+        .flatten()
+    };
     let previous: HashSet<_> = if enable && config.settings.enable {
         config
             .listeners
             .iter()
             .filter(|listener| listener.enable)
-            .filter_map(|listener| listener.binding().ok())
+            .flat_map(bindings)
             .collect()
     } else {
         HashSet::new()
@@ -715,11 +723,7 @@ pub fn batch_enable_listeners(
     }
     Ok(active
         .into_iter()
-        .map(|listener| {
-            listener
-                .binding()
-                .expect("active listener binding validated")
-        })
+        .flat_map(bindings)
         .filter(|binding| !previous.contains(binding))
         .collect())
 }

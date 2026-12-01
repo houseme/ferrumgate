@@ -44,6 +44,7 @@ pub(crate) fn active_listeners(
             "Web supports at most {MAX_ACTIVE_LISTENERS} enabled listeners"
         );
         item.binding()
+            .and_then(|_| item.extra_http_binding())
             .map_err(|(field, reason)| anyhow::anyhow!("Web listener {field}: {reason}"))?;
         ensure!(
             keys.insert(item.key.as_str()),
@@ -202,7 +203,10 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
                 reason: "监听端口不能为 0".to_string(),
             });
         }
-        if let Err((name, reason)) = listener.binding() {
+        if let Err((name, reason)) = listener
+            .binding()
+            .and_then(|_| listener.extra_http_binding())
+        {
             problems.push(Problem {
                 field: field(name),
                 reason: reason.to_owned(),

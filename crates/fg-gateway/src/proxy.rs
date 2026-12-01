@@ -85,7 +85,9 @@ pub(crate) struct Disconnect;
 
 /// Attached by a same-port TLS listener to an admitted plaintext request.
 #[derive(Clone, Copy)]
-pub(crate) struct RedirectPlainHttp;
+pub(crate) struct RedirectPlainHttp {
+    pub https_port: Option<u16>,
+}
 
 impl std::fmt::Display for Disconnect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -525,9 +527,13 @@ impl Proxy {
                 response.extensions_mut().insert(Disconnect);
                 return response;
             }
-            if request.extensions().get::<RedirectPlainHttp>().is_some() {
-                let Ok(location) = HeaderValue::from_str(&format!("https://{authority}{target}"))
-                else {
+            if let Some(redirect) = request.extensions().get::<RedirectPlainHttp>() {
+                let location = match redirect.https_port {
+                    None => format!("https://{authority}{target}"),
+                    Some(443) => format!("https://{}{target}", authority.host()),
+                    Some(port) => format!("https://{}:{port}{target}", authority.host()),
+                };
+                let Ok(location) = HeaderValue::from_str(&location) else {
                     return reply(StatusCode::BAD_REQUEST);
                 };
                 let status = if matches!(*request.method(), Method::GET | Method::HEAD) {

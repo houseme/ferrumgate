@@ -99,7 +99,17 @@ async fn load_inner(
     let ports: Vec<_> = listeners
         .iter()
         .filter(|_| webservice.settings.enable)
-        .map(|listener| listener.port)
+        .flat_map(|listener| {
+            [
+                Some(listener.port),
+                listener
+                    .extra_http_binding()
+                    .expect("active listener binding validated")
+                    .map(|binding| binding.address.port()),
+            ]
+            .into_iter()
+            .flatten()
+        })
         .collect();
     let https = webservice.settings.enable && listeners.iter().any(|listener| listener.tls);
     match crate::certs::validate::preflight_acme_on_ports(&ssl_config, https, &ports) {
@@ -197,6 +207,9 @@ async fn load_inner(
             binding: listener
                 .binding()
                 .expect("active listener binding validated"),
+            extra_http: listener
+                .extra_http_binding()
+                .expect("active listener binding validated"),
             tls: listener.tls,
         };
         let minimum = MinimumVersion::parse(&listener.min_tls)
@@ -253,6 +266,9 @@ async fn load_inner(
             },
             authenticator,
             plain_http: listener.plain_http.mode(),
+            extra_https_port: (listener.tls
+                && listener.http_port_mode != crate::web::model::PlainHttpMode::Serve)
+                .then_some(listener.access_port),
         });
     }
 
