@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use leptos::{html, prelude::*};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::SubmitEvent;
 
@@ -14,6 +14,8 @@ const TASKS_PATH: &str = "api/ddns/tasks";
 const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
 const SAVED_RECORD_LIMIT: usize = 1_000;
 const SAVED_TASK_SEARCH_MAX_CHARS: usize = 64;
+const TASK_NAME_MAX_CHARS: usize = 128;
+const TASK_REMARK_MAX_CHARS: usize = 512;
 const INVALID_SAVED_SEARCH: &str = "筛选词限 64 个字符，请移除控制字符后重试。";
 
 #[derive(Deserialize)]
@@ -64,6 +66,45 @@ impl Task {
             &self.name
         }
     }
+
+    fn remark_expectation(&self) -> Option<RemarkExpectation> {
+        let remark = self.remark.as_deref()?;
+        if normalize_remark(remark) != Some(remark)
+            || self.name.is_empty()
+            || self.name.trim() != self.name
+            || self.name.chars().count() > TASK_NAME_MAX_CHARS
+            || self.name.chars().any(char::is_control)
+        {
+            return None;
+        }
+        Some(RemarkExpectation {
+            name: self.name.clone(),
+            remark: remark.to_owned(),
+        })
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct RemarkExpectation {
+    name: String,
+    remark: String,
+}
+
+#[derive(Serialize)]
+struct RemarkUpdate<'a> {
+    remark: &'a str,
+    expected: &'a RemarkExpectation,
+}
+
+#[derive(Deserialize)]
+struct RemarkAck {
+    ok: bool,
+}
+
+enum RemarkEdit {
+    Closed,
+    Editing,
+    Review(String),
 }
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -253,6 +294,16 @@ fn saved_task_path(key: &str) -> Option<String> {
     valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/saved"))
 }
 
+fn task_metadata_path(key: &str) -> Option<String> {
+    valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/metadata"))
+}
+
+fn normalize_remark(remark: &str) -> Option<&str> {
+    let remark = remark.trim();
+    (remark.chars().count() <= TASK_REMARK_MAX_CHARS && !remark.chars().any(char::is_control))
+        .then_some(remark)
+}
+
 fn saved_task_comparison_path(key: &str) -> Option<String> {
     saved_task_path(key).map(|path| path + "/compare")
 }
@@ -298,7 +349,7 @@ fn load_rows<T: DeserializeOwned + Send + Sync + 'static>(
 }
 
 #[component]
-pub fn DdnsView() -> impl IntoView {
+pub fn DdnsView(administrator: bool) -> impl IntoView {
     let tasks = RwSignal::new(Load::<Vec<Task>>::Pending);
     let records = RwSignal::new(Load::<Vec<Record>>::Pending);
     let busy = RwSignal::new(false);
@@ -464,7 +515,7 @@ pub fn DdnsView() -> impl IntoView {
                     }.into_any()
                 })}
             </section>
-            <SavedTasksView/>
+            <SavedTasksView administrator/>
         </section>
     }
 }
@@ -534,7 +585,7 @@ fn GlobalSettingsView() -> impl IntoView {
 }
 
 #[component]
-fn SavedTasksView() -> impl IntoView {
+fn SavedTasksView(administrator: bool) -> impl IntoView {
     let list = RwSignal::new(None::<Load<SavedTasksPage>>);
     let requested_page = RwSignal::new(1_usize);
     let search_input = NodeRef::<html::Input>::new();
@@ -542,9 +593,13 @@ fn SavedTasksView() -> impl IntoView {
     let input = NodeRef::<html::Input>::new();
     let result = RwSignal::new(None::<Load<Task>>);
     let detail_pending = RwSignal::new(false);
+    let saving_remark = RwSignal::new(false);
+    let remark_notice = RwSignal::new(None::<(String, &'static str)>);
     let busy = Memo::new(move |_| {
         list.with(|state| matches!(state, Some(Load::Pending)))
             || result.with(|state| matches!(state, Some(Load::Pending)))
+            || detail_pending.get()
+            || saving_remark.get()
     });
     let read_page = move |page: usize| {
         if busy.get_untracked() {
@@ -558,6 +613,8 @@ fn SavedTasksView() -> impl IntoView {
         };
         batch(|| {
             requested_page.set(page);
+            result.set(None);
+            remark_notice.set(None);
             list.set(Some(Load::Pending));
         });
         spawn_local(async move {
@@ -593,7 +650,11 @@ fn SavedTasksView() -> impl IntoView {
         if query.chars().count() > SAVED_TASK_SEARCH_MAX_CHARS
             || query.chars().any(char::is_control)
         {
-            list.set(Some(Load::Failed(INVALID_SAVED_SEARCH)));
+            batch(|| {
+                result.set(None);
+                remark_notice.set(None);
+                list.set(Some(Load::Failed(INVALID_SAVED_SEARCH)));
+            });
             return;
         }
         let query = query.trim();
@@ -611,6 +672,7 @@ fn SavedTasksView() -> impl IntoView {
         if busy.get_untracked() {
             return;
         }
+        remark_notice.set(None);
         let Some(path) = saved_task_path(&key) else {
             result.set(Some(Load::Failed("任务标识无效。")));
             return;
@@ -666,13 +728,27 @@ fn SavedTasksView() -> impl IntoView {
                 <input id="ddns-saved-key" node_ref=input type="text" required
                     pattern=r"[A-Za-z0-9_\-]{1,64}" autocomplete="off" spellcheck="false"
                     readonly=move || busy.get() on:input=move |_| {
-                        if !result.with_untracked(|result| matches!(result, Some(Load::Pending))) {
-                            result.set(None);
+                        if !busy.get_untracked() {
+                            batch(|| {
+                                result.set(None);
+                                remark_notice.set(None);
+                            });
                         }
                     }/>
                 <button type="submit" class="quiet" disabled=move || busy.get()>"查看已保存任务"</button>
             </form>
-            {move || result.with(|result| match result {
+            {move || remark_notice.with(|notice| notice.as_ref().map(|(key, message)| {
+                let key = key.clone();
+                let message = *message;
+                view! {
+                    <div class="configuration-toolbar">
+                        <p class="configuration-message" role="status">{message}</p>
+                        <button type="button" class="quiet" disabled=move || busy.get()
+                            on:click=move |_| lookup(key.clone())>"重新读取该任务"</button>
+                    </div>
+                }
+            }))}
+            {move || result.with(|loaded| match loaded {
                 None => ().into_any(),
                 Some(Load::Pending) => status("正在读取已保存的 DDNS 任务…"),
                 Some(Load::Failed(reason)) => status(reason),
@@ -686,6 +762,7 @@ fn SavedTasksView() -> impl IntoView {
                         <div><dt>"记录数"</dt><dd>{task.record_count}</dd></div>
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
+                    {administrator.then(|| saved_remark_editor(task, busy, saving_remark, result, remark_notice))}
                     <SavedTaskComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                     <SavedRecords task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                     <SavedRecordsComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
@@ -693,6 +770,137 @@ fn SavedTasksView() -> impl IntoView {
             })}
         </section>
     }
+}
+
+fn saved_remark_editor(
+    task: &Task,
+    busy: Memo<bool>,
+    saving: RwSignal<bool>,
+    loaded: RwSignal<Option<Load<Task>>>,
+    notice: RwSignal<Option<(String, &'static str)>>,
+) -> AnyView {
+    let (Some(path), Some(expected)) = (task_metadata_path(&task.key), task.remark_expectation())
+    else {
+        return ().into_any();
+    };
+    let draft = RwSignal::new(expected.remark.clone());
+    let expected = StoredValue::new(expected);
+    let key = StoredValue::new(task.key.clone());
+    let path = StoredValue::new(path);
+    let edit = RwSignal::new(RemarkEdit::Closed);
+    let validation = RwSignal::new(None::<&'static str>);
+    let review = move |event: SubmitEvent| {
+        event.prevent_default();
+        if busy.get_untracked()
+            || !edit.with_untracked(|state| matches!(state, RemarkEdit::Editing))
+        {
+            return;
+        }
+        let Some(remark) = draft.with_untracked(|value| normalize_remark(value).map(str::to_owned))
+        else {
+            validation.set(Some("备注最多 512 个字符，请移除控制字符。"));
+            return;
+        };
+        if expected.with_value(|expected| expected.remark == remark) {
+            validation.set(Some("备注尚未修改。"));
+            return;
+        }
+        edit.set(RemarkEdit::Review(remark));
+    };
+    let save = move |_| {
+        if saving.get_untracked() || busy.get_untracked() {
+            return;
+        }
+        let Some(remark) = edit.with_untracked(|state| match state {
+            RemarkEdit::Review(remark) => Some(remark.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let expected = expected.get_value();
+        let key = key.get_value();
+        if !loaded.with_untracked(|result| {
+            matches!(result, Some(Load::Ready(task)) if task.key == key
+                && task.name == expected.name && task.remark.as_deref() == Some(expected.remark.as_str()))
+        }) {
+            return;
+        }
+        let path = path.get_value();
+        saving.set(true);
+        spawn_local(async move {
+            let message = match api::put::<RemarkAck>(
+                &path,
+                &RemarkUpdate {
+                    remark: &remark,
+                    expected: &expected,
+                },
+            )
+            .await
+            {
+                Ok(ack) if ack.ok => "备注已保存，将在重启后生效。请重新读取任务核对。",
+                Ok(_) => Error::BadResponse.notice(),
+                Err(Error::Http(409)) => "任务名称或备注已变更。请重新读取后再编辑。",
+                Err(Error::Http(403)) => "当前会话无权保存任务备注。",
+                Err(error) => ddns_notice(error, "已保存任务不存在或无法编辑。"),
+            };
+            batch(|| {
+                let _ = loaded.try_set(None);
+                let _ = notice.try_set(Some((key, message)));
+                let _ = saving.try_set(false);
+            });
+        });
+    };
+
+    view! {
+        <section aria-labelledby="ddns-remark-edit-heading">
+            <h3 id="ddns-remark-edit-heading">"任务备注"</h3>
+            {move || {
+                if saving.get() {
+                    return status("正在保存备注…");
+                }
+                edit.with(|state| match state {
+                    RemarkEdit::Closed => view! {
+                        <button type="button" class="quiet" disabled=move || busy.get()
+                            on:click=move |_| {
+                                if !busy.get_untracked() {
+                                    draft.set(expected.get_value().remark);
+                                    validation.set(None);
+                                    edit.set(RemarkEdit::Editing);
+                                }
+                            }>"编辑备注"</button>
+                    }.into_any(),
+                    RemarkEdit::Editing => view! {
+                        <form class="perf-card-body" on:submit=review>
+                            <label for="ddns-task-remark">"新备注"</label>
+                            <input id="ddns-task-remark" type="text" maxlength="1024"
+                                prop:value=move || draft.get() disabled=move || busy.get()
+                                on:input=move |event| {
+                                    draft.set(event_target_value(&event));
+                                    validation.set(None);
+                                }/>
+                            {move || validation.get().map(status)}
+                            <button type="submit" disabled=move || busy.get()>"核对修改"</button>
+                            <button type="button" class="quiet" disabled=move || busy.get()
+                                on:click=move |_| edit.set(RemarkEdit::Closed)>"取消"</button>
+                        </form>
+                    }.into_any(),
+                    RemarkEdit::Review(proposed) => {
+                        let previous = expected.get_value().remark;
+                        let proposed = proposed.clone();
+                        view! {
+                            <dl class="metrics">
+                                <div><dt>"原备注"</dt><dd>{if previous.is_empty() { "—".to_owned() } else { previous }}</dd></div>
+                                <div><dt>"新备注"</dt><dd>{if proposed.is_empty() { "—".to_owned() } else { proposed }}</dd></div>
+                            </dl>
+                            <button type="button" disabled=move || busy.get() on:click=save>"确认保存备注"</button>
+                            <button type="button" class="quiet" disabled=move || busy.get()
+                                on:click=move |_| edit.set(RemarkEdit::Editing)>"返回编辑"</button>
+                        }.into_any()
+                    }
+                })
+            }}
+        </section>
+    }.into_any()
 }
 
 #[component]
@@ -1200,9 +1408,10 @@ fn page_controls(
 #[cfg(test)]
 mod tests {
     use super::{
-        GlobalSettingsComparison, RecordComparison, SavedTasksPage, SelectedTask, Task,
-        TaskComparison, records_path, saved_records_comparison_path, saved_records_path,
-        saved_task_comparison_path, saved_task_path, utc_runtime_time,
+        GlobalSettingsComparison, RecordComparison, RemarkUpdate, SavedTasksPage, SelectedTask,
+        Task, TaskComparison, normalize_remark, records_path, saved_records_comparison_path,
+        saved_records_path, saved_task_comparison_path, saved_task_path, task_metadata_path,
+        utc_runtime_time,
     };
     use serde_json::json;
 
@@ -1242,6 +1451,10 @@ mod tests {
             Some("api/ddns/tasks/wan_1-edge/saved")
         );
         assert_eq!(
+            task_metadata_path("wan_1-edge").as_deref(),
+            Some("api/ddns/tasks/wan_1-edge/metadata")
+        );
+        assert_eq!(
             saved_task_comparison_path("wan_1-edge").as_deref(),
             Some("api/ddns/tasks/wan_1-edge/saved/compare")
         );
@@ -1273,6 +1486,10 @@ mod tests {
             );
             assert!(
                 saved_task_path(key).is_none(),
+                "unexpected accepted key {key:?}"
+            );
+            assert!(
+                task_metadata_path(key).is_none(),
                 "unexpected accepted key {key:?}"
             );
             assert!(
@@ -1308,6 +1525,39 @@ mod tests {
         assert_eq!(task.remark.as_deref(), Some("Standby uplink"));
         assert!(!task.enable);
         assert!(task.status.is_none());
+    }
+
+    #[test]
+    fn remark_update_uses_saved_baseline_and_edits_only_the_remark() {
+        let mut response = json!({
+            "key":"wan","name":"WAN","enable":false,"group":"ops","provider":"cloudflare",
+            "recordCount":1,"remark":"Old remark","credentials":{"secret":"fixture-ignored"},
+        });
+        let saved: Task = serde_json::from_value(response.clone()).unwrap();
+        let expected = saved.remark_expectation().unwrap();
+        let update = RemarkUpdate {
+            remark: normalize_remark("  备用接入  ").unwrap(),
+            expected: &expected,
+        };
+        assert_eq!(
+            serde_json::to_value(update).unwrap(),
+            json!({"remark":"备用接入","expected":{"name":"WAN","remark":"Old remark"}})
+        );
+        assert_eq!(normalize_remark(" \t "), Some(""));
+        assert_eq!(
+            normalize_remark(&"界".repeat(512)).map(str::len),
+            Some(1536)
+        );
+        assert!(normalize_remark(&"界".repeat(513)).is_none());
+        assert!(normalize_remark("line\nline").is_none());
+
+        response["remark"] = json!(null);
+        let without_remark: Task = serde_json::from_value(response.clone()).unwrap();
+        assert!(without_remark.remark_expectation().is_none());
+        response["remark"] = json!("");
+        response["name"] = json!(" invalid baseline ");
+        let invalid_name: Task = serde_json::from_value(response).unwrap();
+        assert!(invalid_name.remark_expectation().is_none());
     }
 
     #[test]
