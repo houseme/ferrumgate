@@ -24,6 +24,8 @@ pub mod limits {
     /// Permissions of the rendered instance config files (the token is
     /// inside the file, never on the command line).
     pub const CONFIG_FILE_MODE: u32 = 0o600;
+    /// Maximum number of frpc processes started by the opt-in production runtime.
+    pub const MANAGED_CLIENTS_MAX: usize = 32;
 
     /// frp QUIC defaults (WP-44 §3.4): keepalive 10 s, idle timeout 30 s,
     /// 100000 incoming streams. 0 in the model means "use the frp default".
@@ -79,6 +81,9 @@ pub const SECRET_MASK: &str = "********";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct FileConfig {
+    /// Locally opts in to supervising enabled frpc clients.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manage_clients: bool,
     pub settings: Settings,
     pub install: InstallConfig,
     pub clients: Vec<Client>,

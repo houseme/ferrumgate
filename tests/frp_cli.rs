@@ -23,6 +23,8 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 const CLIENTS: &str = "/api/frp/clients";
 const IMPORT: &str = "/api/frp/import";
+#[cfg(unix)]
+const STATUS: &str = "/api/frp/status";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -72,6 +74,17 @@ async fn request_json(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value)> {
+    let credentials = token.map(|token| (header::AUTHORIZATION, format!("Bearer {token}")));
+    request_with_credentials(admin, method, path, credentials, body).await
+}
+
+async fn request_with_credentials(
+    admin: SocketAddr,
+    method: Method,
+    path: &str,
+    credentials: Option<(header::HeaderName, String)>,
+    body: Option<Value>,
+) -> Result<(StatusCode, Value)> {
     timeout(DEADLINE, async move {
         let stream = TcpStream::connect(admin).await?;
         let (mut sender, connection) =
@@ -82,8 +95,8 @@ async fn request_json(
             .uri(path)
             .header(header::HOST, admin.to_string())
             .header(header::CONNECTION, "close");
-        if let Some(token) = token {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some((name, value)) = credentials {
+            builder = builder.header(name, value);
         }
         let bytes = if let Some(body) = body {
             builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -260,5 +273,143 @@ async fn frp_inventory_is_opt_in_scoped_and_keeps_processes_stopped() -> Result<
     assert_eq!(store.load_raw("frp")?, before);
     assert!(!store.data_dir("frp")?.exists());
     child.kill().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn managed_pid(admin: SocketAddr, read: &str) -> Result<u64> {
+    timeout(DEADLINE, async {
+        loop {
+            let (code, status) = request(admin, Method::GET, STATUS, Some(read)).await?;
+            assert_eq!(code, StatusCode::OK);
+            assert!(!status.to_string().contains("fixture-frpc-secret"));
+            if status["runningClients"] == 1 {
+                assert_eq!(status["clients"][0]["key"], "012345abcdef");
+                assert_eq!(status["clients"][0]["running"], true);
+                return status["clients"][0]["pid"]
+                    .as_u64()
+                    .context("managed frpc pid");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+#[cfg(unix)]
+async fn wait_for_exit(pid: u64) -> Result<()> {
+    let pid = pid.to_string();
+    timeout(DEADLINE, async {
+        loop {
+            let status = Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .await?;
+            if !status.success() {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let executable = directory.path().join("trusted-frpc");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/fg-frp/tests/fixtures/frp_fixture.rs");
+    assert!(
+        Command::new(rustc)
+            .args(["--edition=2024", "-o"])
+            .arg(&executable)
+            .arg(fixture)
+            .status()
+            .await?
+            .success()
+    );
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-frp$321"))?;
+    accounts.change_credentials("Fixture-frp$321", "operator", "Managed-frpc$123")?;
+    let session = accounts
+        .login("operator", "Managed-frpc$123")?
+        .context("fixture admin session")?;
+    drop(accounts);
+    let cookie = format!("gately_token={}", session.token);
+    let tokens = TokenManager::open(store.clone(), ["frp".into()], std::time::Instant::now())?;
+    let read = token(&tokens, "frp-reader", "frp:read")?;
+    drop(tokens);
+    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    store.save(
+        "frp",
+        &json!({
+            "manageClients": true,
+            "settings": {"frpcPath": executable, "frpsPath": executable},
+            "clients": [{
+                "key": "012345abcdef", "name": "fixture", "enable": true,
+                "serverAddr": "127.0.0.1", "serverPort": 7000, "token": "fixture-frpc-secret"
+            }],
+            "servers": [{
+                "key": "abcdef012345", "name": "inventory-only server", "enable": true
+            }]
+        }),
+    )?;
+
+    let (mut child, admin) = start(&store).await?;
+    let (code, blocked) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(blocked["runtimeAvailable"], true);
+    assert_eq!(blocked["readOnly"], true);
+    assert_eq!(blocked["runningClients"], 0);
+    let rendered = store.data_dir("frp")?.join("frpc-012345abcdef.toml");
+    assert!(!rendered.exists());
+
+    let update_policy = |restricted| {
+        let cookie = cookie.clone();
+        async move {
+            let (code, body) = request_with_credentials(
+                admin,
+                Method::PUT,
+                "/api/system/settings",
+                Some((header::COOKIE, cookie)),
+                Some(json!({"restrictOutbound": restricted})),
+            )
+            .await?;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+    update_policy(false).await?;
+    let pid = managed_pid(admin, &read).await?;
+    assert!(std::fs::read_to_string(&rendered)?.contains("fixture-frpc-secret"));
+    assert_eq!(rendered.metadata()?.permissions().mode() & 0o777, 0o600);
+    assert!(
+        !store
+            .data_dir("frp")?
+            .join("frps-abcdef012345.toml")
+            .exists()
+    );
+
+    update_policy(true).await?;
+    wait_for_exit(pid).await?;
+    let (_, stopped) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(stopped["runningClients"], 0);
+    update_policy(false).await?;
+    let resumed_pid = managed_pid(admin, &read).await?;
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    wait_for_exit(resumed_pid).await?;
     Ok(())
 }

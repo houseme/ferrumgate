@@ -4,7 +4,7 @@ use anyhow::{Result, anyhow, ensure};
 use fg_config::ConfigStore;
 use serde::Serialize;
 
-use crate::{CONFIG_NAME, FileConfig, Protocol, ProxyType, limits};
+use crate::{CONFIG_NAME, FileConfig, ManagedClients, Protocol, ProxyType, limits};
 
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 500;
@@ -60,34 +60,32 @@ impl FrpInventory {
     /// Loads explicit `frp.json` with a 1 MiB parse cap and a limit of 500
     /// clients, 500 servers and 500 proxies.
     pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
-        let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
+        Ok(load_config(store)?.as_ref().map(Self::from_config))
+    }
+
+    /// Loads a single startup snapshot and prepares an explicitly enabled runtime.
+    pub fn prepare(store: &ConfigStore) -> Result<Option<(Self, Option<ManagedClients>)>> {
+        let Some(config) = load_config(store)? else {
             return Ok(None);
         };
-        ensure!(
-            bytes.len() <= MAX_CONFIG_BYTES,
-            "frp.json exceeds the 1 MiB inventory limit"
-        );
+        let inventory = Self::from_config(&config);
+        let managed = if config.manage_clients {
+            Some(ManagedClients::new(store, config)?)
+        } else {
+            None
+        };
+        Ok(Some((inventory, managed)))
+    }
+
+    fn from_config(config: &FileConfig) -> Self {
         let FileConfig {
             settings,
             clients,
             servers,
             proxies,
             ..
-        } = serde_json::from_slice(&bytes).map_err(|error| {
-            anyhow!(
-                "invalid frp.json at line {}, column {}",
-                error.line(),
-                error.column()
-            )
-        })?;
-        ensure!(
-            clients.len() <= MAX_ENTRIES
-                && servers.len() <= MAX_ENTRIES
-                && proxies.len() <= MAX_ENTRIES,
-            "frp.json exceeds the 500-entry per-collection inventory limit"
-        );
-
-        Ok(Some(Self {
+        } = config;
+        Self {
             clients: clients
                 .iter()
                 .map(|client| ClientEntry {
@@ -118,8 +116,33 @@ impl FrpInventory {
                 frpc_path_configured: !settings.frpc_path.trim().is_empty(),
                 frps_path_configured: !settings.frps_path.trim().is_empty(),
             },
-        }))
+        }
     }
+}
+
+fn load_config(store: &ConfigStore) -> Result<Option<FileConfig>> {
+    let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
+        return Ok(None);
+    };
+    ensure!(
+        bytes.len() <= MAX_CONFIG_BYTES,
+        "frp.json exceeds the 1 MiB inventory limit"
+    );
+    let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        anyhow!(
+            "invalid frp.json at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    ensure!(
+        config.clients.len() <= MAX_ENTRIES
+            && config.servers.len() <= MAX_ENTRIES
+            && config.proxies.len() <= MAX_ENTRIES,
+        "frp.json exceeds the 500-entry per-collection inventory limit"
+    );
+
+    Ok(Some(config))
 }
 
 impl InstanceEntry {
@@ -212,6 +235,29 @@ mod tests {
         );
         assert_eq!(before, store.load_raw(CONFIG_NAME)?);
         assert!(!store.data_dir(CONFIG_NAME)?.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_clients_reject_untrusted_program_before_creating_data_directories() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let program = directory.path().join("frpc");
+        std::fs::write(&program, b"fixture")?;
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o777))?;
+        store.save(
+            CONFIG_NAME,
+            &json!({"manageClients": true, "settings": {"frpcPath": program}}),
+        )?;
+        let Err(error) = FrpInventory::prepare(&store) else {
+            panic!("managed frpc accepted a writable executable");
+        };
+        assert!(error.to_string().contains("trusted execution"));
+        assert!(!store.data_dir(CONFIG_NAME)?.exists());
+        assert!(!store.data_dir("bin")?.exists());
         Ok(())
     }
 }

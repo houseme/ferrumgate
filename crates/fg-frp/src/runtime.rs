@@ -29,7 +29,8 @@ use std::{
     time::SystemTime,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use fg_config::ConfigStore;
 use fg_core::fsperm;
 use fg_logging::Level;
 use fg_net::{
@@ -131,13 +132,10 @@ pub struct Summary {
 struct Secrets(Mutex<Vec<String>>);
 
 impl Secrets {
-    fn redact(&self, line: &str) -> String {
+    fn redact<'a>(&self, line: &'a str) -> &'a str {
         let secrets = self.0.lock().expect("secrets lock");
-        let mut line = line.to_owned();
-        for secret in &*secrets {
-            if secret.len() >= 4 {
-                line = line.replace(secret.as_str(), "******");
-            }
+        if secrets.iter().any(|secret| line.contains(secret.as_str())) {
+            return "******";
         }
         line
     }
@@ -172,6 +170,149 @@ pub struct Runtime {
     /// serverKey -> learned remote TCP ports.
     ports: Mutex<HashMap<String, BTreeSet<u16>>>,
     reload_tx: watch::Sender<u64>,
+}
+
+/// Startup-only frpc supervision from a locally trusted configuration.
+pub struct ManagedClients {
+    runtime: Arc<Runtime>,
+    desired: HashMap<String, (PathBuf, String)>,
+}
+
+impl ManagedClients {
+    pub(crate) fn new(store: &ConfigStore, config: FileConfig) -> Result<Self> {
+        let mut config = validate::normalize(config);
+        config.clients.retain(|client| client.enable);
+        ensure!(
+            config.clients.len() <= limits::MANAGED_CLIENTS_MAX,
+            "too many enabled FRP clients for managed startup",
+        );
+        ensure!(
+            config.clients.iter().all(|client| {
+                client.key.len() <= limits::NAME_MAX_CHARS
+                    && client
+                        .key
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            }),
+            "managed FRP client keys must use letters, digits, underscores or hyphens",
+        );
+        config.servers.clear();
+        config.proxies.retain(|proxy| {
+            proxy.enable
+                && config
+                    .clients
+                    .iter()
+                    .any(|client| client.key == proxy.client)
+        });
+        ensure!(
+            validate::validate(&config).is_empty(),
+            "invalid managed FRP client configuration"
+        );
+        let executable =
+            trusted_client_program(Path::new(&config.settings.frpc_path), store.dir())?;
+        let mut desired = HashMap::with_capacity(config.clients.len());
+        for client in &config.clients {
+            let rendered = validate::render_client_toml(client, &config.proxies)
+                .map_err(|_| anyhow::anyhow!("cannot render managed FRP client configuration"))?;
+            desired.insert(client.key.clone(), (executable.clone(), rendered));
+        }
+        for name in [limits::CONFIG_DIR, "bin"] {
+            match std::fs::symlink_metadata(store.data_dir(name)?) {
+                Ok(metadata) => ensure!(
+                    metadata.is_dir(),
+                    "managed FRP data path must be a directory"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("check managed FRP data directory"),
+            }
+        }
+        let secrets = secrets_of(&config);
+        let runtime = Runtime::open(
+            Arc::new(RwLock::new(config)),
+            Deps {
+                proc: Proc::open(store, None)?,
+                fw_open: None,
+                open_ports: None,
+                ip_sets: None,
+            },
+            store,
+        )?;
+        *runtime.secrets.0.lock().expect("secrets lock") = secrets;
+        Ok(Self { runtime, desired })
+    }
+
+    pub async fn status(&self) -> Vec<InstanceStatus> {
+        self.runtime.status().await
+    }
+
+    /// Starts enabled clients while outbound networking is allowed and
+    /// stops them on restriction or process drain.
+    pub async fn run(
+        &self,
+        mut outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
+        mut drain: watch::Receiver<bool>,
+    ) -> Result<()> {
+        while !*drain.borrow_and_update() && outbound.has_changed().is_ok() {
+            let restricted = outbound.borrow_and_update().restrict_outbound;
+            if restricted {
+                tokio::select! {
+                    biased;
+                    _ = drain.wait_for(|stopping| *stopping) => break,
+                    _ = outbound.changed() => {}
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                _ = drain.wait_for(|stopping| *stopping) => {}
+                _ = outbound.wait_for(|settings| settings.restrict_outbound) => {}
+                () = async {
+                    let config = self.runtime.config.read().await;
+                    self.runtime.apply_set("frpc", &self.desired, &config).await;
+                    drop(config);
+                    std::future::pending().await
+                } => {}
+            }
+            tokio::time::timeout(limits::DRAIN_STOP, self.runtime.stop_all())
+                .await
+                .context("managed FRP clients did not drain before the deadline")?;
+        }
+        Ok(())
+    }
+}
+
+fn trusted_client_program(configured: &Path, store_dir: &Path) -> Result<PathBuf> {
+    ensure!(
+        configured.is_absolute(),
+        "managed FRP requires an absolute frpcPath"
+    );
+    let program = configured
+        .canonicalize()
+        .context("resolve managed frpcPath")?;
+    ensure!(
+        program.is_file(),
+        "managed FRP requires a regular frpcPath file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let owner = store_dir.metadata()?.uid();
+        for component in program.ancestors() {
+            let metadata = component.metadata()?;
+            let mode = metadata.mode();
+            let sticky_directory = metadata.is_dir() && mode & 0o1000 != 0;
+            ensure!(
+                (metadata.uid() == 0 || metadata.uid() == owner)
+                    && (mode & 0o022 == 0 || sticky_directory)
+                    && (!metadata.is_file() || (mode & 0o111 != 0 && mode & 0o6000 == 0)),
+                "managed FRP frpcPath permissions do not allow trusted execution",
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = store_dir;
+    Ok(program)
 }
 
 impl Runtime {
@@ -499,16 +640,17 @@ impl Runtime {
             self.clients
                 .lock()
                 .expect("supervisors lock")
-                .values()
-                .cloned(),
+                .drain()
+                .map(|(_, supervisor)| supervisor),
         );
         supervisors.extend(
             self.servers
                 .lock()
                 .expect("supervisors lock")
-                .values()
-                .cloned(),
+                .drain()
+                .map(|(_, supervisor)| supervisor),
         );
+        self.rendered.lock().expect("rendered lock").clear();
         let mut set = tokio::task::JoinSet::new();
         for supervisor in supervisors {
             set.spawn(async move {
@@ -516,9 +658,6 @@ impl Runtime {
             });
         }
         while set.join_next().await.is_some() {}
-        self.clients.lock().expect("supervisors lock").clear();
-        self.servers.lock().expect("supervisors lock").clear();
-        self.rendered.lock().expect("rendered lock").clear();
         let trust_keys: Vec<String> = self
             .trust
             .lock()
@@ -942,24 +1081,18 @@ fn futures_now(config: &RwLock<FileConfig>) -> FileConfig {
 /// Writes a file with mode 0600 (unix); other platforms use the default.
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    let directory = path
+        .parent()
+        .expect("rendered config has a parent directory");
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(limits::CONFIG_FILE_MODE);
+        use std::os::unix::fs::PermissionsExt as _;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(limits::CONFIG_FILE_MODE))?;
     }
-    let mut file = options.open(path)?;
     file.write_all(bytes)?;
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(
-            path,
-            std::fs::Permissions::from_mode(limits::CONFIG_FILE_MODE),
-        );
-    }
+    file.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
 
@@ -1239,10 +1372,11 @@ mod tests {
         let secrets = Secrets(Mutex::new(secrets_of(&config)));
         let line = "login with token server-token failed for dash-pwd";
         let redacted = secrets.redact(line);
-        assert_eq!(redacted, "login with token ****** failed for ******");
-        // Short secrets are not replaced (too collision-prone).
+        assert_eq!(redacted, "******");
+        assert_eq!(secrets.redact("connection started"), "connection started");
+        // A line carrying a short secret is masked as a whole.
         let secrets = Secrets(Mutex::new(vec!["ab".into()]));
-        assert_eq!(secrets.redact("ab ab"), "ab ab");
+        assert_eq!(secrets.redact("ab ab"), "******");
     }
 
     #[test]

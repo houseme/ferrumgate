@@ -146,7 +146,7 @@ pub(super) struct ManagementModules {
     #[cfg(feature = "mod-wol")]
     wol: Option<fg_wol::ManagedWol>,
     #[cfg(feature = "mod-frp")]
-    frp: Option<fg_frp::FrpInventory>,
+    frp: Option<frp::Module>,
     #[cfg(feature = "mod-tailscale")]
     tailscale: Option<fg_tailscale::TailscaleInventory>,
     #[cfg(feature = "mod-netbird")]
@@ -459,7 +459,7 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-frp")]
         let router = match &self.frp {
-            Some(module) => frp::mount(router, module),
+            Some(module) => module.mount(router),
             None => router,
         };
         #[cfg(feature = "mod-tailscale")]
@@ -530,6 +530,10 @@ impl ManagementModules {
         #[cfg(feature = "mod-stun")]
         if let Some(module) = self.stun {
             tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-frp")]
+        if let Some(module) = self.frp {
+            tasks.spawn(module.run(drain.clone()));
         }
         #[cfg(feature = "mod-smb")]
         if let Some(module) = self.smb {

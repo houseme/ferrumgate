@@ -56,7 +56,7 @@ pub use model::{
     Server, Settings, limits,
 };
 pub use routes::{PersistFn, RoutesState, SettingsView, mount};
-pub use runtime::{ExitView, InstanceStatus, Runtime, Summary, firewall_ports};
+pub use runtime::{ExitView, InstanceStatus, ManagedClients, Runtime, Summary, firewall_ports};
 pub use selfcheck::{FrpCheck, findings};
 pub use validate::{
     PluginEndpoint, Problem, normalize, render_client_toml, render_server_toml, validate,

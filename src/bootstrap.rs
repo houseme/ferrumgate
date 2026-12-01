@@ -777,7 +777,7 @@ fn mount_api_docs_modules(
         store.save(fg_frp::CONFIG_NAME, &fg_frp::FileConfig::default())?;
         let inventory = fg_frp::FrpInventory::configured(store)?
             .context("prepare FRP documentation fixture")?;
-        frp::mount(router, &inventory)
+        frp::mount(router, &inventory, None)
     } else {
         router
     };
