@@ -806,6 +806,26 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
     const ARCHIVED_MARKER: &str = "/fixture-archived-confirm-config";
     const AUDIT_DEADLINE: Duration = Duration::from_secs(10);
 
+    // The fixture publishes while fgate is running. Retry only when the
+    // nonblocking transaction lock is busy, before any state has changed.
+    async fn publish_pending_fixture<T>(mut publish: impl FnMut() -> Result<T>) -> Result<T> {
+        const MAX_ATTEMPTS: usize = 20;
+        for _ in 1..MAX_ATTEMPTS {
+            match publish() {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<std::fs::TryLockError>(),
+                        Some(std::fs::TryLockError::WouldBlock)
+                    ) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                result => return result,
+            }
+        }
+        publish()
+    }
+
     fn assert_audit_entries(entries: &[Value], paths: &[&str]) -> Result<()> {
         assert_eq!(entries.len(), paths.len());
         for (entry, path) in entries.iter().zip(paths) {
@@ -946,15 +966,18 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
             {}
         }
 
-        let pending = fg_config::confirm::begin(
-            directory.path(),
-            BTreeMap::from([(
-                "ferrumgate".into(),
-                Some(json!({"language":"zh","logDir":ARCHIVED_MARKER}).to_string()),
-            )]),
-            fg_config::confirm::DEFAULT_TIMEOUT,
-            SystemTime::now(),
-        )?;
+        let pending = publish_pending_fixture(|| {
+            fg_config::confirm::begin(
+                directory.path(),
+                BTreeMap::from([(
+                    "ferrumgate".into(),
+                    Some(json!({"language":"zh","logDir":ARCHIVED_MARKER}).to_string()),
+                )]),
+                fg_config::confirm::DEFAULT_TIMEOUT,
+                SystemTime::now(),
+            )
+        })
+        .await?;
         for (source, cookie, bearer) in [
             (None, Some(admin_cookie.as_str()), None),
             (
@@ -1166,14 +1189,15 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         StatusCode::FORBIDDEN
     );
     let applied = SystemTime::now() - Duration::from_secs(1);
-    let mut versioned_pending = fg_config::confirm::begin(
-        directory.path(),
-        BTreeMap::from([("webservice".to_owned(), None)]),
-        Duration::from_secs(60),
-        applied - Duration::from_secs(1),
-    )?;
-    versioned_pending.applied = applied;
-    fg_config::confirm::write_state(directory.path(), &versioned_pending)?;
+    let mut versioned_pending = publish_pending_fixture(|| {
+        fg_config::confirm::begin(
+            directory.path(),
+            BTreeMap::from([("webservice".to_owned(), None)]),
+            Duration::from_secs(60),
+            applied,
+        )
+    })
+    .await?;
 
     let (status, body) = fetch_offer().await?;
     assert_eq!(status, StatusCode::OK);
@@ -1199,7 +1223,10 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
 
     // Changing state bytes without replacing the old numeric ID invalidates the proof.
     versioned_pending.deadline += Duration::from_secs(1);
-    fg_config::confirm::write_state(directory.path(), &versioned_pending)?;
+    publish_pending_fixture(|| {
+        fg_config::confirm::write_state(directory.path(), &versioned_pending)
+    })
+    .await?;
     let send_proof = |proof: String| {
         let request = (|| {
             let url = format!("ws://{address}/api/system/confirm/connect-versioned");
