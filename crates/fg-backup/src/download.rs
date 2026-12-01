@@ -131,7 +131,7 @@ impl LocalDownloads {
                 hash.update(&buffer[..len]);
                 remaining -= len as u64;
             }
-            if !archive_metadata_matches(&file, &before)? {
+            if !metadata_matches(&file, &before)? {
                 return Err(verification_changed());
             }
             if cancel.is_cancelled() {
@@ -241,7 +241,7 @@ impl LocalDownloads {
             let bucket = if ACCOUNT_FILES.contains(&entry.name.as_str()) {
                 &mut changes.preserved
             } else {
-                match compare_current(&self.config_dir, owner, &entry)? {
+                match compare_current(&self.config_dir, owner, &entry, cancel)? {
                     None => &mut changes.added,
                     Some(true) => &mut changes.unchanged,
                     Some(false) => &mut changes.replaced,
@@ -360,7 +360,7 @@ fn ensure_preflight_running(cancel: &CancellationToken) -> Result<(), ManagerErr
 
 fn read_preflight_snapshot(
     file: &mut File,
-    before: &ArchiveSnapshot,
+    before: &FileSnapshot,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, ManagerError> {
     ensure_preflight_running(cancel)?;
@@ -380,30 +380,38 @@ fn read_preflight_snapshot(
         })?;
     }
     ensure_preflight_running(cancel)?;
-    if !archive_metadata_matches(file, before)? {
+    if !metadata_matches(file, before)? {
         return Err(preflight_changed());
     }
     Ok(data)
 }
 
-fn archive_metadata_matches(file: &File, before: &ArchiveSnapshot) -> Result<bool, ManagerError> {
+fn metadata_matches(file: &File, before: &FileSnapshot) -> Result<bool, ManagerError> {
     let after = file.metadata().map_err(io_error)?;
     Ok(before.matches(&after, false))
 }
 
-struct ArchiveSnapshot {
+struct FileSnapshot {
     size: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
 }
 
-impl ArchiveSnapshot {
+impl FileSnapshot {
+    fn capture(metadata: &Metadata) -> Self {
+        Self {
+            size: metadata.len(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+
     fn matches(&self, after: &Metadata, allow_unlinked: bool) -> bool {
         self.size == after.len()
             && self.mtime == (after.mtime(), after.mtime_nsec())
             // A stream may finish reading a pinned archive pruned after it opened.
             && ((allow_unlinked && after.nlink() == 0)
-                || self.ctime == (after.ctime(), after.ctime_nsec()))
+                || (after.nlink() == 1 && self.ctime == (after.ctime(), after.ctime_nsec())))
     }
 }
 
@@ -411,6 +419,7 @@ fn compare_current(
     directory: &File,
     owner: u32,
     entry: &ArchiveEntry,
+    cancel: &CancellationToken,
 ) -> Result<Option<bool>, ManagerError> {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     let mut file = match openat(directory, entry.name.as_str(), flags, Mode::empty()) {
@@ -429,20 +438,45 @@ fn compare_current(
             "restore target is not a private configuration file".into(),
         ));
     }
-    if meta.len() != entry.data.len() as u64 {
-        return Ok(Some(false));
-    }
-    let mut buffer = [0u8; 8192];
-    for expected in entry.data.chunks(buffer.len()) {
-        let actual = &mut buffer[..expected.len()];
-        match file.read_exact(actual) {
-            Ok(()) if actual == expected => {}
-            Ok(()) => return Ok(Some(false)),
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(Some(false)),
-            Err(error) => return Err(io_error(error)),
+    compare_current_snapshot(
+        &mut file,
+        &FileSnapshot::capture(&meta),
+        &entry.data,
+        cancel,
+    )
+    .map(Some)
+}
+
+fn compare_current_snapshot(
+    file: &mut File,
+    before: &FileSnapshot,
+    data: &[u8],
+    cancel: &CancellationToken,
+) -> Result<bool, ManagerError> {
+    ensure_preflight_running(cancel)?;
+    let mut unchanged = before.size == data.len() as u64;
+    if unchanged {
+        let mut buffer = [0; 8192];
+        for expected in data.chunks(buffer.len()) {
+            ensure_preflight_running(cancel)?;
+            let actual = &mut buffer[..expected.len()];
+            unchanged = match file.read_exact(actual) {
+                Ok(()) => actual == expected,
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => false,
+                Err(error) => return Err(io_error(error)),
+            };
+            if !unchanged {
+                break;
+            }
         }
     }
-    Ok(Some(file.read(&mut buffer[..1]).map_err(io_error)? == 0))
+    ensure_preflight_running(cancel)?;
+    if !metadata_matches(file, before)? {
+        return Err(ManagerError::Conflict(
+            "configuration changed during backup preflight".into(),
+        ));
+    }
+    Ok(unchanged)
 }
 
 fn open_local_directory(config_dir: &File, owner: u32) -> Result<Option<File>, ManagerError> {
@@ -465,7 +499,7 @@ fn open_local_directory(config_dir: &File, owner: u32) -> Result<Option<File>, M
     Ok(Some(directory))
 }
 
-fn open_archive(config_dir: &File, name: &str) -> Result<(File, ArchiveSnapshot), ManagerError> {
+fn open_archive(config_dir: &File, name: &str) -> Result<(File, FileSnapshot), ManagerError> {
     let owner = config_dir.metadata().map_err(io_error)?.uid();
     let directory = open_local_directory(config_dir, owner)?
         .ok_or_else(|| ManagerError::NotFound("backup not found".into()))?;
@@ -486,14 +520,7 @@ fn open_archive(config_dir: &File, name: &str) -> Result<(File, ArchiveSnapshot)
             "backup exceeds download size limit".into(),
         ));
     }
-    Ok((
-        file,
-        ArchiveSnapshot {
-            size: meta.len(),
-            mtime: (meta.mtime(), meta.mtime_nsec()),
-            ctime: (meta.ctime(), meta.ctime_nsec()),
-        },
-    ))
+    Ok((file, FileSnapshot::capture(&meta)))
 }
 
 fn open_error(error: Errno) -> ManagerError {
@@ -535,13 +562,13 @@ struct ArchiveReader {
 enum ArchiveRead {
     Prefix {
         file: Take<tokio::fs::File>,
-        before: ArchiveSnapshot,
+        before: FileSnapshot,
     },
     LastByte(Pin<Box<dyn Future<Output = io::Result<u8>> + Send>>),
     Done,
 }
 
-async fn checked_last_byte(mut file: tokio::fs::File, before: ArchiveSnapshot) -> io::Result<u8> {
+async fn checked_last_byte(mut file: tokio::fs::File, before: FileSnapshot) -> io::Result<u8> {
     let mut byte = [0];
     file.read_exact(&mut byte).await?;
     let after = file.metadata().await?;
@@ -911,6 +938,44 @@ mod tests {
         assert!(matches!(
             downloads.preflight_archive(large, None, &cancel),
             Err(ManagerError::Restore(RestoreError::PayloadTooLarge { .. }))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_comparison_rejects_modified_or_replaced_targets_and_cancellation()
+    -> anyhow::Result<()> {
+        let config = tempfile::tempdir()?;
+        let path = config.path().join("fixture.json");
+        write_private(&path, br#"{"value":1}"#)?;
+        let mut file = File::open(&path)?;
+        let before = FileSnapshot::capture(&file.metadata()?);
+        let replacement = br#"{"value":2}"#;
+        let mut writer = OpenOptions::new().write(true).open(&path)?;
+        writer.write_all(replacement)?;
+        writer.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(900))?;
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            compare_current_snapshot(&mut file, &before, replacement, &cancel),
+            Err(ManagerError::Conflict(reason)) if reason == "configuration changed during backup preflight"
+        ));
+
+        let mut file = File::open(&path)?;
+        let before = FileSnapshot::capture(&file.metadata()?);
+        let staged = config.path().join("staged.json");
+        write_private(&staged, replacement)?;
+        fs::rename(&staged, &path)?;
+        assert!(matches!(
+            compare_current_snapshot(&mut file, &before, replacement, &cancel),
+            Err(ManagerError::Conflict(reason)) if reason == "configuration changed during backup preflight"
+        ));
+
+        let mut file = File::open(&path)?;
+        let before = FileSnapshot::capture(&file.metadata()?);
+        cancel.cancel();
+        assert!(matches!(
+            compare_current_snapshot(&mut file, &before, replacement, &cancel),
+            Err(ManagerError::Conflict(reason)) if reason == "backup preflight was canceled"
         ));
         Ok(())
     }
