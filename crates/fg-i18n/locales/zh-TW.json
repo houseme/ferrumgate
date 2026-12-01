@@ -10,5 +10,13 @@
   "DDNS 记录同步失败": "DDNS 記錄同步失敗",
   "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "DDNS 工作 {task}（{taskKey}）的記錄 {record} 同步失敗。{error}",
   "性能告警": "效能警示",
-  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "效能規則 {rule} 已觸發。條件為 {metric} {op} {threshold}，目前值為 {value}。"
+  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "效能規則 {rule} 已觸發。條件為 {metric} {op} {threshold}，目前值為 {value}。",
+  "性能告警已结束": "效能警示已結束",
+  "性能规则 {rule} 的告警已结束，指标为 {metric}。原因是{reason}。": "效能規則 {rule} 的警示已結束，指標為 {metric}。原因是{reason}。",
+  "性能告警已结束。原因是{reason}。": "效能警示已結束。原因是{reason}。",
+  "触发条件已解除": "觸發條件已解除",
+  "请求量不足": "請求數量不足",
+  "规则已修改": "規則已修改",
+  "规则已停用": "規則已停用",
+  "规则已删除": "規則已刪除"
 }

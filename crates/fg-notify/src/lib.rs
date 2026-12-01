@@ -786,12 +786,20 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             threshold: &'a str,
             value: &'a str,
         },
+        PerfRecovered {
+            rule_and_metric: Option<(&'a str, &'a str)>,
+            reason: String,
+        },
     }
 
     let info = event.kind.info();
     let fallback = if matches!(
         event.kind,
-        Kind::BackupDone | Kind::BackupFailed | Kind::DdnsFailed | Kind::PerfAlert
+        Kind::BackupDone
+            | Kind::BackupFailed
+            | Kind::DdnsFailed
+            | Kind::PerfAlert
+            | Kind::PerfRecovered
     ) && event.message_key == info.description_key
         && template == limits::DEFAULT_TEMPLATE
     {
@@ -844,6 +852,23 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                     _ => None,
                 }
             }
+            Kind::PerfRecovered if event.module == "perf" => {
+                let metric = arg("metric");
+                let expected_args =
+                    3 + usize::from(metric.is_some()) + usize::from(arg("object").is_some());
+                match ["rule", "ruleKey", "reason"].map(arg) {
+                    [Some(rule), Some(_), Some(reason)] if event.args.len() == expected_args => {
+                        perf_recovery_reason(lang, reason).map(|reason| {
+                            DefaultFallback::PerfRecovered {
+                                // Without metadata the producer uses the internal key as `rule`.
+                                rule_and_metric: metric.map(|metric| (rule, metric)),
+                                reason,
+                            }
+                        })
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     } else {
@@ -859,6 +884,7 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
             }) => fg_i18n::tr!(lang, "DDNS 记录同步失败"),
             Some(DefaultFallback::DdnsFailed { .. }) => fg_i18n::tr!(lang, "DDNS 同步失败"),
             Some(DefaultFallback::PerfAlert { .. }) => fg_i18n::tr!(lang, "性能告警"),
+            Some(DefaultFallback::PerfRecovered { .. }) => fg_i18n::tr!(lang, "性能告警已结束"),
             None => info.name.to_owned(),
         };
     }
@@ -920,6 +946,20 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
                 threshold = threshold,
                 value = value,
             ),
+            Some(DefaultFallback::PerfRecovered {
+                rule_and_metric: Some((rule, metric)),
+                reason,
+            }) => fg_i18n::tr!(
+                lang,
+                "性能规则 {rule} 的告警已结束，指标为 {metric}。原因是{reason}。",
+                rule = rule,
+                metric = metric,
+                reason = reason,
+            ),
+            Some(DefaultFallback::PerfRecovered {
+                rule_and_metric: None,
+                reason,
+            }) => fg_i18n::tr!(lang, "性能告警已结束。原因是{reason}。", reason = reason),
             None if event.args.is_empty() => info.name.to_owned(),
             None => event
                 .args
@@ -946,6 +986,17 @@ fn build_message(event: &Event, settings: &Settings, lang: &str, template: &str)
         server: settings.server_name.clone(),
         vars,
     }
+}
+
+fn perf_recovery_reason(lang: &str, reason: &str) -> Option<String> {
+    Some(match reason {
+        "conditionCleared" => fg_i18n::tr!(lang, "触发条件已解除"),
+        "insufficientRequests" => fg_i18n::tr!(lang, "请求量不足"),
+        "ruleEdited" => fg_i18n::tr!(lang, "规则已修改"),
+        "ruleDisabled" => fg_i18n::tr!(lang, "规则已停用"),
+        "ruleDeleted" => fg_i18n::tr!(lang, "规则已删除"),
+        _ => return None,
+    })
 }
 
 /// A queued message renders with the stored title/body as-is.
@@ -1526,6 +1577,86 @@ mod tests {
             legacy.body,
             "rule=Site traffic、ruleKey=internal-rule-key、value=91"
         );
+    }
+
+    #[test]
+    fn perf_recovery_localizes_each_production_reason_without_identifiers() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::PerfRecovered, "perf");
+        event.args = vec![
+            ("rule", "Site traffic".into()),
+            ("ruleKey", "private-rule-key".into()),
+            ("reason", String::new()),
+            ("metric", "siteQps".into()),
+            ("object", "private-object".into()),
+        ];
+        event.fields.push(("context", "private-field".into()));
+        for (reason, expected) in [
+            ("conditionCleared", "触发条件已解除"),
+            ("insufficientRequests", "请求量不足"),
+            ("ruleEdited", "规则已修改"),
+            ("ruleDisabled", "规则已停用"),
+            ("ruleDeleted", "规则已删除"),
+        ] {
+            event.args[2].1 = reason.into();
+            let source =
+                build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+            assert_eq!(source.title, "性能告警已结束");
+            assert_eq!(
+                source.body,
+                format!("性能规则 Site traffic 的告警已结束，指标为 siteQps。原因是{expected}。")
+            );
+        }
+
+        let english = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        if fg_i18n::BUILT.contains(&"en") {
+            assert_eq!(english.title, "Performance alert ended");
+            assert_eq!(
+                english.body,
+                "The alert for performance rule Site traffic monitoring siteQps ended because the rule was deleted."
+            );
+        }
+
+        event.args[0].1 = "private-rule-key".into();
+        event.args.remove(3);
+        let plain = build_message(&event, &settings, fg_i18n::SOURCE, limits::DEFAULT_TEMPLATE);
+        assert_eq!(plain.title, "性能告警已结束");
+        assert_eq!(plain.body, "性能告警已结束。原因是规则已删除。");
+    }
+
+    #[test]
+    fn perf_recovery_preserves_custom_and_unknown_event_templates() {
+        let settings = Settings::default();
+        let mut event = Event::new(Kind::PerfRecovered, "perf");
+        event.args = vec![
+            ("rule", "CPU limit".into()),
+            ("ruleKey", "private-rule-key".into()),
+            ("reason", "ruleDisabled".into()),
+            ("metric", "hostCpu".into()),
+        ];
+        let template = "Own message {ruleKey} {reason}";
+        let custom = build_message(&event, &settings, "en", template);
+        assert_eq!(custom.title, "perf.recovered");
+        assert_eq!(
+            channels::render_values(template, &custom.resolver()),
+            "Own message private-rule-key ruleDisabled"
+        );
+
+        event.message_key = "Recovery for {rule}";
+        let overridden = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(overridden.title, "perf.recovered");
+        assert_eq!(overridden.body, "Recovery for CPU limit");
+
+        event.message_key = Kind::PerfRecovered.info().description_key;
+        event.args[2].1 = "legacyReason".into();
+        let legacy = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(legacy.title, "perf.recovered");
+        assert!(legacy.body.contains("reason=legacyReason"));
+
+        event.args[2].1 = "ruleDisabled".into();
+        event.args.push(("reason", "ruleDeleted".into()));
+        let duplicate = build_message(&event, &settings, "en", limits::DEFAULT_TEMPLATE);
+        assert_eq!(duplicate.title, "perf.recovered");
     }
 
     #[test]

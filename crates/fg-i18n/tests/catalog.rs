@@ -44,6 +44,20 @@ fn event_templates_follow_the_compiled_tier_and_keep_named_parameters() {
                 ("value", "91"),
             ][..],
         ),
+        (
+            "性能告警已结束",
+            "性能规则 {rule} 的告警已结束，指标为 {metric}。原因是{reason}。",
+            &[
+                ("rule", "Site traffic"),
+                ("metric", "siteQps"),
+                ("reason", "Synthetic reason"),
+            ][..],
+        ),
+        (
+            "性能告警已结束",
+            "性能告警已结束。原因是{reason}。",
+            &[("reason", "Synthetic reason")][..],
+        ),
     ] {
         let expected = fg_i18n::format::placeholders(body);
         let arguments = args

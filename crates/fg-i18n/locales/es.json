@@ -10,5 +10,13 @@
   "DDNS 记录同步失败": "Falló la sincronización del registro DDNS",
   "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "La tarea DDNS {task} ({taskKey}) no pudo sincronizar el registro {record}. {error}",
   "性能告警": "Alerta de rendimiento",
-  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "Se activó la regla de rendimiento {rule}. Condición: {metric} {op} {threshold}. Valor actual: {value}."
+  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "Se activó la regla de rendimiento {rule}. Condición: {metric} {op} {threshold}. Valor actual: {value}.",
+  "性能告警已结束": "Alerta de rendimiento finalizada",
+  "性能规则 {rule} 的告警已结束，指标为 {metric}。原因是{reason}。": "La alerta de la regla de rendimiento {rule} para la métrica {metric} finalizó porque {reason}.",
+  "性能告警已结束。原因是{reason}。": "La alerta de rendimiento finalizó porque {reason}.",
+  "触发条件已解除": "ya no se cumplía la condición de activación",
+  "请求量不足": "no hubo suficientes solicitudes",
+  "规则已修改": "se modificó la regla",
+  "规则已停用": "se desactivó la regla",
+  "规则已删除": "se eliminó la regla"
 }

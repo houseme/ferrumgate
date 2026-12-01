@@ -10,5 +10,13 @@
   "DDNS 记录同步失败": "DDNS 레코드 동기화 실패",
   "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "DDNS 작업 {task} ({taskKey})에서 레코드 {record} 동기화에 실패했습니다. {error}",
   "性能告警": "성능 경고",
-  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "성능 규칙이 발동했습니다({rule}). 조건: {metric} {op} {threshold}. 현재 값: {value}."
+  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "성능 규칙이 발동했습니다({rule}). 조건: {metric} {op} {threshold}. 현재 값: {value}.",
+  "性能告警已结束": "성능 경고 종료",
+  "性能规则 {rule} 的告警已结束，指标为 {metric}。原因是{reason}。": "성능 규칙 {rule}의 경고가 종료되었습니다. 감시한 지표는 {metric}입니다. 종료 사유는 {reason}입니다.",
+  "性能告警已结束。原因是{reason}。": "성능 경고가 종료되었습니다. 종료 사유는 {reason}입니다.",
+  "触发条件已解除": "발동 조건 해소",
+  "请求量不足": "요청량 부족",
+  "规则已修改": "규칙 변경",
+  "规则已停用": "규칙 비활성화",
+  "规则已删除": "규칙 삭제"
 }
