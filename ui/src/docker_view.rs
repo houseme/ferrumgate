@@ -117,6 +117,14 @@ enum Load<T> {
     Failed(&'static str),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InventoryRead {
+    Idle,
+    Pending,
+    Ready,
+    Failed(&'static str),
+}
+
 struct Selection {
     name: String,
     path: String,
@@ -178,21 +186,59 @@ fn load_containers(state: RwSignal<Load<Vec<Container>>>, busy: RwSignal<bool>) 
 }
 
 fn load_inventory<T: DeserializeOwned + Send + Sync + 'static>(
-    state: RwSignal<Option<Load<T>>>,
+    snapshot: RwSignal<Option<T>>,
+    read: RwSignal<InventoryRead>,
     path: &'static str,
     not_found: &'static str,
 ) {
-    if state.with_untracked(|result| matches!(result, Some(Load::Pending))) {
+    if read.get_untracked() == InventoryRead::Pending {
         return;
     }
-    state.set(Some(Load::Pending));
+    read.set(InventoryRead::Pending);
     spawn_local(async move {
-        let result = match api::get(path).await {
-            Ok(value) => Load::Ready(value),
-            Err(error) => Load::Failed(notice(error, not_found)),
-        };
-        let _ = state.try_set(Some(result));
+        let result = api::get(path).await;
+        finish_inventory_read(snapshot, read, result, not_found);
     });
+}
+
+fn finish_inventory_read<T: Send + Sync + 'static>(
+    snapshot: RwSignal<Option<T>>,
+    read: RwSignal<InventoryRead>,
+    result: Result<T, Error>,
+    not_found: &'static str,
+) {
+    batch(|| {
+        let state = match result {
+            Ok(value) => {
+                let _ = snapshot.try_set(Some(value));
+                InventoryRead::Ready
+            }
+            Err(error) => {
+                if matches!(error, Error::Http(401 | 403 | 404)) {
+                    let _ = snapshot.try_set(None);
+                }
+                InventoryRead::Failed(notice(error, not_found))
+            }
+        };
+        let _ = read.try_set(state);
+    });
+}
+
+fn inventory_status(
+    read: InventoryRead,
+    has_snapshot: bool,
+    loading: &'static str,
+) -> impl IntoView {
+    let message = match read {
+        InventoryRead::Pending => Some(loading),
+        InventoryRead::Failed(reason) => Some(reason),
+        InventoryRead::Idle | InventoryRead::Ready => None,
+    };
+    message.map(|message| {
+        view! {
+            <p class="list-empty">{message}{has_snapshot.then_some(" 当前显示上次成功读取的结果。")}</p>
+        }
+    })
 }
 
 fn remember_inventory_page(filtered: Option<&[usize]>, requested_page: RwSignal<usize>) {
@@ -358,43 +404,43 @@ pub fn DockerView() -> impl IntoView {
 
 #[component]
 fn ImageInventory() -> impl IntoView {
-    let images = RwSignal::new(None::<Load<Vec<Image>>>);
-    let disk_usage = RwSignal::new(None::<Load<ImageDiskUsage>>);
+    let images = RwSignal::new(None::<Vec<Image>>);
+    let read = RwSignal::new(InventoryRead::Idle);
+    let disk_usage = RwSignal::new(None::<ImageDiskUsage>);
+    let disk_read = RwSignal::new(InventoryRead::Idle);
     let history = RwSignal::new(None::<ImageHistory>);
     let history_busy = RwSignal::new(false);
     let history_page = RwSignal::new(1_usize);
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
-        images.with(|result| match result {
-            Some(Load::Ready(rows)) => Some(query.with(|query| matching_images(rows, query))),
-            _ => None,
+        images.with(|rows| {
+            rows.as_ref()
+                .map(|rows| query.with(|query| matching_images(rows, query)))
         })
     });
     Effect::new(move |_| {
         matching.with(|filtered| remember_inventory_page(filtered.as_deref(), requested_page));
     });
-    let busy = move || images.with(|result| matches!(result, Some(Load::Pending)));
-
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="docker-images-heading">
             <h2 id="docker-images-heading">"镜像"</h2>
             <div class="list-toolbar">
-                <button type="button" class="quiet" disabled=busy
+                <button type="button" class="quiet" disabled=move || read.get() == InventoryRead::Pending
                     on:click=move |_| {
                         history.set(None);
-                        load_inventory(images, IMAGES_PATH, "此实例未提供镜像清单接口。");
+                        load_inventory(images, read, IMAGES_PATH, "此实例未提供镜像清单接口。");
                     }>
-                    {move || if images.with(Option::is_none) { "读取镜像" } else { "刷新镜像" }}
+                    {move || if read.get() == InventoryRead::Idle { "读取镜像" } else { "刷新镜像" }}
                 </button>
                 <button type="button" class="quiet"
-                    disabled=move || disk_usage.with(|result| matches!(result, Some(Load::Pending)))
+                    disabled=move || disk_read.get() == InventoryRead::Pending
                     on:click=move |_| load_inventory(
-                        disk_usage, IMAGE_DISK_USAGE_PATH, "此实例未提供镜像磁盘占用接口。",
+                        disk_usage, disk_read, IMAGE_DISK_USAGE_PATH, "此实例未提供镜像磁盘占用接口。",
                     )>
-                    {move || if disk_usage.with(Option::is_none) { "读取磁盘占用" } else { "刷新磁盘占用" }}
+                    {move || if disk_read.get() == InventoryRead::Idle { "读取磁盘占用" } else { "刷新磁盘占用" }}
                 </button>
-                <Show when=move || images.with(Option::is_some)>
+                <Show when=move || read.get() != InventoryRead::Idle>
                     <label for="docker-image-filter">"筛选镜像"</label>
                     <input id="docker-image-filter" type="search" maxlength="128"
                         prop:value=move || query.get()
@@ -406,24 +452,20 @@ fn ImageInventory() -> impl IntoView {
                 </Show>
             </div>
             <div role="status">
-                {move || disk_usage.with(|result| match result {
-                    None => ().into_any(),
-                    Some(Load::Pending) => view! { <p>"正在读取镜像磁盘占用…"</p> }.into_any(),
-                    Some(Load::Failed(reason)) => view! { <p>{*reason}</p> }.into_any(),
-                    Some(Load::Ready(usage)) => view! {
+                {move || inventory_status(disk_read.get(), disk_usage.with(Option::is_some), "正在读取镜像磁盘占用…")}
+                {move || disk_usage.with(|usage| usage.as_ref().map(|usage| view! {
                         <p>{format!("镜像磁盘占用 {}，共 {} 个镜像。", bytes_label(usage.total_bytes), usage.image_count)}</p>
-                    }.into_any(),
-                })}
+                }))}
             </div>
-            {move || matching.with(|filtered| images.with(|result| match result {
-                None => ().into_any(),
-                Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取镜像…"</p> }.into_any(),
-                Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
-                Some(Load::Ready(rows)) => image_table(
+            <div role="status">
+                {move || inventory_status(read.get(), images.with(Option::is_some), "正在读取镜像…")}
+            </div>
+            {move || matching.with(|filtered| images.with(|rows| rows.as_ref().map(|rows|
+                image_table(
                     rows, filtered.as_deref().unwrap_or_default(), requested_page,
-                    history, history_busy, history_page,
+                    read, history, history_busy, history_page,
                 ),
-            }))}
+            )))}
         </section>
     }
 }
@@ -453,6 +495,7 @@ fn image_table(
     rows: &[Image],
     filtered: &[usize],
     requested: RwSignal<usize>,
+    read: RwSignal<InventoryRead>,
     history: RwSignal<Option<ImageHistory>>,
     history_busy: RwSignal<bool>,
     history_page: RwSignal<usize>,
@@ -506,11 +549,13 @@ fn image_table(
                         <button type="button" class="quiet"
                             aria-label=move || format!("{} · {label_id}", action())
                             aria-expanded=move || expanded().to_string()
-                            disabled=move || !valid_id || (history_busy.get() && !expanded())
+                            disabled=move || !valid_id || read.get() == InventoryRead::Pending
+                                || (history_busy.get() && !expanded())
                             on:click=move |_| batch(|| {
                                 if expanded() {
                                     history.set(None);
-                                } else if !history_busy.get_untracked() && let Some(path) = &history_path {
+                                } else if read.get_untracked() != InventoryRead::Pending
+                                    && !history_busy.get_untracked() && let Some(path) = &history_path {
                                     history_page.set(1);
                                     load_image_history(history, history_busy, index, path.clone());
                                 }
@@ -585,13 +630,14 @@ fn image_history_view(
 
 #[component]
 fn VolumeInventory() -> impl IntoView {
-    let volumes = RwSignal::new(None::<Load<Vec<Volume>>>);
+    let volumes = RwSignal::new(None::<Vec<Volume>>);
+    let read = RwSignal::new(InventoryRead::Idle);
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
-        volumes.with(|result| match result {
-            Some(Load::Ready(rows)) => Some(query.with(|query| matching_volumes(rows, query))),
-            _ => None,
+        volumes.with(|rows| {
+            rows.as_ref()
+                .map(|rows| query.with(|query| matching_volumes(rows, query)))
         })
     });
     Effect::new(move |_| {
@@ -603,11 +649,11 @@ fn VolumeInventory() -> impl IntoView {
             <h2 id="docker-volumes-heading">"卷"</h2>
             <div class="list-toolbar">
                 <button type="button" class="quiet"
-                    disabled=move || volumes.with(|result| matches!(result, Some(Load::Pending)))
-                    on:click=move |_| load_inventory(volumes, VOLUMES_PATH, "此实例未提供卷清单接口。")>
-                    {move || if volumes.with(Option::is_none) { "读取卷" } else { "刷新卷" }}
+                    disabled=move || read.get() == InventoryRead::Pending
+                    on:click=move |_| load_inventory(volumes, read, VOLUMES_PATH, "此实例未提供卷清单接口。")>
+                    {move || if read.get() == InventoryRead::Idle { "读取卷" } else { "刷新卷" }}
                 </button>
-                <Show when=move || volumes.with(Option::is_some)>
+                <Show when=move || read.get() != InventoryRead::Idle>
                     <label for="docker-volume-filter">"筛选卷"</label>
                     <input id="docker-volume-filter" type="search" maxlength="128"
                         prop:value=move || query.get()
@@ -617,12 +663,12 @@ fn VolumeInventory() -> impl IntoView {
                         })/>
                 </Show>
             </div>
-            {move || matching.with(|filtered| volumes.with(|result| match result {
-                None => ().into_any(),
-                Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取卷…"</p> }.into_any(),
-                Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
-                Some(Load::Ready(rows)) => volume_table(rows, filtered.as_deref().unwrap_or_default(), requested_page),
-            }))}
+            <div role="status">
+                {move || inventory_status(read.get(), volumes.with(Option::is_some), "正在读取卷…")}
+            </div>
+            {move || matching.with(|filtered| volumes.with(|rows| rows.as_ref().map(|rows|
+                volume_table(rows, filtered.as_deref().unwrap_or_default(), requested_page),
+            )))}
         </section>
     }
 }
@@ -676,13 +722,14 @@ fn volume_table(rows: &[Volume], filtered: &[usize], requested: RwSignal<usize>)
 
 #[component]
 fn NetworkInventory() -> impl IntoView {
-    let networks = RwSignal::new(None::<Load<Vec<Network>>>);
+    let networks = RwSignal::new(None::<Vec<Network>>);
+    let read = RwSignal::new(InventoryRead::Idle);
     let query = RwSignal::new(String::new());
     let requested_page = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
-        networks.with(|result| match result {
-            Some(Load::Ready(rows)) => Some(query.with(|query| matching_networks(rows, query))),
-            _ => None,
+        networks.with(|rows| {
+            rows.as_ref()
+                .map(|rows| query.with(|query| matching_networks(rows, query)))
         })
     });
     Effect::new(move |_| {
@@ -694,11 +741,11 @@ fn NetworkInventory() -> impl IntoView {
             <h2 id="docker-networks-heading">"网络"</h2>
             <div class="list-toolbar">
                 <button type="button" class="quiet"
-                    disabled=move || networks.with(|result| matches!(result, Some(Load::Pending)))
-                    on:click=move |_| load_inventory(networks, NETWORKS_PATH, "此实例未提供网络清单接口。")>
-                    {move || if networks.with(Option::is_none) { "读取网络" } else { "刷新网络" }}
+                    disabled=move || read.get() == InventoryRead::Pending
+                    on:click=move |_| load_inventory(networks, read, NETWORKS_PATH, "此实例未提供网络清单接口。")>
+                    {move || if read.get() == InventoryRead::Idle { "读取网络" } else { "刷新网络" }}
                 </button>
-                <Show when=move || networks.with(Option::is_some)>
+                <Show when=move || read.get() != InventoryRead::Idle>
                     <label for="docker-network-filter">"筛选网络"</label>
                     <input id="docker-network-filter" type="search" maxlength="128"
                         prop:value=move || query.get()
@@ -708,12 +755,12 @@ fn NetworkInventory() -> impl IntoView {
                         })/>
                 </Show>
             </div>
-            {move || matching.with(|filtered| networks.with(|result| match result {
-                None => ().into_any(),
-                Some(Load::Pending) => view! { <p class="list-empty" role="status">"正在读取网络…"</p> }.into_any(),
-                Some(Load::Failed(reason)) => view! { <p class="list-empty" role="status">{*reason}</p> }.into_any(),
-                Some(Load::Ready(rows)) => network_table(rows, filtered.as_deref().unwrap_or_default(), requested_page),
-            }))}
+            <div role="status">
+                {move || inventory_status(read.get(), networks.with(Option::is_some), "正在读取网络…")}
+            </div>
+            {move || matching.with(|filtered| networks.with(|rows| rows.as_ref().map(|rows|
+                network_table(rows, filtered.as_deref().unwrap_or_default(), requested_page),
+            )))}
         </section>
     }
 }
@@ -912,6 +959,38 @@ mod tests {
             assert_eq!(requested_page.get_untracked(), 2);
             remember_inventory_page(Some(&[]), requested_page);
             assert_eq!(requested_page.get_untracked(), 1);
+        });
+    }
+
+    #[test]
+    fn inventory_preserves_snapshots_on_failure_and_clears_on_access_or_endpoint_loss() {
+        Owner::new().with(|| {
+            let snapshot = RwSignal::new(None::<Vec<u8>>);
+            let read = RwSignal::new(InventoryRead::Pending);
+            let not_found = "fixture not found";
+            finish_inventory_read(snapshot, read, Err(Error::Http(502)), not_found);
+            assert_eq!(snapshot.get_untracked(), None);
+
+            finish_inventory_read(snapshot, read, Ok(vec![1, 2]), not_found);
+            for error in [
+                Error::Http(502),
+                Error::Http(503),
+                Error::Http(504),
+                Error::Connection,
+            ] {
+                finish_inventory_read(snapshot, read, Err(error), not_found);
+                assert_eq!(snapshot.get_untracked(), Some(vec![1, 2]));
+                assert!(matches!(read.get_untracked(), InventoryRead::Failed(_)));
+            }
+
+            for status in [401, 403, 404] {
+                finish_inventory_read(snapshot, read, Ok(vec![3]), not_found);
+                finish_inventory_read(snapshot, read, Err(Error::Http(status)), not_found);
+                assert_eq!(snapshot.get_untracked(), None);
+            }
+            finish_inventory_read(snapshot, read, Ok(Vec::new()), not_found);
+            assert_eq!(snapshot.get_untracked(), Some(Vec::new()));
+            assert!(matches!(read.get_untracked(), InventoryRead::Ready));
         });
     }
 
