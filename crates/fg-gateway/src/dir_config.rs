@@ -119,6 +119,26 @@ async fn load_inner(
             "invalid directory ACME prerequisites; directory issuance is unavailable"
         ),
     }
+    let static_roots = listeners
+        .iter()
+        .filter(|_| webservice.settings.enable)
+        .flat_map(|listener| &listener.sites)
+        .filter(|site| site.enable && site.site_type == "static")
+        .map(|site| Path::new(&site.root))
+        .collect::<Vec<_>>();
+    match crate::certs::deploy::preflight_local(&ssl_config, dir, &static_roots).await {
+        Ok(true) if checking => {
+            eprintln!("Warning: directory local certificate deployment is unavailable");
+        }
+        Ok(true) => tracing::warn!("directory local certificate deployment is unavailable"),
+        Ok(false) => (),
+        Err(error) if checking => return Err(error),
+        Err(error) => tracing::warn!(
+            error = %error,
+            reason = %error.root_cause(),
+            "invalid directory local certificate deployment target"
+        ),
+    }
     let ssl_state = crate::certs::load_config(dir, ssl_config).await;
     let upstream_ca = (!management.upstream_ca_file.is_empty())
         .then(|| std::path::PathBuf::from(&management.upstream_ca_file));
