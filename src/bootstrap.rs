@@ -807,6 +807,57 @@ fn mount_api_docs_modules(
     } else {
         router
     };
+    #[cfg(feature = "mod-protoroute")]
+    let router = if modules
+        .iter()
+        .any(|id| id == fg_protoroute::routes::CONFIG_NAME)
+    {
+        store.save(
+            fg_protoroute::routes::CONFIG_NAME,
+            &fg_protoroute::model::FileConfig::default(),
+        )?;
+        let module = protoroute::prepare(store.clone(), settings, false)?
+            .context("prepare protocol routing documentation fixture")?;
+        protoroute::mount(router, &module)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-stun")]
+    let router = if modules.iter().any(|id| id == fg_stun::CONFIG_NAME) {
+        store.save(fg_stun::CONFIG_NAME, &fg_stun::FileConfig::default())?;
+        let module = stun::prepare(store.clone(), settings, EventBus::default(), false)?
+            .context("prepare STUN documentation fixture")?;
+        stun::mount(router, &module)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-guard")]
+    let router = if modules.iter().any(|id| id == fg_guard::model::FILE_NAME) {
+        store.save(
+            fg_guard::model::FILE_NAME,
+            &fg_guard::model::FileConfig {
+                settings: fg_guard::model::Settings {
+                    enable: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        let module = guard::prepare(store, settings, EventBus::default(), false)?
+            .context("prepare guard documentation fixture")?;
+        guard::mount(router, &module)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-knock")]
+    let router = if modules.iter().any(|id| id == fg_knock::CONFIG_NAME) {
+        store.save(fg_knock::CONFIG_NAME, &fg_knock::FileConfig::default())?;
+        let inventory = knock::prepare(store, settings, false)?
+            .context("prepare port authorization documentation fixture")?;
+        knock::mount(router, &inventory)
+    } else {
+        router
+    };
     Ok(router)
 }
 
