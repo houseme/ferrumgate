@@ -50,6 +50,7 @@ struct Entry {
     at: String,
     event: String,
     outcome: Outcome,
+    attempts: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -343,6 +344,20 @@ fn rules_table(rules: &[Rule], page: RwSignal<usize>) -> impl IntoView + use<> {
     }
 }
 
+fn history_counts(records: &[Entry]) -> [usize; 4] {
+    let mut counts = [0; 4];
+    for entry in records {
+        let index = match entry.outcome {
+            Outcome::Sent => 0,
+            Outcome::Pending => 1,
+            Outcome::Dropped => 2,
+            Outcome::Unknown => 3,
+        };
+        counts[index] += 1;
+    }
+    counts
+}
+
 fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + use<> {
     if records.is_empty() {
         return view! {
@@ -354,6 +369,7 @@ fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + us
     let current = selected.number;
     let pages = selected.count;
     let pagination = format!("第 {current} / {pages} 页，共 {} 条", records.len());
+    let [sent, pending, dropped, unknown] = history_counts(records);
     let rows = selected
         .rows
         .iter()
@@ -365,22 +381,32 @@ fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + us
             } else {
                 "未知事件".to_owned()
             };
+            let attempts = entry
+                .attempts
+                .map_or_else(|| "—".to_owned(), |attempts| attempts.to_string());
             view! {
                 <tr>
                     <td><time datetime=datetime>{time}</time></td>
                     <th scope="row">{event}</th>
                     <td>{entry.outcome.label()}</td>
+                    <td>{attempts}</td>
                 </tr>
             }
         })
         .collect_view();
     view! {
+        <dl class="metrics" aria-label="本次查询的历史结果">
+            <div><dt>"已发送"</dt><dd>{sent}</dd></div>
+            <div><dt>"待补推"</dt><dd>{pending}</dd></div>
+            <div><dt>"已丢弃"</dt><dd>{dropped}</dd></div>
+            {(unknown > 0).then(|| view! { <div><dt>"未知结果"</dt><dd>{unknown}</dd></div> })}
+        </dl>
         <div class="table-scroll">
             <table aria-label="通知历史">
                 <thead><tr>
                     <th scope="col">"时间"</th>
                     <th scope="col">"事件"</th>
-                    <th scope="col">"结果"</th>
+                    <th scope="col">"结果"</th><th scope="col">"尝试次数"</th>
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -399,6 +425,30 @@ fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_counts_outcomes_and_preserves_absent_and_zero_attempts() {
+        let records: Vec<Entry> = serde_json::from_str(
+            r#"[
+                {"at":"2026-12-01T12:00:01Z","event":"auth.failed","outcome":"pending","attempts":0},
+                {"at":"2026-12-01T12:00:02Z","event":"auth.failed","outcome":"sent","attempts":1},
+                {"at":"2026-12-01T12:00:03Z","event":"auth.failed","outcome":"dropped","attempts":4,
+                    "error":"fixture-private","channel":"fixture-channel","body":"fixture-body"},
+                {"at":"2026-12-01T12:00:04Z","event":"auth.failed","outcome":"new","attempts":null},
+                {"at":"2026-12-01T12:00:05Z","event":"auth.failed","outcome":"sent"}
+            ]"#,
+        )
+        .unwrap();
+
+        assert_eq!(history_counts(&records), [2, 1, 1, 1]);
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| record.attempts)
+                .collect::<Vec<_>>(),
+            [Some(0), Some(1), Some(4), None, None],
+        );
+    }
 
     #[test]
     fn rules_only_keep_display_fields_and_count_references() {
