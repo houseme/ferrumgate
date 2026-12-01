@@ -13,6 +13,7 @@ mod filebrowser_view;
 mod forward_view;
 mod history_view;
 mod list;
+mod listen_preview_view;
 mod log_sources_view;
 mod mesh_view;
 mod mounts_view;

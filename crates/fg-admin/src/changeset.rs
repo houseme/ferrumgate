@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::Semaphore;
 
-use crate::{ApiError, ApiJson, ApiRouter, RouteModels, confirm::ConfirmState};
+use crate::{ApiError, ApiJson, ApiRouter, RouteModels, confirm::ConfirmState, http::run_blocking};
 
 /// How long apply waits before running the queued actions, so the response
 /// leaves first.
@@ -23,6 +23,8 @@ pub const APPLY_DELAY: Duration = Duration::from_millis(300);
 
 const CHANGESET_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "batch change in progress");
+const PATH_CHECK_BUSY: ApiError =
+    ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
 
 pub struct ChangesetState {
     pub hold: Arc<ApplyHold>,
@@ -101,6 +103,7 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
     let discard = state.clone();
     let path_view = state.clone();
     let path_check = state;
+    let path_checks = Arc::new(Semaphore::new(1));
     let operations = Arc::new(Semaphore::new(1));
     let begin_gate = operations.clone();
     let apply_gate = operations.clone();
@@ -219,8 +222,11 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             "Check a candidate change against the access path",
             RouteModels::default().response::<Vec<RiskView>>(),
             move |ApiJson(request): ApiJson<AccessCheckRequest>| async move {
-                let state = path_check.clone();
-                let risks = check_change(&state, &request)?;
+                let method = change_method(&request.method)?;
+                let risks = run_blocking(&path_checks, PATH_CHECK_BUSY, move || {
+                    check_change(&path_check, request, method)
+                })
+                .await?;
                 Ok::<_, ApiError>(Json(risks.iter().map(RiskView::from).collect::<Vec<_>>()))
             },
         )
@@ -258,14 +264,15 @@ pub struct AccessCheckRequest {
 }
 
 fn check_change(
-    state: &Arc<ChangesetState>,
-    request: &AccessCheckRequest,
-) -> Result<Vec<PathRisk>, ApiError> {
+    state: &ChangesetState,
+    request: AccessCheckRequest,
+    method: &'static str,
+) -> Vec<PathRisk> {
     let saved = saved_config(&state.settings, &state.admin_listen);
     let change = Change {
-        method: static_method(&request.method),
-        path: request.path.clone(),
-        body: request.body.clone(),
+        method,
+        path: request.path,
+        body: request.body,
     };
     // The check runs against the caller's own connection; without a hop
     // registration the path is the direct-local endpoint.
@@ -276,23 +283,26 @@ fn check_change(
         .last()
         .is_some_and(|hop: &Hop| hop.addr.is_loopback());
     let client_is_https = path.hops.last().is_some_and(|hop| hop.https);
-    Ok(access_path::risks(
+    access_path::risks(
         &path,
         &change,
         &saved,
         client_is_lan,
         client_is_https,
         &bind_probe,
-    ))
+    )
 }
 
-fn static_method(name: &str) -> &'static str {
+fn change_method(name: &str) -> Result<&'static str, ApiError> {
     match name {
-        "POST" => "POST",
-        "PUT" => "PUT",
-        "DELETE" => "DELETE",
-        "PATCH" => "PATCH",
-        _ => "GET",
+        "POST" => Ok("POST"),
+        "PUT" => Ok("PUT"),
+        "DELETE" => Ok("DELETE"),
+        "PATCH" => Ok("PATCH"),
+        _ => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "candidate method must be POST, PUT, PATCH or DELETE",
+        )),
     }
 }
 

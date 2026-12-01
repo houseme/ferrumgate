@@ -5,6 +5,7 @@ use crate::api::{self, Error};
 use crate::changeset_view::ChangesetView;
 use crate::confirm_view::ConfirmView;
 use crate::diagnostics_view::DiagnosticsView;
+use crate::listen_preview_view::ListenPreviewView;
 use crate::log_sources_view::LogSourcesView;
 use crate::onboarding_view::OnboardingView;
 use crate::readonly_accounts_view::ReadonlyAccountsView;
@@ -161,6 +162,7 @@ pub fn SystemView(administrator: bool, on_enrolled: Callback<()>) -> impl IntoVi
             <h1>"系统"</h1>
             {administrator.then(|| view! { <ConfirmView/> })}
             {administrator.then(|| view! { <ChangesetView/> })}
+            {administrator.then(|| view! { <ListenPreviewView/> })}
             {administrator.then(|| view! { <DiagnosticsView/> })}
             {administrator.then(|| view! { <SelfCheckView/> })}
             {administrator.then(|| view! { <StorageView/> })}
