@@ -686,16 +686,20 @@ mod tests {
         let brake = Arc::new(Mutex::new(()));
         let held = brake.lock().unwrap();
         let blocked = brake.clone();
+        let (entered, started) = mpsc::sync_channel(1);
         audit.set_hook(Box::new(move |_| {
+            let _ = entered.try_send(());
             let _hold = blocked.lock().unwrap();
         }));
-        for seq in 0..(QUEUE_CAPACITY + 8) {
+        audit.record(entry("admin", "/api/ddns/rules"));
+        started.recv_timeout(Duration::from_secs(5))?;
+        for seq in 1..(QUEUE_CAPACITY + 8) {
             audit.record(Entry {
                 detail: seq.to_string(),
                 ..entry("admin", "/api/ddns/rules")
             });
         }
-        assert!(audit.dropped() >= 1);
+        assert_eq!(audit.dropped(), 7);
         drop(held);
         audit.flush();
         let page = audit.search(&query())?;
