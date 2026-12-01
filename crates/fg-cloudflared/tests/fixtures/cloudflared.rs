@@ -43,7 +43,10 @@ fn record(path: &str, args: &[String], token: &str) {
     body.push_str("],\"tunnelToken\":\"");
     body.push_str(&json_escape(token));
     body.push_str("\"}");
-    let _ = std::fs::write(path, body);
+    // Readers use the final file's existence as the readiness signal.
+    let staged = format!("{path}.{}.tmp", process::id());
+    std::fs::write(&staged, body).expect("write complete fixture record");
+    std::fs::rename(staged, path).expect("publish complete fixture record");
 }
 
 fn idle() {
