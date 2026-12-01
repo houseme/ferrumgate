@@ -21,56 +21,85 @@ struct Pairing {
 }
 
 #[derive(Serialize)]
-struct EnableRequest<'a> {
+struct TotpCredentials<'a> {
     password: &'a str,
     code: &'a str,
 }
 
 #[derive(Deserialize)]
-struct Enabled {
+#[serde(deny_unknown_fields)]
+struct Changed {
     ok: bool,
 }
 
-enum Enrollment {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Enable,
+    Disable,
+}
+
+impl Operation {
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Enable => "api/account/totp/enable",
+            Self::Disable => "api/account/totp/disable",
+        }
+    }
+
+    fn success(self) -> &'static str {
+        match self {
+            Self::Enable => "两步验证已启用。现有会话已失效，请重新登录。",
+            Self::Disable => "两步验证已停用。现有会话已失效，请重新登录。",
+        }
+    }
+}
+
+enum Flow {
     Idle,
     Preparing,
     Pairing(String),
-    Enabling,
-    Complete,
+    ConfirmDisable,
+    Submitting(Operation),
+    Complete(Operation),
 }
 
-impl Enrollment {
+impl Flow {
     fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
     }
 
     fn is_busy(&self) -> bool {
-        matches!(self, Self::Preparing | Self::Enabling)
+        matches!(self, Self::Preparing | Self::Submitting(_))
     }
 }
 
 #[component]
-pub fn TwoFactorView(on_enrolled: Callback<()>) -> impl IntoView {
+pub fn TwoFactorView(on_factor_changed: Callback<bool>) -> impl IntoView {
     let status = Action::new_local(|_: &()| api::get::<TotpStatus>("api/account/totp"));
-    let enrollment = RwSignal::new(Enrollment::Idle);
+    let flow = RwSignal::new(Flow::Idle);
     let notice = RwSignal::new(None);
     let clear_status = Callback::new(move |()| status.clear());
-    let begin_setup = move |_| {
-        if enrollment.try_with_untracked(Enrollment::is_idle) != Some(true)
-            || status.pending().get_untracked()
-            || !status
-                .value()
-                .with_untracked(|value| matches!(value, Some(Ok(TotpStatus { enabled: false }))))
+    let verified_state = move || {
+        if flow.try_with_untracked(Flow::is_idle) != Some(true) || status.pending().get_untracked()
         {
+            return None;
+        }
+        status.value().with_untracked(|value| match value {
+            Some(Ok(status)) => Some(status.enabled),
+            _ => None,
+        })
+    };
+    let begin_setup = move |_| {
+        if verified_state() != Some(false) {
             return;
         }
         notice.set(None);
-        enrollment.set(Enrollment::Preparing);
+        flow.set(Flow::Preparing);
         spawn_local(async move {
             let result = api::post_without_body::<Pairing>("api/account/totp/setup").await;
             let failure = match result {
                 Ok(pairing) if valid_setup_secret(&pairing.secret) => {
-                    let _ = enrollment.try_set(Enrollment::Pairing(pairing.secret));
+                    let _ = flow.try_set(Flow::Pairing(pairing.secret));
                     return;
                 }
                 Ok(_) => "管理服务未返回可用的配对密钥。",
@@ -80,21 +109,27 @@ pub fn TwoFactorView(on_enrolled: Callback<()>) -> impl IntoView {
                 }
                 Err(error) => read_notice(&error),
             };
-            let _ = enrollment.try_set(Enrollment::Idle);
+            let _ = flow.try_set(Flow::Idle);
             let _ = notice.try_set(Some(failure));
         });
+    };
+    let begin_disable = move |_| {
+        if verified_state() == Some(true) {
+            notice.set(None);
+            flow.set(Flow::ConfirmDisable);
+        }
     };
 
     view! {
         <section id="two-factor-panel" class="module-panel configuration-panel"
             aria-labelledby="two-factor-heading"
-            aria-busy=move || (status.pending().get() || enrollment.with(Enrollment::is_busy)).to_string()>
+            aria-busy=move || (status.pending().get() || flow.with(Flow::is_busy)).to_string()>
             <div class="overview-heading">
                 <h2 id="two-factor-heading">"两步验证（TOTP）"</h2>
                 <button type="button" class="quiet"
-                    disabled=move || status.pending().get() || !enrollment.with(Enrollment::is_idle)
+                    disabled=move || status.pending().get() || !flow.with(Flow::is_idle)
                     on:click=move |_| {
-                        if enrollment.try_with_untracked(Enrollment::is_idle) == Some(true)
+                        if flow.try_with_untracked(Flow::is_idle) == Some(true)
                             && !status.pending().get_untracked()
                         {
                             notice.set(None);
@@ -113,8 +148,8 @@ pub fn TwoFactorView(on_enrolled: Callback<()>) -> impl IntoView {
                         <p class="list-empty" role="status">"正在读取两步验证状态…"</p>
                     }.into_any();
                 }
-                enrollment.with(|current| match current {
-                    Enrollment::Idle => status.value().with(|value| match value.as_ref() {
+                flow.with(|current| match current {
+                    Flow::Idle => status.value().with(|value| match value.as_ref() {
                         None => ().into_any(),
                         Some(Ok(status)) => {
                             let enabled = status.enabled;
@@ -124,24 +159,60 @@ pub fn TwoFactorView(on_enrolled: Callback<()>) -> impl IntoView {
                                         {if enabled { "已启用" } else { "未启用" }}
                                     </span>
                                 </p>
-                                {(!enabled).then(|| view! {
-                                    <button type="button" class="quiet" on:click=begin_setup>"设置两步验证"</button>
-                                })}
+                                {if enabled {
+                                    view! {
+                                        <button type="button" class="quiet"
+                                            on:click=begin_disable>"停用两步验证"</button>
+                                    }.into_any()
+                                } else {
+                                    view! {
+                                        <button type="button" class="quiet"
+                                            on:click=begin_setup>"设置两步验证"</button>
+                                    }.into_any()
+                                }}
                             }.into_any()
                         }
                         Some(Err(error)) => view! {
                             <p class="list-empty" role="status">{read_notice(error)}</p>
                         }.into_any(),
                     }),
-                    Enrollment::Preparing => view! {
+                    Flow::Preparing => view! {
                         <p class="list-empty" role="status">"正在准备两步验证配对…"</p>
                     }.into_any(),
-                    Enrollment::Pairing(secret) => pairing_form(secret, enrollment, notice, clear_status, on_enrolled).into_any(),
-                    Enrollment::Enabling => view! {
-                        <p class="list-empty" role="status">"正在启用两步验证…"</p>
+                    Flow::Pairing(secret) => {
+                        let secret = secret.clone();
+                        view! {
+                            <section id="totp-enrollment" class="configuration-panel"
+                                aria-labelledby="totp-enrollment-heading">
+                                <h3 id="totp-enrollment-heading">"设置身份验证器"</h3>
+                                <p class="help">"在身份验证器中手动添加 FerrumGate 的时间型验证码，输入下方密钥。"
+                                    "使用 SHA-1、六位数字和 30 秒周期，配对密钥有效期为 5 分钟。"</p>
+                                <dl class="metrics">
+                                    <div><dt>"配对密钥"</dt><dd><code id="totp-setup-secret">{secret}</code></dd></div>
+                                </dl>
+                                <p class="help">"启用后，现有会话会失效。请使用密码和新的验证码重新登录。"</p>
+                                {credentials_form(Operation::Enable, flow, notice, clear_status, on_factor_changed)}
+                            </section>
+                        }.into_any()
+                    }
+                    Flow::ConfirmDisable => view! {
+                        <section id="totp-disable" class="configuration-panel"
+                            aria-labelledby="totp-disable-heading">
+                            <h3 id="totp-disable-heading">"停用身份验证器"</h3>
+                            <p class="help">"停用后，管理员密码登录将不再要求两步验证码。现有会话会失效，请重新登录。"</p>
+                            <p class="help">"请使用验证器生成的未使用验证码。"</p>
+                            {credentials_form(Operation::Disable, flow, notice, clear_status, on_factor_changed)}
+                        </section>
                     }.into_any(),
-                    Enrollment::Complete => view! {
-                        <p class="list-empty" role="status">"两步验证已启用。现有会话已失效，请重新登录。"</p>
+                    Flow::Submitting(operation) => {
+                        let message = match operation {
+                            Operation::Enable => "正在启用两步验证…",
+                            Operation::Disable => "正在停用两步验证…",
+                        };
+                        view! { <p class="list-empty" role="status">{message}</p> }.into_any()
+                    }
+                    Flow::Complete(operation) => view! {
+                        <p class="list-empty" role="status">{operation.success()}</p>
                     }.into_any(),
                 })
             }}
@@ -149,18 +220,36 @@ pub fn TwoFactorView(on_enrolled: Callback<()>) -> impl IntoView {
     }
 }
 
-fn pairing_form(
-    secret: &str,
-    enrollment: RwSignal<Enrollment>,
+fn credentials_form(
+    operation: Operation,
+    flow: RwSignal<Flow>,
     notice: RwSignal<Option<&'static str>>,
     clear_status: Callback<()>,
-    on_enrolled: Callback<()>,
+    on_factor_changed: Callback<bool>,
 ) -> impl IntoView + use<> {
-    let secret = secret.to_owned();
     let password = NodeRef::<html::Input>::new();
     let code = NodeRef::<html::Input>::new();
+    let (password_id, code_id, cancel_label, submit_label) = match operation {
+        Operation::Enable => (
+            "totp-enrollment-password",
+            "totp-enrollment-code",
+            "取消设置",
+            "启用两步验证",
+        ),
+        Operation::Disable => (
+            "totp-disable-password",
+            "totp-disable-code",
+            "取消停用",
+            "确认停用两步验证",
+        ),
+    };
     let awaiting_code = move || {
-        enrollment.try_with_untracked(|state| matches!(state, Enrollment::Pairing(_))) == Some(true)
+        flow.try_with_untracked(|current| {
+            matches!(
+                (operation, current),
+                (Operation::Enable, Flow::Pairing(_)) | (Operation::Disable, Flow::ConfirmDisable)
+            )
+        }) == Some(true)
     };
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
@@ -173,16 +262,16 @@ fn pairing_form(
             || current_password.len() > MAX_PASSWORD_BYTES
             || !valid_code(&verification_code)
         {
-            enrollment.set(Enrollment::Idle);
-            notice.set(Some("请重新开始设置，并输入当前管理员密码和六位验证码。"));
+            flow.set(Flow::Idle);
+            notice.set(Some("请输入当前管理员密码和六位验证码。"));
             return;
         }
         notice.set(None);
-        enrollment.set(Enrollment::Enabling);
+        flow.set(Flow::Submitting(operation));
         spawn_local(async move {
-            let result = api::post::<Enabled>(
-                "api/account/totp/enable",
-                &EnableRequest {
+            let result = api::post::<Changed>(
+                operation.endpoint(),
+                &TotpCredentials {
                     password: &current_password,
                     code: &verification_code,
                 },
@@ -191,58 +280,58 @@ fn pairing_form(
             drop(current_password);
             drop(verification_code);
             let failure = match result {
-                Ok(Enabled { ok: true }) => {
-                    let _ = enrollment.try_set(Enrollment::Complete);
-                    let _ = on_enrolled.try_run(());
+                Ok(Changed { ok: true }) => {
+                    let _ = flow.try_set(Flow::Complete(operation));
+                    let _ = on_factor_changed.try_run(operation == Operation::Enable);
                     return;
                 }
-                Err(Error::Http(400)) => "密码、验证码或配对状态无效，请重新开始设置。",
+                Err(Error::Http(400)) => match operation {
+                    Operation::Enable => "密码、验证码或配对状态无效，请重新开始设置。",
+                    Operation::Disable => "密码或验证码无效。请使用验证器生成的未使用验证码。",
+                },
                 Err(Error::Http(401)) => {
                     let _ = clear_status.try_run(());
                     "会话已失效，请重新登录。"
                 }
                 Err(Error::Http(403)) => {
                     let _ = clear_status.try_run(());
-                    "当前会话无权启用两步验证。"
+                    match operation {
+                        Operation::Enable => "当前会话无权启用两步验证。",
+                        Operation::Disable => "当前会话无权停用两步验证。",
+                    }
                 }
                 _ => {
                     let _ = clear_status.try_run(());
-                    "无法确认启用结果，请核对两步验证状态或重新登录。"
+                    match operation {
+                        Operation::Enable => "无法确认启用结果，请核对两步验证状态或重新登录。",
+                        Operation::Disable => "无法确认停用结果，请核对两步验证状态或重新登录。",
+                    }
                 }
             };
-            let _ = enrollment.try_set(Enrollment::Idle);
+            let _ = flow.try_set(Flow::Idle);
             let _ = notice.try_set(Some(failure));
         });
     };
 
     view! {
-        <section id="totp-enrollment" class="configuration-panel" aria-labelledby="totp-enrollment-heading">
-            <h3 id="totp-enrollment-heading">"设置身份验证器"</h3>
-            <p class="help">"在身份验证器中手动添加 FerrumGate 的时间型验证码，输入下方密钥。"
-                "使用 SHA-1、六位数字和 30 秒周期，配对密钥有效期为 5 分钟。"</p>
-            <dl class="metrics">
-                <div><dt>"配对密钥"</dt><dd><code id="totp-setup-secret">{secret}</code></dd></div>
-            </dl>
-            <p class="help">"启用后，现有会话会失效。请使用密码和新的验证码重新登录。"</p>
-            <form method="post" autocomplete="off" on:submit=submit>
-                <label for="totp-enrollment-password">"当前管理员密码"</label>
-                <input id="totp-enrollment-password" type="password" maxlength="72"
-                    autocomplete="off" node_ref=password required/>
-                <label for="totp-enrollment-code">"六位验证码"</label>
-                <input id="totp-enrollment-code" type="text" inputmode="numeric" pattern="[0-9]{6}"
-                    minlength="6" maxlength="6" autocomplete="off" node_ref=code required/>
-                <div class="overview-heading">
-                    <button type="button" class="quiet" on:click=move |_| {
-                        if awaiting_code() {
-                            drop(take_secret(password));
-                            drop(take_secret(code));
-                            enrollment.set(Enrollment::Idle);
-                        }
-                    }>"取消设置"</button>
-                    <button type="submit">"启用两步验证"</button>
-                </div>
-            </form>
-        </section>
+        <form method="post" autocomplete="off" on:submit=submit>
+            <label for=password_id>"当前管理员密码"</label>
+            <input id=password_id type="password" maxlength="72"
+                autocomplete="off" node_ref=password required/>
+            <label for=code_id>"六位验证码"</label>
+            <input id=code_id type="text" inputmode="numeric" pattern="[0-9]{6}"
+                minlength="6" maxlength="6" autocomplete="off" node_ref=code required/>
+            <div class="overview-heading">
+                <button type="button" class="quiet" on:click=move |_| {
+                    if awaiting_code() {
+                        drop(take_secret(password));
+                        drop(take_secret(code));
+                        flow.set(Flow::Idle);
+                    }
+                }>{cancel_label}</button>
+                <button type="submit">{submit_label}</button>
+            </div>
+        </form>
     }
 }
 
@@ -284,12 +373,30 @@ mod tests {
         assert!(!valid_code("12345"));
         assert!(!valid_code("１２３４５６"));
         assert_eq!(
-            serde_json::to_value(EnableRequest {
+            serde_json::to_value(TotpCredentials {
                 password: "fixture",
                 code: "012345"
             })
             .unwrap(),
             serde_json::json!({"password":"fixture","code":"012345"})
         );
+    }
+
+    #[test]
+    fn factor_changes_select_the_real_endpoint_and_require_a_boolean_ack() {
+        assert_eq!(Operation::Enable.endpoint(), "api/account/totp/enable");
+        assert_eq!(Operation::Disable.endpoint(), "api/account/totp/disable");
+        assert!(
+            serde_json::from_str::<Changed>(r#"{"ok":true}"#)
+                .unwrap()
+                .ok
+        );
+        assert!(
+            !serde_json::from_str::<Changed>(r#"{"ok":false}"#)
+                .unwrap()
+                .ok
+        );
+        assert!(serde_json::from_str::<Changed>(r#"{"ok":"true"}"#).is_err());
+        assert!(serde_json::from_str::<Changed>(r#"{"ok":true,"extra":true}"#).is_err());
     }
 }
