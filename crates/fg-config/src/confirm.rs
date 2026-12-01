@@ -192,6 +192,8 @@ struct StoredConfirm {
     guarded_settings: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     manual_rollback: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    restart_requested: bool,
 }
 
 fn read_state_checked(dir: &Path) -> Result<Option<StoredConfirm>> {
@@ -242,6 +244,7 @@ pub struct GuardedRuntimeDeadline {
     pub deadline: SystemTime,
     directory: Arc<Path>,
     digest: [u8; 32],
+    state_size: u64,
     // Only the timer that published a rollback can retry its directory sync.
     unsynced_rollback: Option<[u8; 32]>,
 }
@@ -338,6 +341,7 @@ impl ConfigStore {
             pending,
             guarded_settings: Some(candidate.to_owned()),
             manual_rollback: false,
+            restart_requested: false,
         };
         write_state_locked(self.dir(), &state)?;
         let result = self.write_locked(SETTINGS, &self.path(SETTINGS)?, replacement, &mut history);
@@ -430,6 +434,20 @@ impl ConfigStore {
     /// The CLI and a running service may use different store instances, so
     /// this only publishes intent. Recovery rechecks the candidate bytes.
     pub fn schedule_guarded_rollback(&self, expected: &PendingGeneration) -> Result<bool> {
+        self.schedule_guarded_rollback_inner(expected, false)
+    }
+
+    /// Schedules rollback and asks a running Unix daemon to restart if it
+    /// activated this exact independent guarded generation.
+    pub fn schedule_guarded_restart(&self, expected: &PendingGeneration) -> Result<bool> {
+        self.schedule_guarded_rollback_inner(expected, true)
+    }
+
+    fn schedule_guarded_rollback_inner(
+        &self,
+        expected: &PendingGeneration,
+        restart: bool,
+    ) -> Result<bool> {
         let dir = self.dir();
         if expected.directory != dir {
             return Ok(false);
@@ -452,17 +470,74 @@ impl ConfigStore {
         if stored.pending.hold || !valid_guarded_id(&stored.pending.id) {
             return Ok(false);
         }
+        if restart
+            && (guarded_runtime_candidate(&stored).is_none()
+                || (stored.pending.rollback && !stored.manual_rollback)
+                || (stored.pending.expired(SystemTime::now()) && !stored.restart_requested))
+        {
+            return Ok(false);
+        }
         let _settings = self.lock.lock().expect("config store lock poisoned");
         if !matches_settings(dir, Some(candidate.as_bytes()))? {
             return Ok(false);
         }
-        if !stored.pending.rollback {
+        if !stored.pending.rollback || (restart && !stored.restart_requested) {
             stored.pending.rollback = true;
             stored.manual_rollback = true;
+            stored.restart_requested = restart;
             publish_state_locked(dir, &stored, Some(file))
                 .context("publish guarded rollback request")?;
         }
         sync_directory(dir).context("sync guarded rollback request")?;
+        Ok(true)
+    }
+
+    /// Revalidates and syncs the CLI's restart request for the generation this
+    /// process actually applied. The unmodified state needs only a stat.
+    pub fn sync_guarded_restart_request(&self, expected: &GuardedRuntimeDeadline) -> Result<bool> {
+        let dir = self.dir();
+        if dir != expected.directory.as_ref() {
+            return Ok(false);
+        }
+        // Setting the restart flag always lengthens the canonical state.
+        match fs::symlink_metadata(dir.join(STATE_FILE)) {
+            Ok(metadata) if metadata.is_file() && metadata.len() > expected.state_size => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        }
+        let Some(_transaction) = lock_state(dir, false)? else {
+            return Ok(false);
+        };
+        let Some(file) = open_state(dir)? else {
+            return Ok(false);
+        };
+        let requested = read_limited(file, MAX_BYTES)?;
+        let mut stored = parse_pending(&requested)?;
+        if !stored.pending.rollback || !stored.manual_rollback || !stored.restart_requested {
+            return Ok(false);
+        }
+        if serde_json::to_vec_pretty(&stored)? != requested {
+            return Ok(false);
+        }
+        // Recovery published canonical bytes under the transaction lock.
+        // Remove the request fields to check every other field against the
+        // original startup generation, including the archived contents.
+        stored.pending.rollback = false;
+        stored.manual_rollback = false;
+        stored.restart_requested = false;
+        let digest: [u8; 32] = Sha256::digest(serde_json::to_vec_pretty(&stored)?).into();
+        let Some(candidate) = guarded_runtime_candidate(&stored) else {
+            return Ok(false);
+        };
+        if digest != expected.digest {
+            return Ok(false);
+        }
+        let _settings = self.lock.lock().expect("config store lock poisoned");
+        if !matches_settings(dir, Some(candidate))? {
+            return Ok(false);
+        }
+        sync_directory(dir).context("sync guarded restart request")?;
         Ok(true)
     }
 
@@ -530,6 +605,7 @@ impl ConfigStore {
             deadline: stored.pending.deadline,
             directory: generation.directory.into(),
             digest,
+            state_size: generation.bytes.len() as u64,
             unsynced_rollback: None,
         }))
     }
@@ -1110,6 +1186,7 @@ pub fn recover(dir: &Path, now: SystemTime) -> Result<Recovery> {
                 deadline: stored.pending.deadline,
                 directory: Arc::from(dir),
                 digest: Sha256::digest(&bytes).into(),
+                state_size: bytes.len() as u64,
                 unsynced_rollback: None,
             });
         return Ok(Recovery {
@@ -1403,6 +1480,7 @@ mod tests {
             pending,
             guarded_settings: Some(candidate.to_owned()),
             manual_rollback: false,
+            restart_requested: false,
         };
 
         for allowed in [false, true] {
@@ -1467,6 +1545,61 @@ mod tests {
         let recovery = recover(dir.path(), SystemTime::now())?;
         assert_eq!(recovery.rolled_back, [SETTINGS]);
         assert_eq!(recovery.reason, Some(RollbackReason::Manual));
+        assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_restart_requires_the_startup_generation_and_current_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let original = b"{ \"disabledModules\" : [] }\n";
+        let candidate = b"{\"disabledModules\":[\"webservice\"]}\n";
+        store.write_raw(SETTINGS, original)?;
+        store
+            .save_settings_wait_restart(Some(original), candidate, DEFAULT_TIMEOUT)?
+            .context("register guarded settings")?;
+        let staged = store.pending_generation()?.context("staged generation")?;
+        assert!(!store.schedule_guarded_restart(&staged)?);
+
+        let first = recover(store.dir(), SystemTime::now())?
+            .guarded_runtime_deadline
+            .context("first activated generation")?;
+        let active = recover(store.dir(), SystemTime::now())?
+            .guarded_runtime_deadline
+            .context("current activated generation")?;
+        assert!(!store.schedule_guarded_restart(&staged)?);
+        assert!(!store.sync_guarded_restart_request(&active)?);
+        let observed = store.pending_generation()?.context("active generation")?;
+        assert!(store.schedule_guarded_rollback(&observed)?);
+        assert!(!store.sync_guarded_restart_request(&active)?);
+        let scheduled = store.pending_generation()?.context("scheduled rollback")?;
+        assert!(store.schedule_guarded_restart(&scheduled)?);
+        assert!(!store.sync_guarded_restart_request(&first)?);
+        assert!(store.sync_guarded_restart_request(&active)?);
+        let requested = store.pending_generation()?.context("scheduled restart")?;
+        assert!(store.schedule_guarded_restart(&requested)?);
+        assert_eq!(
+            store
+                .pending_generation()?
+                .context("retried restart")?
+                .bytes,
+            requested.bytes
+        );
+
+        // The daemon only accepts the exact canonical request written by the
+        // scheduler. Unmodeled fields or formatting changes fail closed.
+        let mut altered = requested.bytes.clone();
+        altered.push(b'\n');
+        fs::write(dir.path().join(STATE_FILE), altered)?;
+        assert!(!store.sync_guarded_restart_request(&active)?);
+        fs::write(dir.path().join(STATE_FILE), &requested.bytes)?;
+
+        let newer = b"{\"language\":\"en\"}\n";
+        store.write_raw(SETTINGS, newer)?;
+        assert!(!store.sync_guarded_restart_request(&active)?);
+        let recovery = recover(store.dir(), SystemTime::now())?;
+        assert!(recovery.rolled_back.is_empty());
         assert_eq!(store.load_raw(SETTINGS)?.as_deref(), Some(newer.as_slice()));
         Ok(())
     }
@@ -1917,6 +2050,7 @@ mod tests {
                 pending,
                 guarded_settings: Some("{\"disabledModules\":[\"ddns\"]}\n".to_owned()),
                 manual_rollback: false,
+                restart_requested: false,
             },
         )?;
         assert!(recover(dir.path(), now())?.resume.is_none());

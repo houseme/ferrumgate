@@ -616,17 +616,31 @@ async fn check_pending_save_on_start(wait_restart: bool) -> Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn guarded_settings_expiry_drains_and_reexecutes_the_running_process() -> Result<()> {
-    guarded_settings_restore_after_restart(false).await
+    guarded_settings_restore_after_restart(GuardedRollbackSource::Expiry).await
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn guarded_settings_manual_rollback_restarts_the_active_generation() -> Result<()> {
-    guarded_settings_restore_after_restart(true).await
+    guarded_settings_restore_after_restart(GuardedRollbackSource::Admin).await
 }
 
 #[cfg(unix)]
-async fn guarded_settings_restore_after_restart(manual: bool) -> Result<()> {
+#[tokio::test]
+async fn guarded_settings_cli_request_restarts_the_active_generation() -> Result<()> {
+    guarded_settings_restore_after_restart(GuardedRollbackSource::Cli).await
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardedRollbackSource {
+    Expiry,
+    Admin,
+    Cli,
+}
+
+#[cfg(unix)]
+async fn guarded_settings_restore_after_restart(source: GuardedRollbackSource) -> Result<()> {
     use std::net::SocketAddr;
 
     use anyhow::Context as _;
@@ -712,7 +726,11 @@ async fn guarded_settings_restore_after_restart(manual: bool) -> Result<()> {
 
     // The settings API accepts at least 30 seconds. Persist a shorter guarded
     // record through the store so the smoke test exercises a real deadline.
-    let window = Duration::from_secs(if manual { 60 } else { 5 });
+    let window = Duration::from_secs(if source == GuardedRollbackSource::Expiry {
+        5
+    } else {
+        60
+    });
     assert!(
         store
             .save_settings_wait_restart(Some(original), candidate, window)?
@@ -756,7 +774,7 @@ async fn guarded_settings_restore_after_restart(manual: bool) -> Result<()> {
     assert_eq!(applied["disabledModules"], json!(["webservice"]));
     assert_eq!(applied["restartRequired"], false);
 
-    if manual {
+    if source == GuardedRollbackSource::Admin {
         let (status, active) = request(address, &cookie, "/api/system/confirm", None).await?;
         assert_eq!(status, StatusCode::OK);
         let version = format!("active-{}", pending.id);
@@ -782,7 +800,26 @@ async fn guarded_settings_restore_after_restart(manual: bool) -> Result<()> {
         );
     }
 
-    let reason = if manual { "manual" } else { "timeout" };
+    if source == GuardedRollbackSource::Cli {
+        let output = timeout(
+            DEADLINE,
+            rollback_command(directory.path(), &["--pending", "--restart", "--yes"]).output(),
+        )
+        .await??;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8(output.stdout)?.contains("已登记回滚与重启请求"));
+        assert!(!directory.path().join("rollback-request.state").exists());
+    }
+
+    let reason = if source == GuardedRollbackSource::Expiry {
+        "timeout"
+    } else {
+        "manual"
+    };
     let mut draining = false;
     let mut recovered = false;
     let address = management_ready(&mut logs, |line| {

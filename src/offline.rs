@@ -31,6 +31,7 @@ pub struct RollbackOptions {
     pub config_dir: PathBuf,
     pub list: bool,
     pub pending: bool,
+    pub restart: bool,
     pub last: bool,
     pub config: Option<String>,
     pub version: Option<String>,
@@ -43,6 +44,7 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
         config_dir,
         list,
         pending,
+        restart,
         last,
         config,
         version,
@@ -56,6 +58,7 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
         return Ok(0);
     }
     if pending {
+        ensure!(!restart || cfg!(unix), "--pending --restart 仅支持 Unix");
         let generation = store
             .pending_generation()?
             .context("没有可回滚的待确认变更")?;
@@ -63,11 +66,21 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
             println!("已取消");
             return Ok(0);
         }
-        ensure!(
-            store.schedule_guarded_rollback(&generation)?,
-            "待确认变更已改变或不支持命令行登记回滚"
-        );
-        println!("已安排在下次启动时回滚待确认变更");
+        if restart {
+            ensure!(
+                store.schedule_guarded_restart(&generation)?,
+                "当前没有可通过重启回滚的已生效守护设置"
+            );
+            println!(
+                "已登记回滚与重启请求。运行中的实例核验后将重启，离线实例将在下次启动时恢复。"
+            );
+        } else {
+            ensure!(
+                store.schedule_guarded_rollback(&generation)?,
+                "待确认变更已改变或不支持命令行登记回滚"
+            );
+            println!("已安排在下次启动时回滚待确认变更");
+        }
         return Ok(0);
     }
     let Some(candidate) = select(&store, last, config, version)? else {

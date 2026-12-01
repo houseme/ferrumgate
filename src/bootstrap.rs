@@ -361,7 +361,7 @@ pub async fn serve(
             tokio::select! {
                 biased;
                 () = restarted.notified() => {},
-                () = wait_for_guarded_expiry(automatic) => {},
+                () = wait_for_guarded_rollback(automatic) => {},
             }
             let _ = request_shutdown.send(());
         };
@@ -428,7 +428,8 @@ pub async fn serve(
 }
 
 /// Completes only after recording a durable rollback for the startup generation.
-async fn wait_for_guarded_expiry(armed: Option<(Arc<ConfigStore>, GuardedRuntimeDeadline)>) {
+async fn wait_for_guarded_rollback(armed: Option<(Arc<ConfigStore>, GuardedRuntimeDeadline)>) {
+    const REQUEST_POLL: Duration = Duration::from_secs(2);
     const RETRY_DELAY: Duration = Duration::from_millis(250);
     const MAX_ATTEMPTS: u8 = 4;
     if let Some((store, mut deadline)) = armed {
@@ -438,19 +439,26 @@ async fn wait_for_guarded_expiry(armed: Option<(Arc<ConfigStore>, GuardedRuntime
                 && let Ok(remaining) = deadline.deadline.duration_since(SystemTime::now())
                 && !remaining.is_zero()
             {
-                let Some(wake) = tokio::time::Instant::now().checked_add(remaining) else {
-                    tracing::warn!(
-                        "guarded confirmation deadline is outside the supported timer range"
-                    );
-                    break;
-                };
-                tokio::time::sleep_until(wake).await;
-                continue;
+                tokio::time::sleep(remaining.min(REQUEST_POLL)).await;
             }
             let attempt_store = store.clone();
             let mut expected = deadline.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let result = attempt_store.latch_guarded_expiry(&mut expected, SystemTime::now);
+                let result = if expected.has_unsynced_rollback() {
+                    attempt_store
+                        .latch_guarded_expiry(&mut expected, SystemTime::now)
+                        .map(Some)
+                } else {
+                    match attempt_store.sync_guarded_restart_request(&expected) {
+                        Ok(true) => Ok(Some(true)),
+                        _ if SystemTime::now() < expected.deadline => Ok(None),
+                        request => request.and_then(|_| {
+                            attempt_store
+                                .latch_guarded_expiry(&mut expected, SystemTime::now)
+                                .map(Some)
+                        }),
+                    }
+                };
                 (expected, result)
             })
             .await;
@@ -462,21 +470,22 @@ async fn wait_for_guarded_expiry(armed: Option<(Arc<ConfigStore>, GuardedRuntime
                 Err(error) => Err(error.into()),
             };
             match result {
-                Ok(true) => {
-                    tracing::warn!("guarded confirmation expired; restarting to restore settings");
+                Ok(Some(true)) => {
+                    tracing::warn!("guarded rollback recorded; restarting to restore settings");
                     return;
                 }
-                Ok(false)
+                Ok(None) => continue,
+                Ok(Some(false))
                     if !deadline.has_unsynced_rollback()
                         && SystemTime::now() < deadline.deadline =>
                 {
                     continue;
                 }
-                Ok(false) => break,
+                Ok(Some(false)) => break,
                 Err(_) => {
                     failures += 1;
                     if failures >= MAX_ATTEMPTS {
-                        tracing::error!("guarded confirmation expiry could not be recorded");
+                        tracing::error!("guarded rollback could not be recorded");
                         break;
                     }
                     tokio::time::sleep(RETRY_DELAY).await;

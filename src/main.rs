@@ -176,6 +176,9 @@ enum Command {
         /// Roll back the pending unconfirmed change.
         #[arg(long)]
         pending: bool,
+        /// Ask the Unix daemon to restart for an already applied guarded change.
+        #[arg(long, requires = "pending", conflicts_with_all = ["list", "last", "config", "version"])]
+        restart: bool,
         /// Target configuration name (requires --version).
         #[arg(long, requires = "version")]
         config: Option<String>,
@@ -470,6 +473,7 @@ async fn main() -> Result<()> {
             admin_dir,
             list,
             pending,
+            restart,
             last,
             config,
             version,
@@ -478,6 +482,7 @@ async fn main() -> Result<()> {
             config_dir: admin_dir,
             list,
             pending,
+            restart,
             last,
             config,
             version,
