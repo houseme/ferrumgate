@@ -112,22 +112,27 @@ fn source_records_path(index: usize, level: Option<SourceLevel>) -> Option<Strin
     Some(path)
 }
 
-fn export_paths(index: usize) -> Option<[(&'static str, String); 2]> {
+fn export_paths(index: usize, level: Option<SourceLevel>) -> Option<[(&'static str, String); 2]> {
+    if level == Some(SourceLevel::Unknown) {
+        return None;
+    }
     let source = encoded_source(index)?;
+    let mut query = format!("api/logs/export?source={source}");
+    if let Some(level) = level {
+        query.push_str("&exactLevel=");
+        query.push_str(level.key());
+    }
     Some([
-        ("CSV", format!("api/logs/export?source={source}&format=csv")),
-        (
-            "JSONL",
-            format!("api/logs/export?source={source}&format=jsonl"),
-        ),
+        ("CSV", format!("{query}&format=csv")),
+        ("JSONL", format!("{query}&format=jsonl")),
     ])
 }
 
-fn export_links(index: usize) -> Option<impl IntoView + use<>> {
+fn export_links(index: usize, level: Option<SourceLevel>) -> Option<impl IntoView + use<>> {
     let window = web_sys::window()?;
     let base = window.document()?.base_uri().ok()??;
     let origin = window.location().origin().ok()?;
-    let links = export_paths(index)?
+    let links = export_paths(index, level)?
         .into_iter()
         .filter_map(|(format, path)| {
             let url = web_sys::Url::new_with_base(&path, &base).ok()?;
@@ -142,10 +147,14 @@ fn export_links(index: usize) -> Option<impl IntoView + use<>> {
             })
         })
         .collect_view();
+    let title = match level {
+        Some(level) => format!("导出此来源的{}级保留日志", level.label()),
+        None => "导出此来源的全部保留日志".to_owned(),
+    };
     (!links.is_empty()).then(|| {
         view! {
             <div class="list-toolbar">
-                <span>"导出此来源的全部保留日志"</span>
+                <span>{title}</span>
                 {links}
             </div>
         }
@@ -336,8 +345,10 @@ pub fn LogSourcesView(administrator: bool) -> impl IntoView {
                             }))
                         }}
                         {move || {
-                            (!busy.get() && !stale.get() && snapshot.with(Option::is_some))
-                                .then(|| export_links(index))
+                            let applied = requested_level.get();
+                            (!busy.get() && !stale.get() && snapshot.with(Option::is_some)
+                                && level.get() == applied)
+                                .then(|| export_links(index, applied))
                                 .flatten()
                         }}
                     })}
@@ -438,12 +449,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn export_paths_are_scoped_to_known_sources_and_fixed_formats() {
+    fn export_paths_use_the_fixed_source_and_only_selectable_exact_levels() {
         let index = SOURCE_LABELS
             .iter()
             .position(|(id, _)| *id == "fg_core::cron")
             .unwrap();
-        let [csv, jsonl] = export_paths(index).unwrap();
+        let [csv, jsonl] = export_paths(index, None).unwrap();
         assert_eq!(
             csv,
             (
@@ -458,7 +469,17 @@ mod tests {
                 "api/logs/export?source=fg_core%3A%3Acron&format=jsonl".into()
             )
         );
-        assert!(export_paths(SOURCE_LABELS.len()).is_none());
+        let [csv, jsonl] = export_paths(index, Some(SourceLevel::Warn)).unwrap();
+        assert_eq!(
+            csv.1,
+            "api/logs/export?source=fg_core%3A%3Acron&exactLevel=warn&format=csv"
+        );
+        assert_eq!(
+            jsonl.1,
+            "api/logs/export?source=fg_core%3A%3Acron&exactLevel=warn&format=jsonl"
+        );
+        assert!(export_paths(index, Some(SourceLevel::Unknown)).is_none());
+        assert!(export_paths(SOURCE_LABELS.len(), None).is_none());
     }
 
     #[test]
