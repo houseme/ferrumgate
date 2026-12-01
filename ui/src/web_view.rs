@@ -65,6 +65,17 @@ struct PanelAppearance {
     mobile_columns: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelAction {
+    Copy,
+    Delete,
+}
+
+#[derive(Deserialize)]
+struct PanelDeletion {
+    removed: usize,
+}
+
 enum Load<T> {
     Pending,
     Ready(T),
@@ -104,7 +115,7 @@ fn panel_path(key: &str, suffix: &'static str) -> Option<String> {
         && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-    .then(|| format!("{PANELS_PATH}/{key}/{suffix}"))
+    .then(|| format!("{PANELS_PATH}/{key}{suffix}"))
 }
 
 async fn fetch_load<T: DeserializeOwned>(path: &str) -> Load<T> {
@@ -319,8 +330,39 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
     let appearance = RwSignal::new(Load::<PanelAppearance>::Pending);
     let selected = RwSignal::new(None::<(String, String)>);
     let page_number = RwSignal::new(1_usize);
-    let copy_armed = RwSignal::new(false);
-    let copy_notice = RwSignal::new(None::<String>);
+    let confirmation = RwSignal::new(None::<PanelAction>);
+    let notice = RwSignal::new(None::<String>);
+    let run_action = move |action: PanelAction, path: String| {
+        batch(|| {
+            confirmation.set(None);
+            busy.set(true);
+            notice.set(Some(
+                match action {
+                    PanelAction::Copy => "正在复制面板…",
+                    PanelAction::Delete => "正在删除面板…",
+                }
+                .into(),
+            ));
+        });
+        spawn_local(async move {
+            let message = match apply_panel_action(&path, action).await {
+                Ok(message) => {
+                    if action == PanelAction::Delete {
+                        let _ = selected.try_set(None);
+                    }
+                    if panels.try_set(Load::Pending).is_none() {
+                        let _ = panels.try_set(fetch_load(PANELS_PATH).await);
+                    }
+                    message
+                }
+                Err(error) => panel_action_error(action, error).into(),
+            };
+            batch(|| {
+                let _ = notice.try_set(Some(message));
+                let _ = busy.try_set(false);
+            });
+        });
+    };
 
     view! {
         <section class="module-panel configuration-panel">
@@ -333,8 +375,8 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                 requested.set(true);
                                 selected.set(None);
                                 page_number.set(1);
-                                copy_armed.set(false);
-                                copy_notice.set(None);
+                                confirmation.set(None);
+                                notice.set(None);
                                 load(panels, busy, PANELS_PATH.to_owned());
                             });
                         }
@@ -354,7 +396,7 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                     let name = label(&panel.name, &key).to_owned();
                     let text = name.clone();
                     let group = if panel.group.is_empty() { "—".to_owned() } else { panel.group.clone() };
-                    let path = panel_path(&key, "appearance");
+                    let path = panel_path(&key, "/appearance");
                     let valid = path.is_some();
                     view! {
                         <tr>
@@ -368,8 +410,8 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
                                         if !busy.get_untracked() && let Some(path) = &path {
                                             batch(|| {
                                                 selected.set(Some((key.clone(), name.clone())));
-                                                copy_armed.set(false);
-                                                copy_notice.set(None);
+                                                confirmation.set(None);
+                                                notice.set(None);
                                                 load(appearance, busy, path.clone());
                                             });
                                         }
@@ -393,76 +435,94 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
             }))}
             {move || selected.with(|selection| selection.as_ref().map(|(key, name)| {
                 let heading = format!("{name} 的外观");
-                let copy_path = administrator.then(|| panel_path(key, "copy")).flatten();
+                let action_path = administrator.then(|| panel_path(key, "")).flatten();
+                let key = key.clone();
                 let source = name.clone();
                 view! {
                     <div class="configuration-toolbar"><h3>{heading}</h3></div>
                     {move || appearance.with(panel_appearance)}
-                    {copy_path.map(|path| view! {
-                        {move || if copy_armed.get() {
+                    {action_path.map(|path| view! {
+                        {move || if let Some(action) = confirmation.get() {
                             let path = path.clone();
+                            let (prompt, button_text) = match action {
+                                PanelAction::Copy => (format!("将「{source}」复制为停用草稿？"), "确认复制"),
+                                PanelAction::Delete => (format!("删除停用面板「{source}」？"), "确认删除"),
+                            };
                             view! {
                                 <div class="configuration-toolbar">
-                                    <p>{format!("将「{source}」复制为停用草稿？")}</p>
+                                    <p>{prompt}</p>
                                     <button class="quiet" type="button"
-                                        on:click=move |_| copy_armed.set(false)>"取消"</button>
+                                        on:click=move |_| confirmation.set(None)>"取消"</button>
                                     <button type="button" disabled=move || busy.get()
                                         on:click=move |_| {
-                                            if !busy.get_untracked() && copy_armed.get_untracked() {
-                                                copy_armed.set(false);
-                                                copy_panel(path.clone(), panels, busy, copy_notice);
+                                            if !busy.get_untracked() && confirmation.get_untracked() == Some(action) {
+                                                run_action(action, path.clone());
                                             }
-                                        }>"确认复制"</button>
+                                        }>{button_text}</button>
                                 </div>
                             }.into_any()
                         } else {
-                            view! {
-                                <button class="quiet" type="button" disabled=move || busy.get()
-                                    on:click=move |_| {
-                                        if !busy.get_untracked() {
-                                            copy_armed.set(true);
-                                            copy_notice.set(None);
-                                        }
-                                    }>"复制为停用草稿"</button>
-                            }.into_any()
+                            let can_delete = panels.with(|result| {
+                                matches!(result, Load::Ready(rows)
+                                    if rows.iter().any(|panel| panel.key == key && !panel.enable))
+                            });
+                            let buttons = [
+                                (PanelAction::Copy, "复制为停用草稿"),
+                                (PanelAction::Delete, "删除停用面板"),
+                            ].into_iter()
+                                .filter(|(action, _)| *action == PanelAction::Copy || can_delete)
+                                .map(|(action, text)| view! {
+                                    <button class="quiet" type="button" disabled=move || busy.get()
+                                        on:click=move |_| {
+                                            if !busy.get_untracked() {
+                                                confirmation.set(Some(action));
+                                                notice.set(None);
+                                            }
+                                        }>{text}</button>
+                                }).collect_view();
+                            view! { <div class="configuration-toolbar">{buttons}</div> }.into_any()
                         }}
                     })}
                 }
             }))}
-            {move || copy_notice.get().map(|notice| {
+            {move || notice.get().map(|notice| {
                 view! { <p class="configuration-message" role="status">{notice}</p> }
             })}
         </section>
     }
 }
 
-fn copy_panel(
-    path: String,
-    panels: RwSignal<Load<Vec<PanelSummary>>>,
-    busy: RwSignal<bool>,
-    notice: RwSignal<Option<String>>,
-) {
-    busy.set(true);
-    notice.set(Some("正在复制面板…".into()));
-    spawn_local(async move {
-        let message = match api::post::<PanelSummary>(&path, &serde_json::json!({})).await {
-            Ok(draft) if !draft.enable => {
-                if panels.try_set(Load::Pending).is_none() {
-                    let _ = panels.try_set(fetch_load(PANELS_PATH).await);
-                }
-                format!("停用草稿「{}」已保存。", label(&draft.name, &draft.key))
+async fn apply_panel_action(path: &str, action: PanelAction) -> Result<String, Error> {
+    match action {
+        PanelAction::Copy => {
+            let draft: PanelSummary =
+                api::post(&format!("{path}/copy"), &serde_json::json!({})).await?;
+            if draft.enable {
+                return Err(Error::BadResponse);
             }
-            Ok(_) => Error::BadResponse.notice().into(),
-            Err(Error::Http(401)) => "会话已失效。请刷新页面后重新登录。".into(),
-            Err(Error::Http(404)) => "源面板已不存在。请刷新清单。".into(),
-            Err(Error::Http(409)) => "配置已变更或已达面板数量上限。请刷新清单。".into(),
-            Err(error) => error.notice().into(),
-        };
-        batch(|| {
-            let _ = notice.try_set(Some(message));
-            let _ = busy.try_set(false);
-        });
-    });
+            Ok(format!(
+                "停用草稿「{}」已保存。",
+                label(&draft.name, &draft.key)
+            ))
+        }
+        PanelAction::Delete => {
+            let result: PanelDeletion = api::delete(path).await?;
+            if result.removed != 1 {
+                return Err(Error::BadResponse);
+            }
+            Ok("停用面板已删除。".into())
+        }
+    }
+}
+
+fn panel_action_error(action: PanelAction, error: Error) -> &'static str {
+    match (action, error) {
+        (_, Error::Http(401)) => "会话已失效。请刷新页面后重新登录。",
+        (_, Error::Http(404)) => "面板已不存在。请刷新清单。",
+        (PanelAction::Copy, Error::Http(409)) => "配置已变更或已达面板数量上限。请刷新清单。",
+        (PanelAction::Delete, Error::Http(409)) => "面板仍被引用、已启用或配置已变更。请刷新清单。",
+        (_, error) => error.notice(),
+    }
 }
 
 fn panel_appearance(result: &Load<PanelAppearance>) -> AnyView {
@@ -622,12 +682,16 @@ mod tests {
     #[test]
     fn panel_routes_accept_only_supported_keys() {
         assert_eq!(
-            panel_path("panel-1", "appearance"),
+            panel_path("panel-1", "/appearance"),
             Some("api/webservice/panels/panel-1/appearance".into())
         );
         assert_eq!(
-            panel_path("panel-1", "copy"),
+            panel_path("panel-1", "/copy"),
             Some("api/webservice/panels/panel-1/copy".into())
+        );
+        assert_eq!(
+            panel_path("panel-1", ""),
+            Some("api/webservice/panels/panel-1".into())
         );
         for invalid in [
             "",
@@ -640,10 +704,11 @@ mod tests {
             "x?z",
             "x#z",
         ] {
-            assert_eq!(panel_path(invalid, "appearance"), None);
-            assert_eq!(panel_path(invalid, "copy"), None);
+            assert_eq!(panel_path(invalid, "/appearance"), None);
+            assert_eq!(panel_path(invalid, "/copy"), None);
+            assert_eq!(panel_path(invalid, ""), None);
         }
-        assert_eq!(panel_path(&"x".repeat(65), "copy"), None);
+        assert_eq!(panel_path(&"x".repeat(65), ""), None);
     }
 
     #[test]

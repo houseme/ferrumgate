@@ -152,6 +152,10 @@ pub(crate) async fn put<T: DeserializeOwned>(
     json(&checked("PUT", path, Some(encode(data)?), None).await?).await
 }
 
+pub(crate) async fn delete<T: DeserializeOwned>(path: &str) -> Result<T, Error> {
+    json(&checked("DELETE", path, None, None).await?).await
+}
+
 pub async fn log_in(credentials: &Credentials<'_>) -> Result<(), Error> {
     let response = fetch("POST", "api/login", Some(encode(credentials)?), None).await?;
     match response.status() {
