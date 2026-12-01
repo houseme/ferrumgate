@@ -51,6 +51,8 @@ TLS 监听器通过 ALPN 提供 HTTP/2 和 HTTP/1.1。明文 HTTP/2 后端的路
 
 目录模式支持最低 TLS 版本、文件证书更新、显式 frpc 托管和转发封禁。Unix 回环管理台可回退符合条件的已生效守护设置。时钟自检可选择固定参考地址，Cron HTTP 可按当前设置使用自定义 DNS。 [配置与验收](docs/EXECUTION.md#2026-12-02-平台回退与运行接线)
 
+管理台支持安全上下文内的 Passkey 登记与删除。目录业务站点可配置每来源并发上限及基于套接字来源的封禁。Cloudflare Token Connector 可显式托管，OpenWrt 安装包可选择附带管理台资源。 [配置与验收](docs/EXECUTION.md#2026-12-02-管理凭据与有界运行)
+
 静态站点支持目录索引、Clean URLs、自定义 404、HEAD 和单区间 Range，目录访问受配置根限制。[静态站点配置](docs/EXECUTION.md#静态站点)
 
 域名路由支持精确域名、单星通配规则和 `*` 兜底。TLS 优先选精确 SNI 证书，同时支持明确配置的 `*.suffix` 证书。[域名配置](docs/EXECUTION.md#通配域名与证书)
