@@ -31,6 +31,30 @@ struct SavedBackupSettings {
     keep_days: u32,
 }
 
+impl SavedBackupSettings {
+    fn differing_fields(
+        &self,
+        active_plan: Option<(bool, Option<&str>)>,
+        active_retention: Option<(u32, u32)>,
+    ) -> [Option<&'static str>; 4] {
+        [
+            active_plan
+                .is_some_and(|(enabled, _)| enabled != self.enable)
+                .then_some("启停状态"),
+            active_plan
+                .and_then(|(_, schedule)| schedule)
+                .is_some_and(|schedule| schedule.trim() != self.schedule.trim())
+                .then_some("UTC 计划"),
+            active_retention
+                .is_some_and(|(count, _)| count != self.keep_count)
+                .then_some("保留份数"),
+            active_retention
+                .is_some_and(|(_, days)| days != self.keep_days)
+                .then_some("保留天数"),
+        ]
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum BackupTrigger {
@@ -291,6 +315,15 @@ fn load_preflight(
 pub fn BackupView(administrator: bool) -> impl IntoView {
     let status =
         Action::new_local(|_: &()| async { api::get::<BackupStatus>("api/backup/status").await });
+    let active_plan = Memo::new(move |_| {
+        if status.pending().get() {
+            return None;
+        }
+        status.value().with(|result| {
+            let status = result.as_ref()?.as_ref().ok()?;
+            Some((status.enabled, status.schedule.clone()))
+        })
+    });
     let archives = Action::new_local(|_: &()| async {
         let mut list = api::get::<BackupList>("api/backup/list").await?;
         list.backups.retain(|entry| safe_archive_name(&entry.name));
@@ -331,7 +364,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                 Some(Ok(status)) => status_details(status).into_any(),
             })}
 
-            <SavedSettingsPanel/>
+            <BackupPolicies active_plan/>
             <section class="module-panel configuration-panel" aria-labelledby="backup-archive-heading"
                 aria-busy=move || if archives.pending().get() { "true" } else { "false" }>
                 <h2 id="backup-archive-heading">"本地归档"</h2>
@@ -349,7 +382,6 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                     ).into_any(),
                 })}
             </section>
-            <RetentionPanel/>
             {move || selection.with(|selection| selection.as_ref().map(preflight_panel))}
             {move || verification.archive.get().map(|archive| view! {
                 <VerificationPanel archive verifying=verification.running/>
@@ -396,23 +428,30 @@ fn status_details(status: &BackupStatus) -> impl IntoView + use<> {
 }
 
 #[component]
-fn SavedSettingsPanel() -> impl IntoView {
+fn BackupPolicies(active_plan: Memo<Option<(bool, Option<String>)>>) -> impl IntoView {
     let settings =
         Action::new_local(|_: &()| api::get::<SavedBackupSettings>("api/backup/settings"));
-    let busy = move || settings.pending().get();
+    let preview = Action::new_local(|_: &()| async {
+        api::get::<RetentionPreview>("api/backup/retention-preview")
+            .await?
+            .validate()
+    });
+    let page = RwSignal::new(1_usize);
+    let settings_busy = move || settings.pending().get();
+    let preview_busy = move || preview.pending().get();
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="backup-saved-heading"
-            aria-busy=move || if busy() { "true" } else { "false" }>
+            aria-busy=move || if settings_busy() { "true" } else { "false" }>
             <div class="overview-heading">
                 <h2 id="backup-saved-heading">"已保存设置（下次启动读取）"</h2>
-                <button class="quiet" type="button" disabled=busy on:click=move |_| {
+                <button class="quiet" type="button" disabled=settings_busy on:click=move |_| {
                     if !settings.pending().get_untracked() {
                         settings.dispatch(());
                     }
                 }>"读取已保存设置"</button>
             </div>
             {move || {
-                if busy() {
+                if settings_busy() {
                     return view! {
                         <p class="list-empty" role="status">"正在读取已保存设置…"</p>
                     }.into_any();
@@ -432,6 +471,24 @@ fn SavedSettingsPanel() -> impl IntoView {
                         let schedule = saved.schedule.clone();
                         let count = retention_value(saved.keep_count, "份");
                         let days = retention_value(saved.keep_days, "天");
+                        let active_retention = if preview_busy() {
+                            None
+                        } else {
+                            preview.value().with(|result| {
+                                let preview = result.as_ref()?.as_ref().ok()?;
+                                Some((preview.keep_count, preview.keep_days))
+                            })
+                        };
+                        let changes = active_plan.with(|active| {
+                            let plan = active.as_ref().map(|(enabled, schedule)| {
+                                (*enabled, schedule.as_deref())
+                            });
+                            saved.differing_fields(plan, active_retention)
+                                .into_iter()
+                                .flatten()
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        });
                         view! {
                             <dl class="metrics">
                                 <div><dt>"计划备份"</dt><dd>{enabled}</dd></div>
@@ -439,7 +496,43 @@ fn SavedSettingsPanel() -> impl IntoView {
                                 <div><dt>"最多保留"</dt><dd>{count}</dd></div>
                                 <div><dt>"保留时间"</dt><dd>{days}</dd></div>
                             </dl>
+                            {(!changes.is_empty()).then(|| view! {
+                                <p class="list-empty" role="status">
+                                    {changes}"与当前生效设置不同，下次启动加载已保存值。"
+                                </p>
+                            })}
                         }.into_any()
+                    }
+                })
+            }}
+        </section>
+        <section class="module-panel configuration-panel" aria-labelledby="backup-retention-heading"
+            aria-busy=move || if preview_busy() { "true" } else { "false" }>
+            <div class="overview-heading">
+                <h2 id="backup-retention-heading">"生效的本地保留策略"</h2>
+                <button class="quiet" type="button" disabled=preview_busy on:click=move |_| {
+                    if !preview.pending().get_untracked() {
+                        page.set(1);
+                        preview.dispatch(());
+                    }
+                }>"预览清理候选"</button>
+            </div>
+            {move || {
+                if preview_busy() {
+                    return view! { <p class="list-empty" role="status">"正在计算清理候选…"</p> }.into_any();
+                }
+                preview.value().with(|result| match result {
+                    None => ().into_any(),
+                    Some(Ok(result)) => retention_details(result, page).into_any(),
+                    Some(Err(error)) => {
+                        let message = match error {
+                            Error::Http(403) => "当前会话无预览权限，或备份目录无法读取。",
+                            Error::Http(404) => "此实例未提供本地保留策略预览。",
+                            Error::Http(409) => "备份服务繁忙，请稍后重试。",
+                            Error::Http(503) => "备份目录条目超过预览上限。",
+                            other => read_notice(other),
+                        };
+                        view! { <p class="list-empty" role="status">{message}</p> }.into_any()
                     }
                 })
             }}
@@ -523,50 +616,6 @@ fn archive_table(
             <button class="quiet" type="button" disabled={current >= count}
                 on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
         </div>
-    }
-}
-
-#[component]
-fn RetentionPanel() -> impl IntoView {
-    let preview = Action::new_local(|_: &()| async {
-        api::get::<RetentionPreview>("api/backup/retention-preview")
-            .await?
-            .validate()
-    });
-    let page = RwSignal::new(1_usize);
-    let busy = move || preview.pending().get();
-    view! {
-        <section class="module-panel configuration-panel" aria-labelledby="backup-retention-heading"
-            aria-busy=move || if busy() { "true" } else { "false" }>
-            <div class="overview-heading">
-                <h2 id="backup-retention-heading">"生效的本地保留策略"</h2>
-                <button class="quiet" type="button" disabled=busy on:click=move |_| {
-                    if !preview.pending().get_untracked() {
-                        page.set(1);
-                        preview.dispatch(());
-                    }
-                }>"预览清理候选"</button>
-            </div>
-            {move || {
-                if busy() {
-                    return view! { <p class="list-empty" role="status">"正在计算清理候选…"</p> }.into_any();
-                }
-                preview.value().with(|result| match result {
-                    None => ().into_any(),
-                    Some(Ok(result)) => retention_details(result, page).into_any(),
-                    Some(Err(error)) => {
-                        let message = match error {
-                            Error::Http(403) => "当前会话无预览权限，或备份目录无法读取。",
-                            Error::Http(404) => "此实例未提供本地保留策略预览。",
-                            Error::Http(409) => "备份服务繁忙，请稍后重试。",
-                            Error::Http(503) => "备份目录条目超过预览上限。",
-                            other => read_notice(other),
-                        };
-                        view! { <p class="list-empty" role="status">{message}</p> }.into_any()
-                    }
-                })
-            }}
-        </section>
     }
 }
 
@@ -734,6 +783,34 @@ fn preflight_panel(selection: &ArchivePreflight) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_only_changes_in_loaded_backup_policy_snapshots() {
+        let saved = SavedBackupSettings {
+            enable: true,
+            schedule: "9 3 * * *".into(),
+            keep_count: 4,
+            keep_days: 14,
+        };
+        assert_eq!(saved.differing_fields(None, None), [None; 4]);
+        assert_eq!(
+            saved.differing_fields(Some((false, None)), None),
+            [Some("启停状态"), None, None, None]
+        );
+        assert_eq!(
+            saved.differing_fields(Some((true, Some(" 9 3 * * * "))), Some((4, 14))),
+            [None; 4]
+        );
+        assert_eq!(
+            saved.differing_fields(Some((false, Some("0 3 * * *"))), Some((7, 0))),
+            [
+                Some("启停状态"),
+                Some("UTC 计划"),
+                Some("保留份数"),
+                Some("保留天数")
+            ]
+        );
+    }
 
     #[test]
     fn saved_backup_settings_projects_schedule_and_retention() {
