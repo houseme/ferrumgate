@@ -33,6 +33,7 @@ const STATS: &str = "/api/docker/containers/0123456789ab/stats";
 const IMAGES: &str = "/api/docker/images";
 const IMAGE_HISTORY_ROUTE: &str = "/api/docker/images/{id}/history";
 const IMAGE_ID: &str = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+const IMAGE_DISK_USAGE: &str = "/api/docker/disk-usage/images";
 const VOLUMES: &str = "/api/docker/volumes";
 const NETWORKS: &str = "/api/docker/networks";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -199,6 +200,28 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                                          "Tags":["engine-private-tag"]},
                                         {"Created":1699999999,"Size":0,"Id":"<missing>"}
                                     ]"#)),
+                                }
+                            }
+                            "/v1.44/system/df" => {
+                                assert_eq!(req.uri().query(), Some("type=image"));
+                                match container_mode.load(Ordering::Relaxed) {
+                                    1 => (StatusCode::BAD_REQUEST, Bytes::from_static(br#"{"message":"engine-private-error"}"#)),
+                                    2 => (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1])),
+                                    3 => (StatusCode::OK, Bytes::from(serde_json::to_vec(&json!({"Images": vec![json!({}); 1001]})).unwrap())),
+                                    4 => (StatusCode::OK, Bytes::from_static(br#"{"LayersSize":-1,"Images":[]}"#)),
+                                    5 => (StatusCode::OK, Bytes::from_static(br#"{"Images":[]}"#)),
+                                    6 => (StatusCode::OK, Bytes::from_static(br#"{"LayersSize":0,"Images":null}"#)),
+                                    7 => (StatusCode::OK, Bytes::from_static(br#"{"LayersSize":700}"#)),
+                                    _ => (StatusCode::OK, Bytes::from_static(br#"{
+                                        "LayersSize":49152,
+                                        "Images":[
+                                            {"Id":"engine-private-one","Size":32768,"SharedSize":16384,"Labels":{"private":"engine-private-label"}},
+                                            {"Id":"engine-private-two","Size":32768,"SharedSize":16384,"RepoTags":["engine-private-tag"]}
+                                        ],
+                                        "Containers":[{"SizeRw":8192,"Command":"engine-private-command"}],
+                                        "Volumes":[{"Mountpoint":"/engine-private-mount"}],
+                                        "BuildCache":[{"Description":"engine-private-cache"}]
+                                    }"#)),
                                 }
                             }
                             "/volumes" => {
@@ -370,7 +393,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         StatusCode::BAD_REQUEST
     );
     let image_history = format!("{IMAGES}/{IMAGE_ID}/history");
-    for path in [IMAGES, VOLUMES, NETWORKS, &image_history] {
+    for path in [IMAGES, VOLUMES, NETWORKS, &image_history, IMAGE_DISK_USAGE] {
         for (credential, expected) in [
             (None, StatusCode::UNAUTHORIZED),
             (Some(wrong_scope.as_str()), StatusCode::FORBIDDEN),
@@ -416,7 +439,13 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
         document["paths"]["/api/docker/containers/{id}/stats"]["get"]["x-required-scope"],
         "docker:read"
     );
-    for path in [IMAGES, IMAGE_HISTORY_ROUTE, VOLUMES, NETWORKS] {
+    for path in [
+        IMAGES,
+        IMAGE_HISTORY_ROUTE,
+        VOLUMES,
+        NETWORKS,
+        IMAGE_DISK_USAGE,
+    ] {
         assert_eq!(
             document["paths"][path]["get"]["x-required-scope"],
             "docker:read"
@@ -582,6 +611,39 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     let (status, body) = call(address, Method::GET, &image_history, Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
+
+    container_mode.store(0, Ordering::Relaxed);
+    for credential in [&reader, &writer] {
+        let before = reads.load(Ordering::Relaxed);
+        let (status, body) = call(
+            address,
+            Method::GET,
+            &format!("{IMAGE_DISK_USAGE}?type=volume&verbose=true"),
+            Some(credential),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"totalBytes":49152,"imageCount":2})
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), before + 1);
+    }
+    for mode in [1, 2, 3, 4, 7] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, IMAGE_DISK_USAGE, Some(&reader)).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private-"));
+    }
+    for mode in [5, 6] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, IMAGE_DISK_USAGE, Some(&reader)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"totalBytes":0,"imageCount":0})
+        );
+    }
 
     container_mode.store(0, Ordering::Relaxed);
     for credential in [&reader, &writer] {

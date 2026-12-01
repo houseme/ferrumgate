@@ -10,7 +10,7 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiRouter};
 use fg_config::{ConfigStore, Loaded};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::Value;
 use tokio::{sync::Semaphore, time::timeout};
 
@@ -78,6 +78,21 @@ struct InventoryNetwork {
 struct ImageHistoryEntry {
     created: i64,
     size: i64,
+}
+
+#[derive(Deserialize)]
+struct EngineImageDiskUsage {
+    #[serde(default, rename = "LayersSize")]
+    total_bytes: u64,
+    #[serde(rename = "Images", deserialize_with = "Option::deserialize")]
+    images: Option<Vec<IgnoredAny>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageDiskUsage {
+    total_bytes: u64,
+    image_count: usize,
 }
 
 // Deserialize only fields allowed in the management response. Engine details
@@ -206,6 +221,7 @@ impl Inventory {
         let stats = self.clone();
         let images = self.clone();
         let image_history = self.clone();
+        let image_disk_usage = self.clone();
         let volumes = self.clone();
         let networks = self.clone();
         router
@@ -248,6 +264,12 @@ impl Inventory {
                 move |Path(id): Path<String>| async move {
                     image_history.image_history(&id).await.map(Json)
                 },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/disk-usage/images",
+                "Read aggregate disk usage for local Docker images",
+                move || async move { image_disk_usage.image_disk_usage().await.map(Json) },
             )
             .route(
                 Method::GET,
@@ -407,6 +429,25 @@ impl Inventory {
         })
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Docker image not found"))
+    }
+
+    async fn image_disk_usage(&self) -> Result<ImageDiskUsage, ApiError> {
+        self.read(async {
+            // Pin the schema and guarantee Engine honors the image-only filter.
+            let usage: EngineImageDiskUsage = self
+                .client
+                .inventory_json("/v1.44/system/df?type=image", MAX_RESOURCE_LIST_BYTES)
+                .await?;
+            let image_count = usage.images.as_ref().map_or(0, Vec::len);
+            if image_count > MAX_RESOURCE_LIST_ITEMS {
+                return Err(DockerError::Protocol("Too many Docker images".into()));
+            }
+            Ok(ImageDiskUsage {
+                total_bytes: usage.total_bytes,
+                image_count,
+            })
+        })
+        .await
     }
 
     async fn volumes(&self) -> Result<Vec<InventoryVolume>, ApiError> {
