@@ -441,6 +441,112 @@ fn api_docs_rejects_uncompiled_network_modules() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(
+    feature = "mod-backup",
+    feature = "mod-storage",
+    feature = "mod-notify"
+))]
+#[test]
+fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    const INVALID: &[u8] = b"invalid deployment config";
+    for file in ["backup.json", "notify.json"] {
+        std::fs::write(config.path().join(file), INVALID)?;
+    }
+
+    for modules in [&["backup"][..], &["notify"][..], &["backup", "notify"][..]] {
+        let directory = output.path().join(modules.join("-"));
+        export(config.path(), &directory, modules)?;
+        let spec: Value = serde_json::from_slice(&std::fs::read(directory.join("openapi.json"))?)?;
+        let markdown = std::fs::read_to_string(directory.join("API.md"))?;
+        for (module, path, method, scope) in [
+            ("backup", "/api/backup/status", "get", "backup:read"),
+            ("backup", "/api/backup/settings", "put", "backup:write"),
+            ("backup", "/api/backup/run", "post", "backup:write"),
+            ("notify", "/api/notify/channels", "get", "notify:read"),
+            ("notify", "/api/notify/pending", "delete", "notify:write"),
+            (
+                "notify",
+                "/api/notify/rules/{key}/preview",
+                "post",
+                "notify:write",
+            ),
+        ] {
+            let present = modules.contains(&module);
+            assert_eq!(markdown.contains(path), present, "{path}");
+            if present {
+                assert_eq!(
+                    spec["paths"][path][method]["x-required-scope"], scope,
+                    "{path}"
+                );
+                assert_eq!(
+                    spec["paths"][path][method]["x-token-allowed"], true,
+                    "{path}"
+                );
+            } else {
+                assert!(spec["paths"][path].is_null(), "unexpected {path}");
+            }
+        }
+
+        let download = &spec["paths"]["/api/system/backup"]["get"];
+        let preflight = &spec["paths"]["/api/system/restore/preflight"]["post"];
+        if cfg!(unix) && modules.contains(&"backup") {
+            assert_eq!(download["x-token-allowed"], false);
+            assert_eq!(download["x-stream"], true);
+            assert_eq!(preflight["x-token-allowed"], false);
+            assert_eq!(
+                preflight["x-upload-max-bytes"],
+                fg_backup::limits::MAX_UPLOAD_BYTES as u64
+            );
+            assert!(markdown.contains("/api/system/restore/preflight"));
+        } else {
+            assert!(download.is_null());
+            assert!(preflight.is_null());
+        }
+        assert!(spec["paths"]["/api/storage/mounts"].is_null());
+        assert!(spec["paths"]["/api/backup/secrets"].is_null());
+    }
+    assert_eq!(std::fs::read_dir(config.path())?.count(), 2);
+    for file in ["backup.json", "notify.json"] {
+        assert_eq!(std::fs::read(config.path().join(file))?, INVALID);
+    }
+    Ok(())
+}
+
+#[cfg(any(
+    not(all(feature = "mod-backup", feature = "mod-storage")),
+    not(feature = "mod-notify")
+))]
+#[test]
+fn api_docs_rejects_uncompiled_backup_or_notify() -> Result<()> {
+    let output = tempfile::tempdir()?;
+    for (module, built) in [
+        (
+            "backup",
+            cfg!(all(feature = "mod-backup", feature = "mod-storage")),
+        ),
+        ("notify", cfg!(feature = "mod-notify")),
+    ] {
+        if built {
+            continue;
+        }
+        let result = Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .arg("api-docs")
+            .arg(output.path())
+            .args(["--module", module])
+            .output()?;
+        assert!(!result.status.success());
+        let error = String::from_utf8(result.stderr)?;
+        assert!(
+            error.contains(&format!("API documentation module {module} is not built")),
+            "{error}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(output.path())?.count(), 0);
+    Ok(())
+}
+
 fn check_snapshots(mut spec: Value, markdown: &str) -> Result<()> {
     // Canonicalize object keys across serde_json feature combinations.
     // Keep array order and all schema and operation metadata in the digest.
