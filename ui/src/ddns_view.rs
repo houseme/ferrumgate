@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use leptos::{html, prelude::*};
 use serde::{Deserialize, de::DeserializeOwned};
 use wasm_bindgen_futures::spawn_local;
@@ -65,6 +67,54 @@ struct Record {
     group: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecordComparison {
+    active_task: bool,
+    added: Vec<String>,
+    removed: Vec<String>,
+    changed: Vec<String>,
+    order_changed: bool,
+}
+
+impl RecordComparison {
+    fn validate(self) -> Result<Self, Error> {
+        if self.added.len() + self.changed.len() > SAVED_RECORD_LIMIT
+            || self.removed.len() + self.changed.len() > SAVED_RECORD_LIMIT
+            || (!self.active_task
+                && (!self.removed.is_empty() || !self.changed.is_empty() || self.order_changed))
+        {
+            return Err(Error::BadResponse);
+        }
+        let mut keys = HashSet::with_capacity(self.change_count());
+        if !self
+            .groups()
+            .into_iter()
+            .flat_map(|(_, keys)| keys)
+            .all(|key| valid_task_key(key) && keys.insert(key.as_str()))
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+
+    fn groups(&self) -> [(&'static str, &[String]); 3] {
+        [
+            ("新增", &self.added),
+            ("移除", &self.removed),
+            ("已修改", &self.changed),
+        ]
+    }
+
+    fn change_count(&self) -> usize {
+        self.added.len() + self.removed.len() + self.changed.len()
+    }
+
+    fn page_count(&self) -> usize {
+        self.change_count().div_ceil(DEFAULT_PAGE_SIZE).max(1)
+    }
+}
+
 enum Load<T> {
     Pending,
     Ready(T),
@@ -97,6 +147,10 @@ fn saved_task_path(key: &str) -> Option<String> {
 
 fn saved_records_path(key: &str) -> Option<String> {
     valid_task_key(key).then(|| format!("{TASKS_PATH}/{key}/saved/records"))
+}
+
+fn saved_records_comparison_path(key: &str) -> Option<String> {
+    saved_records_path(key).map(|path| path + "/compare")
 }
 
 fn ddns_notice(error: Error, not_found: &'static str) -> &'static str {
@@ -405,6 +459,7 @@ fn SavedTasksView() -> impl IntoView {
                         <div><dt>"启用状态"</dt><dd>{enabled_badge(task.enable)}</dd></div>
                     </dl>
                     <SavedRecords task_key=task.key.clone() summary_busy=busy pending=saved_records_pending/>
+                    <SavedRecordsComparison task_key=task.key.clone() summary_busy=busy pending=saved_records_pending/>
                 }.into_any(),
             })}
         </section>
@@ -477,6 +532,117 @@ fn SavedRecords(
             })}
         </section>
     }
+}
+
+#[component]
+fn SavedRecordsComparison(
+    task_key: String,
+    summary_busy: Memo<bool>,
+    pending: RwSignal<bool>,
+) -> impl IntoView {
+    let result = RwSignal::new(None::<Load<RecordComparison>>);
+    let page = RwSignal::new(1_usize);
+    let path = saved_records_comparison_path(&task_key);
+    let has_path = path.is_some();
+    let compare = move |_| {
+        if summary_busy.get_untracked() || pending.get_untracked() {
+            return;
+        }
+        let Some(path) = path.clone() else { return };
+        let requested = page.get_untracked();
+        batch(|| {
+            pending.set(true);
+            result.set(Some(Load::Pending));
+        });
+        spawn_local(async move {
+            let response = match api::get::<RecordComparison>(&path)
+                .await
+                .and_then(RecordComparison::validate)
+            {
+                Ok(diff) => Load::Ready(diff),
+                Err(Error::Http(409)) => Load::Failed("任务或记录配置无效，或记录数超过对比上限。"),
+                Err(Error::Http(503)) => Load::Failed("已保存配置读取繁忙，请稍后重试。"),
+                Err(error) => Load::Failed(ddns_notice(
+                    error,
+                    "找不到已保存任务，或此实例未提供记录对比接口。",
+                )),
+            };
+            batch(|| {
+                if let Load::Ready(diff) = &response {
+                    let current = requested.min(diff.page_count());
+                    if current != requested {
+                        let _ = page.try_set(current);
+                    }
+                }
+                let _ = result.try_set(Some(response));
+                let _ = pending.try_set(false);
+            });
+        });
+    };
+
+    view! {
+        <section aria-labelledby="ddns-record-comparison-heading">
+            <h3 id="ddns-record-comparison-heading">"DNS 记录差异"</h3>
+            <p class="help">"以当前配置为基准，比较已保存记录的元数据和顺序。"</p>
+            <button type="button" class="quiet" disabled=move || !has_path || summary_busy.get() || pending.get()
+                on:click=compare>
+                {move || if result.with(Option::is_none) { "对比已保存与当前记录" } else { "重新对比记录" }}
+            </button>
+            {move || result.with(|result| match result {
+                None => ().into_any(),
+                Some(Load::Pending) => status("正在对比已保存与当前 DNS 记录…"),
+                Some(Load::Failed(reason)) => status(reason),
+                Some(Load::Ready(diff)) => record_comparison_view(diff, page),
+            })}
+        </section>
+    }
+}
+
+fn record_comparison_view(diff: &RecordComparison, page: RwSignal<usize>) -> AnyView {
+    let count = diff.page_count();
+    let number = page.get().clamp(1, count);
+    let changes = diff
+        .groups()
+        .into_iter()
+        .flat_map(|(label, keys)| keys.iter().map(move |key| (label, key)));
+    let rows = changes
+        .skip((number - 1) * DEFAULT_PAGE_SIZE)
+        .take(DEFAULT_PAGE_SIZE)
+        .map(|(label, key)| view! { <tr><th scope="row">{key.clone()}</th><td>{label}</td></tr> })
+        .collect_view();
+    let added = diff.added.len();
+    let removed = diff.removed.len();
+    let changed = diff.changed.len();
+    let task = if diff.active_task {
+        "存在"
+    } else {
+        "不存在"
+    };
+    let order = if !diff.active_task {
+        "无当前任务可比较"
+    } else if diff.order_changed {
+        "有变更"
+    } else {
+        "无变更"
+    };
+    view! {
+        <dl class="metrics">
+            <div><dt>"当前配置中的任务"</dt><dd>{task}</dd></div>
+            <div><dt>"新增记录"</dt><dd>{added}</dd></div>
+            <div><dt>"移除记录"</dt><dd>{removed}</dd></div>
+            <div><dt>"元数据变更"</dt><dd>{changed}</dd></div>
+            <div><dt>"共同记录顺序"</dt><dd>{order}</dd></div>
+        </dl>
+        {(diff.change_count() > 0).then(|| view! {
+            <div class="configuration-table">
+                <table aria-label="已保存与当前 DNS 记录的差异">
+                    <thead><tr><th scope="col">"记录标识"</th><th scope="col">"差异"</th></tr></thead>
+                    <tbody>{rows}</tbody>
+                </table>
+            </div>
+            {page_controls("记录差异分页", number, count, None, move |number| page.set(number))}
+        })}
+    }.into_any()
 }
 
 fn saved_tasks_table(
@@ -668,7 +834,10 @@ fn page_controls(
 
 #[cfg(test)]
 mod tests {
-    use super::{SavedTasksPage, Task, records_path, saved_records_path, saved_task_path};
+    use super::{
+        RecordComparison, SavedTasksPage, Task, records_path, saved_records_comparison_path,
+        saved_records_path, saved_task_path,
+    };
     use serde_json::json;
 
     #[test]
@@ -684,6 +853,10 @@ mod tests {
         assert_eq!(
             saved_records_path("wan_1-edge").as_deref(),
             Some("api/ddns/tasks/wan_1-edge/saved/records")
+        );
+        assert_eq!(
+            saved_records_comparison_path("wan_1-edge").as_deref(),
+            Some("api/ddns/tasks/wan_1-edge/saved/records/compare")
         );
         assert!(records_path(&"a".repeat(64)).is_some());
         assert!(saved_task_path(&"a".repeat(64)).is_some());
@@ -709,6 +882,10 @@ mod tests {
             );
             assert!(
                 saved_records_path(key).is_none(),
+                "unexpected accepted key {key:?}"
+            );
+            assert!(
+                saved_records_comparison_path(key).is_none(),
                 "unexpected accepted key {key:?}"
             );
         }
@@ -755,5 +932,40 @@ mod tests {
         assert!(parse(&page).validate(50).is_ok());
         page["limit"] = json!(1);
         assert!(parse(&page).validate(50).is_err());
+    }
+
+    #[test]
+    fn record_comparison_validates_bounded_disjoint_changes() {
+        let parse = |body: &str| serde_json::from_str::<RecordComparison>(body).unwrap();
+        let response = r#"{"activeTask":true,"added":["new-2","new-1"],"removed":["old"],
+            "changed":["existing"],"orderChanged":true}"#;
+        let diff = parse(response).validate().unwrap();
+        assert_eq!(diff.added, ["new-2", "new-1"]);
+        assert_eq!(diff.change_count(), 4);
+        assert!(diff.order_changed);
+        assert!(
+            parse(&response.replace("existing", "new-1"))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            parse(&response.replace("existing", "bad/key"))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            parse(&response.replace("activeTask\":true", "activeTask\":false"))
+                .validate()
+                .is_err()
+        );
+
+        let mut diff = parse(
+            r#"{"activeTask":false,"added":[],"removed":[],"changed":[],"orderChanged":false}"#,
+        );
+        diff.added = (0..1_000).map(|key| format!("new-{key}")).collect();
+        let mut diff = diff.validate().unwrap();
+        assert_eq!(diff.page_count(), 20);
+        diff.added.push("new-1000".into());
+        assert!(diff.validate().is_err());
     }
 }

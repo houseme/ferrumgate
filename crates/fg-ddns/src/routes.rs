@@ -18,6 +18,7 @@
 //! | GET | `/api/ddns/tasks-saved` | optional `offset` and `limit` query | page of redacted task metadata in saved order |
 //! | GET | `/api/ddns/tasks/{key}/saved` | — | redacted task metadata from the managed configuration file |
 //! | GET | `/api/ddns/tasks/{key}/saved/records` | — | redacted record inventory in saved order |
+//! | GET | `/api/ddns/tasks/{key}/saved/records/compare` | — | differences in saved and active record metadata |
 //! | POST | `/api/ddns/tasks/{key}/copy` | `Task` | created `TaskView` (fresh key, secrets filled from the source) |
 //! | PUT | `/api/ddns/tasks/{key}` | `Task` | replaced `TaskView` (`********`/empty secret values keep the stored ones) |
 //! | DELETE | `/api/ddns/tasks/{key}` | — | `{"removed":1}` — managed staging only supports unused, disabled task drafts |
@@ -142,6 +143,9 @@ pub(crate) fn mount_admin(
     let saved_task_worker = worker.clone();
     let saved_records_store = store.clone();
     let saved_records_worker = worker.clone();
+    let compare_records_store = store.clone();
+    let compare_records_worker = worker.clone();
+    let compare_records_config = tasks.config.clone();
     let saved_tasks_store = store.clone();
     let saved_tasks_worker = worker.clone();
     let task_delete_store = store.clone();
@@ -269,9 +273,29 @@ pub(crate) fn mount_admin(
                 with_managed_config(
                     saved_records_store,
                     saved_records_worker,
+                    move |_, _, config| Ok((saved_record_inventory(config.tasks, &key)?, false)),
+                )
+                .await
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/ddns/tasks/{key}/saved/records/compare",
+            "Compare saved and active DDNS record metadata",
+            move |Path(key): Path<String>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(
+                    compare_records_store,
+                    compare_records_worker,
                     move |_, _, config| {
-                        let (_, task) = unique_managed_task(config.tasks, &key)?;
-                        Ok((redacted_record_inventory(&task.records, true)?, false))
+                        let saved = saved_record_inventory(config.tasks, &key)?;
+                        let active = {
+                            let config = compare_records_config.blocking_read();
+                            managed_record_inventory(&config.tasks, &key)?
+                        };
+                        Ok((compare_record_inventory(&saved, active.as_deref()), false))
                     },
                 )
                 .await
@@ -303,7 +327,9 @@ pub(crate) fn mount_admin(
             "List active DDNS record metadata without record values",
             move |Path(key): Path<String>| async move {
                 let config = records_config.read().await;
-                managed_record_inventory(&config.tasks, &key).map(Json)
+                managed_record_inventory(&config.tasks, &key)?
+                    .map(Json)
+                    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))
             },
         )
         .upload_route(
@@ -495,7 +521,7 @@ pub(crate) fn mount_admin(
         )
 }
 
-#[derive(serde::Serialize)]
+#[derive(PartialEq, Eq, serde::Serialize)]
 struct ManagedRecord {
     key: String,
     enable: bool,
@@ -631,21 +657,70 @@ fn saved_tasks_page(tasks: &[Task], offset: u32, limit: u16) -> Value {
     })
 }
 
-fn managed_record_inventory(tasks: &[Task], key: &str) -> Result<Vec<ManagedRecord>, ApiError> {
+fn saved_record_inventory(tasks: Vec<Task>, key: &str) -> Result<Vec<ManagedRecord>, ApiError> {
+    let (_, task) = unique_managed_task(tasks, key)?;
+    redacted_record_inventory(&task.records, true)
+}
+
+fn managed_record_inventory(
+    tasks: &[Task],
+    key: &str,
+) -> Result<Option<Vec<ManagedRecord>>, ApiError> {
     if !valid_key(key) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
     }
     let mut matching = tasks.iter().filter(|task| task.key == key);
-    let task = matching
-        .next()
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
+    let Some(task) = matching.next() else {
+        return Ok(None);
+    };
     if matching.next().is_some() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "ambiguous DDNS task key",
         ));
     }
-    redacted_record_inventory(&task.records, false)
+    redacted_record_inventory(&task.records, false).map(Some)
+}
+
+fn compare_record_inventory(saved: &[ManagedRecord], active: Option<&[ManagedRecord]>) -> Value {
+    let active_task = active.is_some();
+    let active = active.unwrap_or_default();
+    let active_by_key: HashMap<_, _> = active
+        .iter()
+        .map(|record| (record.key.as_str(), record))
+        .collect();
+    let saved_keys: HashSet<_> = saved.iter().map(|record| record.key.as_str()).collect();
+
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    for record in saved {
+        let key = record.key.as_str();
+        match active_by_key.get(key) {
+            None => added.push(key),
+            Some(active) if *active != record => changed.push(key),
+            Some(_) => {}
+        }
+    }
+    let removed: Vec<_> = active
+        .iter()
+        .map(|record| record.key.as_str())
+        .filter(|key| !saved_keys.contains(key))
+        .collect();
+    let order_changed = !saved
+        .iter()
+        .map(|record| record.key.as_str())
+        .filter(|key| active_by_key.contains_key(key))
+        .eq(active
+            .iter()
+            .map(|record| record.key.as_str())
+            .filter(|key| saved_keys.contains(key)));
+    json!({
+        "activeTask": active_task,
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "orderChanged": order_changed,
+    })
 }
 
 fn redacted_record_inventory(
@@ -2692,6 +2767,49 @@ mod tests {
             redacted_record_inventory(&records, true),
             Err(error) if error.status == StatusCode::CONFLICT
         ));
+    }
+
+    #[test]
+    fn record_comparison_ignores_private_fields_and_preserves_shared_order() {
+        let record = |key: &str| Record {
+            key: key.into(),
+            zone: "example.test".into(),
+            sub: "@".into(),
+            ..Record::default()
+        };
+        let active = [
+            record("drop-z"),
+            record("keep-a"),
+            record("drop-a"),
+            record("keep-b"),
+        ];
+        let saved = [
+            record("new-z"),
+            Record {
+                value: "fixture-private-value".into(),
+                line: "fixture-private-line".into(),
+                remark: "fixture-private-remark".into(),
+                ..record("keep-a")
+            },
+            record("new-a"),
+            record("keep-b"),
+        ];
+        let active = redacted_record_inventory(&active, false).expect("active records");
+        let saved = redacted_record_inventory(&saved, true).expect("saved records");
+        assert_eq!(
+            compare_record_inventory(&saved, Some(&active)),
+            json!({
+                "activeTask":true, "added":["new-z","new-a"], "removed":["drop-z","drop-a"],
+                "changed":[], "orderChanged":false,
+            })
+        );
+        assert_eq!(
+            compare_record_inventory(&saved, None),
+            json!({
+                "activeTask":false, "added":["new-z","keep-a","new-a","keep-b"], "removed":[],
+                "changed":[], "orderChanged":false,
+            })
+        );
     }
 
     #[test]

@@ -298,6 +298,39 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert!(!headers.contains_key("x-ferrumgate-activation"));
     assert_eq!(serde_json::from_slice::<Value>(&records)?, active_records);
 
+    let compare_records_path = "/api/ddns/tasks/012345abcdef/saved/records/compare";
+    for (path, credential, expected_status) in [
+        (compare_records_path, None, StatusCode::UNAUTHORIZED),
+        (
+            "/api/ddns/tasks/missing/saved/records/compare",
+            Some(token.as_str()),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/ddns/tasks/invalid.key/saved/records/compare",
+            Some(token.as_str()),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, bytes) = request(address, Method::GET, path, credential).await?;
+        assert_eq!(status, expected_status);
+        assert!(!std::str::from_utf8(&bytes)?.contains("fixture-ddns-"));
+    }
+    let (status, headers, difference) = request_with_body(
+        address,
+        Method::GET,
+        compare_records_path,
+        Some(&token),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&difference)?,
+        json!({"activeTask":true,"added":[],"removed":[],"changed":[],"orderChanged":false})
+    );
+
     let (status, empty_records) = request(
         address,
         Method::GET,
@@ -878,6 +911,13 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     let (status, records) = request(address, Method::GET, saved_records_path, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Vec<Value>>(&records)?, with_draft);
+    let (status, difference) =
+        request(address, Method::GET, compare_records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&difference)?,
+        json!({"activeTask":true,"added":["desk-draft"],"removed":[],"changed":["112345abcdef"],"orderChanged":true})
+    );
     assert_eq!(store.load_raw("ddns")?.as_deref(), Some(drafted.as_slice()));
     assert_eq!(store.versions("ddns")?.len(), 8);
 
@@ -1167,6 +1207,18 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     .await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&records)?, json!([]));
+    let (status, difference) = request(
+        address,
+        Method::GET,
+        "/api/ddns/tasks/spare/saved/records/compare",
+        Some(&token),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&difference)?,
+        json!({"activeTask":false,"added":[],"removed":[],"changed":[],"orderChanged":false})
+    );
     let last_page = "/api/ddns/tasks-saved?offset=2";
     let (status, bytes) = request(address, Method::GET, last_page, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);
