@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -41,14 +41,26 @@ pub(crate) use crate::legacy_config::Settings;
 pub(crate) struct Config {
     pub disabled_modules: Vec<String>,
     pub settings: Settings,
-    pub routes: Routes,
-    pub tls: Tls,
+    pub web: Vec<WebConfig>,
     pub acme: Option<AcmeConfig>,
     pub tcp_forward: Vec<TcpForward>,
     pub udp_forward: Vec<UdpForward>,
     /// WP-31 ssl.json certificate state (empty provider when the file is
     /// absent); the renewal scheduler keeps the live generation current.
     pub certs: Arc<crate::certs::SslState>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct WebStartup {
+    pub key: String,
+    pub listen: SocketAddr,
+    pub tls: bool,
+}
+
+pub(crate) struct WebConfig {
+    pub startup: WebStartup,
+    pub routes: Routes,
+    pub tls: Tls,
     pub authenticator: Option<Arc<crate::web::auth::Authenticator>>,
 }
 
@@ -559,22 +571,29 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
     .await?;
     Ok(Config {
         disabled_modules,
-        tls,
         acme,
         tcp_forward,
         udp_forward,
+        web: vec![WebConfig {
+            startup: WebStartup {
+                key: String::new(),
+                listen: settings.listen,
+                tls: settings.tls,
+            },
+            tls,
+            routes: Routes {
+                by_host,
+                wildcards,
+                panels: None,
+                default_error_page: None,
+                observations: None,
+                rate_limits: None,
+                access_logs: false,
+            },
+            authenticator: None,
+        }],
         settings,
-        routes: Routes {
-            by_host,
-            wildcards,
-            panels: None,
-            default_error_page: None,
-            observations: None,
-            rate_limits: None,
-            access_logs: false,
-        },
         certs,
-        authenticator: None,
     })
 }
 

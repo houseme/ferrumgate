@@ -231,7 +231,8 @@ passes = 1
             ),
         )?;
         let config = config::load(&path, std::sync::Arc::default()).await?;
-        let proxy = Proxy::new(config.routes, &config.settings, config.tls.client);
+        let web = config.web.into_iter().next().unwrap();
+        let proxy = Proxy::new(web.routes, &config.settings, web.tls.client);
         let events = EventBus::default();
         let (send, mut receive) = mpsc::unbounded_channel();
         let _subscription = events.subscribe(move |event| {

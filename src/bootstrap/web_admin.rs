@@ -541,6 +541,18 @@ where
                 config.settings.enable,
                 config.settings.stats_enabled,
                 config.settings.response_header_timeout_ms,
+                config
+                    .listeners
+                    .iter()
+                    .filter(|listener| listener.enable)
+                    .map(|listener| {
+                        let ip = listener
+                            .listen_ip
+                            .parse::<std::net::IpAddr>()
+                            .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into());
+                        (listener.key.clone(), ip, listener.port, listener.tls)
+                    })
+                    .collect::<Vec<_>>(),
             )
         };
         let previous = restart_settings(&config);

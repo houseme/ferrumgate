@@ -126,7 +126,9 @@ async fn nginx_import_previews_saves_and_serves_after_reload() -> Result<()> {
     );
     assert_eq!(store.load_raw("webservice")?, before);
 
-    let (status, rejected) = import(&mut client, Some(token), &separate, true, true).await?;
+    let conflict =
+        format!("server {{ listen 127.0.0.2:{active}; server_name conflict.test; return 444; }}");
+    let (status, rejected) = import(&mut client, Some(token), &conflict, true, true).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
     assert_eq!(store.load_raw("webservice")?, before);
     let (status, saved) = import(&mut client, Some(token), &separate, true, false).await?;

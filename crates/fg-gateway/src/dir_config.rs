@@ -1,8 +1,6 @@
 //! WP-39 step 8 prerequisite: assemble the runtime `Config` from the new
 //! configuration directory — `ferrumgate.json` + `webservice.json` +
-//! `ssl.json` (+ optional `portforward.json`). v1 serves the first
-//! enabled listener (the shape `fgate migrate` produces); extra enabled
-//! listeners are rejected until multi-listener serving lands.
+//! `ssl.json` (+ optional `portforward.json`).
 #![allow(dead_code)]
 
 use std::sync::Arc;
@@ -14,7 +12,9 @@ use serde::Deserialize;
 use tokio::{fs, io::AsyncReadExt};
 
 use crate::acme::Managed;
-use crate::config::{Config, Settings as LegacySettings};
+use crate::config::{Config, Settings as LegacySettings, WebConfig, WebStartup};
+use crate::server::Generation;
+use crate::tls::{self, MinimumVersion, ServerTls, Tls};
 use crate::web::model::{
     FileConfig as WebFileConfig, Listener, MAX_RESPONSE_HEADER_TIMEOUT_MS, Settings as WebSettings,
 };
@@ -22,6 +22,7 @@ use crate::web::{
     auth::{Authenticator, shared::AuthUser},
     obs::passive,
     panel::{PanelStore, validate_panels},
+    validate::active_listeners,
 };
 
 /// The management settings file (fg-core owns its schema).
@@ -54,10 +55,10 @@ async fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Resu
 pub(crate) async fn load(
     dir: &Path,
     _managed: Arc<Managed>,
-    previous_routes: Option<&crate::config::Routes>,
+    previous: Option<&Generation>,
     web_auth_events: Option<&EventBus>,
 ) -> Result<Config> {
-    load_inner(dir, previous_routes, false, web_auth_events).await
+    load_inner(dir, previous, false, web_auth_events).await
 }
 
 pub(crate) async fn check(dir: &Path) -> Result<Config> {
@@ -66,7 +67,7 @@ pub(crate) async fn check(dir: &Path) -> Result<Config> {
 
 async fn load_inner(
     dir: &Path,
-    previous_routes: Option<&crate::config::Routes>,
+    previous: Option<&Generation>,
     checking: bool,
     web_auth_events: Option<&EventBus>,
 ) -> Result<Config> {
@@ -85,19 +86,23 @@ async fn load_inner(
         "webservice.json settings.responseHeaderTimeoutMs must be in 1..={MAX_RESPONSE_HEADER_TIMEOUT_MS}"
     );
 
+    let listeners = active_listeners(webservice.settings.enable, &webservice.listeners)?;
     let default_listener = Listener::default();
-    let listener = first_enabled_listener(&webservice)?.unwrap_or(&default_listener);
-    let legacy_settings = derive_settings(&management, listener, &webservice.settings);
-    let minimum = crate::tls::MinimumVersion::parse(&listener.min_tls)
-        .map_err(|reason| anyhow::anyhow!("webservice.json listener minTls: {reason}"))?;
+    let primary = listeners.first().copied().unwrap_or(&default_listener);
+    let legacy_settings = derive_settings(&management, primary, &webservice.settings);
 
     // The web model owns its certificates in ssl.json (WP-31); the TOML
     // certificate list is gone.
     let ssl_config = crate::certs::read_config(dir)
         .await
         .context("准备证书（ssl.json）失败")?;
-    let tls_port = (webservice.settings.enable && listener.tls).then_some(listener.port);
-    match crate::certs::validate::preflight_acme(&ssl_config, tls_port) {
+    let ports: Vec<_> = listeners
+        .iter()
+        .filter(|_| webservice.settings.enable)
+        .map(|listener| listener.port)
+        .collect();
+    let https = webservice.settings.enable && listeners.iter().any(|listener| listener.tls);
+    match crate::certs::validate::preflight_acme_on_ports(&ssl_config, https, &ports) {
         Ok(true) if checking => {
             eprintln!(
                 "Warning: directory ACME issuance is unavailable; configured issuers will not be started"
@@ -117,9 +122,9 @@ async fn load_inner(
     let ssl_state = crate::certs::load_config(dir, ssl_config).await;
     let upstream_ca = (!management.upstream_ca_file.is_empty())
         .then(|| std::path::PathBuf::from(&management.upstream_ca_file));
-    let tls = crate::tls::load(
+    let Tls { client, .. } = tls::load(
         dir,
-        listener.tls.then_some(minimum),
+        None,
         Vec::new(),
         upstream_ca.as_deref(),
         std::iter::empty(),
@@ -130,56 +135,27 @@ async fn load_inner(
     .context("编译 TLS 失败")?;
 
     let observations = (webservice.settings.enable && webservice.settings.stats_enabled)
-        .then(|| {
-            passive::prepare(
-                listener,
-                previous_routes.and_then(|routes| routes.observations.as_deref()),
-            )
-        })
+        .then(|| passive::prepare_all(&listeners, previous.and_then(Generation::observations)))
         .transpose()?;
-    let mut routes = crate::web::bridge::compile_routes_with_state(
-        listener,
-        observations,
-        previous_routes.and_then(|routes| routes.rate_limits.as_ref()),
-    )
-    .await
-    .map_err(|errors| anyhow::anyhow!("webservice.json 校验失败：{}", errors.join("；")))?;
-    let authenticator = if listener
-        .sites
-        .iter()
-        .any(|site| site.enable && (site.web_auth || site.basic_auth))
-    {
-        let settings = &webservice.settings;
-        let mut generated = [0; 32];
-        let secret = if settings.auth_secret.is_empty() {
-            getrandom::fill(&mut generated)
-                .map_err(|error| anyhow::anyhow!("生成站点会话签名密钥失败：{error}"))?;
-            generated.as_slice()
-        } else {
-            settings.auth_secret.as_bytes()
-        };
-        let users = settings
-            .auth_users
+    let has_auth = |listener: &Listener| {
+        listener
+            .sites
             .iter()
-            .map(|user| AuthUser {
-                id: user.id.clone(),
-                name: user.name.clone(),
-                password: user.password.clone(),
-                totp_secret: user.totp_secret.clone(),
-                remark: user.remark.clone(),
-                email: user.email.clone(),
-                display_name: user.display_name.clone(),
-                groups: user.groups.clone(),
-            })
-            .collect();
-        let authenticator = match web_auth_events {
-            Some(events) => Authenticator::with_events(secret, users, events.clone()),
-            None => Authenticator::new(secret, users),
-        };
-        Some(Arc::new(authenticator))
-    } else {
-        None
+            .any(|site| site.enable && (site.web_auth || site.basic_auth))
     };
+    let multi_listener = listeners.len() > 1;
+    let have_auth = listeners.iter().any(|listener| has_auth(listener));
+    let mut generated = [0; 32];
+    let settings = &webservice.settings;
+    let auth_secret = if have_auth && settings.auth_secret.is_empty() {
+        getrandom::fill(&mut generated)
+            .map_err(|error| anyhow::anyhow!("生成站点会话签名密钥失败：{error}"))?;
+        generated.as_slice()
+    } else {
+        settings.auth_secret.as_bytes()
+    };
+    let signing_key = (have_auth && multi_listener)
+        .then(|| aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, auth_secret));
     let panels = PanelStore::new(webservice.panels);
     let problems = validate_panels(&panels.snapshot());
     if !problems.is_empty() {
@@ -189,13 +165,72 @@ async fn load_inner(
             .collect::<Vec<_>>();
         anyhow::bail!("webservice.json 校验失败：{}", reasons.join("；"));
     }
-    if routes
+    let panel_links = listeners
         .iter()
-        .any(|(_, route)| matches!(route.action, crate::config::RouteAction::Panel(_)))
-    {
-        routes.panels = Some(Arc::new(
-            panels.with_generation_links(&webservice.listeners),
-        ));
+        .flat_map(|listener| &listener.sites)
+        .any(|site| site.enable && site.site_type == "panel")
+        .then(|| Arc::new(panels.with_generation_links(&webservice.listeners)));
+    let mut web = Vec::with_capacity(listeners.len());
+    for listener in listeners {
+        let startup = WebStartup {
+            key: listener.key.clone(),
+            listen: listener_address(listener),
+            tls: listener.tls,
+        };
+        let minimum = MinimumVersion::parse(&listener.min_tls)
+            .map_err(|reason| anyhow::anyhow!("webservice.json listener minTls: {reason}"))?;
+        let server = listener
+            .tls
+            .then(|| ServerTls::directory(minimum, ssl_state.provider()))
+            .transpose()
+            .context("编译 TLS 失败")?;
+        // Include the key length so arbitrary directory keys cannot alias the
+        // delimiter used by the existing cookie name function.
+        let namespace = multi_listener.then(|| format!("{}:{}", listener.key.len(), listener.key));
+        let mut routes = crate::web::bridge::compile_routes_with_state(
+            listener,
+            observations.clone(),
+            previous
+                .and_then(|previous| previous.web_routes(&startup))
+                .and_then(|routes| routes.rate_limits.as_ref()),
+            namespace.as_deref(),
+        )
+        .await
+        .map_err(|errors| anyhow::anyhow!("webservice.json 校验失败：{}", errors.join("；")))?;
+        routes.panels.clone_from(&panel_links);
+        let authenticator = has_auth(listener).then(|| {
+            let tag = signing_key
+                .as_ref()
+                .map(|key| aws_lc_rs::hmac::sign(key, listener.key.as_bytes()));
+            let secret = tag.as_ref().map_or(auth_secret, AsRef::as_ref);
+            let users = settings
+                .auth_users
+                .iter()
+                .map(|user| AuthUser {
+                    id: user.id.clone(),
+                    name: user.name.clone(),
+                    password: user.password.clone(),
+                    totp_secret: user.totp_secret.clone(),
+                    remark: user.remark.clone(),
+                    email: user.email.clone(),
+                    display_name: user.display_name.clone(),
+                    groups: user.groups.clone(),
+                })
+                .collect();
+            Arc::new(match web_auth_events {
+                Some(events) => Authenticator::with_events(secret, users, events.clone()),
+                None => Authenticator::new(secret, users),
+            })
+        });
+        web.push(WebConfig {
+            startup,
+            routes,
+            tls: Tls {
+                server,
+                client: client.clone(),
+            },
+            authenticator,
+        });
     }
 
     let portforward = crate::config::load_portforward_json(dir).await?;
@@ -204,31 +239,22 @@ async fn load_inner(
     Ok(Config {
         disabled_modules: management.disabled_modules.clone(),
         settings: legacy_settings,
-        routes,
-        tls,
+        web,
         acme: None,
         tcp_forward,
         udp_forward,
         certs: Arc::new(ssl_state),
-        authenticator,
     })
 }
 
-fn first_enabled_listener(webservice: &WebFileConfig) -> Result<Option<&Listener>> {
-    let mut enabled = webservice
-        .listeners
-        .iter()
-        .filter(|listener| listener.enable);
-    let first = enabled.next();
-    ensure!(
-        first.is_some() || !webservice.settings.enable,
-        "webservice.json 没有启用的监听器"
-    );
-    ensure!(
-        enabled.next().is_none(),
-        "当前版本只支持一个启用的监听器；其余监听器请先停用"
-    );
-    Ok(first)
+fn listener_address(listener: &Listener) -> std::net::SocketAddr {
+    std::net::SocketAddr::new(
+        listener
+            .listen_ip
+            .parse()
+            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])),
+        listener.port,
+    )
 }
 
 /// Derives the legacy server settings the serving pipeline still
@@ -243,13 +269,7 @@ fn derive_settings(
     webservice: &WebSettings,
 ) -> LegacySettings {
     LegacySettings {
-        listen: std::net::SocketAddr::new(
-            listener
-                .listen_ip
-                .parse()
-                .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])),
-            listener.port,
-        ),
+        listen: listener_address(listener),
         metrics_listen: None,
         http_enabled: webservice.enable,
         tls: listener.tls,

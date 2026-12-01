@@ -38,8 +38,39 @@ pub(crate) fn validate_listener(listener: &Listener) -> Result<()> {
 }
 
 pub(crate) fn prepare(listener: &Listener, previous: Option<&ObsHub>) -> Result<Arc<ObsHub>> {
-    validate_listener(listener)?;
+    prepare_all(&[listener], previous)
+}
+
+pub(crate) fn prepare_all(
+    listeners: &[&Listener],
+    previous: Option<&ObsHub>,
+) -> Result<Arc<ObsHub>> {
+    validate_all(listeners)?;
     let hub = ObsHub::default();
+    for listener in listeners {
+        attach_listener(&hub, listener, previous);
+    }
+    Ok(Arc::new(hub))
+}
+
+pub(crate) fn validate_all(listeners: &[&Listener]) -> Result<()> {
+    ensure!(
+        listeners
+            .iter()
+            .flat_map(|listener| &listener.sites)
+            .filter(|site| site.enable)
+            .take(MAX_OBSERVED_SITES + 1)
+            .count()
+            <= MAX_OBSERVED_SITES,
+        "site statistics support at most {MAX_OBSERVED_SITES} enabled sites across Web listeners"
+    );
+    for listener in listeners {
+        validate_listener(listener)?;
+    }
+    Ok(())
+}
+
+fn attach_listener(hub: &ObsHub, listener: &Listener, previous: Option<&ObsHub>) {
     let target = format!("{}:{}", listener.listen_ip, listener.port);
     let live = hub.register_listener(&listener.key, &listener.name, &target, true);
     let mut sites = HashMap::new();
@@ -60,7 +91,6 @@ pub(crate) fn prepare(listener: &Listener, previous: Option<&ObsHub>) -> Result<
         .site_order
         .write()
         .unwrap_or_else(|err| err.into_inner()) = order;
-    Ok(Arc::new(hub))
 }
 
 pub(crate) fn record(site: &SiteObs, status: u16, elapsed: Duration) -> i64 {

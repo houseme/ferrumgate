@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::config::Routes;
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 use super::{
     ObsHub, SiteObs,
@@ -19,6 +20,7 @@ use super::{
 const WINDOW: Duration = Duration::from_secs(60);
 // The perf module samples every five seconds. Keep a baseline plus twelve samples.
 const MAX_SAMPLES: usize = 13;
+const KEY_ESCAPE: &AsciiSet = &CONTROLS.add(b'/').add(b'%');
 
 #[derive(Default)]
 pub struct SitePerfSampler {
@@ -50,10 +52,10 @@ struct Counters {
 }
 
 impl SitePerfSampler {
-    pub(crate) fn sample(
+    pub(crate) fn sample<'a>(
         &mut self,
         hub: Option<&ObsHub>,
-        routes: Option<&Routes>,
+        routes: impl Fn(&str) -> Option<&'a Routes>,
         now: Instant,
     ) -> Vec<SiteWindowSnapshot> {
         let Some(hub) = hub else {
@@ -71,6 +73,7 @@ impl SitePerfSampler {
             let Some(listener) = listeners.get(listener_key) else {
                 continue;
             };
+            let routes = routes(listener_key);
             let sites = listener.sites.read().unwrap_or_else(|err| err.into_inner());
             let site_order = listener
                 .site_order
@@ -89,7 +92,16 @@ impl SitePerfSampler {
                         source,
                         samples: VecDeque::with_capacity(MAX_SAMPLES),
                     });
-                let mut sample = window.observe(site_key.clone(), site, now);
+                let sample_key = if listener_order.len() > 1 {
+                    format!(
+                        "{}/{}",
+                        utf8_percent_encode(listener_key, KEY_ESCAPE),
+                        utf8_percent_encode(site_key, KEY_ESCAPE),
+                    )
+                } else {
+                    site_key.clone()
+                };
+                let mut sample = window.observe(sample_key, site, now);
                 if let Some(routes) = routes {
                     let (rows, truncated) = pool_status(routes, site, &site.meta_snapshot());
                     sample.backends_truncated = truncated;
@@ -197,7 +209,7 @@ mod tests {
         let site = hub.site("edge", "test").unwrap();
         let now = Instant::now();
         let mut sampler = SitePerfSampler::default();
-        let baseline = sampler.sample(Some(&hub), None, now);
+        let baseline = sampler.sample(Some(&hub), |_| None, now);
         assert_eq!(baseline[0].qps, None);
         assert_eq!(baseline[0].active, 0);
 
@@ -205,27 +217,27 @@ mod tests {
         site.topo.cum_requests.store(20, Ordering::Relaxed);
         site.cum_by_class[3].store(2, Ordering::Relaxed);
         site.latency.observe_cumulative(Duration::from_millis(10));
-        let window = sampler.sample(Some(&hub), None, now + Duration::from_secs(5));
+        let window = sampler.sample(Some(&hub), |_| None, now + Duration::from_secs(5));
         assert_eq!(window[0].active, 1);
         assert_eq!(window[0].qps, Some(4.0));
         assert_eq!(window[0].err5xx, Some(10.0));
         assert_eq!(window[0].latency_p95, Some(10.0));
         assert_eq!(window[0].window_requests, 20);
 
-        let late = sampler.sample(Some(&hub), None, now + Duration::from_secs(66));
+        let late = sampler.sample(Some(&hub), |_| None, now + Duration::from_secs(66));
         assert_eq!(late[0].qps, None);
         assert_eq!(late[0].latency_p95, None);
         site.reset();
-        let reset = sampler.sample(Some(&hub), None, now + Duration::from_secs(71));
+        let reset = sampler.sample(Some(&hub), |_| None, now + Duration::from_secs(71));
         assert_eq!(reset[0].qps, None);
         assert_eq!(reset[0].active, 1);
         site.topo.dec_active();
 
         let reloaded = passive::prepare(&listener, None)?;
-        let replaced = sampler.sample(Some(&reloaded), None, now + Duration::from_secs(76));
+        let replaced = sampler.sample(Some(&reloaded), |_| None, now + Duration::from_secs(76));
         assert_eq!(replaced[0].window_span, Duration::ZERO);
         assert_eq!(replaced[0].active, 0);
-        assert!(sampler.sample(None, None, now).is_empty());
+        assert!(sampler.sample(None, |_| None, now).is_empty());
         assert!(sampler.sites.is_empty());
         Ok(())
     }

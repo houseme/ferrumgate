@@ -804,11 +804,16 @@ impl ObsHub {
         let mut sites_out = Vec::new();
         let mut listeners_out = Vec::new();
 
+        let multi_listener = order.len() > 1;
         for lkey in order {
             let Some(listener) = listener_map.get(&lkey) else {
                 continue;
             };
-            let l_label = listener.log_source_tag();
+            let l_label = if use_site_keys && multi_listener {
+                lkey
+            } else {
+                listener.log_source_tag()
+            };
             listeners_out.push(ListenerActionMetricRow {
                 listener: l_label.clone(),
                 https_redirect_total: listener

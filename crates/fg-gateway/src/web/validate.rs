@@ -13,7 +13,7 @@ use fg_net::source_rule::compile_networks;
 use super::auth::login_page::branding_problems;
 use super::domains::normalize_pattern;
 use super::identity;
-use super::model::{FileConfig, Site};
+use super::model::{FileConfig, Listener, Site};
 use super::proxy::headers::parse_edits;
 use super::proxy::rewrite::Rewrite;
 use super::site::location;
@@ -25,6 +25,53 @@ use super::userroute::RouteUserKey;
 pub struct Problem {
     pub field: String,
     pub reason: String,
+}
+
+const MAX_ACTIVE_LISTENERS: usize = 64;
+
+pub(crate) fn active_listeners(
+    enabled: bool,
+    configured: &[Listener],
+) -> anyhow::Result<Vec<&Listener>> {
+    use anyhow::ensure;
+
+    let mut listeners = Vec::new();
+    let mut keys = HashSet::new();
+    let mut ports = HashSet::new();
+    for item in configured.iter().filter(|listener| listener.enable) {
+        ensure!(
+            listeners.len() < MAX_ACTIVE_LISTENERS,
+            "Web supports at most {MAX_ACTIVE_LISTENERS} enabled listeners"
+        );
+        ensure!(
+            matches!(item.network.as_str(), "" | "tcp"),
+            "enabled Web listener network must be empty or tcp"
+        );
+        ensure!(
+            item.listen_ip.is_empty() || item.listen_ip.parse::<std::net::IpAddr>().is_ok(),
+            "invalid enabled Web listener IP address"
+        );
+        ensure!(
+            keys.insert(item.key.as_str()),
+            "enabled Web listener keys must be distinct"
+        );
+        ensure!(
+            ports.insert(item.port),
+            "Web listener ports must be distinct"
+        );
+        listeners.push(item);
+    }
+    ensure!(
+        !enabled || !listeners.is_empty(),
+        "enabled Web service requires an enabled listener"
+    );
+    if listeners.len() > 1 {
+        ensure!(
+            !keys.iter().any(|key| key.trim().is_empty()) && !ports.contains(&0),
+            "multiple Web listeners require nonempty keys and explicit nonzero ports"
+        );
+    }
+    Ok(listeners)
 }
 
 /// Applies normalization (plan §3.3):

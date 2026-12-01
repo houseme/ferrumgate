@@ -15,9 +15,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
-    sync::watch,
+    sync::{Semaphore, watch},
     task::JoinSet,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
 use crate::{
@@ -27,11 +27,13 @@ use crate::{
 };
 
 pub(crate) struct Web {
+    pub slot: usize,
     pub listener: TcpListener,
     pub settings: Settings,
     pub state: Arc<ArcSwap<Generation>>,
     pub generations: watch::Receiver<Arc<Generation>>,
     pub events: EventBus,
+    pub shared_connections: Option<Arc<Semaphore>>,
 }
 
 impl Module for Web {
@@ -39,11 +41,13 @@ impl Module for Web {
 
     async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
         let Self {
+            slot,
             listener,
             settings,
             state,
             mut generations,
             events,
+            shared_connections,
         } = self;
         let mut connections = JoinSet::new();
         let mut http = http1::Builder::new();
@@ -64,7 +68,7 @@ impl Module for Web {
                 loop {
                     let current = generations.borrow_and_update().clone();
                     tokio::select! {
-                        _ = current.proxy.monitor_health(&events) => {
+                        _ = current.web[slot].proxy.monitor_health(&events) => {
                             if generations.changed().await.is_err() {
                                 break;
                             }
@@ -79,58 +83,94 @@ impl Module for Web {
             };
             tokio::pin!(health);
 
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = drain.changed() => break,
-                    _ = &mut health => break,
-                    Some(result) = connections.join_next(), if !connections.is_empty() => {
-                        if let Err(error) = result {
-                            tracing::warn!(%error, "connection task failed");
+            // A listener waits for a common slot only after accept, with at
+            // most one waiting socket. An idle listener owns no allowance.
+            let mut pending = None;
+            'accept: loop {
+                let ((stream, peer), deadline, permit) = loop {
+                    let pending_deadline = pending.as_ref().map(|(_, deadline)| *deadline);
+                    tokio::select! {
+                        biased;
+                        _ = drain.changed() => break 'accept,
+                        _ = &mut health => break 'accept,
+                        Some(result) = connections.join_next(), if !connections.is_empty() => {
+                            if let Err(error) = result {
+                                tracing::warn!(%error, "connection task failed");
+                            }
+                        }
+                        _ = async {
+                            sleep_until(pending_deadline.expect("admission has a deadline")).await;
+                        }, if pending_deadline.is_some() => {
+                            pending = None;
+                        }
+                        permit = async {
+                            shared_connections.as_ref()
+                                .expect("only shared listeners wait for admission")
+                                .clone().acquire_owned().await
+                                .expect("Web admission semaphore is never closed")
+                        }, if pending.is_some() => {
+                            let (accepted, deadline) = pending.take().expect("socket is waiting");
+                            break (accepted, deadline, Some(permit));
+                        }
+                        accepted = listener.accept(), if pending.is_none() && connections.len() < settings.max_connections => {
+                            let accepted = match accepted {
+                                Ok(accepted) => accepted,
+                                Err(error) => {
+                                    tracing::warn!(%error, "accept failed");
+                                    sleep(Duration::from_millis(50)).await;
+                                    continue;
+                                }
+                            };
+                            let deadline = Instant::now() + milliseconds(settings.connection_lifetime_ms);
+                            if shared_connections.is_none() {
+                                break (accepted, deadline, None);
+                            }
+                            pending = Some((accepted, deadline));
                         }
                     }
-                    accepted = listener.accept(), if connections.len() < settings.max_connections => {
-                        let (stream, peer) = match accepted {
-                            Ok(accepted) => accepted,
-                            Err(error) => {
-                                tracing::warn!(%error, "accept failed");
-                                sleep(Duration::from_millis(50)).await;
-                                continue;
-                            }
-                        };
-                        let deadline = Instant::now() + milliseconds(settings.connection_lifetime_ms);
-                        let _ = stream.set_nodelay(true);
-                        let tls = state.load().tls.clone();
-                        let state = state.clone();
-                        let mut drain = drain.clone();
-                        let http = http.clone();
-                        let h2 = h2.clone();
-                        connections.spawn(async move {
-                            let _ = timeout_at(deadline, async {
-                                if let Some(tls) = tls {
-                                    let negotiated = tokio::select! {
-                                        biased;
-                                        _ = drain.changed() => return,
-                                        result = timeout(handshake_timeout, tls.accept(stream)) => result,
-                                    };
-                                    match negotiated {
-                                        Ok(Ok((stream, identity))) => {
-                                            let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                                            if http2 {
-                                                serve_h2(&h2, stream, &state, peer, identity, drain).await;
-                                            } else {
-                                                serve_http(&http, stream, &state, peer, Some(&identity), drain).await;
-                                            }
-                                        }
-                                        _ => tracing::debug!("TLS handshake failed or timed out"),
+                };
+                let _ = stream.set_nodelay(true);
+                let tls = state.load().web[slot].tls.clone();
+                let state = state.clone();
+                let mut drain = drain.clone();
+                let http = http.clone();
+                let h2 = h2.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let _ = timeout_at(deadline, async {
+                        if let Some(tls) = tls {
+                            let negotiated = tokio::select! {
+                                biased;
+                                _ = drain.changed() => return,
+                                result = timeout(handshake_timeout, tls.accept(stream)) => result,
+                            };
+                            match negotiated {
+                                Ok(Ok((stream, identity))) => {
+                                    let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                                    if http2 {
+                                        serve_h2(&h2, stream, &state, slot, peer, identity, drain)
+                                            .await;
+                                    } else {
+                                        serve_http(
+                                            &http,
+                                            stream,
+                                            &state,
+                                            slot,
+                                            peer,
+                                            Some(&identity),
+                                            drain,
+                                        )
+                                        .await;
                                     }
-                                } else {
-                                    serve_http(&http, stream, &state, peer, None, drain).await;
                                 }
-                            }).await;
-                        });
-                    }
-                }
+                                _ => tracing::debug!("TLS handshake failed or timed out"),
+                            }
+                        } else {
+                            serve_http(&http, stream, &state, slot, peer, None, drain).await;
+                        }
+                    })
+                    .await;
+                });
             }
         }
         drop(listener);
@@ -143,6 +183,7 @@ async fn serve_http(
     http: &http1::Builder,
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     state: &ArcSwap<Generation>,
+    slot: usize,
     peer: SocketAddr,
     tls_identity: Option<&ConnectionIdentity>,
     mut drain: watch::Receiver<bool>,
@@ -151,7 +192,7 @@ async fn serve_http(
     let result = {
         let service = service_fn(|request| async {
             let current = state.load_full();
-            current
+            current.web[slot]
                 .proxy
                 .forward(request, peer, tls_identity, Some(&tunnel))
                 .await
@@ -187,6 +228,7 @@ async fn serve_h2(
     http: &http2::Builder<TokioExecutor>,
     stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     state: &ArcSwap<Generation>,
+    slot: usize,
     peer: SocketAddr,
     tls_identity: ConnectionIdentity,
     mut drain: watch::Receiver<bool>,
@@ -195,7 +237,7 @@ async fn serve_h2(
         let current = state.load_full();
         let tls_identity = tls_identity.clone();
         async move {
-            current
+            current.web[slot]
                 .proxy
                 .forward(request, peer, Some(&tls_identity), None)
                 .await

@@ -62,6 +62,18 @@ pub fn normalize_settings(settings: &mut Settings) {
 /// reading credentials. A true result means issuance was requested, even though
 /// the directory signer has not yet been connected.
 pub fn preflight_acme(config: &FileConfig, business_tls_port: Option<u16>) -> anyhow::Result<bool> {
+    preflight_acme_on_ports(
+        config,
+        business_tls_port.is_some(),
+        business_tls_port.as_slice(),
+    )
+}
+
+pub(crate) fn preflight_acme_on_ports(
+    config: &FileConfig,
+    https_enabled: bool,
+    business_ports: &[u16],
+) -> anyhow::Result<bool> {
     if !config.settings.enable {
         return Ok(false);
     }
@@ -71,13 +83,17 @@ pub fn preflight_acme(config: &FileConfig, business_tls_port: Option<u16>) -> an
             continue;
         }
         requested = true;
-        check_acme_entry(&cert.acme, business_tls_port)
+        check_acme_entry(&cert.acme, https_enabled, business_ports)
             .with_context(|| format!("ssl.json certs[{index}].acme"))?;
     }
     Ok(requested)
 }
 
-fn check_acme_entry(acme: &Map<String, Value>, tls_port: Option<u16>) -> anyhow::Result<()> {
+fn check_acme_entry(
+    acme: &Map<String, Value>,
+    https_enabled: bool,
+    business_ports: &[u16],
+) -> anyhow::Result<()> {
     fn optional_string<'a>(
         acme: &'a Map<String, Value>,
         field: &'static str,
@@ -115,13 +131,20 @@ fn check_acme_entry(acme: &Map<String, Value>, tls_port: Option<u16>) -> anyhow:
 
     match optional_string(acme, "challenge")? {
         "" | "dns" => Ok(()),
-        "http" => check_http01(acme, tls_port),
+        "http" => check_http01(acme, https_enabled, business_ports),
         _ => anyhow::bail!("challenge must be dns or http"),
     }
 }
 
-fn check_http01(acme: &Map<String, Value>, tls_port: Option<u16>) -> anyhow::Result<()> {
-    let tls_port = tls_port.context("HTTP-01 requires an enabled HTTPS business listener")?;
+fn check_http01(
+    acme: &Map<String, Value>,
+    https_enabled: bool,
+    business_ports: &[u16],
+) -> anyhow::Result<()> {
+    ensure!(
+        https_enabled,
+        "HTTP-01 requires an enabled HTTPS business listener"
+    );
     let challenge_port = acme.get("httpPort").map_or(Ok(80), |port| {
         port.as_u64()
             .and_then(|port| u16::try_from(port).ok())
@@ -129,8 +152,8 @@ fn check_http01(acme: &Map<String, Value>, tls_port: Option<u16>) -> anyhow::Res
             .context("httpPort must be a TCP port in 1..=65535")
     })?;
     ensure!(
-        challenge_port != tls_port,
-        "httpPort must be separate from the HTTPS business listener"
+        !business_ports.contains(&challenge_port),
+        "httpPort must be separate from all Web business listeners"
     );
     let domains = acme
         .get("domains")

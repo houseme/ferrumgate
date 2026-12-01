@@ -88,6 +88,42 @@ pub(crate) struct ServerTls {
     resolver: Arc<Resolver>,
 }
 
+impl ServerTls {
+    pub(crate) fn directory(
+        minimum: MinimumVersion,
+        certs: Arc<crate::certs::provider::Provider>,
+    ) -> Result<Self> {
+        Self::build(
+            minimum,
+            Resolver {
+                exact: ResolvesServerCertUsingSni::new(),
+                wildcard: HashMap::new(),
+                ip: HashMap::new(),
+                managed: None,
+                certs: Some(certs),
+            },
+            Arc::new(aws_lc_rs::default_provider()),
+        )
+    }
+
+    fn build(
+        minimum: MinimumVersion,
+        resolver: Resolver,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Result<Self> {
+        let resolver = Arc::new(resolver);
+        let mut server = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(minimum.protocols())?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver.clone());
+        server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Ok(Self {
+            base: Arc::new(server),
+            resolver,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum ConnectionIdentity {
     Dns(Arc<str>),
@@ -342,16 +378,7 @@ pub(crate) async fn load<'a>(
             }),
             "every exact HTTPS route host requires a covering certificate entry"
         );
-        let resolver = Arc::new(resolver);
-        let mut server = ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(minimum.protocols())?
-            .with_no_client_auth()
-            .with_cert_resolver(resolver.clone());
-        server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Some(ServerTls {
-            base: Arc::new(server),
-            resolver,
-        })
+        Some(ServerTls::build(minimum, resolver, provider.clone())?)
     } else {
         None
     };

@@ -10,7 +10,7 @@ use fg_core::{
 use fg_net::banlist::BanTable;
 use tokio::{
     net::TcpListener,
-    sync::{oneshot, watch},
+    sync::{Semaphore, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -21,7 +21,7 @@ use crate::{
         Certificates,
         provider::{CertificateSource, LoadedCert},
     },
-    config::{self, Config, milliseconds},
+    config::{self, Config, Routes, WebStartup, milliseconds},
     l4::L4,
     proxy::Proxy,
     source_policy::SourcePolicy,
@@ -32,24 +32,39 @@ use crate::{
 pub const REGISTRY: Registry = Registry::new(&[L4::ID, Certificates::ID, Web::ID]);
 
 pub(crate) struct Generation {
-    pub proxy: Proxy,
-    pub tls: Option<ServerTls>,
+    pub web: Box<[WebGeneration]>,
     pub forward_sources: Vec<SourcePolicy>,
     /// Live ssl.json certificate state (the renewal scheduler updates
     /// whichever generation is current).
     pub certs: Arc<crate::certs::SslState>,
 }
 
+pub(crate) struct WebGeneration {
+    startup: WebStartup,
+    pub proxy: Proxy,
+    pub tls: Option<ServerTls>,
+}
+
 impl Generation {
     fn new(config: Config, web_bans: Option<Arc<BanTable>>) -> Self {
-        let mut proxy =
-            Proxy::new(config.routes, &config.settings, config.tls.client).with_ban_table(web_bans);
-        if let Some(authenticator) = config.authenticator {
-            proxy = proxy.with_authenticator(authenticator);
-        }
+        let web = config
+            .web
+            .into_iter()
+            .map(|listener| {
+                let mut proxy = Proxy::new(listener.routes, &config.settings, listener.tls.client)
+                    .with_ban_table(web_bans.clone());
+                if let Some(authenticator) = listener.authenticator {
+                    proxy = proxy.with_authenticator(authenticator);
+                }
+                WebGeneration {
+                    startup: listener.startup,
+                    proxy,
+                    tls: listener.tls.server,
+                }
+            })
+            .collect();
         Self {
-            proxy,
-            tls: config.tls.server,
+            web,
             certs: config.certs,
             forward_sources: config
                 .tcp_forward
@@ -58,6 +73,24 @@ impl Generation {
                 .chain(config.udp_forward.into_iter().map(|rule| rule.source))
                 .collect(),
         }
+    }
+
+    pub(crate) fn observations(&self) -> Option<&crate::web::obs::ObsHub> {
+        self.web.first()?.proxy.observations().map(Arc::as_ref)
+    }
+
+    pub(crate) fn web_routes(&self, startup: &WebStartup) -> Option<&Routes> {
+        self.web
+            .iter()
+            .find(|entry| entry.startup == *startup)
+            .map(|entry| entry.proxy.routes())
+    }
+
+    fn observation_routes(&self, key: &str) -> Option<&Routes> {
+        self.web
+            .iter()
+            .find(|entry| entry.startup.key == key)
+            .map(|entry| entry.proxy.observation_routes())
     }
 }
 
@@ -134,10 +167,10 @@ impl WebObservations {
     /// Renders the site statistics view after the caller authorizes access.
     pub fn stats(&self, uri: axum::http::Uri) -> axum::response::Response {
         let current = self.0.load();
-        match current.proxy.observations() {
+        match current.observations() {
             Some(hub) => crate::web::obs::routes::handle_passive_stats(
                 hub,
-                current.proxy.observation_routes(),
+                |key| current.observation_routes(key),
                 uri,
             ),
             None => axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND),
@@ -147,7 +180,7 @@ impl WebObservations {
     /// Renders Prometheus counters populated by the directory proxy.
     pub fn metrics(&self) -> axum::response::Response {
         let current = self.0.load();
-        match current.proxy.observations() {
+        match current.observations() {
             Some(hub) => crate::web::obs::routes::handle_passive_metrics(hub),
             None => axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND),
         }
@@ -161,10 +194,9 @@ impl WebObservations {
         sampler: &mut crate::web::obs::performance::SitePerfSampler,
     ) -> Vec<crate::web::obs::performance::SiteWindowSnapshot> {
         let current = self.0.load();
-        let hub = current.proxy.observations().map(Arc::as_ref);
         sampler.sample(
-            hub,
-            Some(current.proxy.observation_routes()),
+            current.observations(),
+            |key| current.observation_routes(key),
             std::time::Instant::now(),
         )
     }
@@ -351,16 +383,18 @@ async fn serve_gateway(
     let mut hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
     // Bind every enabled listener before starting any task.
-    let http = if enabled.contains(Web::ID) && settings.http_enabled {
-        Some(
-            TcpListener::bind(settings.listen)
-                .await
-                .context("bind business listener")?,
-        )
-    } else {
-        None
-    };
-    let http_addr = http.as_ref().map(TcpListener::local_addr).transpose()?;
+    let mut http = Vec::new();
+    if enabled.contains(Web::ID) && settings.http_enabled {
+        for listener in &config.web {
+            let address = listener.startup.listen;
+            http.push(
+                TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("bind business listener {address}"))?,
+            );
+        }
+    }
+    let http_addr = http.first().map(TcpListener::local_addr).transpose()?;
     let tcp_rules = config.tcp_forward.clone();
     let udp_rules = config.udp_forward.clone();
     #[cfg(unix)]
@@ -439,13 +473,18 @@ async fn serve_gateway(
     if let Some(certificates) = certificates {
         start(certificates, drain_rx.clone(), &mut modules);
     }
-    if let Some(listener) = http {
+    let events = events.unwrap_or_default();
+    let shared_connections =
+        (http.len() > 1).then(|| Arc::new(Semaphore::new(settings.max_connections)));
+    for (slot, listener) in http.into_iter().enumerate() {
         let web = Web {
+            slot,
             listener,
             settings: settings.clone(),
             state: state.clone(),
-            generations,
-            events: events.unwrap_or_default(),
+            generations: generations.clone(),
+            events: events.clone(),
+            shared_connections: shared_connections.clone(),
         };
         start(web, drain_rx.clone(), &mut modules);
     }
@@ -459,7 +498,7 @@ async fn serve_gateway(
             registry: REGISTRY,
             enabled,
             drain: management_drain,
-            web_observations: (http_addr.is_some() && state.load().proxy.observations().is_some())
+            web_observations: (http_addr.is_some() && state.load().observations().is_some())
                 .then(|| WebObservations(state.clone())),
             directory_certificates,
             portforward_bans_active,
@@ -472,12 +511,11 @@ async fn serve_gateway(
         while hangup.recv().await.is_some() {
             let candidate = async {
                 let previous = state.load_full();
-                let previous_routes = previous.proxy.routes();
                 let next = if path.is_dir() {
                     crate::dir_config::load(
                         &path,
                         managed.clone(),
-                        Some(previous_routes),
+                        Some(&previous),
                         web_auth_events.as_ref(),
                     )
                     .await?
@@ -485,8 +523,19 @@ async fn serve_gateway(
                     config::load(&path, managed.clone()).await?
                 };
                 anyhow::ensure!(
-                    next.routes.observations.is_some() == previous_routes.observations.is_some(),
+                    next.web
+                        .first()
+                        .and_then(|web| web.routes.observations.as_ref())
+                        .is_some()
+                        == previous.observations().is_some(),
                     "enabling or disabling Web statistics requires restart"
+                );
+                anyhow::ensure!(
+                    next.web
+                        .iter()
+                        .map(|web| &web.startup)
+                        .eq(previous.web.iter().map(|web| &web.startup)),
+                    "changing active Web listener topology requires restart"
                 );
                 anyhow::ensure!(
                     next.settings == settings
@@ -558,4 +607,91 @@ fn start<M: Module>(module: M, drain: watch::Receiver<bool>, tasks: &mut JoinSet
             tracing::warn!(module = M::ID, %error, "module failed");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::TcpStream,
+    };
+
+    #[tokio::test]
+    async fn multiple_web_listeners_share_a_single_connection_budget() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let first = TcpListener::bind("127.0.0.1:0").await?;
+        let second = TcpListener::bind("127.0.0.1:0").await?;
+        let addresses = [first.local_addr()?, second.local_addr()?];
+        let listeners = addresses.map(|address| {
+            serde_json::json!({
+                "key":address.port().to_string(), "enable":true,
+                "listenIp":address.ip().to_string(), "port":address.port(),
+                "sites":[{"domains":["web.test"], "siteType":"text", "textBody":"ready"}]
+            })
+        });
+        std::fs::write(
+            directory.path().join("webservice.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "settings":{"enable":true}, "listeners":listeners,
+            }))?,
+        )?;
+        let config = crate::dir_config::check(directory.path()).await?;
+        let settings = config.settings.clone();
+        let state = Arc::new(ArcSwap::from_pointee(Generation::new(config, None)));
+        let (_publish, generations) = watch::channel(state.load_full());
+        let (drain, shutdown) = watch::channel(false);
+        let budget = Arc::new(Semaphore::new(1));
+        let mut workers = JoinSet::new();
+        for (slot, listener) in [first, second].into_iter().enumerate() {
+            let web = Web {
+                slot,
+                listener,
+                settings: settings.clone(),
+                state: state.clone(),
+                generations: generations.clone(),
+                events: EventBus::default(),
+                shared_connections: Some(budget.clone()),
+            };
+            let shutdown = shutdown.clone();
+            workers.spawn(web.run(shutdown));
+        }
+        const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: web.test\r\n\r\n";
+        const DEADLINE: Duration = Duration::from_secs(5);
+        let mut one = TcpStream::connect(addresses[0]).await?;
+        one.write_all(REQUEST).await?;
+        let mut prefix = [0; 12];
+        timeout(DEADLINE, one.read_exact(&mut prefix)).await??;
+        assert_eq!(&prefix, b"HTTP/1.1 200");
+
+        let mut two = TcpStream::connect(addresses[1]).await?;
+        two.write_all(REQUEST).await?;
+        assert!(
+            timeout(Duration::from_millis(100), two.read(&mut [0]))
+                .await
+                .is_err()
+        );
+        drop(one);
+        timeout(DEADLINE, two.read_exact(&mut prefix)).await??;
+        assert_eq!(&prefix, b"HTTP/1.1 200");
+
+        let mut waiting = TcpStream::connect(addresses[0]).await?;
+        waiting.write_all(REQUEST).await?;
+        assert!(
+            timeout(Duration::from_millis(100), waiting.read(&mut [0]))
+                .await
+                .is_err()
+        );
+        drain.send_replace(true);
+        timeout(DEADLINE, async {
+            while let Some(result) = workers.join_next().await {
+                result??;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert_eq!(budget.available_permits(), 1);
+        Ok(())
+    }
 }

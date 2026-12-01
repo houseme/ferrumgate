@@ -319,13 +319,14 @@ fn compile_forward_auth(
 /// wildcard host `*`. Every problem is collected and returned as a
 /// non-empty error list.
 pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> {
-    compile_routes_with_state(listener, None, None).await
+    compile_routes_with_state(listener, None, None, None).await
 }
 
 pub(crate) async fn compile_routes_with_state(
     listener: &Listener,
     observations: Option<Arc<ObsHub>>,
     previous_limits: Option<&crate::config::SiteLimiters>,
+    cookie_namespace: Option<&str>,
 ) -> Result<Routes, Vec<String>> {
     let mut errors = Vec::new();
     let mut by_host: HashMap<String, Vec<Route>> = HashMap::new();
@@ -418,6 +419,9 @@ pub(crate) async fn compile_routes_with_state(
             domains.push(&catch_all);
         }
         let mut fixed_text_gzip = None;
+        let cookie = cookie_namespace
+            .filter(|_| site.web_auth)
+            .map(|namespace| super::auth::session::cookie_name(namespace, &site.key));
         for domain in domains {
             let Some(host) = legacy_normalize(domain) else {
                 errors.push(format!("site {label}: invalid domain {domain:?}"));
@@ -447,6 +451,13 @@ pub(crate) async fn compile_routes_with_state(
                     continue;
                 }
             };
+            if let Some(cookie) = &cookie {
+                match &mut action {
+                    RouteAction::Proxy(route) => route.options.cookie_name.clone_from(cookie),
+                    RouteAction::Panel(route) => route.options.cookie_name.clone_from(cookie),
+                    RouteAction::Response(_) | RouteAction::Close => {}
+                }
+            }
             if site.compression.is_some_and(|config| config.enabled)
                 && let RouteAction::Response(SiteResponse::Text {
                     status,

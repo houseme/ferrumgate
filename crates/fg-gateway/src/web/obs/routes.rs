@@ -210,14 +210,22 @@ struct SiteStatsResponse {
 }
 
 pub(crate) fn handle_stats(hub: &ObsHub, uri: Uri) -> Response {
-    stats_response(hub, None, uri)
+    stats_response(hub, |_| None, uri)
 }
 
-pub(crate) fn handle_passive_stats(hub: &ObsHub, routes: &Routes, uri: Uri) -> Response {
-    stats_response(hub, Some(routes), uri)
+pub(crate) fn handle_passive_stats<'a>(
+    hub: &ObsHub,
+    routes: impl Fn(&str) -> Option<&'a Routes>,
+    uri: Uri,
+) -> Response {
+    stats_response(hub, routes, uri)
 }
 
-fn stats_response(hub: &ObsHub, routes: Option<&Routes>, uri: Uri) -> Response {
+fn stats_response<'a>(
+    hub: &ObsHub,
+    routes: impl Fn(&str) -> Option<&'a Routes>,
+    uri: Uri,
+) -> Response {
     let q = parse_query(&uri);
     let Some(listener_key) = q.get("listener").filter(|s| !s.is_empty()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing listener parameter");
@@ -238,7 +246,7 @@ fn stats_response(hub: &ObsHub, routes: Option<&Routes>, uri: Uri) -> Response {
     let from_min = to_min - minutes + 1;
     let summary = site.minute_ring.summary(from_min, to_min);
     let meta = site.meta_snapshot();
-    let (backends, backends_truncated) = if let Some(routes) = routes {
+    let (backends, backends_truncated) = if let Some(routes) = routes(listener_key) {
         let (rows, truncated) = pool_status(routes, &site, &meta);
         (SiteBackends::Pools(rows), Some(truncated))
     } else {
@@ -574,7 +582,7 @@ mod tests {
             ..Listener::default()
         };
         let hub = passive::prepare(&listener, None).unwrap();
-        let routes = compile_routes_with_state(&listener, Some(hub.clone()), None)
+        let routes = compile_routes_with_state(&listener, Some(hub.clone()), None, None)
             .await
             .unwrap();
         let site = hub.site("edge", "site").unwrap();

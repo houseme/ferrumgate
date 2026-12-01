@@ -202,17 +202,15 @@ fn plan_candidate(
 /// Checks the current directory-mode serving constraints before committing
 /// a configuration whose imported listeners or sites are enabled.
 pub async fn check_nginx_candidate(config: &FileConfig) -> Result<()> {
-    let mut enabled = config.listeners.iter().filter(|listener| listener.enable);
-    let Some(listener) = enabled.next() else {
-        return Ok(());
-    };
-    ensure!(
-        enabled.next().is_none(),
-        "only one enabled Web listener is supported"
-    );
-    super::bridge::compile_routes(listener)
-        .await
-        .map_err(|_| anyhow::anyhow!("invalid enabled Web routes"))?;
+    let listeners = super::validate::active_listeners(config.settings.enable, &config.listeners)?;
+    if config.settings.enable && config.settings.stats_enabled {
+        super::obs::passive::validate_all(&listeners)?;
+    }
+    for listener in listeners {
+        super::bridge::compile_routes(listener)
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid enabled Web routes"))?;
+    }
     Ok(())
 }
 

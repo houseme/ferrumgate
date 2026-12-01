@@ -5,6 +5,126 @@ use super::common::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_multiple_listeners_reload_atomically_and_drain_together() -> Result<()> {
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+    use tokio::{sync::Semaphore, time::timeout};
+
+    const HOST: &str = "shared.test";
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let identity = ca.identity(HOST)?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "remark":"fixture", "enable":true, "source":"upload",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    let ports = free_tcp_ports(3)?;
+    let addresses = [ports[0], ports[1]].map(|port| ([127, 0, 0, 1], port).into());
+    let mut config = json!({
+        "settings":{"enable":true, "statsEnabled":true},
+        "listeners":[
+            {"key":"plain", "enable":true, "listenIp":"127.0.0.1", "port":ports[0],
+             "sites":[{"key":"same", "domains":[HOST], "siteType":"text", "textBody":"plain"}]},
+            {"key":"secure", "enable":true, "listenIp":"127.0.0.1", "port":ports[1],
+             "tls":true, "minTls":"1.3",
+             "sites":[{"key":"same", "domains":[HOST], "siteType":"text", "textBody":"secure"}]}
+        ]
+    });
+    let write = |dir: &std::path::Path, config: &Value| -> Result<()> {
+        let path = dir.join("next-webservice.json");
+        std::fs::write(&path, serde_json::to_vec(config)?)?;
+        std::fs::rename(path, dir.join("webservice.json"))?;
+        Ok(())
+    };
+    write(directory.path(), &config)?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    assert_eq!(gateway.addr, addresses[0]);
+    let mut plain = http_client(connect(addresses[0]).await?).await?;
+    let mut secure = http_client(ca.connect(addresses[1], HOST, b"http/1.1").await?).await?;
+    assert_eq!(get(&mut plain, HOST, "/").await?.1, "plain");
+    assert_eq!(get(&mut secure, HOST, "/").await?.1, "secure");
+
+    config["listeners"][0]["sites"][0]["textBody"] = json!("plain after reload");
+    config["listeners"][1]["sites"][0]["siteType"] = json!("unknown");
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reload rejected").await?;
+    assert_eq!(get(&mut plain, HOST, "/").await?.1, "plain");
+    assert_eq!(get(&mut secure, HOST, "/").await?.1, "secure");
+
+    config["listeners"][1]["sites"][0]["siteType"] = json!("text");
+    config["listeners"][1]["sites"][0]["textBody"] = json!("secure after reload");
+    config["listeners"][1]["port"] = json!(ports[2]);
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    let rejected = gateway.wait_log("configuration reload rejected").await?;
+    assert!(rejected.contains("Web listener topology"), "{rejected}");
+    assert_eq!(get(&mut plain, HOST, "/").await?.1, "plain");
+    assert_eq!(get(&mut secure, HOST, "/").await?.1, "secure");
+
+    config["listeners"][1]["port"] = json!(ports[1]);
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    assert_eq!(get(&mut plain, HOST, "/").await?.1, "plain after reload");
+    assert_eq!(get(&mut secure, HOST, "/").await?.1, "secure after reload");
+
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let origin = Origin::spawn({
+        let entered = entered.clone();
+        let release = release.clone();
+        move |stream| {
+            let entered = entered.clone();
+            let release = release.clone();
+            serve_http(stream, move |_| {
+                let entered = entered.clone();
+                let release = release.clone();
+                async move {
+                    entered.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                    response("drained")
+                }
+            })
+        }
+    })
+    .await?;
+    for index in 0..2 {
+        config["listeners"][index]["sites"][0] = json!({
+            "key":"same", "domains":[HOST], "siteType":"proxy",
+            "targets":[format!("http://{}", origin.addr)],
+        });
+    }
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    let shutdown = async {
+        timeout(DEADLINE, entered.acquire_many(2)).await??.forget();
+        gateway.signal("-INT").await?;
+        gateway.wait_log("gateway draining connections").await?;
+        release.add_permits(2);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (plain_response, secure_response, ()) = tokio::try_join!(
+        get(&mut plain, HOST, "/"),
+        get(&mut secure, HOST, "/"),
+        shutdown
+    )?;
+    assert_eq!(plain_response.1, "drained");
+    assert_eq!(secure_response.1, "drained");
+    gateway.wait_exit().await?;
+    for address in addresses {
+        assert!(connect(address).await.is_err());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_listener_minimum_tls_reloads_without_closing_existing_connections() -> Result<()>
 {
     use std::path::Path;

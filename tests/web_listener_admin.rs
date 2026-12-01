@@ -490,23 +490,17 @@ async fn web_listener_admin_checks_permissions_persists_and_serves_after_reload(
     assert!(activation);
     assert_eq!(created["key"], "staged");
     let saved = store.load_raw("webservice")?;
-    for path in [
-        "/api/webservice/listeners/staged/enable",
+    let (status, activation, _) = api(
+        &mut admin,
+        Method::PUT,
         "/api/webservice/listeners/edge/enable",
-    ] {
-        let enable = path.contains("staged");
-        let (status, activation, _) = api(
-            &mut admin,
-            Method::PUT,
-            path,
-            Some(&write),
-            json!({"enable": enable}),
-        )
-        .await?;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(!activation);
-        assert_eq!(store.load_raw("webservice")?, saved);
-    }
+        Some(&write),
+        json!({"enable": false}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!activation);
+    assert_eq!(store.load_raw("webservice")?, saved);
     let (status, activation, _) = api(
         &mut admin,
         Method::PUT,
@@ -570,6 +564,21 @@ async fn web_listener_admin_checks_permissions_persists_and_serves_after_reload(
         get(&mut web, "off.test", "/").await?,
         (200, Bytes::from_static(b"after"))
     );
+    let mut enable = request(
+        Method::PUT,
+        "/api/webservice/listeners/staged/enable",
+        "localhost",
+        full(r#"{"enable":true}"#),
+    );
+    enable
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    enable
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {write}").parse()?);
+    let response = send(&mut admin, enable).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[ACTIVATION], "restart");
     Ok(())
 }
 
@@ -1048,13 +1057,13 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
         common::serve_http(stream, |_| async { common::response("location") })
     })
     .await?;
-    let port = free_tcp_ports(1)?[0];
+    let ports = free_tcp_ports(2)?;
     store.save(
         "webservice",
         &json!({
             "settings": {"enable": true, "statsEnabled": true},
             "listeners": [{
-                "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": port,
+                "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": ports[0],
                 "sites": [{
                     "key": "site", "siteType": "proxy", "domains": ["one.test", "alias.test"],
                     "targets": [format!("http://{}", primary.addr)],
@@ -1064,6 +1073,11 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
                         "prefix": "/private-location-fixture",
                         "targets": [format!("http://{}/private-backend-fixture", location.addr)]
                     }]
+                }]
+            }, {
+                "key": "second", "enable": true, "listenIp": "127.0.0.1", "port": ports[1],
+                "sites": [{
+                    "key": "site", "siteType": "text", "domains": ["one.test"], "textBody": "second listener"
                 }]
             }]
         }),
@@ -1077,6 +1091,16 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
             .0,
         StatusCode::UNAUTHORIZED
     );
+    let mut secondary = http_client(connect(([127, 0, 0, 1], ports[1]).into()).await?).await?;
+    assert_eq!(
+        get(&mut secondary, "one.test", "/").await?.1,
+        "second listener"
+    );
+    let other = format!("{STATS}?listener=second&site=site");
+    let (status, _, view) = api(&mut admin, Method::GET, &other, Some(&read), Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["summary"]["requests"], 1);
+    assert_eq!(view["backends"], json!([]));
 
     for healthy in [false, true] {
         signal.store(healthy, Ordering::Relaxed);
@@ -1085,6 +1109,7 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
                 let (status, _, view) =
                     api(&mut admin, Method::GET, &path, Some(&read), Value::Null).await?;
                 assert_eq!(status, StatusCode::OK);
+                assert_eq!(view["summary"]["requests"], 0);
                 assert_eq!(view["backends"].as_array().unwrap().len(), 4);
                 if [0, 2]
                     .iter()
