@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod provider_catalog;
+mod task_draft;
 
 const TASKS_PATH: &str = "api/ddns/tasks";
 const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
@@ -1031,6 +1032,9 @@ fn SavedTasksView(administrator: bool, group_edit: GroupEditState) -> impl IntoV
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="ddns-saved-heading">
             <h2 id="ddns-saved-heading">"已保存的 DDNS 任务"</h2>
+            {administrator.then(|| view! {
+                <task_draft::TaskDraftView busy saving=saving_metadata list loaded=result notice=metadata_notice/>
+            })}
             <form class="configuration-toolbar" method="get" on:submit=submit_search>
                 <label for="ddns-saved-search">"筛选已保存任务"</label>
                 <input id="ddns-saved-search" node_ref=search_input type="search" maxlength="128"

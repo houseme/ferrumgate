@@ -216,7 +216,7 @@ pub fn run_for_platform(
     }
 }
 
-/// Write the registration descriptor that would be used by a Unix install.
+/// Write the registration descriptor that would be used by an install.
 ///
 /// Resolves and validates the same executable, listener, and configuration
 /// paths as install. No service manager or configuration files are touched.
@@ -228,7 +228,10 @@ pub fn preview_install(
 ) -> Result<()> {
     let platform = Platform::current();
     ensure!(
-        matches!(platform, Platform::Linux | Platform::Darwin),
+        matches!(
+            platform,
+            Platform::Linux | Platform::Darwin | Platform::Windows
+        ),
         "service install preview is unavailable on {}",
         platform.as_str()
     );
@@ -247,6 +250,7 @@ pub fn preview_install(
     let descriptor = match platform {
         Platform::Linux => unit::systemd_unit(&spec),
         Platform::Darwin => unit::launchd_plist(&spec, &spec.config_dir.join("launchd.log")),
+        Platform::Windows => return manage::windows::preview_spec(&spec, out),
         _ => unreachable!("platform checked above"),
     };
     out.write_all(descriptor.as_bytes())?;

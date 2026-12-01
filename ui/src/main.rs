@@ -46,6 +46,35 @@ use wasm_bindgen_futures::spawn_local;
 
 use api::{Credentials, Error, ModuleStatus, NewCredentials, Role, Session, Status};
 
+const NAVIGATION_LANGUAGE_KEY: &str = "ferrumgate-ui-navigation-language";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum NavigationLanguage {
+    #[default]
+    Chinese,
+    English,
+}
+
+impl NavigationLanguage {
+    fn from_tag(tag: &str) -> Self {
+        match tag {
+            "en" => Self::English,
+            _ => Self::Chinese,
+        }
+    }
+
+    fn tag(self) -> &'static str {
+        self.text("zh-CN", "en")
+    }
+
+    fn text(self, chinese: &'static str, english: &'static str) -> &'static str {
+        match self {
+            Self::Chinese => chinese,
+            Self::English => english,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Route {
     #[default]
@@ -129,32 +158,33 @@ impl Route {
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Overview => "总览",
-            Self::Ddns => "动态域名",
-            Self::Web => "Web 服务",
-            Self::Certificates => "SSL 证书",
-            Self::Forward => "端口转发",
-            Self::Protocol => "协议分流",
-            Self::Performance => "站点性能",
-            Self::Docker => "Docker",
-            Self::FileBrowser => "File Browser",
-            Self::FileServices => "文件服务",
-            Self::Mounts => "存储挂载",
-            Self::Cron => "计划任务",
-            Self::Notify => "通知历史",
-            Self::Wol => "网络唤醒",
-            Self::Stun => "STUN 状态",
-            Self::Mesh => "组网状态",
-            Self::Tunnels => "隧道状态",
-            Self::System => "系统",
-            Self::Backup => "备份",
-            Self::ApiDocs => "API 文档",
-            Self::ApiTokens => "API 令牌",
-            Self::History => "配置历史",
-            Self::Audit => "操作审计",
-        }
+    fn label(self, language: NavigationLanguage) -> &'static str {
+        let (chinese, english) = match self {
+            Self::Overview => ("总览", "Overview"),
+            Self::Ddns => ("动态域名", "Dynamic DNS"),
+            Self::Web => ("Web 服务", "Web services"),
+            Self::Certificates => ("SSL 证书", "TLS certificates"),
+            Self::Forward => ("端口转发", "Port forwarding"),
+            Self::Protocol => ("协议分流", "Protocol routing"),
+            Self::Performance => ("站点性能", "Site performance"),
+            Self::Docker => ("Docker", "Docker"),
+            Self::FileBrowser => ("File Browser", "File Browser"),
+            Self::FileServices => ("文件服务", "File services"),
+            Self::Mounts => ("存储挂载", "Storage mounts"),
+            Self::Cron => ("计划任务", "Scheduled tasks"),
+            Self::Notify => ("通知历史", "Notification history"),
+            Self::Wol => ("网络唤醒", "Wake on LAN"),
+            Self::Stun => ("STUN 状态", "STUN status"),
+            Self::Mesh => ("组网状态", "Mesh status"),
+            Self::Tunnels => ("隧道状态", "Tunnel status"),
+            Self::System => ("系统", "System"),
+            Self::Backup => ("备份", "Backups"),
+            Self::ApiDocs => ("API 文档", "API documentation"),
+            Self::ApiTokens => ("API 令牌", "API tokens"),
+            Self::History => ("配置历史", "Configuration history"),
+            Self::Audit => ("操作审计", "Audit log"),
+        };
+        language.text(chinese, english)
     }
 
     fn requires_admin(self) -> bool {
@@ -203,6 +233,7 @@ struct AppState {
     notice: RwSignal<Option<&'static str>>,
     totp: RwSignal<bool>,
     route: RwSignal<Route>,
+    navigation_language: RwSignal<NavigationLanguage>,
     module_query: RwSignal<String>,
     module_page: RwSignal<usize>,
 }
@@ -317,12 +348,17 @@ fn url_with_hash(route: &str) -> Option<String> {
 
 #[component]
 fn App() -> impl IntoView {
+    let navigation_language = list::local_storage()
+        .and_then(|storage| storage.get_item(NAVIGATION_LANGUAGE_KEY).ok().flatten())
+        .map(|tag| NavigationLanguage::from_tag(&tag))
+        .unwrap_or_default();
     let app = AppState {
         screen: RwSignal::new(Screen::Loading),
         busy: RwSignal::new(false),
         notice: RwSignal::new(None),
         totp: RwSignal::new(false),
         route: RwSignal::new(Route::parse(&location_hash()).unwrap_or_default()),
+        navigation_language: RwSignal::new(navigation_language),
         module_query: RwSignal::new(String::new()),
         module_page: RwSignal::new(1),
     };
@@ -565,13 +601,32 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             view! {
                 <a href=url_with_hash(route.path()).unwrap_or_else(|| route.path().to_owned())
                     aria-current=move || (app.route.get() == route).then_some("page")>
-                    {route.label()}
+                    {move || route.label(app.navigation_language.get())}
                 </a>
             }
         })
         .collect_view();
     view! {
-        <nav class="workspace-nav" aria-label="管理页面">{links}</nav>
+        <div class="list-toolbar" lang=move || app.navigation_language.get().tag()>
+            <label for="navigation-language">
+                {move || app.navigation_language.get().text("导航语言", "Navigation language")}
+            </label>
+            <select id="navigation-language" prop:value=move || app.navigation_language.get().tag()
+                on:change=move |event| {
+                    let language = NavigationLanguage::from_tag(&event_target_value(&event));
+                    app.navigation_language.set(language);
+                    if let Some(storage) = list::local_storage() {
+                        let _ = storage.set_item(NAVIGATION_LANGUAGE_KEY, language.tag());
+                    }
+                }>
+                <option value="zh-CN" lang="zh-CN">"简体中文"</option>
+                <option value="en" lang="en">"English"</option>
+            </select>
+        </div>
+        <nav class="workspace-nav" lang=move || app.navigation_language.get().tag()
+            aria-label=move || app.navigation_language.get().text("管理页面", "Management pages")>
+            {links}
+        </nav>
         {move || match app.route.get() {
             Route::Audit if administrator => view! { <audit_view::AuditView/> }.into_any(),
             Route::History if administrator => view! { <history_view::HistoryView/> }.into_any(),
@@ -747,6 +802,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_language_preserves_route_literals_and_falls_back_to_chinese() {
+        let english = NavigationLanguage::from_tag("en");
+        assert_eq!(english.tag(), "en");
+        assert_eq!(Route::Audit.label(english), "Audit log");
+        for stored in ["zh-CN", "", "zh-TW", "not-a-supported-language"] {
+            let fallback = NavigationLanguage::from_tag(stored);
+            assert_eq!(fallback.tag(), "zh-CN");
+            assert_eq!(Route::Audit.label(fallback), "操作审计");
+        }
+        for route in Route::ALL {
+            assert!(Route::parse(route.path()) == Some(route));
+            assert!(!route.label(english).is_empty());
+            assert!(!route.label(NavigationLanguage::default()).is_empty());
+        }
+    }
 
     #[test]
     fn overview_formats_rss_and_accepts_older_status_without_a_sample() {

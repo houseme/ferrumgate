@@ -50,6 +50,8 @@ pub const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
 
 const ADMIN_REQUIRED_MSG: &str =
     "administrator privileges are required; please run the terminal as Administrator";
+const START_TYPE: &str = "delayed-auto";
+const FAILURE_FLAG: &str = "1";
 
 /// Execute a Windows SCM operation using `runner`.
 pub fn run(runner: &impl CommandRunner, action: Action, out: &mut dyn Write) -> Result<()> {
@@ -114,7 +116,7 @@ pub fn install_spec(runner: &impl CommandRunner, spec: &Spec, out: &mut dyn Writ
             "binPath=",
             &bin_path,
             "start=",
-            "delayed-auto",
+            START_TYPE,
             "DisplayName=",
             DISPLAY_NAME,
         ],
@@ -132,13 +134,29 @@ pub fn install_spec(runner: &impl CommandRunner, spec: &Spec, out: &mut dyn Writ
             FAILURE_ACTIONS,
         ],
     )?;
-    run_checked_win(runner, SC, &["failureflag", NAME, "1"])?;
+    run_checked_win(runner, SC, &["failureflag", NAME, FAILURE_FLAG])?;
 
     if !spec.no_start {
         run_checked_win(runner, SC, &["start", NAME])?;
     }
 
     report_install(spec, NAME, out)
+}
+
+/// Writes the same registration settings without querying the SCM or touching the configuration.
+pub(crate) fn preview_spec(spec: &Spec, out: &mut dyn Write) -> Result<()> {
+    validate_spec(spec)?;
+    writeln!(out, "ServiceName: {NAME}")?;
+    writeln!(out, "DisplayName: {DISPLAY_NAME}")?;
+    writeln!(out, "Description: {DESCRIPTION}")?;
+    writeln!(out, "ImagePath: {}", windows_bin_path(spec))?;
+    writeln!(out, "StartType: {START_TYPE}")?;
+    writeln!(out, "ConfigurationDirectory: {}", spec.config_dir.display())?;
+    writeln!(out, "ConfigurationDirectoryDacl: {PROTECTED_DIR_SDDL}")?;
+    writeln!(out, "FailureResetSeconds: {FAILURE_RESET_SECONDS}")?;
+    writeln!(out, "FailureActions: {FAILURE_ACTIONS}")?;
+    writeln!(out, "FailureFlag: {FAILURE_FLAG}")?;
+    Ok(())
 }
 
 /// Create `dir` and lock down its DACL via `icacls` to match [`PROTECTED_DIR_SDDL`]
@@ -292,4 +310,44 @@ fn is_stopped_state(stdout: &str) -> bool {
 
 fn needs_stop_poll(stdout: &str) -> bool {
     stdout.contains("STOP_PENDING") || stdout.contains("RUNNING")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_reports_registration_settings_without_writing_configuration() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let spec = Spec {
+            exe: r"C:\Program Files\FerrumGate\fgate.exe".into(),
+            config_dir: fixture.path().join("not created"),
+            listen: Some("127.0.0.1:16680".into()),
+            user: false,
+            no_start: false,
+        };
+        let mut output = Vec::new();
+        preview_spec(&spec, &mut output)?;
+        let report = String::from_utf8(output)?;
+        assert!(report.contains(r#"ImagePath: "C:\Program Files\FerrumGate\fgate.exe" run -c "#));
+        for expected in [
+            format!("StartType: {START_TYPE}"),
+            format!("ConfigurationDirectoryDacl: {PROTECTED_DIR_SDDL}"),
+            format!("FailureResetSeconds: {FAILURE_RESET_SECONDS}"),
+            format!("FailureActions: {FAILURE_ACTIONS}"),
+            format!("FailureFlag: {FAILURE_FLAG}"),
+        ] {
+            assert!(report.lines().any(|line| line == expected));
+        }
+        assert!(fixture.path().read_dir()?.next().is_none());
+
+        let invalid = Spec {
+            exe: "bad\npath.exe".into(),
+            ..spec
+        };
+        let mut output = Vec::new();
+        assert!(preview_spec(&invalid, &mut output).is_err());
+        assert!(output.is_empty());
+        Ok(())
+    }
 }

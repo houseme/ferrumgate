@@ -11,15 +11,14 @@ use std::{
 };
 
 use anyhow::Result;
+#[cfg(unix)]
+use fg_service::safety::{check_install_safety, unsafe_for_root};
 use fg_service::{
     Action, ServiceControlEvent, ServiceController, ServiceState, is_windows_service,
     manage::{other, systemd, windows},
     run_as_windows_service, run_for_platform, run_service_loop,
     runner::{CommandOutput, CommandRunner},
-    safety::{
-        MACOS_ADMIN_GID, check_install_safety, mode_unsafe_reason, unsafe_for_root,
-        windows_install_safety_advisory,
-    },
+    safety::{MACOS_ADMIN_GID, mode_unsafe_reason, windows_install_safety_advisory},
     unit::{
         DESCRIPTION, DISPLAY_NAME, LABEL, NAME, PROTECTED_DIR_SDDL, Platform, Spec,
         default_config_dir_for, launchd_plist, systemd_quote, systemd_unit, validate_spec,

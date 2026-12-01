@@ -601,6 +601,44 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
             .0,
         StatusCode::NOT_FOUND
     );
+    let preview_rule = |key: &str, body: Value| {
+        json!({
+            "method": "PUT",
+            "path": format!("/api/portforward/rules/{key}/enable"),
+            "body": body,
+        })
+    };
+    for (key, enable) in [("edge", true), ("probe-occupied", false)] {
+        assert_eq!(
+            access_check(preview_rule(key, json!({"enable": enable}))).await?,
+            (StatusCode::OK, json!([]))
+        );
+    }
+    assert_eq!(
+        access_check(preview_rule("unknown", json!({"enable": true})))
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        access_check(preview_rule(
+            "probe-occupied",
+            json!({"enable": true, "keys": ["edge"]}),
+        ))
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let single = access_check(preview_rule("probe%2Doccupied", json!({"enable": true}))).await?;
+    assert_eq!(single.0, StatusCode::OK, "{}", single.1);
+    assert_eq!(
+        single,
+        access_check(preview(&["probe-occupied"], true)).await?
+    );
+    assert_eq!(
+        single.1.as_array().context("single rule findings")?.len(),
+        2
+    );
     let (status, findings) = access_check(preview(
         &["edge", "probe-occupied", "probe-wildcard", "probe-specific"],
         true,

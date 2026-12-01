@@ -13,6 +13,7 @@ use axum::{
 use fg_core::access_path::{self, AccessPath, Change, HopRegistry, PathRisk, SavedConfig};
 use fg_core::apply_hold::{AlreadyPending, ApplyHold};
 use fg_net::{ClientAddr, client_addr::is_internal};
+use percent_encoding::percent_decode_str;
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -314,21 +315,55 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
-    let batch_check = match change.path.as_str() {
+    let single_rule_key = change
+        .path
+        .strip_prefix("/api/portforward/rules/")
+        .and_then(|path| path.strip_suffix("/enable"))
+        .filter(|key| !key.is_empty() && !key.contains('/'));
+    let listener_check = match change.path.as_str() {
         "/api/portforward/rules-enable" => Some(state.listener_batch_checks.portforward),
         "/api/webservice/listeners-enable" => Some(state.listener_batch_checks.webservice),
+        _ if single_rule_key.is_some() => Some(state.listener_batch_checks.portforward),
         _ => None,
     };
-    if let Some(check) = batch_check {
+    if let Some(check) = listener_check {
         if change.method != "PUT" {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "batch listener preflight requires PUT",
-            ));
+            let message = if single_rule_key.is_none() {
+                "batch listener preflight requires PUT"
+            } else {
+                "rule listener preflight requires PUT"
+            };
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
         }
         let check = check.ok_or(CHECK_UNAVAILABLE)?;
+        let single_candidate = single_rule_key
+            .map(|key| {
+                let invalid = ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid port forwarding rule enable candidate",
+                );
+                let key = percent_decode_str(key)
+                    .decode_utf8()
+                    .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"))?;
+                let enable = change
+                    .body
+                    .as_object()
+                    .filter(|body| body.len() == 1)
+                    .and_then(|body| body.get("enable"))
+                    .and_then(serde_json::Value::as_bool)
+                    .ok_or(invalid)?;
+                Ok::<_, ApiError>(serde_json::json!({"keys": [key], "enable": enable}))
+            })
+            .transpose()?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
-            check(&state.confirm.store, &change.body)
+            let mut findings = check(
+                &state.confirm.store,
+                single_candidate.as_ref().unwrap_or(&change.body),
+            )?;
+            if single_candidate.is_some() {
+                findings.extend(traced_risks(&state, &change, client_is_lan));
+            }
+            Ok(findings)
         })
         .await?;
     }
@@ -346,13 +381,17 @@ async fn check_change(
         ));
     }
     run_blocking(path_checks, PATH_CHECK_BUSY, move || {
-        let saved = saved_config(&state.settings, &state.admin_listen);
-        // Keep the listener projection until this request has a traced hop chain.
-        let path = access_path::trace(&state.hops, None, 0, state.admin_listen, &state.signing_key);
-        // Neither the listener projection nor the request extensions prove TLS.
-        access_path::risks(&path, &change, &saved, client_is_lan, false, &bind_probe)
+        traced_risks(&state, &change, client_is_lan)
     })
     .await
+}
+
+fn traced_risks(state: &ChangesetState, change: &Change, client_is_lan: bool) -> Vec<PathRisk> {
+    let saved = saved_config(&state.settings, &state.admin_listen);
+    // Keep the listener projection until this request has a traced hop chain.
+    let path = access_path::trace(&state.hops, None, 0, state.admin_listen, &state.signing_key);
+    // Neither the listener projection nor the request extensions prove TLS.
+    access_path::risks(&path, change, &saved, client_is_lan, false, &bind_probe)
 }
 
 fn is_policy_preview(change: &Change) -> bool {

@@ -13,6 +13,34 @@ use crate::{
     list::{Pager, filter_sorted},
 };
 
+const SETTINGS_PATH: &str = "api/portforward/settings";
+
+#[derive(Deserialize)]
+struct SavedPolicy {
+    enable: Option<bool>,
+    default_max_connections: Option<u32>,
+    default_max_conns_per_source: Option<u32>,
+    default_udp_session_timeout: Option<u32>,
+    max_udp_sessions: Option<u32>,
+    dial_timeout: Option<u32>,
+    first_data_timeout: Option<u32>,
+}
+
+impl SavedPolicy {
+    fn source_limit_label(&self) -> String {
+        match self.default_max_conns_per_source {
+            Some(0) => "按规则连接上限的一半计算，最少 1".to_owned(),
+            limit => policy_value(limit, ""),
+        }
+    }
+}
+
+fn policy_value(value: Option<u32>, unit: &str) -> String {
+    value
+        .filter(|value| *value != 0)
+        .map_or_else(|| "未提供".to_owned(), |value| format!("{value}{unit}"))
+}
+
 #[derive(Deserialize)]
 struct Rule {
     key: String,
@@ -118,8 +146,116 @@ pub fn ForwardView() -> impl IntoView {
                     Load::Ready(rules) => rules_table(rules, &query.get(), pager),
                 })}
             </section>
+            <SavedPolicyPanel/>
         </section>
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolicyRead {
+    Idle,
+    Pending,
+    Ready,
+    Failed(&'static str),
+}
+
+fn load_policy(snapshot: RwSignal<Option<SavedPolicy>>, read: RwSignal<PolicyRead>) {
+    if read.get_untracked() == PolicyRead::Pending {
+        return;
+    }
+    read.set(PolicyRead::Pending);
+    spawn_local(async move {
+        let result = api::get(SETTINGS_PATH).await;
+        batch(|| {
+            let next = match result {
+                Ok(policy) => {
+                    let _ = snapshot.try_set(Some(policy));
+                    PolicyRead::Ready
+                }
+                Err(error) => {
+                    if !matches!(error, Error::Connection | Error::Http(429 | 500..=599)) {
+                        let _ = snapshot.try_set(None);
+                    }
+                    let notice = match error {
+                        Error::Http(401) => "会话已失效。请刷新页面后重新登录。",
+                        Error::Http(403) => "端口转发模块未启用，或当前会话无读取权限。",
+                        Error::Http(404) => "此实例未提供端口转发设置接口。",
+                        _ => error.notice(),
+                    };
+                    PolicyRead::Failed(notice)
+                }
+            };
+            let _ = read.try_set(next);
+        });
+    });
+}
+
+#[component]
+fn SavedPolicyPanel() -> impl IntoView {
+    let snapshot = RwSignal::new(None::<SavedPolicy>);
+    let read = RwSignal::new(PolicyRead::Idle);
+
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="forward-policy-heading"
+            aria-busy=move || (read.get() == PolicyRead::Pending).to_string()>
+            <div class="overview-heading">
+                <h2 id="forward-policy-heading">"已保存转发策略"</h2>
+                <button type="button" class="quiet" disabled=move || read.get() == PolicyRead::Pending
+                    on:click=move |_| load_policy(snapshot, read)>
+                    {move || if read.get() == PolicyRead::Idle { "读取转发策略" } else { "刷新转发策略" }}
+                </button>
+            </div>
+            <div aria-live="polite">
+                {move || {
+                    let message = match read.get() {
+                        PolicyRead::Pending => "正在读取转发策略…",
+                        PolicyRead::Failed(reason) => reason,
+                        PolicyRead::Idle | PolicyRead::Ready => return None,
+                    };
+                    let stale = snapshot.with(Option::is_some);
+                    Some(view! {
+                        <p class="configuration-message" role="status">
+                            {message}{stale.then_some(" 当前显示上次成功读取的保存值。")}
+                        </p>
+                    })
+                }}
+                {move || snapshot.with(|value| value.as_ref().map(saved_policy_view))}
+            </div>
+        </section>
+    }
+}
+
+fn saved_policy_view(policy: &SavedPolicy) -> impl IntoView + use<> {
+    let enabled = match policy.enable {
+        Some(true) => "已启用",
+        Some(false) => "已停用",
+        None => "未提供",
+    };
+    let fields = [
+        ("模块配置", enabled.to_owned()),
+        (
+            "默认 TCP 每端口连接上限",
+            policy_value(policy.default_max_connections, ""),
+        ),
+        ("默认 TCP 单来源上限", policy.source_limit_label()),
+        ("目标连接超时", policy_value(policy.dial_timeout, " 秒")),
+        (
+            "首次数据超时",
+            policy_value(policy.first_data_timeout, " 秒"),
+        ),
+        (
+            "默认 UDP 会话空闲超时",
+            policy_value(policy.default_udp_session_timeout, " 秒"),
+        ),
+        ("UDP 会话总上限", policy_value(policy.max_udp_sessions, "")),
+    ];
+    let rows = fields
+        .into_iter()
+        .map(|(label, value)| {
+            view! { <div><dt>{label}</dt><dd>{value}</dd></div> }
+        })
+        .collect_view();
+    view! { <dl class="perf-card-body perf-readings">{rows}</dl> }
 }
 
 fn filter_rules<'a>(rules: &'a [Rule], query: &str) -> Vec<&'a Rule> {
@@ -163,7 +299,7 @@ fn rules_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
         <div class="configuration-table">
             <table>
                 <thead><tr><th scope="col">"名称"</th><th scope="col">"协议"</th>
-                    <th scope="col">"配置监听"</th><th scope="col">"规则状态"</th></tr></thead>
+                    <th scope="col">"配置监听"</th><th scope="col">"配置状态"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
@@ -223,6 +359,39 @@ fn listen_label(address: &str, ports: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_policy_projects_normalized_limits_and_distinguishes_automatic_source_limits() {
+        let policy: SavedPolicy = serde_json::from_str(
+            r#"{
+            "enable":false,"default_max_connections":256,"default_max_conns_per_source":0,
+            "default_udp_session_timeout":60,"max_udp_sessions":1024,"dial_timeout":9,
+            "first_data_timeout":30,"per_source_exempt":["192.0.2.0/24"],
+            "target_addresses":["private-fixture"]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(policy.enable, Some(false));
+        assert_eq!(policy_value(policy.default_max_connections, ""), "256");
+        assert_eq!(
+            policy.source_limit_label(),
+            "按规则连接上限的一半计算，最少 1"
+        );
+        assert_eq!(
+            policy_value(policy.default_udp_session_timeout, " 秒"),
+            "60 秒"
+        );
+        assert_eq!(policy_value(policy.max_udp_sessions, ""), "1024");
+        assert_eq!(policy_value(policy.dial_timeout, " 秒"), "9 秒");
+        assert_eq!(policy_value(policy.first_data_timeout, " 秒"), "30 秒");
+
+        let explicit: SavedPolicy =
+            serde_json::from_str(r#"{"default_max_conns_per_source":7}"#).unwrap();
+        assert_eq!(explicit.source_limit_label(), "7");
+        let legacy: SavedPolicy = serde_json::from_str(r#"{"dial_timeout":0}"#).unwrap();
+        assert_eq!(legacy.source_limit_label(), "未提供");
+        assert_eq!(policy_value(legacy.dial_timeout, " 秒"), "未提供");
+    }
 
     #[test]
     fn rule_uses_the_saved_configuration_wire_format() {

@@ -90,3 +90,39 @@ fn service_cli_previews_registration_without_creating_files() -> anyhow::Result<
     assert!(working.read_dir()?.next().is_none());
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn service_cli_previews_windows_registration_without_creating_files() -> anyhow::Result<()> {
+    use std::path::PathBuf;
+
+    let executable = PathBuf::from(env!("CARGO_BIN_EXE_fgate")).canonicalize()?;
+    let fixture = tempfile::tempdir()?;
+    let directory = fixture.path().canonicalize()?.join("not created");
+    let result = Command::new(&executable)
+        .args([
+            "service",
+            "install",
+            "--dry-run",
+            "--listen",
+            ":16680",
+            "-c",
+        ])
+        .arg(&directory)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    let spec = fg_service::unit::Spec {
+        exe: executable,
+        config_dir: directory.clone(),
+        listen: Some("127.0.0.1:16680".into()),
+        user: false,
+        no_start: false,
+    };
+    let text = std::str::from_utf8(&result.stdout)?;
+    let image_path = format!("ImagePath: {}", fg_service::unit::windows_bin_path(&spec));
+    assert!(text.lines().any(|line| line == image_path));
+    assert!(text.lines().any(|line| line == "StartType: delayed-auto"));
+    assert!(!directory.exists());
+    assert!(fixture.path().read_dir()?.next().is_none());
+    Ok(())
+}

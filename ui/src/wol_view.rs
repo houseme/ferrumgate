@@ -39,6 +39,17 @@ struct Readiness {
     ready: bool,
 }
 
+impl Readiness {
+    fn validate(self) -> Result<Self, Error> {
+        if (self.wake_available && !self.enable)
+            || self.ready != (self.wake_available && !self.outbound_restricted)
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WolSettings {
@@ -56,7 +67,14 @@ enum Inventory {
 
 struct Selection {
     name: String,
-    outcome: Option<Result<Readiness, Error>>,
+    outcome: ReadinessRead,
+}
+
+enum ReadinessRead {
+    Pending,
+    Ready(Readiness),
+    Failed(Error),
+    PolicyChanged,
 }
 
 fn readiness_path(key: &str) -> Option<String> {
@@ -71,7 +89,20 @@ fn readiness_path(key: &str) -> Option<String> {
 fn readiness_pending(selection: &Option<Selection>) -> bool {
     selection
         .as_ref()
-        .is_some_and(|item| item.outcome.is_none())
+        .is_some_and(|item| matches!(item.outcome, ReadinessRead::Pending))
+}
+
+fn observe_global_state(selection: &mut Option<Selection>, outcome: &Result<WolSettings, Error>) {
+    if matches!(outcome, Err(Error::Http(401 | 403 | 404))) {
+        *selection = None;
+        return;
+    }
+    if let (Some(selected), Ok(settings)) = (selection.as_mut(), outcome)
+        && matches!(&selected.outcome, ReadinessRead::Ready(readiness)
+            if readiness.outbound_restricted != settings.outbound_restricted)
+    {
+        selected.outcome = ReadinessRead::PolicyChanged;
+    }
 }
 
 fn read_notice(error: &Error, not_found: &'static str) -> &'static str {
@@ -94,6 +125,12 @@ fn settings_notice(error: &Error) -> &'static str {
 pub fn WolView() -> impl IntoView {
     let inventory = RwSignal::new(Inventory::Closed);
     let selected = RwSignal::new(None::<Selection>);
+    let settings = Action::new_local(move |_: &()| async move {
+        let outcome = api::get::<WolSettings>(SETTINGS_PATH).await;
+        let _ = selected.try_update(|selection| observe_global_state(selection, &outcome));
+        outcome
+    });
+    let readiness_busy = Memo::new(move |_| selected.with(readiness_pending));
     let query = RwSignal::new(String::new());
     let requested = RwSignal::new(1_usize);
 
@@ -126,7 +163,7 @@ pub fn WolView() -> impl IntoView {
                         "刷新设备"
                     })}</button>
             </div>
-            <WolSettingsView/>
+            <WolSettingsView settings readiness_busy/>
             <section class="module-panel configuration-panel" aria-label="唤醒设备"
                 hidden=move || inventory.with(|state| matches!(state, Inventory::Closed))>
                 {move || inventory.with(|state| matches!(state,
@@ -149,7 +186,9 @@ pub fn WolView() -> impl IntoView {
                         read_notice(error, "此实例未提供网络唤醒设备接口。")
                     ).into_any(),
                     Inventory::Ready(devices) if devices.is_empty() => status("暂无网络唤醒设备。").into_any(),
-                    Inventory::Ready(devices) => device_table(devices, &query.get(), requested, selected),
+                    Inventory::Ready(devices) => device_table(
+                        devices, &query.get(), requested, selected, settings.pending(),
+                    ),
                 })}
             </section>
             {move || selected.with(|selection| selection.as_ref().map(readiness_view))}
@@ -158,17 +197,18 @@ pub fn WolView() -> impl IntoView {
 }
 
 #[component]
-fn WolSettingsView() -> impl IntoView {
-    let settings =
-        Action::new_local(|_: &()| async { api::get::<WolSettings>(SETTINGS_PATH).await });
+fn WolSettingsView(
+    settings: Action<(), Result<WolSettings, Error>>,
+    readiness_busy: Memo<bool>,
+) -> impl IntoView {
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="wol-settings-heading"
             aria-busy=move || if settings.pending().get() { "true" } else { "false" }>
             <div class="overview-heading">
                 <h2 id="wol-settings-heading">"网络唤醒全局状态"</h2>
-                <button type="button" class="quiet" disabled=move || settings.pending().get()
+                <button type="button" class="quiet" disabled=move || settings.pending().get() || readiness_busy.get()
                     on:click=move |_| {
-                        if !settings.pending().get_untracked() {
+                        if !settings.pending().get_untracked() && !readiness_busy.get_untracked() {
                             settings.dispatch(());
                         }
                     }>"读取全局状态"</button>
@@ -200,7 +240,7 @@ fn settings_details(settings: &WolSettings) -> impl IntoView + use<> {
         <dl class="perf-card-body perf-readings">
             <div><dt>"模块状态"</dt><dd>{module}</dd></div>
             <div><dt>"唤醒方式"</dt><dd>{wake_mode}</dd></div>
-            <div><dt>"出站策略"</dt><dd>{outbound}</dd></div>
+            <div><dt>"读取时出站策略"</dt><dd>{outbound}</dd></div>
         </dl>
     }
 }
@@ -210,6 +250,7 @@ fn device_table(
     query: &str,
     requested: RwSignal<usize>,
     selected: RwSignal<Option<Selection>>,
+    settings_pending: Memo<bool>,
 ) -> AnyView {
     let matching = filter_sorted(
         devices,
@@ -239,16 +280,21 @@ fn device_table(
                 <td>{config_label}</td>
                 <td>
                     <button type="button" class="quiet" aria-label=action_label
-                        disabled=move || !valid || selected.with(readiness_pending)
+                        disabled=move || !valid || settings_pending.get() || selected.with(readiness_pending)
                         on:click=move |_| {
-                            if let Some(path) = &path && !selected.with_untracked(readiness_pending) {
-                                selected.set(Some(Selection { name: selected_name.clone(), outcome: None }));
+                            if let Some(path) = &path && !settings_pending.get_untracked()
+                                && !selected.with_untracked(readiness_pending)
+                            {
+                                selected.set(Some(Selection { name: selected_name.clone(), outcome: ReadinessRead::Pending }));
                                 let path = path.clone();
                                 spawn_local(async move {
-                                    let outcome = api::get(&path).await;
+                                    let outcome = match api::get::<Readiness>(&path).await.and_then(Readiness::validate) {
+                                        Ok(readiness) => ReadinessRead::Ready(readiness),
+                                        Err(error) => ReadinessRead::Failed(error),
+                                    };
                                     let _ = selected.try_update(|selection| {
                                         if let Some(selection) = selection {
-                                            selection.outcome = Some(outcome);
+                                            selection.outcome = outcome;
                                         }
                                     });
                                 });
@@ -296,11 +342,16 @@ fn status(message: &'static str) -> impl IntoView {
 }
 
 fn readiness_view(selection: &Selection) -> impl IntoView + use<> {
-    let title = format!("唤醒就绪状态 · {}", selection.name);
-    let details = match selection.outcome.as_ref() {
-        None => status("正在读取设备就绪状态…").into_any(),
-        Some(Err(error)) => status(read_notice(error, "此设备的就绪状态接口不可用。")).into_any(),
-        Some(Ok(state)) => {
+    let title = format!("唤醒配置就绪状态 · {}", selection.name);
+    let details = match &selection.outcome {
+        ReadinessRead::Pending => status("正在读取设备就绪状态…").into_any(),
+        ReadinessRead::Failed(error) => {
+            status(read_notice(error, "此设备的就绪状态接口不可用。")).into_any()
+        }
+        ReadinessRead::PolicyChanged => {
+            status("出站策略已变化，请重新读取设备的就绪状态。").into_any()
+        }
+        ReadinessRead::Ready(state) => {
             let config = if !state.enable {
                 "设备已停用"
             } else if state.wake_available {
@@ -316,9 +367,9 @@ fn readiness_view(selection: &Selection) -> impl IntoView + use<> {
             };
             view! {
                 <dl class="perf-card-body perf-readings">
-                    <div><dt>"就绪状态"</dt><dd>{ready}</dd></div>
+                    <div><dt>"配置就绪状态"</dt><dd>{ready}</dd></div>
                     <div><dt>"唤醒配置"</dt><dd>{config}</dd></div>
-                    <div><dt>"出站策略"</dt><dd>{policy}</dd></div>
+                    <div><dt>"读取时出站策略"</dt><dd>{policy}</dd></div>
                 </dl>
             }
             .into_any()
@@ -336,6 +387,63 @@ fn readiness_view(selection: &Selection) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_global_policy_retires_previous_device_readiness() {
+        let mut selected = Some(Selection {
+            name: "fixture".into(),
+            outcome: ReadinessRead::Ready(Readiness {
+                enable: true,
+                wake_available: true,
+                outbound_restricted: false,
+                ready: true,
+            }),
+        });
+        let settings = |outbound_restricted| {
+            Ok(WolSettings {
+                enable: true,
+                manual_wake_only: true,
+                outbound_restricted,
+            })
+        };
+        observe_global_state(&mut selected, &Err(Error::Http(503)));
+        observe_global_state(&mut selected, &settings(false));
+        assert!(matches!(
+            selected.as_ref().unwrap().outcome,
+            ReadinessRead::Ready(_)
+        ));
+        observe_global_state(&mut selected, &settings(true));
+        assert!(matches!(
+            selected.as_ref().unwrap().outcome,
+            ReadinessRead::PolicyChanged
+        ));
+        observe_global_state(&mut selected, &settings(false));
+        assert!(matches!(
+            selected.as_ref().unwrap().outcome,
+            ReadinessRead::PolicyChanged
+        ));
+        observe_global_state(&mut selected, &Err(Error::Http(403)));
+        assert!(selected.is_none());
+    }
+
+    #[test]
+    fn readiness_flags_must_agree_with_the_startup_plan_and_outbound_policy() {
+        let check = |enable, wake_available, outbound_restricted, ready| {
+            Readiness {
+                enable,
+                wake_available,
+                outbound_restricted,
+                ready,
+            }
+            .validate()
+        };
+        assert!(check(true, true, false, true).is_ok());
+        assert!(check(true, true, true, false).is_ok());
+        assert!(check(false, false, false, false).is_ok());
+        assert!(check(true, true, true, true).is_err());
+        assert!(check(false, true, false, true).is_err());
+        assert!(check(true, false, false, true).is_err());
+    }
 
     #[test]
     fn global_wol_settings_project_the_service_flags() {

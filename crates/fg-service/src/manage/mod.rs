@@ -77,5 +77,5 @@ fn report_install(spec: &Spec, name: &str, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
