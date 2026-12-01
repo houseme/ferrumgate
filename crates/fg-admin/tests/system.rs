@@ -1151,5 +1151,24 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         vec![("webservice".to_owned(), "retained".to_owned())]
     );
     assert_eq!(std::fs::read(&state_path)?, b"not a pending state");
+
+    // Applying the in-memory queue does not start confirmation, even if
+    // an independent settings save is already awaiting a restart.
+    std::fs::write(&state_path, &guarded)?;
+    let (released, finished) = tokio::sync::oneshot::channel();
+    assert!(hold.defer_action(
+        "webservice",
+        "retained",
+        Box::new(move || {
+            let _ = released.send(());
+        }),
+    ));
+    let (status, body) = post_json(&admin, "/api/system/changeset/apply", "").await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["applied"], 1);
+    assert_eq!(body["confirm"], false);
+    tokio::time::timeout(Duration::from_secs(3), finished).await??;
+    assert_eq!(hold.snapshot(), (true, Vec::new()));
+    assert_eq!(std::fs::read(state_path)?, guarded);
     Ok(())
 }

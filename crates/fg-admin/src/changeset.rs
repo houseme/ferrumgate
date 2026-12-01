@@ -148,13 +148,6 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                 let gate = apply_gate.clone();
                 async move {
                     let operation = gate.try_acquire_owned().map_err(|_| CHANGESET_BUSY)?;
-                    let store = state.confirm.store.clone();
-                    let (operation, confirm) = tokio::task::spawn_blocking(move || {
-                        let confirm = fg_config::confirm::read_state(store.dir()).is_some();
-                        (operation, confirm)
-                    })
-                    .await
-                    .map_err(|_| ApiError::internal())?;
                     let timeout = confirm_timeout(&state.settings);
                     let applied = state.hold.pending_count();
                     // Leave time for the response to reach the client. Keep
@@ -168,7 +161,9 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                     });
                     Ok::<_, ApiError>(Json(ApplyView {
                         applied,
-                        confirm,
+                        // Releasing runtime actions does not start a persisted
+                        // confirmation. Any existing candidate is independent.
+                        confirm: false,
                         timeout_seconds: timeout.as_secs(),
                     }))
                 }
