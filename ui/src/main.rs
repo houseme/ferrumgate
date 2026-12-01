@@ -14,6 +14,7 @@ mod forward_view;
 mod history_view;
 mod list;
 mod log_sources_view;
+mod mesh_view;
 mod mounts_view;
 mod notify_view;
 mod onboarding_view;
@@ -53,6 +54,7 @@ enum Route {
     Notify,
     Wol,
     Stun,
+    Mesh,
     System,
     Backup,
     ApiDocs,
@@ -62,7 +64,7 @@ enum Route {
 }
 
 impl Route {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::Overview,
         Self::Ddns,
         Self::Web,
@@ -78,6 +80,7 @@ impl Route {
         Self::Notify,
         Self::Wol,
         Self::Stun,
+        Self::Mesh,
         Self::System,
         Self::Backup,
         Self::ApiDocs,
@@ -103,6 +106,7 @@ impl Route {
             Self::Notify => "#/notify",
             Self::Wol => "#/wol",
             Self::Stun => "#/stun",
+            Self::Mesh => "#/mesh",
             Self::System => "#/system",
             Self::Backup => "#/backup",
             Self::ApiDocs => "#/api-docs",
@@ -129,6 +133,7 @@ impl Route {
             Self::Notify => "通知历史",
             Self::Wol => "网络唤醒",
             Self::Stun => "STUN 状态",
+            Self::Mesh => "组网状态",
             Self::System => "系统",
             Self::Backup => "备份",
             Self::ApiDocs => "API 文档",
@@ -535,6 +540,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Notify => view! { <notify_view::NotifyView/> }.into_any(),
             Route::Wol => view! { <wol_view::WolView/> }.into_any(),
             Route::Stun => view! { <stun_view::StunView/> }.into_any(),
+            Route::Mesh => view! { <mesh_view::MeshView/> }.into_any(),
             Route::System => view! { <system_view::SystemView administrator/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
             Route::ApiDocs => view! { <openapi_view::OpenApiView/> }.into_any(),
