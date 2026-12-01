@@ -287,16 +287,40 @@ impl Catalogue {
     }
 }
 
-type LoadState = RwSignal<Option<Result<Catalogue, Error>>>;
+type CatalogueSnapshot = RwSignal<Option<Catalogue>>;
 
-fn load_document(state: LoadState, filters: [RwSignal<String>; 4]) {
-    state.set(None);
+#[derive(Clone, Copy)]
+enum DocumentRead {
+    Pending,
+    Ready,
+    Failed(&'static str),
+}
+
+fn load_document(
+    snapshot: CatalogueSnapshot,
+    read: RwSignal<DocumentRead>,
+    filters: [RwSignal<String>; 4],
+    page: RwSignal<usize>,
+) {
+    read.set(DocumentRead::Pending);
     spawn_local(async move {
         let result = api::get(DOCUMENT_PATH)
             .await
             .and_then(Catalogue::from_document);
-        batch(|| {
-            if let Ok(catalogue) = &result {
+        finish_document_load(snapshot, read, filters, page, result);
+    });
+}
+
+fn finish_document_load(
+    snapshot: CatalogueSnapshot,
+    read: RwSignal<DocumentRead>,
+    filters: [RwSignal<String>; 4],
+    page: RwSignal<usize>,
+    result: Result<Catalogue, Error>,
+) {
+    batch(|| {
+        let status = match result {
+            Ok(catalogue) => {
                 for (selected, options) in filters.into_iter().zip([
                     &catalogue.modules,
                     &catalogue.methods,
@@ -310,9 +334,22 @@ fn load_document(state: LoadState, filters: [RwSignal<String>; 4]) {
                         let _ = selected.try_set(String::new());
                     }
                 }
+                let _ = page.try_set(1);
+                let _ = snapshot.try_set(Some(catalogue));
+                DocumentRead::Ready
             }
-            let _ = state.try_set(Some(result));
-        });
+            Err(error) => {
+                if !matches!(error, Error::Connection | Error::Http(429 | 500..=599)) {
+                    let _ = snapshot.try_set(None);
+                    let _ = page.try_set(1);
+                    for filter in filters {
+                        let _ = filter.try_set(String::new());
+                    }
+                }
+                DocumentRead::Failed(read_notice(&error))
+            }
+        };
+        let _ = read.try_set(status);
     });
 }
 
@@ -327,7 +364,8 @@ fn read_notice(error: &Error) -> &'static str {
 
 #[component]
 pub fn OpenApiView() -> impl IntoView {
-    let state = LoadState::new(None);
+    let snapshot = CatalogueSnapshot::new(None);
+    let read = RwSignal::new(DocumentRead::Pending);
     let query = RwSignal::new(String::new());
     let module = RwSignal::new(String::new());
     let method = RwSignal::new(String::new());
@@ -341,22 +379,22 @@ pub fn OpenApiView() -> impl IntoView {
         let access = access.get();
         let token = token.get();
         let query = query.get();
-        state.with(|value| match value {
-            Some(Ok(catalogue)) => catalogue.matching(&query, &module, &method, &access, &token),
-            _ => Vec::new(),
+        snapshot.with(|catalogue| {
+            catalogue.as_ref().map_or_else(Vec::new, |catalogue| {
+                catalogue.matching(&query, &module, &method, &access, &token)
+            })
         })
     });
-    load_document(state, filters);
+    load_document(snapshot, read, filters, requested);
 
     view! {
         <section class="overview configuration-view" aria-labelledby="openapi-heading">
             <div class="overview-heading">
                 <h1 id="openapi-heading">"管理 API 文档"</h1>
-                <button type="button" class="quiet" disabled=move || state.with(Option::is_none)
+                <button type="button" class="quiet" disabled=move || matches!(read.get(), DocumentRead::Pending)
                     on:click=move |_| {
-                        if state.with_untracked(Option::is_some) {
-                            requested.set(1);
-                            load_document(state, filters);
+                        if !matches!(read.get_untracked(), DocumentRead::Pending) {
+                            load_document(snapshot, read, filters, requested);
                         }
                     }>"刷新文档"</button>
             </div>
@@ -368,20 +406,33 @@ pub fn OpenApiView() -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested.set(1);
                         })/>
-                    {catalogue_filter("openapi-module", "模块", "全部模块", state, module, requested, |catalogue| &catalogue.modules)}
-                    {catalogue_filter("openapi-method", "方法", "全部方法", state, method, requested, |catalogue| &catalogue.methods)}
-                    {catalogue_filter("openapi-access", "权限要求", "全部权限要求", state, access, requested, |catalogue| &catalogue.access)}
-                    {catalogue_filter("openapi-token", "令牌支持", "全部操作", state, token, requested, |catalogue| &catalogue.tokens)}
-                    {move || state.with(|value| matches!(value, Some(Ok(_)))).then(|| view! {
+                    {catalogue_filter("openapi-module", "模块", "全部模块", snapshot, module, requested, |catalogue| &catalogue.modules)}
+                    {catalogue_filter("openapi-method", "方法", "全部方法", snapshot, method, requested, |catalogue| &catalogue.methods)}
+                    {catalogue_filter("openapi-access", "权限要求", "全部权限要求", snapshot, access, requested, |catalogue| &catalogue.access)}
+                    {catalogue_filter("openapi-token", "令牌支持", "全部操作", snapshot, token, requested, |catalogue| &catalogue.tokens)}
+                    {move || matches!(read.get(), DocumentRead::Ready).then(|| view! {
                         <a href=DOCUMENT_PATH download="openapi.json">"下载 OpenAPI 规范"</a>
                     })}
                 </div>
-                {move || matching.with(|matched| state.with(|value| match value {
-                    None => status("正在读取管理 API 文档…").into_any(),
-                    Some(Err(error)) => status(read_notice(error)).into_any(),
-                    Some(Ok(catalogue)) if catalogue.entries.is_empty() => status("当前文档没有管理 API 操作。").into_any(),
-                    Some(Ok(_)) if matched.is_empty() => status("没有匹配的 API 操作。").into_any(),
-                    Some(Ok(catalogue)) => catalogue_table(catalogue, matched, requested, state),
+                <div role="status">
+                    {move || {
+                        let has_snapshot = snapshot.with(Option::is_some);
+                        let message = match read.get() {
+                            DocumentRead::Pending if has_snapshot => "正在刷新管理 API 文档…",
+                            DocumentRead::Pending => "正在读取管理 API 文档…",
+                            DocumentRead::Failed(reason) => reason,
+                            DocumentRead::Ready => return None,
+                        };
+                        Some(view! {
+                            <p class="list-empty">{message}{has_snapshot.then_some(" 当前显示上次成功读取的文档。")}</p>
+                        })
+                    }}
+                </div>
+                {move || matching.with(|matched| snapshot.with(|value| match value {
+                    None => ().into_any(),
+                    Some(catalogue) if catalogue.entries.is_empty() => status("当前文档没有管理 API 操作。").into_any(),
+                    Some(_) if matched.is_empty() => status("没有匹配的 API 操作。").into_any(),
+                    Some(catalogue) => catalogue_table(catalogue, matched, requested, snapshot),
                 }))}
             </section>
         </section>
@@ -392,7 +443,7 @@ fn catalogue_filter(
     id: &'static str,
     label: &'static str,
     all: &'static str,
-    state: LoadState,
+    snapshot: CatalogueSnapshot,
     selected: RwSignal<String>,
     requested: RwSignal<usize>,
     options: fn(&Catalogue) -> &BTreeSet<String>,
@@ -400,7 +451,7 @@ fn catalogue_filter(
     view! {
         <label for=id>{label}</label>
         <select id=id prop:value=move || selected.get()
-            disabled=move || state.with(|value| !matches!(value, Some(Ok(_))))
+            disabled=move || snapshot.with(Option::is_none)
             on:change=move |event| {
                 let value = event_target::<web_sys::HtmlSelectElement>(&event).value();
                 batch(|| {
@@ -409,14 +460,14 @@ fn catalogue_filter(
                 });
             }>
             <option value="">{all}</option>
-            {move || state.with(|value| match value {
-                Some(Ok(catalogue)) => options(catalogue).iter().map(|name| {
+            {move || snapshot.with(|value| match value {
+                Some(catalogue) => options(catalogue).iter().map(|name| {
                     let current = selected.with_untracked(|value| value == name);
                     let name = name.clone();
                     let value = name.clone();
                     view! { <option value=value selected=current>{name}</option> }
                 }).collect_view(),
-                _ => Vec::new(),
+                None => Vec::new(),
             })}
         </select>
     }
@@ -430,7 +481,7 @@ fn catalogue_table(
     catalogue: &Catalogue,
     matching: &[usize],
     requested: RwSignal<usize>,
-    state: LoadState,
+    snapshot: CatalogueSnapshot,
 ) -> AnyView {
     let page = paginate(matching, requested.get(), DEFAULT_PAGE_SIZE);
     let (number, count) = (page.number, page.count);
@@ -438,7 +489,7 @@ fn catalogue_table(
     let rows = page
         .rows
         .iter()
-        .map(|&index| operation_row(&catalogue.entries[index], index, state))
+        .map(|&index| operation_row(&catalogue.entries[index], index, snapshot))
         .collect_view();
     view! {
         <div class="table-scroll">
@@ -462,9 +513,14 @@ fn catalogue_table(
     .into_any()
 }
 
-fn operation_row(entry: &Entry, index: usize, state: LoadState) -> impl IntoView + use<> {
+fn operation_row(
+    entry: &Entry,
+    index: usize,
+    snapshot: CatalogueSnapshot,
+) -> impl IntoView + use<> {
     let method = entry.method;
     let path = entry.path.clone();
+    let detail_path = path.clone();
     let module = entry.module.clone();
     let summary = entry.operation.summary.clone();
     let access = entry.access().to_owned();
@@ -478,9 +534,10 @@ fn operation_row(entry: &Entry, index: usize, state: LoadState) -> impl IntoView
                 let _ = open.try_set(element.has_attribute("open"));
             }>
                 <summary>"查看操作"</summary>
-                {move || open.get().then(|| state.with_untracked(|value| match value {
-                    Some(Ok(catalogue)) => catalogue.entries.get(index).map(|entry| details(&entry.operation)),
-                    _ => None,
+                {move || open.get().then(|| snapshot.with_untracked(|value| {
+                    value.as_ref()?.entries.get(index)
+                        .filter(|entry| entry.method == method && entry.path == detail_path)
+                        .map(|entry| details(&entry.operation))
                 })).flatten()}
             </details></td>
         </tr>
@@ -593,6 +650,64 @@ fn requirement(required: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_refresh_retains_transient_snapshots_but_purges_on_access_loss() {
+        let catalogue = || {
+            Catalogue::from_document(
+                serde_json::from_str(
+                    r#"{"openapi":"3.0.3","paths":{
+                "/api/system/info":{"get":{"x-required-scope":"system:read","x-token-allowed":true}}
+            }}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        Owner::new().with(|| {
+            let snapshot = CatalogueSnapshot::new(Some(catalogue()));
+            let read = RwSignal::new(DocumentRead::Pending);
+            let filters = ["system", "GET", "system:read", "支持令牌"]
+                .map(|value| RwSignal::new(value.to_owned()));
+            let page = RwSignal::new(3);
+
+            for error in [Error::Connection, Error::Http(429), Error::Http(503)] {
+                finish_document_load(snapshot, read, filters, page, Err(error));
+                assert!(matches!(read.get_untracked(), DocumentRead::Failed(_)));
+                assert!(snapshot.with_untracked(Option::is_some));
+                assert_eq!(page.get_untracked(), 3);
+                assert_eq!(filters[0].get_untracked(), "system");
+            }
+            filters[1].set("POST".into());
+            finish_document_load(snapshot, read, filters, page, Ok(catalogue()));
+            assert!(matches!(read.get_untracked(), DocumentRead::Ready));
+            assert_eq!(page.get_untracked(), 1);
+            assert_eq!(
+                filters.map(|filter| filter.get_untracked()),
+                ["system", "", "system:read", "支持令牌"]
+            );
+
+            for error in [
+                Error::Http(401),
+                Error::Http(403),
+                Error::Http(404),
+                Error::BadResponse,
+            ] {
+                snapshot.set(Some(catalogue()));
+                page.set(2);
+                filters[0].set("system".into());
+                finish_document_load(snapshot, read, filters, page, Err(error));
+                assert!(matches!(read.get_untracked(), DocumentRead::Failed(_)));
+                assert!(snapshot.with_untracked(Option::is_none));
+                assert!(
+                    filters
+                        .into_iter()
+                        .all(|filter| filter.with_untracked(String::is_empty))
+                );
+                assert_eq!(page.get_untracked(), 1);
+            }
+        });
+    }
 
     #[test]
     fn response_media_uses_only_declared_shallow_schema_labels() {
