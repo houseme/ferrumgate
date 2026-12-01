@@ -62,6 +62,7 @@ pub(crate) struct WebConfig {
     pub routes: Routes,
     pub tls: Tls,
     pub authenticator: Option<Arc<crate::web::auth::Authenticator>>,
+    pub plain_http: crate::web::model::PlainHttpMode,
 }
 
 pub(crate) struct Routes {
@@ -591,6 +592,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
                 access_logs: false,
             },
             authenticator: None,
+            plain_http: crate::web::model::PlainHttpMode::Off,
         }],
         settings,
         certs,

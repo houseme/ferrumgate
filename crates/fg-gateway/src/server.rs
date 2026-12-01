@@ -43,6 +43,7 @@ pub(crate) struct WebGeneration {
     startup: WebStartup,
     pub proxy: Proxy,
     pub tls: Option<ServerTls>,
+    pub plain_http: crate::web::model::PlainHttpMode,
 }
 
 impl Generation {
@@ -60,6 +61,7 @@ impl Generation {
                     startup: listener.startup,
                     proxy,
                     tls: listener.tls.server,
+                    plain_http: listener.plain_http,
                 }
             })
             .collect();

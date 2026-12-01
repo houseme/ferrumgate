@@ -230,6 +230,7 @@ async fn load_inner(
                 client: client.clone(),
             },
             authenticator,
+            plain_http: listener.plain_http.mode(),
         });
     }
 
