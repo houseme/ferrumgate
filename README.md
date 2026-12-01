@@ -49,6 +49,8 @@ TLS 监听器通过 ALPN 提供 HTTP/2 和 HTTP/1.1。明文 HTTP/2 后端的路
 
 目录站点可主动断开连接或重置 HTTP/2 流。管理 API 支持受限的停用证书批量删除和 Docker 镜像元数据查询。显式启用的 STUN 与 DDNS 支持映射联动，登录防护可选择持久化封禁状态。各功能范围和待验收项见 [79 个工作包状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)。
 
+目录模式支持最低 TLS 版本、文件证书更新、显式 frpc 托管和转发封禁。Unix 回环管理台可回退符合条件的已生效守护设置。时钟自检可选择固定参考地址，Cron HTTP 可按当前设置使用自定义 DNS。 [配置与验收](docs/EXECUTION.md#2026-12-02-平台回退与运行接线)
+
 静态站点支持目录索引、Clean URLs、自定义 404、HEAD 和单区间 Range，目录访问受配置根限制。[静态站点配置](docs/EXECUTION.md#静态站点)
 
 域名路由支持精确域名、单星通配规则和 `*` 兜底。TLS 优先选精确 SNI 证书，同时支持明确配置的 `*.suffix` 证书。[域名配置](docs/EXECUTION.md#通配域名与证书)
