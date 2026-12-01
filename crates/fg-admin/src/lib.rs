@@ -43,4 +43,4 @@ pub use router::{Admin, ApiCatalogue, ApiRouter, Principal, ReadOnly, StreamPoli
 pub use security_score::SecurityExposure;
 pub use settings_api::SettingsState;
 pub use system::onboarding::mark_fresh_install;
-pub use system::{SystemRoutes, probe, publicip, selfcheck::ClockLookup};
+pub use system::{SystemRoutes, metrics::ModuleSamples, probe, publicip, selfcheck::ClockLookup};

@@ -69,7 +69,7 @@ impl SystemRoutes {
             start: Instant::now(),
             offset: self.started_at.elapsed().unwrap_or_default(),
         };
-        self.register_with_uptime(router, uptime, ListenerBatchChecks::default())
+        self.register_with_uptime(router, uptime, ListenerBatchChecks::default(), None)
     }
 
     /// Registers the routes with the host's monotonic process start.
@@ -80,6 +80,17 @@ impl SystemRoutes {
         start: Instant,
         listener_batch_checks: ListenerBatchChecks,
     ) -> ApiRouter {
+        self.register_from_start_with_metrics(router, start, listener_batch_checks, None)
+    }
+
+    /// Registers optional live module samples on the protected metrics route.
+    pub fn register_from_start_with_metrics(
+        self,
+        router: ApiRouter,
+        start: Instant,
+        listener_batch_checks: ListenerBatchChecks,
+        module_samples: Option<metrics::ModuleSamples>,
+    ) -> ApiRouter {
         self.register_with_uptime(
             router,
             Uptime {
@@ -87,6 +98,7 @@ impl SystemRoutes {
                 offset: Duration::ZERO,
             },
             listener_batch_checks,
+            module_samples,
         )
     }
 
@@ -95,6 +107,7 @@ impl SystemRoutes {
         router: ApiRouter,
         uptime: Uptime,
         listener_batch_checks: ListenerBatchChecks,
+        module_samples: Option<metrics::ModuleSamples>,
     ) -> ApiRouter {
         let source = Arc::new(SummarySource {
             proc_rss_bytes: <Procfs as fg_core::sysstat::Sysstat>::proc(&Procfs).rss_bytes,
@@ -112,7 +125,7 @@ impl SystemRoutes {
             .then_some(external_logs);
         let router = storage::mount(router, source.config_dir.clone(), external_logs);
         let router = onboarding::mount(router, onboarding_store.clone(), self.accounts.clone());
-        let router = metrics::mount(router, uptime);
+        let router = metrics::mount(router, uptime, module_samples);
         let router = diagnostics::mount(router, source.clone(), uptime);
         let router = history::mount(router, onboarding_store.clone());
         let confirm = crate::confirm::ConfirmState {

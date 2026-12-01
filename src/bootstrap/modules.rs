@@ -158,6 +158,15 @@ pub(super) struct ManagementModules {
 }
 
 impl ManagementModules {
+    pub(super) fn metric_samples(&self) -> Option<fg_admin::ModuleSamples> {
+        #[cfg(feature = "mod-stun")]
+        if let Some(module) = &self.stun {
+            let runtime = module.runtime();
+            return Some(Arc::new(move || runtime.metrics()));
+        }
+        None
+    }
+
     #[cfg(any(feature = "mod-webdav", feature = "mod-ftp"))]
     pub(super) fn attach_directory_tls(&self, certificates: fg_gateway::DirectoryCertificates) {
         let certificates = Arc::new(certificates);

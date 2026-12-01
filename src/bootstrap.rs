@@ -1173,7 +1173,12 @@ impl ManagementService {
             signing_key,
             accounts: accounts.clone(),
         }
-        .register_from_start(router, process_start.1, listener_batch_checks)
+        .register_from_start_with_metrics(
+            router,
+            process_start.1,
+            listener_batch_checks,
+            modules.metric_samples(),
+        )
         .finish();
         // WP-14 management-entry access control: resolve the posture once
         // from the startup settings snapshot and gate the whole router.

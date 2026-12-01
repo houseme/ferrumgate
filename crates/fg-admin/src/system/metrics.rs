@@ -1,6 +1,6 @@
-//! `GET /api/metrics`: the global Prometheus endpoint. Module providers
-//! plug in as their work packages land; today it serves the global
-//! process/runtime metrics with the `ferrumgate_` prefix (decision D12).
+//! `GET /api/metrics`: process and module Prometheus samples (decision D12).
+
+use std::sync::Arc;
 
 use axum::{http::Method, response::IntoResponse};
 use fg_core::metrics::{Sample, write_text};
@@ -8,7 +8,14 @@ use fg_core::metrics::{Sample, write_text};
 use super::Uptime;
 use crate::{ApiRouter, RouteModels};
 
-pub(super) fn mount(router: ApiRouter, uptime: Uptime) -> ApiRouter {
+/// Read-only module observations collected only on a scrape.
+pub type ModuleSamples = Arc<dyn Fn() -> Vec<Sample> + Send + Sync>;
+
+pub(super) fn mount(
+    router: ApiRouter,
+    uptime: Uptime,
+    module_samples: Option<ModuleSamples>,
+) -> ApiRouter {
     router.modeled_route(
         Method::GET,
         "/api/metrics",
@@ -18,7 +25,10 @@ pub(super) fn mount(router: ApiRouter, uptime: Uptime) -> ApiRouter {
             &["text/plain; version=0.0.4; charset=utf-8"],
         ),
         move || async move {
-            let samples = global_samples(uptime.seconds());
+            let mut samples = global_samples(uptime.seconds());
+            if let Some(module_samples) = module_samples {
+                samples.extend(module_samples());
+            }
             (
                 [(
                     axum::http::header::CONTENT_TYPE,

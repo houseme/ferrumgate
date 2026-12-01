@@ -28,6 +28,7 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/stun/rules";
 const SETTINGS: &str = "/api/system/settings";
+const METRICS: &str = "/api/metrics";
 
 async fn start(store_dir: &std::path::Path) -> Result<(Child, SocketAddr)> {
     let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -134,6 +135,19 @@ async fn await_mapping(admin: SocketAddr, bearer: &str, mapping: Option<&str>) -
     .await?
 }
 
+async fn scrape(admin: SocketAddr, bearer: &str) -> Result<String> {
+    let (code, body) = call(
+        admin,
+        Method::GET,
+        METRICS,
+        Some((header::AUTHORIZATION, bearer)),
+        Bytes::new(),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK, "{body:?}");
+    Ok(body.as_str().context("Prometheus text")?.to_owned())
+}
+
 #[tokio::test]
 async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
@@ -159,7 +173,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
         .context("fixture admin session")?;
     let cookie = format!("gately_token={}", session.token);
     drop(accounts);
-    let manager = TokenManager::open(store, ["stun".into()], Instant::now())?;
+    let manager = TokenManager::open(store, ["stun".into(), "metrics".into()], Instant::now())?;
     let (_, token) = manager.create(
         TokenInput {
             name: "stun-reader".into(),
@@ -171,6 +185,17 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
         OffsetDateTime::now_utc(),
     )?;
     let bearer = format!("Bearer {token}");
+    let (_, metrics_token) = manager.create(
+        TokenInput {
+            name: "metrics-reader".into(),
+            scopes: vec!["metrics:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let metrics_bearer = format!("Bearer {metrics_token}");
     drop(manager);
 
     let (mut fgate, admin) = start(directory.path()).await?;
@@ -179,6 +204,21 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
         StatusCode::UNAUTHORIZED
     );
     await_mapping(admin, &bearer, None).await?;
+    assert_eq!(
+        call(
+            admin,
+            Method::GET,
+            METRICS,
+            Some((header::AUTHORIZATION, &bearer)),
+            Bytes::new(),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN,
+    );
+    let blocked_metrics = scrape(admin, &metrics_bearer).await?;
+    assert!(blocked_metrics.contains("ferrumgate_uptime_seconds"));
+    assert!(!blocked_metrics.contains("ferrumgate_stun_up"));
     let mut packet = [0; MAX_MESSAGE_SIZE];
     assert!(
         timeout(Duration::from_millis(250), peer.recv_from(&mut packet))
@@ -196,9 +236,19 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     )
     .await?;
     await_mapping(admin, &bearer, Some(mapping)).await?;
+    let live_metrics = scrape(admin, &metrics_bearer).await?;
+    assert!(live_metrics.contains("ferrumgate_stun_up{rule=\"012345abcdef\"} 1\n"));
+    assert!(live_metrics.contains("ferrumgate_stun_connections_total{rule=\"012345abcdef\"} 0\n"));
+    assert!(!live_metrics.contains(mapping));
+    assert!(!live_metrics.contains("loopback fixture"));
 
     update_policy(admin, &cookie, true).await?;
     await_mapping(admin, &bearer, None).await?;
+    assert!(
+        !scrape(admin, &metrics_bearer)
+            .await?
+            .contains("ferrumgate_stun_up")
+    );
     while peer.try_recv_from(&mut packet).is_ok() {}
     assert!(
         timeout(Duration::from_millis(650), peer.recv_from(&mut packet))
