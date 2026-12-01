@@ -260,7 +260,15 @@ async fn directory_guard_is_opt_in_scoped_and_passive() -> Result<()> {
     assert_eq!(view, json!({"bans":[],"total":0}));
     let (status, jails) = get(address, "/api/guard/jails", Some(&guard_read)).await?;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(jails[0]["compiled"], true);
+    assert_eq!(jails[0]["event"], "auth.failed");
+    assert_eq!(jails[0]["eventsMatched"], 0);
+    assert_eq!(jails[0]["bans"], 0);
     assert_eq!(jails[1]["name"], "Inactive source");
+    assert_eq!(jails[1]["compiled"], false);
+    assert!(jails[1]["event"].is_null());
+    assert!(jails[1]["eventsMatched"].is_null());
+    assert!(jails[1]["bans"].is_null());
     assert!(!jails.to_string().contains("fixture-private"));
     let (_, spec) = get(address, "/api/openapi.json", Some(&guard_read)).await?;
     assert!(spec["paths"]["/api/guard/bans"]["get"].is_object());

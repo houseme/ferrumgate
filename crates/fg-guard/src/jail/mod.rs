@@ -207,6 +207,8 @@ pub struct CompiledLog {
     matchers: Vec<LineMatcher>,
     ignores: Vec<Regex>,
     counter: WindowCounter,
+    events_matched: AtomicU64,
+    bans: AtomicU64,
 }
 
 impl CompiledLog {
@@ -274,6 +276,13 @@ pub struct JailStats {
     pub events_matched: AtomicU64,
 }
 
+/// Counters for one compiled event rule in the current rule snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EventJailStats {
+    pub events_matched: u64,
+    pub bans: u64,
+}
+
 /// One running source task identity: restarting only happens when the
 /// source itself (kind, target) changes — filter edits are picked up by
 /// the next snapshot without restarting the reader.
@@ -319,6 +328,19 @@ impl JailEngine {
 
     pub fn stats(&self) -> &JailStats {
         &self.stats
+    }
+
+    pub fn event_jail_stats(&self, key: &str) -> Option<EventJailStats> {
+        let snapshot = self.snapshot.load();
+        let rule = snapshot
+            .log_jails
+            .iter()
+            .find(|rule| rule.jail.source == JailSource::Event && rule.jail.key == key)?;
+        let bans = rule.bans.load(Ordering::Acquire);
+        Some(EventJailStats {
+            events_matched: rule.events_matched.load(Ordering::Relaxed),
+            bans,
+        })
     }
 
     pub fn clock(&self) -> SystemTime {
@@ -384,6 +406,8 @@ impl JailEngine {
                         matchers,
                         ignores,
                         jail,
+                        events_matched: AtomicU64::new(0),
+                        bans: AtomicU64::new(0),
                     });
                 }
                 JailSource::Event => {
@@ -399,6 +423,8 @@ impl JailEngine {
                         matchers: Vec::new(),
                         ignores,
                         jail,
+                        events_matched: AtomicU64::new(0),
+                        bans: AtomicU64::new(0),
                     });
                 }
                 JailSource::Web => {
@@ -575,13 +601,20 @@ impl JailEngine {
             }
             let label = &compiled.jail.name;
             let label = line_reason(&label[..label.floor_char_boundary(MAX_LABEL_BYTES)]);
-            self.count_hit(
+            let (counted, banned) = self.count_hit(
                 &compiled.jail,
                 &compiled.counter,
                 ip,
                 format!("{label} ({kind})"),
                 &snapshot.ignore,
             );
+            if counted {
+                compiled.events_matched.fetch_add(1, Ordering::Relaxed);
+            }
+            if banned {
+                // Publish the event count before the matching ban count.
+                compiled.bans.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -673,28 +706,28 @@ impl JailEngine {
         ip: IpAddr,
         reason: String,
         ignore: &IgnoreSet,
-    ) {
+    ) -> (bool, bool) {
         let ip = ip.to_canonical();
         if ignore.contains(ip) || self.service.is_banned(ip) {
-            return;
+            return (false, false);
         }
         let outcome = counter.hit(ip, self.clock());
-        if matches!(outcome, Hit::Counted(_) | Hit::Triggered) {
+        let counted = matches!(outcome, Hit::Counted(_) | Hit::Triggered);
+        if counted {
             if jail.source.is_log() {
                 self.stats.lines_matched.fetch_add(1, Ordering::Relaxed);
             } else if matches!(jail.source, JailSource::Event) {
                 self.stats.events_matched.fetch_add(1, Ordering::Relaxed);
             }
         }
-        if matches!(outcome, Hit::Triggered) {
-            self.ban(jail, ip, reason);
-        }
+        let banned = matches!(outcome, Hit::Triggered) && self.ban(jail, ip, reason);
+        (counted, banned)
     }
 
     /// Registers the automatic ban: `banTime` 0 uses the module default,
     /// -1 is permanent, a positive value carries its own seconds; the
     /// source is always `jail:<key>`.
-    fn ban(&self, jail: &Jail, ip: IpAddr, reason: String) {
+    fn ban(&self, jail: &Jail, ip: IpAddr, reason: String) -> bool {
         let (duration, permanent) = validate::ban_duration(jail.ban_time);
         let outcome = self.service.ban_auto(
             ip,
@@ -704,9 +737,11 @@ impl JailEngine {
             reason,
             self.clock(),
         );
-        if matches!(outcome, BanOutcome::Banned { .. }) {
+        let banned = matches!(outcome, BanOutcome::Banned { .. });
+        if banned {
             self.stats.bans.fetch_add(1, Ordering::Relaxed);
         }
+        banned
     }
 }
 
@@ -920,7 +955,20 @@ mod tests {
             max_retry: 3,
             ..Jail::default()
         });
-        engine.reload(&config_with(vec![jail])).expect("reload");
+        let web_jail = Jail {
+            key: "eeeeffaabbcc".to_owned(),
+            target: "web.auth.failed".to_owned(),
+            max_retry: 1,
+            ..jail.clone()
+        };
+        let disabled = Jail {
+            key: "ddddffaabbcc".to_owned(),
+            enable: false,
+            ..jail.clone()
+        };
+        let config = config_with(vec![jail, web_jail, disabled]);
+        engine.reload(&config).expect("reload");
+        assert!(engine.event_jail_stats("ddddffaabbcc").is_none());
         let at = || SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         for _ in 0..2 {
             engine.on_event("auth.failed", "203.0.113.20".parse().unwrap(), at());
@@ -932,6 +980,32 @@ mod tests {
         // Other kinds do not feed this jail.
         engine.on_event("waf.blocked", "203.0.113.21".parse().unwrap(), at());
         assert!(!engine.service().is_banned("203.0.113.21".parse().unwrap()));
+
+        // Neither a previously banned source nor an ignored loopback
+        // address increments an active event rule's counters.
+        engine.on_event("auth.failed", "203.0.113.20".parse().unwrap(), at());
+        engine.on_event("auth.failed", "127.0.0.1".parse().unwrap(), at());
+        let first = Some(EventJailStats {
+            events_matched: 3,
+            bans: 1,
+        });
+        assert_eq!(engine.event_jail_stats("cceeffaabbcc"), first);
+        let empty = Some(EventJailStats {
+            events_matched: 0,
+            bans: 0,
+        });
+        assert_eq!(engine.event_jail_stats("eeeeffaabbcc"), empty);
+        engine.on_event("web.auth.failed", "203.0.113.21".parse().unwrap(), at());
+        assert_eq!(
+            engine.event_jail_stats("eeeeffaabbcc"),
+            Some(EventJailStats {
+                events_matched: 1,
+                bans: 1,
+            })
+        );
+        assert_eq!(engine.event_jail_stats("cceeffaabbcc"), first);
+        engine.reload(&config).expect("reload");
+        assert_eq!(engine.event_jail_stats("cceeffaabbcc"), empty);
     }
 
     #[tokio::test]

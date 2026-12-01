@@ -77,6 +77,7 @@ pub(super) fn mount(
     let jails = guard.config();
     let configured = guard.config();
     let engine = guard.engine();
+    let jail_engine = engine.clone();
     let service = guard.engine().service().clone();
     let ban = service.clone();
     let unban = service.clone();
@@ -124,13 +125,14 @@ pub(super) fn mount(
         .route(
             Method::GET,
             "/api/guard/jails",
-            "List configured guard jail metadata",
+            "List guard jail metadata and event rule counters",
             move || async move {
                 Json(
                     jails
                         .jails
                         .iter()
                         .map(|jail| {
+                            let stats = jail_engine.event_jail_stats(&jail.key);
                             json!({
                                 "key": jail.key,
                                 "name": jail.name,
@@ -139,6 +141,10 @@ pub(super) fn mount(
                                 "maxRetry": jail.max_retry,
                                 "findTime": jail.find_time,
                                 "banTime": jail.ban_time,
+                                "compiled": stats.is_some(),
+                                "event": stats.map(|_| &jail.target),
+                                "eventsMatched": stats.map(|stats| stats.events_matched),
+                                "bans": stats.map(|stats| stats.bans),
                             })
                         })
                         .collect::<Vec<_>>(),
