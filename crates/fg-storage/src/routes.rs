@@ -74,6 +74,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let stage_budget = Arc::new(Semaphore::new(1));
         let saved = manager.clone();
         let saved_budget = stage_budget.clone();
+        let saved_inventory = manager.clone();
+        let saved_inventory_budget = stage_budget.clone();
         let comparison = manager.clone();
         let comparison_budget = stage_budget.clone();
         let enable = manager.clone();
@@ -93,6 +95,16 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let create = manager.clone();
         let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_MKDIRS));
         router
+            .route(
+                Method::GET,
+                "/api/storage/mounts/saved",
+                "List saved metadata of local storage mounts",
+                move || async move {
+                    managed_saved_storage_read(saved_inventory_budget, move || {
+                        saved_inventory.list_saved_local_mounts().map(|mounts| json!({"mounts": mounts}))
+                    }).await
+                },
+            )
             .route(
                 Method::GET,
                 "/api/storage/mounts/{key}/saved",
@@ -413,12 +425,20 @@ async fn managed_saved_local_mount(
         Ok(key) => key,
         Err(response) => return response,
     };
+    managed_saved_storage_read(budget, move || read(&manager, &key)).await
+}
+
+#[cfg(unix)]
+async fn managed_saved_storage_read(
+    budget: Arc<Semaphore>,
+    read: impl FnOnce() -> Result<serde_json::Value, fg_admin::ApiError> + Send + 'static,
+) -> Response {
     let Ok(permit) = budget.try_acquire_owned() else {
         return managed_busy();
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        read(&manager, &key)
+        read()
     })
     .await
     {

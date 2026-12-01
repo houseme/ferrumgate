@@ -302,7 +302,6 @@ pub fn parse_smb_target(mount: &Mount) -> Result<SmbTarget, String> {
 
 /// Validates a single mount entry.
 pub fn validate_mount(mount: &Mount, prefix: &str, check_local_exists: bool) -> Vec<Problem> {
-    let mut problems = Vec::new();
     let field = |name: &str| {
         if prefix.is_empty() {
             name.to_string()
@@ -310,6 +309,34 @@ pub fn validate_mount(mount: &Mount, prefix: &str, check_local_exists: bool) -> 
             format!("{prefix}.{name}")
         }
     };
+    let mut problems = validate_mount_metadata(mount, field);
+
+    match mount.kind {
+        MountKind::Local => {
+            if let Err(reason) = validate_local_path(&mount.path, check_local_exists) {
+                problems.push(Problem::new(field("path"), reason));
+            }
+        }
+        MountKind::Webdav => {
+            if let Err(reason) = validate_webdav_url(&mount.url) {
+                problems.push(Problem::new(field("url"), reason));
+            }
+        }
+        MountKind::Smb => {
+            if let Err(reason) = parse_smb_target(mount) {
+                problems.push(Problem::new(field("url"), reason));
+            }
+        }
+    }
+
+    problems
+}
+
+pub(crate) fn validate_mount_metadata(
+    mount: &Mount,
+    field: impl Fn(&str) -> String,
+) -> Vec<Problem> {
+    let mut problems = Vec::new();
 
     if !mount.key.is_empty() && !is_valid_key(&mount.key) {
         problems.push(Problem::new(
@@ -339,24 +366,6 @@ pub fn validate_mount(mount: &Mount, prefix: &str, check_local_exists: bool) -> 
             field("remark"),
             format!("remark exceeds {} bytes", limits::MAX_REMARK_LEN),
         ));
-    }
-
-    match mount.kind {
-        MountKind::Local => {
-            if let Err(reason) = validate_local_path(&mount.path, check_local_exists) {
-                problems.push(Problem::new(field("path"), reason));
-            }
-        }
-        MountKind::Webdav => {
-            if let Err(reason) = validate_webdav_url(&mount.url) {
-                problems.push(Problem::new(field("url"), reason));
-            }
-        }
-        MountKind::Smb => {
-            if let Err(reason) = parse_smb_target(mount) {
-                problems.push(Problem::new(field("url"), reason));
-            }
-        }
     }
 
     problems

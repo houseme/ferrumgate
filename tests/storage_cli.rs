@@ -1186,6 +1186,29 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         assert_eq!(status, StatusCode::OK);
         assert_eq!(serde_json::from_slice::<Value>(&body)?, expected_summary);
     }
+
+    const SAVED_LIST: &str = "/api/storage/mounts/saved";
+    assert_eq!(
+        get(admin, SAVED_LIST, None, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, body) = get(admin, SAVED_LIST, Some(&reader), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"mounts":[
+            {"key":"local","name":"Local backups","group":"备份节点","remark":"Backup clients",
+                "enable":true,"readOnly":false,"activeLocal":true},
+            {"key":"writable","name":"Writable fixture","group":"","remark":"",
+                "enable":false,"readOnly":true,"activeLocal":true},
+            {"key":"disabled","name":"Disabled fixture","group":"","remark":"",
+                "enable":false,"readOnly":false,"activeLocal":true},
+            {"key":"crowded","name":"Crowded fixture","group":"","remark":"",
+                "enable":true,"readOnly":false,"activeLocal":true},
+            {"key":"draft","name":"Local draft","group":"","remark":"",
+                "enable":true,"readOnly":true,"activeLocal":false}
+        ]})
+    );
     std::fs::rename(&relocated, &many)?;
     assert_eq!(
         store.load_raw("storage")?.as_deref(),

@@ -5,6 +5,8 @@
 //! connectivity testing (`test_mount`), and high-level backup file helpers consumed
 //! by WP-70 (`fg-backup`).
 
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::{io::Cursor, sync::Arc};
 
 use anyhow::{Context, Result};
@@ -54,6 +56,29 @@ pub(crate) struct SavedLocalMountMetadata {
     remark: String,
     enable: bool,
     read_only: bool,
+}
+
+#[cfg(unix)]
+impl From<Mount> for SavedLocalMountMetadata {
+    fn from(mount: Mount) -> Self {
+        Self {
+            key: mount.key,
+            name: mount.name,
+            group: mount.group,
+            remark: mount.remark,
+            enable: mount.enable,
+            read_only: mount.read_only,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedLocalMountEntry {
+    #[serde(flatten)]
+    mount: SavedLocalMountMetadata,
+    active_local: bool,
 }
 
 #[cfg(unix)]
@@ -273,14 +298,48 @@ impl StorageManager {
         if !validate::validate_mount(&mount, "", false).is_empty() {
             return Err(invalid_saved_config());
         }
-        Ok(SavedLocalMountMetadata {
-            key: mount.key,
-            name: mount.name,
-            group: mount.group,
-            remark: mount.remark,
-            enable: mount.enable,
-            read_only: mount.read_only,
-        })
+        Ok(mount.into())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn list_saved_local_mounts(&self) -> Result<Vec<SavedLocalMountEntry>, ApiError> {
+        let candidate = self.load_saved_config()?;
+        let mut keys = HashSet::with_capacity(candidate.mounts.len());
+        for key in candidate
+            .mounts
+            .iter()
+            .map(|mount| mount.key.trim())
+            .filter(|key| !key.is_empty())
+        {
+            if !keys.insert(key) {
+                return Err(ambiguous_mount_key());
+            }
+        }
+
+        let active = self.snapshot();
+        let active_local_keys: HashSet<&str> = active
+            .mounts
+            .iter()
+            .filter(|mount| mount.kind == MountKind::Local)
+            .map(|mount| mount.key.as_str())
+            .collect();
+        candidate
+            .mounts
+            .into_iter()
+            // Legacy entries without a stable key cannot be addressed in saved configuration.
+            .filter(|mount| mount.kind == MountKind::Local && !mount.key.trim().is_empty())
+            .map(|mut mount| {
+                validate::normalize_mount(&mut mount);
+                if !validate::validate_mount_metadata(&mount, str::to_owned).is_empty() {
+                    return Err(invalid_saved_config());
+                }
+                let active_local = active_local_keys.contains(mount.key.as_str());
+                Ok(SavedLocalMountEntry {
+                    mount: mount.into(),
+                    active_local,
+                })
+            })
+            .collect()
     }
 
     #[cfg(unix)]
@@ -306,16 +365,22 @@ impl StorageManager {
 
     #[cfg(unix)]
     fn load_saved_local_mount(&self, key: &str) -> Result<Mount, ApiError> {
-        let (_, raw) = self.saved_config_bytes()?;
-        let mut candidate: FileConfig =
-            serde_json::from_slice(&raw).map_err(|_| invalid_saved_config())?;
-        if candidate.mounts.len() > crate::limits::MAX_MOUNTS {
-            return Err(invalid_saved_config());
-        }
+        let mut candidate = self.load_saved_config()?;
         let (index, _) = local_saved_mount(&mut candidate.mounts, key)?;
         let mut mount = candidate.mounts.swap_remove(index);
         validate::normalize_mount(&mut mount);
         Ok(mount)
+    }
+
+    #[cfg(unix)]
+    fn load_saved_config(&self) -> Result<FileConfig, ApiError> {
+        let (_, raw) = self.saved_config_bytes()?;
+        let candidate: FileConfig =
+            serde_json::from_slice(&raw).map_err(|_| invalid_saved_config())?;
+        if candidate.mounts.len() > crate::limits::MAX_MOUNTS {
+            return Err(invalid_saved_config());
+        }
+        Ok(candidate)
     }
 
     #[cfg(unix)]
@@ -718,6 +783,11 @@ fn invalid_saved_config() -> ApiError {
 }
 
 #[cfg(unix)]
+fn ambiguous_mount_key() -> ApiError {
+    ApiError::new(StatusCode::CONFLICT, "mount key is ambiguous")
+}
+
+#[cfg(unix)]
 fn local_saved_mount<'a>(
     mounts: &'a mut [Mount],
     key: &str,
@@ -730,10 +800,7 @@ fn local_saved_mount<'a>(
         .next()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "storage mount not found"))?;
     if matches.next().is_some() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "mount key is ambiguous",
-        ));
+        return Err(ambiguous_mount_key());
     }
     if mount.kind != MountKind::Local {
         return Err(ApiError::new(
@@ -804,6 +871,56 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_local_mount_inventory_requires_stable_keys_and_bounded_metadata() -> Result<()> {
+        use serde_json::json;
+
+        let root = tempfile::tempdir()?;
+        let store = ConfigStore::open(root.path())?;
+        let manager = StorageManager::load(store.clone())?;
+        store.save(
+            CONFIG_NAME,
+            &json!({"mounts":[
+                {"name":"Legacy mount"}, {"key":" stable ","name":" Local mount "}
+            ]}),
+        )?;
+        let saved = manager.list_saved_local_mounts().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].mount.key, "stable");
+        assert_eq!(saved[0].mount.name, "Local mount");
+        assert!(!saved[0].active_local);
+
+        for (mounts, status) in [
+            (
+                json!([{"key":"stable","name":"Local"},{"key":" stable ","kind":"webdav"}]),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!([{"key":"invalid/key","name":"Local"}]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!([{"key":"stable","name":"Local","remark":"x".repeat(crate::limits::MAX_REMARK_LEN + 1)}]),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!(vec![json!({}); crate::limits::MAX_MOUNTS + 1]),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            store.save(CONFIG_NAME, &json!({"mounts":mounts}))?;
+            assert_eq!(
+                manager
+                    .list_saved_local_mounts()
+                    .err()
+                    .map(|error| error.status),
+                Some(status)
+            );
+        }
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
