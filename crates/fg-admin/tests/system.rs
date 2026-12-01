@@ -1202,6 +1202,21 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
     assert_eq!(body[1]["kind"], "listenUnavailable");
     assert_eq!(body[1]["addr"], address.to_string());
 
+    for https in [
+        serde_json::json!(address.to_string()),
+        serde_json::json!([address.to_string()]),
+        serde_json::Value::Null,
+    ] {
+        probe["body"]["httpsListen"] = https;
+        let (status, body) = post_json(&admin, PATH_CHECK, &serde_json::to_string(&probe)?).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            body,
+            serde_json::json!({"error":"HTTPS listener preflight is unavailable"})
+        );
+    }
+
+    probe["body"]["httpsListen"] = serde_json::json!(" \t ");
     probe["body"]["listen"] = serde_json::json!(" \t ");
     let (status, body) = post_json(&admin, PATH_CHECK, &serde_json::to_string(&probe)?).await?;
     assert_eq!(status, StatusCode::OK);

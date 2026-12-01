@@ -232,6 +232,18 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                   gateway: Option<Extension<ViaGateway>>,
                   ApiJson(request): ApiJson<AccessCheckRequest>| async move {
                 let method = change_method(&request.method)?;
+                if request.path == "/api/system/settings"
+                    && request.body.get("httpsListen").is_some_and(|value| {
+                        value
+                            .as_str()
+                            .is_none_or(|address| !address.trim().is_empty())
+                    })
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "HTTPS listener preflight is unavailable",
+                    ));
+                }
                 let client_is_lan = candidate_client_is_lan(
                     source.as_ref().map(|Extension(source)| source),
                     peer.map(|Extension(ConnectInfo(peer))| peer),
