@@ -15,6 +15,7 @@ mod provider_catalog;
 const TASKS_PATH: &str = "api/ddns/tasks";
 const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
 const SAVED_RECORD_LIMIT: usize = 1_000;
+const DNS_RECORD_TYPES: [&str; 8] = ["A", "AAAA", "CNAME", "TXT", "NS", "MX", "SRV", "CAA"];
 const SAVED_TASK_SEARCH_MAX_CHARS: usize = 64;
 const TASK_NAME_MAX_CHARS: usize = 128;
 const TASK_REMARK_MAX_CHARS: usize = 512;
@@ -1052,6 +1053,7 @@ fn SavedRecords(
 ) -> impl IntoView {
     let rows = RwSignal::new(None::<Load<Vec<Record>>>);
     let page = RwSignal::new(1_usize);
+    let record_type = RwSignal::new(String::new());
     let path = saved_records_path(&task_key);
     let has_path = path.is_some();
     let load = move |_| {
@@ -1060,6 +1062,7 @@ fn SavedRecords(
         }
         let Some(path) = path.clone() else { return };
         let requested = page.get_untracked();
+        let selected_type = record_type.get_untracked();
         batch(|| {
             pending.set(true);
             rows.set(Some(Load::Pending));
@@ -1076,8 +1079,15 @@ fn SavedRecords(
                 )),
             };
             batch(|| {
-                if let Load::Ready(records) = &response {
-                    let current = paginate(records, requested, DEFAULT_PAGE_SIZE).number;
+                if requested > 1
+                    && let Load::Ready(records) = &response
+                {
+                    let count = if selected_type.is_empty() {
+                        records.len()
+                    } else {
+                        records_of_type(records, &selected_type).count()
+                    };
+                    let current = requested.min(count.div_ceil(DEFAULT_PAGE_SIZE).max(1));
                     if current != requested {
                         let _ = page.try_set(current);
                     }
@@ -1091,25 +1101,71 @@ fn SavedRecords(
     view! {
         <section aria-labelledby="ddns-saved-records-heading">
             <h3 id="ddns-saved-records-heading">"已保存 DNS 记录"</h3>
-            <button type="button" class="quiet" disabled=move || !has_path || summary_busy.get() || pending.get()
-                on:click=load>
-                {move || if rows.with(Option::is_none) { "读取已保存记录" } else { "刷新已保存记录" }}
-            </button>
+            <div class="configuration-toolbar">
+                <button type="button" class="quiet" disabled=move || !has_path || summary_busy.get() || pending.get()
+                    on:click=load>
+                    {move || if rows.with(Option::is_none) { "读取已保存记录" } else { "刷新已保存记录" }}
+                </button>
+                <label for="ddns-saved-record-type">"已保存记录类型"</label>
+                <select id="ddns-saved-record-type" prop:value=move || record_type.get()
+                    disabled=move || !rows.with(|state| matches!(state, Some(Load::Ready(records)) if !records.is_empty()))
+                    on:change=move |event| {
+                        if !rows.with_untracked(|state| matches!(state, Some(Load::Ready(records)) if !records.is_empty())) {
+                            return;
+                        }
+                        let selected = event_target_value(&event);
+                        if selected.is_empty() || DNS_RECORD_TYPES.contains(&selected.as_str()) {
+                            batch(|| {
+                                record_type.set(selected);
+                                page.set(1);
+                            });
+                        }
+                    }>
+                    <option value="">"全部类型"</option>
+                    {DNS_RECORD_TYPES.into_iter().map(|typ| view! { <option value=typ>{typ}</option> }).collect_view()}
+                </select>
+            </div>
             {move || rows.with(|rows| match rows {
                 None => ().into_any(),
                 Some(Load::Pending) => status("正在读取已保存的 DNS 记录…"),
                 Some(Load::Failed(reason)) => status(reason),
                 Some(Load::Ready(records)) if records.is_empty() => status("此任务尚无已保存的 DNS 记录。"),
-                Some(Load::Ready(records)) => {
-                    let window = paginate(records, page.get(), DEFAULT_PAGE_SIZE);
-                    view! {
-                        {record_grid(window.rows.iter(), "已保存 DNS 记录")}
-                        {page_controls("已保存记录分页", window.number, window.count, None, move |number| page.set(number))}
-                    }.into_any()
-                }
+                Some(Load::Ready(records)) => record_type.with(|selected| saved_records_table(records, selected, page)),
             })}
         </section>
     }
+}
+
+fn records_of_type<'a>(records: &'a [Record], typ: &str) -> impl Iterator<Item = &'a Record> {
+    records.iter().filter(move |record| record.typ == typ)
+}
+
+fn saved_records_table(records: &[Record], typ: &str, requested: RwSignal<usize>) -> AnyView {
+    let page = requested.get();
+    let (grid, number, count) = if typ.is_empty() {
+        let window = paginate(records, page, DEFAULT_PAGE_SIZE);
+        (
+            record_grid(window.rows.iter(), "已保存 DNS 记录"),
+            window.number,
+            window.count,
+        )
+    } else {
+        let matched: Vec<_> = records_of_type(records, typ).collect();
+        if matched.is_empty() {
+            return status("没有符合所选类型的已保存 DNS 记录。");
+        }
+        let window = paginate(&matched, page, DEFAULT_PAGE_SIZE);
+        (
+            record_grid(window.rows.iter().copied(), "已保存 DNS 记录"),
+            window.number,
+            window.count,
+        )
+    };
+    view! {
+        {grid}
+        {page_controls("已保存记录分页", number, count, None, move |number| requested.set(number))}
+    }
+    .into_any()
 }
 
 #[component]
@@ -1481,12 +1537,39 @@ fn page_controls(
 #[cfg(test)]
 mod tests {
     use super::{
-        GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate, RecordComparison,
-        SavedTasksPage, SelectedTask, Task, TaskComparison, records_path,
-        saved_records_comparison_path, saved_records_path, saved_task_comparison_path,
-        saved_task_path, task_metadata_path, utc_runtime_time,
+        GlobalSettingsComparison, MetadataChange, MetadataField, MetadataUpdate, Record,
+        RecordComparison, SavedTasksPage, SelectedTask, Task, TaskComparison, records_of_type,
+        records_path, saved_records_comparison_path, saved_records_path,
+        saved_task_comparison_path, saved_task_path, task_metadata_path, utc_runtime_time,
     };
     use serde_json::json;
+
+    #[test]
+    fn saved_record_type_filter_matches_exactly_and_preserves_saved_order() {
+        let record = |key: &str, typ: &str| Record {
+            key: key.into(),
+            typ: typ.into(),
+            enable: false,
+            zone: "example.test".into(),
+            sub: "@".into(),
+            ttl: 60,
+            group: String::new(),
+        };
+        let rows = [
+            record("record-z", "A"),
+            record("record-middle", "AAAA"),
+            record("record-caa", "CAA"),
+            record("record-a", "A"),
+        ];
+        assert_eq!(
+            records_of_type(&rows, "A")
+                .map(|record| record.key.as_str())
+                .collect::<Vec<_>>(),
+            ["record-z", "record-a"]
+        );
+        assert_eq!(records_of_type(&rows, "AAAA").count(), 1);
+        assert_eq!(records_of_type(&rows, "TXT").count(), 0);
+    }
 
     #[test]
     fn global_settings_comparison_checks_both_flags_against_the_snapshots() {
