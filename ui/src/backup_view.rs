@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
@@ -151,6 +151,24 @@ struct ArchiveQuery {
     page: usize,
     encrypted: Option<bool>,
     name: String,
+    order: ArchiveOrder,
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveOrder {
+    Server,
+    Smallest,
+    Largest,
+}
+
+impl ArchiveOrder {
+    fn sort(self, entries: &mut [&BackupEntry]) {
+        match self {
+            Self::Server => {}
+            Self::Smallest => entries.sort_by_key(|entry| entry.size),
+            Self::Largest => entries.sort_by_key(|entry| Reverse(entry.size)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -479,6 +497,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
         page: 1,
         encrypted: None,
         name: String::new(),
+        order: ArchiveOrder::Server,
     });
     let inventory = RwSignal::new(ArchiveInventory::default());
     let archives = Action::new_local(move |_: &()| async move {
@@ -567,6 +586,30 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
                         <option value="">"全部"</option>
                         <option value="encrypted">"已加密"</option>
                         <option value="plain">"未加密"</option>
+                    </select>
+                    <label for="backup-archive-order">"归档大小排序"</label>
+                    <select id="backup-archive-order" prop:value=move || match archive_query.with(|query| query.order) {
+                        ArchiveOrder::Server => "",
+                        ArchiveOrder::Smallest => "smallest",
+                        ArchiveOrder::Largest => "largest",
+                    } on:change=move |event| {
+                        let order = match event_target_value(&event).as_str() {
+                            "smallest" => ArchiveOrder::Smallest,
+                            "largest" => ArchiveOrder::Largest,
+                            _ => ArchiveOrder::Server,
+                        };
+                        batch(|| {
+                            archive_query.update(|query| {
+                                query.order = order;
+                                query.page = 1;
+                            });
+                            selection.set(None);
+                            verification.archive.set(None);
+                        });
+                    }>
+                        <option value="">"服务端顺序"</option>
+                        <option value="smallest">"从小到大"</option>
+                        <option value="largest">"从大到小"</option>
                     </select>
                 </div>
                 {move || inventory.with(|inventory| {
@@ -807,10 +850,12 @@ fn archive_table(
     archives_pending: Memo<bool>,
     verification: VerificationState,
 ) -> impl IntoView + use<> {
-    let (entries, requested) = query.with(|query| (list.matching(query), query.page));
+    let (mut entries, requested, order) =
+        query.with(|query| (list.matching(query), query.page, query.order));
     if entries.is_empty() {
         return view! { <p class="list-empty" role="status">"暂无匹配的归档。"</p> }.into_any();
     }
+    order.sort(&mut entries);
     let window = paginate(&entries, requested, DEFAULT_PAGE_SIZE);
     let current = window.number;
     let count = window.count;
@@ -1354,6 +1399,7 @@ mod tests {
             page: 2,
             encrypted: Some(true),
             name: " ARCHIVE- ".into(),
+            order: ArchiveOrder::Largest,
         };
         let size = DEFAULT_PAGE_SIZE * 4;
         assert_eq!(inventory.apply(Ok(list(size)), &query), 2);
@@ -1398,6 +1444,53 @@ mod tests {
             assert_eq!(inventory.apply(Err(error), &query), 1);
             assert!(inventory.snapshot.is_none());
         }
+    }
+
+    #[test]
+    fn archive_size_order_is_numeric_and_preserves_ties() {
+        let entries = [
+            ("archive-first.zip", 10),
+            ("archive-second.zip", 2),
+            ("archive-third.zip", 10),
+            ("archive-fourth.zip", u64::MAX),
+            ("archive-fifth.zip", 0),
+        ]
+        .map(|(name, size)| BackupEntry {
+            name: name.into(),
+            size,
+            created_at: "2026-12-02T00:00:00Z".into(),
+            encrypted: false,
+            target: Some(BackupTarget::Local),
+        });
+        let ordered_names = |order: ArchiveOrder| {
+            let mut rows = entries.each_ref();
+            order.sort(&mut rows);
+            rows.map(|row| row.name.as_str())
+        };
+        assert_eq!(
+            ordered_names(ArchiveOrder::Server),
+            entries.each_ref().map(|row| row.name.as_str())
+        );
+        assert_eq!(
+            ordered_names(ArchiveOrder::Smallest),
+            [
+                "archive-fifth.zip",
+                "archive-second.zip",
+                "archive-first.zip",
+                "archive-third.zip",
+                "archive-fourth.zip",
+            ]
+        );
+        assert_eq!(
+            ordered_names(ArchiveOrder::Largest),
+            [
+                "archive-fourth.zip",
+                "archive-first.zip",
+                "archive-third.zip",
+                "archive-second.zip",
+                "archive-fifth.zip",
+            ]
+        );
     }
 
     #[test]
