@@ -1140,6 +1140,7 @@ fn release_docker_image_uses_the_verified_management_ui_artifact() {
     assert!(prepare.contains("digest-mismatch: error\n"));
     assert!(build.contains("target: runtime-with-ui\n"));
     assert!(build.contains("release-admin-ui=${{ runner.temp }}/release-admin-ui\n"));
+    assert!(build.contains("push: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}\n"));
 
     let dockerfile = std::fs::read_to_string(root.join("deploy/Dockerfile")).unwrap();
     let (_, runtime) = dockerfile
