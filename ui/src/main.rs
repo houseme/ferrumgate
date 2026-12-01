@@ -17,6 +17,7 @@ mod listen_preview_view;
 mod log_sources_view;
 mod mesh_view;
 mod mounts_view;
+mod nettools_view;
 mod notify_view;
 mod onboarding_view;
 mod openapi_view;
@@ -518,6 +519,10 @@ fn ChangePassword(app: AppState, username: String) -> impl IntoView {
 
 #[component]
 fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoView {
+    let nettools_enabled = status
+        .modules
+        .iter()
+        .any(|module| module.id == "nettools" && module.status == ModuleStatus::Enabled);
     let status = StoredValue::new(status);
     let on_factor_changed = Callback::new(move |enabled| {
         app.totp.set(enabled);
@@ -563,7 +568,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Stun => view! { <stun_view::StunView/> }.into_any(),
             Route::Mesh => view! { <mesh_view::MeshView/> }.into_any(),
             Route::Tunnels => view! { <tunnel_status_view::TunnelStatusView/> }.into_any(),
-            Route::System => view! { <system_view::SystemView administrator on_factor_changed/> }.into_any(),
+            Route::System => view! { <system_view::SystemView administrator on_factor_changed nettools_enabled/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
             Route::ApiDocs => view! { <openapi_view::OpenApiView/> }.into_any(),
         }}
