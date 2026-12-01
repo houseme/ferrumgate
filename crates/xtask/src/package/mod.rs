@@ -20,6 +20,7 @@ pub mod tools;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use fg_release_sig::artifact_name_key;
 
 use crate::ci::env::has_binary;
 use crate::modules::implemented_modules;
@@ -34,6 +35,7 @@ use crate::package::luci::stage_luci_tree;
 use crate::package::openwrt::{build_openwrt_packages, find_openwrt_arch, stage_openwrt_tree};
 use crate::package::tar::{ArchiveOptions, build_tar_gz};
 use crate::package::targets::{Kind, TARGETS, find_target, parse_targets};
+use crate::package::tools::FNPACK_TOOL;
 
 pub fn run(root: &Path, args: &[String]) -> Result<()> {
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -236,6 +238,9 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
     let mut target_id: Option<String> = None;
     let mut out_dir = root.join("dist");
     let mut fnpack_bin: Option<PathBuf> = None;
+    let mut fnpack_sha256 = FNPACK_TOOL.sha256;
+    let mut template = root.join("deploy/fnos");
+    let mut admin_ui_dir = None;
     let mut stage_only = false;
 
     let mut i = 0;
@@ -255,6 +260,9 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
                     "--target" => target_id = Some(value.clone()),
                     "--out" => out_dir = PathBuf::from(value),
                     "--fnpack" => fnpack_bin = Some(PathBuf::from(value)),
+                    "--fnpack-sha256" => fnpack_sha256 = value,
+                    "--template-dir" => template = PathBuf::from(value),
+                    "--admin-ui-dir" => admin_ui_dir = Some(PathBuf::from(value)),
                     other => bail!("package fpk: unknown flag `{other}`"),
                 }
                 i += 2;
@@ -266,14 +274,16 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
     let version = version.context("package fpk: --version is required")?;
     let target_id = target_id.context("package fpk: --target is required")?;
     let platform = FpkPlatform::from_target_id(&target_id)?;
+    let filename = fpk_filename(&version, platform);
+    artifact_name_key(&filename).context("invalid fnOS package filename")?;
     let stage_dir = out_dir.join(format!("stage-{}", platform.target_id()));
-    let template = root.join("deploy/fnos");
     stage_fpk_project(
-        template.is_dir().then_some(template.as_path()),
+        Some(&template),
         &binary,
         &version,
         platform,
         &stage_dir,
+        admin_ui_dir.as_deref(),
     )?;
 
     if stage_only {
@@ -282,8 +292,8 @@ fn run_fpk(root: &Path, args: &[String]) -> Result<()> {
     }
 
     let fnpack = fnpack_bin.unwrap_or_else(|| PathBuf::from("fnpack"));
-    let output_fpk = out_dir.join(fpk_filename(&version, platform));
-    build_fpk(&fnpack, &stage_dir, &output_fpk)?;
+    let output_fpk = out_dir.join(filename);
+    build_fpk(&fnpack, fnpack_sha256, &stage_dir, &output_fpk)?;
     println!("package fpk: wrote {}", output_fpk.display());
     Ok(())
 }
@@ -437,6 +447,12 @@ fn print_help() {
     println!("  tar [flags]               create deterministic .tar.gz release archive");
     println!("    --admin-ui-dir <path>   add a published xtask ui-build bundle to a Unix tar");
     println!("  fpk [flags]               stage and build fnOS .fpk package");
+    println!("    --template-dir <path>   supply a complete local fnOS project template");
+    println!("    --admin-ui-dir <path>   add a published bundle at app/server/admin-ui");
+    println!("    --fnpack <path>         path to fnpack (default ./fnpack)");
+    println!(
+        "    --fnpack-sha256 <hex>   override the pinned digest for an explicitly trusted tool"
+    );
     println!("  openwrt [flags]           stage and build OpenWrt .ipk/.apk packages");
     println!(
         "    --admin-ui-dir <path>   add a published xtask ui-build bundle to an OpenWrt package"
