@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     net::IpAddr,
     sync::{
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -55,9 +55,13 @@ pub type OutboundBlocked = Arc<dyn Fn() -> fg_dns::BoxFut<'static, ()> + Send + 
 /// pierced yet.
 pub type StunLookup = Arc<dyn Fn(&str, vars::StunPart) -> Option<vars::StunValue> + Send + Sync>;
 
-/// Provider factory; defaults to [`fg_dns::new`], tests inject fakes.
+/// Creates a provider with the task's per-request HTTP timeout.
 pub type ProviderNew = Arc<
-    dyn Fn(&str, fg_dns::Credentials) -> Result<Box<dyn fg_dns::DnsProvider>, ProviderError>
+    dyn Fn(
+            &str,
+            fg_dns::Credentials,
+            Duration,
+        ) -> Result<Box<dyn fg_dns::DnsProvider>, ProviderError>
         + Send
         + Sync,
 >;
@@ -104,7 +108,9 @@ pub struct Deps {
 impl Default for Deps {
     fn default() -> Self {
         Self {
-            provider_new: Arc::new(|name, creds| fg_dns::new(name, creds, shared_http())),
+            provider_new: Arc::new(|name, creds, timeout| {
+                fg_dns::new(name, creds, shared_http().for_timeout(timeout))
+            }),
             http: None,
             delete_remote: None,
             stun: None,
@@ -116,15 +122,11 @@ impl Default for Deps {
     }
 }
 
-static SHARED_HTTP: Mutex<Option<Arc<OutboundHttp>>> = Mutex::new(None);
+static SHARED_HTTP: OnceLock<Arc<OutboundHttp>> = OnceLock::new();
 
-fn shared_http() -> Arc<OutboundHttp> {
-    let mut guard = SHARED_HTTP.lock().expect("shared http lock");
-    guard
-        .get_or_insert_with(|| {
-            Arc::new(OutboundHttp::new().expect("build the outbound HTTP client"))
-        })
-        .clone()
+fn shared_http() -> &'static Arc<OutboundHttp> {
+    SHARED_HTTP
+        .get_or_init(|| Arc::new(OutboundHttp::new().expect("build the outbound HTTP client")))
 }
 
 /// In-memory sync state of one task (never persisted; the management API
@@ -289,7 +291,9 @@ async fn perform_triggered_round(
     let now = (env.now)();
     state.last_check = Some(now);
     let mut outcome = RoundOutcome::default();
-    let timeout = Duration::from_secs(u64::from(task.http_timeout.max(1)));
+    let (_, http_timeout) =
+        crate::validate::normalized_task_timing(task.interval, task.http_timeout);
+    let timeout = Duration::from_secs(u64::from(http_timeout));
 
     // 1. Fetch the enabled IP sources. A failure fails the round: the
     //    previous address stays in the state for comparison and no
@@ -346,6 +350,7 @@ async fn perform_triggered_round(
             secret: task.credentials.secret.clone(),
             extra: task.credentials.extra.clone(),
         },
+        timeout,
     ) {
         Ok(provider) => provider,
         Err(error) => {
@@ -1409,7 +1414,7 @@ mod tests {
         let provider_new: ProviderNew = {
             let log = Arc::clone(&log);
             let calls = Arc::clone(&calls);
-            Arc::new(move |_name, _creds| {
+            Arc::new(move |_name, _creds, _timeout| {
                 struct Fake {
                     log: Arc<Mutex<FakeLog>>,
                     calls: Arc<Mutex<Vec<String>>>,
@@ -1670,7 +1675,7 @@ mod tests {
             Deps {
                 provider_new: Arc::new({
                     let started = started.clone();
-                    move |_, _| Ok(Box::new(WaitingProvider(started.clone())))
+                    move |_, _, _| Ok(Box::new(WaitingProvider(started.clone())))
                 }),
                 outbound_blocked: Some(Arc::new(move || {
                     let mut blocked = blocked.clone();

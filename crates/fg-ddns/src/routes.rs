@@ -3666,7 +3666,7 @@ mod tests {
         let provider_new: crate::runtime::ProviderNew = {
             let calls = Arc::clone(&calls);
             let seen = Arc::clone(&seen);
-            Arc::new(move |_name, _creds| {
+            Arc::new(move |_name, _creds, _timeout| {
                 struct Fake {
                     calls: Arc<Mutex<Vec<String>>>,
                     seen: Arc<Mutex<Vec<String>>>,

@@ -44,7 +44,7 @@ fn fake_provider_with_gate(
     let provider_new: ProviderNew = {
         let log = Arc::clone(&log);
         let calls = Arc::clone(&calls);
-        Arc::new(move |_name, _creds| {
+        Arc::new(move |_name, _creds, _timeout| {
             struct Fake {
                 log: Arc<Mutex<FakeLog>>,
                 calls: Arc<Mutex<Vec<String>>>,
@@ -234,6 +234,66 @@ async fn url_source_tries_urls_in_order() {
     assert_eq!(calls.lock().expect("calls").len(), 1);
     bad_task.abort();
     good_task.abort();
+}
+
+#[tokio::test]
+async fn configured_task_timeout_covers_the_provider_response_body() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("callback fixture");
+    let address = listener.local_addr().expect("callback listener address");
+    let (started, received) = tokio::sync::oneshot::channel();
+    let fixture = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("callback request");
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.expect("read request");
+        assert!(line.starts_with("GET /update "));
+        stream
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+            .await
+            .expect("send headers");
+        started.send(()).expect("observe request");
+        std::future::pending::<()>().await;
+    });
+
+    let directory = tempfile::tempdir().expect("config directory");
+    let store = ConfigStore::open(directory.path()).expect("config store");
+    let mut task = base_task("unused");
+    task.provider = "callback".into();
+    task.credentials
+        .extra
+        .insert("url".into(), format!("http://{address}/update"));
+    task.ipv4 = IpSource::default();
+    task.http_timeout = 1;
+    task.records[0].value = "192.0.2.1".into();
+    store
+        .save("ddns", &config_with(vec![task], true))
+        .expect("save task");
+    let module = fg_ddns::Module::configured(store, Deps::default())
+        .expect("prepare configured module")
+        .expect("DDNS enabled");
+    let scheduler = module.scheduler();
+    let result =
+        tokio::time::timeout(Duration::from_secs(4), scheduler.sync_now("task00000001")).await;
+    fixture.abort();
+    received
+        .await
+        .expect("provider had returned response headers");
+    let SyncNow::Done(round) = result.expect("task deadline bounds the provider response") else {
+        panic!("expected the DDNS round to finish");
+    };
+    assert!(round.failed);
+    assert!(
+        round.records[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("request timed out")),
+        "{round:?}"
+    );
 }
 
 #[tokio::test]

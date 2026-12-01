@@ -11,7 +11,7 @@
 //! 超时、响应体读取）、服务端错误（5xx 与 3xx）、响应无法解析（`Parse`，
 //! 由各提供商解析响应体时归类）。
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, StatusCode, Uri, body::Bytes, header::USER_AGENT};
@@ -60,6 +60,17 @@ impl OutboundHttp {
         Ok(Self { client, timeout })
     }
 
+    /// Reuses the same connector and connection pool with a per-request deadline.
+    pub fn for_timeout(self: &Arc<Self>, timeout: Duration) -> Arc<Self> {
+        if self.timeout == timeout {
+            return self.clone();
+        }
+        Arc::new(Self {
+            client: self.client.clone(),
+            timeout,
+        })
+    }
+
     /// 发送一次请求。非 2xx 返回 [`HttpFail::Status`]，传输失败与超时分别
     /// 返回 [`HttpFail::Transport`] 与 [`HttpFail::Timeout`]。
     pub async fn send(
@@ -83,27 +94,33 @@ impl OutboundHttp {
         let request = builder
             .body(Full::new(body.unwrap_or_default()))
             .map_err(|e| HttpFail::Transport(format!("build request: {e}")))?;
-        let response = match tokio::time::timeout(self.timeout, self.client.request(request)).await
-        {
+        let mut response_headers = None;
+        let body = tokio::time::timeout(self.timeout, async {
+            let response = self.client.request(request).await.map_err(|error| {
+                HttpFail::Transport(crate::simple::truncate(&error.to_string(), 300))
+            })?;
+            let status = response.status();
+            let retry_after = response
+                .headers()
+                .get("retry-after")
+                .and_then(parse_retry_after);
+            response_headers = Some((status, retry_after));
+            Limited::new(response.into_body(), MAX_BODY_BYTES)
+                .collect()
+                .await
+                .map(|body| body.to_bytes())
+                .map_err(|_| HttpFail::Transport("read response body".to_owned()))
+        })
+        .await;
+        // Error headers still classify a known failure, including Retry-After,
+        // even when the optional diagnostic body misses the same deadline.
+        let body = match body {
+            Ok(Ok(body)) => body,
+            _ if response_headers.is_some_and(|(status, _)| !status.is_success()) => Bytes::new(),
+            Ok(Err(error)) => return Err(error),
             Err(_) => return Err(HttpFail::Timeout),
-            Ok(Err(e)) => {
-                return Err(HttpFail::Transport(crate::simple::truncate(
-                    &e.to_string(),
-                    300,
-                )));
-            }
-            Ok(Ok(response)) => response,
         };
-        let status = response.status();
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(parse_retry_after);
-        let body = Limited::new(response.into_body(), MAX_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|_| HttpFail::Transport("read response body".to_owned()))?
-            .to_bytes();
+        let (status, retry_after) = response_headers.expect("response headers precede the body");
         // 只记录主机与路径；查询串可能携带令牌（DuckDNS），不记录。
         tracing::debug!(
             method = method_name,
@@ -347,6 +364,37 @@ mod tests {
         let (url, task) =
             spawn_fake(|_| raw_response(429, "Slow down", &[("retry-after", "7")], "{}")).await;
         let fail = send_get(&url).await.expect_err("429");
+        assert_eq!(fail.kind(), ProviderErrorKind::RateLimited);
+        assert_eq!(fail.retry_after(), Some(Duration::from_secs(7)));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_send_retains_retry_after_when_the_error_body_stalls() {
+        use tokio::{io::AsyncWriteExt as _, net::TcpListener};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("request");
+            read_request(&mut stream).await.expect("read request");
+            stream
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 10\r\n\r\n",
+                )
+                .await
+                .expect("write response headers");
+            std::future::pending::<()>().await;
+        });
+        let shared = Arc::new(OutboundHttp::new().expect("client"));
+        let client = shared.for_timeout(Duration::from_secs(1));
+        let fail = tokio::time::timeout(
+            Duration::from_secs(4),
+            client.send(Method::GET, &url, &[], None),
+        )
+        .await
+        .expect("response deadline")
+        .expect_err("rate-limited response");
         assert_eq!(fail.kind(), ProviderErrorKind::RateLimited);
         assert_eq!(fail.retry_after(), Some(Duration::from_secs(7)));
         task.abort();
