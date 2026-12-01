@@ -70,8 +70,13 @@ struct RunOptions {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Export core management API documentation without starting a listener.
-    ApiDocs { directory: PathBuf },
+    /// Export management API documentation without starting a listener.
+    ApiDocs {
+        directory: PathBuf,
+        /// Include an optional module using a local fixture. This flag can be repeated.
+        #[arg(long = "module", value_parser = ["ddns", "docker", "storage"])]
+        modules: Vec<String>,
+    },
     /// Validate and compile the configuration without opening listeners.
     Check {
         #[arg(long, required_unless_present = "dir", conflicts_with = "dir")]
@@ -262,7 +267,7 @@ struct McpArgs {
 async fn main() -> Result<()> {
     let Cli { run, command } = Cli::parse();
     match command.unwrap_or(Command::Run(run)) {
-        Command::ApiDocs { directory } => bootstrap::export_api_docs(&directory),
+        Command::ApiDocs { directory, modules } => bootstrap::export_api_docs(&directory, &modules),
         Command::Check {
             config,
             dir,

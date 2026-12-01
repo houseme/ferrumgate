@@ -510,7 +510,27 @@ fn mount_restart_route(router: ApiRouter, restart: RestartTrigger) -> ApiRouter 
     )
 }
 
-pub(crate) fn export_api_docs(directory: &Path) -> Result<()> {
+pub(crate) fn export_api_docs(directory: &Path, modules: &[String]) -> Result<()> {
+    let disabled = if modules.is_empty() {
+        Vec::new()
+    } else {
+        fg_core::registry::CATALOG
+            .iter()
+            .filter(|module| !module.core && !modules.iter().any(|id| id == module.id))
+            .map(|module| module.id.to_owned())
+            .collect()
+    };
+    let enabled = MANAGEMENT_REGISTRY.resolve_enabled(&disabled, false);
+    for id in modules {
+        ensure!(
+            enabled.contains(id),
+            "API documentation module {id} is not built"
+        );
+        ensure!(
+            cfg!(unix) || id != "docker",
+            "Docker API documentation requires Unix socket support"
+        );
+    }
     // Handler state is built against a disposable store. Exporting the
     // catalogue never opens the operator's config or starts any listener.
     let fixture = tempfile::tempdir().context("create an API documentation fixture")?;
@@ -519,7 +539,6 @@ pub(crate) fn export_api_docs(directory: &Path) -> Result<()> {
     let accounts = Arc::new(accounts);
     let tokens = Arc::new(TokenManager::open(store.clone(), [], Instant::now())?);
     let settings = Arc::new(SettingsState::open(store.clone(), MANAGEMENT_REGISTRY)?);
-    let enabled = MANAGEMENT_REGISTRY.resolve_enabled(&[], false);
     let logs = fg_logging::Logs::start(fg_logging::Options::default(), std::io::sink())?;
     let router = ApiRouter::default()
         .with_modules(MANAGEMENT_REGISTRY, enabled.clone())
@@ -540,6 +559,7 @@ pub(crate) fn export_api_docs(directory: &Path) -> Result<()> {
         .with_settings(settings.clone(), accounts.clone());
     let router = mount_restart_route(router, RestartTrigger::default());
     let router = mount_directory_routes(router, &store);
+    let router = mount_api_docs_modules(router, &store, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
         fg_admin::update::UpdateCache::default(),
@@ -563,6 +583,46 @@ pub(crate) fn export_api_docs(directory: &Path) -> Result<()> {
     .register(router)
     .finish()
     .export(directory)
+}
+
+fn mount_api_docs_modules(
+    router: ApiRouter,
+    store: &Arc<ConfigStore>,
+    modules: &[String],
+) -> Result<ApiRouter> {
+    // Mount production routes without launching schedulers or contacting external hosts.
+    let _ = (store, modules);
+    #[cfg(feature = "mod-ddns")]
+    let router = if modules.iter().any(|id| id == "ddns") {
+        store.save("ddns", &serde_json::json!({"tasks": []}))?;
+        fg_ddns::Module::configured(store.clone(), fg_ddns::Deps::default())?
+            .context("prepare DDNS documentation fixture")?
+            .mount_admin(router)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-docker")]
+    let router = if modules.iter().any(|id| id == "docker") {
+        store.save(
+            "docker",
+            &serde_json::json!({"host": "unix:///nonexistent-catalog-fixture.sock"}),
+        )?;
+        fg_docker::Inventory::configured(store)?
+            .context("prepare Docker documentation fixture")?
+            .mount_admin(router)
+    } else {
+        router
+    };
+    #[cfg(feature = "mod-storage")]
+    let router = if modules.iter().any(|id| id == "storage") {
+        store.save("storage", &serde_json::json!({"mounts": []}))?;
+        fg_storage::Module::configured(store.clone())?
+            .context("prepare storage documentation fixture")?
+            .mount_admin(router)
+    } else {
+        router
+    };
+    Ok(router)
 }
 
 impl ManagementService {

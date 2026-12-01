@@ -63,6 +63,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/system/confirm/connect", "get"),
         ("/api/system/confirm/rollback", "post"),
         ("/api/audit", "get"),
+        ("/api/webservice/panels/{key}/links", "get"),
     ] {
         assert_eq!(
             spec["paths"][path][method]["x-token-allowed"], false,
@@ -76,6 +77,116 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
     );
     assert_eq!(std::fs::read_dir(config.path())?.count(), 1);
     check_snapshots(spec, &markdown)?;
+    Ok(())
+}
+
+#[cfg(all(
+    unix,
+    feature = "mod-ddns",
+    feature = "mod-docker",
+    feature = "mod-storage"
+))]
+#[test]
+fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
+    let config = tempfile::tempdir()?;
+    let output = tempfile::tempdir()?;
+    let invalid_config = config.path().join("ddns.json");
+    std::fs::write(&invalid_config, b"not valid deployment config")?;
+    let export = |name: &str, modules: &[&str]| -> Result<(Value, String)> {
+        let path = output.path().join(name);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fgate"));
+        command
+            .arg("api-docs")
+            .arg(&path)
+            .env("FERRUMGATE_CONFIG_DIR", config.path());
+        for module in modules {
+            command.args(["--module", module]);
+        }
+        let result = command.output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        Ok((
+            serde_json::from_slice(&std::fs::read(path.join("openapi.json"))?)?,
+            std::fs::read_to_string(path.join("API.md"))?,
+        ))
+    };
+
+    let (storage, _) = export("storage", &["storage"])?;
+    assert!(storage["paths"]["/api/storage/mounts"].is_object());
+    for absent in [
+        "/api/ddns/tasks-saved",
+        "/api/docker/images",
+        "/api/backup/retention-preview",
+    ] {
+        assert!(storage["paths"][absent].is_null(), "unexpected {absent}");
+    }
+
+    let (mut spec, markdown) = export("first", &["ddns", "docker", "storage"])?;
+    assert_eq!(
+        (spec.clone(), markdown.clone()),
+        export("repeat", &["storage", "ddns", "docker", "ddns"])?
+    );
+    assert_eq!(
+        std::fs::read(invalid_config)?,
+        b"not valid deployment config"
+    );
+    assert_eq!(std::fs::read_dir(config.path())?.count(), 1);
+    for (path, method, scope) in [
+        ("/api/ddns/tasks-saved", "get", "ddns:read"),
+        ("/api/docker/images", "get", "docker:read"),
+        ("/api/storage/mounts", "get", "storage:read"),
+        ("/api/storage/mounts/{key}/remark", "put", "storage:write"),
+    ] {
+        assert_eq!(spec["paths"][path][method]["x-required-scope"], scope);
+        assert_eq!(spec["paths"][path][method]["x-token-allowed"], true);
+        assert!(markdown.contains(path));
+    }
+    assert_eq!(
+        spec["paths"]["/api/status"]["get"]["x-required-scope"],
+        "status:read"
+    );
+    let query = spec["paths"]["/api/ddns/tasks-saved"]["get"]["parameters"]
+        .as_array()
+        .expect("saved DDNS tasks query parameters");
+    for name in ["offset", "limit", "q"] {
+        assert!(
+            query
+                .iter()
+                .any(|param| param["name"] == name && param["in"] == "query"),
+            "missing {name}"
+        );
+    }
+    assert!(
+        !spec
+            .to_string()
+            .contains("nonexistent-catalog-fixture.sock")
+    );
+    let paths = spec["paths"].as_object_mut().expect("OpenAPI paths");
+    paths.retain(|path, _| {
+        ["/api/ddns/", "/api/docker/", "/api/storage/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    });
+    let mut optional_paths = serde_json::Value::Object(std::mem::take(paths));
+    optional_paths.sort_all_objects();
+    let fingerprint =
+        HEXLOWER.encode(digest(&SHA256, &serde_json::to_vec(&optional_paths)?).as_ref());
+    if std::env::var_os("FERRUMGATE_UPDATE_API_SNAPSHOT").is_some_and(|value| value == "1") {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        std::fs::write(
+            fixtures.join("admin-api.optional.openapi.sha256"),
+            format!("{fingerprint}\n"),
+        )?;
+    } else {
+        assert_eq!(
+            fingerprint,
+            include_str!("fixtures/admin-api.optional.openapi.sha256").trim_end(),
+            "Optional OpenAPI fingerprint mismatch"
+        );
+    }
     Ok(())
 }
 
