@@ -71,7 +71,7 @@ jobs:
           tools=$(mktemp -d "$RUNNER_TEMP/ui-tools.XXXXXX")
           while read -r tool digest url; do
             archive="$tools/$tool.tar.gz"
-            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
               --max-time 60 --retry-max-time 120 -o "$archive" "$url"
             printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
             member=$(tar -tzf "$archive" | awk -F/ -v tool="$tool" \
@@ -146,6 +146,18 @@ jobs:
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-zigbuild@0.24.1
+      - name: Install verified Zig (0.17.0)
+        shell: bash
+        run: |
+          zig_dir=$(mktemp -d "$RUNNER_TEMP/zig.XXXXXX")
+          archive="$zig_dir/zig.tar.xz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors \
+            --max-time 60 --retry-max-time 120 -o "$archive" \
+            https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz
+          printf '%s  %s\n' '1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026' "$archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$zig_dir" --strip-components=1
+          test "$("$zig_dir/zig" version)" = 0.17.0
+          printf '%s\n' "$zig_dir" >> "$GITHUB_PATH"
       - name: Resolve release version and target matrix
         id: meta
         run: |
