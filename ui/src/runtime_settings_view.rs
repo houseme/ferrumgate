@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use leptos::prelude::*;
 use serde::Deserialize;
 
@@ -6,6 +8,14 @@ use crate::api::{self, Error};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeSettings {
+    #[serde(default)]
+    listen: SavedValue<String>,
+    #[serde(default)]
+    https_listen: SavedValue<String>,
+    #[serde(default)]
+    lan_only: SavedValue<bool>,
+    #[serde(default, rename = "forceHTTPS")]
+    force_https: SavedValue<bool>,
     log_level: LogLevel,
     log_lines: i64,
     #[serde(rename = "logFileMB")]
@@ -26,6 +36,14 @@ struct RuntimeSettings {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RuntimeEffects {
+    #[serde(default)]
+    listen: SavedValue<Effect>,
+    #[serde(default)]
+    https_listen: SavedValue<Effect>,
+    #[serde(default)]
+    lan_only: SavedValue<Effect>,
+    #[serde(default, rename = "forceHTTPS")]
+    force_https: SavedValue<Effect>,
     log_level: Option<Effect>,
     log_lines: Option<Effect>,
     #[serde(rename = "logFileMB")]
@@ -37,6 +55,16 @@ struct RuntimeEffects {
     confirm_timeout: Option<Effect>,
     language: Option<Effect>,
     ui_language: Option<Effect>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+enum SavedValue<T> {
+    Value(T),
+    Invalid(serde::de::IgnoredAny),
+    #[default]
+    #[serde(skip)]
+    Missing,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -58,6 +86,41 @@ fn effect_label(effect: Option<Effect>) -> &'static str {
         Some(Effect::BootOnly) => "仅启动时读取",
         Some(Effect::Unknown) => "未识别规则",
         None => "未提供规则",
+    }
+}
+
+fn access_effect(value: &SavedValue<Effect>) -> Option<Effect> {
+    match value {
+        SavedValue::Value(effect) => Some(*effect),
+        SavedValue::Invalid(_) => Some(Effect::Unknown),
+        SavedValue::Missing => None,
+    }
+}
+
+fn listener_label<'a>(value: &'a SavedValue<String>, empty: &'static str) -> &'a str {
+    match value {
+        SavedValue::Value(address) if address.is_empty() => empty,
+        SavedValue::Value(address)
+            if address.len() <= 64
+                && (address.parse::<SocketAddr>().is_ok()
+                    || address.strip_prefix(':').is_some_and(|port| {
+                        port.bytes().all(|byte| byte.is_ascii_digit())
+                            && port.parse::<u16>().is_ok()
+                    })) =>
+        {
+            address
+        }
+        SavedValue::Missing => "未提供",
+        _ => "无效配置",
+    }
+}
+
+fn access_switch_label(value: &SavedValue<bool>) -> &'static str {
+    match value {
+        SavedValue::Value(true) => "已启用",
+        SavedValue::Value(false) => "已停用",
+        SavedValue::Missing => "未提供",
+        SavedValue::Invalid(_) => "无效配置",
     }
 }
 
@@ -172,6 +235,10 @@ fn details(settings: &RuntimeSettings) -> impl IntoView + use<> {
         "已启用"
     };
     let rows = [
+        ("管理 HTTP 监听", listener_label(&settings.listen, "默认（:16680）").to_owned(), access_effect(&effects.listen)),
+        ("管理 HTTPS 监听", listener_label(&settings.https_listen, "未配置").to_owned(), access_effect(&effects.https_listen)),
+        ("仅允许内网访问", access_switch_label(&settings.lan_only).to_owned(), access_effect(&effects.lan_only)),
+        ("强制 HTTPS", access_switch_label(&settings.force_https).to_owned(), access_effect(&effects.force_https)),
         ("日志级别", settings.log_level.label().to_owned(), effects.log_level),
         ("内存日志条数", configured_limit(settings.log_lines, "行"), effects.log_lines),
         ("单个日志文件上限", configured_limit(settings.log_file_mb, "MiB"), effects.log_file_mb),
@@ -193,7 +260,7 @@ fn details(settings: &RuntimeSettings) -> impl IntoView + use<> {
     view! {
         <div class="table-scroll">
             <table aria-label="运行参数与生效规则">
-                <thead><tr><th scope="col">"参数"</th><th scope="col">"已配置值"</th>
+                <thead><tr><th scope="col">"参数"</th><th scope="col">"已保存值"</th>
                     <th scope="col">"变更生效规则"</th></tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -223,6 +290,13 @@ mod tests {
         )
         .unwrap();
 
+        assert_eq!(
+            listener_label(&parsed.listen, "默认（:16680）"),
+            "192.0.2.1:16680"
+        );
+        assert_eq!(listener_label(&parsed.https_listen, "未配置"), "未提供");
+        assert_eq!(access_switch_label(&parsed.lan_only), "未提供");
+        assert_eq!(access_switch_label(&parsed.force_https), "未提供");
         assert_eq!(parsed.log_level.label(), "默认");
         assert_eq!(configured_limit(parsed.log_lines, "行"), "默认");
         assert_eq!(configured_limit(parsed.log_file_mb, "MiB"), "3 MiB");
@@ -236,6 +310,85 @@ mod tests {
         assert_eq!(language_label(&parsed.ui_language), "未设置");
         assert_eq!(restart_label(parsed.restart_required), "未提供状态");
         assert!(parsed.effects.is_none());
+    }
+
+    #[test]
+    fn saved_management_parameters_distinguish_explicit_empty_missing_and_invalid_values() {
+        let mut response = serde_json::json!({
+            "listen":"","httpsListen":"","lanOnly":true,"forceHTTPS":false,
+            "logLevel":"info","logLines":0,"logFileMB":0,"accessLogDays":0,"accessLogMB":0,
+            "disableLogPersist":false,"confirmTimeout":0,
+            "effects":{"listen":"needsRestart","httpsListen":"needsRestart",
+                "lanOnly":"needsConfirm","forceHTTPS":"needsConfirm"},
+        });
+        let parsed: RuntimeSettings = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(
+            listener_label(&parsed.listen, "默认（:16680）"),
+            "默认（:16680）"
+        );
+        assert_eq!(listener_label(&parsed.https_listen, "未配置"), "未配置");
+        assert_eq!(access_switch_label(&parsed.lan_only), "已启用");
+        assert_eq!(access_switch_label(&parsed.force_https), "已停用");
+        let effects = parsed.effects.unwrap();
+        assert_eq!(effect_label(access_effect(&effects.listen)), "需要重启");
+        assert_eq!(
+            effect_label(access_effect(&effects.https_listen)),
+            "需要重启"
+        );
+        assert_eq!(effect_label(access_effect(&effects.lan_only)), "需要确认");
+        assert_eq!(
+            effect_label(access_effect(&effects.force_https)),
+            "需要确认"
+        );
+
+        response["listen"] = serde_json::json!({"unexpected":true});
+        response["httpsListen"] = serde_json::Value::Null;
+        response["lanOnly"] = serde_json::json!("true");
+        response["forceHTTPS"] = serde_json::Value::Null;
+        response["effects"]["forceHTTPS"] = serde_json::json!(false);
+        response["effects"]
+            .as_object_mut()
+            .unwrap()
+            .remove("lanOnly");
+        let parsed: RuntimeSettings = serde_json::from_value(response).unwrap();
+        assert_eq!(listener_label(&parsed.listen, "默认（:16680）"), "无效配置");
+        assert_eq!(listener_label(&parsed.https_listen, "未配置"), "无效配置");
+        assert_eq!(access_switch_label(&parsed.lan_only), "无效配置");
+        assert_eq!(access_switch_label(&parsed.force_https), "无效配置");
+        let effects = parsed.effects.unwrap();
+        assert_eq!(
+            effect_label(access_effect(&effects.force_https)),
+            "未识别规则"
+        );
+        assert_eq!(effect_label(access_effect(&effects.lan_only)), "未提供规则");
+    }
+
+    #[test]
+    fn listener_labels_expose_only_bounded_socket_address_syntax() {
+        for value in [":0", ":16680", "192.0.2.1:443", "[2001:db8::1]:443"] {
+            assert_eq!(listener_label(&SavedValue::Value(value.into()), ""), value);
+        }
+        for value in [
+            "https://fixture.invalid:443",
+            "fixture.invalid:443",
+            "192.0.2.1",
+            " 192.0.2.1:443",
+            ":+443",
+            ":65536",
+            "[2001:db8::1]",
+            "[2001:db8::1]:443/path",
+            "192.0.2.1:443\n",
+        ] {
+            assert_eq!(
+                listener_label(&SavedValue::Value(value.into()), ""),
+                "无效配置"
+            );
+        }
+        let excessive = format!(":{}", "0".repeat(65));
+        assert_eq!(
+            listener_label(&SavedValue::Value(excessive), ""),
+            "无效配置"
+        );
     }
 
     #[test]
