@@ -11,6 +11,7 @@ use crate::{
 
 const CONTAINERS_PATH: &str = "api/docker/containers";
 const IMAGES_PATH: &str = "api/docker/images";
+const IMAGE_DISK_USAGE_PATH: &str = "api/docker/disk-usage/images";
 const VOLUMES_PATH: &str = "api/docker/volumes";
 const NETWORKS_PATH: &str = "api/docker/networks";
 const VISIBLE_IMAGE_TAGS: usize = 3;
@@ -133,6 +134,13 @@ struct ImageHistory {
     entries: Load<Vec<ImageHistoryEntry>>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageDiskUsage {
+    total_bytes: u64,
+    image_count: u64,
+}
+
 fn stats_path(id: &str) -> Option<String> {
     ((12..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| format!("{CONTAINERS_PATH}/{id}/stats"))
@@ -170,7 +178,7 @@ fn load_containers(state: RwSignal<Load<Vec<Container>>>, busy: RwSignal<bool>) 
 }
 
 fn load_inventory<T: DeserializeOwned + Send + Sync + 'static>(
-    state: RwSignal<Option<Load<Vec<T>>>>,
+    state: RwSignal<Option<Load<T>>>,
     path: &'static str,
     not_found: &'static str,
 ) {
@@ -180,7 +188,7 @@ fn load_inventory<T: DeserializeOwned + Send + Sync + 'static>(
     state.set(Some(Load::Pending));
     spawn_local(async move {
         let result = match api::get(path).await {
-            Ok(rows) => Load::Ready(rows),
+            Ok(value) => Load::Ready(value),
             Err(error) => Load::Failed(notice(error, not_found)),
         };
         let _ = state.try_set(Some(result));
@@ -351,6 +359,7 @@ pub fn DockerView() -> impl IntoView {
 #[component]
 fn ImageInventory() -> impl IntoView {
     let images = RwSignal::new(None::<Load<Vec<Image>>>);
+    let disk_usage = RwSignal::new(None::<Load<ImageDiskUsage>>);
     let history = RwSignal::new(None::<ImageHistory>);
     let history_busy = RwSignal::new(false);
     let history_page = RwSignal::new(1_usize);
@@ -378,6 +387,13 @@ fn ImageInventory() -> impl IntoView {
                     }>
                     {move || if images.with(Option::is_none) { "读取镜像" } else { "刷新镜像" }}
                 </button>
+                <button type="button" class="quiet"
+                    disabled=move || disk_usage.with(|result| matches!(result, Some(Load::Pending)))
+                    on:click=move |_| load_inventory(
+                        disk_usage, IMAGE_DISK_USAGE_PATH, "此实例未提供镜像磁盘占用接口。",
+                    )>
+                    {move || if disk_usage.with(Option::is_none) { "读取磁盘占用" } else { "刷新磁盘占用" }}
+                </button>
                 <Show when=move || images.with(Option::is_some)>
                     <label for="docker-image-filter">"筛选镜像"</label>
                     <input id="docker-image-filter" type="search" maxlength="128"
@@ -388,6 +404,16 @@ fn ImageInventory() -> impl IntoView {
                             requested_page.set(1);
                         })/>
                 </Show>
+            </div>
+            <div role="status">
+                {move || disk_usage.with(|result| match result {
+                    None => ().into_any(),
+                    Some(Load::Pending) => view! { <p>"正在读取镜像磁盘占用…"</p> }.into_any(),
+                    Some(Load::Failed(reason)) => view! { <p>{*reason}</p> }.into_any(),
+                    Some(Load::Ready(usage)) => view! {
+                        <p>{format!("镜像磁盘占用 {}，共 {} 个镜像。", bytes_label(usage.total_bytes), usage.image_count)}</p>
+                    }.into_any(),
+                })}
             </div>
             {move || matching.with(|filtered| images.with(|result| match result {
                 None => ().into_any(),
@@ -930,6 +956,16 @@ mod tests {
         ] {
             assert!(image_history_path(&invalid).is_none());
         }
+    }
+
+    #[test]
+    fn image_disk_usage_uses_the_engine_aggregate() {
+        let usage: ImageDiskUsage = serde_json::from_str(
+            r#"{"totalBytes":49152,"imageCount":2,"images":[{"size":32768},{"size":32768}]}"#,
+        )
+        .unwrap();
+        assert_eq!(bytes_label(usage.total_bytes), "48.0 KiB");
+        assert_eq!(usage.image_count, 2);
     }
 
     #[test]
