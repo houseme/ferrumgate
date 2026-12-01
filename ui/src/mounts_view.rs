@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, sync::Arc};
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -336,31 +336,70 @@ impl EntryRead {
 struct DirectoryPage {
     query: RwSignal<String>,
     is_dir_filter: RwSignal<Option<bool>>,
+    order: RwSignal<DirectoryOrder>,
     page: RwSignal<usize>,
-    indices: Memo<Vec<usize>>,
+    indices: Memo<Arc<Vec<usize>>>,
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryOrder {
+    Source,
+    NameAscending,
+    NameDescending,
 }
 
 impl DirectoryPage {
-    fn new(filter: impl Fn(&str, Option<bool>) -> Vec<usize> + Send + Sync + 'static) -> Self {
+    fn new<S: Send + Sync + 'static>(
+        loaded: RwSignal<Option<S>>,
+        entries: fn(&S) -> Option<&[MountRootListEntry]>,
+    ) -> Self {
         let query = RwSignal::new(String::new());
         let is_dir_filter = RwSignal::new(None);
+        let order = RwSignal::new(DirectoryOrder::Source);
+        let ordered = Memo::new(move |_| {
+            loaded.with(|snapshot| {
+                Arc::new(ordered_directory_indices(
+                    snapshot.as_ref().and_then(entries).unwrap_or_default(),
+                    order.get(),
+                ))
+            })
+        });
         Self {
             query,
             is_dir_filter,
+            order,
             page: RwSignal::new(1_usize),
-            indices: Memo::new(move |_| query.with(|query| filter(query, is_dir_filter.get()))),
+            indices: Memo::new(move |_| {
+                query.with(|query| {
+                    let ordered = ordered.get();
+                    let is_dir = is_dir_filter.get();
+                    if query.trim().is_empty() && is_dir.is_none() {
+                        return ordered;
+                    }
+                    loaded.with(|snapshot| {
+                        Arc::new(matching_directory_indices(
+                            snapshot.as_ref().and_then(entries).unwrap_or_default(),
+                            &ordered,
+                            query,
+                            is_dir,
+                        ))
+                    })
+                })
+            }),
         }
     }
 
     fn reset(self) {
         self.query.set(String::new());
         self.is_dir_filter.set(None);
+        self.order.set(DirectoryOrder::Source);
         self.page.set(1);
     }
 
     fn with_visible_rows<T>(self, read: impl FnOnce(&[usize]) -> T) -> T {
-        self.indices
-            .with(|indices| read(paginate(indices, self.page.get(), DEFAULT_PAGE_SIZE).rows))
+        self.indices.with(|indices| {
+            read(paginate(indices.as_slice(), self.page.get(), DEFAULT_PAGE_SIZE).rows)
+        })
     }
 }
 
@@ -380,33 +419,11 @@ impl RootPanel {
         let child = RwSignal::new(None::<EntryRead>);
         Self {
             read,
-            directory: DirectoryPage::new(move |query, is_dir| {
-                read.with(|loaded| {
-                    matching_directory_indices(
-                        loaded
-                            .as_ref()
-                            .and_then(RootRead::entries)
-                            .unwrap_or_default(),
-                        query,
-                        is_dir,
-                    )
-                })
-            }),
+            directory: DirectoryPage::new(read, RootRead::entries),
             entry: RwSignal::new(None::<EntryRead>),
             child,
             child_entry: RwSignal::new(None::<EntryRead>),
-            child_directory: DirectoryPage::new(move |query, is_dir| {
-                child.with(|loaded| {
-                    matching_directory_indices(
-                        loaded
-                            .as_ref()
-                            .and_then(EntryRead::entries)
-                            .unwrap_or_default(),
-                        query,
-                        is_dir,
-                    )
-                })
-            }),
+            child_directory: DirectoryPage::new(child, EntryRead::entries),
         }
     }
 }
@@ -897,20 +914,47 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
     }
 }
 
+fn ordered_directory_indices(entries: &[MountRootListEntry], order: DirectoryOrder) -> Vec<usize> {
+    let descending = match order {
+        DirectoryOrder::Source => return (0..entries.len()).collect(),
+        DirectoryOrder::NameAscending => false,
+        DirectoryOrder::NameDescending => true,
+    };
+    let mut names = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            (
+                safe_entry_name(&entry.name).then(|| entry.name.to_lowercase()),
+                index,
+            )
+        })
+        .collect::<Vec<_>>();
+    names.sort_unstable_by(|(left, left_index), (right, right_index)| {
+        let by_name = match (left, right) {
+            (Some(left), Some(right)) if descending => right.cmp(left),
+            (Some(left), Some(right)) => left.cmp(right),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        by_name.then_with(|| left_index.cmp(right_index))
+    });
+    names.into_iter().map(|(_, index)| index).collect()
+}
+
 fn matching_directory_indices(
     entries: &[MountRootListEntry],
+    ordered: &[usize],
     query: &str,
     is_dir: Option<bool>,
 ) -> Vec<usize> {
     let query = query.trim().to_lowercase();
-    if query.is_empty() && is_dir.is_none() {
-        return (0..entries.len()).collect();
-    }
     let ascii = query.is_ascii();
-    entries
+    ordered
         .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| {
+        .filter_map(|&index| {
+            let entry = entries.get(index)?;
             if is_dir.is_some_and(|expected| entry.is_dir != expected) {
                 return None;
             }
@@ -935,30 +979,44 @@ fn matching_directory_indices(
 }
 
 fn directory_list_view(entries: &[MountRootListEntry], source: DirectoryView<'_>) -> AnyView {
-    let (label, pagination_label, empty, input_id, filter_label, type_id, type_label, directory) =
-        if source.parent.is_none() {
-            (
-                "根目录条目",
-                "根目录清单分页",
-                "根目录没有可显示的条目。",
-                "mount-root-entry-filter",
-                "筛选根目录名称",
-                "mount-root-entry-type",
-                "根目录条目类型",
-                source.root.directory,
-            )
-        } else {
-            (
-                "子目录条目",
-                "子目录清单分页",
-                "子目录没有可显示的条目。",
-                "mount-child-entry-filter",
-                "筛选子目录名称",
-                "mount-child-entry-type",
-                "子目录条目类型",
-                source.root.child_directory,
-            )
-        };
+    let (
+        label,
+        pagination_label,
+        empty,
+        input_id,
+        filter_label,
+        type_id,
+        type_label,
+        order_id,
+        order_label,
+        directory,
+    ) = if source.parent.is_none() {
+        (
+            "根目录条目",
+            "根目录清单分页",
+            "根目录没有可显示的条目。",
+            "mount-root-entry-filter",
+            "筛选根目录名称",
+            "mount-root-entry-type",
+            "根目录条目类型",
+            "mount-root-entry-order",
+            "根目录名称排序",
+            source.root.directory,
+        )
+    } else {
+        (
+            "子目录条目",
+            "子目录清单分页",
+            "子目录没有可显示的条目。",
+            "mount-child-entry-filter",
+            "筛选子目录名称",
+            "mount-child-entry-type",
+            "子目录条目类型",
+            "mount-child-entry-order",
+            "子目录名称排序",
+            source.root.child_directory,
+        )
+    };
     if entries.is_empty() {
         return view! { <p class="list-empty" role="status">{empty}</p> }.into_any();
     }
@@ -995,10 +1053,30 @@ fn directory_list_view(entries: &[MountRootListEntry], source: DirectoryView<'_>
                 <option value="directory">"目录"</option>
                 <option value="non-directory">"非目录"</option>
             </select>
+            <label for=order_id>{order_label}</label>
+            <select id=order_id
+                prop:value=move || match directory.order.get() {
+                    DirectoryOrder::Source => "source",
+                    DirectoryOrder::NameAscending => "ascending",
+                    DirectoryOrder::NameDescending => "descending",
+                }
+                on:change=move |event| {
+                    let order = match event_target_value(&event).as_str() {
+                        "ascending" => DirectoryOrder::NameAscending,
+                        "descending" => DirectoryOrder::NameDescending,
+                        _ => DirectoryOrder::Source,
+                    };
+                    directory.page.set(1);
+                    directory.order.set(order);
+                }>
+                <option value="source">"原始顺序"</option>
+                <option value="ascending">"名称升序"</option>
+                <option value="descending">"名称降序"</option>
+            </select>
         </div>
         {move || {
             let render = |entries: &[MountRootListEntry]| directory.indices.with(|indices| {
-                directory_table(entries, indices, directory.page, label, pagination_label,
+                directory_table(entries, indices.as_slice(), directory.page, label, pagination_label,
                     DirectoryView { key: &key, parent: parent.as_deref(), root, pending })
             });
             if parent.is_some() {
@@ -1460,6 +1538,19 @@ fn comparison_view(state: &ComparisonLoad) -> AnyView {
 mod tests {
     use super::*;
 
+    fn matching_source_indices(
+        entries: &[MountRootListEntry],
+        query: &str,
+        is_dir: Option<bool>,
+    ) -> Vec<usize> {
+        matching_directory_indices(
+            entries,
+            &ordered_directory_indices(entries, DirectoryOrder::Source),
+            query,
+            is_dir,
+        )
+    }
+
     #[test]
     fn mount_inventory_searches_only_the_displayed_configuration() {
         let list: MountList = serde_json::from_str(
@@ -1724,11 +1815,19 @@ mod tests {
             Some("报告 +?= #.txt")
         );
         assert!(visible_download_target(&selected, &current, &first, None).is_none());
-        let filtered = matching_directory_indices(current.entries().unwrap(), "报告", Some(false));
+        let reordered =
+            ordered_directory_indices(current.entries().unwrap(), DirectoryOrder::NameDescending);
+        let first_reordered = paginate(&reordered, 1, DEFAULT_PAGE_SIZE);
+        assert_eq!(first_reordered.rows[0], DEFAULT_PAGE_SIZE);
+        assert!(visible_download_target(&selected, &current, first_reordered.rows, None).is_some());
+        let second_reordered = paginate(&reordered, 2, DEFAULT_PAGE_SIZE);
+        assert!(
+            visible_download_target(&selected, &current, second_reordered.rows, None).is_none()
+        );
+        let filtered = matching_source_indices(current.entries().unwrap(), "报告", Some(false));
         assert_eq!(paginate(&filtered, 1, DEFAULT_PAGE_SIZE).rows, &second);
         assert!(visible_download_target(&selected, &current, &filtered, None).is_some());
-        let directories =
-            matching_directory_indices(current.entries().unwrap(), "报告", Some(true));
+        let directories = matching_source_indices(current.entries().unwrap(), "报告", Some(true));
         assert!(visible_download_target(&selected, &current, &directories, None).is_none());
         selected.key = "other-mount".into();
         assert!(visible_download_target(&selected, &current, &second, None).is_none());
@@ -1789,9 +1888,8 @@ mod tests {
             operation: RootOperation::Stat,
             outcome: Some(Ok(EntryResult::File(5))),
         };
-        let root_rows = matching_directory_indices(root.entries().unwrap(), "档案", Some(true));
-        let child_rows =
-            matching_directory_indices(listing.entries().unwrap(), "报告", Some(false));
+        let root_rows = matching_source_indices(root.entries().unwrap(), "档案", Some(true));
+        let child_rows = matching_source_indices(listing.entries().unwrap(), "报告", Some(false));
         assert_eq!(
             visible_download_target(&verified, &root, &root_rows, Some((&listing, &child_rows))),
             Some(path.as_str())
@@ -1840,18 +1938,15 @@ mod tests {
             path: path.into(),
             is_dir: false,
         });
+        assert_eq!(matching_source_indices(&entries, "  aLpHa  ", None), [0, 3]);
+        assert_eq!(matching_source_indices(&entries, "étage", None), [1]);
         assert_eq!(
-            matching_directory_indices(&entries, "  aLpHa  ", None),
-            [0, 3]
-        );
-        assert_eq!(matching_directory_indices(&entries, "étage", None), [1]);
-        assert_eq!(
-            matching_directory_indices(&entries, " \t ", None),
+            matching_source_indices(&entries, " \t ", None),
             [0, 1, 2, 3]
         );
         for query in ["private", "secret", "名称不可显示"] {
             assert!(
-                matching_directory_indices(&entries, query, None).is_empty(),
+                matching_source_indices(&entries, query, None).is_empty(),
                 "{query}"
             );
         }
@@ -1871,22 +1966,59 @@ mod tests {
             is_dir,
         });
         assert_eq!(
-            matching_directory_indices(&entries, "archive", None),
+            matching_source_indices(&entries, "archive", None),
             [0, 2, 3]
         );
         assert_eq!(
-            matching_directory_indices(&entries, "ARCHIVE", Some(true)),
+            matching_source_indices(&entries, "ARCHIVE", Some(true)),
             [0, 3]
         );
         assert_eq!(
-            matching_directory_indices(&entries, "archive", Some(false)),
+            matching_source_indices(&entries, "archive", Some(false)),
             [2]
         );
         assert_eq!(
-            matching_directory_indices(&entries, " \t ", Some(false)),
+            matching_source_indices(&entries, " \t ", Some(false)),
             [1, 2]
         );
-        assert!(matching_directory_indices(&entries, "report", Some(true)).is_empty());
+        assert!(matching_source_indices(&entries, "report", Some(true)).is_empty());
+    }
+
+    #[test]
+    fn directory_name_order_preserves_source_indices_and_redactions() {
+        let entries = [
+            ("Zulu", false),
+            ("/private/hidden-b", true),
+            ("alpha", false),
+            ("ALPHA", true),
+            ("ZULU", false),
+            ("/private/hidden-a", false),
+            ("ÉTAGE", true),
+        ]
+        .map(|(name, is_dir)| MountRootListEntry {
+            name: name.into(),
+            path: name.into(),
+            is_dir,
+        });
+        assert_eq!(
+            ordered_directory_indices(&entries, DirectoryOrder::Source),
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(
+            ordered_directory_indices(&entries, DirectoryOrder::NameAscending),
+            [2, 3, 0, 4, 6, 1, 5]
+        );
+        let descending = ordered_directory_indices(&entries, DirectoryOrder::NameDescending);
+        assert_eq!(descending, [6, 0, 4, 2, 3, 1, 5]);
+        assert_eq!(
+            matching_directory_indices(&entries, &descending, "a", None),
+            [6, 2, 3]
+        );
+        assert_eq!(
+            matching_directory_indices(&entries, &descending, "a", Some(true)),
+            [6, 3]
+        );
+        assert!(matching_directory_indices(&entries, &descending, "hidden", None).is_empty());
     }
 
     #[test]
