@@ -243,6 +243,7 @@ struct EntryRead {
     parent: Option<String>,
     operation: RootOperation,
     outcome: Option<Result<EntryResult, Error>>,
+    retained_entries: Option<Vec<MountRootListEntry>>,
 }
 
 #[derive(Clone, Copy)]
@@ -339,10 +340,7 @@ impl RootRead {
     }
 
     fn finish(&mut self, outcome: Result<RootResult, Error>) {
-        if !matches!(
-            &outcome,
-            Err(Error::Connection | Error::Http(408 | 429 | 500 | 502 | 503 | 504))
-        ) {
+        if !matches!(&outcome, Err(error) if temporary_directory_error(error)) {
             self.retained_entries = None;
         }
         self.outcome = Some(outcome);
@@ -360,8 +358,60 @@ impl RootRead {
     }
 }
 
+fn temporary_directory_error(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Connection | Error::Http(408 | 429 | 500 | 502 | 503 | 504)
+    )
+}
+
 impl EntryRead {
+    fn start(
+        previous: Option<Self>,
+        key: &str,
+        index: usize,
+        name: &str,
+        parent: Option<&str>,
+        operation: RootOperation,
+    ) -> Self {
+        let retained_entries = previous
+            .filter(|read| {
+                matches!(
+                    (read.operation, operation),
+                    (RootOperation::List, RootOperation::List)
+                ) && parent.is_none()
+                    && read.parent.is_none()
+                    && read.key == key
+                    && read.index == index
+                    && read.name == name
+            })
+            .and_then(|read| match read.outcome {
+                Some(Ok(EntryResult::Entries(entries))) => Some(entries),
+                _ => read.retained_entries,
+            });
+        Self {
+            key: key.to_owned(),
+            index,
+            name: name.to_owned(),
+            parent: parent.map(str::to_owned),
+            operation,
+            outcome: None,
+            retained_entries,
+        }
+    }
+
+    fn finish(&mut self, outcome: Result<EntryResult, Error>) {
+        if !matches!(&outcome, Err(error) if temporary_directory_error(error)) {
+            self.retained_entries = None;
+        }
+        self.outcome = Some(outcome);
+    }
+
     fn entries(&self) -> Option<&[MountRootListEntry]> {
+        self.current_entries().or(self.retained_entries.as_deref())
+    }
+
+    fn current_entries(&self) -> Option<&[MountRootListEntry]> {
         match self.outcome.as_ref()? {
             Ok(EntryResult::Entries(entries)) => Some(entries),
             _ => None,
@@ -1232,8 +1282,12 @@ fn current_child_entry(
         && listing.key == key
         && listing.name == parent
         && current_entry(root, key, listing.index, parent, true)
-        && matches!(listing.outcome.as_ref(), Some(Ok(EntryResult::Entries(entries)))
-            if entries.get(index).is_some_and(|entry| entry.read_target(Some(parent)) == Some(target) && entry.is_dir == is_dir))
+        && listing
+            .current_entries()
+            .and_then(|entries| entries.get(index))
+            .is_some_and(|entry| {
+                entry.read_target(Some(parent)) == Some(target) && entry.is_dir == is_dir
+            })
 }
 
 fn entry_read_button(
@@ -1280,20 +1334,31 @@ fn entry_read_button(
                 let selected = match (operation, parent.is_some()) {
                     (RootOperation::Stat, false) => root.entry,
                     (RootOperation::Stat, true) => root.child_entry,
-                    (RootOperation::List, _) => {
-                        root.child_directory.reset();
-                        root.child_entry.set(None);
-                        root.child
-                    }
+                    (RootOperation::List, _) => root.child,
                 };
-                selected.set(Some(EntryRead {
-                    key: key.clone(), index, name: name.clone(), parent: parent.clone(), operation, outcome: None,
-                }));
+                batch(|| {
+                    let retains_directory = selected.try_update(|slot| {
+                        let next = EntryRead::start(slot.take(), &key, index, &name, parent.as_deref(), operation);
+                        let retains = next.retained_entries.is_some();
+                        *slot = Some(next);
+                        retains
+                    }) == Some(true);
+                    if matches!(operation, RootOperation::List) {
+                        if !retains_directory {
+                            root.child_directory.reset();
+                        }
+                        root.child_entry.set(None);
+                    }
+                });
                 spawn_local(async move {
                     let outcome = operation.load_entry(&path, &name, &target, is_dir).await;
-                    let _ = selected.try_update(|read| {
-                        if let Some(read) = read {
-                            read.outcome = Some(outcome);
+                    let refreshed_directory = matches!(&outcome, Ok(EntryResult::Entries(_)));
+                    batch(|| {
+                        let updated = selected.try_update(|read| {
+                            read.as_mut().map(|read| read.finish(outcome)).is_some()
+                        });
+                        if updated == Some(true) && refreshed_directory {
+                            root.child_directory.clamp_page();
                         }
                     });
                 });
@@ -1322,10 +1387,7 @@ fn visible_download_target<'a>(
     if !child_rows.contains(&read.index) || !root_rows.contains(&listing.index) {
         return None;
     }
-    let Some(Ok(EntryResult::Entries(entries))) = listing.outcome.as_ref() else {
-        return None;
-    };
-    let entry = entries.get(read.index)?;
+    let entry = listing.current_entries()?.get(read.index)?;
     let path = entry.read_target(Some(parent))?;
     (entry.name == read.name
         && current_child_entry(current, listing, &read.key, parent, read.index, path, false))
@@ -1460,21 +1522,28 @@ fn entry_read_view(
             {entry_download_link(read, root, pending)}
         }
         .into_any(),
-        Some(Ok(EntryResult::Entries(entries))) => directory_list_view(
+        Some(Ok(EntryResult::Entries(_))) => ().into_any(),
+    };
+    let directory = read.entries().map(|entries| {
+        directory_list_view(
             entries,
             DirectoryView {
                 key: &read.key,
                 parent: Some(&read.name),
                 root,
                 pending,
-                actions: true,
+                actions: read.current_entries().is_some(),
             },
-        ),
-    };
+        )
+    });
     view! {
         <section aria-labelledby=heading>
             <h3 id=heading>{title}</h3>
             {details}
+            {read.retained_entries.is_some().then(|| view! {
+                <p class="configuration-message" role="status">"显示上次读取的清单，条目操作暂不可用。"</p>
+            })}
+            {directory}
         </section>
     }
 }
@@ -1641,6 +1710,7 @@ mod tests {
             parent: None,
             operation: RootOperation::Stat,
             outcome: Some(Ok(EntryResult::File(10))),
+            retained_entries: None,
         };
         let mut read = RootRead::start(Some(previous), "local", "Mount", RootOperation::List);
         assert_eq!(read.entries().unwrap()[0].name, "old.txt");
@@ -1715,6 +1785,122 @@ mod tests {
             ));
             assert_eq!(root.directory.with_visible_rows(|rows| rows.to_vec()), [0]);
         });
+    }
+
+    fn child_list(parent: &str, names: impl IntoIterator<Item = String>) -> EntryRead {
+        let entries = names
+            .into_iter()
+            .map(|name| MountRootListEntry {
+                path: format!("{parent}/{name}"),
+                name,
+                is_dir: false,
+            })
+            .collect();
+        let mut read = EntryRead::start(None, "local", 0, parent, None, RootOperation::List);
+        read.finish(Ok(EntryResult::Entries(entries)));
+        read
+    }
+
+    #[test]
+    fn child_reread_preserves_display_only_until_a_successful_replacement() {
+        let mut root = RootRead::start(None, "local", "Mount", RootOperation::List);
+        root.finish(Ok(RootResult::Entries(vec![MountRootListEntry {
+            name: "folder".into(),
+            path: "folder".into(),
+            is_dir: true,
+        }])));
+        let previous = child_list("folder", ["old.txt".into()]);
+        let mut stat = EntryRead::start(
+            None,
+            "local",
+            0,
+            "old.txt",
+            Some("folder"),
+            RootOperation::Stat,
+        );
+        stat.finish(Ok(EntryResult::File(10)));
+        assert!(visible_download_target(&stat, &root, &[0], Some((&previous, &[0]))).is_some());
+
+        let mut read = EntryRead::start(
+            Some(previous),
+            "local",
+            0,
+            "folder",
+            None,
+            RootOperation::List,
+        );
+        assert_eq!(read.entries().unwrap()[0].name, "old.txt");
+        assert!(read.current_entries().is_none());
+        assert!(!current_child_entry(
+            &root,
+            &read,
+            "local",
+            "folder",
+            0,
+            "folder/old.txt",
+            false
+        ));
+        assert!(visible_download_target(&stat, &root, &[0], Some((&read, &[0]))).is_none());
+        read.finish(Err(Error::Http(503)));
+        assert_eq!(read.entries().unwrap()[0].name, "old.txt");
+        assert!(visible_download_target(&stat, &root, &[0], Some((&read, &[0]))).is_none());
+
+        let mut retry =
+            EntryRead::start(Some(read), "local", 0, "folder", None, RootOperation::List);
+        retry.finish(child_list("folder", ["new.txt".into()]).outcome.unwrap());
+        assert!(retry.retained_entries.is_none());
+        assert!(current_child_entry(
+            &root,
+            &retry,
+            "local",
+            "folder",
+            0,
+            "folder/new.txt",
+            false
+        ));
+        assert!(visible_download_target(&stat, &root, &[0], Some((&retry, &[0]))).is_none());
+    }
+
+    #[test]
+    fn child_reread_drops_snapshots_for_authority_errors_and_other_parent_rows() {
+        for error in [
+            Error::Http(401),
+            Error::Http(403),
+            Error::Http(404),
+            Error::Http(501),
+            Error::BadResponse,
+        ] {
+            let previous = child_list("folder", ["old.txt".into()]);
+            let mut read = EntryRead::start(
+                Some(previous),
+                "local",
+                0,
+                "folder",
+                None,
+                RootOperation::List,
+            );
+            read.finish(Err(error));
+            assert!(read.entries().is_none());
+        }
+        for (key, index, parent) in [
+            ("other", 0, "folder"),
+            ("local", 1, "folder"),
+            ("local", 0, "other"),
+        ] {
+            let previous = child_list("folder", ["old.txt".into()]);
+            assert!(
+                EntryRead::start(
+                    Some(previous),
+                    key,
+                    index,
+                    parent,
+                    None,
+                    RootOperation::List
+                )
+                .entries()
+                .is_none()
+            );
+        }
     }
 
     fn matching_source_indices(
@@ -1981,6 +2167,7 @@ mod tests {
             parent: None,
             operation: RootOperation::Stat,
             outcome: Some(Ok(EntryResult::File(7))),
+            retained_entries: None,
         };
         let current = RootRead {
             key: selected.key.clone(),
@@ -2061,6 +2248,7 @@ mod tests {
             name: parent.into(),
             operation: RootOperation::List,
             outcome: Some(Ok(EntryResult::Entries(page_entries(name, &path, false)))),
+            retained_entries: None,
         };
         let mut verified = EntryRead {
             key: "local".into(),
@@ -2069,6 +2257,7 @@ mod tests {
             parent: Some(parent.into()),
             operation: RootOperation::Stat,
             outcome: Some(Ok(EntryResult::File(5))),
+            retained_entries: None,
         };
         let root_rows = matching_source_indices(root.entries().unwrap(), "档案", Some(true));
         let child_rows = matching_source_indices(listing.entries().unwrap(), "报告", Some(false));
@@ -2310,6 +2499,7 @@ mod tests {
             parent: None,
             operation: RootOperation::List,
             outcome: Some(Ok(EntryResult::Entries(vec![entry]))),
+            retained_entries: None,
         };
         assert!(current_child_entry(
             &root, &listing, "local", parent, 0, &path, false
