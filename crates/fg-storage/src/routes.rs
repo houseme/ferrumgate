@@ -74,6 +74,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let stage_budget = Arc::new(Semaphore::new(1));
         let saved = manager.clone();
         let saved_budget = stage_budget.clone();
+        let comparison = manager.clone();
+        let comparison_budget = stage_budget.clone();
         let enable = manager.clone();
         let enable_budget = stage_budget.clone();
         let remark = manager.clone();
@@ -96,7 +98,22 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                 "/api/storage/mounts/{key}/saved",
                 "Read saved metadata of a local storage mount",
                 move |path: Result<Path<String>, PathRejection>| async move {
-                    managed_saved_local_mount(saved, saved_budget, path).await
+                    managed_saved_local_mount(saved, saved_budget, path, |manager, key| {
+                        manager.saved_local_mount(key).map(|mount| json!({"mount": mount}))
+                    }).await
+                },
+            )
+            .route(
+                Method::GET,
+                "/api/storage/mounts/{key}/saved/compare",
+                "Compare saved and current settings of a local storage mount",
+                move |path: Result<Path<String>, PathRejection>| async move {
+                    managed_saved_local_mount(comparison, comparison_budget, path, |manager, key| {
+                        manager.compare_saved_local_mount(key).map(|changes| json!({
+                            "activeLocal": changes.is_some(),
+                            "pendingChanges": changes,
+                        }))
+                    }).await
                 },
             )
             .upload_route(
@@ -388,6 +405,9 @@ async fn managed_saved_local_mount(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
     path: Result<Path<String>, PathRejection>,
+    read: impl FnOnce(&StorageManager, &str) -> Result<serde_json::Value, fg_admin::ApiError>
+    + Send
+    + 'static,
 ) -> Response {
     let key = match extract_key(path) {
         Ok(key) => key,
@@ -398,11 +418,11 @@ async fn managed_saved_local_mount(
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        manager.saved_local_mount(&key)
+        read(&manager, &key)
     })
     .await
     {
-        Ok(Ok(mount)) => Json(json!({"mount": mount})).into_response(),
+        Ok(Ok(result)) => Json(result).into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(_) => fg_admin::ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,

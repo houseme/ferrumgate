@@ -161,6 +161,17 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(inventory["mounts"][1]["kind"], "webdav");
     assert_eq!(inventory["mounts"][1]["password"], "********");
 
+    const SAVED_COMPARE: &str = "/api/storage/mounts/local/saved/compare";
+    let (status, _, body) = get(admin, SAVED_COMPARE, Some(&reader), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"activeLocal":true, "pendingChanges":{
+            "name":false, "group":false, "remark":false, "enable":false,
+            "readOnly":false, "path":false
+        }})
+    );
+
     let test_path = format!("{MOUNTS}/local/test");
     for (token, expected) in [
         (None, StatusCode::UNAUTHORIZED),
@@ -1120,7 +1131,6 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         None,
     )
     .await?;
-    std::fs::rename(&relocated, &many)?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         serde_json::from_slice::<Value>(&body)?,
@@ -1129,6 +1139,54 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
             "enable":true, "readOnly":true
         }})
     );
+
+    assert_eq!(
+        get(admin, SAVED_COMPARE, None, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for (path, expected_status) in [
+        (
+            "/api/storage/mounts/dav/saved/compare",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            "/api/storage/mounts/missing/saved/compare",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "/api/storage/mounts/%21/saved/compare",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, _, body) = get(admin, path, Some(&reader), None).await?;
+        assert_eq!(status, expected_status);
+        assert!(!String::from_utf8_lossy(&body).contains("remote-"));
+    }
+    for (path, expected_summary) in [
+        (
+            SAVED_COMPARE,
+            json!({"activeLocal":true, "pendingChanges":{
+                "name":true, "group":true, "remark":true, "enable":false,
+                "readOnly":true, "path":false
+            }}),
+        ),
+        (
+            "/api/storage/mounts/writable/saved/compare",
+            json!({"activeLocal":true, "pendingChanges":{
+                "name":false, "group":false, "remark":false, "enable":true,
+                "readOnly":true, "path":false
+            }}),
+        ),
+        (
+            "/api/storage/mounts/draft/saved/compare",
+            json!({"activeLocal":false, "pendingChanges":null}),
+        ),
+    ] {
+        let (status, _, body) = get(admin, path, Some(&reader), None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(&body)?, expected_summary);
+    }
+    std::fs::rename(&relocated, &many)?;
     assert_eq!(
         store.load_raw("storage")?.as_deref(),
         Some(before_saved_reads.as_slice())

@@ -56,6 +56,18 @@ pub(crate) struct SavedLocalMountMetadata {
     read_only: bool,
 }
 
+#[cfg(unix)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedLocalMountChanges {
+    name: bool,
+    group: bool,
+    remark: bool,
+    enable: bool,
+    read_only: bool,
+    path: bool,
+}
+
 /// Errors returned by configuration mutations on [`StorageManager`].
 #[derive(Clone, Debug)]
 pub enum ManagerError {
@@ -257,25 +269,53 @@ impl StorageManager {
 
     #[cfg(unix)]
     pub(crate) fn saved_local_mount(&self, key: &str) -> Result<SavedLocalMountMetadata, ApiError> {
+        let mount = self.load_saved_local_mount(key)?;
+        if !validate::validate_mount(&mount, "", false).is_empty() {
+            return Err(invalid_saved_config());
+        }
+        Ok(SavedLocalMountMetadata {
+            key: mount.key,
+            name: mount.name,
+            group: mount.group,
+            remark: mount.remark,
+            enable: mount.enable,
+            read_only: mount.read_only,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn compare_saved_local_mount(
+        &self,
+        key: &str,
+    ) -> Result<Option<SavedLocalMountChanges>, ApiError> {
+        let saved = self.load_saved_local_mount(key)?;
+        let active = self.snapshot();
+        Ok(active
+            .mounts
+            .iter()
+            .find(|mount| mount.key == key && mount.kind == MountKind::Local)
+            .map(|mount| SavedLocalMountChanges {
+                name: mount.name != saved.name,
+                group: mount.group != saved.group,
+                remark: mount.remark != saved.remark,
+                enable: mount.enable != saved.enable,
+                read_only: mount.read_only != saved.read_only,
+                path: mount.path.as_os_str() != saved.path.as_os_str(),
+            }))
+    }
+
+    #[cfg(unix)]
+    fn load_saved_local_mount(&self, key: &str) -> Result<Mount, ApiError> {
         let (_, raw) = self.saved_config_bytes()?;
         let mut candidate: FileConfig =
             serde_json::from_slice(&raw).map_err(|_| invalid_saved_config())?;
         if candidate.mounts.len() > crate::limits::MAX_MOUNTS {
             return Err(invalid_saved_config());
         }
-        let (_, mount) = local_saved_mount(&mut candidate.mounts, key)?;
-        validate::normalize_mount(mount);
-        if !validate::validate_mount(mount, "", false).is_empty() {
-            return Err(invalid_saved_config());
-        }
-        Ok(SavedLocalMountMetadata {
-            key: mount.key.clone(),
-            name: mount.name.clone(),
-            group: mount.group.clone(),
-            remark: mount.remark.clone(),
-            enable: mount.enable,
-            read_only: mount.read_only,
-        })
+        let (index, _) = local_saved_mount(&mut candidate.mounts, key)?;
+        let mut mount = candidate.mounts.swap_remove(index);
+        validate::normalize_mount(&mut mount);
+        Ok(mount)
     }
 
     #[cfg(unix)]
@@ -764,6 +804,31 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_mount_comparison_detects_path_changes_without_resolving_them() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ConfigStore::open(&root.path().join("config"))?;
+        let mut config = FileConfig {
+            mounts: vec![Mount {
+                key: "local".into(),
+                name: "Local".into(),
+                path: root.path().join("active"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        store.save(CONFIG_NAME, &config)?;
+        let manager = StorageManager::load(store.clone())?;
+        config.mounts[0].path = store.dir().join("missing");
+        store.save(CONFIG_NAME, &config)?;
+
+        let comparison = manager.compare_saved_local_mount("local").unwrap().unwrap();
+        assert!(comparison.path);
+        assert!(manager.saved_local_mount("local").is_err());
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
