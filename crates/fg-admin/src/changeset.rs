@@ -13,6 +13,7 @@ use axum::{
 use fg_core::access_path::{self, AccessPath, Change, HopRegistry, PathRisk, SavedConfig};
 use fg_core::apply_hold::{AlreadyPending, ApplyHold};
 use fg_net::{ClientAddr, client_addr::is_internal};
+use percent_encoding::percent_decode_str;
 use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -334,7 +335,8 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
-    if let Some(target) = PortforwardListenerCandidate::from_change(change.method, &change.path) {
+    if let Some(mut target) = PortforwardListenerCandidate::from_change(change.method, &change.path)
+    {
         if change.method != "PUT" {
             let message = match target {
                 PortforwardListenerCandidate::BatchEnable => {
@@ -348,6 +350,15 @@ async fn check_change(
                 }
             };
             return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
+        }
+        if let PortforwardListenerCandidate::EnableRule(key)
+        | PortforwardListenerCandidate::ReplaceRule(key) = &mut target
+            && key.contains('%')
+        {
+            *key = percent_decode_str(key)
+                .decode_utf8()
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"))?
+                .into_owned();
         }
         let check = state.portforward_listener_check.ok_or(CHECK_UNAVAILABLE)?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {

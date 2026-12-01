@@ -579,6 +579,18 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     }
     let (status, findings) = access_check(single("probe-occupied", json!({"enable":true}))).await?;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        access_check(single("probe%2Doccupied", json!({"enable":true}))).await?,
+        (StatusCode::OK, findings.clone())
+    );
+    for invalid in ["probe%2Foccupied", "probe%FF"] {
+        assert_eq!(
+            access_check(single(invalid, json!({"enable":true})))
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     let findings = findings
         .as_array()
         .context("single-rule listener findings")?;
@@ -689,6 +701,16 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     );
     let (status, findings) = access_check(replacement("edge", moved.clone())).await?;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        access_check(replacement("%65dge", moved.clone())).await?,
+        (StatusCode::OK, findings.clone())
+    );
+    for invalid in ["ed%2Fge", "ed%FF"] {
+        assert_eq!(
+            access_check(replacement(invalid, moved.clone())).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     let findings = findings
         .as_array()
         .context("replacement listener findings")?;
