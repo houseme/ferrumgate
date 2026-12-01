@@ -145,21 +145,25 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         spec["paths"]["/api/status"]["get"]["x-required-scope"],
         "status:read"
     );
-    let rename_supported = cfg!(any(
+    let native_mutations_supported = cfg!(any(
         target_os = "linux",
         target_os = "android",
         target_vendor = "apple"
     ));
-    let rename_path = "/api/storage/files/{key}/rename";
-    assert_eq!(markdown.contains(rename_path), rename_supported);
-    if rename_supported {
-        assert_eq!(
-            spec["paths"][rename_path]["post"]["x-required-scope"],
-            "storage:write"
-        );
-        assert_eq!(spec["paths"][rename_path]["post"]["x-token-allowed"], true);
-    } else {
-        assert!(spec["paths"].get(rename_path).is_none());
+    for path in [
+        "/api/storage/files/{key}/rename",
+        "/api/storage/files/{key}/upload",
+    ] {
+        assert_eq!(markdown.contains(path), native_mutations_supported);
+        if native_mutations_supported {
+            assert_eq!(
+                spec["paths"][path]["post"]["x-required-scope"],
+                "storage:write"
+            );
+            assert_eq!(spec["paths"][path]["post"]["x-token-allowed"], true);
+        } else {
+            assert!(spec["paths"].get(path).is_none());
+        }
     }
     let query = spec["paths"]["/api/ddns/tasks-saved"]["get"]["parameters"]
         .as_array()
@@ -187,7 +191,7 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     optional_paths.sort_all_objects();
     let fingerprint =
         HEXLOWER.encode(digest(&SHA256, &serde_json::to_vec(&optional_paths)?).as_ref());
-    let (file, expected) = if rename_supported {
+    let (file, expected) = if native_mutations_supported {
         (
             "admin-api.optional.openapi.sha256",
             include_str!("fixtures/admin-api.optional.openapi.sha256"),

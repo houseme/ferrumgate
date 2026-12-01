@@ -232,16 +232,28 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         let router = {
             let rename = manager.clone();
-            router.upload_route(
-                Method::POST,
-                "/api/storage/files/{key}/rename",
-                "Rename a confined local entry without replacing its destination",
-                limits::MAX_MANAGED_RENAME_BODY_BYTES,
-                move |path: Result<Path<String>, PathRejection>,
-                      ApiJson(input): ApiJson<RenameBody>| {
-                    managed_rename(rename, writes, path, input)
-                },
-            )
+            let upload = manager.clone();
+            let uploads = Arc::new(Semaphore::new(limits::MAX_MANAGED_UPLOADS));
+            router
+                .upload_route(
+                    Method::POST,
+                    "/api/storage/files/{key}/rename",
+                    "Rename a confined local entry without replacing its destination",
+                    limits::MAX_MANAGED_RENAME_BODY_BYTES,
+                    move |path: Result<Path<String>, PathRejection>,
+                          ApiJson(input): ApiJson<RenameBody>| {
+                        managed_rename(rename, writes, path, input)
+                    },
+                )
+                .upload_route(
+                    Method::POST,
+                    "/api/storage/files/{key}/upload",
+                    "Stream a new confined local file on the configuration filesystem",
+                    manager.snapshot().effective_max_upload_bytes(),
+                    move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Body| {
+                        managed_upload(upload, uploads, path, parse_path_query(&uri), body)
+                    },
+                )
         };
         router
     };
@@ -607,6 +619,98 @@ async fn managed_rename(
         Ok(Ok((from, to))) => Json(json!({"ok": true, "from": from, "to": to})).into_response(),
         Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
         _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage rename failed")
+            .into_response(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn managed_upload(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    path: Result<Path<String>, PathRejection>,
+    query: PathQuery,
+    body: Body,
+) -> Response {
+    use tokio::{io::AsyncReadExt, sync::mpsc};
+
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    let raw = query.path.unwrap_or_default();
+    if raw.len() > limits::MAX_MANAGED_UPLOAD_PATH_BYTES {
+        return bad_request("upload path exceeds 4096 bytes");
+    }
+    let clean = match normalize_rel_path(&raw) {
+        Ok(segments) if !segments.is_empty() => join_segments(&segments),
+        Ok(_) => return bad_request("upload path is required"),
+        Err(error) => return fs_error_response(error),
+    };
+    let Ok(permit) = budget.try_acquire_owned() else {
+        return fg_admin::ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "local uploads are busy")
+            .into_response();
+    };
+
+    // A disconnected or rejected body drops the sender without a commit message.
+    enum Part {
+        Data(Bytes),
+        Commit,
+    }
+    let (sender, mut chunks) = mpsc::channel(limits::STREAM_CHANNEL_CAPACITY);
+    let mut writer = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mut upload = manager.stage_local_upload(&key, &clean)?;
+        let mut size = 0;
+        while let Some(part) = chunks.blocking_recv() {
+            match part {
+                Part::Data(bytes) => {
+                    upload
+                        .write_all(&bytes)
+                        .map_err(|error| FsError::Backend(error.to_string()))?;
+                    size += bytes.len() as u64;
+                }
+                Part::Commit => {
+                    upload
+                        .publish()
+                        .map_err(crate::manager::local_upload_error)?;
+                    return Ok((clean, size));
+                }
+            }
+        }
+        Err(FsError::Backend(
+            "upload stopped before the body ended".into(),
+        ))
+    });
+
+    let read = async move {
+        let mut reader = AxumBodyAsyncReader::new(body);
+        let mut buffer = vec![0u8; limits::STREAM_CHUNK_BYTES];
+        while let Ok(size) = reader.read(&mut buffer).await {
+            if size == 0 {
+                let _ = sender.send(Part::Commit).await;
+                break;
+            }
+            if sender
+                .send(Part::Data(Bytes::copy_from_slice(&buffer[..size])))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = &mut writer => result,
+        () = read => writer.await,
+    };
+    match result {
+        Ok(Ok((path, size))) => (
+            StatusCode::CREATED,
+            Json(json!({ "ok": true, "path": path, "size": size })),
+        )
+            .into_response(),
+        Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
+        _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage upload failed")
             .into_response(),
     }
 }

@@ -37,6 +37,10 @@ pub mod limits {
     pub const MAX_MANAGED_RENAME_PATH_BYTES: usize = 4096;
     /// Maximum JSON body size for a management rename.
     pub const MAX_MANAGED_RENAME_BODY_BYTES: u64 = 16 * 1024;
+    /// Concurrent blocking upload writers, separate from short mutations.
+    pub const MAX_MANAGED_UPLOADS: usize = 2;
+    /// Maximum length of an unnormalized management upload path.
+    pub const MAX_MANAGED_UPLOAD_PATH_BYTES: usize = 4096;
     /// Default upload size limit (10 GiB) enforced during streaming uploads.
     pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
     /// Fixed chunk buffer size (64 KiB) for constant-memory streaming reads and writes.

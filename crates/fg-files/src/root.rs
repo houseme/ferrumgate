@@ -166,6 +166,72 @@ pub struct ConfinedRoot {
     canonical_root: PathBuf,
 }
 
+/// Private inode receiving a create-only upload. Dropping it before publish
+/// removes the staged name without touching the requested destination.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub struct StagedUpload {
+    file: std::fs::File,
+    staging_dir: Dir,
+    staging_name: Option<String>,
+    root_path: PathBuf,
+    target: PathBuf,
+    target_parent: Dir,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+impl StagedUpload {
+    pub fn write_all(&mut self, chunk: &[u8]) -> io::Result<()> {
+        std::io::Write::write_all(&mut self.file, chunk)
+    }
+
+    pub fn publish(mut self) -> Result<(), DirError> {
+        use rustix::fs::{RenameFlags, fstat, fsync, renameat_with};
+
+        self.file.sync_all()?;
+        let root = ConfinedRoot::open(&self.root_path)?;
+        if root.canonical_root() != self.root_path {
+            return Err(DirError::NotFound);
+        }
+        let current_parent = root.upload_parent(&self.target)?;
+        let original = fstat(&self.target_parent).map_err(io::Error::from)?;
+        let current = fstat(&current_parent).map_err(io::Error::from)?;
+        if (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino) {
+            return Err(DirError::NotFound);
+        }
+        renameat_with(
+            &self.staging_dir,
+            self.staging_name.as_deref().expect("unpublished upload"),
+            &current_parent,
+            self.target.file_name().ok_or(DirError::InvalidPath)?,
+            RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| {
+            if error == rustix::io::Errno::XDEV {
+                DirError::CrossMount
+            } else {
+                DirError::from(io::Error::from(error))
+            }
+        })?;
+        self.staging_name = None;
+        fsync(&current_parent).map_err(io::Error::from)?;
+        fsync(&self.staging_dir).map_err(io::Error::from)?;
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+impl Drop for StagedUpload {
+    fn drop(&mut self) {
+        if let Some(name) = &self.staging_name {
+            let _ = rustix::fs::unlinkat(
+                &self.staging_dir,
+                name.as_str(),
+                rustix::fs::AtFlags::empty(),
+            );
+        }
+    }
+}
+
 impl fmt::Debug for ConfinedRoot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConfinedRoot")
@@ -422,6 +488,72 @@ impl ConfinedRoot {
         )
         .map_err(io::Error::from)
         .map_err(DirError::from)
+    }
+
+    /// Prepares a new file in a protected staging directory on the same
+    /// filesystem. The destination receives an entry only after publish.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub fn stage_upload(&self, rel: &str, private_dir: &Path) -> Result<StagedUpload, DirError> {
+        use rustix::fs::{Mode, OFlags, fstat, open, openat};
+
+        if fsperm::inside(private_dir).is_none() {
+            return Err(DirError::Protected);
+        }
+        let target: PathBuf = parse_rel_segments(rel)?.iter().collect();
+        let leaf = target.file_name().ok_or(DirError::InvalidPath)?;
+        let target_parent = self.upload_parent(&target)?;
+        match target_parent.symlink_metadata(leaf) {
+            Ok(_) => return Err(DirError::AlreadyExists),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+        let fd = open(private_dir, flags, Mode::empty()).map_err(io::Error::from)?;
+        let private_stat = fstat(&fd).map_err(io::Error::from)?;
+        if private_stat.st_mode & 0o077 != 0 {
+            return Err(DirError::Protected);
+        }
+        if private_stat.st_dev != fstat(&target_parent).map_err(io::Error::from)?.st_dev {
+            return Err(DirError::CrossMount);
+        }
+        let staging_dir = Dir::from_std_file(fd.into());
+        let mut random = [0; 16];
+        getrandom::fill(&mut random)
+            .map_err(|_| io::Error::other("could not generate upload staging name"))?;
+        let staging_name = format!(".storage-upload-{:032x}.tmp", u128::from_be_bytes(random));
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        let file = openat(
+            &staging_dir,
+            staging_name.as_str(),
+            flags,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?;
+        Ok(StagedUpload {
+            file: file.into(),
+            staging_dir,
+            staging_name: Some(staging_name),
+            root_path: self.canonical_root.clone(),
+            target,
+            target_parent,
+        })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    fn upload_parent(&self, target: &Path) -> Result<Dir, DirError> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        if fsperm::protected(&self.canonical_root.join(target)).is_some() {
+            return Err(DirError::Protected);
+        }
+        let parent = self.open_resolved_directory(target.parent().ok_or(DirError::InvalidPath)?)?;
+        // A fresh readable handle is needed to sync the directory because
+        // the capability root may have been opened with O_PATH.
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+        let fd = openat(&parent, ".", flags, Mode::empty()).map_err(io::Error::from)?;
+        Ok(Dir::from_std_file(fd.into()))
     }
 
     /// Lists entries of a directory at `rel`, omitting any protected
@@ -1202,6 +1334,31 @@ mod tests {
         );
         assert_eq!(std::fs::read(protected.join("settings.json"))?, b"fixture");
         assert!(!tmp.path().join("moved").exists());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn staged_upload_does_not_publish_into_a_replaced_parent() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let config = tmp.path().join("private");
+        let parent = tmp.path().join("parent");
+        fg_core::fsperm::mkdir_all(&config, 0o700)?;
+        fsperm::protect(&config);
+        std::fs::create_dir(&parent)?;
+        let root = ConfinedRoot::open(tmp.path())?;
+        let mut upload = root.stage_upload("parent/target", &config)?;
+        upload.write_all(b"complete upload")?;
+        assert!(!parent.join("target").exists());
+        assert_eq!(std::fs::read_dir(&config)?.count(), 1);
+
+        let relocated = tmp.path().join("relocated");
+        std::fs::rename(&parent, &relocated)?;
+        std::fs::create_dir(&parent)?;
+        assert_eq!(upload.publish(), Err(DirError::NotFound));
+        assert!(!parent.join("target").exists());
+        assert!(!relocated.join("target").exists());
+        assert_eq!(std::fs::read_dir(&config)?.count(), 0);
         Ok(())
     }
 }

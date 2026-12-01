@@ -106,6 +106,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     store.save(
         "storage",
         &json!({
+            "maxUploadBytes":65536,
             "maxListEntries":4,
             "mounts":[
                 {"key":"local","name":"Local fixture","enable":true,"path":fixture.path(),"readOnly":true},
@@ -739,6 +740,9 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
             b"directory bytes"
         );
     }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    check_managed_uploads(admin, &reader, &writer, fixture.path(), &directory).await?;
 
     let store = ConfigStore::open(&directory)?;
     let before = store
@@ -1505,4 +1509,167 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(local.remark, "Backup clients");
     assert!(!local.read_only);
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn check_managed_uploads(
+    admin: SocketAddr,
+    reader: &str,
+    writer: &str,
+    root: &std::path::Path,
+    config: &std::path::Path,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const UPLOAD: &str = "/api/storage/files/writable/upload";
+    let upload_path = format!("{UPLOAD}?path=many/complete.bin");
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader), StatusCode::FORBIDDEN),
+    ] {
+        let (status, _, _) = request(
+            admin,
+            Method::POST,
+            &upload_path,
+            token,
+            None,
+            Some("bytes"),
+        )
+        .await?;
+        assert_eq!(status, expected);
+    }
+    for (path, expected) in [
+        (
+            "/api/storage/files/local/upload?path=write.bin",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/storage/files/disabled/upload?path=write.bin",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/storage/files/dav/upload?path=write.bin",
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            "/api/storage/files/writable/upload?path=/",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/storage/files/writable/upload?path=%2E%2E%2Fescape",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/storage/files/writable/upload?path=private-config/write.bin",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/storage/files/writable/upload?path=visible.txt",
+            StatusCode::CONFLICT,
+        ),
+        (
+            "/api/storage/files/writable/upload?path=alias",
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (status, _, _) =
+            request(admin, Method::POST, path, Some(writer), None, Some("bytes")).await?;
+        assert_eq!(status, expected, "{path}");
+    }
+    let (status, _, _) = request(
+        admin,
+        Method::POST,
+        &upload_path,
+        Some(writer),
+        None,
+        Some(&"x".repeat(65537)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(!root.join("many/complete.bin").exists());
+
+    let mut upload = start_chunked_upload(admin, &upload_path, writer).await?;
+    wait_for_upload_staging(config, 1).await?;
+    assert!(!root.join("many/complete.bin").exists());
+    upload.write_all(b"6\r\nsecond\r\n0\r\n\r\n").await?;
+    let mut response = Vec::new();
+    timeout(DEADLINE, upload.read_to_end(&mut response)).await??;
+    assert!(response.starts_with(b"HTTP/1.1 201 "), "{response:?}");
+    let target = root.join("many/complete.bin");
+    assert_eq!(std::fs::read(&target)?, b"firstsecond");
+    assert_eq!(
+        std::fs::metadata(&target)?.permissions().mode() & 0o777,
+        0o600
+    );
+    wait_for_upload_staging(config, 0).await?;
+
+    let aborted =
+        start_chunked_upload(admin, &format!("{UPLOAD}?path=aborted.bin"), writer).await?;
+    wait_for_upload_staging(config, 1).await?;
+    drop(aborted);
+    wait_for_upload_staging(config, 0).await?;
+    assert!(!root.join("aborted.bin").exists());
+
+    let path = format!("{UPLOAD}?path=oversized.bin");
+    let mut oversized = start_chunked_upload(admin, &path, writer).await?;
+    wait_for_upload_staging(config, 1).await?;
+    oversized.write_all(b"10000\r\n").await?;
+    oversized.write_all(&vec![b'x'; 65536]).await?;
+    let _ = oversized.write_all(b"\r\n0\r\n\r\n").await;
+    let mut response = Vec::new();
+    timeout(DEADLINE, oversized.read_to_end(&mut response)).await??;
+    assert!(response.starts_with(b"HTTP/1.1 413 "), "{response:?}");
+    wait_for_upload_staging(config, 0).await?;
+    assert!(!root.join("oversized.bin").exists());
+
+    let path = format!("{UPLOAD}?path=occupied.bin");
+    let mut pending = start_chunked_upload(admin, &path, writer).await?;
+    wait_for_upload_staging(config, 1).await?;
+    std::fs::write(root.join("occupied.bin"), "original")?;
+    pending.write_all(b"0\r\n\r\n").await?;
+    let mut response = Vec::new();
+    timeout(DEADLINE, pending.read_to_end(&mut response)).await??;
+    assert!(response.starts_with(b"HTTP/1.1 409 "), "{response:?}");
+    wait_for_upload_staging(config, 0).await?;
+    assert_eq!(std::fs::read(root.join("occupied.bin"))?, b"original");
+    assert!(root.join("alias").is_symlink());
+    assert!(!config.join("write.bin").exists());
+    assert_eq!(std::fs::read(root.join("visible.txt"))?, b"0123456789");
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn start_chunked_upload(admin: SocketAddr, path: &str, writer: &str) -> Result<TcpStream> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut stream = TcpStream::connect(admin).await?;
+    stream.write_all(format!(
+        "POST {path} HTTP/1.1\r\nHost: {admin}\r\nAuthorization: Bearer {writer}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n"
+    ).as_bytes()).await?;
+    Ok(stream)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn wait_for_upload_staging(config: &std::path::Path, expected: usize) -> Result<()> {
+    timeout(DEADLINE, async {
+        loop {
+            let mut count = 0;
+            for entry in std::fs::read_dir(config)? {
+                if entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".storage-upload-")
+                {
+                    count += 1;
+                }
+            }
+            if count == expected {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .context("private upload staging count")?
 }

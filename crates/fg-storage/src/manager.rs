@@ -610,6 +610,21 @@ impl StorageManager {
             .map_err(|error| crate::fs::local::map_dir_error(error, "rename path"))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(crate) fn stage_local_upload(
+        &self,
+        key: &str,
+        path: &str,
+    ) -> Result<fg_files::root::StagedUpload, FsError> {
+        let store = self
+            .store
+            .as_deref()
+            .ok_or_else(|| FsError::Backend("private upload staging unavailable".into()))?;
+        self.open_writable_local_root(key)?
+            .stage_upload(path, store.dir())
+            .map_err(local_upload_error)
+    }
+
     #[cfg(unix)]
     fn open_writable_local_root(&self, key: &str) -> Result<fg_files::ConfinedRoot, FsError> {
         use crate::fs::local::map_dir_error;
@@ -790,6 +805,17 @@ impl StorageManager {
         let fs = self.open_mount_for_backup(mount_key)?;
         let target = backup_target_path(dir, filename)?;
         fs.remove(&target, false).await
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+pub(crate) fn local_upload_error(error: fg_files::DirError) -> FsError {
+    match error {
+        fg_files::DirError::CrossMount => FsError::Unsupported(
+            "local upload requires the destination and configuration directory to share a filesystem"
+                .into(),
+        ),
+        other => crate::fs::local::map_dir_error(other, "upload path"),
     }
 }
 
