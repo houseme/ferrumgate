@@ -10,6 +10,7 @@ use crate::{
 };
 
 const DEVICES_PATH: &str = "api/wol/devices";
+const SETTINGS_PATH: &str = "api/wol/settings";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -36,6 +37,14 @@ struct Readiness {
     wake_available: bool,
     outbound_restricted: bool,
     ready: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WolSettings {
+    enable: bool,
+    manual_wake_only: bool,
+    outbound_restricted: bool,
 }
 
 enum Inventory {
@@ -71,6 +80,13 @@ fn read_notice(error: &Error, not_found: &'static str) -> &'static str {
         Error::Http(403) => "当前会话无权读取网络唤醒设备。",
         Error::Http(404) => not_found,
         _ => error.notice(),
+    }
+}
+
+fn settings_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(403) => "网络唤醒模块未配置、已停用，或当前会话无读取权限。",
+        _ => read_notice(error, "此实例未提供网络唤醒全局状态接口。"),
     }
 }
 
@@ -110,6 +126,7 @@ pub fn WolView() -> impl IntoView {
                         "刷新设备"
                     })}</button>
             </div>
+            <WolSettingsView/>
             <section class="module-panel configuration-panel" aria-label="唤醒设备"
                 hidden=move || inventory.with(|state| matches!(state, Inventory::Closed))>
                 {move || inventory.with(|state| matches!(state,
@@ -137,6 +154,54 @@ pub fn WolView() -> impl IntoView {
             </section>
             {move || selected.with(|selection| selection.as_ref().map(readiness_view))}
         </section>
+    }
+}
+
+#[component]
+fn WolSettingsView() -> impl IntoView {
+    let settings =
+        Action::new_local(|_: &()| async { api::get::<WolSettings>(SETTINGS_PATH).await });
+    view! {
+        <section class="module-panel configuration-panel" aria-labelledby="wol-settings-heading"
+            aria-busy=move || if settings.pending().get() { "true" } else { "false" }>
+            <div class="overview-heading">
+                <h2 id="wol-settings-heading">"网络唤醒全局状态"</h2>
+                <button type="button" class="quiet" disabled=move || settings.pending().get()
+                    on:click=move |_| {
+                        if !settings.pending().get_untracked() {
+                            settings.dispatch(());
+                        }
+                    }>"读取全局状态"</button>
+            </div>
+            <div aria-live="polite">
+                {move || {
+                    if settings.pending().get() {
+                        return Some(status("正在读取网络唤醒全局状态…").into_any());
+                    }
+                    settings.value().with(|value| value.as_ref().map(|result| match result {
+                        Ok(settings) => settings_details(settings).into_any(),
+                        Err(error) => status(settings_notice(error)).into_any(),
+                    }))
+                }}
+            </div>
+        </section>
+    }
+}
+
+fn settings_details(settings: &WolSettings) -> impl IntoView + use<> {
+    let module = enabled_label(settings.enable);
+    let wake_mode = if settings.manual_wake_only {
+        "仅手动唤醒"
+    } else {
+        "不限于手动唤醒"
+    };
+    let outbound = outbound_label(settings.outbound_restricted);
+    view! {
+        <dl class="perf-card-body perf-readings">
+            <div><dt>"模块状态"</dt><dd>{module}</dd></div>
+            <div><dt>"唤醒方式"</dt><dd>{wake_mode}</dd></div>
+            <div><dt>"出站策略"</dt><dd>{outbound}</dd></div>
+        </dl>
     }
 }
 
@@ -218,6 +283,14 @@ fn enabled_label(enabled: bool) -> &'static str {
     if enabled { "已启用" } else { "已停用" }
 }
 
+fn outbound_label(restricted: bool) -> &'static str {
+    if restricted {
+        "限制出站"
+    } else {
+        "允许出站"
+    }
+}
+
 fn status(message: &'static str) -> impl IntoView {
     view! { <p class="configuration-message" role="status">{message}</p> }
 }
@@ -235,11 +308,7 @@ fn readiness_view(selection: &Selection) -> impl IntoView + use<> {
             } else {
                 "不可用"
             };
-            let policy = if state.outbound_restricted {
-                "限制出站"
-            } else {
-                "允许出站"
-            };
+            let policy = outbound_label(state.outbound_restricted);
             let ready = if state.ready {
                 "已就绪"
             } else {
@@ -267,6 +336,25 @@ fn readiness_view(selection: &Selection) -> impl IntoView + use<> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_wol_settings_project_the_service_flags() {
+        let settings: WolSettings = serde_json::from_str(
+            r#"{"enable":true,"manualWakeOnly":true,"outboundRestricted":true,
+                "devices":[{"name":"private fixture","agentToken":"discarded"}]}"#,
+        )
+        .unwrap();
+        assert!(settings.enable && settings.manual_wake_only);
+        assert_eq!(outbound_label(settings.outbound_restricted), "限制出站");
+
+        let settings: WolSettings = serde_json::from_str(
+            r#"{"enable":false,"manualWakeOnly":false,"outboundRestricted":false}"#,
+        )
+        .unwrap();
+        assert!(!settings.enable && !settings.manual_wake_only);
+        assert_eq!(outbound_label(settings.outbound_restricted), "允许出站");
+        assert!(serde_json::from_str::<WolSettings>(r#"{"enable":true}"#).is_err());
+    }
 
     #[test]
     fn readiness_requests_use_the_managed_device_key_grammar() {
