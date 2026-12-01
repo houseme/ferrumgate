@@ -13,7 +13,7 @@ use std::{
 use hmac::{KeyInit, Mac, SimpleHmac};
 use serde::Serialize;
 
-use crate::settings::management_bind_address;
+use crate::settings::{DEFAULT_LISTEN, management_bind_address};
 
 /// A tracer never follows more hops than this; a registration loop must
 /// degrade into a truncated path instead of hanging.
@@ -370,36 +370,49 @@ pub fn risks(
     // Admin listener change.
     let mut unavailable = None;
     if change.path == "/api/system/settings"
-        && let Some(listen) = change
-            .body
-            .get("listen")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|text| management_bind_address(text.trim()).ok())
-        && listen != saved.admin_listen
+        && let Some(value) = change.body.get("listen")
     {
-        let target = listen.to_string();
-        found.push(PathRisk {
-            kind: RiskKind::AdminListen,
+        let finding = |kind, addr, error| PathRisk {
+            kind,
             hop: 0,
             module: "settings".to_owned(),
             fields: vec!["listen".to_owned()],
-            addr: target.clone(),
-            error: String::new(),
-        });
-        let error = if listen.ip().is_loopback() {
-            bind(listen).err()
-        } else {
-            Some("management listener must bind to loopback".to_owned())
+            addr,
+            error,
         };
-        if let Some(error) = error {
-            unavailable = Some(PathRisk {
-                kind: RiskKind::ListenUnavailable,
-                hop: 0,
-                module: "settings".to_owned(),
-                fields: vec!["listen".to_owned()],
-                addr: target,
-                error,
-            });
+        let candidate = value.as_str().and_then(|text| {
+            let text = text.trim();
+            let text = if text.is_empty() {
+                DEFAULT_LISTEN
+            } else {
+                text
+            };
+            management_bind_address(text).ok()
+        });
+        match candidate {
+            Some(listen) if listen != saved.admin_listen => {
+                let target = listen.to_string();
+                found.push(finding(
+                    RiskKind::AdminListen,
+                    target.clone(),
+                    String::new(),
+                ));
+                let error = if listen.ip().is_loopback() {
+                    bind(listen).err()
+                } else {
+                    Some("management listener must bind to loopback".to_owned())
+                };
+                unavailable =
+                    error.map(|error| finding(RiskKind::ListenUnavailable, target, error));
+            }
+            None => {
+                unavailable = Some(finding(
+                    RiskKind::ListenUnavailable,
+                    String::new(),
+                    "expected :port or an IP socket address".to_owned(),
+                ));
+            }
+            Some(_) => {}
         }
     }
     // LAN-only from outside.
@@ -697,6 +710,62 @@ mod tests {
         assert_eq!(found[0].kind, RiskKind::AdminListen);
         assert_eq!(found[1].kind, RiskKind::ListenUnavailable);
         assert_eq!(found[1].error, "management listener must bind to loopback");
+    }
+
+    #[test]
+    fn admin_listen_preflight_resolves_blank_to_the_same_default_as_save() {
+        let path = AccessPath::default();
+        let mut current = saved();
+        let reset = change(
+            "PUT",
+            "/api/system/settings",
+            serde_json::json!({"listen": " \t "}),
+        );
+        assert!(
+            risks(&path, &reset, &current, true, false, &|_| {
+                panic!("the current default listener must not be bound again");
+            })
+            .is_empty()
+        );
+
+        current.admin_listen.set_port(16690);
+        let mut normalized = crate::settings::Settings::default();
+        normalized.normalize();
+        let default = management_bind_address(&normalized.listen).unwrap();
+        let found = risks(&path, &reset, &current, true, false, &|address| {
+            assert_eq!(address, default);
+            Ok(())
+        });
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, RiskKind::AdminListen);
+        assert_eq!(found[0].addr, default.to_string());
+    }
+
+    #[test]
+    fn admin_listen_preflight_distinguishes_invalid_and_omitted_candidates() {
+        let path = AccessPath::default();
+        let current = saved();
+        let no_probe = |_| panic!("there is no address to bind");
+        let omitted = change("PUT", "/api/system/settings", serde_json::json!({}));
+        assert!(risks(&path, &omitted, &current, true, false, &no_probe).is_empty());
+
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(16680),
+            serde_json::json!("fixture-local-path"),
+            serde_json::json!(":65536"),
+        ] {
+            let invalid = change(
+                "PUT",
+                "/api/system/settings",
+                serde_json::json!({"listen": value}),
+            );
+            let found = risks(&path, &invalid, &current, true, false, &no_probe);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].kind, RiskKind::ListenUnavailable);
+            assert!(found[0].addr.is_empty());
+            assert_eq!(found[0].error, "expected :port or an IP socket address");
+        }
     }
 
     #[test]

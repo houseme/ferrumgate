@@ -1122,6 +1122,7 @@ async fn access_path_preflight_uses_trusted_request_provenance() -> Result<()> {
 async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Result<()> {
     use std::time::{Duration, SystemTime};
 
+    const CHECK: &str = "/api/system/access-path/check";
     const DISCARD: &str = "/api/system/changeset/discard";
     let dir = tempfile::tempdir()?;
     let store = fg_config::ConfigStore::open(dir.path())?;
@@ -1138,7 +1139,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         probe_head: unreachable_head(),
         onboarding_store: store.clone(),
         hold: hold.clone(),
-        admin_listen: "127.0.0.1:16680".parse().unwrap(),
+        admin_listen: "127.0.0.2:16680".parse().unwrap(),
         external_admin_origin: false,
         hops: std::sync::Arc::new(fg_core::access_path::HopRegistry::default()),
         signing_key: std::sync::Arc::new(vec![0u8; 32]),
@@ -1155,7 +1156,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         "!denied"
     );
     assert_eq!(
-        admin.document()["paths"]["/api/system/access-path/check"]["post"]["x-required-scope"],
+        admin.document()["paths"][CHECK]["post"]["x-required-scope"],
         "!denied"
     );
 
@@ -1166,24 +1167,34 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         "path": "/api/system/settings",
         "body": {"listen": format!(" :{} ", address.port())},
     });
-    let (status, body) = post_json(
-        &admin,
-        "/api/system/access-path/check",
-        &serde_json::to_string(&probe)?,
-    )
-    .await?;
+    let (status, body) = post_json(&admin, CHECK, &serde_json::to_string(&probe)?).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body[0]["kind"], "adminListen");
     assert_eq!(body[0]["addr"], address.to_string());
     assert_eq!(body[1]["kind"], "listenUnavailable");
     assert_eq!(body[1]["addr"], address.to_string());
+
+    probe["body"]["listen"] = serde_json::json!(" \t ");
+    let (status, body) = post_json(&admin, CHECK, &serde_json::to_string(&probe)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    let default = fg_core::settings::management_bind_address(fg_core::settings::DEFAULT_LISTEN)?;
+    // Availability may depend on the host; both results must name the default.
+    assert_eq!(body[0]["kind"], "adminListen");
+    assert_eq!(body[0]["addr"], default.to_string());
+
+    probe["body"]["listen"] = serde_json::json!("fixture-private-candidate");
+    let (status, body) = post_json(&admin, CHECK, &serde_json::to_string(&probe)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        serde_json::json!([{
+            "kind": "listenUnavailable", "hop": 0, "module": "settings",
+            "fields": ["listen"], "addr": "", "error": "expected :port or an IP socket address",
+        }])
+    );
+
     probe["method"] = serde_json::json!("GET");
-    let (status, body) = post_json(
-        &admin,
-        "/api/system/access-path/check",
-        &serde_json::to_string(&probe)?,
-    )
-    .await?;
+    let (status, body) = post_json(&admin, CHECK, &serde_json::to_string(&probe)?).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         body["error"],
