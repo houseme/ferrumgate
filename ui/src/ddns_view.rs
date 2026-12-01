@@ -10,6 +10,8 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod provider_catalog;
+
 const TASKS_PATH: &str = "api/ddns/tasks";
 const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
 const SAVED_RECORD_LIMIT: usize = 1_000;
@@ -367,6 +369,7 @@ pub fn DdnsView() -> impl IntoView {
                 >"刷新任务"</button>
             </div>
             <GlobalSettingsView/>
+            <provider_catalog::ProviderCatalog/>
             <section class="module-panel configuration-panel">
                 <h2>"当前 DDNS 任务"</h2>
                 <div class="configuration-toolbar">
