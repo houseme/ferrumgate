@@ -51,6 +51,34 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
         build.status().context("run Trunk build")?.success(),
         "Trunk build failed"
     );
+    // Keep target-feature metadata available to bindgen. Re-emit the bound
+    // module without its large name section and verify the loader still matches.
+    let stripped = staging.path().join("stripped");
+    let status = Command::new("wasm-bindgen")
+        .args([
+            "--target",
+            "web",
+            "--out-name",
+            "fg-ui",
+            "--no-typescript",
+            "--remove-name-section",
+            "--out-dir",
+        ])
+        .arg(&stripped)
+        .arg(cargo_target.join("wasm32-unknown-unknown/release/fg-ui.wasm"))
+        .status()
+        .context("remove management Wasm name section")?;
+    ensure!(status.success(), "wasm-bindgen name removal failed");
+    ensure!(
+        fs::read(stripped.join("fg-ui.js"))? == fs::read(dist.join("assets/fg-ui.js"))?,
+        "wasm-bindgen generated a different management UI loader"
+    );
+    fs::rename(
+        stripped.join("fg-ui_bg.wasm"),
+        dist.join("assets/fg-ui_bg.wasm"),
+    )
+    .context("install management Wasm without name section")?;
+
     // Trunk's build lock is not a web asset.
     match fs::remove_file(dist.join(".trunk-lock")) {
         Ok(()) => {}

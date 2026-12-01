@@ -227,6 +227,10 @@ impl AuditLog {
     /// Returns matching entries newest-first across the rotation chain.
     /// Call from a blocking context.
     pub fn search(&self, query: &Query) -> Result<Page> {
+        self.search_at(query, 0)
+    }
+
+    fn search_at(&self, query: &Query, offset: usize) -> Result<Page> {
         let text = query
             .text
             .as_ref()
@@ -252,10 +256,10 @@ impl AuditLog {
                     continue;
                 };
                 if matches(&entry, query, text.as_deref()) {
-                    total += 1;
-                    if entries.len() < query.limit {
+                    if total >= offset && entries.len() < query.limit {
                         entries.push(entry);
                     }
+                    total += 1;
                 }
             }
         }
@@ -285,12 +289,13 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
             .response::<AuditPage>(),
         move |query: Result<RawQuery<AuditQuery>, QueryRejection>| async move {
             let RawQuery(request) = query.map_err(|_| INVALID)?;
+            let offset = request.offset;
             let query = request.into_query()?;
             let permit = budget.clone().try_acquire_owned().map_err(|_| BUSY)?;
             let audit = audit.clone();
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                audit.search(&query)
+                audit.search_at(&query, offset)
             })
             .await
             .map_err(|_| FAILED)?
@@ -314,6 +319,8 @@ struct AuditQuery {
     from: String,
     to: String,
     limit: usize,
+    /// Number of matching newest-first entries to skip, defaulting to zero.
+    offset: usize,
 }
 
 impl AuditQuery {

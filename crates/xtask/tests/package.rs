@@ -594,6 +594,7 @@ fn fpk_manifest_matches_version_and_platform() {
         "v0.5.4",
         FpkPlatform::Arm,
         &stage,
+        None,
     )
     .expect("stage fpk");
     assert_eq!(
@@ -601,11 +602,145 @@ fn fpk_manifest_matches_version_and_platform() {
         arm
     );
     assert!(stage.join("app/server/fgate").is_file());
+    assert!(!stage.join("app/server/admin-ui").exists());
 
-    let args = fnpack_args(&stage, &temp.path().join("out.fpk"));
+    let args = fnpack_args(&stage);
     assert_eq!(args[0], "build");
-    assert_eq!(args[1], "--directory");
-    assert_eq!(args[3], "--output");
+    assert_eq!(args[1], stage.as_os_str());
+}
+
+#[cfg(unix)]
+#[test]
+fn fpk_cli_stages_optional_ui_without_changing_the_package_layout() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new()?;
+    let binary = temp.path().join("fgate");
+    let bundle = temp.path().join("published ui");
+    let out = temp.path().join("dist");
+    std::fs::write(&binary, b"fixture executable")?;
+    write_admin_ui_fixture(&bundle);
+    let gzip = Command::new("gzip")
+        .args(["-n", "-c"])
+        .arg(bundle.join("style.css"))
+        .output()?;
+    assert!(gzip.status.success());
+    std::fs::write(bundle.join("style.css.gz"), gzip.stdout)?;
+
+    let run = |version, admin_ui_dir: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        command
+            .current_dir(repo_root())
+            .args(["package", "fpk", "--stage-only", "--binary"])
+            .arg(&binary)
+            .args(["--version", version, "--target", "fnos-arm", "--out"])
+            .arg(&out);
+        if let Some(source) = admin_ui_dir {
+            command.arg("--admin-ui-dir").arg(source);
+        }
+        command.output()
+    };
+    let project = out.join("stage-fnos-arm");
+    let staged_ui = project.join("app/server/admin-ui");
+    let staged = run("v0.5.4", Some(&bundle))?;
+    assert!(
+        staged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&staged.stderr)
+    );
+    let manifest = std::fs::read_to_string(project.join("manifest"))?;
+    assert_eq!(manifest, render_manifest("v0.5.4", FpkPlatform::Arm)?);
+    assert_eq!(
+        std::fs::read(project.join("app/server/fgate"))?,
+        b"fixture executable"
+    );
+    for member in ADMIN_UI_FILES.into_iter().chain(["style.css.gz"]) {
+        let asset = staged_ui.join(member);
+        assert_eq!(std::fs::read(&asset)?, std::fs::read(bundle.join(member))?);
+        assert_eq!(asset.metadata()?.permissions().mode() & 0o777, 0o644);
+    }
+
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(bundle.join("index.html"))?
+        .set_len((16 << 20) + 1)?;
+    let invalid = run("v0.5.5", Some(&bundle))?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("exceeds 16 MiB"));
+    assert_eq!(std::fs::read_to_string(project.join("manifest"))?, manifest);
+    assert_eq!(std::fs::read(staged_ui.join("index.html"))?, b"index.html");
+    assert_eq!(std::fs::read_dir(&out)?.count(), 1);
+
+    let without_ui = run("v0.5.5", None)?;
+    assert!(
+        without_ui.status.success(),
+        "{}",
+        String::from_utf8_lossy(&without_ui.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("manifest"))?,
+        render_manifest("v0.5.5", FpkPlatform::Arm)?
+    );
+    assert!(!staged_ui.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn fpk_cli_publishes_only_a_regular_fnpack_output() -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new()?;
+    let binary = temp.path().join("fgate");
+    let bundle = temp.path().join("published-ui");
+    let tool = temp.path().join("fnpack fixture");
+    let out = temp.path().join("dist");
+    std::fs::write(&binary, b"fixture executable")?;
+    write_admin_ui_fixture(&bundle);
+    std::fs::write(
+        &tool,
+        "#!/bin/sh\nset -eu\n[ \"$#\" -eq 2 ]\n[ \"$1\" = build ]\n[ \"$2\" = ferrumgate ]\n\
+         [ -x \"$2/app/server/fgate\" ]\ncat \"$2/app/server/admin-ui/index.html\" > ferrumgate.fpk\n",
+    )?;
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))?;
+
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .current_dir(repo_root())
+            .args(["package", "fpk", "--binary"])
+            .arg(&binary)
+            .args(["--version", "v0.5.4", "--target", "fnos-x86", "--out"])
+            .arg(&out)
+            .arg("--fnpack")
+            .arg(&tool)
+            .arg("--admin-ui-dir")
+            .arg(&bundle)
+            .output()
+    };
+    let valid = run()?;
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let archive = out.join("fgate_v0.5.4_fnos-x86.fpk");
+    assert_eq!(std::fs::read(&archive)?, b"index.html");
+
+    for (fixture_body, expected) in [
+        ("exit 0", "fnpack did not create ferrumgate.fpk"),
+        (
+            "ln -s \"$2/manifest\" ferrumgate.fpk",
+            "fnpack output must be a non-empty regular file",
+        ),
+    ] {
+        std::fs::write(&tool, format!("#!/bin/sh\nset -eu\n{fixture_body}\n"))?;
+        let invalid = run()?;
+        assert!(!invalid.status.success());
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains(expected));
+        assert_eq!(std::fs::read(&archive)?, b"index.html");
+        assert_eq!(std::fs::read_dir(&out)?.count(), 1);
+    }
+    Ok(())
 }
 
 #[test]
@@ -1132,8 +1267,8 @@ fn release_docker_image_uses_the_verified_management_ui_artifact() {
     let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
     let (_, image) = workflow.split_once("\n  image:\n").unwrap();
     let (prepare, build) = image
-        .split_once("        uses: docker/build-push-action@")
-        .unwrap();
+        .split_once("\n        uses: docker/build-push-action@")
+        .expect("image job has a Docker build action");
     assert!(prepare.contains("needs: admin-ui\n"));
     assert!(prepare.contains("artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}\n"));
     assert!(prepare.contains("path: ${{ runner.temp }}/release-admin-ui\n"));
@@ -1184,6 +1319,58 @@ fn release_openwrt_packages_reuse_built_linux_binaries_and_the_verified_ui() {
     assert!(upload.contains("${{ runner.temp }}/openwrt-packages/*.ipk\n"));
     assert!(upload.contains("${{ runner.temp }}/openwrt-packages/*.apk\n"));
     assert!(upload.contains("if-no-files-found: error\n"));
+}
+
+#[test]
+fn release_workflow_validation_is_manual_and_skips_registry_publication() {
+    let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/release.yml"))
+        .expect(".github/workflows/release.yml exists");
+    let (_, dispatch) = workflow
+        .split_once("\n  workflow_dispatch:\n")
+        .expect("release accepts manual dispatch");
+    let (_, input) = dispatch
+        .split_once("\n      validate_only:\n")
+        .expect("manual release accepts validate_only");
+    let properties: Vec<_> = input
+        .lines()
+        .take_while(|line| line.starts_with("        "))
+        .map(str::trim)
+        .collect();
+    assert!(properties.contains(&"type: boolean"));
+    assert!(properties.contains(&"default: false"));
+
+    let (_, image) = workflow.split_once("\n  image:\n").unwrap();
+    assert!(image.contains(
+        "RELEASE_VALIDATE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.validate_only }}\n"
+    ));
+    for (registry, condition) in [
+        (
+            "registry: ghcr.io",
+            "if: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}",
+        ),
+        (
+            "username: ${{ secrets.DOCKERHUB_USERNAME }}",
+            "if: ${{ env.RELEASE_VALIDATE_ONLY != 'true' && env.DOCKERHUB_ENABLED == 'true' }}",
+        ),
+    ] {
+        let login = image
+            .split("\n      - ")
+            .find(|step| {
+                step.contains("\n        uses: docker/login-action@") && step.contains(registry)
+            })
+            .unwrap_or_else(|| panic!("missing registry login step for {registry}"));
+        assert!(
+            login.lines().any(|line| line.trim() == condition),
+            "missing validation guard for {registry}"
+        );
+    }
+    let (_, build) = image
+        .split_once("\n        uses: docker/build-push-action@")
+        .expect("image job has a Docker build action");
+    assert!(build.contains("push: ${{ env.RELEASE_VALIDATE_ONLY != 'true' }}\n"));
+    assert!(build.contains(
+        "outputs: ${{ env.RELEASE_VALIDATE_ONLY == 'true' && 'type=cacheonly' || '' }}\n"
+    ));
 }
 
 #[test]

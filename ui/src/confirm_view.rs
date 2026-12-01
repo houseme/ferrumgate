@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::{net::IpAddr, time::Duration};
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -9,6 +9,8 @@ use web_sys::{MessageEvent, Url, WebSocket, Window};
 use crate::api::{self, Error};
 
 const CONFIRM_TIMEOUT_MS: i32 = 10_000;
+const MAX_OFFER_SECONDS: u64 = 600;
+const OFFER_EXPIRED: &str = "待确认候选的时限已到，请重新准备确认。";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +109,20 @@ impl Offer {
             && displayable_deadline(&self.confirmation.deadline)
             && visible_modules(&self.confirmation).next().is_some()
     }
+}
+
+fn monotonic_now() -> Option<f64> {
+    Some(web_sys::window()?.performance()?.now())
+}
+
+fn offer_expiry(requested_at: f64, seconds_left: u64) -> f64 {
+    requested_at + seconds_left.min(MAX_OFFER_SECONDS) as f64 * 1_000.0
+}
+
+fn offer_remaining(expires_at: f64, now: Option<f64>) -> Option<Duration> {
+    let remaining = expires_at - now?;
+    (remaining.is_finite() && remaining > 0.0)
+        .then(|| Duration::from_millis(remaining.ceil() as u64))
 }
 
 #[derive(Deserialize)]
@@ -267,25 +283,63 @@ fn ActiveConfirmation(
     let offer = Action::new_local(move |_: &()| {
         let origin = eligible_origin.get_value();
         async move {
-            let result = api::get::<Offer>("api/system/confirm/offer")
-                .await
-                .and_then(|offer| {
-                    if offer.confirmation.direct_confirmation_origin() == Some(origin.as_str())
-                        && offer.presents_candidate()
-                    {
-                        Ok(offer)
-                    } else {
-                        Err(Error::BadResponse)
-                    }
-                });
+            let result = async {
+                let requested_at = monotonic_now().ok_or(Error::BadResponse)?;
+                let offer = api::get::<Offer>("api/system/confirm/offer").await?;
+                if offer.confirmation.direct_confirmation_origin() == Some(origin.as_str())
+                    && offer.presents_candidate()
+                {
+                    // Start with the server's whole-second budget and include
+                    // request latency so the review never extends that budget.
+                    let expires_at = offer_expiry(requested_at, offer.confirmation.seconds_left);
+                    Ok((offer, expires_at))
+                } else {
+                    Err(Error::BadResponse)
+                }
+            }
+            .await;
             let _ = busy.try_set(false);
             result
         }
     });
     let offer_version = offer.version();
+    let expiry_timer = StoredValue::new(None::<TimeoutHandle>);
+    let expire = move |version| {
+        if offer_version.try_get_untracked() == Some(version)
+            && offer
+                .value()
+                .try_update(|value| value.take_if(|result| result.is_ok()).is_some())
+                == Some(true)
+        {
+            let _ = notice.try_set(Some(OFFER_EXPIRED));
+        }
+    };
+    Effect::new(move |_| {
+        if let Some(timer) = expiry_timer.try_update_value(Option::take).flatten() {
+            timer.clear();
+        }
+        let Some(expires_at) = offer.value().with(|value| match value.as_ref() {
+            Some(Ok((_, expires_at))) => Some(*expires_at),
+            _ => None,
+        }) else {
+            return;
+        };
+        let version = offer_version.get_untracked();
+        let clear = move || expire(version);
+        if let Some(remaining) = offer_remaining(expires_at, monotonic_now())
+            && let Ok(timer) = set_timeout_with_handle(clear, remaining)
+        {
+            expiry_timer.set_value(Some(timer));
+        } else {
+            queue_microtask(clear);
+        }
+    });
     let socket = StoredValue::new_local(None::<ConfirmationSocket>);
     let submitting = RwSignal::new(false);
     on_cleanup(move || {
+        if let Some(timer) = expiry_timer.try_update_value(Option::take).flatten() {
+            timer.clear();
+        }
         drop(socket.try_update_value(Option::take));
     });
 
@@ -328,8 +382,9 @@ fn ActiveConfirmation(
                 return view! { <p class="help" role="status">"正在读取待确认候选…"</p> }.into_any();
             }
             offer.value().with(|value| match value.as_ref() {
-                Some(Ok(candidate)) => {
+                Some(Ok((candidate, expires_at))) => {
                     let seen = offer_version.get_untracked();
+                    let expires_at = *expires_at;
                     view! {
                         <div id="confirmation-offer" class="configuration-panel">
                             <h3>"待确认候选"</h3>
@@ -348,7 +403,12 @@ fn ActiveConfirmation(
                                     {
                                         return;
                                     }
-                                    if let Some(Ok(selected)) = offer.value().try_update(Option::take).flatten() {
+                                    // A background tab can delay the timeout callback.
+                                    if offer_remaining(expires_at, monotonic_now()).is_none() {
+                                        expire(seen);
+                                        return;
+                                    }
+                                    if let Some(Ok((selected, _))) = offer.value().try_update(Option::take).flatten() {
                                         submit(selected);
                                     }
                                 }>"确认保留此配置"</button>
@@ -574,6 +634,26 @@ fn rollback_notice(result: &Result<Rollback, Error>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offer_review_budget_includes_request_latency_and_uses_a_bounded_deadline() {
+        let expires_at = offer_expiry(1_000.0, 3);
+        assert_eq!(
+            offer_remaining(expires_at, Some(1_750.0)),
+            Some(Duration::from_millis(2_250))
+        );
+        assert_eq!(
+            offer_remaining(expires_at, Some(3_999.5)),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(offer_remaining(expires_at, Some(4_000.0)), None);
+        assert_eq!(
+            offer_remaining(offer_expiry(1_000.0, 0), Some(1_000.0)),
+            None
+        );
+        assert_eq!(offer_expiry(1_000.0, u64::MAX), 601_000.0);
+        assert_eq!(offer_remaining(expires_at, None), None);
+    }
 
     #[test]
     fn offer_uses_only_bounded_candidate_details_and_exact_proof_format() {
