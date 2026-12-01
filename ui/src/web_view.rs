@@ -496,6 +496,8 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
         batch(|| {
             confirmation.set(None);
             busy.set(true);
+            selected.set(None);
+            appearance.set(Load::Pending);
             notice.set(Some(
                 match action {
                     PanelAction::Copy => "正在复制面板…",
@@ -507,18 +509,23 @@ fn PanelLibrary(administrator: bool) -> impl IntoView {
         spawn_local(async move {
             let message = match apply_panel_action(&path, action).await {
                 Ok(message) => {
-                    if action == PanelAction::Delete {
-                        let _ = selected.try_set(None);
-                    }
                     if panels.try_set(Load::Pending).is_none() {
                         let _ = panels.try_set(fetch_load(PANELS_PATH).await);
                     }
-                    message
+                    Some(message)
                 }
-                Err(error) => panel_action_error(action, error).into(),
+                Err(error) => {
+                    let reason = panel_action_error(action, &error);
+                    if panel_action_requires_refresh(&error) {
+                        let _ = panels.try_set(Load::Failed(reason));
+                        None
+                    } else {
+                        Some(reason.into())
+                    }
+                }
             };
             batch(|| {
-                let _ = notice.try_set(Some(message));
+                let _ = notice.try_set(message);
                 let _ = busy.try_set(false);
             });
         });
@@ -724,7 +731,8 @@ async fn apply_panel_action(path: &str, action: PanelAction) -> Result<String, E
         PanelAction::Copy => {
             let draft: PanelSummary =
                 api::post(&format!("{path}/copy"), &serde_json::json!({})).await?;
-            if draft.enable {
+            if draft.enable || panel_path(&draft.key, "").is_none_or(|copy_path| copy_path == path)
+            {
                 return Err(Error::BadResponse);
             }
             Ok(format!(
@@ -1217,12 +1225,25 @@ fn matching_panel_links<'a>(links: &'a [PanelLink], query: &str) -> Vec<(usize, 
         .collect()
 }
 
-fn panel_action_error(action: PanelAction, error: Error) -> &'static str {
+fn panel_action_requires_refresh(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Connection
+            | Error::BadResponse
+            | Error::Http(401 | 403 | 404 | 408 | 409 | 500..=599)
+    )
+}
+
+fn panel_action_error(action: PanelAction, error: &Error) -> &'static str {
     match (action, error) {
         (_, Error::Http(401)) => "会话已失效。请刷新页面后重新登录。",
+        (_, Error::Http(403)) => "当前会话无权操作面板。请重新读取清单。",
         (_, Error::Http(404)) => "面板已不存在。请刷新清单。",
         (PanelAction::Copy, Error::Http(409)) => "配置已变更或已达面板数量上限。请刷新清单。",
         (PanelAction::Delete, Error::Http(409)) => "面板仍被引用、已启用或配置已变更。请刷新清单。",
+        (_, Error::Connection | Error::BadResponse | Error::Http(408 | 500..=599)) => {
+            "无法确认面板操作结果。请先刷新清单。"
+        }
         (_, error) => error.notice(),
     }
 }
@@ -1752,6 +1773,28 @@ mod tests {
             assert_eq!(panel_path(invalid, ""), None);
         }
         assert_eq!(panel_path(&"x".repeat(65), ""), None);
+    }
+
+    #[test]
+    fn panel_action_requires_a_fresh_inventory_after_conflict_or_uncertain_result() {
+        for error in [
+            Error::Connection,
+            Error::BadResponse,
+            Error::Http(401),
+            Error::Http(403),
+            Error::Http(404),
+            Error::Http(408),
+            Error::Http(409),
+            Error::Http(500),
+            Error::Http(503),
+        ] {
+            assert!(panel_action_requires_refresh(&error));
+            let message = panel_action_error(PanelAction::Copy, &error);
+            assert!(message.contains("刷新") || message.contains("重新读取"));
+        }
+        for error in [Error::Http(400), Error::Http(429)] {
+            assert!(!panel_action_requires_refresh(&error));
+        }
     }
 
     #[test]
