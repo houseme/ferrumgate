@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+
 use leptos::prelude::*;
 use serde::{Deserialize, de::IgnoredAny};
 
@@ -51,6 +53,31 @@ struct Entry {
     event: String,
     outcome: Outcome,
     attempts: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum HistoryOrder {
+    Latest,
+    MostAttempts,
+    FewestAttempts,
+}
+
+impl HistoryOrder {
+    fn indices(self, records: &[Entry]) -> Vec<usize> {
+        let mut indices: Vec<_> = (0..records.len()).collect();
+        match self {
+            Self::Latest => {}
+            Self::MostAttempts => indices.sort_by_key(|&index| {
+                let attempts = records[index].attempts;
+                (attempts.is_none(), Reverse(attempts.unwrap_or(0)))
+            }),
+            Self::FewestAttempts => indices.sort_by_key(|&index| {
+                let attempts = records[index].attempts;
+                (attempts.is_none(), attempts.unwrap_or(0))
+            }),
+        }
+        indices
+    }
 }
 
 #[derive(Deserialize)]
@@ -162,6 +189,16 @@ pub fn NotifyView() -> impl IntoView {
     let outcome = RwSignal::new(None);
     let limit = RwSignal::new(MAX_HISTORY.to_string());
     let page = RwSignal::new(1);
+    let order = RwSignal::new(HistoryOrder::Latest);
+    let ordered = Memo::new(move |_| {
+        let order = order.get();
+        entries.value().with(|result| {
+            result
+                .as_ref()
+                .and_then(|result| result.as_ref().ok())
+                .map_or_else(Vec::new, |records| order.indices(records))
+        })
+    });
 
     catalog.dispatch(());
     entries.dispatch(Filter {
@@ -224,6 +261,24 @@ pub fn NotifyView() -> impl IntoView {
                         on:input=move |input| limit.set(event_target_value(&input))/>
                     <button class="quiet" type="submit" disabled=busy>"查询"</button>
                 </form>
+                <div class="list-toolbar">
+                    <label for="notify-history-order">"本地排序"</label>
+                    <select id="notify-history-order" disabled=busy on:change=move |event| {
+                        let next = match event_target_value(&event).as_str() {
+                            "most" => HistoryOrder::MostAttempts,
+                            "fewest" => HistoryOrder::FewestAttempts,
+                            _ => HistoryOrder::Latest,
+                        };
+                        batch(|| {
+                            order.set(next);
+                            page.set(1);
+                        });
+                    }>
+                        <option value="latest">"最新记录在前"</option>
+                        <option value="most">"尝试次数最多优先"</option>
+                        <option value="fewest">"尝试次数最少优先"</option>
+                    </select>
+                </div>
                 {move || catalog.value().with(|result| {
                     matches!(result, Some(Err(_))).then(|| view! {
                         <p class="list-empty" role="status">"事件目录暂不可用。"</p>
@@ -233,13 +288,13 @@ pub fn NotifyView() -> impl IntoView {
                     if busy() {
                         view! { <p class="list-empty" role="status">"正在读取通知历史…"</p> }.into_any()
                     } else {
-                        entries.value().with(|result| match result {
-                            Some(Ok(records)) => history_table(records, page).into_any(),
+                        ordered.with(|ordered| entries.value().with(|result| match result {
+                            Some(Ok(records)) => history_table(records, ordered, page, order).into_any(),
                             Some(Err(error)) => view! {
                                 <p class="list-empty" role="status">{notice(error)}</p>
                             }.into_any(),
                             None => ().into_any(),
-                        })
+                        }))
                     }
                 }}
             </section>
@@ -358,14 +413,19 @@ fn history_counts(records: &[Entry]) -> [usize; 4] {
     counts
 }
 
-fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + use<> {
+fn history_table(
+    records: &[Entry],
+    ordered: &[usize],
+    page: RwSignal<usize>,
+    order: RwSignal<HistoryOrder>,
+) -> impl IntoView + use<> {
     if records.is_empty() {
         return view! {
             <p class="list-empty" role="status">"暂无匹配的通知记录。"</p>
         }
         .into_any();
     }
-    let selected = list::paginate(records, page.get(), list::DEFAULT_PAGE_SIZE);
+    let selected = list::paginate(ordered, page.get(), list::DEFAULT_PAGE_SIZE);
     let current = selected.number;
     let pages = selected.count;
     let pagination = format!("第 {current} / {pages} 页，共 {} 条", records.len());
@@ -373,7 +433,8 @@ fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + us
     let rows = selected
         .rows
         .iter()
-        .map(|entry| {
+        .map(|&index| {
+            let entry = &records[index];
             let time = entry.at.clone();
             let datetime = time.clone();
             let event = if valid_event(&entry.event) && entry.event != "unknown" {
@@ -406,7 +467,12 @@ fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + us
                 <thead><tr>
                     <th scope="col">"时间"</th>
                     <th scope="col">"事件"</th>
-                    <th scope="col">"结果"</th><th scope="col">"尝试次数"</th>
+                    <th scope="col">"结果"</th>
+                    <th scope="col" aria-sort=move || match order.get() {
+                        HistoryOrder::Latest => None,
+                        HistoryOrder::MostAttempts => Some("descending"),
+                        HistoryOrder::FewestAttempts => Some("ascending"),
+                    }>"尝试次数"</th>
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
@@ -425,6 +491,25 @@ fn history_table(records: &[Entry], page: RwSignal<usize>) -> impl IntoView + us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_order_keeps_newest_ties_and_places_missing_counts_after_zero() {
+        let records = [Some(3), None, Some(0), Some(3), Some(1), None].map(|attempts| Entry {
+            at: "2026-12-01T12:00:01Z".into(),
+            event: "auth.failed".into(),
+            outcome: Outcome::Dropped,
+            attempts,
+        });
+        assert_eq!(HistoryOrder::Latest.indices(&records), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(
+            HistoryOrder::MostAttempts.indices(&records),
+            [0, 3, 4, 2, 1, 5]
+        );
+        assert_eq!(
+            HistoryOrder::FewestAttempts.indices(&records),
+            [2, 4, 0, 3, 1, 5]
+        );
+    }
 
     #[test]
     fn history_counts_outcomes_and_preserves_absent_and_zero_attempts() {
