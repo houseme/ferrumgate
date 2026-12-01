@@ -453,13 +453,21 @@ impl ConfigStore {
     /// The CLI and a running service may use different store instances, so
     /// this only publishes intent. Recovery rechecks the candidate bytes.
     pub fn schedule_guarded_rollback(&self, expected: &PendingGeneration) -> Result<bool> {
-        self.schedule_guarded_rollback_inner(expected, GuardedRollbackTrigger::Manual)
+        self.schedule_guarded_rollback_inner(
+            expected,
+            GuardedRollbackTrigger::Manual,
+            SystemTime::now,
+        )
     }
 
     /// Schedules rollback and asks a running Unix daemon to restart if it
     /// activated this exact independent guarded generation.
     pub fn schedule_guarded_restart(&self, expected: &PendingGeneration) -> Result<bool> {
-        self.schedule_guarded_rollback_inner(expected, GuardedRollbackTrigger::RestartRequested)
+        self.schedule_guarded_rollback_inner(
+            expected,
+            GuardedRollbackTrigger::RestartRequested,
+            SystemTime::now,
+        )
     }
 
     /// Latches recovery for the exact startup generation whose changed HTTP
@@ -519,6 +527,7 @@ impl ConfigStore {
         self.schedule_guarded_rollback_inner(
             &generation,
             GuardedRollbackTrigger::ListenerBindFailed,
+            SystemTime::now,
         )
     }
 
@@ -526,6 +535,7 @@ impl ConfigStore {
         &self,
         expected: &PendingGeneration,
         trigger: GuardedRollbackTrigger,
+        now: impl FnOnce() -> SystemTime,
     ) -> Result<bool> {
         let restart = trigger == GuardedRollbackTrigger::RestartRequested;
         let dir = self.dir();
@@ -552,13 +562,17 @@ impl ConfigStore {
         }
         if restart
             && (guarded_runtime_candidate(&stored).is_none()
-                || (stored.pending.rollback && !stored.manual_rollback)
-                || (stored.pending.expired(SystemTime::now()) && !stored.restart_requested))
+                || (stored.pending.rollback && !stored.manual_rollback))
         {
             return Ok(false);
         }
         let _settings = self.lock.lock().expect("config store lock poisoned");
         if !matches_settings(dir, Some(candidate.as_bytes()))? {
+            return Ok(false);
+        }
+        // The write-lock wait and exact file comparison can cross the
+        // deadline. A new online request must still be in its window now.
+        if restart && !stored.restart_requested && stored.pending.expired(now()) {
             return Ok(false);
         }
         if !stored.pending.rollback || (restart && !stored.restart_requested) {
@@ -1768,6 +1782,51 @@ mod tests {
             store.load_raw(SETTINGS)?.as_deref(),
             Some(original.as_slice())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_restart_checks_deadline_after_locking_the_current_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        let original = b"{\"disabledModules\":[]}\n";
+        let candidate = b"{\"disabledModules\":[\"webservice\"]}\n";
+        store.write_raw(SETTINGS, original)?;
+        store
+            .save_settings_wait_restart(Some(original), candidate, DEFAULT_TIMEOUT)?
+            .context("register guarded save")?;
+        let running = recover(store.dir(), SystemTime::now())?
+            .resume
+            .context("activate guarded settings")?;
+        let observed = store.pending_generation()?.context("active generation")?;
+        let trigger = GuardedRollbackTrigger::RestartRequested;
+        assert!(
+            !store.schedule_guarded_rollback_inner(&observed, trigger, || {
+                assert!(matches!(
+                    store.lock.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                running.deadline
+            })?
+        );
+        assert_eq!(fs::read(store.dir().join(STATE_FILE))?, observed.bytes);
+        assert_eq!(
+            store.load_raw(SETTINGS)?.as_deref(),
+            Some(candidate.as_slice())
+        );
+
+        assert!(
+            store.schedule_guarded_rollback_inner(&observed, trigger, || {
+                running.deadline - Duration::from_nanos(1)
+            })?
+        );
+        let scheduled = store.pending_generation()?.context("latched restart")?;
+        assert!(
+            store.schedule_guarded_rollback_inner(&scheduled, trigger, || {
+                running.deadline + Duration::from_secs(1)
+            })?
+        );
+        assert_eq!(fs::read(store.dir().join(STATE_FILE))?, scheduled.bytes);
         Ok(())
     }
 
