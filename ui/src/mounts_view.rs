@@ -13,6 +13,7 @@ const MOUNTS_PATH: &str = "api/storage/mounts";
 const SAVED_MOUNTS_PATH: &str = "api/storage/mounts/saved";
 const MAX_ROOT_ENTRIES: usize = 10_000;
 const MAX_ENTRY_PATH_BYTES: usize = 4096;
+const MAX_DIRECTORY_SEARCH_CHARS: usize = 128;
 
 #[derive(Deserialize)]
 struct MountList {
@@ -313,14 +314,95 @@ struct RootRead {
     outcome: Option<Result<RootResult, Error>>,
 }
 
+impl RootRead {
+    fn entries(&self) -> Option<&[MountRootListEntry]> {
+        match self.outcome.as_ref()? {
+            Ok(RootResult::Entries(entries)) => Some(entries),
+            _ => None,
+        }
+    }
+}
+
+impl EntryRead {
+    fn entries(&self) -> Option<&[MountRootListEntry]> {
+        match self.outcome.as_ref()? {
+            Ok(EntryResult::Entries(entries)) => Some(entries),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DirectoryPage {
+    query: RwSignal<String>,
+    page: RwSignal<usize>,
+    indices: Memo<Vec<usize>>,
+}
+
+impl DirectoryPage {
+    fn new(filter: impl Fn(&str) -> Vec<usize> + Send + Sync + 'static) -> Self {
+        let query = RwSignal::new(String::new());
+        Self {
+            query,
+            page: RwSignal::new(1_usize),
+            indices: Memo::new(move |_| query.with(|query| filter(query))),
+        }
+    }
+
+    fn reset(self) {
+        self.query.set(String::new());
+        self.page.set(1);
+    }
+
+    fn with_visible_rows<T>(self, read: impl FnOnce(&[usize]) -> T) -> T {
+        self.indices
+            .with(|indices| read(paginate(indices, self.page.get(), DEFAULT_PAGE_SIZE).rows))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RootPanel {
     read: RwSignal<Option<RootRead>>,
-    page: RwSignal<usize>,
+    directory: DirectoryPage,
     entry: RwSignal<Option<EntryRead>>,
     child: RwSignal<Option<EntryRead>>,
     child_entry: RwSignal<Option<EntryRead>>,
-    child_page: RwSignal<usize>,
+    child_directory: DirectoryPage,
+}
+
+impl RootPanel {
+    fn new() -> Self {
+        let read = RwSignal::new(None::<RootRead>);
+        let child = RwSignal::new(None::<EntryRead>);
+        Self {
+            read,
+            directory: DirectoryPage::new(move |query| {
+                read.with(|loaded| {
+                    matching_directory_indices(
+                        loaded
+                            .as_ref()
+                            .and_then(RootRead::entries)
+                            .unwrap_or_default(),
+                        query,
+                    )
+                })
+            }),
+            entry: RwSignal::new(None::<EntryRead>),
+            child,
+            child_entry: RwSignal::new(None::<EntryRead>),
+            child_directory: DirectoryPage::new(move |query| {
+                child.with(|loaded| {
+                    matching_directory_indices(
+                        loaded
+                            .as_ref()
+                            .and_then(EntryRead::entries)
+                            .unwrap_or_default(),
+                        query,
+                    )
+                })
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -437,14 +519,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
         Action::new_local(|_: &()| async { api::get::<SavedMountList>(SAVED_MOUNTS_PATH).await });
     let selected = RwSignal::new(None::<Selection>);
     let comparison = RwSignal::new(ComparisonLoad::Idle);
-    let root_panel = administrator.then(|| RootPanel {
-        read: RwSignal::new(None::<RootRead>),
-        page: RwSignal::new(1_usize),
-        entry: RwSignal::new(None::<EntryRead>),
-        child: RwSignal::new(None::<EntryRead>),
-        child_entry: RwSignal::new(None::<EntryRead>),
-        child_page: RwSignal::new(1_usize),
-    });
+    let root_panel = administrator.then(RootPanel::new);
     let pending = Memo::new(move |_| {
         mounts.pending().get()
             || saved_mounts.pending().get()
@@ -740,7 +815,7 @@ fn root_read_button(
                 if pending.get_untracked() {
                     return;
                 }
-                root.page.set(1);
+                root.directory.reset();
                 root.entry.set(None);
                 root.child.set(None);
                 root.child_entry.set(None);
@@ -816,39 +891,112 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
     }
 }
 
+fn matching_directory_indices(entries: &[MountRootListEntry], query: &str) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return (0..entries.len()).collect();
+    }
+    let ascii = query.is_ascii();
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            if !safe_entry_name(&entry.name) {
+                return None;
+            }
+            let matches = if ascii && entry.name.is_ascii() {
+                entry
+                    .name
+                    .as_bytes()
+                    .windows(query.len())
+                    .any(|window| window.eq_ignore_ascii_case(query.as_bytes()))
+            } else {
+                entry.name.to_lowercase().contains(&query)
+            };
+            matches.then_some(index)
+        })
+        .collect()
+}
+
 fn directory_list_view(entries: &[MountRootListEntry], source: DirectoryView<'_>) -> AnyView {
-    let (label, pagination_label, empty, page) = if source.parent.is_none() {
-        (
-            "根目录条目",
-            "根目录清单分页",
-            "根目录没有可显示的条目。",
-            source.root.page,
-        )
-    } else {
-        (
-            "子目录条目",
-            "子目录清单分页",
-            "子目录没有可显示的条目。",
-            source.root.child_page,
-        )
-    };
+    let (label, pagination_label, empty, input_id, filter_label, directory) =
+        if source.parent.is_none() {
+            (
+                "根目录条目",
+                "根目录清单分页",
+                "根目录没有可显示的条目。",
+                "mount-root-entry-filter",
+                "筛选根目录名称",
+                source.root.directory,
+            )
+        } else {
+            (
+                "子目录条目",
+                "子目录清单分页",
+                "子目录没有可显示的条目。",
+                "mount-child-entry-filter",
+                "筛选子目录名称",
+                source.root.child_directory,
+            )
+        };
     if entries.is_empty() {
         return view! { <p class="list-empty" role="status">{empty}</p> }.into_any();
     }
-    let window = paginate(entries, page.get(), DEFAULT_PAGE_SIZE);
-    let offset = (window.number - 1) * DEFAULT_PAGE_SIZE;
+    let key = source.key.to_owned();
+    let parent = source.parent.map(str::to_owned);
+    let DirectoryView { root, pending, .. } = source;
+    view! {
+        <div class="list-toolbar">
+            <label for=input_id>{filter_label}</label>
+            <input id=input_id type="search" maxlength=MAX_DIRECTORY_SEARCH_CHARS
+                prop:value=move || directory.query.get()
+                on:input=move |event| {
+                    let value = event_target_value(&event).chars().take(MAX_DIRECTORY_SEARCH_CHARS).collect();
+                    directory.page.set(1);
+                    directory.query.set(value);
+                }/>
+        </div>
+        {move || {
+            let render = |entries: &[MountRootListEntry]| directory.indices.with(|indices| {
+                directory_table(entries, indices, directory.page, label, pagination_label,
+                    DirectoryView { key: &key, parent: parent.as_deref(), root, pending })
+            });
+            if parent.is_some() {
+                root.child.with(|loaded| loaded.as_ref()
+                    .filter(|loaded| loaded.key == key && parent.as_deref() == Some(loaded.name.as_str()))
+                    .and_then(EntryRead::entries).map(render))
+            } else {
+                root.read.with(|loaded| loaded.as_ref().filter(|loaded| loaded.key == key)
+                    .and_then(RootRead::entries).map(render))
+            }
+        }}
+    }.into_any()
+}
+
+fn directory_table(
+    entries: &[MountRootListEntry],
+    indices: &[usize],
+    page: RwSignal<usize>,
+    label: &'static str,
+    pagination_label: &'static str,
+    source: DirectoryView<'_>,
+) -> AnyView {
+    if indices.is_empty() {
+        return view! { <p class="list-empty" role="status">"没有匹配的目录条目。"</p> }.into_any();
+    }
+    let window = paginate(indices, page.get(), DEFAULT_PAGE_SIZE);
     let rows = window
         .rows
         .iter()
-        .enumerate()
-        .map(|(index, entry)| {
+        .filter_map(|&index| {
+            let entry = entries.get(index)?;
             let name = entry.display_name().to_owned();
             let entry_type = if entry.is_dir { "目录" } else { "非目录" };
-            let metadata = entry_read_button(source, offset + index, entry, RootOperation::Stat);
-            let directory = entry_read_button(source, offset + index, entry, RootOperation::List);
-            view! {
+            let metadata = entry_read_button(source, index, entry, RootOperation::Stat);
+            let directory = entry_read_button(source, index, entry, RootOperation::List);
+            Some(view! {
                 <tr><th scope="row">{name}</th><td>{entry_type}</td><td>{metadata}{directory}</td></tr>
-            }
+            })
         })
         .collect_view();
     view! {
@@ -861,7 +1009,7 @@ fn directory_list_view(entries: &[MountRootListEntry], source: DirectoryView<'_>
                 <tbody>{rows}</tbody>
             </table>
         </div>
-        {mount_pagination(pagination_label, window.number, window.count, entries.len(), page)}
+        {mount_pagination(pagination_label, window.number, window.count, indices.len(), page)}
     }
     .into_any()
 }
@@ -902,6 +1050,11 @@ fn entry_read_button(
     let parent = source.parent.map(str::to_owned);
     let name = entry.name.clone();
     let DirectoryView { root, pending, .. } = source;
+    let directory = if parent.is_some() {
+        root.child_directory
+    } else {
+        root.directory
+    };
     let (text, label) = match operation {
         RootOperation::Stat => ("查看元数据", format!("查看条目元数据 · {name}")),
         RootOperation::List => ("读取子目录", format!("读取子目录 · {name}")),
@@ -909,11 +1062,12 @@ fn entry_read_button(
     Some(view! {
         <button type="button" class="quiet" aria-label=label disabled=move || pending.get()
             on:click=move |_| {
-                if pending.get_untracked() || !root.read.with_untracked(|read| {
+                if pending.get_untracked()
+                    || !directory.with_visible_rows(|rows| rows.contains(&index))
+                    || !root.read.with_untracked(|read| {
                     read.as_ref().is_some_and(|read| match parent.as_deref() {
                         None => current_entry(read, &key, index, &target, is_dir),
-                        Some(parent) => index / DEFAULT_PAGE_SIZE + 1 == root.child_page.get_untracked()
-                            && root.child.with_untracked(|child| child.as_ref().is_some_and(|child| {
+                        Some(parent) => root.child.with_untracked(|child| child.as_ref().is_some_and(|child| {
                                 current_child_entry(read, child, &key, parent, index, &target, is_dir)
                             })),
                     })
@@ -928,7 +1082,7 @@ fn entry_read_button(
                     (RootOperation::Stat, false) => root.entry,
                     (RootOperation::Stat, true) => root.child_entry,
                     (RootOperation::List, _) => {
-                        root.child_page.set(1);
+                        root.child_directory.reset();
                         root.child_entry.set(None);
                         root.child
                     }
@@ -951,26 +1105,25 @@ fn entry_read_button(
 fn visible_download_target<'a>(
     read: &EntryRead,
     current: &'a RootRead,
-    page: usize,
-    child: Option<(&'a EntryRead, usize)>,
+    root_rows: &[usize],
+    child: Option<(&'a EntryRead, &[usize])>,
 ) -> Option<&'a str> {
     if read.key != current.key || !matches!(read.outcome.as_ref(), Some(Ok(EntryResult::File(_)))) {
         return None;
     }
-    let row_page = read.index / DEFAULT_PAGE_SIZE + 1;
     let Some(parent) = read.parent.as_deref() else {
         let Some(Ok(RootResult::Entries(entries))) = current.outcome.as_ref() else {
             return None;
         };
         let entry = entries.get(read.index)?;
-        return if row_page == page && !entry.is_dir && entry.name == read.name {
+        return if root_rows.contains(&read.index) && !entry.is_dir && entry.name == read.name {
             entry.read_target(None)
         } else {
             None
         };
     };
-    let (listing, child_page) = child?;
-    if row_page != child_page || listing.index / DEFAULT_PAGE_SIZE + 1 != page {
+    let (listing, child_rows) = child?;
+    if !child_rows.contains(&read.index) || !root_rows.contains(&listing.index) {
         return None;
     }
     let Some(Ok(EntryResult::Entries(entries))) = listing.outcome.as_ref() else {
@@ -984,22 +1137,25 @@ fn visible_download_target<'a>(
 }
 
 fn current_download_target(read: &EntryRead, root: RootPanel) -> Option<String> {
-    root.read.with(|current| {
-        let current = current.as_ref()?;
-        let page = root.page.get();
-        if read.parent.is_some() {
-            root.child.with(|child| {
-                visible_download_target(
-                    read,
-                    current,
-                    page,
-                    child.as_ref().map(|child| (child, root.child_page.get())),
-                )
-                .map(str::to_owned)
-            })
-        } else {
-            visible_download_target(read, current, page, None).map(str::to_owned)
-        }
+    root.directory.with_visible_rows(|root_rows| {
+        root.read.with(|current| {
+            let current = current.as_ref()?;
+            if read.parent.is_some() {
+                root.child_directory.with_visible_rows(|child_rows| {
+                    root.child.with(|child| {
+                        visible_download_target(
+                            read,
+                            current,
+                            root_rows,
+                            child.as_ref().map(|child| (child, child_rows)),
+                        )
+                        .map(str::to_owned)
+                    })
+                })
+            } else {
+                visible_download_target(read, current, root_rows, None).map(str::to_owned)
+            }
+        })
     })
 }
 
@@ -1521,21 +1677,26 @@ mod tests {
             operation: RootOperation::List,
             outcome: Some(Ok(RootResult::Entries(entries))),
         };
+        let first = (0..DEFAULT_PAGE_SIZE).collect::<Vec<_>>();
+        let second = [DEFAULT_PAGE_SIZE];
         assert_eq!(
-            visible_download_target(&selected, &current, 2, None),
+            visible_download_target(&selected, &current, &second, None),
             Some("报告 +?= #.txt")
         );
-        assert!(visible_download_target(&selected, &current, 1, None).is_none());
+        assert!(visible_download_target(&selected, &current, &first, None).is_none());
+        let filtered = matching_directory_indices(current.entries().unwrap(), "报告");
+        assert_eq!(paginate(&filtered, 1, DEFAULT_PAGE_SIZE).rows, &second);
+        assert!(visible_download_target(&selected, &current, &filtered, None).is_some());
         selected.key = "other-mount".into();
-        assert!(visible_download_target(&selected, &current, 2, None).is_none());
+        assert!(visible_download_target(&selected, &current, &second, None).is_none());
         selected.key = "Local_1".into();
         selected.name = "another-file.txt".into();
-        assert!(visible_download_target(&selected, &current, 2, None).is_none());
+        assert!(visible_download_target(&selected, &current, &second, None).is_none());
         selected.name = "报告 +?= #.txt".into();
         selected.outcome = Some(Ok(EntryResult::Directory));
-        assert!(visible_download_target(&selected, &current, 2, None).is_none());
+        assert!(visible_download_target(&selected, &current, &second, None).is_none());
         selected.outcome = None;
-        assert!(visible_download_target(&selected, &current, 2, None).is_none());
+        assert!(visible_download_target(&selected, &current, &second, None).is_none());
     }
 
     #[test]
@@ -1585,25 +1746,65 @@ mod tests {
             operation: RootOperation::Stat,
             outcome: Some(Ok(EntryResult::File(5))),
         };
+        let root_rows = matching_directory_indices(root.entries().unwrap(), "档案");
+        let child_rows = matching_directory_indices(listing.entries().unwrap(), "报告");
         assert_eq!(
-            visible_download_target(&verified, &root, 2, Some((&listing, 2))),
+            visible_download_target(&verified, &root, &root_rows, Some((&listing, &child_rows))),
             Some(path.as_str())
         );
-        assert!(visible_download_target(&verified, &root, 1, Some((&listing, 2))).is_none());
-        assert!(visible_download_target(&verified, &root, 2, Some((&listing, 1))).is_none());
-        assert!(visible_download_target(&verified, &root, 2, None).is_none());
+        assert!(
+            visible_download_target(&verified, &root, &[0], Some((&listing, &child_rows)))
+                .is_none()
+        );
+        assert!(
+            visible_download_target(&verified, &root, &root_rows, Some((&listing, &[0]))).is_none()
+        );
+        assert!(visible_download_target(&verified, &root, &root_rows, None).is_none());
         verified.parent = Some("other".into());
-        assert!(visible_download_target(&verified, &root, 2, Some((&listing, 2))).is_none());
+        assert!(
+            visible_download_target(&verified, &root, &root_rows, Some((&listing, &child_rows)))
+                .is_none()
+        );
         verified.parent = Some(parent.into());
         verified.outcome = Some(Ok(EntryResult::Directory));
-        assert!(visible_download_target(&verified, &root, 2, Some((&listing, 2))).is_none());
+        assert!(
+            visible_download_target(&verified, &root, &root_rows, Some((&listing, &child_rows)))
+                .is_none()
+        );
         verified.outcome = Some(Ok(EntryResult::File(5)));
         root.outcome = Some(Ok(RootResult::Entries(page_entries(
             "elsewhere",
             "elsewhere",
             true,
         ))));
-        assert!(visible_download_target(&verified, &root, 2, Some((&listing, 2))).is_none());
+        assert!(
+            visible_download_target(&verified, &root, &root_rows, Some((&listing, &child_rows)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn directory_name_filter_uses_only_displayable_basenames_in_original_order() {
+        let entries = [
+            ("Alpha report.txt", "private/secret"),
+            ("ÉTAGE", "ÉTAGE"),
+            ("/private/alpha", "/private/alpha"),
+            ("ALPHA archive", "ALPHA archive"),
+        ]
+        .map(|(name, path)| MountRootListEntry {
+            name: name.into(),
+            path: path.into(),
+            is_dir: false,
+        });
+        assert_eq!(matching_directory_indices(&entries, "  aLpHa  "), [0, 3]);
+        assert_eq!(matching_directory_indices(&entries, "étage"), [1]);
+        assert_eq!(matching_directory_indices(&entries, " \t "), [0, 1, 2, 3]);
+        for query in ["private", "secret", "名称不可显示"] {
+            assert!(
+                matching_directory_indices(&entries, query).is_empty(),
+                "{query}"
+            );
+        }
     }
 
     #[test]
