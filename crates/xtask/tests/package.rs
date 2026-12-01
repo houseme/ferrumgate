@@ -1049,6 +1049,8 @@ fn docker_nftables_pinned_to_1_1_1() {
 #[test]
 fn docker_default_launches_directory_mode_from_the_environment() {
     let dockerfile = std::fs::read_to_string(repo_root().join("deploy/Dockerfile")).unwrap();
+    let (_, last_stage) = dockerfile.rsplit_once("\nFROM ").unwrap();
+    assert_eq!(last_stage.trim(), "runtime AS standalone-runtime");
     let command = dockerfile
         .lines()
         .find_map(|line| line.strip_prefix("CMD "))
@@ -1056,6 +1058,35 @@ fn docker_default_launches_directory_mode_from_the_environment() {
     assert_eq!(
         serde_json::from_str::<Vec<String>>(command).unwrap(),
         ["run"]
+    );
+}
+
+#[test]
+fn release_docker_image_uses_the_verified_management_ui_artifact() {
+    let root = repo_root();
+    let workflow = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    let (_, image) = workflow.split_once("\n  image:\n").unwrap();
+    let (prepare, build) = image.split_once("      - name: Build and push ").unwrap();
+    assert!(prepare.contains("needs: admin-ui\n"));
+    assert!(prepare.contains("artifact-ids: ${{ needs.admin-ui.outputs.artifact_id }}\n"));
+    assert!(prepare.contains("path: ${{ runner.temp }}/release-admin-ui\n"));
+    assert!(prepare.contains("digest-mismatch: error\n"));
+    assert!(build.contains("target: runtime-with-ui\n"));
+    assert!(build.contains("release-admin-ui=${{ runner.temp }}/release-admin-ui\n"));
+
+    let dockerfile = std::fs::read_to_string(root.join("deploy/Dockerfile")).unwrap();
+    let (_, runtime) = dockerfile
+        .split_once("\nFROM runtime AS runtime-with-ui\n")
+        .unwrap();
+    let ui_dir = "/usr/share/ferrumgate/admin-ui";
+    assert!(runtime.contains(&format!("COPY --from=release-admin-ui / {ui_dir}/\n")));
+    let command = runtime
+        .lines()
+        .find_map(|line| line.strip_prefix("CMD "))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(command).unwrap(),
+        ["run", "--admin-ui-dir", ui_dir]
     );
 }
 

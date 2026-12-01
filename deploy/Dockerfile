@@ -1,26 +1,9 @@
 # syntax=docker/dockerfile:1
-# Multi-stage Dockerfile for FerrumGate (WP-92):
-#   1. ui-builder   : builds the web UI on the build host platform
-#   2. rust-builder : cross-compiles static musl `fgate` binary for TARGETARCH/TARGETVARIANT
-#   3. runtime      : minimal alpine:3.23 runtime with optional docker-cli and pinned nftables
+# FerrumGate multi-platform image (WP-92). Release builds share a prebuilt
+# management UI bundle with the Unix tar archives.
 
 # ------------------------------------------------------------------------------
-# Stage 1: UI assets
-# ------------------------------------------------------------------------------
-FROM --platform=$BUILDPLATFORM node:22-alpine AS ui-builder
-WORKDIR /src
-ARG FERRUMGATE_LANG=all
-ARG FERRUMGATE_LOCALES=zh-CN,zh-TW,en,de,es,fr,ja,ko,pt-BR,ru
-ENV FERRUMGATE_LANG=${FERRUMGATE_LANG}
-ENV FERRUMGATE_LOCALES=${FERRUMGATE_LOCALES}
-COPY . .
-RUN mkdir -p /out/ui \
-    && if [ -f web/package.json ]; then \
-         cd web && npm ci && npm run build && cp -a dist/. /out/ui/; \
-       fi
-
-# ------------------------------------------------------------------------------
-# Stage 2: Rust static musl binary cross-compilation
+# Rust static musl binary cross-compilation
 # ------------------------------------------------------------------------------
 FROM --platform=$BUILDPLATFORM rust:1.100.0-alpine3.23 AS rust-builder
 WORKDIR /src
@@ -44,7 +27,6 @@ ENV FERRUMGATE_BUILD_DATE=${BUILD_DATE}
 RUN apk add --no-cache musl-dev pkgconfig zig
 
 COPY . .
-COPY --from=ui-builder /out/ui /src/web/dist
 
 RUN set -eu; \
     case "${TARGETARCH}${TARGETVARIANT}" in \
@@ -62,7 +44,7 @@ RUN set -eu; \
     install -Dm0755 "target/${RUST_TARGET}/release/fgate" /out/fgate
 
 # ------------------------------------------------------------------------------
-# Stage 3: Runtime (alpine:3.23)
+# Runtime (alpine:3.23)
 # ------------------------------------------------------------------------------
 FROM alpine:3.23 AS runtime
 
@@ -111,3 +93,11 @@ EXPOSE 16680
 
 ENTRYPOINT ["/usr/local/bin/fgate"]
 CMD ["run"]
+
+# Build this target with --build-context release-admin-ui=<xtask ui-build output>.
+FROM runtime AS runtime-with-ui
+COPY --from=release-admin-ui / /usr/share/ferrumgate/admin-ui/
+CMD ["run", "--admin-ui-dir", "/usr/share/ferrumgate/admin-ui"]
+
+# Keep the default target usable for custom images without a UI bundle.
+FROM runtime AS standalone-runtime
