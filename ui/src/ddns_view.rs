@@ -16,6 +16,7 @@ const TASKS_PATH: &str = "api/ddns/tasks";
 const SETTINGS_COMPARISON_PATH: &str = "api/ddns/settings/compare";
 const RECORD_LIMIT: usize = 1_000;
 const DNS_RECORD_TYPES: [&str; 8] = ["A", "AAAA", "CNAME", "TXT", "NS", "MX", "SRV", "CAA"];
+const RECORD_CHANGE_LABELS: [&str; 3] = ["新增", "移除", "已修改"];
 const SAVED_TASK_SEARCH_MAX_CHARS: usize = 64;
 const TASK_NAME_MAX_CHARS: usize = 128;
 const TASK_REMARK_MAX_CHARS: usize = 512;
@@ -331,8 +332,7 @@ impl RecordComparison {
         }
         let mut keys = HashSet::with_capacity(self.change_count());
         if !self
-            .groups()
-            .into_iter()
+            .groups("")
             .flat_map(|(_, keys)| keys)
             .all(|key| valid_task_key(key) && keys.insert(key.as_str()))
         {
@@ -341,20 +341,22 @@ impl RecordComparison {
         Ok(self)
     }
 
-    fn groups(&self) -> [(&'static str, &[String]); 3] {
+    fn groups<'a>(&'a self, filter: &str) -> impl Iterator<Item = (&'static str, &'a [String])> {
         [
-            ("新增", &self.added),
-            ("移除", &self.removed),
-            ("已修改", &self.changed),
+            (RECORD_CHANGE_LABELS[0], self.added.as_slice()),
+            (RECORD_CHANGE_LABELS[1], self.removed.as_slice()),
+            (RECORD_CHANGE_LABELS[2], self.changed.as_slice()),
         ]
+        .into_iter()
+        .filter(move |(label, _)| filter.is_empty() || *label == filter)
     }
 
     fn change_count(&self) -> usize {
         self.added.len() + self.removed.len() + self.changed.len()
     }
 
-    fn page_count(&self) -> usize {
-        self.change_count().div_ceil(DEFAULT_PAGE_SIZE).max(1)
+    fn matching_count(&self, filter: &str) -> usize {
+        self.groups(filter).map(|(_, keys)| keys.len()).sum()
     }
 }
 
@@ -1303,6 +1305,10 @@ fn SavedRecordsComparison(
 ) -> impl IntoView {
     let result = RwSignal::new(None::<Load<RecordComparison>>);
     let page = RwSignal::new(1_usize);
+    let filter = RwSignal::new(String::new());
+    let filter_disabled = Memo::new(move |_| {
+        !result.with(|state| matches!(state, Some(Load::Ready(diff)) if diff.change_count() > 0))
+    });
     let path = saved_records_comparison_path(&task_key);
     let has_path = path.is_some();
     let compare = move |_| {
@@ -1330,7 +1336,12 @@ fn SavedRecordsComparison(
             };
             batch(|| {
                 if let Load::Ready(diff) = &response {
-                    let current = requested.min(diff.page_count());
+                    let pages = filter.with_untracked(|filter| {
+                        diff.matching_count(filter)
+                            .div_ceil(DEFAULT_PAGE_SIZE)
+                            .max(1)
+                    });
+                    let current = requested.min(pages);
                     if current != requested {
                         let _ = page.try_set(current);
                     }
@@ -1345,26 +1356,45 @@ fn SavedRecordsComparison(
         <section aria-labelledby="ddns-record-comparison-heading">
             <h3 id="ddns-record-comparison-heading">"DNS 记录差异"</h3>
             <p class="help">"以当前配置为基准，比较已保存记录的元数据和顺序。"</p>
-            <button type="button" class="quiet" disabled=move || !has_path || summary_busy.get() || pending.get()
-                on:click=compare>
-                {move || if result.with(Option::is_none) { "对比已保存与当前记录" } else { "重新对比记录" }}
-            </button>
+            <div class="configuration-toolbar">
+                <button type="button" class="quiet" disabled=move || !has_path || summary_busy.get() || pending.get()
+                    on:click=compare>
+                    {move || if result.with(Option::is_none) { "对比已保存与当前记录" } else { "重新对比记录" }}
+                </button>
+                <label for="ddns-record-comparison-filter">"记录差异类型"</label>
+                <select id="ddns-record-comparison-filter" prop:value=move || filter.get()
+                    disabled=move || filter_disabled.get()
+                    on:change=move |event| {
+                        if !filter_disabled.get_untracked() {
+                            let label = event_target_value(&event);
+                            if label.is_empty() || RECORD_CHANGE_LABELS.contains(&label.as_str()) {
+                                batch(|| {
+                                    filter.set(label);
+                                    page.set(1);
+                                });
+                            }
+                        }
+                    }>
+                    <option value="">"全部差异"</option>
+                    {RECORD_CHANGE_LABELS.into_iter().map(|label| view! { <option value=label>{label}</option> }).collect_view()}
+                </select>
+            </div>
             {move || result.with(|result| match result {
                 None => ().into_any(),
                 Some(Load::Pending) => status("正在对比已保存与当前 DNS 记录…"),
                 Some(Load::Failed(reason)) => status(reason),
-                Some(Load::Ready(diff)) => record_comparison_view(diff, page),
+                Some(Load::Ready(diff)) => filter.with(|filter| record_comparison_view(diff, page, filter)),
             })}
         </section>
     }
 }
 
-fn record_comparison_view(diff: &RecordComparison, page: RwSignal<usize>) -> AnyView {
-    let count = diff.page_count();
+fn record_comparison_view(diff: &RecordComparison, page: RwSignal<usize>, filter: &str) -> AnyView {
+    let matched = diff.matching_count(filter);
+    let count = matched.div_ceil(DEFAULT_PAGE_SIZE).max(1);
     let number = page.get().clamp(1, count);
     let changes = diff
-        .groups()
-        .into_iter()
+        .groups(filter)
         .flat_map(|(label, keys)| keys.iter().map(move |key| (label, key)));
     let rows = changes
         .skip((number - 1) * DEFAULT_PAGE_SIZE)
@@ -1394,7 +1424,7 @@ fn record_comparison_view(diff: &RecordComparison, page: RwSignal<usize>) -> Any
             <div><dt>"元数据变更"</dt><dd>{changed}</dd></div>
             <div><dt>"共同记录顺序"</dt><dd>{order}</dd></div>
         </dl>
-        {(diff.change_count() > 0).then(|| view! {
+        {(matched > 0).then(|| view! {
             <div class="configuration-table">
                 <table aria-label="已保存与当前 DNS 记录的差异">
                     <thead><tr><th scope="col">"记录标识"</th><th scope="col">"差异"</th></tr></thead>
@@ -1403,6 +1433,8 @@ fn record_comparison_view(diff: &RecordComparison, page: RwSignal<usize>) -> Any
             </div>
             {page_controls("记录差异分页", number, count, None, move |number| page.set(number))}
         })}
+        {(matched == 0 && !filter.is_empty() && diff.change_count() > 0)
+            .then(|| status("没有符合所选类型的 DNS 记录差异。"))}
     }.into_any()
 }
 
@@ -1576,7 +1608,12 @@ fn record_grid<'a>(rows: impl Iterator<Item = &'a Record>, label: &'static str) 
     let rendered = rows.map(|record| {
         view! {
             <tr>
-                <th scope="row">{record.zone.clone()}</th>
+                <th scope="row">
+                    {record.zone.clone()}
+                    {valid_task_key(&record.key).then(|| view! {
+                        <div class="help"><small>"记录标识 "{record.key.clone()}</small></div>
+                    })}
+                </th>
                 <td>{if record.sub.is_empty() { "@".to_owned() } else { record.sub.clone() }}</td>
                 <td>{record.typ.clone()}</td>
                 <td>{record.ttl}</td>
@@ -2235,6 +2272,16 @@ mod tests {
         let diff = parse(response).validate().unwrap();
         assert_eq!(diff.added, ["new-2", "new-1"]);
         assert_eq!(diff.change_count(), 4);
+        let keys = |filter: &str| {
+            diff.groups(filter)
+                .flat_map(|(_, keys)| keys.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(""), ["new-2", "new-1", "old", "existing"]);
+        assert_eq!(keys("新增"), ["new-2", "new-1"]);
+        assert_eq!(keys("移除"), ["old"]);
+        assert_eq!(keys("已修改"), ["existing"]);
+        assert_eq!(diff.matching_count("移除"), 1);
         assert!(diff.order_changed);
         assert!(
             parse(&response.replace("existing", "new-1"))
@@ -2257,7 +2304,12 @@ mod tests {
         );
         diff.added = (0..1_000).map(|key| format!("new-{key}")).collect();
         let mut diff = diff.validate().unwrap();
-        assert_eq!(diff.page_count(), 20);
+        assert_eq!(
+            diff.matching_count("新增")
+                .div_ceil(super::DEFAULT_PAGE_SIZE),
+            20
+        );
+        assert_eq!(diff.matching_count("移除"), 0);
         diff.added.push("new-1000".into());
         assert!(diff.validate().is_err());
     }
