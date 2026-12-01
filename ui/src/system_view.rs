@@ -14,6 +14,87 @@ use crate::update_state_view::UpdateStateView;
 const LOG_LIMIT: usize = 50;
 
 #[derive(Deserialize)]
+struct SelfCheckReport {
+    results: Vec<SelfCheckResult>,
+}
+
+#[derive(Deserialize)]
+struct SelfCheckResult {
+    id: String,
+    status: SelfCheckStatus,
+    #[serde(default)]
+    params: SelfCheckParams,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SelfCheckParams {
+    reason: Option<String>,
+    skew_seconds: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SelfCheckStatus {
+    Ok,
+    Info,
+    Warn,
+    Fail,
+    #[serde(other)]
+    Unknown,
+}
+
+impl SelfCheckStatus {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Ok => "通过",
+            Self::Info => "提示",
+            Self::Warn => "警告",
+            Self::Fail => "失败",
+            Self::Unknown => "未知状态",
+        }
+    }
+}
+
+impl SelfCheckResult {
+    fn label(&self) -> &'static str {
+        match self.id.as_str() {
+            "net.direct" => "本机持有公网 IPv4 地址",
+            "net.direct6" => "本机持有公网 IPv6 地址",
+            "net.cgnat" => "发现运营商级 NAT 地址",
+            "net.private" => "未发现公网 IPv4 地址",
+            "net.no6" => "未发现公网 IPv6 地址",
+            "net.reachable4" => "已取得公网 IPv4 地址",
+            "net.interfaces.unavailable" => "无法读取本机网卡",
+            "time.unavailable" => "系统时钟未采样",
+            "time.clock" | "time.drift" => "系统时钟偏差",
+            "port.80" => "本机 TCP 80 监听",
+            "port.443" => "本机 TCP 443 监听",
+            _ => "未识别的检查项",
+        }
+    }
+
+    fn detail(&self) -> Option<String> {
+        match self.id.as_str() {
+            "time.clock" | "time.drift" => self
+                .params
+                .skew_seconds
+                .as_deref()?
+                .parse::<u64>()
+                .ok()
+                .map(|seconds| format!("偏差 {seconds} 秒")),
+            "port.80" | "port.443" => match self.params.reason.as_deref()? {
+                "inuse" => Some("端口已被占用".into()),
+                "permission" => Some("监听权限不足".into()),
+                "error" => Some("无法绑定监听端口".into()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BuildInfo {
     version: String,
@@ -78,6 +159,7 @@ pub fn SystemView(administrator: bool) -> impl IntoView {
             {administrator.then(|| view! { <ConfirmView/> })}
             {administrator.then(|| view! { <ChangesetView/> })}
             {administrator.then(|| view! { <DiagnosticsView/> })}
+            {administrator.then(|| view! { <SelfCheckView/> })}
             {administrator.then(|| view! { <StorageView/> })}
             {administrator.then(|| view! { <RuntimeSettingsView/> })}
             {administrator.then(|| view! { <OnboardingView/> })}
@@ -119,6 +201,67 @@ pub fn SystemView(administrator: bool) -> impl IntoView {
                     Some(Ok(entries)) => log_table(entries).into_any(),
                 })}
             </section>
+        </section>
+    }
+}
+
+#[component]
+fn SelfCheckView() -> impl IntoView {
+    let check = Action::new_local(|_: &()| async {
+        api::post::<SelfCheckReport>("api/system/selfcheck", &()).await
+    });
+
+    view! {
+        <section class="module-panel" aria-labelledby="self-check-heading"
+            aria-busy=move || check.pending().get().to_string()>
+            <div class="overview-heading">
+                <h2 id="self-check-heading">"本机自检"</h2>
+                <button type="button" class="quiet" disabled=move || check.pending().get()
+                    on:click=move |_| {
+                        if !check.pending().get_untracked() {
+                            check.dispatch(());
+                        }
+                    }>"运行自检"</button>
+            </div>
+            <div aria-live="polite">
+                {move || {
+                    if check.pending().get() {
+                        return view! { <p class="help">"正在运行本机自检…"</p> }.into_any();
+                    }
+                    check.value().with(|value| match value.as_ref() {
+                        None => ().into_any(),
+                        Some(Err(error)) => {
+                            let message = match error {
+                                Error::Http(503) => "自检服务繁忙，请稍后重试。",
+                                _ => read_notice(error),
+                            };
+                            view! { <p class="help">{message}</p> }.into_any()
+                        }
+                        Some(Ok(report)) if report.results.is_empty() => {
+                            view! { <p class="help">"暂无自检结果。"</p> }.into_any()
+                        }
+                        Some(Ok(report)) => {
+                            let rows = report.results.iter().map(|result| view! {
+                                <tr>
+                                    <th scope="row">{result.label()}</th>
+                                    <td>{result.status.label()}</td>
+                                    <td>{result.detail()}</td>
+                                </tr>
+                            }).collect_view();
+                            view! {
+                                <div class="table-scroll">
+                                    <table class="system-log-table" aria-label="本机自检结果">
+                                        <thead><tr>
+                                            <th scope="col">"检查"</th><th scope="col">"状态"</th><th scope="col">"说明"</th>
+                                        </tr></thead>
+                                        <tbody>{rows}</tbody>
+                                    </table>
+                                </div>
+                            }.into_any()
+                        }
+                    })
+                }}
+            </div>
         </section>
     }
 }
@@ -169,5 +312,41 @@ fn log_table(entries: &[LogEntry]) -> impl IntoView + use<> {
                 <tbody>{rows}</tbody>
             </table>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_check_projects_known_labels_and_fixed_details() {
+        let report: SelfCheckReport = serde_json::from_str(
+            r#"{"results":[
+                {"id":"net.cgnat","status":"info","params":{"ip":"100.64.1.2","interface":"fixture-private"}},
+                {"id":"time.unavailable","status":"info"},
+                {"id":"time.drift","status":"fail","params":{"skewSeconds":"620"}},
+                {"id":"port.443","status":"warn","params":{"reason":"permission"}},
+                {"id":"port.80","status":"warn","params":{"reason":"fixture-private"}},
+                {"id":"fixture-private","status":"unrecognized","params":{"reason":"fixture-private"}}
+            ]}"#,
+        )
+        .unwrap();
+        let cells: Vec<_> = report
+            .results
+            .iter()
+            .map(|result| (result.label(), result.status.label(), result.detail()))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                ("发现运营商级 NAT 地址", "提示", None),
+                ("系统时钟未采样", "提示", None),
+                ("系统时钟偏差", "失败", Some("偏差 620 秒".into())),
+                ("本机 TCP 443 监听", "警告", Some("监听权限不足".into())),
+                ("本机 TCP 80 监听", "警告", None),
+                ("未识别的检查项", "未知状态", None),
+            ]
+        );
     }
 }
