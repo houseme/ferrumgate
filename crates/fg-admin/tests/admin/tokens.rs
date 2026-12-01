@@ -234,5 +234,97 @@ async fn token_management_routes_preserve_scope_and_secret_boundaries() -> Resul
     let (_, _, list) = server.call("GET", path, &auth, Body::empty()).await?;
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert!(!list.to_string().contains(fresh));
+
+    let expiry = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+        .format(&time::format_description::well_known::Rfc3339)?;
+    let (status, _, short) = server
+        .call(
+            "POST",
+            path,
+            &edit,
+            json!({"name":"short-lived","scopes":["status:read"],"expiresAt":expiry}).to_string(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let id = short["token"]["id"].as_str().context("short token id")?;
+    let revision = short["token"]["rotationRevision"]
+        .as_str()
+        .context("short token revision")?;
+    let secret = short["secret"].as_str().context("short token secret")?;
+    let route = format!("{path}/{id}/regenerate");
+    let strong = format!("\"{revision}\"");
+    let conditional = ("if-match", strong.as_str());
+
+    for (headers, expected) in [
+        (&[conditional][..], StatusCode::UNAUTHORIZED),
+        (&[viewer_auth[0], conditional][..], StatusCode::FORBIDDEN),
+        (&[token_auth[0], conditional][..], StatusCode::FORBIDDEN),
+        (
+            &[auth[0], conditional, conditional][..],
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            &[auth[0], ("if-match", revision)][..],
+            StatusCode::BAD_REQUEST,
+        ),
+        (&[auth[0], ("if-match", "*")][..], StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            server.call("POST", &route, headers, Body::empty()).await?.0,
+            expected
+        );
+    }
+    let weak = format!("W/{strong}");
+    assert_eq!(
+        server
+            .call(
+                "POST",
+                &route,
+                &[auth[0], ("if-match", &weak)],
+                Body::empty()
+            )
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(
+        tokens
+            .authenticate(secret, time::OffsetDateTime::now_utc(), None)
+            .is_ok()
+    );
+    assert_eq!(
+        server
+            .call("POST", &regenerate, &[auth[0], conditional], Body::empty())
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let (status, headers, rotated) = server
+        .call("POST", &route, &[auth[0], conditional], Body::empty())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_ne!(rotated["token"]["rotationRevision"], revision);
+    assert_eq!(rotated["token"]["id"], id);
+    assert_eq!(rotated["token"]["scopes"], json!(["status:read"]));
+    assert_eq!(rotated["token"]["expiresAt"], expiry);
+    assert!(matches!(
+        tokens.authenticate(secret, time::OffsetDateTime::now_utc(), None),
+        Err(TokenError::Invalid)
+    ));
+    let (status, _, stale) = server
+        .call("POST", &route, &[auth[0], conditional], Body::empty())
+        .await?;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(
+        stale,
+        json!({"error":"API token rotation candidate no longer matches"})
+    );
+    let new_secret = rotated["secret"].as_str().context("rotated token secret")?;
+    assert!(
+        tokens
+            .authenticate(new_secret, time::OffsetDateTime::now_utc(), None)
+            .is_ok()
+    );
     Ok(())
 }

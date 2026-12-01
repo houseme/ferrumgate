@@ -142,11 +142,11 @@ fn candidates(store: &ConfigStore) -> Result<Vec<Candidate>> {
         else {
             continue;
         };
-        if let Some(newest) = store.versions(&name)?.into_iter().next() {
+        if let Some(newest) = store.newest_version_id(&name)? {
             candidates.push(Candidate {
                 request: RollbackRequest {
                     config: name.clone(),
-                    version: Some(newest.id),
+                    version: Some(newest),
                     last: false,
                     pending: false,
                     created_at: created,

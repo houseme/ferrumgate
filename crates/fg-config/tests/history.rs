@@ -122,6 +122,25 @@ fn management_history_is_bounded_and_applies_exclusions_to_retained_records() ->
 
     assert_eq!(store.history_catalog()?, ["webservice"]);
     let all = store.versions("webservice")?;
+    assert_eq!(
+        store.newest_version_id("webservice")?,
+        all.first().map(|version| version.id.clone())
+    );
+    // Dynamic exclusions affect the management inventory, while the CLI
+    // keeps the same retained-history policy as versions().
+    assert_eq!(
+        store.newest_version_id("custom")?,
+        store
+            .versions("custom")?
+            .into_iter()
+            .next()
+            .map(|version| version.id)
+    );
+    assert!(store.newest_version_id("custom")?.is_some());
+    for name in ["tokens", "missing", "empty"] {
+        assert!(store.newest_version_id(name)?.is_none());
+    }
+    assert!(store.newest_version_id("../webservice").is_err());
     let (recent, truncated) = store.recent_history_versions("webservice")?;
     assert!(truncated);
     assert_eq!(recent.len(), 30);
@@ -182,6 +201,9 @@ fn history_failure_leaves_current_config_and_cleans_staged_files() -> Result<()>
     store.enable_history(3, &[]);
     store.write_raw("webservice", b"old")?;
     fs::write(store.dir().join("history"), b"not a directory")?;
+    assert!(store.versions("webservice").is_err());
+    assert!(store.newest_version_id("webservice").is_err());
+    assert!(store.newest_version_id("tokens")?.is_none());
     assert!(store.write_raw("webservice", b"new").is_err());
     assert!(store.remove("webservice").is_err());
     assert_eq!(
@@ -224,6 +246,7 @@ fn history_files_are_private_and_symlinks_are_unavailable() -> Result<()> {
     fs::remove_file(&version)?;
     symlink(store.dir().join("webservice.json"), &version)?;
     assert!(store.versions("webservice")?.is_empty());
+    assert!(store.newest_version_id("webservice")?.is_none());
     assert!(store.history_catalog()?.is_empty());
     assert!(store.recent_history_versions("webservice")?.0.is_empty());
     assert!(store.read_version("webservice", id).is_err());

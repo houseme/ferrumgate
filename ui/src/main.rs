@@ -590,6 +590,7 @@ fn Overview(app: AppState, status: Status) -> impl IntoView {
             <dl class="metrics">
                 <div><dt>"已启用模块"</dt><dd>{enabled}</dd></div>
                 <div><dt>"运行时间"</dt><dd>{format_uptime(status.uptime_seconds)}</dd></div>
+                <div><dt>"进程常驻内存（RSS）"</dt><dd>{format_rss(status.proc_rss_bytes)}</dd></div>
                 <div><dt>"服务版本"</dt><dd>{status.version}</dd></div>
             </dl>
             <p class="platform"><span>{platform}</span><span>{status.timezone}</span></p>
@@ -687,6 +688,13 @@ fn format_uptime(seconds: u64) -> String {
     }
 }
 
+fn format_rss(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(bytes) if bytes > 0 => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+        _ => "暂无采样".to_owned(),
+    }
+}
+
 fn main() {
     let mount = web_sys::window()
         .and_then(|window| window.document())
@@ -695,5 +703,26 @@ fn main() {
     if let Some(mount) = mount {
         mount.set_text_content(None);
         leptos::mount::mount_to(mount, App).forget();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overview_formats_rss_and_accepts_older_status_without_a_sample() {
+        let mut payload = serde_json::json!({
+            "version": "0.1.0", "uptimeSeconds": 90, "os": "linux",
+            "arch": "aarch64", "timezone": "UTC", "modules": []
+        });
+        let legacy: Status = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(format_rss(legacy.proc_rss_bytes), "暂无采样");
+
+        for (bytes, label) in [(0, "暂无采样"), (1_572_864, "1.5 MiB")] {
+            payload["procRssBytes"] = bytes.into();
+            let status: Status = serde_json::from_value(payload.clone()).unwrap();
+            assert_eq!(format_rss(status.proc_rss_bytes), label);
+        }
     }
 }
