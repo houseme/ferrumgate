@@ -43,6 +43,7 @@ impl Role {
 pub struct Status {
     pub version: String,
     pub uptime_seconds: u64,
+    pub proc_rss_bytes: Option<u64>,
     pub os: String,
     pub arch: String,
     pub timezone: String,
