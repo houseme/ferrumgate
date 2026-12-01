@@ -30,7 +30,7 @@ use super::model::{FileConfig, Protocol, RawAccess};
 use super::{compile, validate};
 use crate::{
     tcp_forward::RawForward,
-    udp_forward::{MAX_SESSIONS, RawUdpForward, SharedSessionBudget},
+    udp_forward::{RawUdpForward, SharedSessionBudget},
 };
 
 /// Parses, validates, compiles and bridges a portforward.json document into
@@ -69,15 +69,13 @@ pub(super) fn compile_config(
     if !file.settings.enable {
         return Ok((Vec::new(), Vec::new()));
     }
-    let session_limit = match file.settings.max_udp_sessions {
-        0 => super::validate::MAX_UDP_SESSIONS,
-        limit => limit,
-    } as usize;
     let compiled = compile(file)
         .map_err(|errors| anyhow::anyhow!("invalid portforward.json: {}", errors.join("; ")))?;
     let mut tcp = Vec::new();
     let mut udp = Vec::new();
-    let shared_sessions = SharedSessionBudget::new(session_limit.min(MAX_SESSIONS));
+    let shared_sessions = SharedSessionBudget::new(super::startup_udp_session_limit(
+        file.settings.max_udp_sessions,
+    ));
     for rule in &compiled {
         let key = &rule.cfg.key;
         if rule.cfg.protocols.contains(&Protocol::Tcp) {
@@ -282,7 +280,7 @@ mod tests {
         assert!(!original[0].same_startup(&changed[0]));
         config.settings.max_udp_sessions = u32::MAX;
         let over_limit = compile_config(&config).unwrap().1;
-        config.settings.max_udp_sessions = MAX_SESSIONS as u32;
+        config.settings.max_udp_sessions = crate::udp_forward::MAX_SESSIONS as u32;
         config.settings.default_max_connections = 32;
         let clamped = compile_config(&config).unwrap().1;
         assert!(over_limit[0].same_startup(&clamped[0]));

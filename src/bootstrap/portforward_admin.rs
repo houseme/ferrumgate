@@ -12,6 +12,7 @@ use fg_core::access_path::PathRisk;
 use fg_gateway::l4::portforward::{
     FileConfig, Rule, Settings, normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
+    startup_udp_session_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -100,6 +101,7 @@ enum ChangeKind {
     Metadata,
     Restart,
     RuleReplacement,
+    SettingsReplacement,
 }
 
 pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
@@ -120,7 +122,22 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             Method::GET,
             "/api/portforward/settings",
             "Get port forwarding settings",
-            move || settings.with_config(|_, _, config| Ok(Json(normalize(config).settings))),
+            move || {
+                settings.with_config(|_, _, config| {
+                    let configured = config.settings.max_udp_sessions;
+                    let headers = [
+                        (
+                            "x-ferrumgate-saved-udp-max-sessions",
+                            HeaderValue::from(configured),
+                        ),
+                        (
+                            "x-ferrumgate-saved-udp-startup-limit",
+                            HeaderValue::from(startup_udp_session_limit(configured)),
+                        ),
+                    ];
+                    Ok((headers, Json(normalize(config).settings)))
+                })
+            },
         )
         .route(
             Method::POST,
@@ -246,7 +263,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             "/api/portforward/settings",
             "Replace port forwarding settings",
             move |ApiJson(settings): ApiJson<Settings>| {
-                admin.change(ChangeKind::Restart, move |config| {
+                admin.change(ChangeKind::SettingsReplacement, move |config| {
                     routes::replace_settings(config, settings)
                 })
             },
@@ -262,6 +279,8 @@ impl PortforwardAdmin {
         let (value, activation) = self
             .with_config(move |store, raw, mut config| {
                 let previous = matches!(kind, ChangeKind::RuleReplacement).then(|| config.clone());
+                let previous_settings = matches!(kind, ChangeKind::SettingsReplacement)
+                    .then(|| config.settings.clone());
                 let (value, changed) = apply(&mut config)?;
                 if !changed {
                     return Ok((value, None));
@@ -283,6 +302,14 @@ impl PortforwardAdmin {
                         } else {
                             "restart"
                         })
+                    }
+                    (ChangeKind::SettingsReplacement, _) => {
+                        routes::check_candidate(&config)?;
+                        previous_settings
+                            .is_none_or(|previous| {
+                                settings_require_restart(previous, &config.settings)
+                            })
+                            .then_some("restart")
                     }
                     _ => {
                         routes::check_candidate(&config)?;
@@ -332,6 +359,20 @@ impl PortforwardAdmin {
         .await
         .map_err(|_| internal("port forwarding configuration operation failed"))?
     }
+}
+
+fn settings_require_restart(previous: Settings, candidate: &Settings) -> bool {
+    let mut previous = normalize(FileConfig {
+        settings: previous,
+        ..FileConfig::default()
+    })
+    .settings;
+    if startup_udp_session_limit(previous.max_udp_sessions)
+        == startup_udp_session_limit(candidate.max_udp_sessions)
+    {
+        previous.max_udp_sessions = candidate.max_udp_sessions;
+    }
+    previous != *candidate
 }
 
 fn item_key(path: Result<Path<String>, PathRejection>) -> Result<String, Failure> {

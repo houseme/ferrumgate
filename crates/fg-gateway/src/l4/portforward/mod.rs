@@ -13,3 +13,13 @@ pub use model::{FileConfig, Protocol, ProxyProtocol, Rule, Settings};
 pub use routes::{RoutesState, mount};
 pub use runtime::{Runtime, UdpBudget, UdpLease};
 pub use validate::{Problem, normalize, validate};
+
+/// The shared UDP budget a saved setting would use on startup.
+pub fn startup_udp_session_limit(configured: u32) -> usize {
+    let limit = if configured == 0 {
+        validate::MAX_UDP_SESSIONS
+    } else {
+        configured
+    };
+    (limit as usize).min(crate::udp_forward::MAX_SESSIONS)
+}
