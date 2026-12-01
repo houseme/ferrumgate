@@ -9,8 +9,10 @@ use crate::{
 };
 
 mod channels;
+mod rule_preview;
 mod webhook_draft;
 use channels::NotifyChannels;
+use rule_preview::{RulePreviewView, preview_path, valid_rule_key};
 use webhook_draft::WebhookDraftView;
 
 const MAX_HISTORY: usize = 200;
@@ -90,6 +92,8 @@ impl HistoryOrder {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Rule {
+    #[serde(default)]
+    key: String,
     name: String,
     enable: bool,
     min_level: RuleLevel,
@@ -192,6 +196,17 @@ pub fn NotifyView(administrator: bool) -> impl IntoView {
         }
     });
     let catalog = Action::new_local(|_: &()| api::get::<Vec<EventType>>("api/notify/event-types"));
+    let preview_events = Memo::new(move |_| {
+        catalog.value().with(|value| match value.as_ref() {
+            Some(Ok(events)) => events
+                .iter()
+                .filter(|event| event.name != "unknown" && valid_event(&event.name))
+                .take(128)
+                .map(|event| event.name.clone())
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+    });
     let event = RwSignal::new(String::new());
     let outcome = RwSignal::new(None);
     let limit = RwSignal::new(MAX_HISTORY.to_string());
@@ -305,7 +320,7 @@ pub fn NotifyView(administrator: bool) -> impl IntoView {
                     }
                 }}
             </section>
-            <NotifyRules/>
+            <NotifyRules administrator preview_events/>
             <NotifyChannels/>
             {administrator.then(|| view! { <WebhookDraftView/> })}
         </section>
@@ -313,20 +328,45 @@ pub fn NotifyView(administrator: bool) -> impl IntoView {
 }
 
 #[component]
-fn NotifyRules() -> impl IntoView {
-    let rules = Action::new_local(|_: &()| api::get::<Vec<Rule>>("api/notify/rules"));
+fn NotifyRules(administrator: bool, preview_events: Memo<Vec<String>>) -> impl IntoView {
+    let rules = Action::new_local(|_: &()| async {
+        let rules: Vec<Rule> = api::get("api/notify/rules").await?;
+        (rules.len() <= 100)
+            .then_some(rules)
+            .ok_or(Error::BadResponse)
+    });
     let page = RwSignal::new(1_usize);
+    let selected = RwSignal::new(None::<(String, String)>);
+    let preview_pending = RwSignal::new(false);
+    let choose = Callback::new(move |key: String| {
+        if !administrator || rules.pending().get_untracked() || preview_pending.get_untracked() {
+            return;
+        }
+        let chosen = rules.value().with_untracked(|value| {
+            let rules = value.as_ref()?.as_ref().ok()?;
+            let mut matching = rules.iter().filter(|rule| rule.key == key);
+            let rule = matching.next()?;
+            if matching.next().is_some() || !rule.enable {
+                return None;
+            }
+            Some((preview_path(&rule.key)?, rule.label().to_owned()))
+        });
+        selected.set(chosen);
+    });
 
     view! {
         <section id="notify-rules-panel" class="module-panel configuration-panel"
             aria-labelledby="notify-rules-heading" aria-busy=move || rules.pending().get().to_string()>
             <div class="overview-heading">
                 <h2 id="notify-rules-heading">"通知规则"</h2>
-                <button type="button" class="quiet" disabled=move || rules.pending().get()
+                <button type="button" class="quiet" disabled=move || rules.pending().get() || preview_pending.get()
                     on:click=move |_| {
-                        if !rules.pending().get_untracked() {
-                            page.set(1);
-                            rules.dispatch(());
+                        if !rules.pending().get_untracked() && !preview_pending.get_untracked() {
+                            batch(|| {
+                                selected.set(None);
+                                page.set(1);
+                                rules.dispatch(());
+                            });
                         }
                     }>{move || if rules.value().with(Option::is_some) {
                         "刷新通知规则"
@@ -345,7 +385,7 @@ fn NotifyRules() -> impl IntoView {
                     Some(Ok(rules)) if rules.is_empty() => view! {
                         <p class="list-empty" role="status">"暂无通知规则。"</p>
                     }.into_any(),
-                    Some(Ok(rules)) => rules_table(rules, page).into_any(),
+                    Some(Ok(rules)) => rules_table(rules, page, administrator.then_some(choose), preview_pending).into_any(),
                     Some(Err(error)) => {
                         let message = match error {
                             Error::Http(403) => "当前会话无权读取通知规则。",
@@ -356,11 +396,22 @@ fn NotifyRules() -> impl IntoView {
                     }
                 })
             }}
+            <div id="notify-rule-preview">
+                {move || selected.with(|selected| selected.as_ref().map(|(path, name)| {
+                    view! { <RulePreviewView path=path.clone() name=name.clone()
+                        events=preview_events pending=preview_pending/> }
+                }))}
+            </div>
         </section>
     }
 }
 
-fn rules_table(rules: &[Rule], page: RwSignal<usize>) -> impl IntoView + use<> {
+fn rules_table(
+    rules: &[Rule],
+    page: RwSignal<usize>,
+    choose: Option<Callback<String>>,
+    preview_pending: RwSignal<bool>,
+) -> impl IntoView + use<> {
     let selected = list::paginate(rules, page.get(), list::DEFAULT_PAGE_SIZE);
     let current = selected.number;
     let pages = selected.count;
@@ -374,6 +425,9 @@ fn rules_table(rules: &[Rule], page: RwSignal<usize>) -> impl IntoView + use<> {
             let level = rule.min_level.label();
             let event_count = rule.events.len();
             let channel_count = rule.channels.len();
+            let key = rule.key.clone();
+            let can_preview = enabled && valid_rule_key(&key);
+            let preview_label = format!("预览规则匹配 · {name}");
             view! {
                 <tr>
                     <th scope="row">{name}</th>
@@ -383,6 +437,19 @@ fn rules_table(rules: &[Rule], page: RwSignal<usize>) -> impl IntoView + use<> {
                     <td>{level}</td>
                     <td>{event_count}</td>
                     <td>{channel_count}</td>
+                    {choose.map(|choose| view! {
+                        <td>
+                            {if can_preview {
+                                view! {
+                                    <button type="button" class="quiet" aria-label=preview_label
+                                        aria-controls="notify-rule-preview" disabled=move || preview_pending.get()
+                                        on:click=move |_| choose.run(key.clone())>"预览规则匹配"</button>
+                                }.into_any()
+                            } else {
+                                "—".into_any()
+                            }}
+                        </td>
+                    })}
                 </tr>
             }
         })
@@ -394,6 +461,7 @@ fn rules_table(rules: &[Rule], page: RwSignal<usize>) -> impl IntoView + use<> {
                     <th scope="col">"规则名称"</th><th scope="col">"启用状态"</th>
                     <th scope="col">"最低级别"</th><th scope="col">"事件条件数"</th>
                     <th scope="col">"渠道数"</th>
+                    {choose.is_some().then(|| view! { <th scope="col">"匹配预览"</th> })}
                 </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
