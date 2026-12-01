@@ -1346,9 +1346,79 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         StatusCode::CONFLICT
     );
     assert_eq!(
-        fg_config::confirm::read_state(directory.path()),
-        Some(resumed)
+        fg_config::confirm::read_state(directory.path()).as_ref(),
+        Some(&resumed)
     );
+    let next_origin = format!("http://{next_address}");
+    let read_confirmation = || {
+        confirm_http(
+            next_address,
+            hyper::Method::GET,
+            "/api/system/confirm",
+            &admin_cookie,
+            None,
+            None,
+            None,
+        )
+    };
+    let (status, body) = read_confirmation().await?;
+    assert_eq!(status, StatusCode::OK);
+    let applying: Value = serde_json::from_slice(&body)?;
+    assert_eq!(applying["confirmationOrigin"], next_origin);
+
+    let config = directory.path().join("ferrumgate.json");
+    let candidate_bytes = std::fs::read(&config)?;
+    assert_eq!(
+        put(
+            next_address,
+            &admin_cookie,
+            None,
+            false,
+            json!({"language":"zh","disabledModules":["ddns"]}),
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert_ne!(std::fs::read(&config)?, candidate_bytes);
+    let (status, body) = read_confirmation().await?;
+    assert_eq!(status, StatusCode::OK);
+    let superseded: Value = serde_json::from_slice(&body)?;
+    assert_eq!(superseded["active"], true);
+    assert_eq!(superseded["status"], "applying");
+    assert!(superseded.get("confirmationOrigin").is_none());
+    assert_eq!(
+        confirm_http(
+            next_address,
+            hyper::Method::GET,
+            OFFER,
+            &admin_cookie,
+            None,
+            None,
+            None
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fg_config::confirm::read_state(directory.path()).as_ref(),
+        Some(&resumed)
+    );
+    assert_eq!(
+        put(
+            next_address,
+            &admin_cookie,
+            None,
+            false,
+            json!({"language":"en","disabledModules":["ddns"]}),
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(std::fs::read(&config)?, candidate_bytes);
+
     let mut fresh =
         format!("ws://{next_address}/api/system/confirm/connect").into_client_request()?;
     fresh

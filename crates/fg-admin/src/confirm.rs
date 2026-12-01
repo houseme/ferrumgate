@@ -109,7 +109,7 @@ fn mount_status(router: ApiRouter, state: ConfirmState, external_admin_origin: b
                     let now = SystemTime::now();
                     let mut view = pending_view(&pending, now);
                     let rollback_id = pending.guarded_restart_id();
-                    if (rollback_id.is_some() || pending.is_applying(now))
+                    if (rollback_id.is_some() || pending.can_offer_confirmation(now))
                         && let Some((_, origin)) = confirmation_page_session(
                             &state.accounts,
                             external_admin_origin,
@@ -161,7 +161,7 @@ fn mount_status(router: ApiRouter, state: ConfirmState, external_admin_origin: b
                         return Err(OFFER_FORBIDDEN);
                     }
                     let now = SystemTime::now();
-                    if !pending.is_applying(now) {
+                    if !pending.can_offer_confirmation(now) {
                         return Err(OFFER_INACTIVE);
                     }
                     let mut view = pending_view(&pending, now);

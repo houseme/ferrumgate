@@ -455,7 +455,7 @@ impl ConfigStore {
         let Some(generation) = self.pending_generation()? else {
             return Ok(None);
         };
-        let status: PendingStatus = serde_json::from_slice(&generation.bytes)?;
+        let mut status: PendingStatus = serde_json::from_slice(&generation.bytes)?;
         if !status.is_applying(now) {
             return Ok(None);
         }
@@ -465,6 +465,7 @@ impl ConfigStore {
             if !matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))? {
                 return Ok(None);
             }
+            status.guarded_candidate_matches = true;
         }
         Ok(Some((status, generation)))
     }
@@ -665,6 +666,8 @@ pub struct PendingStatus {
     #[serde(default = "default_applied")]
     applied: SystemTime,
     guarded_settings: Option<IgnoredAny>,
+    #[serde(skip)]
+    guarded_candidate_matches: bool,
     files: StatusFiles,
 }
 
@@ -678,6 +681,11 @@ impl PendingStatus {
             && self.created.is_some_and(|created| self.applied >= created)
             && self.applied < now
             && now < self.deadline
+    }
+
+    /// Whether the observed generation can advertise a confirmation offer.
+    pub fn can_offer_confirmation(&self, now: SystemTime) -> bool {
+        self.is_applying(now) && (self.guarded_settings.is_none() || self.guarded_candidate_matches)
     }
 
     /// The version of a guarded settings change awaiting first activation.
@@ -778,23 +786,29 @@ pub fn read_status(dir: &Path) -> Result<Option<PendingStatus>> {
 }
 
 impl ConfigStore {
-    /// Reads the current management status. If an ordinary settings save
-    /// superseded an unactivated guarded candidate, treat it as inactive.
-    /// Rolling back and already activated changes retain their status.
+    /// Reads the current management status. A superseded, unactivated
+    /// guarded candidate is inactive. An activated candidate keeps its
+    /// lifecycle status and requires a current settings match to confirm.
     pub fn confirmation_status(&self) -> Result<Option<PendingStatus>> {
         let Some(mut file) = open_state(self.dir())? else {
             return Ok(None);
         };
-        let status: PendingStatus = decode_status(&mut file)?;
-        if status.guarded_restart_id().is_some() {
+        let mut status: PendingStatus = decode_status(&mut file)?;
+        let awaiting_restart = status.guarded_restart_id().is_some();
+        if awaiting_restart
+            || (status.guarded_settings.is_some() && status.is_applying(SystemTime::now()))
+        {
             // Use the same file generation and decode just the candidate.
             // The archived configuration contents are skipped on both reads.
             file.rewind()?;
             let candidate: GuardedValue = decode_status(file)?;
             let _settings = self.lock.lock().expect("config store lock poisoned");
-            if !matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))? {
+            let matches =
+                matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))?;
+            if awaiting_restart && !matches {
                 return Ok(None);
             }
+            status.guarded_candidate_matches = matches;
         }
         Ok(Some(status))
     }
@@ -1651,10 +1665,13 @@ mod tests {
         // An ordinary save is deliberately allowed to supersede a guarded save.
         let replacement = b"{\"language\":\"zh\"}\n";
         store.write_raw(SETTINGS, replacement)?;
+        let fresh = running.applied + Duration::from_secs(1);
+        let status = store.confirmation_status()?.context("activated status")?;
+        assert!(status.is_applying(fresh));
+        assert!(!status.can_offer_confirmation(fresh));
         assert!(store.guarded_runtime_deadline()?.is_none());
         assert!(!store.latch_guarded_expiry(&mut expiry, || running.deadline)?);
         assert_eq!(read_state(dir.path()).as_ref(), Some(&running));
-        let fresh = running.applied + Duration::from_secs(1);
         assert_eq!(
             store.confirm_pending_at(&captured, fresh, || fresh)?,
             ConfirmResult::Stale
