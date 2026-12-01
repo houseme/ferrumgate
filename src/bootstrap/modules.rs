@@ -203,6 +203,13 @@ impl ManagementModules {
         #[cfg(feature = "mod-webdav")]
         let webdav = webdav::prepare(store.clone(), settings, events.clone(), demo)
             .context("prepare WebDAV")?;
+        #[cfg(feature = "mod-stun")]
+        let stun =
+            stun::prepare(store.clone(), settings, events.clone(), demo).context("prepare STUN")?;
+        #[cfg(all(feature = "mod-ddns", feature = "mod-stun"))]
+        let stun_lookup = stun.as_ref().map(stun::ddns_lookup);
+        #[cfg(all(feature = "mod-ddns", not(feature = "mod-stun")))]
+        let stun_lookup = None;
         Ok(Self {
             #[cfg(feature = "mod-cron")]
             cron: if demo {
@@ -221,7 +228,7 @@ impl ManagementModules {
                     .context("prepare performance monitoring")?
             },
             #[cfg(feature = "mod-ddns")]
-            ddns: ddns::prepare(store.clone(), events.clone(), settings)
+            ddns: ddns::prepare(store.clone(), events.clone(), settings, stun_lookup)
                 .context("prepare dynamic DNS")?,
             #[cfg(feature = "mod-webdav")]
             fileusers: webdav::prepare_fileusers(store.clone(), webdav.as_ref(), demo),
@@ -244,8 +251,7 @@ impl ManagementModules {
             #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
             backup,
             #[cfg(feature = "mod-stun")]
-            stun: stun::prepare(store.clone(), settings, events.clone(), demo)
-                .context("prepare STUN")?,
+            stun,
             #[cfg(feature = "mod-webterminal")]
             webterminal: webterminal::prepare(store, settings, demo)
                 .context("prepare Web terminal inventory")?,

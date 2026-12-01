@@ -821,17 +821,18 @@ impl Scheduler {
                     let scheduler = Arc::clone(&scheduler);
                     async move {
                         if event.kind == Kind::StunChanged {
-                            let rule = ["name", "key", "rule"].iter().find_map(|field| {
+                            let field = |field: &str| {
                                 event
                                     .args
                                     .iter()
                                     .chain(event.fields.iter())
-                                    .find(|(name, _)| name == field)
-                                    .map(|(_, value)| value.clone())
-                            });
-                            scheduler
-                                .notify_stun_change(rule.as_deref().unwrap_or(""))
-                                .await;
+                                    .find(|(name, _)| *name == field)
+                                    .map(|(_, value)| value.as_str())
+                            };
+                            let key = field("ruleKey").or_else(|| field("key"));
+                            if let Some(rule) = field("rule").or_else(|| field("name")).or(key) {
+                                scheduler.sync_stun_tasks(rule, key).await;
+                            }
                         }
                     }
                 })
@@ -840,14 +841,16 @@ impl Scheduler {
         })
     }
 
-    /// Kicks the tasks that reference STUN variables; a `rule` name is
-    /// accepted for logging only — every referencing task runs a round and
-    /// the change guard keeps it cheap.
+    /// Runs the tasks that reference this STUN rule by name or key.
     pub async fn notify_stun_change(self: &Arc<Self>, rule: &str) {
-        if !self.module_enabled().await {
+        self.sync_stun_tasks(rule, None).await;
+    }
+
+    async fn sync_stun_tasks(self: &Arc<Self>, rule: &str, key: Option<&str>) {
+        let config = self.config.read().await;
+        if !config.settings.enable {
             return;
         }
-        let config = self.config.read().await;
         let tasks: Vec<Task> = {
             let load_errors = self.load_errors.read().expect("load errors lock");
             config
@@ -856,7 +859,7 @@ impl Scheduler {
                 .filter(|task| {
                     task.enable
                         && !load_errors.contains_key(&task.key)
-                        && task_references_stun(task)
+                        && task_references_stun(task, rule, key)
                 })
                 .cloned()
                 .collect()
@@ -878,8 +881,6 @@ impl Scheduler {
                 scheduler.kick_tx.send_modify(|generation| *generation += 1);
             });
         }
-        // Wake the loops so they pick up the refreshed next_check times.
-        self.kick_tx.send_modify(|generation| *generation += 1);
     }
 
     /// Runs one round immediately (management route): bypasses the
@@ -1054,19 +1055,16 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Whether the task's record values or webhook reference `{STUN_…}`
-/// variables.
-fn task_references_stun(task: &Task) -> bool {
+/// Whether an enabled record or webhook uses the changed rule.
+fn task_references_stun(task: &Task, rule: &str, key: Option<&str>) -> bool {
+    let references = |template: &str| vars::references_stun_rule(template, rule, key);
     task.records
         .iter()
-        .any(|record| vars::references_stun(&record.value))
-        || vars::references_stun(&task.webhook.url)
-        || vars::references_stun(&task.webhook.body)
-        || task
-            .webhook
-            .headers
-            .iter()
-            .any(|header| vars::references_stun(header))
+        .any(|record| record.enable && references(&record.value))
+        || (task.webhook.enable
+            && (references(&task.webhook.url)
+                || references(&task.webhook.body)
+                || task.webhook.headers.iter().any(|header| references(header))))
 }
 
 /// The per-task loop: delay the first round by the startup delay, then
@@ -1085,7 +1083,6 @@ async fn task_loop(
     tokio::select! {
         _ = token.cancelled() => return,
         _ = tokio::time::sleep(startup) => {}
-        _ = kick_rx.changed() => {}
     }
     if token.is_cancelled() {
         return;

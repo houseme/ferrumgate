@@ -147,15 +147,27 @@ fn split_stun(rule: &str) -> Option<(&str, StunPart)> {
     None
 }
 
-/// Whether a template references any STUN variable (used to kick tasks
-/// when a `stun.changed` event arrives).
+/// Whether a template contains a STUN variable prefix.
 pub fn references_stun(template: &str) -> bool {
+    contains_variable(template, |name| name.starts_with("STUN_"))
+}
+
+/// Whether a valid variable names the changed rule by name or key.
+pub(crate) fn references_stun_rule(template: &str, rule: &str, key: Option<&str>) -> bool {
+    contains_variable(template, |name| {
+        name.strip_prefix("STUN_")
+            .and_then(split_stun)
+            .is_some_and(|(name, _)| name == rule || Some(name) == key)
+    })
+}
+
+fn contains_variable(template: &str, matches: impl Fn(&str) -> bool) -> bool {
     let mut rest = template;
     while let Some(start) = rest.find('{') {
         let Some(end) = rest[start..].find('}') else {
             break;
         };
-        if rest[start + 1..start + end].starts_with("STUN_") {
+        if matches(&rest[start + 1..start + end]) {
             return true;
         }
         rest = &rest[start + end + 1..];
@@ -261,5 +273,27 @@ mod tests {
         assert!(references_stun("x {STUN_y_ADDR} z"));
         assert!(!references_stun("{ipv4Addr}"));
         assert!(!references_stun("{STUN_broken"));
+
+        let key = Some("012345abcdef");
+        assert!(references_stun_rule(
+            "{STUN_rule_name_IP}",
+            "rule_name",
+            key
+        ));
+        assert!(references_stun_rule(
+            "{STUN_012345abcdef_PORT}",
+            "rule_name",
+            key
+        ));
+        assert!(!references_stun_rule(
+            "{STUN_rule_name_2_IP}",
+            "rule_name",
+            key
+        ));
+        assert!(!references_stun_rule(
+            "{STUN_rule_name_HOST}",
+            "rule_name",
+            key
+        ));
     }
 }

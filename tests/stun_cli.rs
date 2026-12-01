@@ -21,13 +21,43 @@ use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::{TcpStream, UdpSocket},
-    process::Command,
+    process::{Child, Command},
     time::{sleep, timeout},
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/stun/rules";
 const SETTINGS: &str = "/api/system/settings";
+
+async fn start(store_dir: &std::path::Path) -> Result<(Child, SocketAddr)> {
+    let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(store_dir)
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_DEMO")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut output = BufReader::new(fgate.stderr.take().context("fgate stderr")?).lines();
+    let admin = timeout(DEADLINE, async {
+        while let Some(line) = output.next_line().await? {
+            if line.contains("management ready") {
+                return line
+                    .split_whitespace()
+                    .find_map(|part| part.strip_prefix("listen="))
+                    .context("management address")?
+                    .parse::<SocketAddr>()
+                    .map_err(anyhow::Error::from);
+            }
+        }
+        anyhow::bail!("management listener did not start")
+    })
+    .await??;
+    Ok((fgate, admin))
+}
 
 async fn call(
     admin: SocketAddr,
@@ -143,32 +173,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     let bearer = format!("Bearer {token}");
     drop(manager);
 
-    let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
-        .args(["run", "-c"])
-        .arg(directory.path())
-        .args(["--admin-listen", "127.0.0.1:0"])
-        .env_remove("FERRUMGATE_APPLY_DIR")
-        .env_remove("FERRUMGATE_LOG_LEVEL")
-        .env_remove("FERRUMGATE_DEMO")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut output = BufReader::new(fgate.stderr.take().context("fgate stderr")?).lines();
-    let admin = timeout(DEADLINE, async {
-        while let Some(line) = output.next_line().await? {
-            if line.contains("management ready") {
-                return line
-                    .split_whitespace()
-                    .find_map(|part| part.strip_prefix("listen="))
-                    .context("management address")?
-                    .parse::<SocketAddr>()
-                    .map_err(anyhow::Error::from);
-            }
-        }
-        anyhow::bail!("management listener did not start")
-    })
-    .await??;
+    let (mut fgate, admin) = start(directory.path()).await?;
     assert_eq!(
         call(admin, Method::GET, RULES, None, Bytes::new()).await?.0,
         StatusCode::UNAUTHORIZED
@@ -212,6 +217,92 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
         timeout(Duration::from_secs(4), fgate.wait())
             .await??
             .success()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "mod-ddns")]
+#[tokio::test]
+async fn changed_stun_mapping_syncs_ddns_variables_by_key_and_name() -> Result<()> {
+    use std::convert::Infallible;
+
+    use hyper::{Response, server::conn::http1, service::service_fn};
+    use tokio::{net::TcpListener, sync::mpsc};
+
+    let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let callback = TcpListener::bind("127.0.0.1:0").await?;
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator", "passwordHash": bcrypt::hash("Fixture-stun$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-stun-ddns-tests",
+        }),
+    )?;
+    store.save(
+        "stun",
+        &json!({
+            "settings": {"enable": true, "stunServers": [peer.local_addr()?.to_string()]},
+            "rules": [{
+                "key": "012345abcdef", "name": "loopback_fixture", "enable": true,
+                "protocol": "udp", "bind": {"mode": "ip", "ip": "127.0.0.1"},
+                "useGlobalServers": true, "heartbeatInterval": 500,
+                "disableCheck": true, "disableForward": true,
+            }],
+        }),
+    )?;
+    store.save(
+        "ddns",
+        &json!({
+            "settings": {"enable": true},
+            "tasks": [{
+                "key": "112345abcdef", "name": "loopback DDNS callback", "enable": true,
+                "provider": "callback",
+                "credentials": {"extra": {
+                    "url": format!("http://{}/update?value={{ip}}", callback.local_addr()?),
+                }},
+                "records": [{
+                    "key": "212345abcdef", "enable": true, "typ": "TXT", "zone": "example.test",
+                    "value": "{STUN_loopback_fixture_IP}|{STUN_012345abcdef_PORT}|{STUN_loopback_fixture_ADDR}",
+                }],
+            }],
+        }),
+    )?;
+
+    let (_fgate, _) = start(directory.path()).await?;
+    let mut packet = [0; MAX_MESSAGE_SIZE];
+    for mapping in ["198.51.100.42:4001", "198.51.100.43:4002"] {
+        let (len, source) = timeout(DEADLINE, peer.recv_from(&mut packet)).await??;
+        let tx = message::message_tx_id(&packet[..len]).context("expected STUN transaction")?;
+        peer.send_to(
+            &message::encode_binding_response(tx, mapping.parse()?),
+            source,
+        )
+        .await?;
+    }
+
+    // The scheduled first DDNS round starts after ten seconds. A mapping
+    // change must push the new value immediately through the real provider.
+    let target = timeout(Duration::from_secs(4), async {
+        let (stream, _) = callback.accept().await?;
+        let (observed, mut request) = mpsc::channel(1);
+        http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(
+                TokioIo::new(stream),
+                service_fn(move |request: Request<hyper::body::Incoming>| {
+                    let _ = observed.try_send(request.uri().to_string());
+                    std::future::ready(Ok::<_, Infallible>(Response::new(Full::new(Bytes::new()))))
+                }),
+            )
+            .await?;
+        request.recv().await.context("expected DDNS request")
+    })
+    .await??;
+    assert_eq!(
+        target,
+        "/update?value=198.51.100.43%7C4002%7C198.51.100.43%3A4002"
     );
     Ok(())
 }

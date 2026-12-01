@@ -42,3 +42,18 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             move || routes::managed_rules(rules),
         )
 }
+
+#[cfg(feature = "mod-ddns")]
+pub(super) fn ddns_lookup(module: &Module) -> fg_ddns::StunLookup {
+    use fg_ddns::{StunPart, StunValue};
+
+    let runtime = module.runtime();
+    Arc::new(move |rule, part| {
+        let endpoint = runtime.mapped_endpoint(rule)?;
+        Some(match part {
+            StunPart::Port => StunValue::Port(endpoint.port()),
+            StunPart::Ip => StunValue::Ip(endpoint.ip()),
+            StunPart::Addr => StunValue::Addr(endpoint.to_string()),
+        })
+    })
+}

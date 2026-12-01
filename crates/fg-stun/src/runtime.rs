@@ -227,6 +227,23 @@ impl Runtime {
         Arc::clone(&*self.snapshot.load())
     }
 
+    /// Resolves an active rule by key or unique name, with keys taking precedence.
+    pub fn mapped_endpoint(&self, rule: &str) -> Option<SocketAddr> {
+        let snapshot = self.snapshot.load();
+        if let Ok(index) = snapshot
+            .entries
+            .binary_search_by(|entry| entry.key.as_str().cmp(rule))
+        {
+            return snapshot.entries[index].public_addr;
+        }
+        let mut matches = snapshot.entries.iter().filter(|entry| entry.name == rule);
+        let entry = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        entry.public_addr
+    }
+
     /// Prometheus samples for the global metrics endpoint.
     pub fn metrics(&self) -> Vec<Sample> {
         let snapshot = self.snapshot.load_full();
@@ -603,6 +620,8 @@ impl Runtime {
                     "STUN mapping changed"
                 );
                 if let Some(bus) = &self.events {
+                    // Subscribers resolve the new endpoint from the snapshot.
+                    self.publish();
                     bus.publish_with(|| {
                         let mut event = Event::new(Kind::StunChanged, "stun");
                         event.args = vec![
@@ -612,6 +631,7 @@ impl Runtime {
                         ];
                         event.fields = vec![
                             ("rule", handle.name.clone()),
+                            ("ruleKey", handle.key.clone()),
                             ("ip", new.ip().to_string()),
                             ("port", new.port().to_string()),
                             ("old", old.to_string()),
@@ -697,7 +717,6 @@ impl Runtime {
     }
 
     fn publish(&self) {
-        let now = SystemTime::now();
         let handles = self.handles.lock().expect("handles lock");
         let mut entries: Vec<EntryStatus> = handles
             .values()
@@ -717,10 +736,9 @@ impl Runtime {
                 }
             })
             .collect();
-        drop(handles);
         entries.sort_by(|a, b| a.key.cmp(&b.key));
         self.snapshot.store(Arc::new(RuntimeSnapshot {
-            generated_at: now,
+            generated_at: SystemTime::now(),
             entries,
         }));
     }
