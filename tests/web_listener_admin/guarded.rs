@@ -213,8 +213,20 @@ async fn guarded_listener_cancels_restores_failed_bind_and_confirms_new_connecti
 
 #[tokio::test]
 async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_it() -> Result<()> {
-    const PORT: &str = "/api/webservice/listeners/edge/port";
-    const PREVIEW: &str = "/api/webservice/listeners/edge/port/preview";
+    guarded_listener_port_change(false).await
+}
+
+#[tokio::test]
+async fn secondary_port_preflight_binds_exact_change_and_failed_restart_restores_it() -> Result<()>
+{
+    guarded_listener_port_change(true).await
+}
+
+async fn guarded_listener_port_change(change_secondary: bool) -> Result<()> {
+    const PRIMARY: &str = "/api/webservice/listeners/edge/port";
+    const PRIMARY_PREVIEW: &str = "/api/webservice/listeners/edge/port/preview";
+    const SECONDARY: &str = "/api/webservice/listeners/next/secondary-port";
+    const SECONDARY_PREVIEW: &str = "/api/webservice/listeners/next/secondary-port/preview";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     let ports = free_tcp_ports(4)?;
@@ -222,6 +234,26 @@ async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_i
     let edge = SocketAddr::from(([127, 0, 0, 1], ports[1]));
     let secondary = SocketAddr::from(([127, 0, 0, 1], ports[2]));
     let candidate = SocketAddr::from(([127, 0, 0, 1], ports[3]));
+    let (port_path, preview_path, other_preview, wrong_key, previous, unchanged) =
+        if change_secondary {
+            (
+                SECONDARY,
+                SECONDARY_PREVIEW,
+                PRIMARY_PREVIEW,
+                "/api/webservice/listeners/edge/secondary-port/preview",
+                (secondary, "other.test", "secondary"),
+                (edge, "edge.test", "original"),
+            )
+        } else {
+            (
+                PRIMARY,
+                PRIMARY_PREVIEW,
+                SECONDARY_PREVIEW,
+                "/api/webservice/listeners/next/port/preview",
+                (edge, "edge.test", "original"),
+                (secondary, "other.test", "secondary"),
+            )
+        };
     store.save("ferrumgate", &json!({"listen":address.to_string()}))?;
     store.save("webservice", &json!({
         "settings":{"enable":true},
@@ -275,9 +307,9 @@ async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_i
             .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
         req
     };
-    let preview = || send_to_admin(Method::POST, PREVIEW, json!({"port":candidate.port()}));
+    let preview = || send_to_admin(Method::POST, preview_path, json!({"port":candidate.port()}));
     let stage = |port, receipt: Option<&hyper::header::HeaderValue>| {
-        let mut req = send_to_admin(Method::PUT, PORT, json!({"port":port}));
+        let mut req = send_to_admin(Method::PUT, port_path, json!({"port":port}));
         req.headers_mut()
             .insert("x-gately-confirm", "1".parse().unwrap());
         if let Some(receipt) = receipt {
@@ -300,12 +332,8 @@ async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_i
         .insert(header::AUTHORIZATION, format!("Bearer {writer}").parse()?);
     let mut denied = http_client(connect(address).await?).await?;
     assert_eq!(drain(send(&mut denied, bearer).await?).await?.0, 403);
-    let nonprimary = send_to_admin(
-        Method::POST,
-        "/api/webservice/listeners/next/port/preview",
-        json!({"port":candidate.port()}),
-    );
-    assert_eq!(drain(send(&mut admin, nonprimary).await?).await?.0, 409);
+    let wrong_listener = send_to_admin(Method::POST, wrong_key, json!({"port":candidate.port()}));
+    assert_eq!(drain(send(&mut admin, wrong_listener).await?).await?.0, 409);
 
     let occupied = std::net::TcpListener::bind(candidate)?;
     let response = send(&mut admin, preview()).await?;
@@ -317,6 +345,15 @@ async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_i
     drop(occupied);
 
     let receipt = receive_preview(&mut admin, preview()).await?;
+    let different_listener_receipt = receive_preview(
+        &mut admin,
+        send_to_admin(
+            Method::POST,
+            other_preview,
+            json!({"port":candidate.port()}),
+        ),
+    )
+    .await?;
     let batch_receipt = receive_preview(
         &mut admin,
         send_to_admin(
@@ -328,7 +365,8 @@ async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_i
     .await?;
     for (port, tag) in [
         (candidate.port(), &batch_receipt),
-        (secondary.port(), &receipt),
+        (candidate.port(), &different_listener_receipt),
+        (unchanged.0.port(), &receipt),
     ] {
         assert_eq!(
             drain(send(&mut admin, stage(port, Some(tag))).await?)
@@ -352,13 +390,13 @@ async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_i
     std::fs::write(&config_file, &original)?;
 
     let receipt = receive_preview(&mut admin, preview()).await?;
-    let mut web = http_client(connect(edge).await?).await?;
+    let mut web = http_client(connect(previous.0).await?).await?;
     let response = send(&mut admin, stage(candidate.port(), Some(&receipt))).await?;
     assert_eq!(response.headers()[ACTIVATION], "restart");
     assert_eq!(drain(response).await?, (200, json!({"ok":true})));
     assert_eq!(
-        get(&mut web, "edge.test", "/").await?,
-        (200, Bytes::from_static(b"original"))
+        get(&mut web, previous.1, "/").await?,
+        (200, Bytes::from_static(previous.2.as_bytes()))
     );
     assert!(TcpStream::connect(candidate).await.is_err());
 
@@ -369,10 +407,10 @@ async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_i
     assert_eq!(child.id(), Some(pid));
     assert_eq!(store.load_raw("webservice")?, Some(original));
     assert_eq!(store.load_raw("ferrumgate")?, settings);
-    let mut web = http_client(connect(edge).await?).await?;
+    let mut web = http_client(connect(previous.0).await?).await?;
     assert_eq!(
-        get(&mut web, "edge.test", "/").await?,
-        (200, Bytes::from_static(b"original"))
+        get(&mut web, previous.1, "/").await?,
+        (200, Bytes::from_static(previous.2.as_bytes()))
     );
     drop((racer, web));
 
@@ -388,11 +426,8 @@ async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_i
     drop(admin);
     assert!(!ready(&mut logs).await?);
     assert_eq!(child.id(), Some(pid));
-    assert!(TcpStream::connect(edge).await.is_err());
-    for (address, host, body) in [
-        (candidate, "edge.test", "original"),
-        (secondary, "other.test", "secondary"),
-    ] {
+    assert!(TcpStream::connect(previous.0).await.is_err());
+    for (address, host, body) in [(candidate, previous.1, previous.2), unchanged] {
         let mut web = http_client(connect(address).await?).await?;
         assert_eq!(
             get(&mut web, host, "/").await?,

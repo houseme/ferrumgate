@@ -286,7 +286,8 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
                 !key.is_empty()
                     && matches!(
                         (method, action),
-                        (&Method::POST, "port/preview") | (&Method::PUT, "port")
+                        (&Method::POST, "port/preview" | "secondary-port/preview")
+                            | (&Method::PUT, "port" | "secondary-port")
                     )
             })
     {
