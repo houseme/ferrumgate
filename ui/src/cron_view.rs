@@ -9,6 +9,7 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod cleanup;
 mod http_timeout_editor;
 mod schedule_editor;
 
@@ -280,6 +281,7 @@ enum TaskEdit {
     Remark(usize),
     Schedule(String),
     HttpTimeout { key: String, observed: u16 },
+    Cleanup(String),
 }
 
 fn task_path(key: &str, action: &str) -> Option<String> {
@@ -300,6 +302,13 @@ fn task_by_key<'a>(tasks: &'a [Task], key: &str) -> Option<&'a Task> {
     let mut matched = tasks.iter().filter(|task| task.key == key);
     let task = matched.next()?;
     matched.next().is_none().then_some(task)
+}
+
+fn close_cleanup(editing: RwSignal<Option<TaskEdit>>, notice: RwSignal<Option<&'static str>>) {
+    if matches!(editing.get_untracked(), Some(TaskEdit::Cleanup(_))) {
+        editing.set(None);
+        notice.set(None);
+    }
 }
 
 fn read_notice(error: &Error) -> &'static str {
@@ -372,6 +381,7 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested.set(1);
                             expanded.set(None);
+                            close_cleanup(editing, notice);
                         }/>
                 </div>
                 {move || matching.with(|matched| tasks.with(|result| match result {
@@ -403,11 +413,13 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                                 <button type="button" class="quiet" disabled={current <= 1}
                                     on:click=move |_| {
                                         expanded.set(None);
+                                        close_cleanup(editing, notice);
                                         requested.set(current.saturating_sub(1));
                                     }>"上一页"</button>
                                 <button type="button" class="quiet" disabled={current >= count}
                                     on:click=move |_| {
                                         expanded.set(None);
+                                        close_cleanup(editing, notice);
                                         requested.set(current.saturating_add(1));
                                     }>"下一页"</button>
                             </div>
@@ -434,6 +446,10 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                     TaskEdit::HttpTimeout { key, observed } => {
                         let task = task_by_key(rows, &key)?;
                         http_timeout_editor::editor(task, observed, tasks, editing, saving, notice)
+                    }
+                    TaskEdit::Cleanup(key) => {
+                        let task = task_by_key(rows, &key)?;
+                        cleanup::editor(task, tasks, editing, saving, notice)
                     }
                 }
             }))}
@@ -549,6 +565,7 @@ fn task_row(
     });
     let schedule = administrator.then(|| schedule_editor::button(task, editing, saving, notice));
     let timeout = administrator.then(|| http_timeout_editor::button(task, editing, saving, notice));
+    let cleanup = administrator.then(|| cleanup::button(task, editing, saving, notice));
     view! {
         <tr>
             <th scope="row">{name}</th><td>{remark}</td><td>{spec}</td>
@@ -558,6 +575,7 @@ fn task_row(
                 <button type="button" class="quiet" aria-label=history_label
                     aria-expanded=move || if expanded.with(|value| value.as_ref() == Some(&selected_key)) { "true" } else { "false" }
                     on:click=move |_| {
+                        close_cleanup(editing, notice);
                         expanded.update(|current| {
                             *current = (current.as_ref() != Some(&key)).then(|| key.clone());
                         });
@@ -565,6 +583,7 @@ fn task_row(
                 {edit}
                 {schedule}
                 {timeout}
+                {cleanup}
             </td>
         </tr>
     }
