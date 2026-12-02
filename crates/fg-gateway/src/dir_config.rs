@@ -11,7 +11,7 @@ use fg_core::events::EventBus;
 use serde::Deserialize;
 use tokio::{fs, io::AsyncReadExt};
 
-use crate::acme::Managed;
+use crate::acme::{AcmeConfig, Managed};
 use crate::config::{Config, Settings as LegacySettings, WebConfig, WebStartup};
 use crate::server::Generation;
 use crate::tls::{self, MinimumVersion, ServerTls, Tls};
@@ -54,15 +54,21 @@ async fn read_json<T: for<'de> Deserialize<'de>>(dir: &Path, name: &str) -> Resu
 /// managed state is not used by the directory certificate provider.
 pub(crate) async fn load(
     dir: &Path,
-    _managed: Arc<Managed>,
+    managed: Arc<Managed>,
     previous: Option<&Generation>,
     web_auth_events: Option<&EventBus>,
 ) -> Result<Config> {
-    load_inner(dir, previous, false, web_auth_events).await
+    load_inner(dir, previous, false, web_auth_events, Some(managed)).await
 }
 
 pub(crate) async fn check(dir: &Path) -> Result<Config> {
-    load_inner(dir, None, true, None).await
+    load_inner(dir, None, true, None, None).await
+}
+
+pub(crate) async fn acme_outbound_permitted(dir: &Path) -> bool {
+    read_json::<ManagementSettings>(dir, "ferrumgate.json")
+        .await
+        .is_ok_and(|settings| !settings.unwrap_or_default().restrict_outbound)
 }
 
 async fn load_inner(
@@ -70,6 +76,7 @@ async fn load_inner(
     previous: Option<&Generation>,
     checking: bool,
     web_auth_events: Option<&EventBus>,
+    managed: Option<Arc<Managed>>,
 ) -> Result<Config> {
     ensure!(dir.is_dir(), "配置目录 {} 不存在或不是目录", dir.display());
     // A standalone data-plane process or fgate check does not open a
@@ -112,23 +119,34 @@ async fn load_inner(
         })
         .collect();
     let https = webservice.settings.enable && listeners.iter().any(|listener| listener.tls);
-    match crate::certs::validate::preflight_acme_on_ports(&ssl_config, https, &ports) {
-        Ok(true) if checking => {
+    let issuer = async {
+        let requested =
+            crate::certs::validate::preflight_acme_on_ports(&ssl_config, https, &ports)?;
+        let issuer = AcmeConfig::from_directory(&ssl_config, dir).await?;
+        Ok::<_, anyhow::Error>((requested, issuer))
+    }
+    .await;
+    let mut acme = match issuer {
+        Ok((true, None)) if checking => {
             eprintln!(
                 "Warning: directory ACME issuance is unavailable; configured issuers will not be started"
             );
+            None
         }
-        Ok(true) => tracing::warn!(
-            "directory ACME issuance is unavailable; using certificates already on disk"
-        ),
-        Ok(false) => (),
+        Ok((true, None)) => {
+            tracing::warn!(
+                "directory ACME issuance is unavailable; using certificates already on disk"
+            );
+            None
+        }
+        Ok((_, acme)) => acme,
         Err(error) if checking => return Err(error),
-        Err(error) => tracing::warn!(
-            error = %error,
-            reason = %error.root_cause(),
-            "invalid directory ACME prerequisites; directory issuance is unavailable"
-        ),
-    }
+        Err(error) => {
+            tracing::warn!(error = %error, reason = %error.root_cause(),
+                "invalid directory ACME prerequisites; directory issuance is unavailable");
+            None
+        }
+    };
     let static_roots = listeners
         .iter()
         .filter(|_| webservice.settings.enable)
@@ -137,11 +155,25 @@ async fn load_inner(
         .map(|site| Path::new(&site.root))
         .collect::<Vec<_>>();
     match crate::certs::deploy::preflight_local(&ssl_config, dir, &static_roots).await {
-        Ok(true) if checking => {
-            eprintln!("Warning: directory local certificate deployment is unavailable");
+        Ok(targets) => {
+            let unavailable = if let Some(issuer) = &mut acme {
+                issuer.add_directory_targets(targets)
+            } else {
+                targets.len()
+            };
+            if unavailable != 0 {
+                if checking {
+                    eprintln!(
+                        "Warning: directory local certificate deployment is unavailable for some entries"
+                    );
+                } else {
+                    tracing::warn!(
+                        unavailable,
+                        "directory local certificate deployment is unavailable for some entries"
+                    );
+                }
+            }
         }
-        Ok(true) => tracing::warn!("directory local certificate deployment is unavailable"),
-        Ok(false) => (),
         Err(error) if checking => return Err(error),
         Err(error) => tracing::warn!(
             error = %error,
@@ -149,7 +181,13 @@ async fn load_inner(
             "invalid directory local certificate deployment target"
         ),
     }
-    let ssl_state = crate::certs::load_config(dir, ssl_config).await;
+    if let Some(issuer) = &acme {
+        for path in issuer.protected_paths() {
+            fg_core::fsperm::protect(path);
+        }
+    }
+    let ssl_state =
+        crate::certs::load_config(dir, ssl_config, managed.filter(|_| acme.is_some())).await;
     let upstream_ca = (!management.upstream_ca_file.is_empty())
         .then(|| std::path::PathBuf::from(&management.upstream_ca_file));
     let Tls { client, .. } = tls::load(
@@ -279,7 +317,7 @@ async fn load_inner(
         disabled_modules: management.disabled_modules.clone(),
         settings: legacy_settings,
         web,
-        acme: None,
+        acme,
         tcp_forward,
         udp_forward,
         certs: Arc::new(ssl_state),

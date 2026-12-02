@@ -540,11 +540,15 @@ struct ManagementService {
     process_start: (SystemTime, Instant),
 }
 
-fn mount_directory_routes(router: ApiRouter, store: &Arc<ConfigStore>) -> ApiRouter {
+fn mount_directory_routes(
+    router: ApiRouter,
+    store: &Arc<ConfigStore>,
+    certificates: Option<fg_gateway::DirectoryCertificates>,
+) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
     let router = web_admin::mount(router, store.clone());
     let router = portforward_admin::mount(router, store.clone());
-    cert_admin::mount(router, store.clone())
+    cert_admin::mount(router, store.clone(), certificates)
 }
 
 fn mount_restart_route(router: ApiRouter, restart: RestartTrigger) -> ApiRouter {
@@ -672,7 +676,7 @@ pub(crate) fn export_api_docs(
         )
         .with_settings(settings.clone(), accounts.clone(), None);
     let router = mount_restart_route(router, RestartTrigger::default());
-    let router = mount_directory_routes(router, &store);
+    let router = mount_directory_routes(router, &store, None);
     let router = mount_api_docs_modules(router, &store, &settings, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
@@ -992,7 +996,7 @@ impl ManagementService {
         } = self;
         let started = settings.snapshot();
         #[cfg(any(feature = "mod-webdav", feature = "mod-ftp"))]
-        if shared_config_dir && let Some(certificates) = ready.directory_certificates {
+        if shared_config_dir && let Some(certificates) = ready.directory_certificates.clone() {
             modules.attach_directory_tls(certificates);
         }
         let updates = settings.subscribe();
@@ -1074,7 +1078,7 @@ impl ManagementService {
             .with_settings(settings.clone(), accounts.clone(), on_guarded_restart);
         let router = mount_restart_route(router, restart.clone());
         let router = if shared_config_dir {
-            mount_directory_routes(router, &store)
+            mount_directory_routes(router, &store, ready.directory_certificates)
         } else {
             router
         };

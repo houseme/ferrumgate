@@ -25,6 +25,7 @@ const EAB_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 #[tokio::test]
 async fn migrates_legacy_http01_into_directory_acme_preflight() -> Result<()> {
     let source = tempfile::tempdir()?;
+    Ca::new()?.write(source.path())?;
     let source_path = source.path().join("legacy.toml");
     let target = source.path().join("config");
     let report_path = source.path().join("report.json");
@@ -40,6 +41,7 @@ accept_terms = true
 state_dir = "fixture-private-state"
 challenge_listen = "127.0.0.1:18080"
 renew_before_hours = 50
+ca_file = "ca.pem"
 "#;
     let migrate = async || -> Result<std::process::Output> {
         Ok(timeout(
@@ -86,6 +88,8 @@ renew_before_hours = 50
     assert_eq!(config["challenge"], "http");
     assert_eq!(config["httpPort"], 18080);
     assert_eq!(config["ca"], "letsencrypt-staging");
+    assert_eq!(config["caFile"], json!(source.path().join("ca.pem")));
+    assert!(config.get("acceptTerms").is_none());
     assert!(config.get("credentials").is_none() && config.get("provider").is_none());
     assert_eq!(ssl["settings"]["renewBeforeDays"], 3);
     let report = std::fs::read_to_string(report_path)?;
@@ -649,6 +653,134 @@ challenge_listen = "127.0.0.1:0"
     }
     assert!(!Gateway::check(directory.path(), &config(&routes, "", &valid)).await?);
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_http01_issues_restores_and_renews() -> Result<()> {
+    let ca = pebble(false).await?;
+    let directory = tempfile::tempdir()?;
+    let deployment = tempfile::tempdir()?;
+    let state = directory.path().join("issuer");
+    std::fs::create_dir(&state)?;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    let web = json!({
+        "settings":{"enable":true},
+        "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1","port":0,"tls":true,
+            "sites":[{"key":"app","enable":true,"domains":["acme.example.test"],
+                      "siteType":"text","textBody":"secured"}]}]
+    });
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&web)?,
+    )?;
+    let ssl = json!({
+        "settings":{"enable":true},
+        "certs":[{"key":"issuer","remark":"issuer","enable":true,"source":"acme",
+          "deploys":[{"key":"local","enable":true,"type":"local","dir":deployment.path()}],
+          "acme":{"domains":["acme.example.test"],"challenge":"http","acceptTerms":true,
+            "email":"ops@example.test","stateDir":"issuer","network":"tcp4","httpPort":ca.challenge.port(),
+            "ca":"custom","directoryUrl":format!("https://localhost:{}/dir",ca.api.port()),
+            "caFile":ca.files.path().join("ca.pem")}}]
+    });
+    std::fs::write(directory.path().join("ssl.json"), serde_json::to_vec(&ssl)?)?;
+    let output = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["check", "--dir"])
+        .arg(directory.path())
+        .output()
+        .await?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(std::fs::read_dir(&state)?.next().is_none());
+
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    gateway.wait_log("ACME certificate installed").await?;
+    let certificate = wait_for_directory_certificate(gateway.addr, ca.root.clone()).await?;
+    let deployed_path = deployment.path().join("current/fullchain.pem");
+    let deployed = timeout(DEADLINE, async {
+        loop {
+            match std::fs::read(&deployed_path) {
+                Ok(pem) => return Ok::<_, std::io::Error>(pem),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    sleep(Duration::from_millis(20)).await
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    })
+    .await??;
+    assert_eq!(CertificateDer::from_pem_slice(&deployed)?, certificate);
+    assert_eq!(
+        std::fs::metadata(deployment.path().join("current/privkey.pem"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let account = std::fs::read(state.join("account.json"))?;
+    gateway.signal("-TERM").await?;
+    gateway.wait_exit().await?;
+
+    let mut restored = Gateway::spawn_directory(gateway.dir).await?;
+    assert_eq!(
+        presented_certificate(restored.addr, ca.root.clone()).await?,
+        certificate
+    );
+    restored.signal("-TERM").await?;
+    restored.wait_exit().await?;
+
+    std::fs::write(
+        deployment.path().join(".fgate-acme/owner"),
+        b"fixture-other-owner",
+    )?;
+    install_near_expiry_fixture(&state.join("identity.pem"))?;
+    let mut renewed = Gateway::spawn_directory(restored.dir).await?;
+    renewed.wait_log("ACME certificate installed").await?;
+    let next = wait_for_directory_certificate(renewed.addr, ca.root.clone()).await?;
+    assert_ne!(next, certificate);
+    assert_eq!(std::fs::read(&deployed_path)?, deployed);
+    assert_eq!(std::fs::read(state.join("account.json"))?, account);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(renewed.dir.path().join("ssl.json"))?)?,
+        ssl
+    );
+    renewed.signal("-TERM").await?;
+    renewed.wait_exit().await?;
+
+    let mut paused = ssl;
+    paused["settings"]["enable"] = false.into();
+    std::fs::write(
+        renewed.dir.path().join("ssl.json"),
+        serde_json::to_vec(&paused)?,
+    )?;
+    let mut paused = Gateway::spawn_directory(renewed.dir).await?;
+    assert_eq!(
+        presented_certificate(paused.addr, ca.root.clone()).await?,
+        next
+    );
+    assert!(TcpStream::connect(ca.challenge).await.is_err());
+    paused.signal("-TERM").await?;
+    paused.wait_exit().await?;
+    Ok(())
+}
+
+async fn wait_for_directory_certificate(
+    address: SocketAddr,
+    root: CertificateDer<'static>,
+) -> Result<CertificateDer<'static>> {
+    timeout(DEADLINE, async {
+        loop {
+            if let Ok(certificate) = presented_certificate(address, root.clone()).await {
+                return certificate;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("directory ACME certificate did not reach live SNI")
 }
 
 #[tokio::test]

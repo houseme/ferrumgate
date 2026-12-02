@@ -23,6 +23,19 @@ fn default_key() -> String {
 }
 
 impl DeployTarget {
+    pub(crate) fn from_directory(directory: PathBuf, target: &crate::certs::model::Deploy) -> Self {
+        let (fullchain_name, key_name) = if target.cert_name.is_empty() {
+            (default_chain(), default_key())
+        } else {
+            (target.cert_name.clone(), target.key_name.clone())
+        };
+        Self {
+            directory,
+            fullchain_name,
+            key_name,
+        }
+    }
+
     pub(crate) fn migration_draft(
         &self,
         config_dir: &Path,
@@ -151,6 +164,13 @@ impl DeployTarget {
 
         const STORE: &str = ".fgate-acme";
         const MARKER: &[u8] = b"ferrumgate acme generation 1\n";
+        let root = fs::symlink_metadata(&self.directory)?;
+        ensure!(
+            root.is_dir()
+                && root.permissions().mode() & 0o022 == 0
+                && fs::canonicalize(&self.directory)? == self.directory,
+            "deployment directory changed since validation"
+        );
         let store = self.directory.join(STORE);
         match fs::DirBuilder::new().mode(0o700).create(&store) {
             Ok(()) => {}

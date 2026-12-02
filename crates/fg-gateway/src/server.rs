@@ -122,9 +122,18 @@ pub struct ManagementReady {
 }
 
 /// DNS certificate lookup in the current directory configuration generation.
+#[derive(Clone)]
 pub struct DirectoryCertificates(Arc<ArcSwap<Generation>>);
 
 impl DirectoryCertificates {
+    pub fn list(
+        &self,
+        config: &crate::certs::model::FileConfig,
+        now: std::time::SystemTime,
+    ) -> serde_json::Value {
+        crate::certs::routes::list_view_with_runtime(config, now, self.0.load().certs.as_ref())
+    }
+
     /// Reports whether the current generation can select a time-valid DNS certificate.
     pub fn has_valid_dns_certificate(&self) -> bool {
         let now = std::time::SystemTime::now();
@@ -372,8 +381,8 @@ async fn serve_gateway(
     }
     let settings = config.settings.clone();
     let acme_config = config.acme.clone();
-    let certificates = match &acme_config {
-        Some(acme) if enabled.contains(Certificates::ID) => Some(
+    let mut certificates = match &acme_config {
+        Some(acme) if !directory_config && enabled.contains(Certificates::ID) => Some(
             Certificates::prepare(acme.clone(), managed.clone())
                 .await
                 .context("prepare ssl")?,
@@ -449,6 +458,17 @@ async fn serve_gateway(
         };
         extra_http.push(socket);
     }
+    if let Some(acme) = &acme_config
+        && directory_config
+        && enabled.contains(Certificates::ID)
+    {
+        match Certificates::prepare(acme.clone(), managed.clone()).await {
+            Ok(runtime) => certificates = Some(runtime),
+            Err(error) => tracing::warn!(%error, "directory HTTP-01 issuer could not start"),
+        }
+        managed.register_directory(acme, certificates.is_some() && acme.can_order());
+        state.load().certs.refresh_acme();
+    }
     let ready_addr = if let Some(addr) = http_addr {
         Some(addr)
     } else if let Some(l4) = &l4 {
@@ -492,6 +512,20 @@ async fn serve_gateway(
         });
     }
     if let Some(certificates) = certificates {
+        if directory_config {
+            let generations = state.clone();
+            let issuer = managed.clone();
+            let mut issuer_drain = drain_rx.clone();
+            modules.spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = issuer_drain.changed() => break,
+                        _ = issuer.identity_changed.notified() => generations.load().certs.refresh_acme(),
+                    }
+                }
+            });
+        }
         start(certificates, drain_rx.clone(), &mut modules);
     }
     let events = events.unwrap_or_default();
@@ -579,6 +613,7 @@ async fn serve_gateway(
                 );
                 let next = Arc::new(Generation::new(next, web_bans.clone()));
                 state.store(next.clone());
+                next.certs.refresh_acme();
                 publications.send_replace(next);
                 Ok::<_, anyhow::Error>(())
             };
@@ -623,7 +658,7 @@ async fn serve_gateway(
     shutdown_result.context("wait for gateway shutdown")
 }
 
-async fn bind_web_listener(
+pub(crate) async fn bind_web_listener(
     binding: crate::web::model::ListenerBind,
 ) -> std::io::Result<TcpListener> {
     if !binding.ipv6_only {

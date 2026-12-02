@@ -4,19 +4,20 @@ use anyhow::{Context, Result, ensure};
 use fg_core::fsperm::overlap;
 
 use super::model::{Deploy, DeployKind, FileConfig};
-use crate::cert_deploy::{checked_directory, valid_file_pair};
+use crate::cert_deploy::{DeployTarget, checked_directory, valid_file_pair};
 
 /// Validate the local targets selected for startup from the saved configuration.
-pub(crate) async fn preflight_local(
-    config: &FileConfig,
+pub(crate) async fn preflight_local<'a>(
+    config: &'a FileConfig,
     config_dir: &Path,
     static_roots: &[&Path],
-) -> Result<bool> {
-    let mut directories = Vec::new();
+) -> Result<Vec<(&'a str, DeployTarget)>> {
+    let mut targets = Vec::new();
     for (cert_index, cert) in config.certs.iter().enumerate() {
         if !cert.enable {
             continue;
         }
+        let mut active = 0;
         for (index, target) in cert.deploys.iter().enumerate() {
             let legacy_placeholder = target.kind.is_none()
                 && target.dir.is_empty()
@@ -25,20 +26,29 @@ pub(crate) async fn preflight_local(
             if !target.enable || legacy_placeholder {
                 continue;
             }
-            let directory = preflight_target(target, config_dir, static_roots, &directories)
+            active += 1;
+            ensure!(
+                active <= crate::acme::MAX_DEPLOY_TARGETS,
+                "each certificate supports up to {} active local deployment targets",
+                crate::acme::MAX_DEPLOY_TARGETS
+            );
+            let directory = preflight_target(target, config_dir, static_roots, &targets)
                 .await
                 .with_context(|| format!("ssl.json certs[{cert_index}].deploys[{index}]"))?;
-            directories.push(directory);
+            targets.push((
+                cert.key.as_str(),
+                DeployTarget::from_directory(directory, target),
+            ));
         }
     }
-    Ok(!directories.is_empty())
+    Ok(targets)
 }
 
 async fn preflight_target(
     target: &Deploy,
     config_dir: &Path,
     static_roots: &[&Path],
-    approved: &[PathBuf],
+    approved: &[(&str, DeployTarget)],
 ) -> Result<PathBuf> {
     ensure!(
         target.kind == Some(DeployKind::Local),
@@ -61,7 +71,9 @@ async fn preflight_target(
         "local deployment directory overlaps a configured static site"
     );
     ensure!(
-        !approved.iter().any(|old| overlap(&path, old)),
+        !approved
+            .iter()
+            .any(|(_, old)| overlap(&path, &old.directory)),
         "local deployment directories must be separate"
     );
     Ok(path)

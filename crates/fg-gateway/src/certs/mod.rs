@@ -160,31 +160,48 @@ pub struct SslState {
     /// Mirror of what is currently published in the provider.
     loaded: Mutex<Vec<Arc<LoadedCert>>>,
     file_sources: ArcSwap<ActiveFileSources>,
+    managed: Option<Arc<crate::acme::Managed>>,
 }
 
 /// Loads `config_dir/ssl.json` and builds the initial certificate
 /// state. A present-but-broken `ssl.json` fails module initialization;
 /// a failing single entry only excludes itself from the index.
 pub async fn load(config_dir: &Path) -> Result<SslState, anyhow::Error> {
-    Ok(load_config(config_dir, read_config(config_dir).await?).await)
+    Ok(load_config(config_dir, read_config(config_dir).await?, None).await)
 }
 
 /// Builds certificate state from the same snapshot used by directory preflight.
-pub(crate) async fn load_config(config_dir: &Path, config: FileConfig) -> SslState {
+pub(crate) async fn load_config(
+    config_dir: &Path,
+    config: FileConfig,
+    managed: Option<Arc<crate::acme::Managed>>,
+) -> SslState {
     let (loaded, failures) = collect_config(config_dir, &config).await;
     let file_sources = ActiveFileSources::from_config(&config);
     let provider = Provider::empty();
     provider.publish(CertIndex::build(loaded.iter().cloned()));
-    SslState {
+    let state = SslState {
         provider: Arc::new(provider),
         settings: RwLock::new(config.settings),
         failures: Mutex::new(failures),
         loaded: Mutex::new(loaded),
         file_sources: ArcSwap::from_pointee(file_sources),
-    }
+        managed,
+    };
+    state.refresh_acme();
+    state
 }
 
 impl SslState {
+    pub(crate) fn acme_status(
+        &self,
+        cert: &Cert,
+    ) -> (bool, Option<Arc<crate::acme::ManagedCertificate>>) {
+        self.managed
+            .as_ref()
+            .map_or((false, None), |managed| managed.directory_status(cert))
+    }
+
     /// The certificate surface shared with TLS acceptors.
     pub fn provider(&self) -> Arc<Provider> {
         Arc::clone(&self.provider)
@@ -231,10 +248,46 @@ impl SslState {
 
     /// Replaces the published index (bumping the provider version) and
     /// the summary/metrics mirror, keeping both in step.
-    fn publish(&self, loaded: Vec<Arc<LoadedCert>>) {
+    fn publish(&self, mut loaded: Vec<Arc<LoadedCert>>) {
+        let mut active = self.loaded.lock().expect("loaded 锁");
+        self.overlay_acme(&mut loaded);
         self.provider
             .publish(CertIndex::build(loaded.iter().cloned()));
-        *self.loaded.lock().expect("loaded 锁") = loaded;
+        *active = loaded;
+    }
+
+    fn overlay_acme(&self, loaded: &mut Vec<Arc<LoadedCert>>) -> bool {
+        let Some(certificate) = self
+            .managed
+            .as_ref()
+            .and_then(|managed| managed.certificate.load_full())
+            .and_then(|certificate| certificate.directory.clone())
+        else {
+            return false;
+        };
+        if let Some(active) = loaded
+            .iter_mut()
+            .find(|item| item.entry == certificate.entry)
+        {
+            if Arc::ptr_eq(active, &certificate) {
+                return false;
+            }
+            *active = certificate;
+        } else {
+            loaded.push(certificate);
+        }
+        true
+    }
+
+    pub(crate) fn refresh_acme(&self) {
+        if self.managed.is_none() {
+            return;
+        }
+        let mut loaded = self.loaded.lock().expect("loaded 锁");
+        if self.overlay_acme(&mut loaded) {
+            self.provider
+                .publish(CertIndex::build(loaded.iter().cloned()));
+        }
     }
 
     /// Classifies the published certificates (§3.3 展示与观测):
@@ -388,6 +441,12 @@ impl SslState {
         let mut loaded = Vec::new();
         let mut failures = Failures::default();
         for cert in config.certs.iter().filter(|cert| cert.enable) {
+            if let (_, Some(active)) = self.acme_status(cert)
+                && let Some(certificate) = &active.directory
+            {
+                loaded.push(certificate.clone());
+                continue;
+            }
             // 退避期内跳过：沿用上一份证书与失败记录，interval 后再查。
             if cert.source == CertSource::Acme
                 && outstanding
@@ -404,8 +463,6 @@ impl SslState {
             }
             match crate::certs::source::load_entry(cert, config_dir).await {
                 Ok(Some(loaded_cert)) => {
-                    // TODO(WP-32): needs_renewal 命中后在这里接入真实签发；
-                    // 本批次只把原因记入 failures，下一轮按退避重试。
                     if cert.source == CertSource::Acme
                         && let Some(reason) =
                             renewal_reason(cert, Some(&loaded_cert.info), &settings, now)
@@ -422,7 +479,6 @@ impl SslState {
                         loaded.push(Arc::clone(kept));
                     }
                     if cert.source == CertSource::Acme {
-                        // TODO(WP-32): 在这里触发首次签发。
                         failures.insert(
                             cert.key.clone(),
                             (RenewalReason::NotIssued.message().to_owned(), now_instant),
@@ -533,6 +589,16 @@ fn renewal_reason(
     if cert.cert_pem.trim().is_empty() {
         return Some(RenewalReason::NotIssued);
     }
+    renewal_reason_for(cert, info, &cert.issued_profile, settings, now)
+}
+
+fn renewal_reason_for(
+    cert: &Cert,
+    info: Option<&CertInfo>,
+    issued_profile: &str,
+    settings: &Settings,
+    now: SystemTime,
+) -> Option<RenewalReason> {
     let Some(info) = info else {
         return Some(RenewalReason::InvalidCertificate);
     };
@@ -540,7 +606,7 @@ fn renewal_reason(
     if actual.is_none() || actual != configured_identifiers(cert) {
         return Some(RenewalReason::IdentifiersChanged);
     }
-    if cert.issued_profile != configured_profile(cert) {
+    if issued_profile != configured_profile(cert) {
         return Some(RenewalReason::ProfileChanged);
     }
     let (Some(start), Some(end)) = (info.not_before, info.not_after) else {
@@ -949,6 +1015,7 @@ mod tests {
     fn metrics_and_selfcheck() {
         let now = SystemTime::now();
         let state = SslState {
+            managed: None,
             provider: Arc::new(Provider::empty()),
             settings: RwLock::new(default_settings()),
             failures: Mutex::new(Failures::from([(

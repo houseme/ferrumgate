@@ -102,7 +102,11 @@ struct DeleteUploads {
     keys: Vec<String>,
 }
 
-pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
+pub(super) fn mount(
+    router: ApiRouter,
+    store: Arc<ConfigStore>,
+    runtime: Option<fg_gateway::DirectoryCertificates>,
+) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(MAX_CERT_CONFIG_WORKERS));
     let (list_store, list_workers) = (store.clone(), workers.clone());
     let (upload_store, upload_workers) = (store.clone(), workers.clone());
@@ -116,8 +120,12 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
     let (settings_store, settings_workers) = (store.clone(), workers.clone());
     router
         .route(Method::GET, CERTS, "List certificate entries", move || {
-            with_config(list_store, list_workers, |_, _, config| {
-                Ok(list_view(&config, SystemTime::now()))
+            with_config(list_store, list_workers, move |_, _, config| {
+                let now = SystemTime::now();
+                Ok(runtime.map_or_else(
+                    || list_view(&config, now),
+                    |runtime| runtime.list(&config, now),
+                ))
             })
         })
         .route(
