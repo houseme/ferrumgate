@@ -162,11 +162,15 @@ impl MountRootList {
             .ok_or(Error::BadResponse)
     }
 
-    fn for_directory(self, directory: &str) -> Result<Vec<MountRootListEntry>, Error> {
+    fn for_directory(self, directory: &str) -> Result<EntryResult, Error> {
         if self.path.as_deref() != Some(directory) {
             return Err(Error::BadResponse);
         }
-        self.into_entries()
+        let writable = self.read_only == Some(false);
+        Ok(EntryResult::Entries {
+            entries: self.into_entries()?,
+            writable,
+        })
     }
 
     fn for_root(self, mount_writable: bool) -> Result<RootResult, Error> {
@@ -278,7 +282,10 @@ impl EntryStatResponse {
 enum EntryResult {
     Directory,
     File(FileMetadata),
-    Entries(Vec<MountRootListEntry>),
+    Entries {
+        entries: Vec<MountRootListEntry>,
+        writable: bool,
+    },
 }
 
 struct EntryRead {
@@ -341,8 +348,7 @@ impl RootOperation {
                 .and_then(|response| response.for_target(name, target, is_dir)),
             Self::List => api::get::<MountRootList>(path)
                 .await
-                .and_then(|response| response.for_directory(target))
-                .map(EntryResult::Entries),
+                .and_then(|response| response.for_directory(target)),
         }
     }
 }
@@ -512,7 +518,7 @@ impl EntryRead {
                     && read.name == name
             })
             .and_then(|read| match read.outcome {
-                Some(Ok(EntryResult::Entries(entries))) => Some(entries),
+                Some(Ok(EntryResult::Entries { entries, .. })) => Some(entries),
                 _ => read.retained_entries,
             });
         Self {
@@ -539,7 +545,7 @@ impl EntryRead {
 
     fn current_entries(&self) -> Option<&[MountRootListEntry]> {
         match self.outcome.as_ref()? {
-            Ok(EntryResult::Entries(entries)) => Some(entries),
+            Ok(EntryResult::Entries { entries, .. }) => Some(entries),
             _ => None,
         }
     }
@@ -646,6 +652,7 @@ impl RootPanel {
     fn new() -> Self {
         let read = RwSignal::new(None::<RootRead>);
         let child = RwSignal::new(None::<EntryRead>);
+        let creation = RwSignal::new(DirectoryCreation::Editing(None));
         let transfer = RwSignal::new(transfer::State::Editing(None));
         let upload = RwSignal::new(upload::State::Idle);
         Self {
@@ -655,12 +662,13 @@ impl RootPanel {
             child,
             child_entry: RwSignal::new(None::<EntryRead>),
             child_directory: DirectoryPage::new(child, EntryRead::entries),
-            creation: RwSignal::new(DirectoryCreation::Editing(None)),
+            creation,
             transfer,
             upload,
             refresh_required: Memo::new(move |_| {
                 transfer.with(transfer::State::needs_refresh)
                     || upload.with(upload::State::needs_refresh)
+                    || creation.with(|state| matches!(state, DirectoryCreation::NeedsRefresh(_)))
             }),
         }
     }
@@ -1224,9 +1232,11 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
             },
         )
     });
-    let create_directory =
-        (valid_mount_key(&read.key) && read.writable(&read.key) && !root.refresh_required.get())
-            .then(|| create_directory_view(read.key.clone(), read.name.clone(), root, pending));
+    let create_directory = (valid_mount_key(&read.key)
+        && read.writable(&read.key)
+        && root.child.with(Option::is_none)
+        && !root.refresh_required.get())
+    .then(|| create_directory_view(read.key.clone(), read.name.clone(), None, root, pending));
     let upload_file = upload::view(read, root, pending);
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="mount-root-check-heading"
@@ -1257,20 +1267,69 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
     }
 }
 
-fn validate_directory_creation(read: &RootRead, key: &str, name: &str) -> Result<(), &'static str> {
+fn writable_directory_entries<'a>(
+    read: &'a RootRead,
+    key: &str,
+    child: Option<&'a EntryRead>,
+) -> Option<&'a [MountRootListEntry]> {
     if !valid_mount_key(key) || !read.writable(key) {
-        return Err("请重新读取可写挂载的根目录清单。");
+        return None;
     }
+    let Some(child) = child else {
+        return read.current_entries();
+    };
+    if child.key != key
+        || child.parent.is_some()
+        || !current_entry(read, key, child.index, &child.name, true)
+    {
+        return None;
+    }
+    match child.outcome.as_ref()? {
+        Ok(EntryResult::Entries {
+            entries,
+            writable: true,
+        }) => Some(entries),
+        _ => None,
+    }
+}
+
+fn directory_creation_path(
+    read: &RootRead,
+    key: &str,
+    child: Option<&EntryRead>,
+    name: &str,
+) -> Result<String, &'static str> {
+    let entries =
+        writable_directory_entries(read, key, child).ok_or("请重新读取可写目录的清单。")?;
     if name.len() > MAX_BASENAME_BYTES || !valid_entry_segment(name) {
         return Err("请输入合法的单个目录名称，最多 255 字节。");
     }
-    if read
-        .current_entries()
-        .is_some_and(|entries| entries.iter().any(|entry| entry.name == name))
-    {
+    if entries.iter().any(|entry| entry.name == name) {
         return Err("同名条目已存在。");
     }
-    Ok(())
+    let path = child.map_or_else(|| name.to_owned(), |child| format!("{}/{name}", child.name));
+    if path.len() > MAX_ENTRY_PATH_BYTES {
+        return Err("目录路径超过 4096 字节。");
+    }
+    Ok(path)
+}
+
+fn current_directory_creation_path(
+    root: RootPanel,
+    key: &str,
+    parent: Option<&str>,
+    name: &str,
+) -> Result<String, &'static str> {
+    root.read.with_untracked(|read| {
+        let read = read.as_ref().ok_or("请重新读取可写目录的清单。")?;
+        root.child.with_untracked(|child| {
+            let child = child.as_ref();
+            if child.map(|listing| listing.name.as_str()) != parent {
+                return Err("目录选择已变化，请重新核对。");
+            }
+            directory_creation_path(read, key, child, name)
+        })
+    })
 }
 
 fn directory_creation_error(error: Error) -> DirectoryCreation {
@@ -1289,26 +1348,27 @@ fn directory_creation_error(error: Error) -> DirectoryCreation {
 fn confirm_directory_creation(
     key: &str,
     mount_name: &str,
-    name: String,
+    parent: Option<&str>,
+    target: String,
     root: RootPanel,
     pending: Memo<bool>,
 ) {
     if pending.get_untracked()
         || root.refresh_required.get_untracked()
         || !root.creation.with_untracked(
-            |state| matches!(state, DirectoryCreation::Review(proposal) if proposal == &name),
+            |state| matches!(state, DirectoryCreation::Review(proposal) if proposal == &target),
         )
     {
         return;
     }
-    let validation = root.read.with_untracked(|read| {
-        read.as_ref()
-            .ok_or("请重新读取可写挂载的根目录清单。")
-            .and_then(|read| validate_directory_creation(read, key, &name))
-    });
-    if let Err(message) = validation {
-        root.creation.set(DirectoryCreation::Editing(Some(message)));
-        return;
+    let name = target.rsplit('/').next().unwrap_or_default();
+    match current_directory_creation_path(root, key, parent, name) {
+        Ok(path) if path == target => {}
+        outcome => {
+            let message = outcome.err().unwrap_or("目录选择已变化，请重新核对。");
+            root.creation.set(DirectoryCreation::Editing(Some(message)));
+            return;
+        }
     }
     let Some(list_path) = local_file_path(key, RootOperation::List) else {
         return;
@@ -1316,18 +1376,29 @@ fn confirm_directory_creation(
     let path = format!("api/storage/files/{key}/mkdir");
     let key = key.to_owned();
     let mount_name = mount_name.to_owned();
+    let parent = parent.map(str::to_owned);
     root.creation.set(DirectoryCreation::Pending);
     root.transfer.set(transfer::State::Editing(None));
     spawn_local(async move {
-        let result = api::post::<CreatedDirectory>(&path, &CreateDirectory { path: &name })
+        let result = api::post::<CreatedDirectory>(&path, &CreateDirectory { path: &target })
             .await
-            .and_then(|response| response.confirm(&name));
+            .and_then(|response| response.confirm(&target));
         let state = match result {
+            Ok(()) if let Some(parent) = parent.as_deref() => {
+                if refresh_created_child(root, list_path, parent, &target).await {
+                    DirectoryCreation::Complete
+                } else {
+                    DirectoryCreation::NeedsRefresh("服务已确认创建，请重新读取清单以核对新目录。")
+                }
+            }
             Ok(()) => {
                 if begin_root_read(root, &key, &mount_name, RootOperation::List) {
                     load_root(root, list_path, RootOperation::List, true).await;
                 }
                 DirectoryCreation::Complete
+            }
+            Err(Error::Http(409)) if parent.is_some() => {
+                DirectoryCreation::NeedsRefresh("同名条目已存在，请重新读取目录清单。")
             }
             Err(error) => directory_creation_error(error),
         };
@@ -1335,14 +1406,55 @@ fn confirm_directory_creation(
     });
 }
 
+async fn refresh_created_child(
+    root: RootPanel,
+    list_path: String,
+    parent: &str,
+    target: &str,
+) -> bool {
+    let started = root.child.try_update(|slot| {
+        let Some(current) = slot.as_mut().filter(|current| current.name == parent) else {
+            return false;
+        };
+        current.outcome = None;
+        current.retained_entries = None;
+        true
+    }) == Some(true);
+    if !started {
+        return false;
+    }
+    root.child_entry.set(None);
+    let encoded = String::from(web_sys::js_sys::encode_uri_component(parent));
+    let uri = format!("{list_path}?path={encoded}");
+    let outcome = RootOperation::List
+        .load_entry(&uri, parent, parent, true)
+        .await;
+    let confirmed = matches!(&outcome, Ok(EntryResult::Entries { entries, .. }) if
+        entries.iter().any(|entry| entry.is_dir && entry.read_target(Some(parent)) == Some(target)));
+    batch(|| {
+        let updated = root.child.try_update(|slot| {
+            slot.as_mut().is_some_and(|read| {
+                read.finish(outcome);
+                true
+            })
+        }) == Some(true);
+        if updated {
+            root.child_directory.clamp_page();
+        }
+        updated && confirmed
+    })
+}
+
 fn create_directory_view(
     key: String,
     mount_name: String,
+    parent: Option<String>,
     root: RootPanel,
     pending: Memo<bool>,
 ) -> impl IntoView {
     let input = NodeRef::<leptos::html::Input>::new();
     let prepare_key = key.clone();
+    let prepare_parent = parent.clone();
     let prepare = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
         if pending.get_untracked()
@@ -1360,19 +1472,16 @@ fn create_directory_view(
             return;
         };
         let name = input.value();
-        let validation = root.read.with_untracked(|read| {
-            read.as_ref()
-                .ok_or("请重新读取可写挂载的根目录清单。")
-                .and_then(|read| validate_directory_creation(read, &prepare_key, &name))
-        });
+        let validation =
+            current_directory_creation_path(root, &prepare_key, prepare_parent.as_deref(), &name);
         root.creation.set(match validation {
-            Ok(()) => DirectoryCreation::Review(name),
+            Ok(path) => DirectoryCreation::Review(path),
             Err(message) => DirectoryCreation::Editing(Some(message)),
         });
     };
     view! {
         <section class="configuration-panel" aria-labelledby="mount-mkdir-heading">
-            <h3 id="mount-mkdir-heading">"新建根目录项"</h3>
+            <h3 id="mount-mkdir-heading">{if parent.is_some() { "在当前子目录新建目录" } else { "新建根目录项" }}</h3>
             <form class="perf-card-body" on:submit=prepare>
                 <label for="mount-mkdir-name">"目录名称"</label>
                 <input id="mount-mkdir-name" type="text" maxlength=MAX_BASENAME_BYTES
@@ -1380,17 +1489,18 @@ fn create_directory_view(
                         !matches!(state, DirectoryCreation::Editing(_) | DirectoryCreation::Complete)
                     })/>
                 {move || root.creation.with(|state| match state {
-                    DirectoryCreation::Review(name) => {
-                        let target = name.clone();
-                        let label = format!("在当前挂载根目录新建「{name}」？");
+                    DirectoryCreation::Review(path) => {
+                        let target = path.clone();
+                        let label = format!("在当前挂载中新建目录「{path}」？");
                         let key = key.clone();
                         let mount_name = mount_name.clone();
+                        let parent = parent.clone();
                         view! {
                             <p class="configuration-message" role="status">{label}</p>
                             <button type="button" class="quiet" disabled=move || pending.get()
                                 on:click=move |_| root.creation.set(DirectoryCreation::Editing(None))>"取消"</button>
                             <button type="button" disabled=move || pending.get()
-                                on:click=move |_| confirm_directory_creation(&key, &mount_name, target.clone(), root, pending)>"确认新建目录"</button>
+                                on:click=move |_| confirm_directory_creation(&key, &mount_name, parent.as_deref(), target.clone(), root, pending)>"确认新建目录"</button>
                         }.into_any()
                     }
                     DirectoryCreation::Pending => view! {
@@ -1723,6 +1833,7 @@ fn entry_read_button(
                         retains
                     }) == Some(true);
                     if matches!(operation, RootOperation::List) {
+                        root.creation.set(DirectoryCreation::Editing(None));
                         if !retains_directory {
                             root.child_directory.reset();
                         }
@@ -1731,7 +1842,7 @@ fn entry_read_button(
                 });
                 spawn_local(async move {
                     let outcome = operation.load_entry(&path, &name, &target, is_dir).await;
-                    let refreshed_directory = matches!(&outcome, Ok(EntryResult::Entries(_)));
+                    let refreshed_directory = matches!(&outcome, Ok(EntryResult::Entries { .. }));
                     batch(|| {
                         let updated = selected.try_update(|read| {
                             read.as_mut().map(|read| read.finish(outcome)).is_some()
@@ -1903,8 +2014,23 @@ fn entry_read_view(
             {entry_download_link(read, root, pending)}
         }
         .into_any(),
-        Some(Ok(EntryResult::Entries(_))) => ().into_any(),
+        Some(Ok(EntryResult::Entries { .. })) => ().into_any(),
     };
+    let create_directory = (!root.refresh_required.get())
+        .then(|| {
+            root.read.with(|loaded| {
+                let loaded = loaded.as_ref()?;
+                writable_directory_entries(loaded, &read.key, Some(read))?;
+                Some(create_directory_view(
+                    read.key.clone(),
+                    loaded.name.clone(),
+                    Some(read.name.clone()),
+                    root,
+                    pending,
+                ))
+            })
+        })
+        .flatten();
     let directory = read.entries().map(|entries| {
         directory_list_view(
             entries,
@@ -1926,6 +2052,7 @@ fn entry_read_view(
                 <p class="configuration-message" role="status">"显示上次读取的清单，条目操作暂不可用。"</p>
             })}
             {directory}
+            {create_directory}
         </section>
     }
 }
@@ -2093,10 +2220,10 @@ mod tests {
             let response = serde_json::from_str::<MountRootList>(json).unwrap();
             read.finish(response.for_root(mount_writable));
             assert_eq!(
-                validate_directory_creation(&read, "local", "新目录").is_ok(),
+                directory_creation_path(&read, "local", None, "新目录").is_ok(),
                 writable
             );
-            assert!(validate_directory_creation(&read, "other", "新目录").is_err());
+            assert!(directory_creation_path(&read, "other", None, "新目录").is_err());
         }
         read.finish(Ok(RootResult::Entries {
             entries: Vec::new(),
@@ -2108,7 +2235,7 @@ mod tests {
         let mut refreshed = RootRead::start(Some(read), "local", "Mount", RootOperation::List);
         refreshed.finish(Err(Error::Connection));
         assert!(refreshed.entries().is_some());
-        assert!(validate_directory_creation(&refreshed, "local", "new").is_err());
+        assert!(directory_creation_path(&refreshed, "local", None, "new").is_err());
     }
 
     #[test]
@@ -2125,7 +2252,7 @@ mod tests {
             copy_available: false,
             upload_max_bytes: None,
         }));
-        assert!(validate_directory_creation(&read, "local", "新的 + 目录").is_ok());
+        assert!(directory_creation_path(&read, "local", None, "新的 + 目录").is_ok());
         for name in [
             "",
             ".",
@@ -2140,7 +2267,7 @@ mod tests {
             &"界".repeat(86),
         ] {
             assert!(
-                validate_directory_creation(&read, "local", name).is_err(),
+                directory_creation_path(&read, "local", None, name).is_err(),
                 "{name:?}"
             );
         }
@@ -2297,8 +2424,45 @@ mod tests {
             })
             .collect();
         let mut read = EntryRead::start(None, "local", 0, parent, None, RootOperation::List);
-        read.finish(Ok(EntryResult::Entries(entries)));
+        read.finish(Ok(EntryResult::Entries {
+            entries,
+            writable: true,
+        }));
         read
+    }
+
+    #[test]
+    fn mkdir_targets_the_fresh_writable_direct_child_only() {
+        let mut root = RootRead::start(None, "local", "Mount", RootOperation::List);
+        let mut entries = listed_entries(vec![MountRootListEntry {
+            name: "档案 + ?".into(),
+            path: "档案 + ?".into(),
+            is_dir: true,
+        }]);
+        let RootResult::Entries { writable, .. } = &mut entries else {
+            unreachable!()
+        };
+        *writable = true;
+        root.finish(Ok(entries));
+        let parent = "档案 + ?";
+        let mut child = child_list(parent, ["existing".into()]);
+        let path = |child: &EntryRead, name: &str| {
+            directory_creation_path(&root, "local", Some(child), name)
+        };
+        assert_eq!(path(&child, "项目"), Ok("档案 + ?/项目".into()));
+        assert!(path(&child, "next/项目").is_err());
+        assert!(path(&child, "existing").is_err());
+        child.index = 1;
+        assert!(path(&child, "项目").is_err());
+        child.index = 0;
+        let Some(Ok(EntryResult::Entries { writable, .. })) = child.outcome.as_mut() else {
+            unreachable!()
+        };
+        *writable = false;
+        assert!(path(&child, "项目").is_err());
+        let child = EntryRead::start(Some(child), "local", 0, parent, None, RootOperation::List);
+        assert!(child.entries().is_some());
+        assert!(path(&child, "项目").is_err());
     }
 
     #[test]
@@ -2769,7 +2933,10 @@ mod tests {
             parent: None,
             name: parent.into(),
             operation: RootOperation::List,
-            outcome: Some(Ok(EntryResult::Entries(page_entries(name, &path, false)))),
+            outcome: Some(Ok(EntryResult::Entries {
+                entries: page_entries(name, &path, false),
+                writable: true,
+            })),
             retained_entries: None,
         };
         let mut verified = EntryRead {
@@ -2939,7 +3106,12 @@ mod tests {
             )
             .unwrap()
         };
-        let entries = response().for_directory("档案 + ?").unwrap();
+        let EntryResult::Entries { entries, writable } =
+            response().for_directory("档案 + ?").unwrap()
+        else {
+            panic!("expected directory entries");
+        };
+        assert!(!writable);
         assert_eq!(entries[0].display_name(), "项目");
         assert!(entries[0].is_dir);
         assert!(matches!(
@@ -3024,7 +3196,10 @@ mod tests {
             name: parent.into(),
             parent: None,
             operation: RootOperation::List,
-            outcome: Some(Ok(EntryResult::Entries(vec![entry]))),
+            outcome: Some(Ok(EntryResult::Entries {
+                entries: vec![entry],
+                writable: true,
+            })),
             retained_entries: None,
         };
         assert!(current_child_entry(
