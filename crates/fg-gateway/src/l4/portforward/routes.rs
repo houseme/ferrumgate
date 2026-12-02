@@ -189,19 +189,49 @@ pub fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
 /// Applies the same bulk edit and compiler as a save, returning the newly
 /// enabled TCP and UDP bindings, in that order, without altering saved state.
 pub fn batch_enable_listeners(
-    mut config: FileConfig,
+    config: FileConfig,
     BatchEnable { keys, enable }: BatchEnable,
 ) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure> {
+    enable_listener_delta(config, enable, |candidate| {
+        enable_rules(candidate, keys, enable)
+    })
+}
+
+/// Projects the new listeners for the same saved edit as the single-rule enable route.
+pub fn rule_enable_listeners(
+    config: FileConfig,
+    key: String,
+    enable: bool,
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure> {
+    enable_listener_delta(config, enable, |candidate| {
+        enable_rule(candidate, key, enable)
+    })
+}
+
+fn enable_listener_delta(
+    mut config: FileConfig,
+    enable: bool,
+    edit: impl FnOnce(&mut FileConfig) -> Change<Json<serde_json::Value>>,
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure> {
     let previous = enable.then(|| config.clone());
-    let (_, changed) = enable_rules(&mut config, keys, enable)?;
+    let (_, changed) = edit(&mut config)?;
     if !changed {
         return Ok((Vec::new(), Vec::new()));
     }
-    let (tcp, udp) = checked_candidate(&config)?;
     let Some(previous) = previous else {
+        check_candidate(&config)?;
         return Ok((Vec::new(), Vec::new()));
     };
-    let (old_tcp, old_udp) = checked_candidate(&previous)?;
+    added_listeners(&previous, &config)
+}
+
+/// Compiles both snapshots and projects only new listener addresses by transport.
+pub fn added_listeners(
+    previous: &FileConfig,
+    candidate: &FileConfig,
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure> {
+    let (tcp, udp) = checked_candidate(candidate)?;
+    let (old_tcp, old_udp) = checked_candidate(previous)?;
     let old_tcp: HashSet<_> = old_tcp.into_iter().map(|rule| rule.listen).collect();
     let old_udp: HashSet<_> = old_udp.into_iter().map(|rule| rule.listen).collect();
     Ok((

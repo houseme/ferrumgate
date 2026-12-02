@@ -15,7 +15,7 @@ use anyhow::Context as _;
 use fg_core::{
     events::{Event, EventBus, Kind},
     metrics::{self, Sample as MetricSample},
-    sysstat::{DiskUsage, HostStats, Procfs, Sysstat},
+    sysstat::{DiskUsage, HostStats, NetRate, Procfs, Sysstat},
 };
 use serde::Serialize;
 use tokio::sync::{RwLock, Semaphore, watch};
@@ -171,6 +171,26 @@ pub struct OverviewView {
     pub alerts: AlertsSummary,
 }
 
+pub(crate) enum OverviewMetric {
+    Alertable(Metric),
+    Extra(ExtraMetric),
+}
+
+impl OverviewMetric {
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
+        Metric::ALL
+            .into_iter()
+            .find(|metric| metric.tag() == tag)
+            .map(Self::Alertable)
+            .or_else(|| {
+                ExtraMetric::ALL
+                    .into_iter()
+                    .find(|metric| metric.tag() == tag)
+                    .map(Self::Extra)
+            })
+    }
+}
+
 /// External capabilities injected by the assembler (conventions §3.4).
 #[derive(Clone)]
 pub struct Deps {
@@ -225,10 +245,9 @@ impl From<&AlertRule> for RuleMeta {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct NetBaseline {
-    rx: u64,
-    tx: u64,
+    interfaces: Vec<NetRate>,
     at: SystemTime,
 }
 
@@ -372,7 +391,9 @@ impl PerfService {
             update_rule_counts(&mut state, rules);
             record_rule_meta(&mut state, rules);
 
-            let (net_rx_bps, net_tx_bps) = compute_net_rates(&mut state.last_net, &raw.host, now);
+            let host_load1 = host_load1(&raw.host);
+            let (net_rx_bps, net_tx_bps) =
+                compute_net_rates(&mut state.last_net, raw.host.net, now);
             let proc_raw_map: BTreeMap<String, RawProc> = raw
                 .procs
                 .iter()
@@ -388,7 +409,6 @@ impl PerfService {
             let host_mem = (raw.host.mem_total > 0)
                 .then(|| raw.host.mem_used as f64 / raw.host.mem_total as f64 * 100.0);
             let host_disk = raw.host_disk;
-            let host_load1 = host_load1(&raw.host);
             let proc_rss =
                 (raw.proc_stats.rss_bytes > 0).then_some(raw.proc_stats.rss_bytes as f64);
 
@@ -572,14 +592,32 @@ impl PerfService {
 
     /// Chart series and alert summary for `GET /api/perf/overview`.
     pub fn overview(&self, window: Window) -> OverviewView {
+        self.overview_selected(window, None)
+    }
+
+    pub(crate) fn overview_selected(
+        &self,
+        window: Window,
+        selected: Option<OverviewMetric>,
+    ) -> OverviewView {
         let state = self.lock();
-        let mut series = BTreeMap::new();
-        for metric in Metric::ALL {
-            series.insert(metric.tag(), state.history.series(metric, window));
-        }
-        for extra in ExtraMetric::ALL {
-            series.insert(extra.tag(), state.history.extra_series(extra, window));
-        }
+        let series = match selected {
+            Some(OverviewMetric::Alertable(metric)) => {
+                BTreeMap::from([(metric.tag(), state.history.series(metric, window))])
+            }
+            Some(OverviewMetric::Extra(metric)) => {
+                BTreeMap::from([(metric.tag(), state.history.extra_series(metric, window))])
+            }
+            None => Metric::ALL
+                .into_iter()
+                .map(|metric| (metric.tag(), state.history.series(metric, window)))
+                .chain(
+                    ExtraMetric::ALL
+                        .into_iter()
+                        .map(|metric| (metric.tag(), state.history.extra_series(metric, window))),
+                )
+                .collect(),
+        };
         OverviewView {
             range: window.range(),
             step: window.step(),
@@ -795,7 +833,15 @@ struct RawSample {
 }
 
 fn gather_raw(deps: &Deps, read_config_disk: bool) -> RawSample {
-    let host = deps.sysstat.host();
+    let mut host = deps.sysstat.host();
+    // Normalize the sampled vector before publishing, so interface order
+    // does not affect continuity and no duplicate baseline allocation is needed.
+    let non_loopback = |iface: &NetRate| !matches!(iface.interface.as_str(), "lo" | "lo0");
+    if host.net.iter().any(non_loopback) {
+        host.net.retain(non_loopback);
+    }
+    host.net
+        .sort_unstable_by(|left, right| left.interface.cmp(&right.interface));
     let config_mount = deps.config_mount.as_deref();
     let host_disk = if read_config_disk {
         config_mount.and_then(config_disk_percent)
@@ -923,51 +969,40 @@ fn mount_matches(mount: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-// Linux supplies cumulative byte counts. For an interval to yield a sample,
-// both aggregate counters must be monotonic and the elapsed time positive.
+// Both rates use the same interval and selected interfaces. A reset on any
+// interface invalidates that interval, even if another interface grew.
 fn compute_net_rates(
     baseline: &mut Option<NetBaseline>,
-    host: &HostStats,
+    interfaces: Vec<NetRate>,
     now: SystemTime,
 ) -> (Option<f64>, Option<f64>) {
-    if host.net.is_empty() {
+    if interfaces.is_empty() {
         return (None, None);
     }
-    let non_lo: Vec<_> = host
-        .net
-        .iter()
-        .filter(|iface| iface.interface != "lo" && iface.interface != "lo0")
-        .collect();
-    let selected = if non_lo.is_empty() {
-        host.net.iter().collect::<Vec<_>>()
-    } else {
-        non_lo
-    };
-    let rx: u64 = selected
-        .iter()
-        .fold(0u64, |acc, iface| acc.saturating_add(iface.received));
-    let tx: u64 = selected
-        .iter()
-        .fold(0u64, |acc, iface| acc.saturating_add(iface.sent));
-    let rates = match *baseline {
-        Some(prev) if rx >= prev.rx && tx >= prev.tx => {
-            let elapsed = now
-                .duration_since(prev.at)
-                .map(|delta| delta.as_secs_f64())
-                .unwrap_or(0.0);
-            if elapsed > 0.0 {
-                (
-                    Some((rx - prev.rx) as f64 / elapsed),
-                    Some((tx - prev.tx) as f64 / elapsed),
-                )
-            } else {
-                (None, None)
-            }
+    let rates = baseline.as_ref().and_then(|previous| {
+        let elapsed = now.duration_since(previous.at).ok()?.as_secs_f64();
+        if elapsed == 0.0 || interfaces.len() != previous.interfaces.len() {
+            return None;
         }
-        _ => (None, None),
-    };
-    *baseline = Some(NetBaseline { rx, tx, at: now });
-    rates
+        let (received, sent) = interfaces.iter().zip(&previous.interfaces).try_fold(
+            (0u64, 0u64),
+            |(received, sent), (current, old)| {
+                if current.interface != old.interface {
+                    return None;
+                }
+                Some((
+                    received.checked_add(current.received.checked_sub(old.received)?)?,
+                    sent.checked_add(current.sent.checked_sub(old.sent)?)?,
+                ))
+            },
+        )?;
+        Some((received as f64 / elapsed, sent as f64 / elapsed))
+    });
+    *baseline = Some(NetBaseline {
+        interfaces,
+        at: now,
+    });
+    rates.map_or((None, None), |(rx, tx)| (Some(rx), Some(tx)))
 }
 
 fn format_number(value: f64) -> String {
@@ -997,5 +1032,42 @@ mod disk_tests {
         assert_eq!(used_blocks_percent(100, 100), Some(0.0));
         assert_eq!(used_blocks_percent(100, 25), Some(75.0));
         assert_eq!(used_blocks_percent(u64::MAX, 0), Some(100.0));
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+
+    #[test]
+    fn network_delta_rebases_when_the_sum_overflows() {
+        let counters = |rx_a, rx_b, tx| {
+            vec![
+                NetRate {
+                    interface: "test-a".into(),
+                    received: rx_a,
+                    sent: tx,
+                },
+                NetRate {
+                    interface: "test-b".into(),
+                    received: rx_b,
+                    sent: tx,
+                },
+            ]
+        };
+        let time = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        let mut baseline = None;
+        assert_eq!(
+            compute_net_rates(&mut baseline, counters(0, 0, 0), time(0)),
+            (None, None)
+        );
+        assert_eq!(
+            compute_net_rates(&mut baseline, counters(u64::MAX, 1, 1), time(1)),
+            (None, None)
+        );
+        assert_eq!(
+            compute_net_rates(&mut baseline, counters(u64::MAX, 2, 2), time(2)),
+            (Some(1.0), Some(2.0))
+        );
     }
 }

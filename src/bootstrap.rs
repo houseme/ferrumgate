@@ -1149,7 +1149,7 @@ impl ManagementService {
         };
         let listener_batch_checks = fg_admin::ListenerBatchChecks {
             portforward: (shared_config_dir && module_status.1.contains("portforward")).then_some(
-                portforward_admin::check_batch_listeners as fg_admin::ListenerBatchCheck,
+                portforward_admin::check_listener_candidate as fg_admin::PortforwardListenerCheck,
             ),
             webservice: (shared_config_dir && module_status.1.contains("webservice"))
                 .then_some(web_admin::check_batch_listeners as fg_admin::ListenerBatchCheck),

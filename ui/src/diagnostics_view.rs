@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -13,6 +13,11 @@ const DOWNLOAD_PATH: &str = "api/system/diagnostics?preview=0";
 const PREVIEW_FILES: [&str; 3] = ["README.txt", "summary.json", "modules.json"];
 const MAX_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_MODULES: usize = 64;
+const MODULE_FILTERS: [(&str, ModuleStatus); 3] = [
+    ("enabled", ModuleStatus::Enabled),
+    ("disabled", ModuleStatus::Disabled),
+    ("absent", ModuleStatus::Absent),
+];
 
 #[derive(Deserialize)]
 struct DiagnosticsPreview {
@@ -29,6 +34,8 @@ struct DiagnosticFile {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DiagnosticSummary {
+    #[serde(default, deserialize_with = "api::read_utc_timestamp")]
+    started_at: Option<String>,
     uptime_seconds: u64,
     proc_rss_bytes: u64,
     proc_threads: Option<u64>,
@@ -55,7 +62,7 @@ struct PreviewSnapshot {
     file_sizes: [usize; PREVIEW_FILES.len()],
     total_file_bytes: usize,
     summary: DiagnosticSummary,
-    modules: Option<Vec<Module>>,
+    modules: Option<Arc<Vec<Module>>>,
 }
 
 impl DiagnosticsPreview {
@@ -95,7 +102,9 @@ impl DiagnosticsPreview {
         Ok(PreviewSnapshot {
             file_sizes: sizes.map(Option::unwrap_or_default),
             total_file_bytes: total,
-            modules: modules.filter(|modules| valid_modules(modules, &summary.module_counts)),
+            modules: modules
+                .filter(|modules| valid_modules(modules, &summary.module_counts))
+                .map(Arc::new),
             summary,
         })
     }
@@ -178,6 +187,13 @@ pub fn DiagnosticsView() -> impl IntoView {
 
 fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
     let summary = &snapshot.summary;
+    let started_at = summary.started_at.clone().map_or_else(
+        || "未记录".into_any(),
+        |timestamp| {
+            let text = timestamp[..19].replace('T', " ");
+            view! { <time datetime=timestamp>{text}</time> }.into_any()
+        },
+    );
     let uptime = format_uptime(summary.uptime_seconds);
     let rss = match summary.proc_rss_bytes {
         0 => "未采集".to_owned(),
@@ -200,6 +216,7 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
 
     view! {
         <dl class="metrics system-details">
+            <div><dt>"进程启动时间（UTC）"</dt><dd id="system-diagnostics-started-at">{started_at}</dd></div>
             <div><dt>"运行时间"</dt><dd>{uptime}</dd></div>
             <div><dt>"进程常驻内存"</dt><dd>{rss}</dd></div>
             <div><dt>"启用模块"</dt><dd>{enabled}</dd></div>
@@ -220,33 +237,83 @@ fn preview_details(snapshot: &PreviewSnapshot) -> impl IntoView + use<> {
         <ul aria-labelledby="system-diagnostics-files-heading">{files}</ul>
         <details class="system-details">
             <summary>"本次诊断的模块状态"</summary>
-            {module_details(snapshot.modules.as_deref())}
+            {module_details(snapshot.modules.clone())}
         </details>
     }
 }
 
-fn module_details(modules: Option<&[Module]>) -> impl IntoView + use<> {
+fn module_filter(value: &str) -> Option<ModuleStatus> {
+    MODULE_FILTERS
+        .iter()
+        .find_map(|&(key, status)| (key == value).then_some(status))
+}
+
+fn matching_modules(
+    modules: &[Module],
+    status: Option<ModuleStatus>,
+) -> impl Iterator<Item = &Module> {
+    modules
+        .iter()
+        .filter(move |module| status.is_none_or(|status| module.status == status))
+}
+
+fn module_details(modules: Option<Arc<Vec<Module>>>) -> AnyView {
     match modules {
         None => view! { <p class="help">"本次诊断的模块明细无法校验。"</p> }.into_any(),
-        Some([]) => view! { <p class="help">"本次诊断没有模块条目。"</p> }.into_any(),
+        Some(modules) if modules.is_empty() => {
+            view! { <p class="help">"本次诊断没有模块条目。"</p> }.into_any()
+        }
         Some(modules) => {
-            let rows = modules.iter().map(|module| view! {
+            let filter = RwSignal::new(None::<ModuleStatus>);
+            let options = MODULE_FILTERS
+                .into_iter()
+                .map(|(value, status)| view! { <option value=value>{status.label()}</option> })
+                .collect_view();
+            view! {
+                <div class="list-toolbar">
+                    <label for="system-diagnostics-module-filter">"筛选模块状态"</label>
+                    <select id="system-diagnostics-module-filter"
+                        on:change=move |event| {
+                            let select = event_target::<web_sys::HtmlSelectElement>(&event);
+                            filter.set(module_filter(&select.value()));
+                        }>
+                        <option value="">"全部状态"</option>
+                        {options}
+                    </select>
+                </div>
+                {move || module_table(&modules, filter.get())}
+            }
+            .into_any()
+        }
+    }
+}
+
+fn module_table(modules: &[Module], filter: Option<ModuleStatus>) -> AnyView {
+    let rows = matching_modules(modules, filter)
+        .map(|module| {
+            view! {
                 <tr>
                     <th scope="row"><code>{module.id.clone()}</code></th>
                     <td>{module.group.clone()}</td>
                     <td><span class=module.status.class()>{module.status.label()}</span></td>
                 </tr>
-            }).collect_view();
-            view! {
-                <div class="table-scroll">
-                    <table aria-label="诊断包模块状态">
-                        <thead><tr><th scope="col">"模块"</th><th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
-                        <tbody>{rows}</tbody>
-                    </table>
-                </div>
-            }.into_any()
-        }
+            }
+        })
+        .collect_view();
+    if rows.is_empty() {
+        return view! { <p class="help" role="status">"当前筛选下没有模块。"</p> }.into_any();
     }
+    let count = rows.len();
+    let total = modules.len();
+    view! {
+        <p class="help" role="status">{format!("显示 {count} / {total} 项。")}</p>
+        <div class="table-scroll">
+            <table aria-label="诊断包模块状态">
+                <thead><tr><th scope="col">"模块"</th><th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+    }.into_any()
 }
 
 #[cfg(test)]
@@ -255,7 +322,7 @@ mod tests {
 
     #[test]
     fn diagnostic_preview_projects_only_bounded_known_files_and_numeric_facts() {
-        let summary = r#"{"uptimeSeconds":300,"procRssBytes":4096,
+        let summary = r#"{"startedAt":"2026-12-01T00:00:00.123456Z","uptimeSeconds":300,"procRssBytes":4096,
             "configFilesystem":{"totalBytes":1048576,"availableBytes":0,"path":"/private/fixture"},
             "moduleCounts":{"enabled":2,"disabled":1,"absent":24},"unrecognized":"discarded"}"#;
         let fixture = |summary: &str| DiagnosticsPreview {
@@ -276,6 +343,10 @@ mod tests {
         let snapshot = fixture(summary).snapshot().unwrap();
         assert_eq!(snapshot.file_sizes, [6, summary.len(), 2]);
         assert_eq!(snapshot.total_file_bytes, 6 + summary.len() + 2);
+        assert_eq!(
+            snapshot.summary.started_at.as_deref(),
+            Some("2026-12-01T00:00:00.123456Z")
+        );
         assert_eq!(snapshot.summary.uptime_seconds, 300);
         assert_eq!(snapshot.summary.module_counts.disabled, 1);
         assert!(snapshot.modules.is_none());
@@ -284,13 +355,17 @@ mod tests {
         assert_eq!(filesystem.total_bytes, 1048576);
         assert_eq!(filesystem.available_bytes, 0);
 
-        let mut without_filesystem: serde_json::Value = serde_json::from_str(summary).unwrap();
-        without_filesystem
-            .as_object_mut()
-            .unwrap()
-            .remove("configFilesystem");
-        let snapshot = fixture(&without_filesystem.to_string()).snapshot().unwrap();
+        let mut legacy: serde_json::Value = serde_json::from_str(summary).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("configFilesystem");
+        fields.remove("startedAt");
+        let snapshot = fixture(&legacy.to_string()).snapshot().unwrap();
         assert!(snapshot.summary.config_filesystem.is_none());
+        assert!(snapshot.summary.started_at.is_none());
+
+        legacy["startedAt"] = serde_json::json!("2026-02-29T00:00:00Z");
+        let snapshot = fixture(&legacy.to_string()).snapshot().unwrap();
+        assert!(snapshot.summary.started_at.is_none());
 
         let mut duplicate = fixture(summary);
         duplicate.files[1].name = "modules.json".into();
@@ -374,5 +449,27 @@ mod tests {
                 .unwrap();
             assert_eq!(snapshot.modules.is_some(), count == MAX_MODULES);
         }
+    }
+
+    #[test]
+    fn diagnostic_module_filter_uses_known_states_and_preserves_snapshot_order() {
+        let modules: Vec<Module> = serde_json::from_str(
+            r#"[
+                {"id":"webservice","group":"gateway","status":"enabled"},
+                {"id":"frp","group":"tunnel","status":"disabled"},
+                {"id":"logs","group":"system","status":"enabled"}
+            ]"#,
+        )
+        .unwrap();
+        let ids = |filter: &str| {
+            matching_modules(&modules, module_filter(filter))
+                .map(|module| module.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(""), ["webservice", "frp", "logs"]);
+        assert_eq!(ids("enabled"), ["webservice", "logs"]);
+        assert_eq!(ids("disabled"), ["frp"]);
+        assert!(ids("absent").is_empty());
+        assert!(module_filter("unknown").is_none());
     }
 }

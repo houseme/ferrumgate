@@ -1,16 +1,16 @@
-use std::{cmp::Ordering, fmt::Write as _};
+use std::cmp::Ordering;
 
 use leptos::prelude::*;
 use serde::{Deserialize, Deserializer};
+use wasm_bindgen_futures::spawn_local;
 
 use crate::{
     api::{self, Error},
     list,
 };
 
-const AUDIT_LIMIT: usize = 50;
 const AUDIT_PAGE_SIZE: usize = 15;
-const MAX_SERVER_KEYWORD_CHARS: usize = 128;
+const MAX_QUERY_CHARS: usize = 128;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -62,6 +62,25 @@ struct AuditPage {
     total: usize,
 }
 
+impl AuditPage {
+    fn fits(&self, offset: usize) -> bool {
+        self.entries.len() == self.total.saturating_sub(offset).min(AUDIT_PAGE_SIZE)
+    }
+}
+
+struct Snapshot {
+    filters: AuditFilters,
+    offset: usize,
+    page: AuditPage,
+}
+
+#[derive(Default)]
+struct AuditState {
+    snapshot: Option<Snapshot>,
+    loading: bool,
+    error: Option<&'static str>,
+}
+
 fn decode_path<'de, D: Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
     Ok(display_path(&String::deserialize(decoder)?))
 }
@@ -80,20 +99,22 @@ fn display_path(path: &str) -> String {
 #[derive(Clone, Default)]
 struct AuditFilters {
     category: Option<Category>,
+    text: String,
     from: String,
     to: String,
-    keyword: String,
 }
 
 impl AuditFilters {
-    fn path(&self) -> Result<String, &'static str> {
-        if let Some(message) = self.validation_notice() {
-            return Err(message);
-        }
-        let mut path = format!("api/audit?limit={AUDIT_LIMIT}");
+    fn path(&self, offset: usize) -> String {
+        let mut path = format!("api/audit?limit={AUDIT_PAGE_SIZE}&offset={offset}");
         if let Some(category) = self.category.and_then(Category::query_value) {
             path.push_str("&category=");
             path.push_str(category);
+        }
+        let text = self.text.trim();
+        if !text.is_empty() {
+            path.push_str("&q=");
+            push_query_value(&mut path, text);
         }
         if !self.from.is_empty() {
             path.push_str("&from=");
@@ -105,12 +126,7 @@ impl AuditFilters {
             path.push_str(&self.to);
             path.push_str("T23:59:59.999999999Z");
         }
-        let keyword = self.keyword.trim();
-        if !keyword.is_empty() {
-            path.push_str("&q=");
-            append_query_value(&mut path, keyword);
-        }
-        Ok(path)
+        path
     }
 
     fn validation_notice(&self) -> Option<&'static str> {
@@ -118,28 +134,25 @@ impl AuditFilters {
             Some("请输入有效的 UTC 日期。")
         } else if !self.from.is_empty() && !self.to.is_empty() && self.from > self.to {
             Some("结束日期必须等于或晚于起始日期。")
-        } else if self.keyword.chars().any(char::is_control)
-            || self
-                .keyword
-                .trim()
-                .chars()
-                .take(MAX_SERVER_KEYWORD_CHARS + 1)
-                .count()
-                > MAX_SERVER_KEYWORD_CHARS
+        } else if self.text.chars().take(MAX_QUERY_CHARS + 1).count() > MAX_QUERY_CHARS
+            || self.text.chars().any(char::is_control)
         {
-            Some("审计关键词最多 128 个字符，不能含控制字符。")
+            Some("搜索词最多 128 个字符，且不能包含控制字符。")
         } else {
             None
         }
     }
 }
 
-fn append_query_value(path: &mut String, value: &str) {
+fn push_query_value(path: &mut String, value: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
             path.push(char::from(byte));
         } else {
-            let _ = write!(path, "%{byte:02X}");
+            path.push('%');
+            path.push(char::from(HEX[usize::from(byte >> 4)]));
+            path.push(char::from(HEX[usize::from(byte & 15)]));
         }
     }
 }
@@ -182,63 +195,95 @@ fn notice(error: &Error) -> &'static str {
     }
 }
 
+fn request_page(state: RwSignal<AuditState>, filters: AuditFilters, offset: usize) {
+    if state.try_update(|state| {
+        if state.loading {
+            return false;
+        }
+        state.loading = true;
+        state.error = None;
+        true
+    }) != Some(true)
+    {
+        return;
+    }
+    spawn_local(async move {
+        let result = api::get::<AuditPage>(&filters.path(offset))
+            .await
+            .and_then(|page| {
+                if page.fits(offset) {
+                    Ok(page)
+                } else {
+                    Err(Error::BadResponse)
+                }
+            });
+        let _ = state.try_update(|state| {
+            state.loading = false;
+            match result {
+                Ok(page) => {
+                    state.snapshot = Some(Snapshot {
+                        filters,
+                        offset,
+                        page,
+                    })
+                }
+                Err(error) => {
+                    if matches!(error, Error::Http(401 | 403)) {
+                        state.snapshot = None;
+                    }
+                    state.error = Some(notice(&error));
+                }
+            }
+        });
+    });
+}
+
 #[component]
 pub fn AuditView() -> impl IntoView {
-    let records = Action::new_local(|filters: &AuditFilters| {
-        let path = filters.path();
-        async move {
-            let path = path.map_err(|_| Error::BadResponse)?;
-            api::get::<AuditPage>(&path).await.map(|mut page| {
-                page.entries.truncate(AUDIT_LIMIT);
-                page
-            })
-        }
-    });
-    let query = RwSignal::new(String::new());
+    let state = RwSignal::new(AuditState::default());
+    let busy = move || state.with(|state| state.loading);
     let filters = RwSignal::new(AuditFilters::default());
-    let applied = RwSignal::new(AuditFilters::default());
+    let local_query = RwSignal::new(String::new());
     let validation = RwSignal::new(None::<&'static str>);
-    let page = RwSignal::new(1_usize);
-    records.dispatch(AuditFilters::default());
+    request_page(state, AuditFilters::default(), 0);
 
     view! {
         <section class="overview" aria-labelledby="audit-heading">
             <div class="overview-heading">
                 <h1 id="audit-heading">"操作审计"</h1>
-                <button type="button" class="quiet" disabled=move || records.pending().get()
+                <button type="button" class="quiet" disabled=busy
                     on:click=move |_| {
-                        if !records.pending().get_untracked() {
-                            page.set(1);
-                            records.dispatch(applied.get_untracked());
-                        }
+                        let active = state.with_untracked(|state| {
+                            state.snapshot.as_ref().map(|snapshot| snapshot.filters.clone()).unwrap_or_default()
+                        });
+                        request_page(state, active, 0);
                     }>"刷新审计"</button>
             </div>
             <section class="module-panel configuration-panel"
-                aria-busy=move || if records.pending().get() { "true" } else { "false" }>
+                aria-busy=move || busy().to_string()>
                 <div class="list-toolbar">
-                    <label for="audit-filter">"筛选已读取的审计记录"</label>
+                    <label for="audit-filter">"筛选本页审计记录"</label>
                     <input id="audit-filter" type="search" maxlength="128"
-                        on:input=move |event| {
-                            query.set(event_target_value(&event));
-                            page.set(1);
-                        }/>
+                        on:input=move |event| local_query.set(event_target_value(&event))/>
                 </div>
                 <form class="list-toolbar" on:submit=move |event: leptos::ev::SubmitEvent| {
                     event.prevent_default();
-                    if !records.pending().get_untracked() {
-                        let chosen = filters.get_untracked();
-                        let message = chosen.validation_notice();
-                        validation.set(message);
-                        if message.is_some() {
-                            return;
-                        }
-                        applied.set(chosen.clone());
-                        page.set(1);
-                        records.dispatch(chosen);
+                    let chosen = filters.get_untracked();
+                    let message = chosen.validation_notice();
+                    validation.set(message);
+                    if message.is_none() {
+                        request_page(state, chosen, 0);
                     }
                 }>
+                    <label for="audit-keyword">"搜索全部审计记录"</label>
+                    <input id="audit-keyword" type="search" maxlength="128" placeholder="操作者、路径或 IP 地址"
+                        disabled=busy
+                        on:input=move |event| {
+                            filters.update(|filters| filters.text = event_target_value(&event));
+                            validation.set(None);
+                        }/>
                     <label for="audit-category">"类别"</label>
-                    <select id="audit-category" disabled=move || records.pending().get()
+                    <select id="audit-category" disabled=busy
                         on:change=move |event| {
                             filters.update(|filters| {
                                 filters.category = match event_target_value(&event).as_str() {
@@ -256,57 +301,53 @@ pub fn AuditView() -> impl IntoView {
                     </select>
                     <label for="audit-from">"起始日期（UTC）"</label>
                     <input id="audit-from" type="date" min="0001-01-01" max="9999-12-31"
-                        disabled=move || records.pending().get()
+                        disabled=busy
                         on:input=move |event| {
                             filters.update(|filters| filters.from = event_target_value(&event));
                             validation.set(None);
                         }/>
                     <label for="audit-to">"结束日期（UTC）"</label>
                     <input id="audit-to" type="date" min="0001-01-01" max="9999-12-31"
-                        disabled=move || records.pending().get()
+                        disabled=busy
                         on:input=move |event| {
                             filters.update(|filters| filters.to = event_target_value(&event));
                             validation.set(None);
                         }/>
-                    <label for="audit-server-keyword">"服务端关键词"</label>
-                    <input id="audit-server-keyword" type="search" maxlength="256"
-                        placeholder="操作者、路径或来源地址"
-                        disabled=move || records.pending().get()
-                        on:input=move |event| {
-                            filters.update(|filters| filters.keyword = event_target_value(&event));
-                            validation.set(None);
-                        }/>
                     <button type="submit" class="quiet"
-                        disabled=move || records.pending().get()>"应用筛选"</button>
+                        disabled=busy>"应用筛选"</button>
                 </form>
                 {move || validation.get().map(|message| view! {
                     <p class="list-empty" role="status">{message}</p>
                 })}
-                {move || {
-                    if records.pending().get() {
-                        return view! { <p class="list-empty" role="status">"正在读取审计记录…"</p> }.into_any();
+                {move || state.with(|current| {
+                    let loading = current.loading;
+                    let error = current.error;
+                    let retained = current.snapshot.is_some();
+                    let query = local_query.get();
+                    view! {
+                        {loading.then(|| view! {
+                            <p class="list-empty" role="status">"正在读取审计记录…"</p>
+                        })}
+                        {error.map(|message| view! {
+                            <p class="list-empty" role="status">
+                                {message}{retained.then_some(" 保留上次成功读取的记录。")}
+                            </p>
+                        })}
+                        {current.snapshot.as_ref().map(|snapshot| audit_table(snapshot, state, loading, &query))}
                     }
-                    records.value().with(|result| match result {
-                        None => view! { <p class="list-empty" role="status">"正在读取审计记录…"</p> }.into_any(),
-                        Some(Err(error)) => view! { <p class="list-empty" role="status">{notice(error)}</p> }.into_any(),
-                        Some(Ok(result)) => {
-                            applied.with(|filters| audit_table(result, &query.get(), filters, page))
-                                .into_any()
-                        }
-                    })
-                }}
+                })}
             </section>
         </section>
     }
 }
 
 fn audit_table(
-    result: &AuditPage,
+    snapshot: &Snapshot,
+    state: RwSignal<AuditState>,
+    loading: bool,
     query: &str,
-    filters: &AuditFilters,
-    page: RwSignal<usize>,
 ) -> impl IntoView + use<> {
-    // The service returns the most recent records first.
+    let result = &snapshot.page;
     let matching = list::filter_sorted(
         &result.entries,
         query,
@@ -320,31 +361,31 @@ fn audit_table(
         },
         |_, _| Ordering::Equal,
     );
-    let summary = match (filters.keyword.trim().is_empty(), filters.category) {
-        (false, _) => format!(
-            "服务端关键词匹配 {} 条，本次读取 {} 条。",
-            result.total,
-            result.entries.len()
-        ),
-        (true, Some(category)) => format!(
-            "最近 {} 条{}记录，共 {} 条",
+    let summary = match snapshot.filters.category {
+        Some(category) => format!(
+            "本页 {} 条{}记录，共 {} 条",
             result.entries.len(),
             category.label(),
             result.total
         ),
-        (true, None) => format!(
-            "最近 {} 条记录，共 {} 条",
+        None => format!(
+            "本页 {} 条记录，共 {} 条",
             result.entries.len(),
             result.total
         ),
     };
-    let window = list::paginate(&matching, page.get(), AUDIT_PAGE_SIZE);
-    let current = window.number;
-    let pages = window.count;
-    let pagination = format!("第 {current} / {pages} 页，共 {} 项", matching.len());
-    let rows = window
-        .rows
-        .iter()
+    let offset = snapshot.offset;
+    let outside = offset > 0 && offset >= result.total;
+    let current = offset / AUDIT_PAGE_SIZE + 1;
+    let pages = result.total.div_ceil(AUDIT_PAGE_SIZE).max(1);
+    let pagination = format!("第 {current} / {pages} 页");
+    let next = offset
+        .checked_add(AUDIT_PAGE_SIZE)
+        .filter(|&next| next < result.total);
+    let filters = snapshot.filters.clone();
+    let rows_empty = matching.is_empty();
+    let rows = matching
+        .into_iter()
         .map(|entry| {
             let status = (entry.status != 0).then(|| entry.status.to_string());
             view! {
@@ -362,9 +403,18 @@ fn audit_table(
 
     view! {
         <p class="list-empty">{summary}</p>
-        {if matching.is_empty() {
+        {if outside {
+            view! {
+                <div class="list-pagination" aria-label="审计记录分页">
+                    <span role="status">"当前页超出最新记录范围。"</span>
+                    <button type="button" class="quiet" disabled=loading
+                        on:click=move |_| request_page(state, filters.clone(), 0)>"返回首页"</button>
+                </div>
+            }.into_any()
+        } else if result.entries.is_empty() {
             view! { <p class="list-empty" role="status">"没有匹配的审计记录。"</p> }.into_any()
         } else {
+            let previous_filters = filters.clone();
             view! {
                 <div class="table-scroll">
                     <table class="system-log-table" aria-label="操作审计记录">
@@ -376,13 +426,26 @@ fn audit_table(
                         <tbody>{rows}</tbody>
                     </table>
                 </div>
-                <div class="list-pagination">
-                    <span role="status">{pagination}</span>
-                    <button type="button" class="quiet" disabled={current <= 1}
-                        on:click=move |_| page.set(current.saturating_sub(1))>"上一页"</button>
-                    <button type="button" class="quiet" disabled={current >= pages}
-                        on:click=move |_| page.set(current.saturating_add(1))>"下一页"</button>
-                </div>
+                {rows_empty.then(|| view! {
+                    <p class="list-empty" role="status">"本页没有匹配的审计记录。"</p>
+                })}
+                {(pages > 1).then(|| view! {
+                    <div class="list-pagination" aria-label="审计记录分页">
+                        <span role="status">{pagination}</span>
+                        <button type="button" class="quiet" disabled={loading || offset == 0}
+                            on:click=move |_| {
+                                if offset > 0 {
+                                    request_page(state, previous_filters.clone(), offset.saturating_sub(AUDIT_PAGE_SIZE));
+                                }
+                            }>"上一页"</button>
+                        <button type="button" class="quiet" disabled={loading || next.is_none()}
+                            on:click=move |_| {
+                                if let Some(next) = next {
+                                    request_page(state, filters.clone(), next);
+                                }
+                            }>"下一页"</button>
+                    </div>
+                })}
             }.into_any()
         }}
     }
@@ -413,10 +476,10 @@ mod tests {
             category,
             ..AuditFilters::default()
         };
-        assert_eq!(filters(None).path().unwrap(), "api/audit?limit=50");
+        assert_eq!(filters(None).path(0), "api/audit?limit=15&offset=0");
         assert_eq!(
-            filters(Some(Category::Unknown)).path(),
-            filters(None).path()
+            filters(Some(Category::Unknown)).path(0),
+            filters(None).path(0)
         );
         for (category, value) in [
             (Category::Login, "login"),
@@ -424,8 +487,8 @@ mod tests {
             (Category::Access, "access"),
         ] {
             assert_eq!(
-                filters(Some(category)).path().unwrap(),
-                format!("api/audit?limit=50&category={value}")
+                filters(Some(category)).path(15),
+                format!("api/audit?limit=15&offset=15&category={value}")
             );
         }
     }
@@ -440,14 +503,14 @@ mod tests {
         };
         assert_eq!(filters.validation_notice(), None);
         assert_eq!(
-            filters.path().unwrap(),
-            "api/audit?limit=50&category=login&from=2024-02-29T00:00:00Z&to=2024-02-29T23:59:59.999999999Z"
+            filters.path(0),
+            "api/audit?limit=15&offset=0&category=login&from=2024-02-29T00:00:00Z&to=2024-02-29T23:59:59.999999999Z"
         );
         filters.from.clear();
         assert_eq!(filters.validation_notice(), None);
-        assert!(!filters.path().unwrap().contains("&from="));
+        assert!(!filters.path(0).contains("&from="));
         filters.from = "2024-03-01".into();
-        assert!(filters.path().is_err());
+        assert!(filters.validation_notice().is_some());
         for date in [
             "2025-02-29",
             "2100-02-29",
@@ -463,51 +526,36 @@ mod tests {
     }
 
     #[test]
-    fn audit_server_keyword_is_encoded_once_with_existing_filters() {
-        let filters = AuditFilters {
-            category: Some(Category::Change),
-            from: "2026-12-01".into(),
-            to: String::new(),
-            keyword: "  审 🚀+/a?b=#&%  ".into(),
+    fn audit_text_is_trimmed_and_encoded_for_the_same_server_query() {
+        let mut filters = AuditFilters {
+            text: "  a+b &q=监控#%  ".into(),
+            ..AuditFilters::default()
         };
+        assert_eq!(filters.validation_notice(), None);
         assert_eq!(
-            filters.path().unwrap(),
-            "api/audit?limit=50&category=change&from=2026-12-01T00:00:00Z&q=%E5%AE%A1%20%F0%9F%9A%80%2B%2Fa%3Fb%3D%23%26%25"
+            filters.path(30),
+            "api/audit?limit=15&offset=30&q=a%2Bb%20%26q%3D%E7%9B%91%E6%8E%A7%23%25"
         );
-        let no_keyword = AuditFilters {
-            keyword: "   ".into(),
-            ..filters.clone()
-        };
-        assert!(!no_keyword.path().unwrap().contains("&q="));
-        assert_eq!(filters.clone().path(), filters.path());
+        filters.text = "监".repeat(MAX_QUERY_CHARS + 1);
+        assert!(filters.validation_notice().is_some());
+        filters.text = "text\u{0000}".into();
+        assert!(filters.validation_notice().is_some());
     }
 
     #[test]
-    fn audit_server_keyword_rejects_control_characters_and_bounds_unicode() {
-        for keyword in [
-            "actor\n".into(),
-            "127.0.0.1\u{0000}".into(),
-            "审".repeat(129),
-        ] {
-            let filters = AuditFilters {
-                keyword,
-                ..AuditFilters::default()
-            };
-            assert!(filters.path().is_err());
-        }
-        let valid = AuditFilters {
-            keyword: "🚀".repeat(MAX_SERVER_KEYWORD_CHARS),
-            ..AuditFilters::default()
+    fn audit_page_accepts_an_empty_offset_after_rotation() {
+        let page = AuditPage {
+            entries: Vec::new(),
+            total: 9,
         };
-        let path = valid.path().unwrap();
-        assert_eq!(
-            path.strip_prefix("api/audit?limit=50&q=").unwrap().len(),
-            MAX_SERVER_KEYWORD_CHARS * 12
+        assert!(page.fits(15));
+        assert!(!page.fits(0));
+        assert!(
+            AuditPage {
+                entries: Vec::new(),
+                total: 0
+            }
+            .fits(0)
         );
-        let invalid_date = AuditFilters {
-            from: "2026-12-02&limit=1000".into(),
-            ..valid
-        };
-        assert!(invalid_date.path().is_err());
     }
 }

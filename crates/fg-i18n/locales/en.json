@@ -6,5 +6,21 @@
   "配置备份失败": "Configuration backup failed",
   "无法创建配置备份，目标为 {target}。{error}": "Could not create the configuration backup for {target}. {error}",
   "DDNS 同步失败": "DDNS synchronization failed",
-  "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "DDNS task {task} ({taskKey}) could not be synchronized. {error}"
+  "DDNS 任务 {task}（{taskKey}）同步失败。{error}": "DDNS task {task} ({taskKey}) could not be synchronized. {error}",
+  "DDNS 记录同步失败": "DDNS record synchronization failed",
+  "DDNS 任务 {task}（{taskKey}）的记录 {record} 同步失败。{error}": "DDNS task {task} ({taskKey}) failed to synchronize record {record}. {error}",
+  "性能告警": "Performance alert",
+  "性能规则 {rule} 已触发。条件为 {metric} {op} {threshold}，当前值为 {value}。": "Performance rule {rule} triggered. Condition: {metric} {op} {threshold}. Current value: {value}.",
+  "性能告警已结束": "Performance alert ended",
+  "性能规则 {rule} 的告警已结束，指标为 {metric}。原因是{reason}。": "The alert for performance rule {rule} monitoring {metric} ended because {reason}.",
+  "性能告警已结束。原因是{reason}。": "The performance alert ended because {reason}.",
+  "触发条件已解除": "the trigger condition was no longer met",
+  "请求量不足": "there were too few requests",
+  "规则已修改": "the rule was edited",
+  "规则已停用": "the rule was disabled",
+  "规则已删除": "the rule was deleted",
+  "站点上游健康检查失败": "Site upstream health check failed",
+  "站点 {site} 的一个上游节点未通过健康检查。": "An upstream for {site} failed its health check.",
+  "站点上游恢复可用": "Site upstream available again",
+  "站点 {site} 的一个上游节点已恢复可用。": "An upstream for {site} is available again."
 }

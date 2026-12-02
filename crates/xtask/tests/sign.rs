@@ -167,10 +167,9 @@ fn signed_bundle_requires_the_independent_public_key_and_publishes_both_files() 
     let second = root.join("b.ipk");
     let link = root.join("link.ipk");
     let password = "offline-fixture-only-password";
-    let key_id = KeyId([7; 8]);
-    let key = SecretKey::from_seed(key_id, [8; 32]);
+    let key = SecretKey::generate()?;
     // Matching IDs alone cannot authorize a different signing key.
-    let wrong_key = SecretKey::from_seed(key_id, [9; 32]);
+    let wrong_key = SecretKey::from_seed(key.key_id(), [9; 32]);
     fs::write(
         &key_path,
         key.encode_encrypted(
@@ -235,20 +234,31 @@ fn signed_bundle_requires_the_independent_public_key_and_publishes_both_files() 
         )
     );
 
-    let verified = Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args(["sign", "verify-all", "--public-key"])
-        .arg(&public_path)
-        .arg("--signature")
-        .arg(&signature)
-        .arg("--checksums")
-        .arg(&checksums)
-        .arg("--artifacts")
-        .args([&first, &second])
-        .output()?;
-    assert!(verified.status.success(), "{verified:?}");
     assert!(!run(&[&first, &second])?.status.success());
     assert_eq!(fs::read_to_string(&checksums)?, manifest);
     assert_eq!(fs::read(&signature)?, signature_bytes);
+    fs::remove_file(&key_path)?;
+    fs::remove_file(&password_path)?;
+
+    let verify = || {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "verify-all", "--public-key"])
+            .arg(&public_path)
+            .arg("--signature")
+            .arg(&signature)
+            .arg("--checksums")
+            .arg(&checksums)
+            .arg("--artifacts")
+            .args([&first, &second])
+            .output()
+    };
+    let verified = verify()?;
+    assert!(verified.status.success(), "{verified:?}");
+    fs::write(&second, b"changed artifact")?;
+    let tampered = verify()?;
+    assert!(!tampered.status.success());
+    assert!(tampered.stdout.is_empty());
+    assert!(String::from_utf8(tampered.stderr)?.contains("SHA-256 mismatch"));
     Ok(())
 }
 

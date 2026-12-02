@@ -6,9 +6,9 @@ use axum::{
     http::{HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter};
+use fg_admin::{ApiError, ApiJson, ApiRouter, PortforwardListenerCandidate};
 use fg_config::ConfigStore;
-use fg_core::access_path::PathRisk;
+use fg_core::access_path::{PathRisk, RiskKind};
 use fg_gateway::l4::portforward::{
     FileConfig, Rule, Settings, normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
@@ -16,6 +16,7 @@ use fg_gateway::l4::portforward::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Semaphore;
 
 const CONFIG: &str = "portforward";
@@ -23,29 +24,51 @@ const MAX_CONFIG_WORKERS: usize = 2;
 // The data-plane loader rejects portforward.json above 1 MiB.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
-/// Runs the saved batch-enable edit and validation on a private candidate.
-/// Tentative binds are held together to catch overlapping listen addresses
-/// in the same batch, with at most the compiler's 64 listeners per transport.
-pub(super) fn check_batch_listeners(
+/// Runs a supported saved rule edit and validation on a private candidate.
+/// Tentative binds are held together to catch overlapping listen addresses,
+/// with at most the compiler's 64 listeners per transport.
+pub(super) fn check_listener_candidate(
     store: &ConfigStore,
+    target: PortforwardListenerCandidate,
     body: &Value,
 ) -> Result<Vec<PathRisk>, ApiError> {
-    check_batch_listeners_with(store, body, |tcp, udp| {
-        super::listener_preflight::probe(CONFIG, &["listen_address", "listen_ports"], tcp, udp)
-    })
+    let invalid = |message| ApiError::new(StatusCode::BAD_REQUEST, message);
+    match target {
+        PortforwardListenerCandidate::BatchEnable => {
+            let batch = BatchEnable::deserialize(body)
+                .map_err(|_| invalid("invalid port forwarding batch candidate"))?;
+            check_saved_listeners(
+                store,
+                |config| routes::batch_enable_listeners(config, batch),
+                |tcp, udp| probe_listeners(tcp, udp, false),
+            )
+        }
+        PortforwardListenerCandidate::EnableRule(key) => {
+            let Enable { enable } = Enable::deserialize(body)
+                .map_err(|_| invalid("invalid port forwarding rule candidate"))?;
+            check_saved_listeners(
+                store,
+                |config| routes::rule_enable_listeners(config, key, enable),
+                |tcp, udp| probe_listeners(tcp, udp, false),
+            )
+        }
+        PortforwardListenerCandidate::ReplaceRule(key) => {
+            let rule = Rule::deserialize(body)
+                .map_err(|_| invalid("invalid port forwarding rule replacement candidate"))?;
+            check_saved_listeners(
+                store,
+                |config| replacement_listeners(config, key, rule),
+                |tcp, udp| probe_listeners(tcp, udp, true),
+            )
+        }
+    }
 }
 
-fn check_batch_listeners_with(
+fn check_saved_listeners(
     store: &ConfigStore,
-    body: &Value,
+    listeners: impl FnOnce(FileConfig) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure>,
     probe: impl FnOnce(Vec<SocketAddr>, Vec<SocketAddr>) -> Vec<PathRisk>,
 ) -> Result<Vec<PathRisk>, ApiError> {
-    let batch = BatchEnable::deserialize(body).map_err(|_| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid port forwarding batch candidate",
-        )
-    })?;
     let error = |failure| match failure {
         Failure::Api(status, message) => ApiError::new(status, message),
         Failure::Problems(_) => {
@@ -53,7 +76,7 @@ fn check_batch_listeners_with(
         }
     };
     let (raw, config) = load_config(store).map_err(error)?;
-    let findings = routes::batch_enable_listeners(config, batch)
+    let findings = listeners(config)
         .map(|(tcp, udp)| probe(tcp, udp))
         .map_err(error);
     if !store.raw_matches(CONFIG, raw.as_deref()).map_err(|_| {
@@ -66,6 +89,73 @@ fn check_batch_listeners_with(
             StatusCode::CONFLICT,
             "port forwarding configuration changed during preflight",
         ));
+    }
+    findings
+}
+
+fn replacement_listeners(
+    mut config: FileConfig,
+    key: String,
+    rule: Rule,
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure> {
+    let previous = config.clone();
+    let (_, changed) = routes::replace_rule(&mut config, key, rule)?;
+    if !changed {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    validate_save_size(&config)?;
+    routes::added_listeners(&previous, &config)
+}
+
+fn probe_listeners(
+    tcp: Vec<SocketAddr>,
+    udp: Vec<SocketAddr>,
+    loopback_only: bool,
+) -> Vec<PathRisk> {
+    if !loopback_only {
+        return super::listener_preflight::probe(
+            CONFIG,
+            &["listen_address", "listen_ports"],
+            tcp,
+            udp,
+        );
+    }
+    let mut held = Vec::with_capacity(tcp.len() + udp.len());
+    let mut findings = Vec::new();
+    for (addresses, kind, protocol, name) in [
+        (tcp, Type::STREAM, Protocol::TCP, "TCP"),
+        (udp, Type::DGRAM, Protocol::UDP, "UDP"),
+    ] {
+        for address in addresses {
+            let reason = if address.port() == 0 {
+                "port 0 selects a dynamic port and cannot be preflighted".to_owned()
+            } else if !address.ip().to_canonical().is_loopback() {
+                "replacement preflight cannot verify a non-loopback listener".to_owned()
+            } else {
+                let attempt = Socket::new(Domain::for_address(address), kind, Some(protocol))
+                    .and_then(|socket| {
+                        socket.bind(&address.into())?;
+                        Ok(socket)
+                    });
+                match attempt {
+                    Ok(socket) => {
+                        // TCP stays bound without listen(), so this preview
+                        // never accepts connections on a proposed address.
+                        held.push(socket);
+                        continue;
+                    }
+                    Err(error) => error.to_string(),
+                }
+            };
+            findings.push(PathRisk {
+                kind: RiskKind::ListenUnavailable,
+                hop: 0,
+                module: CONFIG.to_owned(),
+                fields: vec!["listen_address".to_owned(), "listen_ports".to_owned()],
+                addr: address.to_string(),
+                error: format!("{name}: {reason}"),
+            });
+        }
     }
     findings
 }
@@ -285,15 +375,7 @@ impl PortforwardAdmin {
                 if !changed {
                     return Ok((value, None));
                 }
-                let size = serde_json::to_vec_pretty(&config)
-                    .map(|bytes| bytes.len())
-                    .map_err(|_| internal("could not serialize port forwarding configuration"))?;
-                if size >= MAX_CONFIG_BYTES {
-                    return Err(Failure::Api(
-                        StatusCode::BAD_REQUEST,
-                        "port forwarding configuration would exceed 1 MiB",
-                    ));
-                }
+                validate_save_size(&config)?;
                 let activation = match (kind, previous) {
                     (ChangeKind::Metadata, _) => None,
                     (ChangeKind::RuleReplacement, Some(previous)) => {
@@ -380,6 +462,19 @@ fn item_key(path: Result<Path<String>, PathRejection>) -> Result<String, Failure
         .map_err(|_| Failure::Api(StatusCode::BAD_REQUEST, "invalid item key"))
 }
 
+fn validate_save_size(config: &FileConfig) -> Result<(), Failure> {
+    let size = serde_json::to_vec_pretty(config)
+        .map(|bytes| bytes.len())
+        .map_err(|_| internal("could not serialize port forwarding configuration"))?;
+    if size >= MAX_CONFIG_BYTES {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "port forwarding configuration would exceed 1 MiB",
+        ));
+    }
+    Ok(())
+}
+
 fn internal(message: &'static str) -> Failure {
     Failure::Api(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
@@ -405,10 +500,18 @@ mod tests {
         };
         store.save(CONFIG, &saved("before"))?;
         let before = store.load_raw(CONFIG)?.expect("saved configuration");
-        let probe = json!({"keys": ["probe"], "enable": true});
+        let enable = |config| {
+            routes::batch_enable_listeners(
+                config,
+                BatchEnable {
+                    keys: vec!["probe".to_owned()],
+                    enable: true,
+                },
+            )
+        };
         let listener: SocketAddr = "127.0.0.1:16443".parse()?;
 
-        let unchanged = check_batch_listeners_with(&store, &probe, |tcp, udp| {
+        let unchanged = check_saved_listeners(&store, enable, |tcp, udp| {
             assert_eq!(tcp, [listener]);
             assert!(udp.is_empty());
             Vec::new()
@@ -417,7 +520,7 @@ mod tests {
         assert!(unchanged.is_empty());
         assert!(store.raw_matches(CONFIG, Some(&before))?);
 
-        let changed = check_batch_listeners_with(&store, &probe, |_, _| {
+        let changed = check_saved_listeners(&store, enable, |_, _| {
             store
                 .save(CONFIG, &saved("afterx"))
                 .expect("replace the saved configuration");
@@ -430,6 +533,26 @@ mod tests {
         let after = store.load_raw(CONFIG)?.expect("replacement configuration");
         assert_eq!(after.len(), before.len());
         assert_ne!(after, before);
+
+        let mut rule = Rule::deserialize(&saved("before")["rules"][0])?;
+        rule.enable = true;
+        let replacement = check_saved_listeners(
+            &store,
+            |config| replacement_listeners(config, "probe".to_owned(), rule),
+            |tcp, udp| {
+                assert_eq!(tcp, [listener]);
+                assert!(udp.is_empty());
+                store
+                    .save(CONFIG, &saved("before"))
+                    .expect("restore the differently named configuration");
+                Vec::new()
+            },
+        );
+        assert!(
+            matches!(replacement, Err(error) if error.status == StatusCode::CONFLICT
+            && error.message == "port forwarding configuration changed during preflight")
+        );
+        assert!(store.raw_matches(CONFIG, Some(&before))?);
         Ok(())
     }
 }

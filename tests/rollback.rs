@@ -32,6 +32,83 @@ fn seed_history(
 }
 
 #[tokio::test]
+async fn rollback_list_config_reads_only_the_newest_retained_metadata() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let dir = directory.path();
+    let live = dir.join("ddns.json");
+    std::fs::write(dir.join("ferrumgate.json"), "{}")?;
+    std::fs::write(&live, b"live configuration fixture")?;
+    let history = dir.join("history");
+    for name in ["ddns", "cron", "tokens"] {
+        std::fs::create_dir_all(history.join(name))?;
+    }
+    let snapshot = b"private snapshot fixture";
+    for index in 0..32 {
+        let file = format!("20261201T000000.{index:09}Z.json");
+        std::fs::write(history.join("ddns").join(file), snapshot)?;
+    }
+    let hidden = "20990101T000000.000000001Z.json";
+    for name in ["cron", "tokens"] {
+        std::fs::write(history.join(name).join(hidden), snapshot)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
+    }
+
+    let listed = rollback_command(dir, &["--list-config", "ddns"])
+        .output()
+        .await?;
+    assert!(listed.status.success(), "{:?}", listed.stderr);
+    let output = String::from_utf8(listed.stdout)?;
+    assert!(!output.contains("private snapshot fixture"));
+    assert!(!output.contains("20990101"));
+    let mut rows = output.lines().skip(2);
+    for index in (2..32).rev() {
+        let version = format!("20261201T000000.{index:09}Z");
+        let bytes = snapshot.len().to_string();
+        assert!(rows.next().is_some_and(|row| {
+            row.split_whitespace()
+                .eq([version.as_str(), bytes.as_str()])
+        }));
+    }
+    assert_eq!(rows.next(), Some("仅显示最近 30 条，另有更早版本。"));
+    assert!(rows.next().is_none());
+
+    let removed = rollback_command(dir, &["--list-config", "cron"])
+        .output()
+        .await?;
+    assert!(removed.status.success());
+    assert!(String::from_utf8(removed.stdout)?.contains(hidden.trim_end_matches(".json")));
+    assert!(!dir.join("cron.json").exists());
+    let excluded = rollback_command(dir, &["--list-config", "tokens"])
+        .output()
+        .await?;
+    assert!(excluded.status.success());
+    assert_eq!(
+        String::from_utf8(excluded.stdout)?.trim(),
+        "配置 tokens 没有可回滚的配置历史"
+    );
+    let invalid = rollback_command(dir, &["--list-config", "../outside"])
+        .output()
+        .await?;
+    assert!(!invalid.status.success());
+    let conflict = rollback_command(dir, &["--list-config", "ddns", "--last"])
+        .output()
+        .await?;
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(!dir.join("rollback-request.state").exists());
+    assert_eq!(std::fs::read(live)?, b"live configuration fixture");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(dir)?.permissions().mode() & 0o777, 0o750);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn rollback_explicit_version_shows_the_config_and_restores_only_that_snapshot() -> Result<()>
 {
     let directory = tempfile::tempdir()?;
@@ -1736,8 +1813,47 @@ async fn live_confirmation_requires_same_origin_and_a_new_direct_tcp_connection(
         &[VERSIONED_SOCKET, LEGACY_SOCKET],
     )?;
 
+    let settings_file = directory.path().join("ferrumgate.json");
+    let pending_file = directory.path().join("pending-confirm.state");
+    for saved in [
+        json!({"language":"en","listen":"127.0.0.1:16999"}),
+        json!({"language":"en","safePath":"/fixture-later-entry"}),
+        json!({"language":"en","upstreamCaFile":"fixture-later-ca.pem"}),
+        json!({"language":"en","shutdownTimeoutMs":4500}),
+    ] {
+        let (status, response) = put(address, &admin_cookie, None, false, saved.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let disk_before = std::fs::read(&settings_file)?;
+        assert_eq!(
+            put(address, &admin_cookie, None, true, saved.clone())
+                .await?
+                .0,
+            StatusCode::OK,
+            "an unchanged guarded save should not require a restart"
+        );
+        let mut staged = saved;
+        staged["disabledModules"] = json!(["ddns"]);
+        let (status, response) = put(address, &admin_cookie, None, true, staged).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{response}");
+        assert_eq!(
+            response,
+            json!({"error":"apply or undo the previously saved management access or restart settings first"})
+        );
+        assert_eq!(std::fs::read(&settings_file)?, disk_before);
+        assert!(!pending_file.exists());
+    }
+    let (status, response) = put(
+        address,
+        &admin_cookie,
+        None,
+        false,
+        json!({"language":"en"}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response}");
+
     let proposal = json!({"language":"en","disabledModules":["ddns"]});
-    let originals = std::fs::read(directory.path().join("ferrumgate.json"))?;
+    let originals = std::fs::read(settings_file)?;
     for (cookie, bearer, body, expected) in [
         (
             readonly_cookie.as_str(),

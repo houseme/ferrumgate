@@ -1,7 +1,10 @@
-use std::cmp::Ordering;
+use std::{cmp::Ordering, fmt, net::IpAddr};
 
 use leptos::prelude::*;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, SeqAccess, Visitor},
+};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::js_sys::Date;
@@ -12,6 +15,7 @@ use crate::{
 };
 
 const DOMAIN_PREVIEW: usize = 6;
+const SAN_PAGE_SIZE: usize = 20;
 const CERTIFICATES_PATH: &str = "api/ssl/certs";
 const RENEWAL_SETTINGS_PATH: &str = "api/ssl/settings";
 
@@ -41,6 +45,94 @@ struct Certificate {
     days_remaining: RemainingDays,
     needs_renewal: bool,
     acme_renewal: Option<AcmeRenewal>,
+    acme: Option<AcmeIdentifiers>,
+}
+
+#[derive(Deserialize)]
+struct AcmeIdentifiers {
+    domains: Option<ConfiguredIdentifiers>,
+}
+
+#[derive(Default)]
+struct ConfiguredIdentifiers {
+    shown: Vec<String>,
+    total: usize,
+}
+
+impl ConfiguredIdentifiers {
+    fn preview(&self) -> String {
+        let mut preview = self.shown.join("、");
+        if self.total > self.shown.len() {
+            preview.push_str(&format!(" 等 {} 项", self.total));
+        }
+        preview
+    }
+}
+
+impl<'de> Deserialize<'de> for ConfiguredIdentifiers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IdentifiersVisitor;
+
+        impl<'de> Visitor<'de> for IdentifiersVisitor {
+            type Value = ConfiguredIdentifiers;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a list of configured certificate identifiers")
+            }
+
+            fn visit_seq<S: SeqAccess<'de>>(self, mut values: S) -> Result<Self::Value, S::Error> {
+                let mut preview = ConfiguredIdentifiers::default();
+                while let Some(value) = values.next_element::<String>()? {
+                    if let Some(identifier) = certificate_identifier(&value, false) {
+                        preview.total += 1;
+                        if preview.shown.len() < DOMAIN_PREVIEW {
+                            preview.shown.push(identifier.to_owned());
+                        }
+                    }
+                }
+                Ok(preview)
+            }
+        }
+        deserializer.deserialize_seq(IdentifiersVisitor)
+    }
+}
+
+fn certificate_identifier(value: &str, allow_single_label: bool) -> Option<&str> {
+    let identifier = value.trim();
+    if identifier.len() > 255 {
+        return None;
+    }
+    if let Some(inner) = identifier
+        .strip_prefix('[')
+        .and_then(|text| text.strip_suffix(']'))
+    {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok()
+            .then_some(identifier);
+    }
+    if identifier.parse::<IpAddr>().is_ok() {
+        return Some(identifier);
+    }
+    let wildcard = identifier.strip_prefix("*.");
+    let host = wildcard.unwrap_or(identifier);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let suffix = match host.rsplit_once('.') {
+        Some((_, suffix)) => suffix,
+        None if allow_single_label && wildcard.is_none() => host,
+        None => return None,
+    };
+    (host.len() <= 253
+        && suffix.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        }))
+    .then_some(identifier)
 }
 
 #[derive(Default)]
@@ -195,6 +287,16 @@ impl Certificate {
         preview
     }
 
+    fn configured_domain_preview(&self) -> Option<String> {
+        matches!(self.source, Source::Acme).then(|| {
+            self.acme
+                .as_ref()
+                .and_then(|acme| acme.domains.as_ref())
+                .filter(|identifiers| identifiers.total > 0)
+                .map_or_else(|| "未提供".to_owned(), ConfiguredIdentifiers::preview)
+        })
+    }
+
     fn expiry_status(&self) -> Option<&'static str> {
         (self.expiry_state() == ExpiryState::Expired).then_some("已过期")
     }
@@ -229,6 +331,70 @@ impl Certificate {
             .map(RenewalReason::label)
             .or(self.needs_renewal.then_some("需续签"))
     }
+
+    fn renewal_due(&self) -> bool {
+        matches!(self.source, Source::Acme)
+            && (self.needs_renewal || self.renewal_reason().is_some())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RenewalFilter {
+    All,
+    Due,
+    IssuerUnavailable,
+}
+
+impl RenewalFilter {
+    fn from_key(key: &str) -> Self {
+        match key {
+            "due" => Self::Due,
+            "issuer-unavailable" => Self::IssuerUnavailable,
+            _ => Self::All,
+        }
+    }
+
+    fn includes(self, certificate: &Certificate) -> bool {
+        match self {
+            Self::All => true,
+            Self::Due => certificate.renewal_due(),
+            Self::IssuerUnavailable => {
+                certificate.renewal_due()
+                    && certificate.acme_renewal.as_ref().is_some_and(|renewal| {
+                        renewal.automatic_enabled == Some(true)
+                            && renewal.issuer_available == Some(false)
+                    })
+            }
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct RenewalCounts {
+    all: usize,
+    due: usize,
+    issuer_unavailable: usize,
+    expired: usize,
+}
+
+impl RenewalCounts {
+    fn from_certificates(certificates: &[Certificate]) -> Self {
+        let mut counts = Self {
+            all: certificates.len(),
+            ..Self::default()
+        };
+        for certificate in certificates {
+            counts.due += usize::from(RenewalFilter::Due.includes(certificate));
+            counts.issuer_unavailable +=
+                usize::from(RenewalFilter::IssuerUnavailable.includes(certificate));
+            counts.expired += usize::from(certificate.expiry_state() == ExpiryState::Expired);
+        }
+        counts
+    }
+}
+
+fn counted_label(label: &str, count: Option<usize>) -> String {
+    count.map_or_else(|| label.to_owned(), |count| format!("{label}（{count}）"))
 }
 
 fn expiry_seconds(seconds: &str) -> Option<u64> {
@@ -327,12 +493,26 @@ pub fn CertView() -> impl IntoView {
     let query = RwSignal::new(String::new());
     let source = RwSignal::new(None::<Source>);
     let expiry = RwSignal::new(None::<ExpiryState>);
+    let renewal_filter = RwSignal::new(RenewalFilter::All);
     let requested = RwSignal::new(1_usize);
+    let counts = Memo::new(move |_| {
+        certificates.with(|snapshot| {
+            snapshot
+                .as_ref()
+                .map(|list| RenewalCounts::from_certificates(&list.certs))
+        })
+    });
     let matching = Memo::new(move |_| {
         certificates.with(|snapshot| {
             snapshot.as_ref().map(|list| {
                 query.with(|query| {
-                    matching_certificates(&list.certs, query, source.get(), expiry.get())
+                    matching_certificates(
+                        &list.certs,
+                        query,
+                        source.get(),
+                        expiry.get(),
+                        renewal_filter.get(),
+                    )
                 })
             })
         })
@@ -376,15 +556,38 @@ pub fn CertView() -> impl IntoView {
                             query.set(event_target_value(&event));
                             requested.set(1);
                         })/>
-                    {certificate_filter("cert-source", "证书来源", "全部来源", &Source::FILTERS, source, requested)}
-                    {certificate_filter("cert-expiry", "到期状态", "全部状态", &ExpiryState::FILTERS, expiry, requested)}
+                    {certificate_filter("cert-source", "证书来源", "全部来源", &Source::FILTERS, source, requested, |_| None)}
+                    {certificate_filter("cert-expiry", "到期状态", "全部到期状态", &ExpiryState::FILTERS, expiry, requested,
+                        move |state| {
+                            if state == ExpiryState::Expired {
+                                counts.get().map(|counts| counts.expired)
+                            } else {
+                                None
+                            }
+                        })}
+                    <label for="cert-renewal-filter">"续签状态"</label>
+                    <select id="cert-renewal-filter"
+                        disabled=move || certificates.with(Option::is_none)
+                        on:change=move |event| {
+                            let key = event_target::<web_sys::HtmlSelectElement>(&event).value();
+                            batch(|| {
+                                renewal_filter.set(RenewalFilter::from_key(&key));
+                                requested.set(1);
+                            });
+                        }>
+                        <option value="">{move || counted_label("全部续签状态", counts.get().map(|counts| counts.all))}</option>
+                        <option value="due">{move || counted_label("需续签", counts.get().map(|counts| counts.due))}</option>
+                        <option value="issuer-unavailable">{move || counted_label(
+                            "需续签且签发不可用", counts.get().map(|counts| counts.issuer_unavailable)
+                        )}</option>
+                    </select>
                 </div>
                 {move || snapshot_status(read.get(), certificates.with(Option::is_some), "正在读取证书条目…")}
                 {move || matching.with(|matched| certificates.with(|snapshot| snapshot.as_ref().map(|list| {
                     if list.certs.is_empty() {
                         status("暂无证书条目。").into_any()
                     } else {
-                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested)
+                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested, certificates)
                     }
                 })))}
             </section>
@@ -400,11 +603,12 @@ fn certificate_filter<T: Copy + PartialEq + Send + Sync + 'static>(
     options: &'static [(&'static str, T, &'static str)],
     selected: RwSignal<Option<T>>,
     requested: RwSignal<usize>,
+    count: impl Fn(T) -> Option<usize> + Copy + Send + Sync + 'static,
 ) -> impl IntoView {
     let choices = options
         .iter()
-        .map(|&(tag, _, label)| {
-            view! { <option value=tag>{label}</option> }
+        .map(|&(tag, value, label)| {
+            view! { <option value=tag>{move || counted_label(label, count(value))}</option> }
         })
         .collect_view();
     view! {
@@ -471,6 +675,7 @@ fn matching_certificates(
     query: &str,
     source: Option<Source>,
     expiry: Option<ExpiryState>,
+    renewal: RenewalFilter,
 ) -> Vec<usize> {
     let candidates = certificates
         .iter()
@@ -478,6 +683,7 @@ fn matching_certificates(
         .filter(|(_, cert)| {
             source.is_none_or(|source| cert.source == source)
                 && expiry.is_none_or(|expiry| cert.expiry_state() == expiry)
+                && renewal.includes(cert)
         })
         .collect::<Vec<_>>();
     filter_sorted(
@@ -495,6 +701,7 @@ fn certificate_table(
     certificates: &[Certificate],
     matching: &[usize],
     requested: RwSignal<usize>,
+    snapshot: RwSignal<Option<CertList>>,
 ) -> AnyView {
     if matching.is_empty() {
         return status("没有匹配的证书。").into_any();
@@ -509,6 +716,9 @@ fn certificate_table(
             let name = cert.label().to_owned();
             let source = cert.source.label();
             let domains = cert.domain_preview();
+            let additional = (cert.domains.len() > DOMAIN_PREVIEW)
+                .then(|| issued_san_details(snapshot, index, cert.key.clone()));
+            let configured = cert.configured_domain_preview();
             let date = expiry_date(&cert.not_after);
             let expiry_status = cert.expiry_status();
             let renewal_status = cert.renewal_status().filter(|reason| Some(*reason) != expiry_status);
@@ -525,7 +735,16 @@ fn certificate_table(
                 <tr>
                     <th scope="row">{name}</th>
                     <td>{source}</td>
-                    <td>{domains}</td>
+                    <td>
+                        {domains}
+                        {additional}
+                        {configured.map(|identifiers| view! {
+                            <details class="help cert-configured-identifiers">
+                                <summary>"已配置域名或 IP"</summary>
+                                <p>{identifiers}</p>
+                            </details>
+                        })}
+                    </td>
                     <td>
                         {if let Some(date) = date {
                             let text = date.trim_end_matches(".000Z").replace('T', " ");
@@ -567,6 +786,71 @@ fn certificate_table(
     .into_any()
 }
 
+fn additional_issued_identifiers(domains: &[String]) -> Vec<String> {
+    domains
+        .iter()
+        .skip(DOMAIN_PREVIEW)
+        .filter_map(|domain| certificate_identifier(domain, true).map(str::to_owned))
+        .collect()
+}
+
+fn issued_san_details(
+    snapshot: RwSignal<Option<CertList>>,
+    index: usize,
+    key: String,
+) -> impl IntoView {
+    let identifiers = RwSignal::new(None::<Vec<String>>);
+    let requested = RwSignal::new(1_usize);
+    view! {
+        <details class="help cert-issued-identifiers" on:toggle=move |event| {
+            let element = event_target::<web_sys::Element>(&event);
+            let names = if element.has_attribute("open") {
+                snapshot.try_with_untracked(|snapshot| {
+                    snapshot.as_ref()?.certs.get(index)
+                        .filter(|certificate| certificate.key == key)
+                        .map(|certificate| additional_issued_identifiers(&certificate.domains))
+                }).flatten()
+            } else {
+                None
+            };
+            batch(|| {
+                let _ = requested.try_set(1);
+                let _ = identifiers.try_set(names);
+            });
+        }>
+            <summary>"更多已签发域名或 IP"</summary>
+            {move || identifiers.with(|names| names.as_deref().map(|names| issued_san_page(names, requested)))}
+        </details>
+    }
+}
+
+fn issued_san_page(names: &[String], requested: RwSignal<usize>) -> AnyView {
+    if names.is_empty() {
+        return view! { <p>"暂无其他有效标识。"</p> }.into_any();
+    }
+    let page = paginate(names, requested.get(), SAN_PAGE_SIZE);
+    let (number, count) = (page.number, page.count);
+    let summary = format!("第 {number} / {count} 页，共 {} 项", names.len());
+    let rows = page
+        .rows
+        .iter()
+        .map(|identifier| view! { <li>{identifier.clone()}</li> })
+        .collect_view();
+    view! {
+        <ul aria-label="其他已签发域名或 IP">{rows}</ul>
+        {(count > 1).then(|| view! {
+            <nav aria-label="已签发域名或 IP 分页" class="list-pagination">
+                <button type="button" class="quiet" disabled={number <= 1}
+                    on:click=move |_| requested.set(number.saturating_sub(1))>"上一页"</button>
+                <span role="status">{summary}</span>
+                <button type="button" class="quiet" disabled={number >= count}
+                    on:click=move |_| requested.set(number.saturating_add(1))>"下一页"</button>
+            </nav>
+        })}
+    }
+    .into_any()
+}
+
 fn status(message: &'static str) -> impl IntoView {
     view! { <p class="configuration-message" role="status">{message}</p> }
 }
@@ -574,6 +858,31 @@ fn status(message: &'static str) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issued_identifier_details_page_only_the_validated_tail_of_the_san_report() {
+        let mut report = (1..=26)
+            .map(|index| format!("name-{index}.fixture.test"))
+            .collect::<Vec<_>>();
+        report.extend(
+            [
+                "https://private.fixture.test",
+                "localhost",
+                "::1",
+                "*.fixture.test",
+                "@ignored",
+            ]
+            .map(str::to_owned),
+        );
+        let details = additional_issued_identifiers(&report);
+        assert_eq!(details.len(), 23);
+        assert_eq!(paginate(&details, 1, SAN_PAGE_SIZE).rows, &report[6..26]);
+        assert_eq!(
+            paginate(&details, 2, SAN_PAGE_SIZE).rows,
+            ["localhost", "::1", "*.fixture.test"]
+        );
+        assert!(additional_issued_identifiers(&report[..6]).is_empty());
+    }
 
     #[test]
     fn certificate_filters_compose_exact_metadata_and_distinguish_unreported_expiry() {
@@ -593,33 +902,76 @@ mod tests {
              "notAfter":"","daysRemaining":null,"needsRenewal":false}
         ]}"#).unwrap();
         let rows = &list.certs;
+        let matching = |query, source, expiry| {
+            matching_certificates(rows, query, source, expiry, RenewalFilter::All)
+        };
+        assert_eq!(matching("", None, None), [0, 1, 2, 3, 4, 5]);
         assert_eq!(
-            matching_certificates(rows, "", None, None),
-            [0, 1, 2, 3, 4, 5]
-        );
-        assert_eq!(
-            matching_certificates(
-                rows,
+            matching(
                 " EXAMPLE ",
                 Some(Source::Upload),
                 Some(ExpiryState::Expired)
             ),
             [1]
         );
+        assert_eq!(matching("", None, Some(ExpiryState::NotExpired)), [0, 2]);
         assert_eq!(
-            matching_certificates(rows, "", None, Some(ExpiryState::NotExpired)),
-            [0, 2]
-        );
-        assert_eq!(
-            matching_certificates(rows, "", Some(Source::Acme), Some(ExpiryState::NotYetValid)),
+            matching("", Some(Source::Acme), Some(ExpiryState::NotYetValid)),
             [4]
         );
+        assert_eq!(matching("", None, Some(ExpiryState::Unknown)), [3, 5]);
         assert_eq!(
-            matching_certificates(rows, "", None, Some(ExpiryState::Unknown)),
-            [3, 5]
+            matching_certificates(
+                rows,
+                "example",
+                Some(Source::Acme),
+                Some(ExpiryState::NotExpired),
+                RenewalFilter::Due
+            ),
+            [0]
         );
-        assert!(matching_certificates(rows, "file", Some(Source::Upload), None).is_empty());
+        assert!(
+            matching_certificates(
+                rows,
+                "example",
+                Some(Source::Acme),
+                Some(ExpiryState::NotExpired),
+                RenewalFilter::IssuerUnavailable
+            )
+            .is_empty()
+        );
+        assert!(matching("file", Some(Source::Upload), None).is_empty());
         assert_eq!(rows[3].expiry_status(), None);
+    }
+
+    #[test]
+    fn configured_identifiers_project_only_bounded_dns_and_ip_metadata() {
+        let mut payload = serde_json::json!({
+            "key":"fixture","remark":"","source":"acme","enable":false,
+            "domains":["issued.fixture.test"],"notAfter":"","needsRenewal":true,
+            "acme":{"domains":[
+                " First.fixture.test. ","*.fixture.test","192.0.2.1","[2001:db8::1]",
+                "xn--example.fixture.test","last-shown.test","seventh.test",
+                "https://private.fixture.test","user@fixture.test","*.192.0.2.1","bad..test"
+            ], "email":"fixture-private", "directoryUrl":"https://ignored.test"}
+        });
+        let certificate: Certificate = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(certificate.domain_preview(), "issued.fixture.test");
+        assert_eq!(
+            certificate.configured_domain_preview().as_deref(),
+            Some(
+                "First.fixture.test.、*.fixture.test、192.0.2.1、[2001:db8::1]、xn--example.fixture.test、last-shown.test 等 7 项"
+            )
+        );
+        payload["acme"] = serde_json::Value::Null;
+        let legacy: Certificate = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(
+            legacy.configured_domain_preview().as_deref(),
+            Some("未提供")
+        );
+        payload["source"] = "upload".into();
+        let upload: Certificate = serde_json::from_value(payload).unwrap();
+        assert_eq!(upload.configured_domain_preview(), None);
     }
 
     #[test]
@@ -632,6 +984,51 @@ mod tests {
         assert!(!policy.enable);
         assert_eq!(policy.renew_before_days, 11);
         assert_eq!(policy.short_lived_renew_hours, 80);
+    }
+
+    #[test]
+    fn renewal_filters_distinguish_due_certificates_without_inventing_issuer_state() {
+        let list: CertList = serde_json::from_str(
+            r#"{"certs":[
+                {"key":"disabled","remark":"","source":"acme","enable":false,"domains":[],
+                 "notAfter":"","daysRemaining":null,"needsRenewal":true,
+                 "acmeRenewal":{"automaticEnabled":false,"issuerAvailable":false,"reason":"notIssued"}},
+                {"key":"unavailable","remark":"","source":"acme","enable":true,"domains":[],
+                 "notAfter":"1800000000","daysRemaining":0,"needsRenewal":true,
+                 "acmeRenewal":{"automaticEnabled":true,"issuerAvailable":false,"reason":"expiresSoon"}},
+                {"key":"legacy","remark":"","source":"acme","enable":true,"domains":[],
+                 "notAfter":"","daysRemaining":null,"needsRenewal":true},
+                {"key":"ready","remark":"","source":"acme","enable":true,"domains":[],
+                 "notAfter":"1800000000","daysRemaining":100,"needsRenewal":false,
+                 "acmeRenewal":{"automaticEnabled":true,"issuerAvailable":false,"reason":null}},
+                {"key":"expired","remark":"","source":"upload","enable":true,"domains":[],
+                 "notAfter":"1700000000","daysRemaining":null,"needsRenewal":false},
+                {"key":"missing","remark":"","source":"file","enable":true,"domains":[],
+                 "notAfter":"","daysRemaining":null,"needsRenewal":false},
+                {"key":"unknown-issuer","remark":"","source":"acme","enable":true,"domains":[],
+                 "notAfter":"","daysRemaining":null,"needsRenewal":true,
+                 "acmeRenewal":{"automaticEnabled":true,"reason":"notIssued"}}
+            ]}"#,
+        )
+        .unwrap();
+        let counts = RenewalCounts::from_certificates(&list.certs);
+        assert_eq!(
+            (
+                counts.all,
+                counts.due,
+                counts.issuer_unavailable,
+                counts.expired
+            ),
+            (7, 4, 1, 1)
+        );
+        let unavailable = RenewalFilter::from_key("issuer-unavailable");
+        assert!(!unavailable.includes(&list.certs[0]));
+        assert!(unavailable.includes(&list.certs[1]));
+        assert!(!unavailable.includes(&list.certs[2]));
+        assert!(!unavailable.includes(&list.certs[3]));
+        assert!(!unavailable.includes(&list.certs[6]));
+        assert!(list.certs[4].expiry_state() == ExpiryState::Expired);
+        assert!(list.certs[5].expiry_state() == ExpiryState::Unknown);
     }
 
     #[test]

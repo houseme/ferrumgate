@@ -1,3 +1,4 @@
+use axum::http::StatusCode;
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde_json::{Value, json};
 
@@ -8,6 +9,7 @@ pub struct RouteModels {
     pub(crate) parameters: Vec<Value>,
     pub(crate) request: Option<Value>,
     pub(crate) response: Option<Value>,
+    pub(crate) success_status: Option<StatusCode>,
     pub(crate) stream: Option<StreamPolicy>,
 }
 
@@ -36,6 +38,14 @@ impl RouteModels {
         self
     }
 
+    /// Documents a raw byte stream that may be empty.
+    pub fn binary_request(mut self) -> Self {
+        self.request = Some(json!({"required":false, "content":{
+            "application/octet-stream":{"schema":{"type":"string","format":"binary"}}
+        }}));
+        self
+    }
+
     pub(crate) fn ignored_request_fields(mut self, names: &[&str]) -> Self {
         if !names.is_empty()
             && let Some(request) = &mut self.request
@@ -56,6 +66,16 @@ impl RouteModels {
 
     pub fn response<T: JsonSchema>(mut self) -> Self {
         self.response = Some(json!({"application/json":{"schema":schema::<T>(true)}}));
+        self
+    }
+
+    /// Overrides the documented success status (200 by default).
+    pub fn response_status(mut self, status: StatusCode) -> Self {
+        assert!(
+            status.is_success(),
+            "a success response requires a 2xx status"
+        );
+        self.success_status = Some(status);
         self
     }
 

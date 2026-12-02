@@ -64,8 +64,8 @@ struct Operation {
     scope: Option<String>,
     #[serde(rename = "x-token-allowed")]
     token_allowed: Option<bool>,
-    #[serde(rename = "x-stream", default)]
-    stream: bool,
+    #[serde(rename = "x-stream")]
+    stream: Option<bool>,
     #[serde(rename = "x-upload-max-bytes")]
     upload_limit: Option<u64>,
 }
@@ -79,12 +79,17 @@ impl Operation {
         }
     }
 
-    fn transfer(&self) -> &'static str {
-        match (self.stream, self.upload_limit.is_some()) {
-            (true, true) => "流式响应与限额上传",
-            (true, false) => "流式响应",
-            (false, true) => "限额上传",
-            (false, false) => "无流式或上传声明",
+    fn upload_limit(&self) -> Option<u64> {
+        self.upload_limit.filter(|&limit| limit > 0)
+    }
+
+    fn transport(&self) -> &'static str {
+        match (self.stream, self.upload_limit().is_some()) {
+            (Some(true), true) => "流式响应与限额上传",
+            (_, true) => "上传",
+            (Some(true), false) => "流式",
+            (Some(false), false) => "普通",
+            (None, false) => "未声明",
         }
     }
 }
@@ -227,7 +232,7 @@ struct Catalogue {
     access: BTreeSet<String>,
     tokens: BTreeSet<String>,
     domains: BTreeSet<String>,
-    transfers: BTreeSet<String>,
+    transports: BTreeSet<String>,
 }
 
 impl Catalogue {
@@ -241,7 +246,7 @@ impl Catalogue {
         let mut access = BTreeSet::new();
         let mut tokens = BTreeSet::new();
         let mut domains = BTreeSet::new();
-        let mut transfers = BTreeSet::new();
+        let mut transports = BTreeSet::new();
         for (path, item) in document.paths {
             let Some(module) = path
                 .strip_prefix("/api/")
@@ -276,9 +281,9 @@ impl Catalogue {
                 if !tokens.contains(token) {
                     tokens.insert(token.to_owned());
                 }
-                let transfer = entry.operation.transfer();
-                if !transfers.contains(transfer) {
-                    transfers.insert(transfer.to_owned());
+                let transport = entry.operation.transport();
+                if !transports.contains(transport) {
+                    transports.insert(transport.to_owned());
                 }
                 for domain in entry.scope_domains() {
                     if !domains.contains(domain) {
@@ -295,12 +300,15 @@ impl Catalogue {
             access,
             tokens,
             domains,
-            transfers,
+            transports,
         })
     }
 
-    fn matching(&self, query: &str, filters: [&str; 6]) -> Vec<usize> {
-        let [module, method, access, token, domain, transfer] = filters;
+    fn matching(
+        &self,
+        query: &str,
+        [module, method, access, token, domain, transport]: [&str; 6],
+    ) -> Vec<usize> {
         let candidates = self
             .entries
             .iter()
@@ -311,7 +319,7 @@ impl Catalogue {
                     && (access.is_empty() || row.access() == access)
                     && (token.is_empty() || row.operation.token_support() == token)
                     && (domain.is_empty() || row.scope_domains().any(|scope| scope == domain))
-                    && (transfer.is_empty() || row.operation.transfer() == transfer)
+                    && (transport.is_empty() || row.operation.transport() == transport)
             })
             .collect::<Vec<_>>();
         filter_sorted(
@@ -366,7 +374,7 @@ fn finish_document_load(
                     &catalogue.access,
                     &catalogue.tokens,
                     &catalogue.domains,
-                    &catalogue.transfers,
+                    &catalogue.transports,
                 ]) {
                     if selected
                         .try_with_untracked(|value| !value.is_empty() && !options.contains(value))
@@ -403,6 +411,20 @@ fn read_notice(error: &Error) -> &'static str {
     }
 }
 
+fn clear_filters(
+    query: RwSignal<String>,
+    filters: [RwSignal<String>; 6],
+    requested: RwSignal<usize>,
+) {
+    batch(|| {
+        query.set(String::new());
+        for filter in filters {
+            filter.set(String::new());
+        }
+        requested.set(1);
+    });
+}
+
 #[component]
 pub fn OpenApiView() -> impl IntoView {
     let snapshot = CatalogueSnapshot::new(None);
@@ -413,23 +435,15 @@ pub fn OpenApiView() -> impl IntoView {
     let access = RwSignal::new(String::new());
     let token = RwSignal::new(String::new());
     let domain = RwSignal::new(String::new());
-    let transfer = RwSignal::new(String::new());
-    let filters = [module, method, access, token, domain, transfer];
+    let transport = RwSignal::new(String::new());
+    let filters = [module, method, access, token, domain, transport];
     let requested = RwSignal::new(1_usize);
     let matching = Memo::new(move |_| {
-        let module = module.get();
-        let method = method.get();
-        let access = access.get();
-        let token = token.get();
-        let domain = domain.get();
-        let transfer = transfer.get();
+        let selected = filters.map(|filter| filter.get());
         let query = query.get();
         snapshot.with(|catalogue| {
             catalogue.as_ref().map_or_else(Vec::new, |catalogue| {
-                catalogue.matching(
-                    &query,
-                    [&module, &method, &access, &token, &domain, &transfer],
-                )
+                catalogue.matching(&query, selected.each_ref().map(String::as_str))
             })
         })
     });
@@ -450,6 +464,7 @@ pub fn OpenApiView() -> impl IntoView {
                 <div class="list-toolbar">
                     <label for="openapi-filter">"筛选操作"</label>
                     <input id="openapi-filter" type="search" maxlength="128"
+                        prop:value=move || query.get()
                         on:input=move |event| batch(|| {
                             query.set(event_target_value(&event));
                             requested.set(1);
@@ -459,7 +474,11 @@ pub fn OpenApiView() -> impl IntoView {
                     {catalogue_filter("openapi-domain", "权限域", "全部权限域", snapshot, domain, requested, |catalogue| &catalogue.domains)}
                     {catalogue_filter("openapi-access", "权限要求", "全部权限要求", snapshot, access, requested, |catalogue| &catalogue.access)}
                     {catalogue_filter("openapi-token", "令牌支持", "全部操作", snapshot, token, requested, |catalogue| &catalogue.tokens)}
-                    {catalogue_filter("openapi-transfer", "传输声明", "全部传输声明", snapshot, transfer, requested, |catalogue| &catalogue.transfers)}
+                    {catalogue_filter("openapi-transport", "传输方式", "全部传输方式", snapshot, transport, requested, |catalogue| &catalogue.transports)}
+                    <button id="openapi-reset-filters" type="button" class="quiet"
+                        disabled=move || query.with(String::is_empty)
+                            && filters.iter().all(|filter| filter.with(String::is_empty))
+                        on:click=move |_| clear_filters(query, filters, requested)>"清除筛选"</button>
                     {move || matches!(read.get(), DocumentRead::Ready).then(|| view! {
                         <a href=DOCUMENT_PATH download="openapi.json">"下载 OpenAPI 规范"</a>
                     })}
@@ -600,9 +619,9 @@ fn details(operation: &Operation) -> impl IntoView + use<> {
         Some(false) => "接口不接受令牌。",
         None => "未声明令牌认证支持。",
     };
-    let stream = operation.stream.then_some("流式接口。");
+    let stream = (operation.stream == Some(true)).then_some("流式接口。");
     let upload = operation
-        .upload_limit
+        .upload_limit()
         .map(|limit| format!("上传上限 {limit} 字节。"));
     let parameters = operation
         .parameters
@@ -765,7 +784,7 @@ mod tests {
             Catalogue::from_document(
                 serde_json::from_str(
                     r#"{"openapi":"3.0.3","paths":{
-                "/api/system/info":{"get":{"x-required-scope":"system:read","x-token-allowed":true}}
+                "/api/system/info":{"get":{"x-required-scope":"system:read","x-token-allowed":true,"x-stream":false}}
             }}"#,
                 )
                 .unwrap(),
@@ -775,15 +794,8 @@ mod tests {
         Owner::new().with(|| {
             let snapshot = CatalogueSnapshot::new(Some(catalogue()));
             let read = RwSignal::new(DocumentRead::Pending);
-            let filters = [
-                "system",
-                "GET",
-                "system:read",
-                "支持令牌",
-                "system",
-                "流式响应",
-            ]
-            .map(|value| RwSignal::new(value.to_owned()));
+            let filters = ["system", "GET", "system:read", "支持令牌", "system", "普通"]
+                .map(|value| RwSignal::new(value.to_owned()));
             let page = RwSignal::new(3);
 
             for error in [Error::Connection, Error::Http(429), Error::Http(503)] {
@@ -793,10 +805,11 @@ mod tests {
                 assert_eq!(page.get_untracked(), 3);
                 assert_eq!(filters[0].get_untracked(), "system");
                 assert_eq!(filters[4].get_untracked(), "system");
-                assert_eq!(filters[5].get_untracked(), "流式响应");
+                assert_eq!(filters[5].get_untracked(), "普通");
             }
             filters[1].set("POST".into());
             filters[4].set("removed".into());
+            filters[5].set("上传".into());
             finish_document_load(snapshot, read, filters, page, Ok(catalogue()));
             assert!(matches!(read.get_untracked(), DocumentRead::Ready));
             assert_eq!(page.get_untracked(), 1);
@@ -815,6 +828,7 @@ mod tests {
                 page.set(2);
                 filters[0].set("system".into());
                 filters[4].set("system".into());
+                filters[5].set("普通".into());
                 finish_document_load(snapshot, read, filters, page, Err(error));
                 assert!(matches!(read.get_untracked(), DocumentRead::Failed(_)));
                 assert!(snapshot.with_untracked(Option::is_none));
@@ -825,6 +839,25 @@ mod tests {
                 );
                 assert_eq!(page.get_untracked(), 1);
             }
+        });
+    }
+
+    #[test]
+    fn clearing_catalogue_filters_resets_the_query_and_page() {
+        Owner::new().with(|| {
+            let query = RwSignal::new("logs".to_owned());
+            let filters = ["system", "GET", "logs:read", "支持令牌", "logs", "流式"]
+                .map(|value| RwSignal::new(value.to_owned()));
+            let page = RwSignal::new(3);
+
+            clear_filters(query, filters, page);
+            assert!(query.with_untracked(String::is_empty));
+            assert!(
+                filters
+                    .iter()
+                    .all(|filter| filter.with_untracked(String::is_empty))
+            );
+            assert_eq!(page.get_untracked(), 1);
         });
     }
 
@@ -882,35 +915,50 @@ mod tests {
     }
 
     #[test]
-    fn transport_filter_uses_both_openapi_declarations_and_composes_with_method() {
+    fn transport_filter_uses_only_production_metadata_and_combines_with_other_filters() {
         let document = serde_json::from_str(
             r#"{"openapi":"3.0.3","paths":{
-                "/api/catalog/both":{"post":{"x-stream":true,"x-upload-max-bytes":2048}},
-                "/api/catalog/plain":{"get":{"x-stream":false}},
-                "/api/catalog/response":{"get":{"x-stream":true}},
-                "/api/catalog/upload":{"post":{"x-upload-max-bytes":1024}}
+                "/api/system/backup":{"get":{"x-stream":true}},
+                "/api/metrics":{"get":{"x-stream":true}},
+                "/api/example/download":{"get":{"x-stream":false,"responses":{"200":{"content":{"application/zip":{"schema":{"type":"string","format":"binary"}}}}}}},
+                "/api/example/upload":{"post":{"summary":"Check upload","x-required-scope":"example:write","x-token-allowed":true,"x-stream":true,"x-upload-max-bytes":4096}},
+                "/api/example/upload-only":{"put":{"x-upload-max-bytes":1024}},
+                "/api/example/zero":{"put":{"x-upload-max-bytes":0}},
+                "/api/legacy":{"get":{}}
             }}"#,
         )
         .unwrap();
         let catalogue = Catalogue::from_document(document).unwrap();
-        assert_eq!(catalogue.transfers.len(), 4);
-        for (label, index) in [
-            ("流式响应与限额上传", 0),
-            ("无流式或上传声明", 1),
-            ("流式响应", 2),
-            ("限额上传", 3),
-        ] {
-            assert_eq!(catalogue.matching("", ["", "", "", "", "", label]), [index]);
-        }
+        let paths = |indices: Vec<usize>| {
+            indices
+                .into_iter()
+                .map(|index| catalogue.entries[index].path.as_str())
+                .collect::<Vec<_>>()
+        };
+        let transport = |value| paths(catalogue.matching("", ["", "", "", "", "", value]));
+        assert_eq!(catalogue.transports.len(), 5);
+        assert_eq!(transport("普通"), ["/api/example/download"]);
+        assert_eq!(transport("流式"), ["/api/metrics", "/api/system/backup"]);
+        assert_eq!(transport("上传"), ["/api/example/upload-only"]);
+        assert_eq!(transport("流式响应与限额上传"), ["/api/example/upload"]);
+        assert_eq!(transport("未声明"), ["/api/example/zero", "/api/legacy"]);
+        assert!(transport("下载").is_empty());
+        assert!(transport("流").is_empty());
         assert_eq!(
-            catalogue.matching("respons", ["catalog", "GET", "", "", "", "流式响应"]),
-            [2]
+            paths(catalogue.matching(
+                "check",
+                [
+                    "example",
+                    "POST",
+                    "example:write",
+                    "支持令牌",
+                    "example",
+                    "流式响应与限额上传"
+                ]
+            )),
+            ["/api/example/upload"]
         );
-        assert!(
-            catalogue
-                .matching("", ["", "POST", "", "", "", "流式响应"])
-                .is_empty()
-        );
+        assert_eq!(transport("").len(), 7);
     }
 
     #[test]
@@ -1027,7 +1075,7 @@ mod tests {
         );
         assert_eq!(entries[2].access(), "已认证");
         assert_eq!(entries[3].access(), "仅限会话");
-        assert!(entries[3].operation.stream);
+        assert_eq!(entries[3].operation.stream, Some(true));
         assert_eq!(entries[3].operation.token_allowed, Some(false));
         assert!(
             entries[3].operation.responses["200"]

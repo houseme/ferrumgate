@@ -151,6 +151,8 @@ struct LogExport {
 #[serde(default, rename_all = "camelCase")]
 struct LogFilter {
     level: String,
+    /// Select only this severity. Omit to include every level allowed by level.
+    exact_level: Option<Level>,
     source: String,
     host: String,
     site: String,
@@ -178,6 +180,7 @@ impl LogFilter {
             "error" => Some(Level::Error),
             _ => return Err(INVALID),
         };
+        filter.exact_level = self.exact_level;
         let nonempty = |value: String| {
             let trimmed = value.trim();
             if trimmed.is_empty() {

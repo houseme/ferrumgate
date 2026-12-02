@@ -179,6 +179,21 @@ pub struct RetentionPreview {
     /// Sum of candidate file lengths during the scan. Unavailable for unknown
     /// sizes or overflow. Filesystem allocation may differ from file length.
     pub candidate_bytes: Option<u64>,
+    /// Metadata and the policy limits exceeded by each selected archive, in candidate order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_details: Option<Vec<RetentionCandidateDetails>>,
+}
+
+/// Metadata from the retention scan for one selected local archive.
+#[cfg(unix)]
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetentionCandidateDetails {
+    pub name: String,
+    pub created_at: String,
+    pub size: Option<u64>,
+    pub over_count: bool,
+    pub over_age: bool,
 }
 
 /// Options controlling how a backup archive is restored.

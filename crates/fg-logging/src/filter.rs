@@ -12,6 +12,7 @@ const MAX_TERMS: usize = 128;
 #[derive(Default, PartialEq)]
 pub struct Filter {
     pub min_level: Option<Level>,
+    pub exact_level: Option<Level>,
     pub source: Option<String>,
     pub host: Option<String>,
     pub site: Option<String>,
@@ -111,6 +112,7 @@ impl Filter {
     pub fn matches(&self, entry: &Entry) -> bool {
         let get = |key| entry.fields.get(key).map(String::as_str);
         if self.min_level.is_some_and(|level| entry.level < level)
+            || self.exact_level.is_some_and(|level| entry.level != level)
             || self
                 .source
                 .as_ref()

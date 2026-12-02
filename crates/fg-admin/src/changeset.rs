@@ -39,9 +39,38 @@ const PATH_CHECK_BUSY: ApiError =
 pub type ListenerBatchCheck =
     fn(&fg_config::ConfigStore, &serde_json::Value) -> Result<Vec<PathRisk>, ApiError>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PortforwardListenerCandidate {
+    BatchEnable,
+    EnableRule(String),
+    ReplaceRule(String),
+}
+
+impl PortforwardListenerCandidate {
+    fn from_change(method: &str, path: &str) -> Option<Self> {
+        if path == "/api/portforward/rules-enable" {
+            return Some(Self::BatchEnable);
+        }
+        let rule = path.strip_prefix("/api/portforward/rules/")?;
+        if let Some(key) = rule.strip_suffix("/enable") {
+            return (!key.is_empty() && !key.contains('/'))
+                .then(|| Self::EnableRule(key.to_owned()));
+        }
+        // The same resource also has a DELETE operation with its own access-path checks.
+        (method == "PUT" && !rule.is_empty() && !rule.contains('/'))
+            .then(|| Self::ReplaceRule(rule.to_owned()))
+    }
+}
+
+pub type PortforwardListenerCheck = fn(
+    &fg_config::ConfigStore,
+    PortforwardListenerCandidate,
+    &serde_json::Value,
+) -> Result<Vec<PathRisk>, ApiError>;
+
 #[derive(Default)]
 pub struct ListenerBatchChecks {
-    pub portforward: Option<ListenerBatchCheck>,
+    pub portforward: Option<PortforwardListenerCheck>,
     pub webservice: Option<ListenerBatchCheck>,
 }
 
@@ -315,52 +344,55 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
-    let single_rule_key = change
-        .path
-        .strip_prefix("/api/portforward/rules/")
-        .and_then(|path| path.strip_suffix("/enable"))
-        .filter(|key| !key.is_empty() && !key.contains('/'));
-    let listener_check = match change.path.as_str() {
-        "/api/portforward/rules-enable" => Some(state.listener_batch_checks.portforward),
-        "/api/webservice/listeners-enable" => Some(state.listener_batch_checks.webservice),
-        _ if single_rule_key.is_some() => Some(state.listener_batch_checks.portforward),
-        _ => None,
-    };
-    if let Some(check) = listener_check {
+    if change.path == "/api/webservice/listeners-enable" {
         if change.method != "PUT" {
-            let message = if single_rule_key.is_none() {
-                "batch listener preflight requires PUT"
-            } else {
-                "rule listener preflight requires PUT"
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "batch listener preflight requires PUT",
+            ));
+        }
+        let check = state
+            .listener_batch_checks
+            .webservice
+            .ok_or(CHECK_UNAVAILABLE)?;
+        return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
+            check(&state.confirm.store, &change.body)
+        })
+        .await?;
+    }
+    if let Some(mut target) = PortforwardListenerCandidate::from_change(change.method, &change.path)
+    {
+        if change.method != "PUT" {
+            let message = match target {
+                PortforwardListenerCandidate::BatchEnable => {
+                    "batch listener preflight requires PUT"
+                }
+                PortforwardListenerCandidate::EnableRule(_) => {
+                    "single-rule listener preflight requires PUT"
+                }
+                PortforwardListenerCandidate::ReplaceRule(_) => {
+                    "rule replacement preflight requires PUT"
+                }
             };
             return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
         }
-        let check = check.ok_or(CHECK_UNAVAILABLE)?;
-        let single_candidate = single_rule_key
-            .map(|key| {
-                let invalid = ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid port forwarding rule enable candidate",
-                );
-                let key = percent_decode_str(key)
-                    .decode_utf8()
-                    .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"))?;
-                let enable = change
-                    .body
-                    .as_object()
-                    .filter(|body| body.len() == 1)
-                    .and_then(|body| body.get("enable"))
-                    .and_then(serde_json::Value::as_bool)
-                    .ok_or(invalid)?;
-                Ok::<_, ApiError>(serde_json::json!({"keys": [key], "enable": enable}))
-            })
-            .transpose()?;
+        if let PortforwardListenerCandidate::EnableRule(key)
+        | PortforwardListenerCandidate::ReplaceRule(key) = &mut target
+            && key.contains('%')
+        {
+            *key = percent_decode_str(key)
+                .decode_utf8()
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"))?
+                .into_owned();
+        }
+        let single_enable = matches!(target, PortforwardListenerCandidate::EnableRule(_));
+        let check = state
+            .listener_batch_checks
+            .portforward
+            .ok_or(CHECK_UNAVAILABLE)?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
-            let mut findings = check(
-                &state.confirm.store,
-                single_candidate.as_ref().unwrap_or(&change.body),
-            )?;
-            if single_candidate.is_some() {
+            let mut findings = check(&state.confirm.store, target, &change.body)?;
+            if single_enable {
                 findings.extend(traced_risks(&state, &change, client_is_lan));
             }
             Ok(findings)
@@ -504,6 +536,45 @@ mod tests {
         }
         assert_eq!(budget.available_permits(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn portforward_preflight_matches_only_its_candidate_operations() {
+        use PortforwardListenerCandidate::{BatchEnable, EnableRule, ReplaceRule};
+
+        assert_eq!(
+            PortforwardListenerCandidate::from_change("POST", "/api/portforward/rules-enable"),
+            Some(BatchEnable)
+        );
+        assert_eq!(
+            PortforwardListenerCandidate::from_change(
+                "PATCH",
+                "/api/portforward/rules/check_1/enable"
+            ),
+            Some(EnableRule("check_1".to_owned()))
+        );
+        assert_eq!(
+            PortforwardListenerCandidate::from_change("PUT", "/api/portforward/rules/check_1"),
+            Some(ReplaceRule("check_1".to_owned()))
+        );
+        assert_eq!(
+            PortforwardListenerCandidate::from_change("DELETE", "/api/portforward/rules/check_1"),
+            None
+        );
+        for other in [
+            "/api/portforward/rules/",
+            "/api/portforward/rules//enable",
+            "/api/portforward/rules/check/1/enable",
+            "/api/portforward/rules/check_1/enable/extra",
+            "/api/portforward/rules/check_1/enable?next=true",
+            "/api/portforward/rules-enable/extra",
+            "/api/protoroute/rules/check_1/enable",
+        ] {
+            assert_eq!(
+                PortforwardListenerCandidate::from_change("PUT", other),
+                None
+            );
+        }
     }
 
     #[test]

@@ -576,17 +576,97 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         StatusCode::FORBIDDEN
     );
     let access_check = |body| call(admin, Method::POST, ACCESS_CHECK, Some(session), Some(body));
+    let single = |key, body| {
+        json!({
+            "method": "PUT",
+            "path": format!("/api/portforward/rules/{key}/enable"),
+            "body": body
+        })
+    };
+    assert_eq!(
+        call(
+            admin,
+            Method::POST,
+            ACCESS_CHECK,
+            Some(&write),
+            Some(single("probe-occupied", json!({"enable":true}))),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN,
+    );
     for method in ["POST", "PATCH", "DELETE"] {
-        let mut request = preview(&["probe-occupied"], true);
-        request["method"] = json!(method);
-        assert_eq!(
-            access_check(request).await?,
+        for (mut candidate, message) in [
             (
-                StatusCode::BAD_REQUEST,
-                json!({"error": "batch listener preflight requires PUT"})
-            )
+                preview(&["probe-occupied"], true),
+                "batch listener preflight requires PUT",
+            ),
+            (
+                single("probe-occupied", json!({"enable":true})),
+                "single-rule listener preflight requires PUT",
+            ),
+        ] {
+            candidate["method"] = json!(method);
+            assert_eq!(
+                access_check(candidate).await?,
+                (StatusCode::BAD_REQUEST, json!({"error": message}))
+            );
+        }
+    }
+    let (status, findings) = access_check(single("probe-occupied", json!({"enable":true}))).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        access_check(single("probe%2Doccupied", json!({"enable":true}))).await?,
+        (StatusCode::OK, findings.clone())
+    );
+    for invalid in ["probe%2Foccupied", "probe%FF"] {
+        assert_eq!(
+            access_check(single(invalid, json!({"enable":true})))
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
         );
     }
+    let findings = findings
+        .as_array()
+        .context("single-rule listener findings")?;
+    assert_eq!(findings.len(), 2);
+    for (finding, transport) in findings.iter().zip(["TCP: ", "UDP: "]) {
+        assert_eq!(finding["kind"], "listenUnavailable");
+        assert_eq!(finding["module"], "portforward");
+        assert_eq!(finding["addr"], occupied.to_string());
+        assert!(
+            finding["error"]
+                .as_str()
+                .context("reason")?
+                .starts_with(transport)
+        );
+    }
+    for (key, enable) in [("edge", true), ("edge", false), ("probe-occupied", false)] {
+        assert_eq!(
+            access_check(single(key, json!({"enable":enable}))).await?,
+            (StatusCode::OK, json!([]))
+        );
+    }
+    for (key, body, expected) in [
+        ("unknown", json!({"enable":true}), StatusCode::NOT_FOUND),
+        ("bad.key", json!({"enable":true}), StatusCode::BAD_REQUEST),
+        (
+            "probe-occupied",
+            json!({"enable":"yes"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "probe-occupied",
+            json!({"enable":true,"listen_address":"127.0.0.1"}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(access_check(single(key, body)).await?.0, expected);
+    }
+    assert_eq!(store.load_raw("portforward")?, original);
+    assert_eq!(versions()?, history);
+
     assert_eq!(
         access_check(preview(&["edge"], true)).await?,
         (StatusCode::OK, json!([]))
@@ -663,7 +743,111 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
         );
     }
     // Closing the tentative wildcard scope also leaves its port available.
+    let released = UdpSocket::bind(overlap).await?;
+    drop(released);
+
+    let replacement = |key, body| {
+        json!({
+            "method": "PUT",
+            "path": format!("/api/portforward/rules/{key}"),
+            "body": body,
+        })
+    };
+    let original_edge = candidate["rules"]
+        .as_array()
+        .context("saved rules")?
+        .iter()
+        .find(|rule| rule["key"] == "edge")
+        .context("saved loopback rule")?;
+    let mut moved = original_edge.clone();
+    moved["listen_ports"] = json!(occupied.port().to_string());
+    assert_eq!(
+        call(
+            admin,
+            Method::POST,
+            ACCESS_CHECK,
+            Some(&write),
+            Some(replacement("edge", moved.clone())),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, findings) = access_check(replacement("edge", moved.clone())).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        access_check(replacement("%65dge", moved.clone())).await?,
+        (StatusCode::OK, findings.clone())
+    );
+    for invalid in ["ed%2Fge", "ed%FF"] {
+        assert_eq!(
+            access_check(replacement(invalid, moved.clone())).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let findings = findings
+        .as_array()
+        .context("replacement listener findings")?;
+    assert_eq!(findings.len(), 2);
+    for (finding, protocol) in findings.iter().zip(["TCP: ", "UDP: "]) {
+        assert_eq!(finding["kind"], "listenUnavailable");
+        assert_eq!(finding["module"], "portforward");
+        assert_eq!(finding["addr"], occupied.to_string());
+        assert!(
+            finding["error"]
+                .as_str()
+                .context("reason")?
+                .starts_with(protocol)
+        );
+    }
+
+    let mut free = moved.clone();
+    free["protocols"] = json!(["udp"]);
+    free["listen_ports"] = json!(overlap.port().to_string());
+    assert_eq!(
+        access_check(replacement("edge", free.clone())).await?,
+        (StatusCode::OK, json!([]))
+    );
     let _released = UdpSocket::bind(overlap).await?;
+    free["listen_address"] = json!("0.0.0.0");
+    let (status, findings) = access_check(replacement("edge", free)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        findings[0]["error"],
+        "UDP: replacement preflight cannot verify a non-loopback listener"
+    );
+
+    let mut renamed = original_edge.clone();
+    renamed["name"] = json!("same listener");
+    moved["enable"] = json!(false);
+    for body in [original_edge.clone(), renamed, moved] {
+        assert_eq!(
+            access_check(replacement("edge", body)).await?,
+            (StatusCode::OK, json!([]))
+        );
+    }
+    assert_eq!(
+        access_check(replacement("edge", json!({"enable":"yes"}))).await?,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid port forwarding rule replacement candidate"})
+        )
+    );
+    assert_eq!(
+        access_check(replacement("missing", original_edge.clone()))
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let mut too_large = original_edge.clone();
+    too_large["remark"] = json!("x".repeat(1 << 20));
+    assert_eq!(
+        access_check(replacement("edge", too_large)).await?,
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "port forwarding configuration would exceed 1 MiB"})
+        )
+    );
     assert_eq!(store.load_raw("portforward")?, original);
     assert_eq!(versions()?, history);
 

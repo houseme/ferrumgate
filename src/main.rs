@@ -173,6 +173,13 @@ enum Command {
         /// List rollback candidates without changing anything.
         #[arg(long)]
         list: bool,
+        /// List the newest retained versions of one configuration.
+        #[arg(
+            long,
+            value_name = "CONFIG",
+            conflicts_with_all = ["list", "last", "pending", "restart", "config", "version", "yes"]
+        )]
+        list_config: Option<String>,
         /// Undo the most recent configuration save.
         #[arg(long)]
         last: bool,
@@ -476,6 +483,7 @@ async fn main() -> Result<()> {
         Command::Rollback {
             admin_dir,
             list,
+            list_config,
             pending,
             restart,
             last,
@@ -485,6 +493,7 @@ async fn main() -> Result<()> {
         } => match offline::run(offline::RollbackOptions {
             config_dir: admin_dir,
             list,
+            list_config,
             pending,
             restart,
             last,
