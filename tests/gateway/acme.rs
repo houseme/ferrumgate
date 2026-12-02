@@ -12,8 +12,9 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use tokio::sync::{Mutex, Notify};
 use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpStream, UdpSocket},
-    process::Command,
+    process::{Child, Command},
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsConnector;
@@ -1070,27 +1071,13 @@ async fn pebble(eab: bool) -> Result<Pebble> {
 
 async fn pebble_with_dns_gate(eab: bool, gate: Option<Arc<DnsValidationGate>>) -> Result<Pebble> {
     let files = tempfile::tempdir()?;
+    let (mut dns_server, dns, dns_admin) = start_pebble_dns().await?;
     let api = free_tcp()?;
     let management = free_tcp()?;
     let challenge = free_tcp()?;
-    let dns = UdpSocket::bind("127.0.0.1:0").await?.local_addr()?;
     let ca = Ca::new()?;
     ca.write(files.path())?;
     ca.identity("localhost")?.write(files.path(), "api")?;
-    let dns_admin = free_tcp()?;
-    let mut dns_server =
-        Command::new(std::env::var_os("FGATE_PEBBLE_DNS").unwrap_or("pebble-challtestsrv".into()))
-            .arg("-dnsserver")
-            .arg(dns.to_string())
-            .arg("-defaultIPv6=")
-            .arg("-http01=")
-            .arg("-https01=")
-            .arg("-tlsalpn01=")
-            .arg("-doh=")
-            .arg("-management")
-            .arg(dns_admin.to_string())
-            .kill_on_drop(true)
-            .spawn()?;
     let pebble_file = files.path().join("pebble.json");
     let eab_key_file = files.path().join("binding.key");
     let eab_registration = if eab {
@@ -1149,7 +1136,6 @@ async fn pebble_with_dns_gate(eab: bool, gate: Option<Arc<DnsValidationGate>>) -
     assert_eq!(status, 200);
     let root = CertificateDer::from_pem_slice(&bytes)?;
 
-    wait_listener(dns_admin).await?;
     Ok(Pebble {
         files,
         api,
@@ -1161,6 +1147,133 @@ async fn pebble_with_dns_gate(eab: bool, gate: Option<Arc<DnsValidationGate>>) -
         _pebble: pebble,
         _dns_server: dns_server,
     })
+}
+
+async fn start_pebble_dns() -> Result<(Child, SocketAddr, SocketAddr)> {
+    'attempt: for _ in 0..4 {
+        // Pebble validates over TCP while the gateway checks propagation over UDP.
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let dns = tcp.local_addr()?;
+        let udp = match std::net::UdpSocket::bind(dns) {
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            result => result?,
+        };
+        let management = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let admin = management.local_addr()?;
+        let mut command = Command::new(
+            std::env::var_os("FGATE_PEBBLE_DNS").unwrap_or("pebble-challtestsrv".into()),
+        );
+        command
+            .args([
+                "-defaultIPv6=",
+                "-http01=",
+                "-https01=",
+                "-tlsalpn01=",
+                "-doh=",
+            ])
+            .arg("-dnsserver")
+            .arg(dns.to_string())
+            .arg("-management")
+            .arg(admin.to_string())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        drop((tcp, udp, management));
+        let mut child = command.spawn()?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("Pebble challenge service stdout")?;
+        let mut lines = BufReader::new(stdout).lines();
+        let ready = timeout(DEADLINE, verify_pebble_dns(dns, admin));
+        tokio::pin!(ready);
+        loop {
+            tokio::select! {
+                biased;
+                line = lines.next_line() => {
+                    let line = line?.context("Pebble challenge service closed stdout during startup")?;
+                    eprintln!("{line}");
+                    // The ports must be released before spawning the external fixtures.
+                    if line.contains("bind: address already in use") {
+                        child.kill().await?;
+                        continue 'attempt;
+                    }
+                }
+                result = &mut ready => {
+                    result.context("Pebble challenge service DNS readiness")??;
+                    tokio::spawn(async move {
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            eprintln!("{line}");
+                        }
+                    });
+                    return Ok((child, dns, admin));
+                }
+            }
+        }
+    }
+    anyhow::bail!("could not bind both TCP and UDP for the Pebble challenge service")
+}
+
+async fn verify_pebble_dns(dns: SocketAddr, admin: SocketAddr) -> Result<()> {
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode, Query, ResponseCode},
+        rr::{Name, RData, RecordType},
+    };
+
+    const VALUE: &str = "fixture-ready";
+    // A fixture-specific TXT reply proves that an unrelated listener cannot pass readiness.
+    let host = format!("ready-{}.fixture.test.", admin.port());
+    let name = Name::from_ascii(&host)?;
+    let mut request = Message::new(0, MessageType::Query, OpCode::Query);
+    request
+        .queries
+        .push(Query::query(name.clone(), RecordType::TXT));
+    let request = request.to_vec()?;
+    let verify_reply = |packet: &[u8]| -> Result<()> {
+        let reply = Message::from_vec(packet)?;
+        ensure!(
+            reply.metadata.message_type == MessageType::Response
+                && reply.metadata.id == 0
+                && reply.metadata.response_code == ResponseCode::NoError
+                && reply.answers.iter().any(|record| {
+                    record.name == name
+                        && matches!(&record.data, RData::TXT(txt) if
+                        txt.txt_data.len() == 1 && txt.txt_data[0].as_ref() == VALUE.as_bytes())
+                }),
+            "the Pebble challenge service did not return its readiness record"
+        );
+        Ok(())
+    };
+    wait_listener(admin).await?;
+    dns_admin(admin, "/set-txt", json!({"host": host, "value": VALUE})).await?;
+    let mut answer = [0; 4096];
+    wait_listener(dns).await?;
+    let mut tcp = TcpStream::connect(dns).await?;
+    tcp.write_u16(request.len().try_into()?).await?;
+    tcp.write_all(&request).await?;
+    let len = usize::from(tcp.read_u16().await?);
+    let packet = answer
+        .get_mut(..len)
+        .context("invalid TCP DNS reply size")?;
+    tcp.read_exact(packet).await?;
+    verify_reply(packet)?;
+
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    udp.connect(dns).await?;
+    let len = loop {
+        let receive = async {
+            udp.send(&request).await?;
+            udp.recv(&mut answer).await
+        };
+        match timeout(Duration::from_millis(100), receive).await {
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                sleep(Duration::from_millis(25)).await;
+            }
+            Ok(received) => break received?,
+            Err(_) => continue,
+        }
+    };
+    verify_reply(&answer[..len])?;
+    dns_admin(admin, "/clear-txt", json!({"host": host})).await
 }
 
 async fn gate_dns(resolver: SocketAddr, gate: Arc<DnsValidationGate>) -> Result<SocketAddr> {
