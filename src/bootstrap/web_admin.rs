@@ -424,6 +424,7 @@ struct SettingsUpdate {
     auth_users: Option<Vec<AuthUserSite>>,
     sso_domains: Option<Vec<String>>,
     auto_ban_seconds: Option<u32>,
+    oidc: Option<fg_gateway::web::oidc::model::OidcSettings>,
 }
 
 fn update_settings(
@@ -446,6 +447,7 @@ fn update_settings(
         || update
             .auto_ban_seconds
             .is_some_and(|value| value != view.auto_ban_seconds)
+        || update.oidc.is_some_and(|value| Some(value) != view.oidc)
     {
         return Err(routes::Failure::Api(
             StatusCode::BAD_REQUEST,
@@ -468,6 +470,7 @@ fn update_settings(
 }
 
 fn settings_view(mut settings: Settings) -> Settings {
+    settings.redact_oidc();
     let mask = |secret: &mut String| {
         if !secret.is_empty() {
             *secret = SECRET_MASK.to_owned();

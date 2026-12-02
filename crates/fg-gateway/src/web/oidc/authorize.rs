@@ -250,7 +250,7 @@ pub fn handle_authorize(
         None => (None, None),
     };
     let fp = cred_fingerprint(&state.auth_secret, &resolved.user);
-    let auth_code = revocation.issue_code(
+    let Some(auth_code) = revocation.issue_code(
         NewAuthCode {
             client_id: client.id.clone(),
             redirect_uri: redirect_uri.to_owned(),
@@ -265,7 +265,14 @@ pub fn handle_authorize(
             auth_time: resolved.auth_time,
         },
         now_secs,
-    );
+    ) else {
+        return redirect_oauth_error(
+            redirect_uri,
+            "temporarily_unavailable",
+            "authorization capacity reached",
+            opt_state,
+        );
+    };
 
     let mut cb_params = vec![("code", auth_code.code.as_str())];
     if let Some(st) = opt_state {

@@ -65,11 +65,16 @@ pub fn handle_userinfo(
         return unauthorized("user no longer exists");
     };
 
-    // If we have the tracked access-token record, verify username & credentials haven't changed.
-    if let Some(jti) = claims.jti.as_deref()
-        && let Some(record) = revocation.access_token_record(jti)
-        && (record.username != user.name
-            || record.cred_fingerprint != cred_fingerprint(&state.auth_secret, user))
+    // Generation changes and restarts invalidate issuance state.
+    let Some(record) = claims
+        .jti
+        .as_deref()
+        .and_then(|jti| revocation.access_token_record(jti))
+    else {
+        return unauthorized("access token is no longer active");
+    };
+    if record.username != user.name
+        || record.cred_fingerprint != cred_fingerprint(&state.auth_secret, user)
     {
         return unauthorized("user credentials or username changed");
     }

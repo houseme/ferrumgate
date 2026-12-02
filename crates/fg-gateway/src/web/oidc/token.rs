@@ -77,12 +77,8 @@ pub fn handle_token(
             handle_refresh_token(client, &form, state, key_pair, issuer, revocation, now_secs)
         }
         "" => oauth_error(400, "invalid_request", "missing grant_type", false),
-        other => {
-            warn!(
-                grant_type = other,
-                client_id = client.id,
-                "unsupported OIDC grant_type"
-            );
+        _ => {
+            warn!(client_id = client.id, "unsupported OIDC grant_type");
             oauth_error(
                 400,
                 "unsupported_grant_type",
@@ -191,7 +187,7 @@ fn handle_authorization_code(
     // Refresh token: only for confidential clients requesting `offline_access`.
     let refresh_token = if !client.public && auth_code.scopes.iter().any(|s| s == "offline_access")
     {
-        let rt = revocation.issue_refresh_token(
+        let Some(rt) = revocation.issue_refresh_token(
             NewRefreshToken {
                 client_id: client.id.clone(),
                 user_id: user.id.clone(),
@@ -202,13 +198,20 @@ fn handle_authorization_code(
                 auth_time: auth_code.auth_time,
             },
             now_secs,
-        );
+        ) else {
+            return oauth_error(
+                503,
+                "temporarily_unavailable",
+                "refresh token capacity reached",
+                false,
+            );
+        };
         Some(rt.token)
     } else {
         None
     };
 
-    issue_token_response(
+    let response = issue_token_response(
         key_pair,
         issuer,
         client,
@@ -220,7 +223,13 @@ fn handle_authorization_code(
         refresh_token.as_deref(),
         revocation,
         now_secs,
-    )
+    );
+    if response.status != 200
+        && let Some(token) = refresh_token.as_deref()
+    {
+        revocation.discard_refresh_token(token);
+    }
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -364,7 +373,7 @@ fn issue_token_response(
     let access_exp = now_secs.saturating_add(ACCESS_TOKEN_TTL_SECS as i64);
     let id_exp = now_secs.saturating_add(ID_TOKEN_TTL_SECS as i64);
 
-    let jti = revocation.register_access_token(
+    let Some(jti) = revocation.register_access_token(
         &client.id,
         &user.id,
         &user.name,
@@ -372,7 +381,14 @@ fn issue_token_response(
         user.groups.clone(),
         now_secs,
         access_exp,
-    );
+    ) else {
+        return oauth_error(
+            503,
+            "temporarily_unavailable",
+            "access token capacity reached",
+            false,
+        );
+    };
 
     let access_claims = Claims {
         iss: issuer.to_owned(),

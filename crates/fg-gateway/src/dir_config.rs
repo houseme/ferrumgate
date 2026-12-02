@@ -21,6 +21,11 @@ use crate::web::model::{
 use crate::web::{
     auth::{Authenticator, shared::AuthUser},
     obs::passive,
+    oidc::{
+        OidcProvider,
+        model::OidcSettings,
+        validate::{is_bcrypt_hash, issuer_for_listeners, normalize_and_prepare},
+    },
     panel::{PanelStore, validate_panels},
     validate::active_listeners,
 };
@@ -87,6 +92,16 @@ async fn load_inner(
     );
 
     let listeners = active_listeners(webservice.settings.enable, &webservice.listeners)?;
+    let oidc = if issuer_for_listeners(&webservice.settings, &webservice.listeners)?.is_some() {
+        prepare_oidc(
+            &webservice.settings,
+            webservice.settings.oidc.as_ref().expect("enabled provider"),
+            previous,
+        )
+        .await?
+    } else {
+        None
+    };
     let default_listener = Listener::default();
     let primary = listeners.first().copied().unwrap_or(&default_listener);
     let legacy_settings = derive_settings(&management, primary, &webservice.settings);
@@ -238,20 +253,7 @@ async fn load_inner(
                 .as_ref()
                 .map(|key| aws_lc_rs::hmac::sign(key, listener.key.as_bytes()));
             let secret = tag.as_ref().map_or(auth_secret, AsRef::as_ref);
-            let users = settings
-                .auth_users
-                .iter()
-                .map(|user| AuthUser {
-                    id: user.id.clone(),
-                    name: user.name.clone(),
-                    password: user.password.clone(),
-                    totp_secret: user.totp_secret.clone(),
-                    remark: user.remark.clone(),
-                    email: user.email.clone(),
-                    display_name: user.display_name.clone(),
-                    groups: user.groups.clone(),
-                })
-                .collect();
+            let users = auth_users(settings);
             Arc::new(match web_auth_events {
                 Some(events) => Authenticator::with_events(secret, users, events.clone()),
                 None => Authenticator::new(secret, users),
@@ -279,11 +281,83 @@ async fn load_inner(
         disabled_modules: management.disabled_modules.clone(),
         settings: legacy_settings,
         web,
+        oidc,
         acme: None,
         tcp_forward,
         udp_forward,
         certs: Arc::new(ssl_state),
     })
+}
+
+fn auth_users(settings: &WebSettings) -> Vec<AuthUser> {
+    settings
+        .auth_users
+        .iter()
+        .map(|user| AuthUser {
+            id: user.id.clone(),
+            name: user.name.clone(),
+            password: user.password.clone(),
+            totp_secret: user.totp_secret.clone(),
+            remark: user.remark.clone(),
+            email: user.email.clone(),
+            display_name: user.display_name.clone(),
+            groups: user.groups.clone(),
+        })
+        .collect()
+}
+
+async fn prepare_oidc(
+    settings: &WebSettings,
+    oidc: &OidcSettings,
+    previous: Option<&Generation>,
+) -> Result<Option<Arc<OidcProvider>>> {
+    ensure!(
+        !oidc.signing_key.trim().is_empty()
+            && oidc.signing_key.trim() != crate::web::oidc::model::SECRET_MASK
+            && settings.auth_secret.len() >= 32,
+        "OIDC requires a persisted RSA signing key and a session secret of at least 32 bytes"
+    );
+    ensure!(
+        oidc.clients.len() <= 128 && settings.auth_users.len() <= 4096,
+        "OIDC supports at most 128 clients and 4096 shared users"
+    );
+    ensure!(
+        oidc.clients
+            .iter()
+            .all(|client| client.public || is_bcrypt_hash(&client.secret)),
+        "OIDC confidential clients must have stored bcrypt secrets"
+    );
+    let mut ids = std::collections::HashSet::new();
+    let mut names = std::collections::HashSet::new();
+    ensure!(
+        settings.auth_users.iter().all(|user| {
+            !user.id.is_empty()
+                && ids.insert(user.id.as_str())
+                && !user.name.is_empty()
+                && names.insert(user.name.as_str())
+                && is_bcrypt_hash(&user.password)
+        }),
+        "OIDC shared users require unique IDs and names and stored bcrypt passwords"
+    );
+    let users = auth_users(settings);
+    let previous = previous.and_then(|generation| generation.oidc.clone());
+    let oidc = oidc.clone();
+    let secret = settings.auth_secret.as_bytes().to_vec();
+    tokio::task::spawn_blocking(move || {
+        let oidc = normalize_and_prepare(&oidc, None).map_err(|_| {
+            anyhow::anyhow!("invalid persisted OIDC client or signing configuration")
+        })?;
+        if let Some(provider) = previous
+            && provider.matches_configuration(&oidc, &secret, &users)
+        {
+            return Ok(Some(provider));
+        }
+        let provider = OidcProvider::new(oidc, secret, users, Vec::new())
+            .context("load persisted OIDC signing key")?;
+        Ok(Some(Arc::new(provider)))
+    })
+    .await
+    .context("join OIDC configuration preparation")?
 }
 
 /// Derives the legacy server settings the serving pipeline still
