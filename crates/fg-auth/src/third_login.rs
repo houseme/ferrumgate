@@ -152,6 +152,7 @@ struct Oidc {
     issuer: IssuerUrl,
     jwks: Url,
     client_secret_post: bool,
+    signing_algorithms: Vec<CoreJwsSigningAlgorithm>,
 }
 
 #[derive(Deserialize)]
@@ -162,6 +163,7 @@ struct Discovery {
     jwks_uri: Url,
     #[serde(default)]
     token_endpoint_auth_methods_supported: Vec<String>,
+    id_token_signing_alg_values_supported: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -462,6 +464,27 @@ impl Provider {
                         "OIDC metadata requires HTTPS endpoints"
                     );
                 }
+                let algorithms = [
+                    ("RS256", CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256),
+                    ("ES256", CoreJwsSigningAlgorithm::EcdsaP256Sha256),
+                    ("EdDSA", CoreJwsSigningAlgorithm::EdDsa),
+                    ("ES384", CoreJwsSigningAlgorithm::EcdsaP384Sha384),
+                ];
+                let signing_algorithms: Vec<_> = algorithms
+                    .into_iter()
+                    .filter_map(|(name, algorithm)| {
+                        let supported = match &metadata.id_token_signing_alg_values_supported {
+                            Some(advertised) => advertised.iter().any(|value| value == name),
+                            // Preserve the existing algorithms for incomplete discovery documents.
+                            None => name != "ES384",
+                        };
+                        supported.then_some(algorithm)
+                    })
+                    .collect();
+                ensure!(
+                    !signing_algorithms.is_empty(),
+                    "OIDC provider advertises no supported ID token signing algorithms"
+                );
                 let oidc = Oidc {
                     issuer: IssuerUrl::new(metadata.issuer)?,
                     jwks: metadata.jwks_uri,
@@ -469,6 +492,7 @@ impl Provider {
                         .token_endpoint_auth_methods_supported
                         .iter()
                         .any(|method| method == "client_secret_post"),
+                    signing_algorithms,
                 };
                 (
                     metadata.authorization_endpoint,
@@ -522,11 +546,7 @@ impl Provider {
                 oidc.issuer.clone(),
                 keys,
             )
-            .set_allowed_algs([
-                CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
-                CoreJwsSigningAlgorithm::EcdsaP256Sha256,
-                CoreJwsSigningAlgorithm::EdDsa,
-            ]);
+            .set_allowed_algs(oidc.signing_algorithms.iter().cloned());
             return Ok(token
                 .claims(&verifier, &flow.nonce)?
                 .subject()

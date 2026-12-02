@@ -180,6 +180,142 @@ async fn login_oidc_uses_single_use_browser_state_pkce_and_signed_allowed_subjec
 }
 
 #[tokio::test]
+async fn login_oidc_uses_discovery_es384_and_follows_jwks_rotation() -> Result<()> {
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
+    };
+    use data_encoding::BASE64URL_NOPAD as B64;
+    use fg_auth::{passkey::Url, third_login::ThirdLogin};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let issuer = format!("http://{}", listener.local_addr()?);
+    let fixture_key = || {
+        EcdsaKeyPair::generate(&ECDSA_P384_SHA384_FIXED_SIGNING)
+            .map_err(|_| anyhow::anyhow!("generate fixture signing key"))
+    };
+    let keys = Arc::new([fixture_key()?, fixture_key()?]);
+    let generation = Arc::new(AtomicUsize::new(0));
+    let advertise_es384 = Arc::new(AtomicBool::new(true));
+    let nonce = Arc::new(Mutex::new(String::new()));
+    let details = issuer.clone();
+    let advertised = advertise_es384.clone();
+    let jwks_keys = keys.clone();
+    let jwks_generation = generation.clone();
+    let token_generation = generation.clone();
+    let token_nonce = nonce.clone();
+    let endpoint = issuer.clone();
+    let provider = Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || async move {
+                let algorithms = if advertised.load(Ordering::SeqCst) {
+                    json!(["RS256", "ES384"])
+                } else {
+                    json!(["RS256"])
+                };
+                Json(json!({
+                    "issuer": details,
+                    "authorization_endpoint": format!("{details}/authorize"),
+                    "token_endpoint": format!("{details}/token"),
+                    "jwks_uri": format!("{details}/keys"),
+                    "id_token_signing_alg_values_supported": algorithms,
+                }))
+            }),
+        )
+        .route(
+            "/keys",
+            axum::routing::get(move || async move {
+                let index = jwks_generation.load(Ordering::SeqCst);
+                let public_key = jwks_keys[index].public_key().as_ref();
+                let [4, coordinates @ ..] = public_key else {
+                    panic!("expected uncompressed fixture public key");
+                };
+                assert_eq!(coordinates.len(), 96);
+                let (x, y) = coordinates.split_at(48);
+                Json(json!({"keys":[{
+                    "kty":"EC", "crv":"P-384", "kid":format!("fixture-{index}"),
+                    "alg":"ES384", "use":"sig", "x":B64.encode(x), "y":B64.encode(y),
+                }]}))
+            }),
+        )
+        .route(
+            "/token",
+            axum::routing::post(move || async move {
+                let index = token_generation.load(Ordering::SeqCst);
+                let nonce = token_nonce.lock().unwrap().clone();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let header = json!({"alg":"ES384","kid":format!("fixture-{index}")});
+                let claims = json!({
+                    "iss":endpoint, "aud":"fixture-client", "sub":"approved-subject",
+                    "iat":now, "exp":now+60, "nonce":nonce,
+                });
+                let input = format!(
+                    "{}.{}",
+                    B64.encode(&serde_json::to_vec(&header).unwrap()),
+                    B64.encode(&serde_json::to_vec(&claims).unwrap()),
+                );
+                let signature = keys[index]
+                    .sign(&SystemRandom::new(), input.as_bytes())
+                    .unwrap();
+                Json(json!({"id_token":format!("{input}.{}", B64.encode(signature.as_ref()))}))
+            }),
+        );
+    let task = tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    store.save(
+        "account",
+        &json!({"username":"operator","passwordHash":bcrypt::hash("fixture-password",4)?,
+            "sessionSecret":"fixture-session-secret-for-rotation-tests"}),
+    )?;
+    let (accounts, _) = AccountManager::open(store, None)?;
+    let accounts = Arc::new(accounts);
+    let config = || {
+        serde_json::from_value(json!({
+            "providers":[{"key":"fixture","name":"Fixture","type":"oidc","issuer":issuer,
+                "clientId":"fixture-client","clientSecret":"fixture-confidential-client"}],
+            "allowed":["fixture:approved-subject"],
+        }))
+    };
+    let base = Url::parse("https://admin.test/panel/")?;
+    let service = ThirdLogin::new(accounts.clone(), base.clone(), config()?).await?;
+    let address = "127.0.0.1".parse()?;
+    let begin = |service: &ThirdLogin| -> Result<_> {
+        let (target, browser) = service.begin("fixture", address)?;
+        let query: std::collections::HashMap<_, _> = target.query_pairs().into_owned().collect();
+        *nonce.lock().unwrap() = query["nonce"].clone();
+        Ok((query["state"].clone(), browser))
+    };
+
+    for index in 0..2 {
+        generation.store(index, Ordering::SeqCst);
+        let (state, browser) = begin(&service)?;
+        let session = service.finish(address, &state, &browser, "fixture").await?;
+        let identity = accounts.identify(&session.token).context("OIDC session")?;
+        assert_eq!(identity.username, "operator");
+        assert_eq!(identity.role, fg_auth::Role::Admin);
+    }
+
+    advertise_es384.store(false, Ordering::SeqCst);
+    let service = ThirdLogin::new(accounts, base, config()?).await?;
+    let (state, browser) = begin(&service)?;
+    assert!(matches!(
+        service.finish(address, &state, &browser, "fixture").await,
+        Err(fg_auth::LoginError::InvalidCredentials)
+    ));
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn login_legacy_weak_password_preserves_recovery_and_token_boundaries() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;
