@@ -400,6 +400,8 @@ async fn rollback_list_reports_only_current_guarded_settings_without_writing_sta
         Some(candidate.as_slice())
     );
     assert!(!dir.join("rollback-request.state").exists());
+    // Other fixtures can fork before the descriptor closes on exec.
+    lock.unlock()?;
     drop(lock);
     assert_eq!(fs::read(&lock_path)?, lock_before);
 
