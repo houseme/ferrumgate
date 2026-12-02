@@ -128,7 +128,7 @@ impl SystemRoutes {
         let router = storage::mount(router, source.config_dir.clone(), external_logs);
         let router = onboarding::mount(router, onboarding_store.clone(), self.accounts.clone());
         let router = metrics::mount(router, uptime, module_samples);
-        let router = diagnostics::mount(router, source.clone(), uptime);
+        let router = diagnostics::mount(router, source.clone(), onboarding_store.clone(), uptime);
         let router = history::mount(router, onboarding_store.clone());
         let confirm = crate::confirm::ConfirmState {
             store: onboarding_store.clone(),

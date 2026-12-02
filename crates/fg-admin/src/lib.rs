@@ -31,7 +31,9 @@ mod upload;
 
 pub use assets::{AdminAssets, Asset};
 pub use audit::{AuditLog, Category, Entry};
-pub use changeset::{ListenerBatchCheck, ListenerBatchChecks, WEB_LISTENER_PREVIEW};
+pub use changeset::{
+    ListenerBatchCheck, ListenerBatchChecks, PORTFORWARD_LISTENER_PREVIEW, WEB_LISTENER_PREVIEW,
+};
 
 pub use changeset::{PortforwardListenerCandidate, PortforwardListenerCheck};
 pub use collection::{Collection, CollectionPaths, ItemChange, SECRET_MASK, keep_secret};

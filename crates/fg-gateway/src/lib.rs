@@ -34,9 +34,10 @@ pub use waf::WafRuntime;
 use std::path::Path;
 
 pub use server::{
-    DirectoryCertificates, GuardOptions, GuardedWebStartupError, ManagementReady, REGISTRY,
-    WebObservations, serve, serve_managed, serve_managed_with_confirmation, serve_management_only,
-    serve_with_management, serve_with_management_events, serve_with_ready,
+    DirectoryCertificates, GuardOptions, GuardedListener, GuardedListenerStartupError,
+    ManagementReady, REGISTRY, WebObservations, serve, serve_managed,
+    serve_managed_with_confirmation, serve_management_only, serve_with_management,
+    serve_with_management_events, serve_with_ready,
 };
 
 /// Load and validate the gateway configuration and referenced TLS material.

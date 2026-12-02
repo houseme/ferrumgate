@@ -12,7 +12,7 @@ use tokio::{
 
 use crate::{
     forward_metrics::{self, ForwardStats, Series},
-    server::Generation,
+    server::{Generation, GuardedListenerStartupError},
     tcp_forward::TcpForward,
     udp_forward::UdpForward,
 };
@@ -32,19 +32,30 @@ impl L4 {
         metrics_listen: Option<SocketAddr>,
         state: Arc<ArcSwap<Generation>>,
         bans: Option<Arc<BanTable>>,
+        guarded: bool,
     ) -> Result<Self> {
         let mut tcp_listeners = Vec::with_capacity(tcp.len());
         for (index, rule) in tcp.iter().enumerate() {
             let listener = TcpListener::bind(rule.listen)
                 .await
-                .with_context(|| format!("bind tcp_forward[{index}] listener"))?;
+                .with_context(|| format!("bind tcp_forward[{index}] listener"));
+            let listener = if guarded {
+                listener.context(GuardedListenerStartupError)?
+            } else {
+                listener?
+            };
             tcp_listeners.push((rule.clone(), listener));
         }
         let mut udp_sockets = Vec::with_capacity(udp.len());
         for (index, rule) in udp.iter().enumerate() {
             let socket = UdpSocket::bind(rule.listen)
                 .await
-                .with_context(|| format!("bind udp_forward[{index}] listener"))?;
+                .with_context(|| format!("bind udp_forward[{index}] listener"));
+            let socket = if guarded {
+                socket.context(GuardedListenerStartupError)?
+            } else {
+                socket?
+            };
             udp_sockets.push((rule.clone(), socket));
         }
         let metrics = match metrics_listen {

@@ -115,6 +115,30 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         assert_eq!(error["properties"]["error"]["type"], "string");
         assert_eq!(error["required"], serde_json::json!(["error"]));
     }
+    let forward_header = "x-ferrumgate-portforward-preview";
+    assert_eq!(
+        spec["paths"]["/api/system/access-path/check"]["post"]["responses"]["200"]["headers"]
+            [forward_header]["schema"]["type"],
+        "string"
+    );
+    let forward = &spec["paths"]["/api/portforward/rules-enable"]["put"];
+    let parameters = forward["parameters"]
+        .as_array()
+        .context("forwarding parameters")?;
+    for name in [forward_header, "x-gately-confirm"] {
+        assert!(parameters.iter().any(|parameter| {
+            parameter["name"] == name
+                && parameter["in"] == "header"
+                && parameter["required"] == false
+        }));
+    }
+    assert_eq!(forward["x-required-scope"], "portforward:write");
+    for status in ["409", "428", "503"] {
+        assert_eq!(
+            forward["responses"][status]["content"]["application/json"]["schema"]["required"],
+            serde_json::json!(["error"])
+        );
+    }
     check_snapshots(spec, &markdown)?;
     Ok(())
 }

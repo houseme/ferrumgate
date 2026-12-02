@@ -234,10 +234,10 @@ pub async fn serve(
             Ok(recovery) => {
                 ensure!(
                     !recovery.guarded_runtime_deadline.as_ref().is_some_and(|deadline|
-                        deadline.config == GuardedConfig::Webservice
+                        deadline.config != GuardedConfig::Settings
                         && !(guarded_http_listener && shared_config_dir)
                     ),
-                    "a staged Web listener needs the shared directory and its configured management listener"
+                    "a staged data-plane listener needs the shared directory and its configured management listener"
                 );
                 if !recovery.rolled_back.is_empty() {
                     tracing::warn!(
@@ -314,10 +314,10 @@ pub async fn serve(
         ))
     })
     .await??;
-    let guarded_web = guarded_http_listener && shared_config_dir;
-    let web_deadline = guarded_deadline
+    let guarded_data_plane = guarded_http_listener && shared_config_dir;
+    let listener_deadline = guarded_deadline
         .as_ref()
-        .filter(|deadline| deadline.config == GuardedConfig::Webservice)
+        .filter(|deadline| deadline.config != GuardedConfig::Settings)
         .cloned();
     let started = settings.snapshot();
     accounts.configure_login_limits(login_limits(&started))?;
@@ -385,8 +385,12 @@ pub async fn serve(
         let (request_shutdown, shutdown) = oneshot::channel();
         let gateway_events = events.clone();
         let gateway_guard = modules.gateway_guard_options();
-        let guarded_web_startup = web_deadline.is_some();
-        let web_rollback_store = store.clone();
+        let guarded_listener = listener_deadline.as_ref().and_then(|deadline| match deadline.config {
+            GuardedConfig::Webservice => Some(fg_gateway::GuardedListener::Web),
+            GuardedConfig::Portforward => Some(fg_gateway::GuardedListener::Portforward),
+            GuardedConfig::Settings => None,
+        });
+        let listener_rollback_store = store.clone();
         let gateway = async move {
             fg_gateway::serve_managed_with_confirmation(
                 (!demo).then_some(config),
@@ -395,7 +399,7 @@ pub async fn serve(
                 gateway_events,
                 shutdown,
                 gateway_guard,
-                guarded_web_startup,
+                guarded_listener,
             )
             .await
         };
@@ -422,7 +426,7 @@ pub async fn serve(
                 settings,
                 store,
                 shared_config_dir,
-                guarded_web,
+                guarded_data_plane,
                 modules,
                 update_cache,
                 events,
@@ -441,13 +445,13 @@ pub async fn serve(
                 () = &mut request_restart, if !restarting => restarting = true,
                 result = &mut gateway => {
                     if let Err(error) = result {
-                        if error.is::<fg_gateway::GuardedWebStartupError>()
-                            && let Some(deadline) = web_deadline
+                        if error.is::<fg_gateway::GuardedListenerStartupError>()
+                            && let Some(deadline) = listener_deadline
                             && retry_startup_rollback(move || {
-                                web_rollback_store.schedule_guarded_web_rollback(&deadline)
-                            }).await.context("record guarded Web listener rollback")?
+                                listener_rollback_store.schedule_guarded_data_plane_rollback(&deadline)
+                            }).await.context("record guarded data-plane listener rollback")?
                         {
-                            tracing::warn!(%error, "guarded Web listener could not activate; restarting to restore Web configuration");
+                            tracing::warn!(%error, "guarded listener could not activate; restarting to restore configuration");
                             return Ok(Outcome::Restart);
                         }
                         return Err(error);
@@ -578,7 +582,7 @@ struct ManagementService {
     settings: Arc<SettingsState>,
     store: Arc<ConfigStore>,
     shared_config_dir: bool,
-    guarded_web: bool,
+    guarded_data_plane: bool,
     modules: ManagementModules,
     update_cache: fg_admin::update::UpdateCache,
     events: EventBus,
@@ -591,11 +595,16 @@ fn mount_directory_routes(
     store: &Arc<ConfigStore>,
     certificates: Option<fg_gateway::DirectoryCertificates>,
     preview_key: Option<[u8; 32]>,
-    guarded_web: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
+    guarded_data_plane: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
-    let router = web_admin::mount(router, store.clone(), preview_key, guarded_web);
-    let router = portforward_admin::mount(router, store.clone());
+    let router = web_admin::mount(
+        router,
+        store.clone(),
+        preview_key,
+        guarded_data_plane.clone(),
+    );
+    let router = portforward_admin::mount(router, store.clone(), preview_key, guarded_data_plane);
     cert_admin::mount(router, store.clone(), certificates)
 }
 
@@ -1042,7 +1051,7 @@ impl ManagementService {
             settings,
             store,
             shared_config_dir,
-            guarded_web,
+            guarded_data_plane,
             modules,
             update_cache,
             events,
@@ -1159,7 +1168,7 @@ impl ManagementService {
                 &store,
                 ready.directory_certificates,
                 Some(key),
-                guarded_web.then(|| (settings.clone(), accounts.clone())),
+                guarded_data_plane.then(|| (settings.clone(), accounts.clone())),
             )
         } else {
             router
