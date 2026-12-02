@@ -22,6 +22,36 @@ const USER_PLIST: &str = "Library/LaunchAgents/cn.ferrumgate.ferrumgate.plist";
 const NO_DOMAIN: i32 = 112;
 const NO_SERVICE: i32 = 113;
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn status_json(
+    runner: &impl CommandRunner,
+    user_uid: Option<u32>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    const STATUS_MAX_BYTES: usize = 64 * 1024;
+    const STATUS_DEADLINE: Duration = Duration::from_secs(5);
+
+    ensure!(runner.has_command(LAUNCHCTL), "launchctl is unavailable");
+    let domain = user_uid.map_or_else(|| "system".to_owned(), |uid| format!("gui/{uid}"));
+    let target = format!("{domain}/{LABEL}");
+    let output = runner.run_bounded(
+        LAUNCHCTL,
+        &["print", &target],
+        STATUS_MAX_BYTES,
+        STATUS_DEADLINE,
+    )?;
+    // launchctl documents print's text as unstable. Its exit status is
+    // sufficient to determine whether the fixed service target is loaded.
+    let state = match output.status_code {
+        0 => "loaded",
+        NO_SERVICE => "inactive",
+        NO_DOMAIN if user_uid.is_some() => "inactive",
+        code => anyhow::bail!("launchctl service status failed with exit status {code}"),
+    };
+    writeln!(out, "{}", serde_json::json!({ "state": state }))?;
+    Ok(())
+}
+
 pub(crate) fn user_plist() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)

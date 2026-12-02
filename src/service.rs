@@ -52,7 +52,9 @@ enum ServiceAction {
     Restart,
     /// Show the service status.
     Status {
-        /// Print a JSON status object (Linux systemd or OpenWrt).
+        /// Print a JSON status object (Linux systemd, macOS launchd or OpenWrt).
+        ///
+        /// On macOS, query the system service by default or the login agent with --user.
         #[arg(long)]
         json: bool,
     },

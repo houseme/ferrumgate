@@ -182,7 +182,7 @@ pub fn run(action: Action, user: bool, out: &mut dyn Write) -> Result<()> {
     run_for_platform(Platform::detect(), action, user, out)
 }
 
-/// Write the OpenWrt or Linux systemd service state as a JSON object.
+/// Write the Linux systemd, macOS launchd or OpenWrt service state as a JSON object.
 pub fn status_json(user: bool, out: &mut dyn Write) -> Result<()> {
     let platform = Platform::detect();
     ensure!(
@@ -192,6 +192,13 @@ pub fn status_json(user: bool, out: &mut dyn Write) -> Result<()> {
     match platform {
         Platform::OpenWrt => manage::openwrt::status(&runner::SystemRunner, true, out),
         Platform::Linux => manage::systemd::status_json(&runner::SystemRunner, out),
+        #[cfg(target_os = "macos")]
+        Platform::Darwin => {
+            let user_uid = user
+                .then(|| runner::current_euid().context("determine the current user's ID"))
+                .transpose()?;
+            manage::launchd::status_json(&runner::SystemRunner, user_uid, out)
+        }
         _ => anyhow::bail!(
             "JSON service status is unavailable on {}",
             platform.as_str()

@@ -31,7 +31,7 @@ fn service_cli_help_and_invalid_usage_are_available_without_side_effects() {
 }
 
 #[test]
-fn service_cli_json_status_is_available_on_linux_and_openwrt() -> anyhow::Result<()> {
+fn service_cli_json_status_is_available_on_linux_macos_and_openwrt() -> anyhow::Result<()> {
     let executable = env!("CARGO_BIN_EXE_fgate");
     let help = Command::new(executable)
         .args(["service", "status", "--help"])
@@ -39,7 +39,7 @@ fn service_cli_json_status_is_available_on_linux_and_openwrt() -> anyhow::Result
     assert!(help.status.success(), "{help:?}");
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--json"));
-    assert!(help.contains("Linux systemd or OpenWrt"));
+    assert!(help.contains("Linux systemd, macOS launchd or OpenWrt"));
 
     use fg_service::unit::Platform;
     let platform = Platform::detect();
@@ -50,6 +50,23 @@ fn service_cli_json_status_is_available_on_linux_and_openwrt() -> anyhow::Result
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8_lossy(&result.stderr).contains("--user requires macOS"));
+    } else if platform == Platform::Darwin {
+        for user in [false, true] {
+            let mut command = Command::new(executable);
+            command.args(["service", "status", "--json"]);
+            if user {
+                command.arg("--user");
+            }
+            let result = command.output()?;
+            assert!(result.status.success(), "{result:?}");
+            assert!(result.stderr.is_empty(), "{result:?}");
+            let status: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+            assert!(
+                status == serde_json::json!({"state": "loaded"})
+                    || status == serde_json::json!({"state": "inactive"}),
+                "{status}"
+            );
+        }
     } else {
         let result = Command::new(executable)
             .args(["service", "status", "--json"])

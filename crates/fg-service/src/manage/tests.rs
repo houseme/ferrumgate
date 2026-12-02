@@ -208,6 +208,56 @@ fn systemd_json_rejects_unbounded_or_malformed_data_and_hides_manager_errors() {
 }
 
 #[test]
+fn launchd_json_reports_load_state_for_fixed_targets_without_root() -> Result<()> {
+    let cases = [
+        (None, "system", "loaded"),
+        (Some(501), "gui/501", "inactive"),
+        (None, "system", "inactive"),
+    ];
+    let mut runner = Runner::new(
+        launchd::LAUNCHCTL,
+        [
+            CommandOutput::ok("state = running\npid = 321\nenvironment = { SECRET = fixture }"),
+            CommandOutput::err(112, "fixture-private"),
+            CommandOutput::err(113, "fixture-private"),
+        ],
+    );
+    runner.root = false;
+    for (uid, _, state) in cases {
+        let mut out = Vec::new();
+        launchd::status_json(&runner, uid, &mut out)?;
+        assert_eq!(out, format!("{{\"state\":\"{state}\"}}\n").as_bytes());
+    }
+    assert_eq!(
+        runner.calls.into_inner(),
+        cases.map(|(_, domain, _)| vec!["print".to_owned(), format!("{domain}/{LABEL}")])
+    );
+    Ok(())
+}
+
+#[test]
+fn launchd_json_enforces_output_limit_and_hides_manager_errors() {
+    let cases = [
+        (
+            CommandOutput::err(112, "fixture-private"),
+            "exit status 112",
+        ),
+        (CommandOutput::err(7, "fixture-private"), "exit status 7"),
+        (CommandOutput::ok("x".repeat(64 * 1024 + 1)), "size limit"),
+    ];
+    for (reply, expected) in cases {
+        let runner = Runner::new(launchd::LAUNCHCTL, [reply]);
+        let mut out = Vec::new();
+        let error = launchd::status_json(&runner, None, &mut out)
+            .unwrap_err()
+            .to_string();
+        assert!(out.is_empty());
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains("fixture-private"));
+    }
+}
+
+#[test]
 fn openwrt_checks_the_packaged_init_script_without_executing_it() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("ferrumgate");
