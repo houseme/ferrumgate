@@ -231,6 +231,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             "put",
             "ddns:write",
         ),
+        (
+            "/api/ddns/tasks/{key}/records/{record}/enable-conditional",
+            "put",
+            "ddns:write",
+        ),
         ("/api/docker/images", "get", "docker:read"),
         ("/api/docker/compose/projects", "get", "docker:read"),
         (
@@ -786,6 +791,10 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         let preflight = &spec["paths"]["/api/system/restore/preflight"]["post"];
         let upload_recheck = &spec["paths"]["/api/system/restore/preflight/recheck"]["post"];
         let recheck = &spec["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
+        let candidate_path = "/api/system/restore/candidate";
+        let candidate_recheck_path = "/api/system/restore/candidate/recheck";
+        let candidate = &spec["paths"][candidate_path];
+        let candidate_recheck = &spec["paths"][candidate_recheck_path]["post"];
         if cfg!(unix) && modules.contains(&"backup") {
             assert_eq!(download["x-token-allowed"], false);
             assert_eq!(download["x-stream"], true);
@@ -803,11 +812,23 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             );
             assert_eq!(recheck["x-token-allowed"], false);
             assert_eq!(recheck["x-upload-max-bytes"], 4 * 1024);
+            assert!(markdown.contains(candidate_path));
+            assert!(markdown.contains(candidate_recheck_path));
+            for method in ["get", "post", "delete"] {
+                assert_eq!(candidate[method]["x-token-allowed"], false);
+            }
+            assert_eq!(
+                candidate["post"]["x-upload-max-bytes"],
+                fg_backup::limits::MAX_RESTORE_CANDIDATE_BYTES as u64
+            );
+            assert_eq!(candidate_recheck["x-token-allowed"], false);
         } else {
             assert!(download.is_null());
             assert!(preflight.is_null());
             assert!(upload_recheck.is_null());
             assert!(recheck.is_null());
+            assert!(candidate.is_null());
+            assert!(candidate_recheck.is_null());
         }
         for path in [
             "/api/notify/channels/{key}/webhook-bearer",
@@ -969,15 +990,15 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                 .keys()
                 .filter(|path| path.starts_with(&prefix))
                 .count();
-            let security_checks = if present && module == "webterminal" {
-                terminal_checks.len()
-            } else {
-                0
+            let extra_routes = match module {
+                "webterminal" => terminal_checks.len(),
+                "waf" => 1,
+                _ => unreachable!("known optional catalog module"),
             };
             assert_eq!(
                 registered,
                 if present {
-                    endpoints.len() + security_checks
+                    endpoints.len() + extra_routes
                 } else {
                     0
                 },
@@ -997,6 +1018,18 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                     assert_eq!(operations["get"]["x-token-allowed"], true, "{path}");
                 }
             }
+        }
+        let enforcement = "/api/waf/instances/{key}/enforcement";
+        assert_eq!(markdown.contains(enforcement), modules.contains(&"waf"));
+        if modules.contains(&"waf") {
+            let operations = &paths[enforcement];
+            assert_eq!(operations["get"]["x-required-scope"], "waf:read");
+            assert_eq!(operations["get"]["x-token-allowed"], true);
+            assert_eq!(operations["put"]["x-required-scope"], "!denied");
+            assert_eq!(operations["put"]["x-token-allowed"], false);
+            assert_eq!(operations["put"]["x-upload-max-bytes"], 1024);
+        } else {
+            assert!(!paths.contains_key(enforcement));
         }
         for probe in terminal_checks {
             assert_eq!(markdown.contains(probe), modules.contains(&"webterminal"));
