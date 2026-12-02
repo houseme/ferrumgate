@@ -20,7 +20,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::model::{Protocol, Route};
-use crate::sniff::SniffResult;
+use crate::sniff::{SniffResult, detect::Probes};
 use crate::validate;
 
 /// The match condition of one route, independent of the order the domains
@@ -148,6 +148,7 @@ pub struct RouteTable {
     plain: HashMap<Protocol, usize>,
     timeout: Option<usize>,
     spa: Option<usize>,
+    probes: Probes,
     /// Match keys aligned with the rule's route indices (enabled and
     /// disabled alike) for hit-counter inheritance.
     keys: Vec<MatchKey>,
@@ -184,6 +185,7 @@ impl RouteTable {
             if route.disabled {
                 continue;
             }
+            table.probes.insert(route.protocol);
             let key = table.keys[index].clone();
             match route.protocol {
                 Protocol::Tls | Protocol::Http | Protocol::Minecraft => {
@@ -295,6 +297,10 @@ impl RouteTable {
     /// Whether the rule currently carries an enabled SPA route.
     pub fn has_spa(&self) -> bool {
         self.spa.is_some()
+    }
+
+    pub(crate) fn probes(&self) -> Probes {
+        self.probes
     }
 
     /// Resolves a sniffed connection to its target. One snapshot read per

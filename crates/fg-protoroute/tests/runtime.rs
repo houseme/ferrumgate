@@ -252,7 +252,13 @@ async fn unknown_protocol_goes_to_default() {
     let mut rule = base_rule(
         "r1",
         listen_port,
-        vec![route("ssh", Protocol::Ssh, &[], ssh_port)],
+        vec![
+            route("ssh", Protocol::Ssh, &[], ssh_port),
+            Route {
+                disabled: true,
+                ..route("amqp", Protocol::Amqp, &[], ssh_port)
+            },
+        ],
     );
     rule.target_addresses = vec!["127.0.0.1".into()];
     rule.target_ports = default_port.to_string();
@@ -278,8 +284,14 @@ async fn unknown_protocol_goes_to_default() {
     assert!(resp2.starts_with(b"[DEFAULT]"));
     assert_eq!(&resp2[b"[DEFAULT]".len()..], broken_tls.as_slice());
 
+    // The default service accepts this short payload as-is. The disabled
+    // AMQP route must not wait for more bytes before forwarding it.
+    let resp3 = send_and_read(listen_port, b"AMQ").await;
+    assert_eq!(resp3, b"[DEFAULT]AMQ");
+
     let status = mgr.rule_status("r1").await;
-    assert_eq!(status.counters.default_hits, 2);
+    assert_eq!(status.counters.default_hits, 3);
+    assert_eq!(status.counters.route_hits, [0, 0]);
     assert_eq!(status.counters.dropped, 0);
     mgr.shutdown().await;
 }

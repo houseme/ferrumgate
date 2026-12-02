@@ -1,7 +1,7 @@
 //! The ordered first-byte probes (`probes.go` equivalent): every
 //! recognizer is a pure `fn(&[u8]) -> Probe`; [`detect`] walks them in
-//! order, skipping the ones that answer "not this protocol" and waiting
-//! as soon as one answers "could still become". Recognizers that carry no
+//! order, skipping the ones that answer "not this protocol". Partial
+//! matches only wait when no probe returns a complete match. Recognizers that carry no
 //! routing data are decided entirely here; TLS / HTTP / Minecraft / SPA
 //! hand over to their refinement state machines.
 //!
@@ -19,36 +19,69 @@ use crate::model::Protocol;
 /// first; text protocols share a request-line shape and are told apart by
 /// their version token; SPA last because its only signature is a
 /// charset-restricted single line.
-const ORDERED: [fn(&[u8]) -> Probe; 19] = [
-    tls_probe,
-    openvpn_probe,
-    ssh_probe,
-    rdp_probe,
-    socks_probe,
-    http::http_probe,
-    rtsp_probe,
-    sip_probe,
-    xmpp_probe,
-    mqtt_probe,
-    postgres_probe,
-    minecraft_probe,
-    redis_probe,
-    amqp_probe,
-    smb_probe,
-    git_probe,
-    bittorrent_probe,
-    adb_probe,
-    irc_probe,
+type Recognizer = fn(&[u8]) -> Probe;
+
+const ORDERED: [(Protocol, Recognizer); 19] = [
+    (Protocol::Tls, tls_probe),
+    (Protocol::OpenVpn, openvpn_probe),
+    (Protocol::Ssh, ssh_probe),
+    (Protocol::Rdp, rdp_probe),
+    (Protocol::Socks, socks_probe),
+    (Protocol::Http, http::http_probe),
+    (Protocol::Rtsp, rtsp_probe),
+    (Protocol::Sip, sip_probe),
+    (Protocol::Xmpp, xmpp_probe),
+    (Protocol::Mqtt, mqtt_probe),
+    (Protocol::Postgres, postgres_probe),
+    (Protocol::Minecraft, minecraft_probe),
+    (Protocol::Redis, redis_probe),
+    (Protocol::Amqp, amqp_probe),
+    (Protocol::Smb, smb_probe),
+    (Protocol::Git, git_probe),
+    (Protocol::BitTorrent, bittorrent_probe),
+    (Protocol::Adb, adb_probe),
+    (Protocol::Irc, irc_probe),
 ];
+
+/// A compact set of protocol probes compiled once with each route table.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Probes(u32);
+
+const _: () = assert!((Protocol::Timeout as u32) < u32::BITS);
+
+impl Probes {
+    pub(crate) fn all(with_spa: bool) -> Self {
+        if with_spa {
+            Self(u32::MAX)
+        } else {
+            Self(!(1 << Protocol::Spa as u32))
+        }
+    }
+
+    pub(crate) fn insert(&mut self, protocol: Protocol) {
+        self.0 |= 1 << protocol as u32;
+    }
+
+    pub(crate) fn contains(self, protocol: Protocol) -> bool {
+        self.0 & (1 << protocol as u32) != 0
+    }
+}
 
 /// Runs the ordered probes; `with_spa` enables the SPA line probe, which
 /// only makes sense when the rule actually carries a `spa` route.
 pub fn detect(buf: &[u8], with_spa: bool) -> Probe {
+    detect_with(buf, Probes::all(with_spa))
+}
+
+pub(crate) fn detect_with(buf: &[u8], probes: Probes) -> Probe {
     if buf.is_empty() {
         return Probe::NeedMore;
     }
     let mut any_partial = false;
-    for probe in ORDERED {
+    for (protocol, probe) in ORDERED {
+        if !probes.contains(protocol) {
+            continue;
+        }
         match probe(buf) {
             Probe::Detected(protocol) => return Probe::Detected(protocol),
             Probe::Unknown => continue,
@@ -58,7 +91,7 @@ pub fn detect(buf: &[u8], with_spa: bool) -> Probe {
     if any_partial {
         return Probe::Partial;
     }
-    if with_spa {
+    if probes.contains(Protocol::Spa) {
         return spa::spa_probe(buf);
     }
     Probe::Unknown
@@ -703,6 +736,28 @@ mod tests {
     }
 
     #[test]
+    fn only_enabled_probes_contribute_matches_and_partials() {
+        let mut probes = Probes::default();
+        probes.insert(Protocol::Http);
+        assert_eq!(detect_with(b"SS", probes), Probe::Unknown);
+        assert_eq!(
+            detect_with(b"SSH-2.0-OpenSSH_9.6\r\n", probes),
+            Probe::Unknown
+        );
+        assert_eq!(detect_with(b"GE", probes), Probe::Partial);
+        assert_eq!(
+            detect_with(b"GET / HTTP/1.1\r\n", probes),
+            Probe::Detected(Protocol::Http)
+        );
+        probes.insert(Protocol::Ssh);
+        assert_eq!(detect_with(b"SS", probes), Probe::Partial);
+        assert_eq!(
+            detect_with(b"SSH-2.0-OpenSSH_9.6\r\n", probes),
+            Probe::Detected(Protocol::Ssh)
+        );
+    }
+
+    #[test]
     fn probe_probes_are_mutually_exclusive() {
         let samples = samples();
         for (owner, packet) in &samples {
@@ -711,7 +766,7 @@ mod tests {
             };
             assert_eq!(detected, *owner, "{owner} sample misdetected as {detected}");
             // No other ordered probe may claim the sample either.
-            for probe in ORDERED {
+            for (_, probe) in ORDERED {
                 if let Probe::Detected(protocol) = probe(packet) {
                     assert_eq!(
                         protocol, *owner,

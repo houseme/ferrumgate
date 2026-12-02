@@ -1046,7 +1046,7 @@ async fn sniff_stream(
     rt: &RuleRuntime,
     cancel: &CancellationToken,
 ) -> SniffStreamResult {
-    let mut state = SniffState::new(rt.table.has_spa());
+    let mut state = SniffState::with_probes(rt.table.probes());
     let mut chunk = [0u8; limits::READ_CHUNK];
     let mut deadline = tokio::time::Instant::now() + rt.sniff_timeout;
     let mut spa_deadline_set = false;

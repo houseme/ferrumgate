@@ -22,6 +22,7 @@ pub mod textline;
 pub mod tls;
 
 use crate::model::{Protocol, limits};
+use detect::Probes;
 
 /// Result of one prefix probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,24 +87,28 @@ pub struct SniffState {
     buf: Vec<u8>,
     pending: Option<Pending>,
     read: usize,
-    with_spa: bool,
+    probes: Probes,
 }
 
 impl SniffState {
     /// A fresh state. SPA probes run only when the rule actually has a
     /// `spa` route (upstream `probeSPA` gating).
     pub fn new(with_spa: bool) -> Self {
+        Self::with_probes(Probes::all(with_spa))
+    }
+
+    pub(crate) fn with_probes(probes: Probes) -> Self {
         Self {
             buf: Vec::with_capacity(limits::READ_CHUNK),
             pending: None,
             read: 0,
-            with_spa,
+            probes,
         }
     }
 
     /// Whether SPA detection is enabled for this connection.
     pub fn with_spa(&self) -> bool {
-        self.with_spa
+        self.probes.contains(Protocol::Spa)
     }
 
     /// Total bytes fed so far.
@@ -162,7 +167,7 @@ impl SniffState {
     /// buffer on every feed, so a transient `Partial` from one probe does
     /// not block a more specific one that becomes decidable later.
     fn detect_phase(&mut self) -> SniffOutcome {
-        match detect::detect(&self.buf, self.with_spa) {
+        match detect::detect_with(&self.buf, self.probes) {
             Probe::NeedMore | Probe::Partial => {
                 // Regular protocols are decided within the sniff cap; TLS and
                 // HTTP receive their own larger caps once detected.
