@@ -192,28 +192,19 @@ fn element_from_entry(entry: &Entry, now: SystemTime) -> Option<FwElement> {
 /// family: nftables interval sets reject overlapping ranges and the wider
 /// range already drops everything the narrower one would.
 pub fn absorb_covered(elements: &mut Vec<FwElement>) {
-    let deny: Vec<(usize, IpNet)> = elements
+    let deny: BTreeSet<IpNet> = elements
         .iter()
-        .enumerate()
-        .filter(|(_, element)| !element.set.timed())
-        .map(|(index, element)| (index, element.net))
+        .filter(|element| !element.set.timed())
+        .map(|element| element.net.trunc())
         .collect();
-    let mut covered = vec![false; elements.len()];
-    for (index, net) in &deny {
-        for (other_index, other) in &deny {
-            if other_index != index
-                && other.prefix_len() < net.prefix_len()
-                && other.contains(&net.network())
-            {
-                covered[*index] = true;
-            }
-        }
-    }
-    let mut position = 0;
-    elements.retain(|_| {
-        let keep = !covered[position];
-        position += 1;
-        keep
+    elements.retain(|element| {
+        element.set.timed()
+            || !(0..element.net.prefix_len()).any(|prefix| {
+                let parent = IpNet::new(element.net.addr(), prefix)
+                    .expect("shorter prefix is valid")
+                    .trunc();
+                deny.contains(&parent)
+            })
     });
 }
 
@@ -282,7 +273,7 @@ pub fn nft_element_text(element: &FwElement) -> String {
     }
 }
 
-fn set_block(set: SetName, elements: &[FwElement]) -> String {
+fn set_block(set: SetName, elements: &[FwElement], installed_at: Option<SystemTime>) -> String {
     let members: Vec<&FwElement> = elements.iter().filter(|e| e.set == set).collect();
     let mut out = format!("\tset {} {{\n", set.name());
     out.push_str(match set.family() {
@@ -291,6 +282,9 @@ fn set_block(set: SetName, elements: &[FwElement]) -> String {
     });
     if set.timed() {
         out.push_str("\t\tflags timeout\n");
+        out.push_str(&format!("\t\tsize {}\n", SET_SIZE));
+    } else if installed_at.is_some() {
+        out.push_str("\t\tflags interval,timeout\n");
         out.push_str(&format!("\t\tsize {}\n", SET_SIZE));
     } else {
         out.push_str("\t\tflags interval\n");
@@ -305,7 +299,19 @@ fn set_block(set: SetName, elements: &[FwElement]) -> String {
             if index > 0 && index % 8 == 0 {
                 out.push_str("\n\t\t\t");
             }
-            out.push_str(&nft_element_text(element));
+            if let Some(now) = installed_at {
+                out.push_str(&element.value);
+                let remaining = element.expires.map_or(super::OWNED_LEASE, |until| {
+                    until
+                        .duration_since(now)
+                        .unwrap_or_default()
+                        .min(super::OWNED_LEASE)
+                });
+                let seconds = remaining.as_secs().max(1);
+                out.push_str(&format!(" timeout {seconds}s"));
+            } else {
+                out.push_str(&nft_element_text(element));
+            }
         }
         out.push_str(" }\n");
     }
@@ -323,9 +329,23 @@ fn set_block(set: SetName, elements: &[FwElement]) -> String {
 pub fn guard_script(elements: &[FwElement]) -> String {
     let mut out = format!("table inet {} {{}}\n", TABLE);
     out.push_str(&format!("delete table inet {}\n\n", TABLE));
-    out.push_str(&format!("table inet {} {{\n", TABLE));
+    out.push_str(&table_script(TABLE, elements, None));
+    out
+}
+
+pub(super) const OWNER_CHAIN: &str = "ferrumgate_guard_owner_v1";
+
+pub(super) fn table_script(
+    table: &str,
+    elements: &[FwElement],
+    owned: Option<(&[IpNet], SystemTime)>,
+) -> String {
+    let mut out = format!("table inet {table} {{\n");
+    if owned.is_some() {
+        out.push_str(&format!("\tchain {OWNER_CHAIN} {{}}\n"));
+    }
     for set in [SetName::Ban4, SetName::Ban6, SetName::Deny4, SetName::Deny6] {
-        out.push_str(&set_block(set, elements));
+        out.push_str(&set_block(set, elements, owned.map(|(_, now)| now)));
     }
     out.push_str(&format!("\tchain {} {{\n", CHAIN_PRE));
     out.push_str("\t\ttype filter hook prerouting priority -190; policy accept;\n");
@@ -333,6 +353,15 @@ pub fn guard_script(elements: &[FwElement]) -> String {
     // Replies of locally initiated connections pass even when the peer is
     // banned; without this the host's own outgoing connections hang.
     out.push_str("\t\tct direction reply accept\n");
+    if let Some((protected, _)) = owned {
+        for range in protected {
+            let family = match range {
+                IpNet::V4(_) => "ip",
+                IpNet::V6(_) => "ip6",
+            };
+            out.push_str(&format!("\t\t{family} saddr {range} accept\n"));
+        }
+    }
     out.push_str(&format!(
         "\t\tip saddr @{SET_BAN4} counter drop comment \"{COMMENT_BAN}\"\n"
     ));

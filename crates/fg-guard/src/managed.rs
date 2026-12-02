@@ -2,7 +2,9 @@
 
 use std::{
     future,
+    path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -12,7 +14,8 @@ use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
     bans::GuardService,
-    jail::{JailEngine, JailSource, event_source::event_ip, file_source},
+    firewall::FirewallSync,
+    jail::{JailEngine, JailSource, command_source, event_source::event_ip, file_source, journal},
     model::{FILE_NAME, FileConfig},
     validate,
 };
@@ -24,6 +27,7 @@ pub struct ManagedGuard {
     config: Arc<FileConfig>,
     engine: Arc<JailEngine>,
     events: EventBus,
+    firewall: Option<(PathBuf, Vec<ipnet::IpNet>)>,
 }
 
 impl ManagedGuard {
@@ -50,8 +54,8 @@ impl ManagedGuard {
         }
 
         ensure!(
-            !raw.settings.firewall && !raw.settings.trap.enable && !raw.settings.scan.enable,
-            "managed guard requires firewall, decoy ports and scan detection disabled"
+            !raw.settings.trap.enable && !raw.settings.scan.enable,
+            "managed guard requires decoy ports and scan detection disabled"
         );
         ensure!(
             raw.jails.len() <= MAX_JAILS,
@@ -63,6 +67,9 @@ impl ManagedGuard {
                 .filter(|rule| rule.enable)
                 .all(|rule| match rule.source {
                     JailSource::File => crate::jail::split_lines(&rule.target).len() <= 4,
+                    JailSource::Journal =>
+                        cfg!(target_os = "linux")
+                            && crate::jail::split_lines(&rule.target).len() <= 4,
                     JailSource::Event => matches!(
                         rule.target.trim(),
                         "auth.failed"
@@ -80,22 +87,39 @@ impl ManagedGuard {
             anyhow::bail!("invalid guard configuration field {}", problem.field);
         }
         let mut policy = config.settings.clone();
-        policy.ignore_list.extend(
-            protected_ranges
-                .iter()
-                .filter_map(|range| validate::parse_net(range).map(|net| net.to_string())),
-        );
+        let protected = protected_ranges
+            .iter()
+            .filter_map(|range| validate::parse_net(range))
+            .map(|net| match net {
+                ipnet::IpNet::V6(v6) if v6.prefix_len() >= 96 => {
+                    match v6.network().to_ipv4_mapped() {
+                        Some(v4) => ipnet::IpNet::new(v4.into(), v6.prefix_len() - 96)
+                            .expect("valid mapped prefix"),
+                        None => net.trunc(),
+                    }
+                }
+                _ => net.trunc(),
+            })
+            .collect::<Vec<_>>();
+        policy
+            .ignore_list
+            .extend(protected.iter().map(ToString::to_string));
         let service = if policy.persist_bans {
-            GuardService::open(store, &policy, events.clone())?
+            GuardService::open_with_runtime(store, &policy, events.clone(), false)?
         } else {
             GuardService::open_memory(&policy, events.clone())
         };
         let engine = Arc::new(JailEngine::new(service, fg_net::banlist::system_clock()));
         engine.reload(&config).context("compile guard jails")?;
+        let firewall = config
+            .settings
+            .firewall
+            .then(|| (store.dir().to_path_buf(), protected));
         Ok(Some(Self {
             config: Arc::new(config),
             engine,
             events,
+            firewall,
         }))
     }
 
@@ -111,6 +135,14 @@ impl ManagedGuard {
         self.config.jails.iter().any(|rule| {
             rule.enable && rule.source == JailSource::Event && rule.target == "web.auth.failed"
         })
+    }
+}
+
+impl Drop for ManagedGuard {
+    fn drop(&mut self) {
+        if let Some(sync) = self.engine.service().firewall() {
+            sync.stop();
+        }
     }
 }
 
@@ -135,26 +167,35 @@ fn observe(engine: &JailEngine, event: &Event) {
 impl fg_core::module::Module for ManagedGuard {
     const ID: &'static str = "guard";
 
-    async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
+    async fn run(mut self, mut drain: watch::Receiver<bool>) -> Result<()> {
         if *drain.borrow() {
             return Ok(());
         }
-        let mut files = JoinSet::new();
-        for jail in self
-            .config
-            .jails
-            .iter()
-            .filter(|jail| jail.enable && jail.source == JailSource::File)
-        {
-            let paths: std::collections::BTreeSet<_> =
-                crate::jail::split_lines(&jail.target).into_iter().collect();
-            for path in paths {
-                files.spawn(file_source::run(
-                    self.engine(),
-                    jail.key.clone(),
-                    path,
-                    file_source::POLL_INTERVAL,
-                ));
+        let mut sources = JoinSet::new();
+        for jail in self.config.jails.iter().filter(|jail| jail.enable) {
+            match jail.source {
+                JailSource::File => {
+                    let paths: std::collections::BTreeSet<_> =
+                        crate::jail::split_lines(&jail.target).into_iter().collect();
+                    for path in paths {
+                        sources.spawn(file_source::run(
+                            self.engine(),
+                            jail.key.clone(),
+                            path,
+                            file_source::POLL_INTERVAL,
+                        ));
+                    }
+                }
+                JailSource::Journal => {
+                    sources.spawn(journal::run(
+                        self.engine(),
+                        jail.key.clone(),
+                        crate::jail::split_lines(&jail.target),
+                        command_source::RETRY_BACKOFF,
+                        command_source::MAX_BACKOFF,
+                    ));
+                }
+                _ => {}
             }
         }
         let stopped = Arc::new(Mutex::new(false));
@@ -176,19 +217,46 @@ impl fg_core::module::Module for ManagedGuard {
         } else {
             None
         };
+        let sync = self.firewall.take().map(|(dir, protected)| {
+            let service = self.engine.service();
+            let sync = FirewallSync::start_owned(service.table(), dir, protected);
+            service.set_firewall(Some(sync.clone()));
+            sync
+        });
         let _ = drain.wait_for(|stop| *stop).await;
+        if let Some(sync) = &sync {
+            sync.stop();
+        }
         drop(subscription);
-        files.shutdown().await;
-        if self.config.settings.persist_bans {
+        sources.shutdown().await;
+        let service = self.engine.service().clone();
+        let flush = async {
+            if !self.config.settings.persist_bans {
+                return Ok(());
+            }
             tokio::task::spawn_blocking(move || {
                 // Finish a running handler before taking the final snapshot.
                 *stopped.lock().expect("guard event lock") = true;
-                self.engine.service().flush()
+                service.flush()
             })
             .await
-            .context("join guard shutdown flush")??;
-        }
-        Ok(())
+            .context("join guard shutdown flush")?
+        };
+        let cleanup = async {
+            if let Some(sync) = sync
+                && tokio::time::timeout(Duration::from_secs(3), async {
+                    while !sync.cleared() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .is_err()
+            {
+                tracing::warn!("guard firewall cleanup exceeded the shutdown deadline");
+            }
+        };
+        let (result, ()) = tokio::join!(flush, cleanup);
+        result
     }
 }
 
@@ -258,7 +326,10 @@ mod tests {
             FILE_NAME,
             &serde_json::json!({"settings": {"enable":true,"firewall":true}}),
         )?;
-        assert!(ManagedGuard::configured(&store, events.clone()).is_err());
+        let guard =
+            ManagedGuard::configured(&store, events.clone())?.context("opt in to firewall")?;
+        assert!(guard.config().settings.firewall);
+        assert!(guard.engine().service().firewall().is_none());
         store.save(
             FILE_NAME,
             &serde_json::json!({
