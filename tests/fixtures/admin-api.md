@@ -109,6 +109,7 @@
 | POST | `/api/system/upgrade/artifact/verify` | Stream and verify a release artifact against a prepared signed checksum | !denied |
 | POST | `/api/system/upgrade/artifact/stage` | Verify and stage one release artifact privately for up to five minutes | !denied |
 | GET | `/api/system/upgrade/artifact/stage` | Read the current private release artifact staging receipt | !denied |
+| POST | `/api/system/upgrade/artifact/stage/inspect` | Check the layout of the current staged Unix release archive | !denied |
 | DELETE | `/api/system/upgrade/artifact/stage` | Discard the matching private staged release artifact | !denied |
 | POST | `/api/system/probe` | Probe backend connectivity | !denied |
 | POST | `/api/system/selfcheck` | Run local system self-checks | !denied |

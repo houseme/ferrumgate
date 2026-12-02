@@ -89,6 +89,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/system/upgrade/artifact/stage", "get"),
         ("/api/system/upgrade/artifact/stage", "post"),
         ("/api/system/upgrade/artifact/stage", "delete"),
+        ("/api/system/upgrade/artifact/stage/inspect", "post"),
         ("/api/audit", "get"),
         ("/api/webservice/panels/{key}/links", "get"),
         ("/api/webservice/listeners/{key}/port/preview", "post"),
@@ -105,6 +106,10 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
     assert_eq!(
         spec["paths"]["/api/system/upgrade/artifact/stage"]["post"]["x-upload-max-bytes"],
         128 * 1024 * 1024
+    );
+    assert_eq!(
+        spec["paths"]["/api/system/upgrade/artifact/stage/inspect"]["post"]["x-upload-max-bytes"],
+        1024
     );
     assert_eq!(
         spec["paths"]["/api/webservice/listeners/{listener}/sites/{site}/upstream-ca"]["put"]["x-upload-max-bytes"],
@@ -288,6 +293,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             "post",
             "storage:write",
         ),
+        (
+            "/api/storage/mounts/{key}/webdav-list",
+            "post",
+            "storage:write",
+        ),
     ] {
         assert_eq!(spec["paths"][path][method]["x-required-scope"], scope);
         assert_eq!(spec["paths"][path][method]["x-token-allowed"], true);
@@ -297,10 +307,12 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         spec["paths"]["/api/status"]["get"]["x-required-scope"],
         "status:read"
     );
-    assert_eq!(
-        spec["paths"]["/api/storage/mounts/{key}/webdav-check"]["post"]["x-upload-max-bytes"],
-        1
-    );
+    for path in [
+        "/api/storage/mounts/{key}/webdav-check",
+        "/api/storage/mounts/{key}/webdav-list",
+    ] {
+        assert_eq!(spec["paths"][path]["post"]["x-upload-max-bytes"], 1);
+    }
     for path in [
         "/api/docker/security/container-start/{id}",
         "/api/docker/security/container-stop/{id}",
@@ -870,9 +882,11 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         let candidate_path = "/api/system/restore/candidate";
         let candidate_recheck_path = "/api/system/restore/candidate/recheck";
         let apply_retention_path = "/api/system/restore/candidate/apply-backup-retention";
+        let apply_schedule_path = "/api/system/restore/candidate/apply-backup-schedule";
         let candidate = &spec["paths"][candidate_path];
         let candidate_recheck = &spec["paths"][candidate_recheck_path]["post"];
         let apply_retention = &spec["paths"][apply_retention_path]["post"];
+        let apply_schedule = &spec["paths"][apply_schedule_path]["post"];
         if cfg!(unix) && modules.contains(&"backup") {
             assert_eq!(download["x-token-allowed"], false);
             assert_eq!(download["x-stream"], true);
@@ -893,6 +907,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(markdown.contains(candidate_path));
             assert!(markdown.contains(candidate_recheck_path));
             assert!(markdown.contains(apply_retention_path));
+            assert!(markdown.contains(apply_schedule_path));
             for method in ["get", "post", "delete"] {
                 assert_eq!(candidate[method]["x-token-allowed"], false);
             }
@@ -903,6 +918,8 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert_eq!(candidate_recheck["x-token-allowed"], false);
             assert_eq!(apply_retention["x-token-allowed"], false);
             assert_eq!(apply_retention["x-upload-max-bytes"], 1024);
+            assert_eq!(apply_schedule["x-token-allowed"], false);
+            assert_eq!(apply_schedule["x-upload-max-bytes"], 1024);
         } else {
             assert!(download.is_null());
             assert!(preflight.is_null());
@@ -911,6 +928,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(candidate.is_null());
             assert!(candidate_recheck.is_null());
             assert!(apply_retention.is_null());
+            assert!(apply_schedule.is_null());
         }
         for path in [
             "/api/notify/channels/{key}/webhook-bearer",
@@ -1254,6 +1272,12 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
             assert_eq!(append["x-token-allowed"], false);
             assert_eq!(append["x-required-scope"], "!denied");
             assert_eq!(append["x-upload-max-bytes"], 1024);
+            for path in [append_path, "/api/protoroute/rules/{key}/listeners/preview"] {
+                let request = &spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]
+                    ["schema"];
+                assert_eq!(request["properties"]["live"]["type"], "boolean");
+                assert_eq!(request["required"], serde_json::json!(["port"]));
+            }
             let path = "/api/protoroute/rules/{key}/enable";
             let header = "x-ferrumgate-protoroute-preview";
             assert_eq!(
