@@ -354,6 +354,12 @@ pub struct Manager {
     conn_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
+/// A configuration edit can apply only the requested section of a live rule.
+pub enum RuleUpdate {
+    Routes,
+    Fallback,
+}
+
 impl Manager {
     /// Creates a stopped manager holding the normalized configuration.
     pub fn new(config: FileConfig, deps: Deps) -> Self {
@@ -420,12 +426,13 @@ impl Manager {
         Ok(())
     }
 
-    /// Publishes a route-only update after the caller durably saves it.
-    /// Other changes on disk remain staged for restart.
-    pub async fn save_routes<T, E>(
+    /// Publishes the requested rule section after the caller durably saves it.
+    /// A rule with other staged changes still requires restart.
+    pub async fn save_rule_update<T, E>(
         &self,
         candidate: FileConfig,
         key: &str,
+        section: RuleUpdate,
         save: impl Future<Output = Result<T, E>>,
     ) -> Result<(T, bool), E> {
         let mut state = self.state.lock().await;
@@ -434,7 +441,17 @@ impl Manager {
             let index = state.config.rules.iter().position(|rule| rule.key == key)?;
             let rule = candidate.rules.iter().find(|rule| rule.key == key)?;
             let mut next_rule = state.config.rules[index].clone();
-            next_rule.routes.clone_from(&rule.routes);
+            match section {
+                RuleUpdate::Routes => next_rule.routes.clone_from(&rule.routes),
+                RuleUpdate::Fallback => {
+                    next_rule
+                        .target_addresses
+                        .clone_from(&rule.target_addresses);
+                    next_rule.target_ports.clone_from(&rule.target_ports);
+                    next_rule.proxy_protocol = rule.proxy_protocol;
+                    next_rule.sniff_timeout = rule.sniff_timeout;
+                }
+            }
             if &next_rule != rule || state.config.settings != candidate.settings {
                 return None;
             }

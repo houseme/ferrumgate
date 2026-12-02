@@ -19,8 +19,9 @@ use fg_auth::AccountManager;
 use fg_config::{ConfigStore, confirm::GuardedConfig};
 use fg_protoroute::{
     KnockProvider, Module,
-    model::{FileConfig, Net, Route, Rule},
+    model::{FileConfig, Net, Route, Rule, RuleFallback},
     routes::{CONFIG_NAME, EnableBody, rule_views},
+    runtime::{Manager, RuleUpdate},
     validate::normalize_managed_with_knock,
 };
 use hmac::Mac;
@@ -65,10 +66,14 @@ pub(super) fn mount(
     let apply = module.manager();
     let enable_knock = apply.deps().knock.clone();
     let store = module.config_store().clone();
-    let read_store = store.clone();
-    let write_store = store.clone();
+    let routes_read = store.clone();
+    let routes_write = store.clone();
+    let fallback_read = store.clone();
+    let fallback_write = store.clone();
     let writers = Arc::new(Semaphore::new(1));
     let route_writers = writers.clone();
+    let fallback_writers = writers.clone();
+    let apply_fallback = apply.clone();
     let previews = writers.clone();
     let preview_store = store.clone();
     let preview_knock = enable_knock.clone();
@@ -89,77 +94,8 @@ pub(super) fn mount(
             Method::PUT,
             "/api/protoroute/rules/{key}/routes",
             "Replace routes with an If-Match configuration revision",
-            move |Path(key): Path<String>,
-                  headers: HeaderMap,
-                  ApiJson(routes): ApiJson<Vec<Route>>| async move {
-                let mut revisions = headers.get_all(header::IF_MATCH).iter();
-                let expected = revisions.next().cloned().ok_or_else(|| {
-                    ApiError::new(StatusCode::PRECONDITION_REQUIRED, "If-Match is required")
-                })?;
-                if revisions.next().is_some() {
-                    return Err(ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "expected one configuration revision",
-                    ));
-                }
-                let permit = route_writers.try_acquire_owned().map_err(|_| {
-                    ApiError::new(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "protocol routing configuration writer is busy",
-                    )
-                })?;
-                // Finish publication even if the HTTP client disconnects after the save.
-                join_writer(tokio::spawn(async move {
-                    let _permit = permit;
-                    let (raw, document, candidate) = join_writer(tokio::task::spawn_blocking({
-                        let store = write_store.clone();
-                        let key = key.clone();
-                        let knock = apply.deps().knock.clone();
-                        move || {
-                            let (raw, mut document, index) = load_routes(&store, &key)?;
-                            if expected != revision(&raw) {
-                                return Err(ApiError::new(
-                                    StatusCode::PRECONDITION_FAILED,
-                                    "routing configuration changed",
-                                ));
-                            }
-                            document["rules"][index]["routes"] = json!(routes);
-                            let candidate = normalize_managed_with_knock(
-                                serde_json::from_value(document.clone()).map_err(|_| invalid())?,
-                                knock.as_deref(),
-                            )
-                            .map_err(|_| invalid())?;
-                            Ok((raw, document, candidate))
-                        }
-                    }))
-                    .await?;
-                    let (saved, applied) = apply
-                        .save_routes(candidate, &key, async move {
-                            join_writer(tokio::task::spawn_blocking(move || {
-                                let saved = write_store
-                                    .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
-                                    .map_err(|_| internal("could not save routing configuration"))?
-                                    .ok_or_else(|| {
-                                        ApiError::new(
-                                            StatusCode::PRECONDITION_FAILED,
-                                            "routing configuration changed",
-                                        )
-                                    })?;
-                                Ok(saved.changed)
-                            }))
-                            .await
-                        })
-                        .await?;
-                    let mut headers = HeaderMap::new();
-                    if saved || applied {
-                        headers.insert(
-                            "x-ferrumgate-activation",
-                            HeaderValue::from_static(if applied { "live" } else { "restart" }),
-                        );
-                    }
-                    Ok((headers, Json(json!({"ok": true}))))
-                }))
-                .await
+            move |Path(key): Path<String>, headers: HeaderMap, ApiJson(routes): ApiJson<Vec<Route>>| {
+                update_rule(routes_write, apply, route_writers, key, headers, RuleEdit::Routes(routes))
             },
         )
         .route(
@@ -168,16 +104,44 @@ pub(super) fn mount(
             "Read saved routes and their configuration revision",
             move |Path(key): Path<String>| async move {
                 join_writer(tokio::task::spawn_blocking(move || {
-                    let (raw, mut document, index) = load_routes(&read_store, &key)?;
+                    let (raw, index, _) = load_rule(&routes_read, &key)?;
+                    let mut document: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
                     let routes = document["rules"][index]["routes"].take();
                     let mut headers = HeaderMap::new();
                     headers.insert(REVISION_HEADER, revision(&raw));
-                    Ok((
-                        headers,
-                        Json(if routes.is_null() { json!([]) } else { routes }),
-                    ))
+                    Ok((headers, Json(if routes.is_null() { json!([]) } else { routes })))
                 }))
                 .await
+            },
+        )
+        .modeled_route(
+            Method::GET,
+            "/api/protoroute/rules/{key}/fallback",
+            "Read saved fallback behavior and its configuration revision",
+            RouteModels::default()
+                .response_header(REVISION_HEADER, "Exact revision required to replace the saved fallback"),
+            move |Path(key): Path<String>| async move {
+                join_writer(tokio::task::spawn_blocking(move || {
+                    let (raw, _, rule) = load_rule(&fallback_read, &key)?;
+                    let mut headers = HeaderMap::new();
+                    headers.insert(REVISION_HEADER, revision(&raw));
+                    Ok((headers, Json(RuleFallback::from(rule))))
+                }))
+                .await
+            },
+        )
+        .modeled_route(
+            Method::PUT,
+            "/api/protoroute/rules/{key}/fallback",
+            "Replace fallback behavior with an If-Match configuration revision",
+            RouteModels::default()
+                .response_header(ACTIVATION, "Live update or restart required")
+                .error_response(StatusCode::CONFLICT, "Protocol routing has a pending confirmation")
+                .error_response(StatusCode::PRECONDITION_FAILED, "The saved configuration changed")
+                .error_response(StatusCode::PRECONDITION_REQUIRED, "If-Match is required")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "The configuration writer is busy"),
+            move |Path(key): Path<String>, headers: HeaderMap, ApiJson(fallback): ApiJson<RuleFallback>| {
+                update_rule(fallback_write, apply_fallback, fallback_writers, key, headers, RuleEdit::Fallback(fallback))
             },
         )
         .modeled_route(
@@ -246,22 +210,132 @@ fn revision(raw: &[u8]) -> HeaderValue {
     HeaderValue::from_str(&format!("\"{}\"", hex::encode(Sha256::digest(raw)))).expect("hex ETag")
 }
 
-fn load_routes(store: &ConfigStore, key: &str) -> Result<(Vec<u8>, Value, usize), ApiError> {
+fn load_rule(store: &ConfigStore, key: &str) -> Result<(Vec<u8>, usize, Rule), ApiError> {
     let raw = load_routing_bytes(store)?;
     let config: FileConfig = serde_json::from_slice(&raw).map_err(|_| invalid())?;
     let mut matches = config
         .rules
-        .iter()
+        .into_iter()
         .enumerate()
         .filter(|(_, rule)| rule.key.trim() == key);
-    let (index, _) = matches
+    let (index, rule) = matches
         .next()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "routing rule does not exist"))?;
     if matches.next().is_some() {
         return Err(invalid());
     }
-    let document = serde_json::from_slice(&raw).map_err(|_| invalid())?;
-    Ok((raw, document, index))
+    Ok((raw, index, rule))
+}
+
+enum RuleEdit {
+    Routes(Vec<Route>),
+    Fallback(RuleFallback),
+}
+
+async fn update_rule(
+    store: Arc<ConfigStore>,
+    manager: Arc<Manager>,
+    writers: Arc<Semaphore>,
+    key: String,
+    headers: HeaderMap,
+    edit: RuleEdit,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    let mut revisions = headers.get_all(header::IF_MATCH).iter();
+    let expected = revisions
+        .next()
+        .cloned()
+        .ok_or_else(|| ApiError::new(StatusCode::PRECONDITION_REQUIRED, "If-Match is required"))?;
+    if revisions.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "expected one configuration revision",
+        ));
+    }
+    let permit = writers.try_acquire_owned().map_err(|_| busy())?;
+    // Finish publication even if the HTTP client disconnects after the save.
+    join_writer(tokio::spawn(async move {
+        let _permit = permit;
+        let (raw, document, candidate, section) = join_writer(tokio::task::spawn_blocking({
+            let store = store.clone();
+            let key = key.clone();
+            let knock = manager.deps().knock.clone();
+            move || {
+                let (raw, index, _) = load_rule(&store, &key)?;
+                if expected != revision(&raw) {
+                    return Err(ApiError::new(
+                        StatusCode::PRECONDITION_FAILED,
+                        "routing configuration changed",
+                    ));
+                }
+                let mut document: Value = serde_json::from_slice(&raw).map_err(|_| invalid())?;
+                let item = &mut document["rules"][index];
+                let section = match edit {
+                    RuleEdit::Routes(routes) => {
+                        item["routes"] = json!(routes);
+                        RuleUpdate::Routes
+                    }
+                    RuleEdit::Fallback(fallback) => {
+                        item["targetAddresses"] = json!(fallback.target_addresses);
+                        item["targetPorts"] = json!(fallback.target_ports);
+                        item["proxyProtocol"] = json!(fallback.proxy_protocol);
+                        item["sniffTimeout"] = json!(fallback.sniff_timeout);
+                        RuleUpdate::Fallback
+                    }
+                };
+                let candidate = normalize_managed_with_knock(
+                    serde_json::from_value(document.clone()).map_err(|_| invalid())?,
+                    knock.as_deref(),
+                )
+                .map_err(|_| invalid())?;
+                Ok((raw, document, candidate, section))
+            }
+        }))
+        .await?;
+        let is_fallback = matches!(section, RuleUpdate::Fallback);
+        let (saved, applied) = manager
+            .save_rule_update(candidate, &key, section, async move {
+                join_writer(tokio::task::spawn_blocking(move || {
+                    // Preserve the exact candidate used by guarded activation and rollback.
+                    let _confirmation = if is_fallback {
+                        let transaction = fg_config::confirm::lock_for_restore(store.dir())
+                            .map_err(|_| busy())?;
+                        if fg_config::confirm::read_status(store.dir())
+                            .map_err(|_| internal("could not read routing confirmation status"))?
+                            .is_some_and(|status| status.modules().any(|name| name == CONFIG_NAME))
+                        {
+                            return Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "protocol routing has a pending confirmation",
+                            ));
+                        }
+                        Some(transaction)
+                    } else {
+                        None
+                    };
+                    let saved = store
+                        .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
+                        .map_err(|_| internal("could not save routing configuration"))?
+                        .ok_or_else(|| {
+                            ApiError::new(
+                                StatusCode::PRECONDITION_FAILED,
+                                "routing configuration changed",
+                            )
+                        })?;
+                    Ok(saved.changed)
+                }))
+                .await
+            })
+            .await?;
+        let mut headers = HeaderMap::new();
+        if saved || applied {
+            headers.insert(
+                ACTIVATION,
+                HeaderValue::from_static(if applied { "live" } else { "restart" }),
+            );
+        }
+        Ok((headers, Json(json!({"ok": true}))))
+    }))
+    .await
 }
 
 fn load_routing_bytes(store: &ConfigStore) -> Result<Vec<u8>, ApiError> {

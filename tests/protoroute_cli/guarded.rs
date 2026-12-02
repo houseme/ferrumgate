@@ -129,6 +129,22 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     assert_eq!(headers["x-ferrumgate-activation"], "restart");
     assert!(TcpStream::connect(first).await.is_err());
 
+    let staged = store.load_raw("protoroute")?;
+    let (status, headers, mut fallback) =
+        exchange(admin, request(Method::GET, RULE_FALLBACK, &Value::Null)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    fallback["sniffTimeout"] = json!(0.2);
+    let mut update_fallback = request(Method::PUT, RULE_FALLBACK, &fallback)?;
+    update_fallback.headers_mut().insert(
+        header::IF_MATCH,
+        headers["x-ferrumgate-config-revision"].clone(),
+    );
+    assert_eq!(
+        exchange(admin, update_fallback).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("protoroute")?, staged);
+
     let occupied = TcpListener::bind(second).await?;
     assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
     assert!(management_ready(&mut logs).await?);

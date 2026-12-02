@@ -309,3 +309,24 @@ pub struct Rule {
     pub access: AccessConfig,
     pub remark: String,
 }
+
+/// Runtime fallback behavior editable independently of listener topology.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RuleFallback {
+    pub target_addresses: Vec<String>,
+    pub target_ports: String,
+    pub proxy_protocol: ProxyProtocol,
+    pub sniff_timeout: f32,
+}
+
+impl From<Rule> for RuleFallback {
+    fn from(rule: Rule) -> Self {
+        Self {
+            target_addresses: rule.target_addresses,
+            target_ports: rule.target_ports,
+            proxy_protocol: rule.proxy_protocol,
+            sniff_timeout: rule.sniff_timeout,
+        }
+    }
+}

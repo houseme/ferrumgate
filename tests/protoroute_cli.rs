@@ -26,6 +26,7 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/protoroute/rules";
 const RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdef/enable";
 const RULE_ROUTES: &str = "/api/protoroute/rules/012345abcdef/routes";
+const RULE_FALLBACK: &str = "/api/protoroute/rules/012345abcdef/fallback";
 
 #[path = "protoroute_cli/guarded.rs"]
 mod guarded;
@@ -185,17 +186,7 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
 
     let (mut fgate, admin, _output) = start_fgate(directory.path()).await?;
     assert_eq!(read_rules(admin, None).await?.0, StatusCode::UNAUTHORIZED);
-    timeout(DEADLINE, async {
-        loop {
-            let (status, value) = read_rules(admin, Some(&token)).await?;
-            assert_eq!(status, StatusCode::OK);
-            if value[0]["listening"] == true {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await??;
+    wait_until_listening(admin, &token).await?;
 
     let mut client = TcpStream::connect(relay).await?;
     let request = b"GET /fixture HTTP/1.1\r\nHost: app.test\r\n\r\n";
@@ -348,4 +339,208 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
     assert_eq!(active[0]["listening"], false);
     assert!(TcpStream::connect(relay).await.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn directory_fallback_edit_reuses_the_listener_and_keeps_existing_relays() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-protoroute$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-protoroute"
+        }),
+    )?;
+    let original = TcpListener::bind("127.0.0.1:0").await?;
+    let replacement = TcpListener::bind("127.0.0.1:0").await?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let relay = reserved.local_addr()?;
+    let configured = json!({"rules": [{
+        "key": "012345abcdef", "name": "fallback fixture", "enable": true, "protocols": ["tcp4"],
+        "listenAddress": "127.0.0.1", "listenPorts": relay.port().to_string(),
+        "targetAddresses": ["127.0.0.1"], "targetPorts": original.local_addr()?.port().to_string(),
+        "sniffTimeout": 5.0
+    }]});
+    store.save("protoroute", &configured)?;
+    let tokens = TokenManager::open(store.clone(), ["protoroute".into()], Instant::now())?;
+    let add_token = |scope: &str| {
+        tokens.create(
+            TokenInput {
+                name: scope.into(),
+                scopes: vec![format!("protoroute:{scope}")],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            OffsetDateTime::now_utc(),
+        )
+    };
+    let (_, reader) = add_token("read")?;
+    let (_, writer) = add_token("write")?;
+    drop(tokens);
+    drop(reserved);
+    let (_fgate, admin, _output) = start_fgate(directory.path()).await?;
+    wait_until_listening(admin, &reader).await?;
+
+    let mut old_client = TcpStream::connect(relay).await?;
+    old_client
+        .write_all(b"GET /fixture HTTP/1.1\r\nHost: app.test\r\n\r\n")
+        .await?;
+    let (mut old_upstream, _) = timeout(DEADLINE, original.accept()).await??;
+    let (status, headers, mut fallback) =
+        api_request_with_revision(admin, Method::GET, RULE_FALLBACK, Some(&reader), "", None)
+            .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        fallback["targetPorts"],
+        configured["rules"][0]["targetPorts"]
+    );
+    assert_eq!(fallback["proxyProtocol"], "none");
+    assert_eq!(fallback["sniffTimeout"], 5.0);
+    let revision = headers
+        .get("x-ferrumgate-config-revision")
+        .context("fallback configuration revision")?;
+    fallback["targetPorts"] = json!(replacement.local_addr()?.port().to_string());
+    fallback["proxyProtocol"] = json!("v1");
+    fallback["sniffTimeout"] = json!(0.1);
+    let replacement_body = fallback.to_string();
+    let mut invalid = fallback.clone();
+    invalid["listenPorts"] = json!("1");
+    let mut invalid_target = fallback.clone();
+    invalid_target["targetPorts"] = json!("0");
+    let invalid = invalid.to_string();
+    let invalid_target = invalid_target.to_string();
+    let original_bytes = store.load_raw("protoroute")?;
+    for (token, tag, body, expected) in [
+        (
+            None,
+            Some(revision),
+            replacement_body.as_str(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            Some(reader.as_str()),
+            Some(revision),
+            replacement_body.as_str(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(writer.as_str()),
+            None,
+            replacement_body.as_str(),
+            StatusCode::PRECONDITION_REQUIRED,
+        ),
+        (
+            Some(writer.as_str()),
+            Some(revision),
+            invalid.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Some(revision),
+            invalid_target.as_str(),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, _, _) =
+            api_request_with_revision(admin, Method::PUT, RULE_FALLBACK, token, body, tag).await?;
+        assert_eq!(status, expected);
+    }
+    assert_eq!(store.load_raw("protoroute")?, original_bytes);
+    assert!(store.versions("protoroute")?.is_empty());
+
+    let (status, headers, _) = api_request_with_revision(
+        admin,
+        Method::PUT,
+        RULE_FALLBACK,
+        Some(&writer),
+        &replacement_body,
+        Some(revision),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "live");
+    let (status, _, _) = api_request_with_revision(
+        admin,
+        Method::PUT,
+        RULE_FALLBACK,
+        Some(&writer),
+        &replacement_body,
+        Some(revision),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    let mut expected = configured.clone();
+    for (key, value) in fallback.as_object().context("fallback fields")? {
+        expected["rules"][0][key] = value.clone();
+    }
+    let saved = store
+        .load_raw("protoroute")?
+        .context("saved routing rule")?;
+    assert_eq!(serde_json::from_slice::<Value>(&saved)?, expected);
+    assert_eq!(store.versions("protoroute")?.len(), 1);
+
+    let _new_client = TcpStream::connect(relay).await?;
+    let (new_upstream, _) = timeout(Duration::from_secs(3), replacement.accept()).await??;
+    let mut header = String::new();
+    timeout(
+        DEADLINE,
+        BufReader::new(new_upstream).read_line(&mut header),
+    )
+    .await??;
+    assert!(header.starts_with("PROXY TCP4 "), "{header:?}");
+    old_upstream.write_all(b"original session").await?;
+    let mut payload = [0; 16];
+    timeout(DEADLINE, old_client.read_exact(&mut payload)).await??;
+    assert_eq!(&payload, b"original session");
+
+    // An unrelated staged listener edit must remain staged with the fallback.
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let staged_port = reserved.local_addr()?.port().to_string();
+    expected["rules"][0]["listenPorts"] = json!(staged_port);
+    store.save("protoroute", &expected)?;
+    let (status, headers, mut staged_fallback) =
+        api_request_with_revision(admin, Method::GET, RULE_FALLBACK, Some(&reader), "", None)
+            .await?;
+    assert_eq!(status, StatusCode::OK);
+    let revision = headers
+        .get("x-ferrumgate-config-revision")
+        .context("staged configuration revision")?;
+    staged_fallback["targetPorts"] = configured["rules"][0]["targetPorts"].clone();
+    let (status, headers, _) = api_request_with_revision(
+        admin,
+        Method::PUT,
+        RULE_FALLBACK,
+        Some(&writer),
+        &staged_fallback.to_string(),
+        Some(revision),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    let (status, active) = read_rules(admin, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        active[0]["listenPorts"],
+        configured["rules"][0]["listenPorts"]
+    );
+    assert_eq!(active[0]["targetPorts"], fallback["targetPorts"]);
+    Ok(())
+}
+
+async fn wait_until_listening(admin: SocketAddr, read_token: &str) -> Result<()> {
+    timeout(DEADLINE, async {
+        loop {
+            let (status, value) = read_rules(admin, Some(read_token)).await?;
+            assert_eq!(status, StatusCode::OK);
+            if value[0]["listening"] == true {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?
 }
