@@ -136,6 +136,28 @@ async fn await_mapping(admin: SocketAddr, bearer: &str, mapping: Option<&str>) -
     .await?
 }
 
+async fn await_gateway_mapping(admin: SocketAddr, bearer: &str, state: &str) -> Result<Value> {
+    timeout(DEADLINE, async {
+        loop {
+            let (status, rules) = call(
+                admin,
+                Method::GET,
+                RULES,
+                Some((header::AUTHORIZATION, bearer)),
+                Bytes::new(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK, "{rules:?}");
+            let mapping = &rules[0]["status"]["gatewayMapping"];
+            if mapping["state"] == state {
+                return Ok(mapping.clone());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
 async fn scrape(admin: SocketAddr, bearer: &str) -> Result<String> {
     let (code, body) = call(
         admin,
@@ -178,6 +200,26 @@ async fn assert_stun_selfcheck(admin: SocketAddr, cookie: &str, count: &str) -> 
 #[tokio::test]
 async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let gateway = UdpSocket::bind("127.0.0.1:0").await?;
+    let gateway_addr = gateway.local_addr()?;
+    let gateway_task = tokio::spawn(async move {
+        let mut wire = [0; 16];
+        while let Ok((len, peer)) = gateway.recv_from(&mut wire).await {
+            let mut reply = vec![0, wire[1] | 0x80, 0, 0, 0, 0, 0, 1];
+            match &wire[..len] {
+                [0, 0] => reply.extend_from_slice(&[198, 51, 100, 42]),
+                [0, 1, 0, 0, internal_high, internal_low, ..] if len == 12 => {
+                    reply.extend_from_slice(&[*internal_high, *internal_low]);
+                    let deleting = wire[8..12] == [0; 4];
+                    reply.extend_from_slice(&if deleting { 0u16 } else { 4002 }.to_be_bytes());
+                    reply.extend_from_slice(&if deleting { 0u32 } else { 60 }.to_be_bytes());
+                }
+                _ => continue,
+            }
+            gateway.send_to(&reply, peer).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
     let target = UdpSocket::bind("127.0.0.1:0").await?;
     let target_port = target.local_addr()?.port();
     let target_task = tokio::spawn(async move {
@@ -199,6 +241,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
                 "protocol": "udp", "bind": {"mode": "ip", "ip": "127.0.0.1"},
                 "useGlobalServers": true, "heartbeatInterval": 500,
                 "disableCheck": true, "disableForward": false,
+                "natpmp": true, "natpmpGateway": gateway_addr.to_string(),
                 "targetAddresses": ["127.0.0.1"], "targetPort": target_port, "maxConnections": 1,
                 "udpSessionTimeout": 1, "access": {"enable": true, "whitelist": ["127.0.0.1"]},
             }],
@@ -242,6 +285,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
         StatusCode::UNAUTHORIZED
     );
     await_mapping(admin, &bearer, None).await?;
+    assert!(await_gateway_mapping(admin, &bearer, "stopped").await?["externalPort"].is_null());
     assert_eq!(
         call(
             admin,
@@ -287,6 +331,10 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     )
     .await?;
     await_mapping(admin, &bearer, Some(mapping)).await?;
+    let lease = await_gateway_mapping(admin, &bearer, "active").await?;
+    assert_eq!(lease["backend"], "natpmp");
+    assert_eq!(lease["externalPort"], 4002);
+    assert!(lease["expiresAt"].is_string());
     let first = UdpSocket::bind("127.0.0.1:0").await?;
     let second = UdpSocket::bind("127.0.0.1:0").await?;
     let payload = vec![0x42; 4096];
@@ -333,6 +381,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
 
     update_policy(admin, &cookie, true).await?;
     await_mapping(admin, &bearer, None).await?;
+    assert!(await_gateway_mapping(admin, &bearer, "stopped").await?["expiresAt"].is_null());
     UdpSocket::bind(source).await?;
     target_task.abort();
     assert!(
@@ -360,6 +409,7 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
             .await??
             .success()
     );
+    gateway_task.abort();
     Ok(())
 }
 

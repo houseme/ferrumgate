@@ -43,7 +43,7 @@
 //! first path segment to the `stun` domain (GET → `stun:read`, every
 //! mutation → `stun:write`).
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{
     Json,
@@ -60,7 +60,7 @@ use tokio::sync::RwLock as AsyncRwLock;
 
 use crate::{
     model::{FileConfig, Rule, Settings, limits},
-    runtime::Runtime,
+    runtime::{EntryStatus, GatewayMapping, Runtime},
     validate::{normalize, validate},
 };
 
@@ -97,6 +97,60 @@ pub struct StatusView {
     pub nat_consistent: Option<bool>,
     pub firewall: String,
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_mapping: Option<GatewayMappingView>,
+}
+
+/// Observed gateway lease, separate from the STUN-discovered public endpoint.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayMappingView {
+    backend: &'static str,
+    state: &'static str,
+    external_port: Option<u16>,
+    expires_at: Option<String>,
+}
+
+fn gateway_mapping_view(
+    rule: &Rule,
+    entry: Option<&EntryStatus>,
+    now: Instant,
+) -> Option<GatewayMappingView> {
+    if !rule.upnp && !rule.natpmp {
+        return None;
+    }
+    let mut view = GatewayMappingView {
+        backend: if rule.upnp { "upnp" } else { "natpmp" },
+        state: if rule.enable { "stopped" } else { "disabled" },
+        external_port: None,
+        expires_at: None,
+    };
+    if let Some(entry) = entry.filter(|_| rule.enable) {
+        view.state = match entry.gateway_mapping {
+            GatewayMapping::Stopped => "stopped",
+            GatewayMapping::Retrying if entry.public_addr.is_some() => "retrying",
+            GatewayMapping::Confirmed {
+                endpoint,
+                external_port,
+                expiry,
+                renewal_failed,
+            } if entry.public_addr == Some(endpoint) => {
+                view.expires_at = expiry.and_then(|(_, wall)| rfc3339(wall));
+                if expiry.is_some_and(|(deadline, _)| deadline <= now) {
+                    "expired"
+                } else {
+                    view.external_port = Some(external_port);
+                    if renewal_failed {
+                        "renewalRetry"
+                    } else {
+                        "active"
+                    }
+                }
+            }
+            _ => "waiting",
+        };
+    }
+    Some(view)
 }
 
 fn rule_view(rule: Rule, runtime: &Runtime) -> RuleView {
@@ -109,11 +163,8 @@ pub(crate) fn snapshot_rule_view(
     snapshot: &crate::RuntimeSnapshot,
     firewall: impl FnOnce() -> String,
 ) -> RuleView {
-    let entry = snapshot
-        .entries
-        .iter()
-        .find(|entry| entry.key == rule.key)
-        .cloned();
+    let entry = snapshot.entries.iter().find(|entry| entry.key == rule.key);
+    let gateway_mapping = gateway_mapping_view(&rule, entry, Instant::now());
     let status = match entry {
         Some(entry) => StatusView {
             state: entry.state.to_owned(),
@@ -121,8 +172,9 @@ pub(crate) fn snapshot_rule_view(
             public_addr: entry.public_addr.map(|addr| addr.to_string()),
             since: entry.since.and_then(rfc3339),
             nat_consistent: entry.nat_consistent,
-            firewall: entry.firewall,
-            last_error: entry.last_error,
+            firewall: entry.firewall.clone(),
+            last_error: entry.last_error.clone(),
+            gateway_mapping,
         },
         None => StatusView {
             state: if rule.enable { "stopped" } else { "disabled" }.to_owned(),
@@ -132,6 +184,7 @@ pub(crate) fn snapshot_rule_view(
             nat_consistent: None,
             firewall: firewall(),
             last_error: None,
+            gateway_mapping,
         },
     };
     RuleView { rule, status }

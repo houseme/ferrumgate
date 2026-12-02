@@ -366,6 +366,8 @@ struct FakeNatPmp {
 struct NatPmpState {
     requests: Vec<Vec<u8>>,
     mappings: HashMap<u16, u16>,
+    lease_limit: Option<u32>,
+    reject_mapping: bool,
 }
 
 impl FakeNatPmp {
@@ -401,8 +403,24 @@ impl FakeNatPmp {
                     1 | 2 => {
                         let internal = u16::from_be_bytes([request[4], request[5]]);
                         let requested = u16::from_be_bytes([request[6], request[7]]);
-                        let lifetime =
+                        let mut lifetime =
                             u32::from_be_bytes([request[8], request[9], request[10], request[11]]);
+                        if lifetime > 0 {
+                            let (reject, limit) = {
+                                let state = state_for_task.lock().expect("state");
+                                (state.reject_mapping, state.lease_limit)
+                            };
+                            if reject {
+                                let mut refused = vec![0, opcode | 0x80];
+                                refused.extend_from_slice(
+                                    &natpmp::RESULT_NOT_AUTHORIZED.to_be_bytes(),
+                                );
+                                refused.extend_from_slice(&1234u32.to_be_bytes());
+                                let _ = socket.send_to(&refused, from).await;
+                                continue;
+                            }
+                            lifetime = lifetime.min(limit.unwrap_or(lifetime));
+                        }
                         let external = if lifetime == 0 {
                             state_for_task
                                 .lock()
@@ -928,6 +946,7 @@ async fn upnp_permanent_lease_gateway_maps_after_725_fallback() {
 #[tokio::test]
 async fn configured_natpmp_releases_the_lease_before_resuming_outbound() -> anyhow::Result<()> {
     let gateway = FakeNatPmp::spawn([127, 0, 0, 1], 40_000).await;
+    gateway.state.lock().expect("gateway state").lease_limit = Some(4);
     let stun = FakeStun::udp().await;
     let directory = tempfile::tempdir()?;
     let store = fg_config::ConfigStore::open(directory.path())?;
@@ -956,21 +975,56 @@ async fn configured_natpmp_releases_the_lease_before_resuming_outbound() -> anyh
         fg_stun::Module::configured(store, fg_core::events::EventBus::default(), policy_rx)?
             .expect("explicit configuration");
     let runtime = module.runtime();
+    let routes = module.routes_state();
     let task = tokio::spawn(fg_core::module::Module::run(module, drain_rx));
     assert!(runtime.mapped_endpoint("ch1").is_none());
     assert!(gateway.requests().is_empty());
 
     let restrict = |restricted| policy_tx.send_replace(policy_for(restricted));
+    let lease_status = |expected| {
+        let routes = Arc::clone(&routes);
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let rules = fg_stun::routes::managed_rules(Arc::clone(&routes)).await;
+                    let rule = serde_json::to_value(&rules.0[0])?;
+                    let lease = &rule["status"]["gatewayMapping"];
+                    if lease["state"] == expected {
+                        return Ok::<_, anyhow::Error>(lease.clone());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?
+        }
+    };
+    assert!(lease_status("stopped").await?["externalPort"].is_null());
     restrict(false);
-    assert!(wait_until(|| !gateway.mappings().is_empty()).await);
+    let active = lease_status("active").await?;
     assert!(runtime.mapped_endpoint("ch1").is_some());
+    assert_eq!(active["backend"], "natpmp");
+    assert!(active["expiresAt"].is_string());
+    assert_eq!(
+        active["externalPort"].as_u64(),
+        gateway.mappings().first().map(|(_, port)| u64::from(*port))
+    );
+    gateway.state.lock().expect("gateway state").reject_mapping = true;
+    assert_eq!(
+        lease_status("renewalRetry").await?["expiresAt"],
+        active["expiresAt"]
+    );
+    let expired = lease_status("expired").await?;
+    assert_eq!(expired["expiresAt"], active["expiresAt"]);
+    assert!(expired["externalPort"].is_null());
     restrict(true);
     assert!(
         wait_until(|| gateway.mappings().is_empty() && runtime.mapped_endpoint("ch1").is_none())
             .await
     );
+    assert!(lease_status("stopped").await?["expiresAt"].is_null());
+    gateway.state.lock().expect("gateway state").reject_mapping = false;
     restrict(false);
-    assert!(wait_until(|| !gateway.mappings().is_empty()).await);
+    assert!(lease_status("active").await?["externalPort"].is_number());
     drain_tx.send(true)?;
     tokio::time::timeout(Duration::from_secs(10), task).await???;
     assert!(gateway.mappings().is_empty());

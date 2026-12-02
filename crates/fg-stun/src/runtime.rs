@@ -113,6 +113,22 @@ pub struct EntryStatus {
     pub nat_consistent: Option<bool>,
     /// Firewall-opening status text (WP-37), empty when not registered.
     pub firewall: String,
+    pub(crate) gateway_mapping: GatewayMapping,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GatewayMapping {
+    Waiting,
+    Retrying,
+    Confirmed {
+        endpoint: SocketAddr,
+        external_port: u16,
+        /// A permanent mapping has no deadline. Use monotonic time when
+        /// deciding if a lease is still valid, and wall time for display.
+        expiry: Option<(Instant, SystemTime)>,
+        renewal_failed: bool,
+    },
+    Stopped,
 }
 
 /// The published snapshot: all active rule channels.
@@ -131,6 +147,7 @@ struct EntryView {
     since: Option<SystemTime>,
     last_error: Option<String>,
     nat_consistent: Option<bool>,
+    gateway_mapping: GatewayMapping,
 }
 
 impl EntryView {
@@ -142,6 +159,7 @@ impl EntryView {
             since: None,
             last_error: None,
             nat_consistent: None,
+            gateway_mapping: GatewayMapping::Waiting,
         }
     }
 }
@@ -734,6 +752,7 @@ impl Runtime {
                     last_error: view.last_error.clone(),
                     nat_consistent: view.nat_consistent,
                     firewall: self.firewall_status(&handle.key),
+                    gateway_mapping: view.gateway_mapping,
                 }
             })
             .collect();
@@ -808,6 +827,7 @@ fn spawn_port_mapping(
     rule: &Rule,
     local: SocketAddr,
     token: &CancellationToken,
+    handle: &Arc<EntryHandle>,
 ) {
     if !rule.upnp && !rule.natpmp {
         return;
@@ -817,6 +837,7 @@ fn spawn_port_mapping(
         rule.clone(),
         local,
         token.child_token(),
+        Arc::clone(handle),
     ));
 }
 
@@ -851,16 +872,6 @@ pub(crate) fn parse_natpmp_gateway(raw: &str) -> Option<SocketAddr> {
     Some(SocketAddr::new(ip, port))
 }
 
-/// The rule's STUN endpoint from the published snapshot.
-fn current_public(runtime: &Runtime, key: &str) -> Option<SocketAddr> {
-    runtime
-        .snapshot()
-        .entries
-        .iter()
-        .find(|entry| entry.key == key)
-        .and_then(|entry| entry.public_addr)
-}
-
 /// Keeps the gateway port mapping aligned with the channel's public
 /// endpoint: (re)maps on endpoint changes, refreshes at half lease and
 /// deletes the mapping on exit (WP-42 §3.3 "停止规则时 DeletePortMapping").
@@ -869,19 +880,29 @@ async fn port_mapping_loop(
     rule: Rule,
     local: SocketAddr,
     token: CancellationToken,
+    handle: Arc<EntryHandle>,
 ) {
     let target = mapping_target(&rule, local);
     let use_upnp = rule.upnp;
     let mut applied: Option<MappingResult> = None;
     let mut built_for: Option<SocketAddr> = None;
     let mut next_attempt = Instant::now();
+    let publish_mapping = |state| {
+        // Update this incarnation only. A superseding rule must not inherit
+        // an older loop's lease state or teardown result.
+        handle.view.lock().expect("view lock").gateway_mapping = state;
+        runtime.publish();
+    };
+    let mut mapping = GatewayMapping::Waiting;
     loop {
         if token.is_cancelled() {
             break;
         }
         let now = Instant::now();
-        let public = current_public(&runtime, &rule.key);
+        let public = handle.view.lock().expect("view lock").public_addr;
         if built_for != public {
+            mapping = GatewayMapping::Waiting;
+            publish_mapping(mapping);
             if let Some(old) = applied.take() {
                 let cleanup = cleanup_token();
                 upnp::teardown_mapping(&target, &old, upnp::control_timeout(), &cleanup).await;
@@ -889,7 +910,7 @@ async fn port_mapping_loop(
             built_for = public;
             next_attempt = Instant::now();
         }
-        if public.is_some()
+        if let Some(public) = public
             && now >= next_attempt
             && !applied.as_ref().is_some_and(|result| result.permanent)
         {
@@ -897,19 +918,39 @@ async fn port_mapping_loop(
                 break;
             }
             runtime.inflight_ops.fetch_add(1, Ordering::SeqCst);
-            let result =
-                upnp::setup_mapping(&target, public, use_upnp, upnp::control_timeout(), &token)
-                    .await;
+            let result = upnp::setup_mapping(
+                &target,
+                Some(public),
+                use_upnp,
+                upnp::control_timeout(),
+                &token,
+            )
+            .await;
             runtime.inflight_ops.fetch_sub(1, Ordering::SeqCst);
             match result {
                 Ok(result) => {
-                    next_attempt = Instant::now()
-                        + Duration::from_secs((u64::from(result.lease_secs) / 2).max(1));
+                    let confirmed = Instant::now();
+                    let lifetime = Duration::from_secs(u64::from(result.lease_secs));
+                    mapping = GatewayMapping::Confirmed {
+                        endpoint: public,
+                        external_port: result.external_port,
+                        expiry: (!result.permanent)
+                            .then(|| (confirmed + lifetime, SystemTime::now() + lifetime)),
+                        renewal_failed: false,
+                    };
+                    publish_mapping(mapping);
+                    next_attempt =
+                        confirmed + Duration::from_secs((u64::from(result.lease_secs) / 2).max(1));
                     applied = Some(result);
                 }
                 Err(upnp::UpnpError::Cancelled) => break,
                 Err(error) => {
                     tracing::warn!(module = "stun", rule = %rule.name, %error, "端口映射失败，稍后重试");
+                    match &mut mapping {
+                        GatewayMapping::Confirmed { renewal_failed, .. } => *renewal_failed = true,
+                        _ => mapping = GatewayMapping::Retrying,
+                    }
+                    publish_mapping(mapping);
                     next_attempt = Instant::now() + Duration::from_secs(30);
                 }
             }
@@ -920,6 +961,7 @@ async fn port_mapping_loop(
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
+    publish_mapping(GatewayMapping::Stopped);
     // Loop stopped: delete the mapping with a fresh grace token so the
     // removal survives the loop's own cancellation.
     if let Some(applied) = applied {
@@ -1050,7 +1092,8 @@ async fn entry_loop(
                         Arc::clone(&runtime),
                         rule.clone(),
                         local,
-                        mapping_token.clone()
+                        mapping_token.clone(),
+                        Arc::clone(&handle),
                     ),
                 );
             } else {
@@ -1073,7 +1116,7 @@ async fn entry_loop(
                     socket2::SockRef::from(&listener).only_v6().unwrap_or(true),
                 );
             }
-            spawn_port_mapping(&runtime, &rule, local, &token);
+            spawn_port_mapping(&runtime, &rule, local, &token, &handle);
             // TCP rules hold plain long connections to the keep-alive
             // targets so the NAT mapping survives between heartbeats.
             let keep_alive = client::resolve_servers(&effective_keep_alive(&rule, &live_settings))
@@ -1566,6 +1609,7 @@ mod tests {
                 since: None,
                 last_error: None,
                 nat_consistent: Some(true),
+                gateway_mapping: GatewayMapping::Waiting,
             }),
             notify: Arc::new(EntryNotify {
                 webhook: WebhookConfig::default(),
