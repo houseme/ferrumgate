@@ -2,7 +2,7 @@ use axum::http::StatusCode;
 use schemars::{JsonSchema, generate::SchemaSettings};
 use serde_json::{Value, json};
 
-use crate::StreamPolicy;
+use crate::{StreamPolicy, http::ApiErrorBody};
 
 #[derive(Clone, Default)]
 pub struct RouteModels {
@@ -10,6 +10,7 @@ pub struct RouteModels {
     pub(crate) request: Option<Value>,
     pub(crate) response: Option<Value>,
     pub(crate) response_headers: serde_json::Map<String, Value>,
+    pub(crate) error_responses: serde_json::Map<String, Value>,
     pub(crate) success_status: Option<StatusCode>,
     pub(crate) stream: Option<StreamPolicy>,
 }
@@ -30,6 +31,19 @@ impl RouteModels {
             name.to_owned(),
             json!({
                 "description": description, "schema": {"type": "string"}
+            }),
+        );
+        self
+    }
+
+    /// Documents an error returned in the standard management JSON shape.
+    pub fn error_response(mut self, status: StatusCode, description: &'static str) -> Self {
+        assert!(status.is_client_error() || status.is_server_error());
+        self.error_responses.insert(
+            status.as_str().to_owned(),
+            json!({
+                "description": description,
+                "content": {"application/json": {"schema": schema::<ApiErrorBody>(true)}}
             }),
         );
         self

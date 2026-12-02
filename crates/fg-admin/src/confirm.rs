@@ -35,6 +35,20 @@ use fg_config::{ConfigStore, confirm as confirm_state};
 pub const CONFIRM_MODULES: [&str; 3] = ["portforward", "protoroute", "webservice"];
 pub const CONFIRM_HEADER: &str = "x-gately-confirm";
 
+/// Decode the opt-in shared by settings and guarded configuration routes.
+pub fn confirmation_requested(headers: &HeaderMap) -> Result<bool, ApiError> {
+    let mut flags = headers.get_all(CONFIRM_HEADER).iter();
+    match (flags.next(), flags.next()) {
+        (None, None) => Ok(false),
+        (Some(flag), None) if flag == "0" => Ok(false),
+        (Some(flag), None) if flag == "1" => Ok(true),
+        _ => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid save confirmation header",
+        )),
+    }
+}
+
 const PROOF_BYTES: usize = 32;
 const PROOF_PREFIX: &str = "confirm:";
 pub(super) const ACTIVE_ROLLBACK_PREFIX: &str = "active-";

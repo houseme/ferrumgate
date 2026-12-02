@@ -90,7 +90,8 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
     let response_header = &spec["paths"]["/api/system/access-path/check"]["post"]["responses"]["200"]
         ["headers"][header_name];
     assert_eq!(response_header["schema"]["type"], "string");
-    let parameters = spec["paths"]["/api/webservice/listeners-enable"]["put"]["parameters"]
+    let save = &spec["paths"]["/api/webservice/listeners-enable"]["put"];
+    let parameters = save["parameters"]
         .as_array()
         .context("Web listener batch parameters")?;
     assert!(parameters.iter().any(|parameter| {
@@ -99,6 +100,21 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
             && parameter["required"] == false
             && parameter["schema"]["type"] == "string"
     }));
+    assert!(parameters.iter().any(|parameter| {
+        parameter["name"] == "x-gately-confirm"
+            && parameter["in"] == "header"
+            && parameter["required"] == false
+    }));
+    let responses = &save["responses"];
+    assert_eq!(
+        responses["200"]["headers"]["x-ferrumgate-activation"]["schema"]["type"],
+        "string"
+    );
+    for status in ["409", "428", "503"] {
+        let error = &responses[status]["content"]["application/json"]["schema"];
+        assert_eq!(error["properties"]["error"]["type"], "string");
+        assert_eq!(error["required"], serde_json::json!(["error"]));
+    }
     check_snapshots(spec, &markdown)?;
     Ok(())
 }

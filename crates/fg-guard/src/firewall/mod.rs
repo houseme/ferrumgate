@@ -59,7 +59,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use fg_net::banlist::{BanFilter, BanTable, Clock, Entry};
+use fg_net::banlist::{BanTable, Clock, Entry};
 pub use render::{
     Family, FwElement, GuardTable, SetName, absorb_covered, cap_per_set, chunked,
     elements_from_entries, guard_script, ipset_ban_elements, ipset_ban_member, ipset_restore_adds,
@@ -72,6 +72,9 @@ use serde::Serialize;
 /// How often the rules and the ban delta are reconciled (upstream
 /// `pollInterval`).
 pub const POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// Managed kernel entries expire if the owning process cannot refresh them.
+const OWNED_LEASE: Duration = Duration::from_secs(40);
+const OWNED_LEASE_REFRESH: Duration = Duration::from_secs(20);
 /// Upper bound for one nft / iptables / ipset invocation (upstream
 /// `nftTimeout`).
 pub const NFT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -383,7 +386,7 @@ pub fn status_text(status: &FwStatus) -> String {
     }
     let dropped: u64 = status.dropped.values().sum();
     format!(
-        "防火墙同步已启用（{}，inet {TABLE} 表）；内核层已丢弃 {dropped} 个数据包",
+        "防火墙同步已启用（{}）；内核层已丢弃 {dropped} 个数据包",
         backend.as_str()
     )
 }
@@ -399,6 +402,13 @@ pub trait BanBackend: Send + Sync {
     fn rules_present(&self) -> Result<bool, FwError>;
     /// Atomically replaces the table with `elements`.
     fn apply_full(&self, elements: &[FwElement]) -> Result<(), FwError>;
+    /// Some backends require an atomic ownership-checked transaction for every change.
+    fn atomic_replacement(&self) -> bool {
+        false
+    }
+    fn rules_text(&self, elements: &[FwElement]) -> String {
+        render::guard_script(elements)
+    }
     /// Adds elements incrementally.
     fn add_elements(&self, elements: &[FwElement]) -> Result<(), FwError>;
     /// Removes elements incrementally.
@@ -419,7 +429,7 @@ pub struct FirewallSync {
     inner: Mutex<SyncState>,
     /// Serializes ticks so the firewall is never written concurrently.
     run: Mutex<()>,
-    wake: Mutex<()>,
+    wake: Mutex<bool>,
     wake_signal: Condvar,
     table: Arc<BanTable>,
     clock: Clock,
@@ -455,7 +465,23 @@ impl FirewallSync {
     /// thread (detection and writes happen on it, never on the caller).
     /// A failed spawn only marks the sync unavailable; nothing blocks.
     pub fn start(table: Arc<BanTable>, clock: Clock) -> Arc<Self> {
-        let sync = Self::with_factory(table, clock, Arc::new(exec::detect));
+        Self::spawn(table, clock, Arc::new(exec::detect))
+    }
+
+    pub(crate) fn start_owned(
+        table: Arc<BanTable>,
+        dir: std::path::PathBuf,
+        protected: Vec<ipnet::IpNet>,
+    ) -> Arc<Self> {
+        Self::spawn(
+            table,
+            fg_net::banlist::system_clock(),
+            Arc::new(move || exec::detect_owned(&dir, &protected)),
+        )
+    }
+
+    fn spawn(table: Arc<BanTable>, clock: Clock, factory: BackendFactory) -> Arc<Self> {
+        let sync = Self::with_factory(table, clock, factory);
         let worker = Arc::clone(&sync);
         let spawned = thread::Builder::new()
             .name("fg-guard-fw".to_owned())
@@ -465,6 +491,7 @@ impl FirewallSync {
             let mut state = lock(&sync.inner);
             state.needs_probe = false;
             state.unavailable = Some(FwUnavailable::new("no_worker", "guard.fwhint.no_worker"));
+            sync.cleared.store(true, Ordering::Release);
         }
         sync
     }
@@ -481,7 +508,7 @@ impl FirewallSync {
                 ..SyncState::default()
             }),
             run: Mutex::new(()),
-            wake: Mutex::new(()),
+            wake: Mutex::new(false),
             wake_signal: Condvar::new(),
             table,
             clock,
@@ -523,8 +550,7 @@ impl FirewallSync {
         if lock(&self.inner).backend.is_none() {
             return;
         }
-        let _gate = lock(&self.wake);
-        self.wake_signal.notify_all();
+        self.nudge();
     }
 
     /// Re-runs capability detection on the next tick (settings save,
@@ -547,8 +573,8 @@ impl FirewallSync {
         self.cleared.load(Ordering::Acquire)
     }
 
-    fn nudge(&self) {
-        let _gate = lock(&self.wake);
+    pub(crate) fn nudge(&self) {
+        *lock(&self.wake) = true;
         self.wake_signal.notify_all();
     }
 
@@ -599,8 +625,7 @@ impl FirewallSync {
             return;
         };
         let kind = backend.kind();
-        let desired =
-            render::elements_from_entries(&active_entries(&self.table, now), now, SET_SIZE);
+        let desired = render::elements_from_entries(&self.table.active_entries(now), now, SET_SIZE);
         let structure_ok = match backend.rules_present() {
             Ok(present) => present,
             Err(error) => {
@@ -608,9 +633,18 @@ impl FirewallSync {
                 return;
             }
         };
+        if lock(&self.inner).exiting {
+            return;
+        }
         let (mut applied, force_full) = {
             let state = lock(&self.inner);
-            (state.applied.clone(), state.needs_full)
+            let lease_due = backend.atomic_replacement()
+                && !desired.is_empty()
+                && state.last_rewrite.is_none_or(|last| {
+                    !now.duration_since(last)
+                        .is_ok_and(|elapsed| elapsed < OWNED_LEASE_REFRESH)
+                });
+            (state.applied.clone(), state.needs_full || lease_due)
         };
         // Timed elements whose kernel copy lapsed are gone; forget them so
         // a still-active ban is re-added (degraded periods can outlast the
@@ -623,10 +657,16 @@ impl FirewallSync {
         let mut failure: Option<FwError> = None;
         let mut baseline_delta: Option<BTreeMap<String, u64>> = None;
         let (mut adds, mut dels, mut rewrites) = (0u64, 0u64, 0u64);
-        if plan.full {
+        if plan.full
+            || backend.atomic_replacement()
+                && (!plan.adds.is_empty() || !plan.dels.is_empty() || !plan.replaces.is_empty())
+        {
             // Counters reset with the table: fold what is on screen now
             // into the baseline before replacing it.
             baseline_delta = backend.read_counters().ok();
+            if lock(&self.inner).exiting {
+                return;
+            }
             match backend.apply_full(&desired) {
                 Ok(()) => {
                     new_applied = desired
@@ -707,7 +747,7 @@ impl FirewallSync {
                 }
             }
         }
-        let counters = if ok {
+        let counters = if ok && !lock(&self.inner).exiting {
             backend.read_counters().ok()
         } else {
             None
@@ -728,7 +768,7 @@ impl FirewallSync {
             if rewrites > 0 {
                 state.last_rewrite = Some(now);
                 state.last_refresh = Some(now);
-                state.rules_text = Some(render::guard_script(&desired));
+                state.rules_text = Some(backend.rules_text(&desired));
             } else if refreshed_periodic {
                 state.last_refresh = Some(now);
             }
@@ -762,14 +802,22 @@ impl FirewallSync {
     /// written). Marks the worker done.
     fn shutdown_remove(&self) {
         let backend = {
-            let state = lock(&self.inner);
-            if state.stats.rewrites == 0 {
+            let mut state = lock(&self.inner);
+            state.rules_present = false;
+            let backend = state.backend.take();
+            if state.stats.rewrites == 0
+                && !backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.atomic_replacement())
+            {
                 return;
             }
-            state.backend.clone()
+            backend
         };
-        if let Some(backend) = backend {
-            let _ = backend.remove_all();
+        if let Some(backend) = backend
+            && let Err(error) = backend.remove_all()
+        {
+            tracing::warn!(%error, "guard firewall cleanup did not complete");
         }
     }
 }
@@ -789,34 +837,6 @@ fn applied_entry(kind: Option<FwBackend>, element: &FwElement, now: SystemTime) 
     }
 }
 
-/// All active entries of the ban table, paged through the public listing
-/// API (the hot path read is lock-free; this runs once per tick).
-fn active_entries(table: &BanTable, now: SystemTime) -> Vec<Entry> {
-    let mut out = Vec::new();
-    let page = fg_net::banlist::MAX_PAGE_LIMIT;
-    let mut offset = 0;
-    loop {
-        let filter = BanFilter {
-            include_expired: false,
-            offset,
-            limit: page,
-            ..BanFilter::default()
-        };
-        let total = table.count(now, &filter);
-        if total == 0 {
-            break;
-        }
-        let batch = table.list(now, &filter);
-        let got = batch.len();
-        out.extend(batch);
-        if got == 0 || offset + got >= total {
-            break;
-        }
-        offset += got;
-    }
-    out
-}
-
 /// The worker: reconcile every [`POLL_INTERVAL`] (or immediately when
 /// nudged), remove the table on exit.
 fn worker_loop(sync: Arc<FirewallSync>) {
@@ -827,11 +847,12 @@ fn worker_loop(sync: Arc<FirewallSync>) {
             return;
         }
         sync.tick();
-        if lock(&sync.inner).exiting {
-            continue;
-        }
         let gate = lock(&sync.wake);
-        let _ = sync.wake_signal.wait_timeout(gate, POLL_INTERVAL);
+        let (mut gate, _) = sync
+            .wake_signal
+            .wait_timeout_while(gate, POLL_INTERVAL, |pending| !*pending)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *gate = false;
     }
 }
 

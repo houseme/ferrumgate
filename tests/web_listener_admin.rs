@@ -18,6 +18,8 @@ use tokio::{
 #[allow(dead_code)]
 #[path = "gateway/common.rs"]
 mod common;
+#[path = "web_listener_admin/guarded.rs"]
+mod guarded;
 #[path = "web_listener_admin/site_batch.rs"]
 mod site_batch;
 

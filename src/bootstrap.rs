@@ -20,7 +20,10 @@ use fg_admin::{
     access::{AccessConfig, DenyMode, GuardConfig, sanitize_deny_page},
 };
 use fg_auth::{AccountManager, LoginLimits, passkey::Url, token::TokenManager};
-use fg_config::{ConfigStore, confirm::GuardedRuntimeDeadline};
+use fg_config::{
+    ConfigStore,
+    confirm::{GuardedConfig, GuardedRuntimeDeadline},
+};
 use fg_core::{
     events::EventBus,
     registry::Enabled,
@@ -215,6 +218,7 @@ pub async fn serve(
     let data_config = config.clone();
     let (accounts, tokens, settings, store, shared_config_dir, modules, update_cache, guarded_deadline) = tokio::task::spawn_blocking(move || {
         let store = ConfigStore::open(&directory)?;
+        let shared_config_dir = data_config.canonicalize().is_ok_and(|path| path == store.dir());
         let tightened = store.tighten_startup().context("secure configuration permissions")?;
         if tightened != 0 {
             tracing::info!(target: "fgate::bootstrap", tightened, "private configuration permissions tightened");
@@ -227,6 +231,13 @@ pub async fn serve(
         // configuration.
         let guarded_deadline = match fg_config::confirm::recover(store.dir(), SystemTime::now()) {
             Ok(recovery) => {
+                ensure!(
+                    !recovery.guarded_runtime_deadline.as_ref().is_some_and(|deadline|
+                        deadline.config == GuardedConfig::Webservice
+                        && !(guarded_http_listener && shared_config_dir)
+                    ),
+                    "a staged Web listener needs the shared directory and its configured management listener"
+                );
                 if !recovery.rolled_back.is_empty() {
                     tracing::warn!(
                         target: "fgate::bootstrap",
@@ -288,7 +299,6 @@ pub async fn serve(
         let settings =
             SettingsState::open_with_origin(store.clone(), MANAGEMENT_REGISTRY, origin)?
                 .with_guarded_http_listener(guarded_http_listener);
-        let shared_config_dir = data_config.canonicalize().is_ok_and(|path| path == store.dir());
         let modules = ManagementModules::prepare(&store, &settings, &setup_events, demo)?;
         let update_cache = fg_admin::update::load_cache(store.dir());
         Ok::<_, anyhow::Error>((
@@ -303,6 +313,11 @@ pub async fn serve(
         ))
     })
     .await??;
+    let guarded_web = guarded_http_listener && shared_config_dir;
+    let web_deadline = guarded_deadline
+        .as_ref()
+        .filter(|deadline| deadline.config == GuardedConfig::Webservice)
+        .cloned();
     let started = settings.snapshot();
     accounts.configure_login_limits(login_limits(&started))?;
     logs.set_level(&started.log_level)?;
@@ -345,17 +360,10 @@ pub async fn serve(
         Err(error) => {
             if guarded_http_listener && let Some(deadline) = guarded_deadline.clone() {
                 let rollback_store = store.clone();
-                let scheduled = tokio::task::spawn_blocking(move || {
-                    for _ in 0..3 {
-                        match rollback_store.schedule_guarded_listener_rollback(&deadline, address)
-                        {
-                            Ok(scheduled) => return Ok(scheduled),
-                            Err(_) => std::thread::sleep(Duration::from_millis(250)),
-                        }
-                    }
+                let scheduled = retry_startup_rollback(move || {
                     rollback_store.schedule_guarded_listener_rollback(&deadline, address)
                 })
-                .await?
+                .await
                 .context("record guarded management listener rollback")?;
                 if scheduled {
                     tracing::warn!(%error, "guarded management listener could not bind; restarting to restore settings");
@@ -376,14 +384,17 @@ pub async fn serve(
         let (request_shutdown, shutdown) = oneshot::channel();
         let gateway_events = events.clone();
         let gateway_guard = modules.gateway_guard_options();
+        let guarded_web_startup = web_deadline.is_some();
+        let web_rollback_store = store.clone();
         let gateway = async move {
-            fg_gateway::serve_managed(
+            fg_gateway::serve_managed_with_confirmation(
                 (!demo).then_some(config),
                 &started.disabled_modules,
                 ready,
                 gateway_events,
                 shutdown,
                 gateway_guard,
+                guarded_web_startup,
             )
             .await
         };
@@ -410,6 +421,7 @@ pub async fn serve(
                 settings,
                 store,
                 shared_config_dir,
+                guarded_web,
                 modules,
                 update_cache,
                 events,
@@ -427,7 +439,18 @@ pub async fn serve(
                 // One restart request initiates the same drain as a shutdown signal.
                 () = &mut request_restart, if !restarting => restarting = true,
                 result = &mut gateway => {
-                    result?;
+                    if let Err(error) = result {
+                        if error.is::<fg_gateway::GuardedWebStartupError>()
+                            && let Some(deadline) = web_deadline
+                            && retry_startup_rollback(move || {
+                                web_rollback_store.schedule_guarded_web_rollback(&deadline)
+                            }).await.context("record guarded Web listener rollback")?
+                        {
+                            tracing::warn!(%error, "guarded Web listener could not activate; restarting to restore Web configuration");
+                            return Ok(Outcome::Restart);
+                        }
+                        return Err(error);
+                    }
                     // Leave time for management cleanup after the connection
                     // drain window has elapsed.
                     break tokio::time::timeout(crate::listen::DRAIN_WINDOW + Duration::from_secs(1), management).await
@@ -459,6 +482,21 @@ pub async fn serve(
         .and_then(|saved| saved.context("flush API token usage on shutdown"));
     flushed?;
     Ok(outcome)
+}
+
+async fn retry_startup_rollback(
+    operation: impl Fn() -> Result<bool> + Send + 'static,
+) -> Result<bool> {
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..3 {
+            match operation() {
+                Ok(scheduled) => return Ok(scheduled),
+                Err(_) => std::thread::sleep(Duration::from_millis(250)),
+            }
+        }
+        operation()
+    })
+    .await?
 }
 
 /// Completes only after recording a durable rollback for the startup generation.
@@ -539,6 +577,7 @@ struct ManagementService {
     settings: Arc<SettingsState>,
     store: Arc<ConfigStore>,
     shared_config_dir: bool,
+    guarded_web: bool,
     modules: ManagementModules,
     update_cache: fg_admin::update::UpdateCache,
     events: EventBus,
@@ -551,9 +590,10 @@ fn mount_directory_routes(
     store: &Arc<ConfigStore>,
     certificates: Option<fg_gateway::DirectoryCertificates>,
     preview_key: Option<[u8; 32]>,
+    guarded_web: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
-    let router = web_admin::mount(router, store.clone(), preview_key);
+    let router = web_admin::mount(router, store.clone(), preview_key, guarded_web);
     let router = portforward_admin::mount(router, store.clone());
     cert_admin::mount(router, store.clone(), certificates)
 }
@@ -683,7 +723,7 @@ pub(crate) fn export_api_docs(
         )
         .with_settings(settings.clone(), accounts.clone(), None);
     let router = mount_restart_route(router, RestartTrigger::default());
-    let router = mount_directory_routes(router, &store, None, None);
+    let router = mount_directory_routes(router, &store, None, None, None);
     let router = mount_api_docs_modules(router, &store, &settings, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
@@ -1001,6 +1041,7 @@ impl ManagementService {
             settings,
             store,
             shared_config_dir,
+            guarded_web,
             modules,
             update_cache,
             events,
@@ -1095,7 +1136,13 @@ impl ManagementService {
         getrandom::fill(&mut key).context("generate path signing key")?;
         let signing_key = Arc::new(key.to_vec());
         let router = if shared_config_dir {
-            mount_directory_routes(router, &store, ready.directory_certificates, Some(key))
+            mount_directory_routes(
+                router,
+                &store,
+                ready.directory_certificates,
+                Some(key),
+                guarded_web.then(|| (settings.clone(), accounts.clone())),
+            )
         } else {
             router
         };

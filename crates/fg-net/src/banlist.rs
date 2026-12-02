@@ -943,6 +943,18 @@ impl BanTable {
         self.collect(now, filter).len()
     }
 
+    /// Reads the live entries from one table generation for runtime consumers.
+    pub fn active_entries(&self, now: SystemTime) -> Vec<Entry> {
+        self.inner
+            .lock()
+            .expect("ban table lock")
+            .entries
+            .values()
+            .filter(|entry| entry.active(now))
+            .cloned()
+            .collect()
+    }
+
     /// Filtered, sorted matches without pagination.
     fn collect(&self, now: SystemTime, filter: &BanFilter) -> Vec<Entry> {
         let inner = self.inner.lock().expect("ban table lock");
