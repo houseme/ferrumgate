@@ -26,13 +26,22 @@ use hyper_util::{
     server::conn::auto::Builder,
     service::TowerToHyperService,
 };
-use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+    sync::{Semaphore, watch},
+    task::JoinHandle,
+};
+use tokio_rustls::TlsAcceptor;
 
 /// How long in-flight connections may finish after the drain signal
 /// before they are aborted (the caller bounds the whole drain again).
 pub(crate) const DRAIN_WINDOW: Duration = Duration::from_secs(3);
+const TLS_HANDSHAKE_WINDOW: Duration = Duration::from_secs(5);
+static TLS_HANDSHAKES: Semaphore = Semaphore::const_new(128);
 
 /// Accept-time posture resolved from the startup settings snapshot.
+#[derive(Clone, Copy)]
 pub struct ServeOptions {
     pub lan_only: bool,
     pub deny_mode: DenyMode,
@@ -47,7 +56,27 @@ pub async fn serve_tcp(
     listener: TcpListener,
     router: Router,
     options: ServeOptions,
+    drain: watch::Receiver<bool>,
+) -> Result<()> {
+    serve(listener, router, options, drain, None).await
+}
+
+pub(crate) async fn serve_tls(
+    listener: TcpListener,
+    router: Router,
+    options: ServeOptions,
+    drain: watch::Receiver<bool>,
+    tls: TlsAcceptor,
+) -> Result<()> {
+    serve(listener, router, options, drain, Some(tls)).await
+}
+
+async fn serve(
+    listener: TcpListener,
+    router: Router,
+    options: ServeOptions,
     mut drain: watch::Receiver<bool>,
+    tls: Option<TlsAcceptor>,
 ) -> Result<()> {
     let listening_address = listener
         .local_addr()
@@ -94,22 +123,30 @@ pub async fn serve_tcp(
                         }));
                     }
                     AcceptAction::Serve => {
+                        let handshake = if let Some(tls) = &tls {
+                            let Ok(permit) = TLS_HANDSHAKES.try_acquire() else {
+                                continue;
+                            };
+                            Some((tls.clone(), permit))
+                        } else {
+                            None
+                        };
                         let service = RouterService::new(with_connection(&router, peer, accepted_at));
                         let builder = builder.clone();
                         let mut connection_drain = connection_signals.clone();
                         connections.push(tokio::spawn(async move {
-                            let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
-                            tokio::pin!(connection);
-                            let shutting_down = async {
-                                let _ = connection_drain.wait_for(|&draining| draining).await;
-                            };
-                            tokio::select! {
-                                biased;
-                                () = shutting_down => {
-                                    connection.as_mut().graceful_shutdown();
-                                    let _ = connection.await;
+                            if let Some((acceptor, permit)) = handshake {
+                                let accepted = tokio::select! {
+                                    biased;
+                                    _ = connection_drain.wait_for(|&draining| draining) => return,
+                                    result = tokio::time::timeout(TLS_HANDSHAKE_WINDOW, acceptor.accept(stream)) => result,
+                                };
+                                drop(permit);
+                                if let Ok(Ok(stream)) = accepted {
+                                    serve_connection(stream, builder, service, connection_drain).await;
                                 }
-                                _ = &mut connection => {}
+                            } else {
+                                serve_connection(stream, builder, service, connection_drain).await;
                             }
                         }));
                     }
@@ -131,6 +168,27 @@ pub async fn serve_tcp(
         }
     }
     Ok(())
+}
+
+async fn serve_connection<I>(
+    stream: I,
+    builder: Builder<TokioExecutor>,
+    service: RouterService,
+    mut drain: watch::Receiver<bool>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    let draining = tokio::select! {
+        biased;
+        _ = drain.wait_for(|&draining| draining) => true,
+        _ = &mut connection => false,
+    };
+    if draining {
+        connection.as_mut().graceful_shutdown();
+        let _ = connection.await;
+    }
 }
 
 /// Clones the router and wraps it with a per-connection layer that

@@ -122,6 +122,7 @@ pub struct ManagementReady {
 }
 
 /// DNS certificate lookup in the current directory configuration generation.
+#[derive(Clone)]
 pub struct DirectoryCertificates(Arc<ArcSwap<Generation>>);
 
 impl DirectoryCertificates {

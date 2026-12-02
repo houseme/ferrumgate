@@ -23,6 +23,177 @@ use super::common::{
 
 #[cfg(unix)]
 #[tokio::test]
+async fn management_https_serves_only_the_configured_identity_and_redirects_when_ready()
+-> Result<()> {
+    use super::common::Ca;
+
+    const HOST: &str = "admin.test:9443";
+    const ORIGIN: &str = "https://admin.test:9443";
+    const PASSWORD: &str = "Management-fixture$23";
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    let (accounts, _) = fg_auth::AccountManager::open(store.clone(), Some("Initial-fixture$42"))?;
+    accounts.change_credentials("Initial-fixture$42", "operator", PASSWORD)?;
+    store.save(
+        "ferrumgate",
+        &json!({"listen":"127.0.0.1:1", "httpsListen":"127.0.0.1:0", "forceHTTPS":true}),
+    )?;
+    let ca = Ca::new()?;
+    let certificate = |name: &str| -> Result<Value> {
+        let identity = ca.identity(name)?;
+        Ok(json!({
+            "key":name, "remark":name, "enable":true, "source":"upload",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }))
+    };
+    let selected = certificate("admin.test")?;
+    let other = certificate("other.test")?;
+    store.save("ssl", &json!({"certs":[selected,other.clone()]}))?;
+    let start = || {
+        Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["run", "-c"])
+            .arg(directory.path())
+            .args(["--admin-listen", "127.0.0.1:0", "--admin-origin", ORIGIN])
+            .env_remove("FERRUMGATE_APPLY_DIR")
+            .env_remove("FERRUMGATE_LOG_LEVEL")
+            .env_remove("FERRUMGATE_DEMO")
+            .stderr(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+    };
+    let mut child = start()?;
+    let mut lines = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+    let https = timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("management HTTPS ready")
+                && let Some(address) = line
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("listen="))
+            {
+                return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
+            }
+            anyhow::ensure!(
+                !line.contains("management HTTPS is unavailable") && !line.starts_with("Error:"),
+                "HTTPS fixture startup: {line}"
+            );
+        }
+        anyhow::bail!("HTTPS management fixture exited before readiness")
+    })
+    .await??;
+    let http = wait_listener(&mut lines, "management ready").await?;
+    assert!(https.ip().is_loopback());
+    assert_ne!(https, http);
+
+    let mut plain = http_client(connect(http).await?).await?;
+    let response = send(
+        &mut plain,
+        request(Method::GET, "/a%2Fb?q=x%26y", "localhost", full("")),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        "https://admin.test:9443/a%2Fb?q=x%26y"
+    );
+    response.into_body().collect().await?;
+    let response = send(
+        &mut plain,
+        request(Method::POST, "/api/login", HOST, full("")),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    assert!(!response.headers().contains_key(header::LOCATION));
+
+    assert!(ca.connect(https, "other.test", b"http/1.1").await.is_err());
+    let mut secure = http_client(ca.connect(https, "admin.test", b"http/1.1").await?).await?;
+    assert_eq!(get(&mut secure, "other.test", "/api/session").await?.0, 421);
+    let login = |origin: &'static str| {
+        let mut log_in = request(
+            Method::POST,
+            "/api/login",
+            HOST,
+            full(json!({"username":"operator","password":PASSWORD}).to_string()),
+        );
+        log_in
+            .headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        log_in
+            .headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        log_in
+    };
+    for origin in ["https://other.test:9443", "http://admin.test:9443"] {
+        let response = send(&mut secure, login(origin)).await?;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+        response.into_body().collect().await?;
+    }
+    let response = send(&mut secure, login(ORIGIN)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[header::SET_COOKIE].to_str()?;
+    assert!(
+        cookie.ends_with("; HttpOnly; SameSite=Strict; Secure"),
+        "{cookie}"
+    );
+    assert!(!cookie.contains("Domain="));
+    let cookie = cookie
+        .split(';')
+        .next()
+        .context("session cookie")?
+        .to_owned();
+    response.into_body().collect().await?;
+    let authorized = |method, path| {
+        let mut request = request(method, path, HOST, full(""));
+        request
+            .headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+        request
+    };
+    let response = send(&mut secure, authorized(Method::GET, "/api/session")).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await?;
+    let response = send(
+        &mut secure,
+        authorized(Method::POST, "/api/account/sessions/revoke"),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await?;
+    assert_eq!(
+        send(&mut secure, authorized(Method::GET, "/api/session"))
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    drop(secure);
+    drop(plain);
+    stop_management(&mut child).await?;
+
+    // A valid certificate for a different identity does not make this origin ready.
+    store.save("ssl", &json!({"certs":[other]}))?;
+    let mut child = start()?;
+    let mut lines = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+    let http = wait_listener(&mut lines, "management ready").await?;
+    let mut plain = http_client(connect(http).await?).await?;
+    let response = send(&mut plain, request(Method::GET, "/", HOST, full(""))).await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!response.headers().contains_key(header::LOCATION));
+    response.into_body().collect().await?;
+    let response = send(&mut plain, login(ORIGIN)).await?;
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert!(!response.headers().contains_key(header::SET_COOKIE));
+    drop(plain);
+    stop_management(&mut child).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn management_backend_probe_uses_one_http_connection_and_does_not_redirect() -> Result<()> {
     let connections = Arc::new(AtomicUsize::new(0));
     let observed = connections.clone();

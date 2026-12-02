@@ -214,6 +214,7 @@ time = { workspace = true, features = ["formatting", "parsing"] }
 toml.workspace = true
 webpki-roots.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # Optional module crates: one `mod-<id>` feature per implemented module,
@@ -296,6 +297,5 @@ rcgen.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "process", "sync", "time"] }
-tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 x509-parser.workspace = true
