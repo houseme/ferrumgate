@@ -226,6 +226,226 @@ async fn guarded_forwarding_recovers_failed_tcp_and_udp_binds_then_confirms() ->
     let proof = body["confirmationProof"]
         .as_str()
         .context("confirmation proof")?;
+    confirm(admin, &origin, &cookie, proof).await?;
+    assert_eq!(store.load_raw("portforward")?, saved);
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_udp_listener_append_checks_receipt_and_recovers_conflicting_binds() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let admin_reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let admin = admin_reserved.local_addr()?;
+    let primary_reserved = UdpSocket::bind("127.0.0.1:0").await?;
+    let primary = primary_reserved.local_addr()?;
+    // A TCP owner using the same number does not occupy the UDP endpoint.
+    let secondary_tcp = TcpListener::bind("127.0.0.1:0").await?;
+    let secondary = secondary_tcp.local_addr()?;
+    let secondary_udp = UdpSocket::bind(secondary).await?;
+    let backend = UdpSocket::bind("127.0.0.1:0").await?;
+    let original_rule = json!({
+        "key":"edge", "enable":true, "protocols":["udp"], "listen_address":"127.0.0.1",
+        "listen_ports":primary.port().to_string(), "target_addresses":[backend.local_addr()?.to_string()]
+    });
+    store.save("ferrumgate", &json!({"listen":admin.to_string()}))?;
+    store.save("portforward", &json!({"rules":[original_rule]}))?;
+    let original = store
+        .load_raw("portforward")?
+        .context("original configuration")?;
+    let password = "Fixture-guarded-udp-append$123";
+    store.save(
+        "account",
+        &json!({
+            "username":"operator", "passwordHash":bcrypt::hash(password, 4)?,
+            "sessionSecret":"fixture-session-secret-for-guarded-udp-append"
+        }),
+    )?;
+    let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let session = accounts
+        .login("operator", password)?
+        .context("administrator session")?;
+    let cookie = format!("gately_token={}", session.token);
+    let tokens = TokenManager::open(store.clone(), ["portforward".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "forwarding-writer".into(),
+            scopes: vec!["portforward:write".into()],
+            group: None,
+            disabled: false,
+            expires_at: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop((accounts, tokens, admin_reserved, primary_reserved));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "--config-dir"])
+        .arg(directory.path())
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
+        .env("FERRUMGATE_LOG_LEVEL", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id();
+    let mut logs = BufReader::new(child.stderr.take().context("startup log")?).lines();
+    assert!(!ready(&mut logs).await?);
+
+    let origin = format!("http://{admin}");
+    let path = "/api/portforward/rules/edge";
+    let request = |method, path: &str, value: &Value| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, admin.to_string())
+            .header(header::CONNECTION, "close")
+            .header(header::ORIGIN, &origin)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(value.to_string())))
+    };
+    let preview = |path: &str, body: &Value| {
+        request(
+            Method::POST,
+            "/api/system/access-path/check",
+            &json!({"method":"PUT", "path":path, "body":body}),
+        )
+    };
+    let stage = |value: &Value, receipt: Option<&hyper::header::HeaderValue>| {
+        let mut request = request(Method::PUT, path, value)?;
+        request
+            .headers_mut()
+            .insert("x-gately-confirm", "1".parse()?);
+        if let Some(receipt) = receipt {
+            request.headers_mut().insert(PREVIEW, receipt.clone());
+        }
+        Ok::<_, anyhow::Error>(request)
+    };
+    let restart = || request(Method::POST, "/api/system/restart", &Value::Null);
+    let mut candidate = original_rule.clone();
+    candidate["listen_ports"] = json!(format!("{},{}", primary.port(), secondary.port()));
+    let (status, risks, headers) = exchange(admin, preview(path, &candidate)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(risks[0]["addr"], secondary.to_string());
+    assert!(!headers.contains_key(PREVIEW));
+    drop(secondary_udp);
+
+    let mut removal = candidate.clone();
+    removal["listen_ports"] = json!(secondary.port().to_string());
+    let (_, _, headers) = exchange(admin, preview(path, &removal)?).await?;
+    assert!(!headers.contains_key(PREVIEW));
+    let (status, risks, headers) = exchange(admin, preview(path, &candidate)?).await?;
+    assert_eq!((status, risks), (StatusCode::OK, json!([])));
+    assert!(!headers.contains_key("x-ferrumgate-web-listener-preview"));
+    let receipt = headers.get(PREVIEW).context("UDP append receipt")?;
+    assert_eq!(
+        exchange(admin, stage(&candidate, None)?).await?.0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    let mut untrusted = stage(&candidate, Some(receipt))?;
+    untrusted.headers_mut().remove(header::COOKIE);
+    untrusted
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+    assert_eq!(exchange(admin, untrusted).await?.0, StatusCode::FORBIDDEN);
+    let mut edited = candidate.clone();
+    edited["remark"] = json!("different request");
+    assert_eq!(
+        exchange(admin, stage(&edited, Some(receipt))?).await?.0,
+        StatusCode::CONFLICT
+    );
+    let (_, _, batch_headers) = exchange(
+        admin,
+        preview(ENABLE, &json!({"keys":["edge"],"enable":true}))?,
+    )
+    .await?;
+    let batch_receipt = batch_headers.get(PREVIEW).context("batch receipt")?;
+    assert_eq!(
+        exchange(admin, stage(&candidate, Some(batch_receipt))?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    let mut drifted = original.clone();
+    drifted.push(b'\n');
+    store.write_raw("portforward", &drifted)?;
+    assert_eq!(
+        exchange(admin, stage(&candidate, Some(receipt))?).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    assert_eq!(store.load_raw("portforward")?, Some(drifted));
+    store.write_raw("portforward", &original)?;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await?;
+    let relay = |listener, payload: &'static [u8]| {
+        let client = &client;
+        let backend = &backend;
+        async move {
+            timeout(DEADLINE, async {
+                client.send_to(payload, listener).await?;
+                let mut buf = [0; 64];
+                let (len, peer) = backend.recv_from(&mut buf).await?;
+                assert_eq!(&buf[..len], payload);
+                backend.send_to(payload, peer).await?;
+                let (len, from) = client.recv_from(&mut buf).await?;
+                assert_eq!((from, &buf[..len]), (listener, payload));
+                Ok::<_, anyhow::Error>(peer)
+            })
+            .await?
+        }
+    };
+    let peer = relay(primary, b"before").await?;
+    let (status, _, headers) = exchange(admin, stage(&candidate, Some(receipt))?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(relay(primary, b"staged").await?, peer);
+    let occupied = UdpSocket::bind(secondary).await?;
+    assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
+    assert!(
+        ready(&mut logs).await?,
+        "conflicting listener startup must restore the original"
+    );
+    assert_eq!(child.id(), pid);
+    assert_eq!(store.load_raw("portforward")?, Some(original));
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    relay(primary, b"recovered").await?;
+    drop(occupied);
+
+    let (_, _, headers) = exchange(admin, preview(path, &candidate)?).await?;
+    assert_eq!(
+        exchange(admin, stage(&candidate, headers.get(PREVIEW))?)
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
+    assert!(!ready(&mut logs).await?);
+    relay(primary, b"primary").await?;
+    relay(secondary, b"secondary").await?;
+    let offer = request(Method::GET, "/api/system/confirm/offer", &Value::Null)?;
+    let (status, body, _) = exchange(admin, offer).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["modules"], json!(["portforward"]));
+    let proof = body["confirmationProof"]
+        .as_str()
+        .context("confirmation proof")?;
+    confirm(admin, &origin, &cookie, proof).await?;
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    let saved = store
+        .load_raw("portforward")?
+        .context("saved configuration")?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&saved)?["rules"][0]["listen_ports"],
+        candidate["listen_ports"]
+    );
+    Ok(())
+}
+
+async fn confirm(admin: SocketAddr, origin: &str, cookie: &str, proof: &str) -> Result<()> {
     timeout(DEADLINE, async {
         let mut upgrade =
             format!("ws://{admin}/api/system/confirm/connect-versioned").into_client_request()?;
@@ -246,10 +466,7 @@ async fn guarded_forwarding_recovers_failed_tcp_and_udp_binds_then_confirms() ->
         );
         Ok::<_, anyhow::Error>(())
     })
-    .await??;
-    assert_eq!(store.load_raw("portforward")?, saved);
-    assert!(fg_config::confirm::read_state(directory.path()).is_none());
-    Ok(())
+    .await?
 }
 
 async fn ready(logs: &mut Lines<impl AsyncBufRead + Unpin>) -> Result<bool> {

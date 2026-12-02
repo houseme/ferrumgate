@@ -16,7 +16,7 @@ use fg_auth::AccountManager;
 use fg_config::{ConfigStore, confirm::GuardedConfig};
 use fg_core::access_path::{PathRisk, RiskKind};
 use fg_gateway::l4::portforward::{
-    FileConfig, Rule, Settings, normalize,
+    FileConfig, Protocol as ForwardProtocol, Rule, Settings, normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
     startup_udp_session_limit,
 };
@@ -30,6 +30,7 @@ use super::listener_preflight::{preview_header, preview_mac, receipt};
 
 const CONFIG: &str = "portforward";
 const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-batch-enable:v1\0";
+const UDP_APPEND_PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-udp-append:v1\0";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const MAX_CONFIG_WORKERS: usize = 2;
 // The data-plane loader rejects portforward.json above 1 MiB.
@@ -49,19 +50,16 @@ pub(super) fn check_listener_candidate(
         PortforwardListenerCandidate::BatchEnable => {
             let batch = BatchEnable::deserialize(body)
                 .map_err(|_| invalid("invalid port forwarding batch candidate"))?;
-            let (findings, raw) = check_saved_listeners(
-                store,
-                |config| {
-                    routes::batch_enable_listeners(
-                        config,
-                        BatchEnable {
-                            keys: batch.keys.clone(),
-                            enable: batch.enable,
-                        },
-                    )
-                },
-                |tcp, udp| probe_listeners(tcp, udp, false),
-            )?;
+            let (findings, raw) = check_saved_candidate(store, |config| {
+                let (tcp, udp) = routes::batch_enable_listeners(
+                    config,
+                    BatchEnable {
+                        keys: batch.keys.clone(),
+                        enable: batch.enable,
+                    },
+                )?;
+                Ok(probe_listeners(tcp, udp, false))
+            })?;
             let tag = findings.is_empty().then(|| {
                 receipt(preview_mac(
                     PREVIEW_DOMAIN,
@@ -76,31 +74,42 @@ pub(super) fn check_listener_candidate(
         PortforwardListenerCandidate::EnableRule(key) => {
             let Enable { enable } = Enable::deserialize(body)
                 .map_err(|_| invalid("invalid port forwarding rule candidate"))?;
-            check_saved_listeners(
-                store,
-                |config| routes::rule_enable_listeners(config, key, enable),
-                |tcp, udp| probe_listeners(tcp, udp, false),
-            )
+            check_saved_candidate(store, |config| {
+                let (tcp, udp) = routes::rule_enable_listeners(config, key, enable)?;
+                Ok(probe_listeners(tcp, udp, false))
+            })
             .map(|(findings, _)| (findings, None))
         }
         PortforwardListenerCandidate::ReplaceRule(key) => {
             let rule = Rule::deserialize(body)
                 .map_err(|_| invalid("invalid port forwarding rule replacement candidate"))?;
-            check_saved_listeners(
-                store,
-                |config| replacement_listeners(config, key, rule),
-                |tcp, udp| probe_listeners(tcp, udp, true),
-            )
-            .map(|(findings, _)| (findings, None))
+            let ((findings, eligible), raw) = check_saved_candidate(store, |config| {
+                let (tcp, udp, eligible) = replacement_listeners(config, &key, rule.clone())?;
+                Ok((probe_listeners(tcp, udp, true), eligible))
+            })?;
+            let tag = if eligible && findings.is_empty() {
+                Some(receipt(
+                    udp_append_preview_mac(signing_key, raw.as_deref(), key, &rule).map_err(
+                        |_| {
+                            ApiError::new(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "could not serialize port forwarding rule",
+                            )
+                        },
+                    )?,
+                ))
+            } else {
+                None
+            };
+            Ok((findings, tag))
         }
     }
 }
 
-fn check_saved_listeners(
+fn check_saved_candidate<T>(
     store: &ConfigStore,
-    listeners: impl FnOnce(FileConfig) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure>,
-    probe: impl FnOnce(Vec<SocketAddr>, Vec<SocketAddr>) -> Vec<PathRisk>,
-) -> Result<(Vec<PathRisk>, Option<Vec<u8>>), ApiError> {
+    check: impl FnOnce(FileConfig) -> Result<T, Failure>,
+) -> Result<(T, Option<Vec<u8>>), ApiError> {
     let error = |failure| match failure {
         Failure::Api(status, message) => ApiError::new(status, message),
         Failure::Problems(_) => {
@@ -108,9 +117,7 @@ fn check_saved_listeners(
         }
     };
     let (raw, config) = load_config(store).map_err(error)?;
-    let findings = listeners(config)
-        .map(|(tcp, udp)| probe(tcp, udp))
-        .map_err(error);
+    let outcome = check(config).map_err(error);
     if !store.raw_matches(CONFIG, raw.as_deref()).map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -122,21 +129,68 @@ fn check_saved_listeners(
             "port forwarding configuration changed during preflight",
         ));
     }
-    findings.map(|findings| (findings, raw))
+    outcome.map(|outcome| (outcome, raw))
 }
 
 fn replacement_listeners(
     mut config: FileConfig,
-    key: String,
+    key: &str,
     rule: Rule,
-) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure> {
+) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>, bool), Failure> {
     let previous = config.clone();
-    let (_, changed) = routes::replace_rule(&mut config, key, rule)?;
+    let (Json(replacement), changed) = routes::replace_rule(&mut config, key.to_owned(), rule)?;
     if !changed {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), false));
     }
     validate_save_size(&config)?;
-    routes::added_listeners(&previous, &config)
+    let (tcp, udp) = routes::added_listeners(&previous, &config)?;
+    let eligible = tcp.is_empty()
+        && udp.len() == 1
+        && previous
+            .rules
+            .iter()
+            .find(|rule| rule.key == key)
+            .is_some_and(|saved| is_udp_append(saved, &replacement));
+    Ok((tcp, udp, eligible))
+}
+
+fn is_udp_append(saved: &Rule, replacement: &Rule) -> bool {
+    if !saved.enable || saved.protocols != [ForwardProtocol::Udp] || saved.auto_firewall {
+        return false;
+    }
+    if *saved
+        != (Rule {
+            listen_ports: saved.listen_ports.clone(),
+            ..replacement.clone()
+        })
+    {
+        return false;
+    }
+    let (Ok(before), Ok(after)) = (
+        fg_net::ports::parse_ports(&saved.listen_ports),
+        fg_net::ports::parse_ports(&replacement.listen_ports),
+    ) else {
+        return false;
+    };
+    // Keep the old order so positional upstream mappings are left intact.
+    after.ports.len() == before.ports.len() + 1 && after.ports.starts_with(&before.ports)
+}
+
+fn udp_append_preview_mac(
+    signing_key: &[u8],
+    raw: Option<&[u8]>,
+    key: String,
+    rule: &Rule,
+) -> serde_json::Result<hmac::SimpleHmac<sha2::Sha256>> {
+    // Use a distinct domain from batch-enable receipts. Both the path and
+    // every typed request field are covered even when the path sets rule.key.
+    Ok(preview_mac(
+        UDP_APPEND_PREVIEW_DOMAIN,
+        signing_key,
+        raw,
+        true,
+        &[key, serde_json::to_string(rule)?],
+    ))
 }
 
 fn probe_listeners(
@@ -297,16 +351,47 @@ pub(super) fn mount(
                 }
             },
         )
-        .route(
+        .modeled_route(
             Method::PUT,
             "/api/portforward/rules/{key}",
             "Replace port forwarding rule",
+            RouteModels::default()
+                .optional_header(PORTFORWARD_LISTENER_PREVIEW, "Exact secondary UDP listener append candidate receipt from access path preflight")
+                .optional_header(CONFIRM_HEADER, "Send 1 with the preflight receipt to stage a guarded restart from a direct administrator session")
+                .response_header(ACTIVATION, "Whether the changed rule can reload or requires restart")
+                .error_response(StatusCode::CONFLICT, "The candidate or saved configuration changed, another confirmation is pending, or port forwarding is disabled")
+                .error_response(StatusCode::PRECONDITION_REQUIRED, "A guarded UDP listener append requires the replacement preflight receipt"),
             {
                 let admin = admin.clone();
-                move |key: Result<Path<String>, PathRejection>, ApiJson(rule): ApiJson<Rule>| {
-                    admin.change(ChangeKind::RuleReplacement, move |config| {
-                        routes::replace_rule(config, item_key(key)?, rule)
-                    })
+                move |key: Result<Path<String>, PathRejection>,
+                      accepted: Option<Extension<TcpAcceptedAt>>,
+                      source: Option<Extension<fg_net::ClientAddr>>,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      ApiJson(rule): ApiJson<Rule>| async move {
+                    let kind = admin.guarded_change_kind(ChangeKind::RuleReplacement, accepted, source, &uri, &headers)
+                        .map_err(|error| Failure::Api(error.status, error.message))?;
+                    let tag = preview_header(&headers, PORTFORWARD_LISTENER_PREVIEW, "invalid port forwarding preview receipt")
+                        .map_err(|error| Failure::Api(error.status, error.message))?;
+                    if matches!(kind, ChangeKind::GuardedRestart(_)) && tag.is_none() {
+                        return Err(Failure::Api(StatusCode::PRECONDITION_REQUIRED, "guarded UDP listener append requires a preflight receipt"));
+                    }
+                    let key = item_key(key)?;
+                    let signing_key = admin.preview_key;
+                    admin.change_with_snapshot(kind, move |config, raw| {
+                        if let Some(tag) = tag {
+                            let matches = match signing_key {
+                                Some(signing_key) => udp_append_preview_mac(&signing_key, raw, key.clone(), &rule)
+                                    .map_err(|_| internal("could not serialize port forwarding rule"))?
+                                    .verify_slice(&tag).is_ok(),
+                                None => false,
+                            };
+                            if !matches {
+                                return Err(Failure::Api(StatusCode::CONFLICT, "port forwarding preview no longer matches; run preflight again"));
+                            }
+                        }
+                        routes::replace_rule(config, key, rule)
+                    }).await
                 }
             },
         )
@@ -368,7 +453,7 @@ pub(super) fn mount(
                       uri: Uri,
                       headers: HeaderMap,
                       ApiJson(batch): ApiJson<BatchEnable>| async move {
-                    let kind = admin.batch_change_kind(accepted, source, &uri, &headers)
+                    let kind = admin.guarded_change_kind(ChangeKind::Restart, accepted, source, &uri, &headers)
                         .map_err(|error| Failure::Api(error.status, error.message))?;
                     let tag = preview_header(&headers, PORTFORWARD_LISTENER_PREVIEW, "invalid port forwarding preview receipt")
                         .map_err(|error| Failure::Api(error.status, error.message))?;
@@ -431,15 +516,16 @@ pub(super) fn mount(
 }
 
 impl PortforwardAdmin {
-    fn batch_change_kind(
+    fn guarded_change_kind(
         &self,
+        unguarded: ChangeKind,
         accepted: Option<Extension<TcpAcceptedAt>>,
         source: Option<Extension<fg_net::ClientAddr>>,
         uri: &Uri,
         headers: &HeaderMap,
     ) -> Result<ChangeKind, ApiError> {
         if !confirmation_requested(headers)? {
-            return Ok(ChangeKind::Restart);
+            return Ok(unguarded);
         }
         let Some((settings, accounts)) = &self.guarded else {
             return Err(ApiError::new(
@@ -635,20 +721,22 @@ mod tests {
         };
         let listener: SocketAddr = "127.0.0.1:16443".parse()?;
 
-        let unchanged = check_saved_listeners(&store, enable, |tcp, udp| {
+        let unchanged = check_saved_candidate(&store, |config| {
+            let (tcp, udp) = enable(config)?;
             assert_eq!(tcp, [listener]);
             assert!(udp.is_empty());
-            Vec::new()
+            Ok(())
         })
         .expect("the probed configuration is still current");
-        assert!(unchanged.0.is_empty());
+        assert_eq!(unchanged.1.as_deref(), Some(before.as_slice()));
         assert!(store.raw_matches(CONFIG, Some(&before))?);
 
-        let changed = check_saved_listeners(&store, enable, |_, _| {
+        let changed = check_saved_candidate(&store, |config| {
+            enable(config)?;
             store
                 .save(CONFIG, &saved("afterx"))
                 .expect("replace the saved configuration");
-            Vec::new()
+            Ok(())
         });
         assert!(
             matches!(changed, Err(error) if error.status == StatusCode::CONFLICT
@@ -660,18 +748,16 @@ mod tests {
 
         let mut rule = Rule::deserialize(&saved("before")["rules"][0])?;
         rule.enable = true;
-        let replacement = check_saved_listeners(
-            &store,
-            |config| replacement_listeners(config, "probe".to_owned(), rule),
-            |tcp, udp| {
-                assert_eq!(tcp, [listener]);
-                assert!(udp.is_empty());
-                store
-                    .save(CONFIG, &saved("before"))
-                    .expect("restore the differently named configuration");
-                Vec::new()
-            },
-        );
+        let replacement = check_saved_candidate(&store, |config| {
+            let (tcp, udp, eligible) = replacement_listeners(config, "probe", rule)?;
+            assert_eq!(tcp, [listener]);
+            assert!(udp.is_empty());
+            assert!(!eligible);
+            store
+                .save(CONFIG, &saved("before"))
+                .expect("restore the differently named configuration");
+            Ok(())
+        });
         assert!(
             matches!(replacement, Err(error) if error.status == StatusCode::CONFLICT
             && error.message == "port forwarding configuration changed during preflight")
