@@ -1919,10 +1919,17 @@ mod tests {
             assert_eq!(error.to_string(), "sync recovered configuration files");
             assert_eq!(fs::read(&state)?, latched);
 
+            let syncs = std::cell::Cell::new(0);
             let recovered = recover_with_sync(store.dir(), SystemTime::now(), |dir| {
-                assert_eq!(fs::read(&state)?, latched);
+                match syncs.get() {
+                    0 => assert_eq!(fs::read(&state)?, latched),
+                    1 => assert!(!state.exists()),
+                    _ => panic!("unexpected additional directory sync"),
+                }
+                syncs.set(syncs.get() + 1);
                 sync_directory(dir)
             })?;
+            assert_eq!(syncs.get(), 2);
             assert_eq!(recovered.reason, Some(RollbackReason::Manual));
             assert_eq!(recovered.rolled_back, [SETTINGS]);
             assert_eq!(store.load_raw(SETTINGS)?.as_deref(), original);
