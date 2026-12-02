@@ -8,14 +8,22 @@ use crate::{
     list::{Pager, filter_sorted},
 };
 
+mod listener_append;
+
+use listener_append::{Editor, ListenerAppend};
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Rule {
+    #[serde(default)]
+    key: String,
     name: String,
     enable: bool,
     protocols: Vec<Network>,
     listen_address: String,
     listen_ports: String,
+    listening: Option<bool>,
+    auto_firewall: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -72,11 +80,12 @@ fn notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn ProtocolView() -> impl IntoView {
+pub fn ProtocolView(administrator: bool) -> impl IntoView {
     let rules =
         Action::new_local(|_: &()| async { api::get::<Vec<Rule>>("api/protoroute/rules").await });
     let query = RwSignal::new(String::new());
     let pager = Pager::new("gately.pageSize.protoroute");
+    let editor = administrator.then(Editor::new);
     Effect::new(move |_| {
         rules.value().with(|snapshot| {
             if let Some(Ok(rules)) = snapshot {
@@ -90,9 +99,13 @@ pub fn ProtocolView() -> impl IntoView {
         <section class="overview configuration-view protocol-view" aria-labelledby="protocol-heading">
             <div class="overview-heading">
                 <h1 id="protocol-heading">"协议分流"</h1>
-                <button type="button" class="quiet" disabled=move || rules.pending().get()
+                <button type="button" class="quiet"
+                    disabled=move || rules.pending().get() || editor.is_some_and(Editor::busy)
                     on:click=move |_| {
-                        if !rules.pending().get_untracked() {
+                        if !rules.pending().get_untracked() && !editor.is_some_and(Editor::busy_untracked) {
+                            if let Some(editor) = editor {
+                                editor.clear();
+                            }
                             rules.dispatch(());
                         }
                     }>"刷新规则"</button>
@@ -103,8 +116,15 @@ pub fn ProtocolView() -> impl IntoView {
                 <div class="configuration-toolbar">
                     <label for="protocol-rule-filter">"筛选规则"</label>
                     <input id="protocol-rule-filter" type="search" maxlength="128"
+                        disabled=move || editor.is_some_and(Editor::busy)
                         on:input=move |event| {
+                            if editor.is_some_and(Editor::busy_untracked) {
+                                return;
+                            }
                             batch(|| {
+                                if let Some(editor) = editor {
+                                    editor.clear();
+                                }
                                 query.set(event_target_value(&event));
                                 pager.reset();
                             });
@@ -114,9 +134,10 @@ pub fn ProtocolView() -> impl IntoView {
                     None => status("正在读取分流规则…").into_any(),
                     Some(Err(error)) => status(notice(error)).into_any(),
                     Some(Ok(rules)) if rules.is_empty() => status("暂无分流规则。").into_any(),
-                    Some(Ok(rules)) => rule_table(rules, &query.get(), pager),
+                    Some(Ok(snapshot)) => rule_table(snapshot, &query.get(), pager, editor, rules.pending()),
                 })}
             </section>
+            {editor.map(|editor| view! { <ListenerAppend editor/> })}
         </section>
     }
 }
@@ -136,7 +157,13 @@ fn filter_rules<'a>(rules: &'a [Rule], query: &str) -> Vec<&'a Rule> {
     )
 }
 
-fn rule_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
+fn rule_table(
+    rules: &[Rule],
+    query: &str,
+    pager: Pager,
+    editor: Option<Editor>,
+    pending: Memo<bool>,
+) -> AnyView {
     let matching = filter_rules(rules, query);
     if matching.is_empty() {
         return status("没有匹配的分流规则。").into_any();
@@ -150,6 +177,19 @@ fn rule_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
             let network = rule.network_label();
             let listen = rule.listen_label();
             let enabled = rule.enable;
+            let append = editor.and_then(|editor| {
+                let selection = listener_append::selection(rule, rules)?;
+                let accessible = format!("为 {} 追加回环端口", rule.name);
+                Some(view! {
+                    <button type="button" class="quiet" aria-label=accessible
+                        disabled=move || pending.get() || editor.busy()
+                        on:click=move |_| {
+                            if !pending.get_untracked() && !editor.busy_untracked() {
+                                editor.select(selection.clone());
+                            }
+                        }>"追加回环端口"</button>
+                })
+            });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
@@ -158,6 +198,7 @@ fn rule_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
                     <td><span class="module-status" class:enabled=enabled>
                         {if enabled { "已启用" } else { "已停用" }}
                     </span></td>
+                    {editor.map(|_| view! { <td>{append}</td> })}
                 </tr>
             }
         })
@@ -167,7 +208,9 @@ fn rule_table(rules: &[Rule], query: &str, pager: Pager) -> AnyView {
         <div class="configuration-table">
             <table>
                 <thead><tr><th scope="col">"名称"</th><th scope="col">"监听协议"</th>
-                    <th scope="col">"配置监听"</th><th scope="col">"配置状态"</th></tr></thead>
+                    <th scope="col">"配置监听"</th><th scope="col">"配置状态"</th>
+                    {editor.map(|_| view! { <th scope="col">"操作"</th> })}
+                </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>

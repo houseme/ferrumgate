@@ -636,7 +636,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Web => view! { <web_view::WebView administrator/> }.into_any(),
             Route::Certificates => view! { <cert_view::CertView administrator/> }.into_any(),
             Route::Forward => view! { <forward_view::ForwardView administrator/> }.into_any(),
-            Route::Protocol => view! { <protocol_view::ProtocolView/> }.into_any(),
+            Route::Protocol => view! { <protocol_view::ProtocolView administrator/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView administrator/> }.into_any(),
             Route::FileBrowser => view! { <filebrowser_view::FileBrowserView administrator/> }.into_any(),

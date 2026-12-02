@@ -223,6 +223,58 @@ pub(crate) async fn post<T: DeserializeOwned>(
     json(&checked("POST", path, Some(encode(data)?), None).await?).await
 }
 
+const PROTOCOL_LISTENER_PREVIEW: &str = "x-ferrumgate-protoroute-preview";
+
+pub(crate) async fn preview_protocol_listener(
+    path: &str,
+    port: u16,
+) -> Result<Option<String>, Error> {
+    let body = encode(&serde_json::json!({"port": port}))?;
+    let response = checked("POST", path, Some(body), None).await?;
+    let findings = json::<Vec<serde::de::IgnoredAny>>(&response).await?;
+    if !findings.is_empty() {
+        return Ok(None);
+    }
+    let receipt = response
+        .headers()
+        .get(PROTOCOL_LISTENER_PREVIEW)
+        .map_err(|_| Error::BadResponse)?
+        .filter(|value| {
+            value.len() == 43
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .ok_or(Error::BadResponse)?;
+    Ok(Some(receipt))
+}
+
+pub(crate) async fn stage_protocol_listener(
+    path: &str,
+    port: u16,
+    receipt: String,
+) -> Result<(), Error> {
+    #[derive(Deserialize)]
+    struct Saved {
+        ok: bool,
+    }
+
+    let body = RequestBody::Json(
+        serde_json::json!({"port": port}).to_string(),
+        None,
+        Some(RequestHeader::ProtocolListenerPreview(receipt)),
+    );
+    let response = checked("POST", path, Some(body), None).await?;
+    let activation = response
+        .headers()
+        .get("x-ferrumgate-activation")
+        .map_err(|_| Error::BadResponse)?;
+    if !json::<Saved>(&response).await?.ok || activation.as_deref() != Some("restart") {
+        return Err(Error::BadResponse);
+    }
+    Ok(())
+}
+
 pub(crate) async fn upload_backup_preflight<T: DeserializeOwned>(
     file: web_sys::File,
     signal: web_sys::AbortSignal,
@@ -569,6 +621,7 @@ enum RequestBody {
 enum RequestHeader {
     ArtifactProof(String),
     BackupPassword(BackupPassword),
+    ProtocolListenerPreview(String),
 }
 
 fn encode(value: &impl Serialize) -> Result<RequestBody, Error> {
@@ -651,6 +704,12 @@ async fn fetch(
         let (name, value) = match header {
             RequestHeader::ArtifactProof(value) => (ARTIFACT_PROOF, value),
             RequestHeader::BackupPassword(BackupPassword(value)) => (BACKUP_PASSWORD, value),
+            RequestHeader::ProtocolListenerPreview(value) => {
+                headers
+                    .set("x-gately-confirm", "1")
+                    .map_err(|_| Error::BadResponse)?;
+                (PROTOCOL_LISTENER_PREVIEW, value)
+            }
         };
         headers.set(name, &value).map_err(|_| Error::BadResponse)?;
     }
