@@ -52,8 +52,20 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/webservice/settings", "put", "webservice:write"),
         ("/api/webservice/sites/batch", "post", "webservice:write"),
         ("/api/webservice/import/npm", "post", "webservice:write"),
+        (
+            "/api/webservice/listeners/{listener}/sites/{site}/upstream-ca",
+            "get",
+            "webservice:read",
+        ),
+        (
+            "/api/webservice/listeners/{listener}/sites/{site}/upstream-ca",
+            "put",
+            "webservice:write",
+        ),
         ("/api/portforward/rules", "get", "portforward:read"),
         ("/api/ssl/certs/{key}", "put", "ssl:write"),
+        ("/api/ssl/certs/{key}/rotation", "get", "ssl:read"),
+        ("/api/ssl/certs/{key}/rotation", "put", "ssl:write"),
         ("/api/ssl/certs-delete", "post", "ssl:write"),
         ("/api/status", "get", "status:read"),
         ("/api/system/info", "get", "status:read"),
@@ -74,6 +86,9 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/system/confirm/rollback", "post"),
         ("/api/system/upgrade/checksums/preflight", "post"),
         ("/api/system/upgrade/artifact/verify", "post"),
+        ("/api/system/upgrade/artifact/stage", "get"),
+        ("/api/system/upgrade/artifact/stage", "post"),
+        ("/api/system/upgrade/artifact/stage", "delete"),
         ("/api/audit", "get"),
         ("/api/webservice/panels/{key}/links", "get"),
         ("/api/webservice/listeners/{key}/port/preview", "post"),
@@ -87,6 +102,18 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
     }
     let artifact = &spec["paths"]["/api/system/upgrade/artifact/verify"]["post"];
     assert_eq!(artifact["x-upload-max-bytes"], 128 * 1024 * 1024);
+    assert_eq!(
+        spec["paths"]["/api/system/upgrade/artifact/stage"]["post"]["x-upload-max-bytes"],
+        128 * 1024 * 1024
+    );
+    assert_eq!(
+        spec["paths"]["/api/webservice/listeners/{listener}/sites/{site}/upstream-ca"]["put"]["x-upload-max-bytes"],
+        1024
+    );
+    assert_eq!(
+        spec["paths"]["/api/ssl/certs/{key}/rotation"]["put"]["x-upload-max-bytes"],
+        4 * 1024 * 1024
+    );
     assert_eq!(
         artifact["requestBody"]["content"]["application/octet-stream"]["schema"]["format"],
         "binary"
@@ -821,8 +848,10 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
         let recheck = &spec["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
         let candidate_path = "/api/system/restore/candidate";
         let candidate_recheck_path = "/api/system/restore/candidate/recheck";
+        let apply_retention_path = "/api/system/restore/candidate/apply-backup-retention";
         let candidate = &spec["paths"][candidate_path];
         let candidate_recheck = &spec["paths"][candidate_recheck_path]["post"];
+        let apply_retention = &spec["paths"][apply_retention_path]["post"];
         if cfg!(unix) && modules.contains(&"backup") {
             assert_eq!(download["x-token-allowed"], false);
             assert_eq!(download["x-stream"], true);
@@ -842,6 +871,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert_eq!(recheck["x-upload-max-bytes"], 4 * 1024);
             assert!(markdown.contains(candidate_path));
             assert!(markdown.contains(candidate_recheck_path));
+            assert!(markdown.contains(apply_retention_path));
             for method in ["get", "post", "delete"] {
                 assert_eq!(candidate[method]["x-token-allowed"], false);
             }
@@ -850,6 +880,8 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
                 fg_backup::limits::MAX_RESTORE_CANDIDATE_BYTES as u64
             );
             assert_eq!(candidate_recheck["x-token-allowed"], false);
+            assert_eq!(apply_retention["x-token-allowed"], false);
+            assert_eq!(apply_retention["x-upload-max-bytes"], 1024);
         } else {
             assert!(download.is_null());
             assert!(preflight.is_null());
@@ -857,6 +889,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
             assert!(recheck.is_null());
             assert!(candidate.is_null());
             assert!(candidate_recheck.is_null());
+            assert!(apply_retention.is_null());
         }
         for path in [
             "/api/notify/channels/{key}/webhook-bearer",

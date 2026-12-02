@@ -62,6 +62,8 @@
 | PUT | `/api/webservice/auth-users/{id}/password` | Stage a shared Web user password reset | !denied |
 | POST | `/api/webservice/listeners/{key}/port/preview` | Preflight a new port for the saved primary loopback Web listener | !denied |
 | PUT | `/api/webservice/listeners/{key}/port` | Stage a guarded restart on a new port for the saved primary loopback Web listener | !denied |
+| GET | `/api/webservice/listeners/{listener}/sites/{site}/upstream-ca` | Read the saved CA filename and revision of an enabled HTTPS proxy site | webservice:read |
+| PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-ca` | Conditionally save only the CA filename of an enabled HTTPS proxy site | webservice:write |
 | POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
 | GET | `/api/webservice/listeners` | List configured Web listeners | webservice:read |
 | POST | `/api/webservice/listeners` | Create a Web listener | webservice:write |
@@ -89,6 +91,8 @@
 | PUT | `/api/portforward/rules-group` | Change port forwarding rule groups | portforward:write |
 | POST | `/api/portforward/rules-delete` | Delete port forwarding rules | portforward:write |
 | PUT | `/api/portforward/settings` | Replace port forwarding settings | portforward:write |
+| GET | `/api/ssl/certs/{key}/rotation` | Read saved uploaded certificate metadata and its rotation revision | ssl:read |
+| PUT | `/api/ssl/certs/{key}/rotation` | Stage uploaded certificate PEM against an observed rotation revision | ssl:write |
 | GET | `/api/ssl/certs` | List certificate entries | ssl:read |
 | POST | `/api/ssl/certs` | Register an uploaded certificate | ssl:write |
 | POST | `/api/ssl/certs/{key}/copy` | Copy an uploaded certificate as a disabled entry | ssl:write |
@@ -103,6 +107,9 @@
 | GET | `/api/system/update/state` | Get cached update status | status:read |
 | POST | `/api/system/upgrade/checksums/preflight` | Verify a release checksum manifest and read one signed artifact digest | !denied |
 | POST | `/api/system/upgrade/artifact/verify` | Stream and verify a release artifact against a prepared signed checksum | !denied |
+| POST | `/api/system/upgrade/artifact/stage` | Verify and stage one release artifact privately for up to five minutes | !denied |
+| GET | `/api/system/upgrade/artifact/stage` | Read the current private release artifact staging receipt | !denied |
+| DELETE | `/api/system/upgrade/artifact/stage` | Discard the matching private staged release artifact | !denied |
 | POST | `/api/system/probe` | Probe backend connectivity | !denied |
 | POST | `/api/system/selfcheck` | Run local system self-checks | !denied |
 | GET | `/api/system/storage` | Get storage usage by category | system:read |
