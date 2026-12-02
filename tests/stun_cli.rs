@@ -19,8 +19,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    net::{TcpStream, UdpSocket},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream, UdpSocket},
     process::{Child, Command},
     time::{sleep, timeout},
 };
@@ -194,6 +194,96 @@ async fn assert_stun_selfcheck(admin: SocketAddr, cookie: &str, count: &str) -> 
         "status": "info",
         "params": {"channels": count, "ready": count},
     })));
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_tcp_stun_uses_its_outbound_source_and_follows_live_policy() -> Result<()> {
+    let peer = TcpListener::bind("127.0.0.1:0").await?;
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save("ferrumgate", &json!({ "restrictOutbound": true }))?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-stun$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-stun-tcp-tests",
+        }),
+    )?;
+    store.save(
+        "stun",
+        &json!({
+            "settings": {"enable": true},
+            "rules": [{
+                "key": "012345abcdef", "name": "loopback TCP", "enable": true,
+                "protocol": "tcp", "bind": {"mode": "ip", "ip": "127.0.0.1"},
+                "localPort": 0, "stunServers": [peer.local_addr()?.to_string()],
+                "heartbeatInterval": 20000, "disableCheck": true, "disableForward": true,
+            }]
+        }),
+    )?;
+    let (accounts, _) = AccountManager::open(store.clone(), None)?;
+    let session = accounts
+        .login("operator", "Fixture-stun$123")?
+        .context("fixture admin session")?;
+    let cookie = format!("gately_token={}", session.token);
+    drop(accounts);
+    let manager = TokenManager::open(store, ["stun".into()], Instant::now())?;
+    let (_, token) = manager.create(
+        TokenInput {
+            name: "fixture".into(),
+            scopes: vec!["stun:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    drop(manager);
+    let bearer = format!("Bearer {token}");
+    let (mut fgate, admin) = start(directory.path()).await?;
+    await_mapping(admin, &bearer, None).await?;
+    assert!(
+        timeout(Duration::from_millis(100), peer.accept())
+            .await
+            .is_err()
+    );
+
+    for _ in 0..2 {
+        update_policy(admin, &cookie, false).await?;
+        let (mut stream, source) = timeout(DEADLINE, peer.accept()).await??;
+        assert_eq!(source.ip(), "127.0.0.1".parse::<std::net::IpAddr>()?);
+        let mut request = [0; message::HEADER_LEN];
+        timeout(DEADLINE, stream.read_exact(&mut request)).await??;
+        let tx = message::message_tx_id(&request).context("TCP binding request")?;
+        let response = message::encode_binding_response(tx, source);
+        timeout(DEADLINE, stream.write_all(&response)).await??;
+        let mapped = source.to_string();
+        await_mapping(admin, &bearer, Some(&mapped)).await?;
+        let (status, rules) = call(
+            admin,
+            Method::GET,
+            RULES,
+            Some((header::AUTHORIZATION, &bearer)),
+            Bytes::new(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rules[0]["protocol"], "tcp");
+        assert_eq!(rules[0]["status"]["localAddr"], mapped);
+        assert_eq!(rules[0]["status"]["publicAddr"], mapped);
+
+        update_policy(admin, &cookie, true).await?;
+        await_mapping(admin, &bearer, None).await?;
+        assert_eq!(timeout(DEADLINE, stream.read(&mut [0])).await??, 0);
+        assert!(
+            timeout(Duration::from_millis(100), peer.accept())
+                .await
+                .is_err()
+        );
+    }
+    fgate.kill().await?;
     Ok(())
 }
 

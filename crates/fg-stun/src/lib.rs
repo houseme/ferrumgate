@@ -85,7 +85,7 @@ impl Module {
         Ok(Self::from_config(store, deps, config, None))
     }
 
-    /// Prepares explicit UDP channels controlled by the live outbound policy.
+    /// Prepares explicit directory channels controlled by the live outbound policy.
     pub fn configured(
         store: Arc<ConfigStore>,
         events: EventBus,
@@ -133,7 +133,11 @@ impl Module {
             );
         }
         let config = Arc::new(AsyncRwLock::new(config));
-        let runtime = Arc::new(Runtime::new(config.clone(), deps.events, deps.fw_open));
+        let mut runtime = Runtime::new(config.clone(), deps.events, deps.fw_open);
+        if outbound.is_some() {
+            runtime = runtime.for_directory();
+        }
+        let runtime = Arc::new(runtime);
         let persist_store = Arc::clone(&store);
         let persist: PersistFn = Arc::new(move |config: &FileConfig| {
             persist_store

@@ -188,6 +188,7 @@ pub struct Runtime {
     snapshot: Arc<ArcSwap<RuntimeSnapshot>>,
     events: Option<EventBus>,
     fw_open: Option<Arc<Group>>,
+    directory: bool,
     exec_root: CancellationToken,
     tasks: Arc<tokio::sync::Mutex<JoinSet<()>>>,
     /// Live task count; wakes the module loop so a manual restart's new
@@ -225,6 +226,7 @@ impl Runtime {
             })),
             events,
             fw_open,
+            directory: false,
             exec_root: CancellationToken::new(),
             tasks: Arc::new(tokio::sync::Mutex::new(JoinSet::new())),
             task_count_tx,
@@ -239,6 +241,11 @@ impl Runtime {
             next_loop_id: AtomicU64::new(1),
             inflight_ops: AtomicUsize::new(0),
         }
+    }
+
+    pub(crate) fn for_directory(mut self) -> Self {
+        self.directory = true;
+        self
     }
 
     /// The change hook for the routes: bumps the generation so the module
@@ -259,18 +266,31 @@ impl Runtime {
     /// Resolves an active rule by key or unique name, with keys taking precedence.
     pub fn mapped_endpoint(&self, rule: &str) -> Option<SocketAddr> {
         let snapshot = self.snapshot.load();
+        let endpoint = |entry: &EntryStatus| {
+            if self.exports_mapping(entry.protocol) {
+                entry.public_addr
+            } else {
+                None
+            }
+        };
         if let Ok(index) = snapshot
             .entries
             .binary_search_by(|entry| entry.key.as_str().cmp(rule))
         {
-            return snapshot.entries[index].public_addr;
+            return endpoint(&snapshot.entries[index]);
         }
         let mut matches = snapshot.entries.iter().filter(|entry| entry.name == rule);
         let entry = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        entry.public_addr
+        endpoint(entry)
+    }
+
+    // Directory TCP is a diagnostic observation, not a mapping for other
+    // modules to consume or publish.
+    fn exports_mapping(&self, protocol: Proto) -> bool {
+        !self.directory || protocol != Proto::Tcp
     }
 
     /// Prometheus samples for the global metrics endpoint.
@@ -641,7 +661,9 @@ impl Runtime {
                     new = %new,
                     "STUN mapping changed"
                 );
-                if let Some(bus) = &self.events {
+                if self.exports_mapping(handle.protocol)
+                    && let Some(bus) = &self.events
+                {
                     // Subscribers resolve the new endpoint from the snapshot.
                     self.publish();
                     bus.publish_with(|| {
@@ -687,6 +709,9 @@ impl Runtime {
         changed: bool,
         token: &CancellationToken,
     ) {
+        if !self.exports_mapping(handle.protocol) {
+            return;
+        }
         let is_change = {
             let mut last = handle.notify.last_notified.lock().expect("notify lock");
             let previous = *last;
@@ -1092,6 +1117,9 @@ async fn entry_loop(
             };
             run_channel(&runtime, &rule, local, &token, &handle, channel).await;
         }
+        Proto::Tcp if runtime.directory => {
+            tcp_channel(&runtime, servers, Some(bind), &token, &handle, &timing).await;
+        }
         Proto::Tcp => {
             let Some(listener) = retry_opt(&token, 3, || TcpListener::bind(bind)).await else {
                 runtime.set_last_error(&key, Some("绑定本地端口失败".to_owned()));
@@ -1112,7 +1140,7 @@ async fn entry_loop(
             let channel = async {
                 tokio::join!(
                     async {
-                        tcp_channel(&runtime, servers, &tcp_token, &handle, &timing).await;
+                        tcp_channel(&runtime, servers, None, &tcp_token, &handle, &timing).await;
                         tcp_token.cancel();
                     },
                     async {
@@ -1325,13 +1353,12 @@ async fn udp_channel(
     }
 }
 
-/// The TCP channel: binding rounds on a persistent control connection to
-/// the STUN server; the local listener stays bound for the future inbound
-/// pipe, and the reachability probe dials the channel's own public
-/// endpoint.
+/// Drives binding rounds on a persistent TCP control connection. Directory
+/// diagnostics pin its source address and publish the actual local endpoint.
 async fn tcp_channel(
     runtime: &Arc<Runtime>,
     servers: Vec<SocketAddr>,
+    local_bind: Option<SocketAddr>,
     token: &CancellationToken,
     handle: &Arc<EntryHandle>,
     timing: &Timings,
@@ -1350,11 +1377,23 @@ async fn tcp_channel(
                 Action::SendBinding => {
                     channel.mark_attempt(SystemTime::now());
                     runtime.inflight_ops.fetch_add(1, Ordering::SeqCst);
-                    let result =
-                        tcp_binding_round(&mut control, &servers, timing.stun_timeout, token).await;
+                    let result = tcp_binding_round(
+                        &mut control,
+                        &servers,
+                        local_bind,
+                        timing.stun_timeout,
+                        token,
+                    )
+                    .await;
                     runtime.inflight_ops.fetch_sub(1, Ordering::SeqCst);
                     if token.is_cancelled() {
                         return;
+                    }
+                    if local_bind.is_some() {
+                        let local = control
+                            .as_ref()
+                            .and_then(|(_, stream)| stream.local_addr().ok());
+                        runtime.update_view(key, |view| view.local_addr = local);
                     }
                     match result {
                         Ok(QueryOutcome { mapped, .. }) => {
@@ -1382,6 +1421,9 @@ async fn tcp_channel(
                     runtime.publish();
                 }
                 Action::Check => {
+                    if local_bind.is_some() {
+                        continue;
+                    }
                     let Some(public) = channel.state().mapped() else {
                         continue;
                     };
@@ -1432,6 +1474,7 @@ async fn wait_for(channel: &Channel, timing: &Timings, token: &CancellationToken
 async fn tcp_binding_round(
     control: &mut Option<(SocketAddr, TcpStream)>,
     servers: &[SocketAddr],
+    local_bind: Option<SocketAddr>,
     timeout: Duration,
     token: &CancellationToken,
 ) -> Result<QueryOutcome, Vec<ClientError>> {
@@ -1452,7 +1495,7 @@ async fn tcp_binding_round(
         }
     }
     for server in servers {
-        let mut stream = match client::connect_tcp(*server, timeout, token).await {
+        let mut stream = match client::connect_tcp_from(*server, local_bind, timeout, token).await {
             Ok(stream) => stream,
             Err(ClientError::Cancelled) => return Err(vec![ClientError::Cancelled]),
             Err(error) => {
@@ -1619,6 +1662,28 @@ mod tests {
                 last_notified: Mutex::new(None),
             }),
         })
+    }
+
+    #[test]
+    fn directory_tcp_observations_are_not_mapping_inputs() {
+        let config = Arc::new(AsyncRwLock::new(FileConfig::default()));
+        let runtime = Runtime::new(config, None, None).for_directory();
+        let mut tcp = handle_with("diagnostic", "ready");
+        Arc::get_mut(&mut tcp).unwrap().protocol = Proto::Tcp;
+        let udp = handle_with("mapping", "ready");
+        let address = "127.0.0.1:10000".parse().unwrap();
+        for handle in [&tcp, &udp] {
+            handle.view.lock().unwrap().public_addr = Some(address);
+            runtime
+                .handles
+                .lock()
+                .unwrap()
+                .insert(handle.key.clone(), Arc::clone(handle));
+        }
+        runtime.publish();
+        assert_eq!(runtime.snapshot().entries[0].public_addr, Some(address));
+        assert_eq!(runtime.mapped_endpoint("diagnostic"), None);
+        assert_eq!(runtime.mapped_endpoint("mapping"), Some(address));
     }
 
     #[tokio::test]

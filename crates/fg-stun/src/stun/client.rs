@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
 use super::message::{self, StunError, TxId};
@@ -277,7 +277,24 @@ pub async fn connect_tcp(
     timeout: Duration,
     token: &CancellationToken,
 ) -> Result<TcpStream, ClientError> {
-    let connect = TcpStream::connect(server);
+    connect_tcp_from(server, None, timeout, token).await
+}
+
+pub(crate) async fn connect_tcp_from(
+    server: SocketAddr,
+    local_bind: Option<SocketAddr>,
+    timeout: Duration,
+    token: &CancellationToken,
+) -> Result<TcpStream, ClientError> {
+    let connect = async {
+        if let Some(local) = local_bind {
+            let socket = TcpSocket::new_v4()?;
+            socket.bind(local)?;
+            socket.connect(server).await
+        } else {
+            TcpStream::connect(server).await
+        }
+    };
     tokio::select! {
         biased;
         _ = token.cancelled() => Err(ClientError::Cancelled),

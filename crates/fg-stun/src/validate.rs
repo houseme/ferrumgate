@@ -5,7 +5,7 @@
 //! instead of stopping at the first.
 
 use crate::model::{
-    AccessConfig, Bind, BindMode, FileConfig, Rule, Settings, WebhookConfig, limits,
+    AccessConfig, Bind, BindMode, FileConfig, Proto, Rule, Settings, WebhookConfig, limits,
 };
 
 /// Webhook methods a rule or the settings may use.
@@ -44,10 +44,10 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
     config
 }
 
-// The production entry point uses only explicit numeric UDP peers. Validate
-// before normalizing so omitted or invalid peers cannot select the defaults.
+// The production entry point uses explicit numeric peers. Validate before
+// normalization so omitted or invalid peers cannot select the defaults.
 pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig> {
-    use std::net::{IpAddr, SocketAddr};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use anyhow::ensure;
 
@@ -69,6 +69,7 @@ pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig
         "STUN settings.stunServers requires explicit unicast IP:port peers",
     );
     let global_servers = !config.settings.stun_servers.is_empty();
+    let mut tcp_rule = false;
     for (index, rule) in config.rules.iter().enumerate() {
         ensure!(
             explicit_peers(&rule.stun_servers),
@@ -87,8 +88,8 @@ pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig
             "STUN rules[{index}] requires explicit peers"
         );
         ensure!(
-            rule.protocol == crate::Proto::Udp && rule.bind.mode == BindMode::Ip,
-            "STUN rules[{index}] requires UDP with an explicit IP bind",
+            rule.bind.mode == BindMode::Ip,
+            "STUN rules[{index}] requires an explicit IP bind",
         );
         ensure!(
             rule.disable_check,
@@ -103,6 +104,38 @@ pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig
             !rule.script_enable && webhook.url.trim().is_empty(),
             "STUN rules[{index}] uses unsupported notification settings",
         );
+        if rule.protocol == Proto::Tcp {
+            ensure!(
+                !tcp_rule,
+                "managed STUN supports only one enabled TCP diagnostic rule"
+            );
+            tcp_rule = true;
+            ensure!(
+                !rule.use_global_servers
+                    && peers.len() == 1
+                    && matches!(
+                        peers[0].trim().parse::<SocketAddr>(),
+                        Ok(SocketAddr::V4(peer)) if peer.ip().is_loopback()
+                    )
+                    && rule
+                        .bind
+                        .ip
+                        .trim()
+                        .parse::<Ipv4Addr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+                    && rule.local_port == 0,
+                "STUN rules[{index}] TCP diagnostic requires one explicit IPv4 loopback peer and source with localPort 0",
+            );
+            ensure!(
+                rule.disable_forward
+                    && !rule.auto_firewall
+                    && !rule.upnp
+                    && !rule.natpmp
+                    && rule.keep_alive_servers.is_empty(),
+                "STUN rules[{index}] TCP diagnostic does not support forwarding, gateway mappings, firewall openings or extra keep-alive targets",
+            );
+            continue;
+        }
         ensure!(
             !rule.auto_firewall || !rule.disable_forward,
             "STUN rules[{index}] autoFirewall requires UDP forwarding",
@@ -954,6 +987,56 @@ mod tests {
         let mut mapping = config;
         mapping.rules[0].upnp = true;
         assert!(normalize_managed(mapping).is_err());
+    }
+
+    #[test]
+    fn managed_tcp_diagnostics_require_one_loopback_source_and_peer() {
+        let mut rule = base_rule();
+        rule.enable = true;
+        rule.protocol = Proto::Tcp;
+        rule.disable_check = true;
+        rule.disable_forward = true;
+        rule.bind = Bind {
+            mode: BindMode::Ip,
+            ip: "127.0.0.1".into(),
+            ..Bind::default()
+        };
+        rule.stun_servers = vec!["127.0.0.1:3478".into()];
+        let config = FileConfig {
+            settings: Settings {
+                enable: true,
+                stun_servers: vec!["127.0.0.1:3478".into()],
+                ..Settings::default()
+            },
+            rules: vec![rule],
+        };
+        assert!(normalize_managed(config.clone()).is_ok());
+
+        let invalid: [fn(&mut Rule); 12] = [
+            |rule| rule.bind.ip = "192.0.2.2".into(),
+            |rule| rule.bind.ip = "::1".into(),
+            |rule| rule.stun_servers[0] = "192.0.2.1:3478".into(),
+            |rule| rule.stun_servers[0] = "[::1]:3478".into(),
+            |rule| rule.stun_servers.push("127.0.0.1:3479".into()),
+            |rule| rule.use_global_servers = true,
+            |rule| rule.local_port = 3478,
+            |rule| rule.disable_check = false,
+            |rule| rule.disable_forward = false,
+            |rule| rule.auto_firewall = true,
+            |rule| rule.upnp = true,
+            |rule| rule.keep_alive_servers.push("127.0.0.1:80".into()),
+        ];
+        for apply in invalid {
+            let mut config = config.clone();
+            apply(&mut config.rules[0]);
+            assert!(normalize_managed(config).is_err());
+        }
+
+        let mut two = config;
+        let mut second = two.rules[0].clone();
+        second.key = "second".into();
+        two.rules.push(second);
+        assert!(normalize_managed(two).is_err());
     }
 
     #[test]
