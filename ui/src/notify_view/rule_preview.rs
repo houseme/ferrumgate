@@ -3,20 +3,11 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::SubmitEvent;
 
-use super::{notice, valid_event};
+use super::{notice, valid_event, valid_item_key};
 use crate::api::{self, Error};
 
-pub(super) fn valid_rule_key(key: &str) -> bool {
-    !key.is_empty()
-        && key != "batch-delete"
-        && key.len() <= 64
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-}
-
 pub(super) fn preview_path(key: &str) -> Option<String> {
-    valid_rule_key(key).then(|| format!("api/notify/rules/{key}/preview"))
+    valid_item_key(key).then(|| format!("api/notify/rules/{key}/preview"))
 }
 
 const LEVELS: [(&str, &str); 3] = [("info", "信息"), ("warn", "警告"), ("error", "错误")];

@@ -11,13 +11,23 @@ use crate::{
 mod channels;
 mod rule_preview;
 mod webhook_draft;
+mod webhook_timeout;
 use channels::NotifyChannels;
-use rule_preview::{RulePreviewView, preview_path, valid_rule_key};
+use rule_preview::{RulePreviewView, preview_path};
 use webhook_draft::WebhookDraftView;
 
 const MAX_HISTORY: usize = 200;
 const CHANNELS_PATH: &str = "api/notify/channels";
 const CHANNEL_LIMIT: usize = 100;
+
+fn valid_item_key(key: &str) -> bool {
+    !key.is_empty()
+        && key != "batch-delete"
+        && key.len() <= 64
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -321,7 +331,7 @@ pub fn NotifyView(administrator: bool) -> impl IntoView {
                 }}
             </section>
             <NotifyRules administrator preview_events/>
-            <NotifyChannels/>
+            <NotifyChannels administrator/>
             {administrator.then(|| view! { <WebhookDraftView/> })}
         </section>
     }
@@ -426,7 +436,7 @@ fn rules_table(
             let event_count = rule.events.len();
             let channel_count = rule.channels.len();
             let key = rule.key.clone();
-            let can_preview = enabled && valid_rule_key(&key);
+            let can_preview = enabled && valid_item_key(&key);
             let preview_label = format!("预览规则匹配 · {name}");
             view! {
                 <tr>
