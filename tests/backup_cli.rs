@@ -487,6 +487,83 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             );
         }
         assert!(!preview.to_string().contains("fixture-archive-secret"));
+        let recheck_path = format!("{preflight_path}/recheck");
+        let expectation = json!({
+            "archiveSha256": digest.to_ascii_uppercase(),
+            "configurationRevision": configuration_revision(&preview)?,
+            "keepAccount": true
+        });
+        let recheck = |token: Option<&str>, cookie: Option<&str>, body: &Value| -> Result<_> {
+            let mut req = request(Method::POST, &recheck_path, token)?;
+            req.headers_mut()
+                .insert(header::CONTENT_TYPE, "application/json".parse()?);
+            if let Some(cookie) = cookie {
+                req.headers_mut().insert(header::COOKIE, cookie.parse()?);
+            }
+            *req.body_mut() = Full::new(serde_json::to_vec(body)?.into());
+            Ok(req)
+        };
+        for (token, cookie, status) in [
+            (None, None, StatusCode::UNAUTHORIZED),
+            (Some(reader.as_str()), None, StatusCode::FORBIDDEN),
+            (Some(writer.as_str()), None, StatusCode::FORBIDDEN),
+            (None, Some(viewer_cookie.as_str()), StatusCode::FORBIDDEN),
+            (None, Some(admin_cookie.as_str()), StatusCode::NO_CONTENT),
+        ] {
+            let (response, body) =
+                send_once(address, recheck(token, cookie, &expectation)?).await?;
+            assert_eq!(response.status, status);
+            if status == StatusCode::NO_CONTENT {
+                assert!(body.is_empty());
+            }
+        }
+        for (field, value, status) in [
+            ("archiveSha256", json!("invalid digest"), StatusCode::BAD_REQUEST),
+            ("archiveSha256", json!("f".repeat(64)), StatusCode::CONFLICT),
+            ("keepAccount", json!(false), StatusCode::CONFLICT),
+        ] {
+            let mut stale = expectation.clone();
+            stale[field] = value;
+            let (response, _) =
+                send_once(address, recheck(None, Some(&admin_cookie), &stale)?).await?;
+            assert_eq!(response.status, status);
+        }
+        {
+            let _transaction = fg_config::confirm::lock_for_restore(store.dir())?;
+            let (response, _) = send_once(
+                address,
+                recheck(None, Some(&admin_cookie), &expectation)?,
+            )
+            .await?;
+            assert_eq!(response.status, StatusCode::CONFLICT);
+        }
+        let replacement = fg_backup::archive::pack_entries(
+            &[fg_backup::archive::ArchiveEntry {
+                name: "fixture.json".into(),
+                data: br#"{"fixture":"different-backup"}"#.to_vec(),
+            }],
+            OffsetDateTime::UNIX_EPOCH,
+        )?;
+        std::fs::write(&archive, &replacement)?;
+        let (response, _) = send_once(
+            address,
+            recheck(None, Some(&admin_cookie), &expectation)?,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert_eq!(std::fs::read(&archive)?, replacement);
+        std::fs::write(&archive, &bytes)?;
+        let changed = br#"{"fixture":"concurrent-config"}"#;
+        store.write_raw("fixture", changed)?;
+        let (response, _) = send_once(
+            address,
+            recheck(None, Some(&admin_cookie), &expectation)?,
+        )
+        .await?;
+        assert_eq!(response.status, StatusCode::CONFLICT);
+        assert_eq!(store.load_raw("fixture")?.as_deref(), Some(changed.as_slice()));
+        store.write_raw("fixture", current.as_deref().context("fixture configuration")?)?;
+
         assert_eq!(store.load_raw("fixture")?, current);
         assert_eq!(
             store.load_raw("backup")?.as_deref(),
@@ -827,6 +904,15 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let verify = &doc["paths"]["/api/backup/local/{name}/verify"]["post"];
         assert_eq!(verify["x-token-allowed"], false);
         assert_eq!(verify["x-upload-max-bytes"], 1024);
+        let recheck = &doc["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
+        assert_eq!(recheck["x-token-allowed"], false);
+        assert_eq!(recheck["x-upload-max-bytes"], 4096);
+        assert!(recheck["responses"]["204"].is_object());
+        let recheck_fields = recheck["requestBody"]["content"]["application/json"]["schema"]
+            ["required"].as_array().context("required recheck fields")?;
+        for field in ["archiveSha256", "configurationRevision", "keepAccount"] {
+            assert!(recheck_fields.contains(&json!(field)));
+        }
         for path in [
             "/api/backup/secrets",
             "/api/backup/download/{name}",
@@ -983,6 +1069,24 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                         preview["changes"]["preserved"],
                         json!(["account.json", "tokens.json"])
                     );
+                    let recheck = Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("{path}/recheck"))
+                        .header(header::HOST, address.to_string())
+                        .header(header::COOKIE, &admin_cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Full::new(
+                            serde_json::to_vec(&json!({
+                                "archiveSha256": preview["archiveSha256"],
+                                "configurationRevision": preview["configurationRevision"],
+                                "keepAccount": true,
+                                "password": PREFLIGHT_PASSWORD
+                            }))?
+                            .into(),
+                        ))?;
+                    let (parts, response) = send_once(address, recheck).await?;
+                    assert_eq!(parts.status, StatusCode::NO_CONTENT);
+                    assert!(response.is_empty());
                     saved_comparison = comparison;
                 } else {
                     assert_eq!(preview["changes"]["preserved"], json!([]));

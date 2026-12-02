@@ -23,6 +23,9 @@ const SETTINGS_PATH: &str = "/api/backup/settings";
 const PREFLIGHT_PATH: &str = "/api/backup/local/{name}/preflight";
 
 #[cfg(unix)]
+const PREFLIGHT_RECHECK_PATH: &str = "/api/backup/local/{name}/preflight/recheck";
+
+#[cfg(unix)]
 const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 
 #[cfg(unix)]
@@ -49,6 +52,20 @@ struct LocalPreflightQuery {
     /// Preserve the current account and token files.
     #[serde(default = "default_keep_account")]
     keep_account: bool,
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LocalPreflightRecheck {
+    /// SHA-256 of the original archive bytes from the preview.
+    archive_sha256: String,
+    /// Configuration target revision from the same preview.
+    configuration_revision: String,
+    /// Account preservation policy selected for the preview.
+    keep_account: bool,
+    /// Decryption password for an encrypted archive.
+    password: Option<String>,
 }
 
 #[cfg(unix)]
@@ -163,6 +180,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             );
         let preflight = manager.clone();
         let encrypted_preflight = manager.clone();
+        let recheck = manager.clone();
         let verify = manager.clone();
         let upload_preflight = manager.clone();
         let router = router
@@ -206,6 +224,45 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                         .await
                         .map(Json)
                         .map_err(preflight_error)
+                },
+            )
+            .modeled_upload_route(
+                Method::POST,
+                PREFLIGHT_RECHECK_PATH,
+                "Recheck a local restore preview without restoring the archive",
+                4 * 1024,
+                RouteModels::default()
+                    .request::<LocalPreflightRecheck>()
+                    .response_status(StatusCode::NO_CONTENT),
+                move |axum::extract::Path(name): axum::extract::Path<String>,
+                      ApiJson(body): ApiJson<LocalPreflightRecheck>| async move {
+                    if [&body.archive_sha256, &body.configuration_revision]
+                        .into_iter()
+                        .any(|value| {
+                            value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                        })
+                    {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            "restore preview identities must contain 64 hexadecimal digits",
+                        ));
+                    }
+                    recheck
+                        .recheck_local_restore(
+                            name,
+                            RestoreOptions {
+                                password: body.password,
+                                keep_account: body.keep_account,
+                            },
+                            &body.archive_sha256,
+                            &body.configuration_revision,
+                        )
+                        .await
+                        .map_err(preflight_error)?
+                        .then_some(StatusCode::NO_CONTENT)
+                        .ok_or_else(|| {
+                            ApiError::new(StatusCode::CONFLICT, "restore preview has changed")
+                        })
                 },
             )
             .upload_route(

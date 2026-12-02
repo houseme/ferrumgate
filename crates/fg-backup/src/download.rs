@@ -53,6 +53,18 @@ impl LocalDownloads {
         })
     }
 
+    pub(crate) fn ensure_live_config_dir(&self, path: &Path) -> Result<(), ManagerError> {
+        let current = open(path, DIRECTORY_FLAGS, Mode::empty())
+            .map(File::from)
+            .map_err(|_| configuration_changed())?;
+        let current = current.metadata().map_err(io_error)?;
+        let pinned = self.config_dir.metadata().map_err(io_error)?;
+        if (pinned.dev(), pinned.ino()) != (current.dev(), current.ino()) {
+            return Err(configuration_changed());
+        }
+        Ok(())
+    }
+
     fn try_slot(&self) -> Result<OwnedSemaphorePermit, ManagerError> {
         self.slots
             .clone()
@@ -224,7 +236,17 @@ impl LocalDownloads {
         let data = read_preflight_snapshot(&mut file, &before, cancel)?;
         let archive_sha256 = preflight_archive_digest(&data, cancel)?;
         let zip = restore::preflight_zip(data.into(), password)?;
-        self.compare_restore_archive(&zip, archive_sha256, keep_account, cancel)
+        let preview = self.compare_restore_archive(&zip, archive_sha256, keep_account, cancel)?;
+        // Check the named archive again after comparing the configuration.
+        // The original descriptor alone would still refer to a renamed file.
+        let (_, after) = open_archive(&self.config_dir, name).map_err(|error| match error {
+            ManagerError::NotFound(_) | ManagerError::Forbidden(_) => preflight_changed(),
+            other => other,
+        })?;
+        if after != before {
+            return Err(preflight_changed());
+        }
+        Ok(preview)
     }
 
     pub(crate) fn compare_restore_archive(
@@ -906,11 +928,16 @@ mod tests {
         let modified = std::time::UNIX_EPOCH + Duration::from_secs(900);
         File::open(&legacy)?.set_modified(modified)?;
         let downloads = LocalDownloads::open(&root)?;
+        downloads.ensure_live_config_dir(&root)?;
 
         fs::rename(&root, parent.path().join("original"))?;
         fs::create_dir(&root)?;
         DirBuilder::new().mode(0o700).create(&backups)?;
         write_private(&backups.join("other.zip"), b"unrelated")?;
+        assert!(matches!(
+            downloads.ensure_live_config_dir(&root),
+            Err(ManagerError::Conflict(_))
+        ));
 
         let metadata = downloads.local_metadata()?;
         assert_eq!(metadata.len(), 2);

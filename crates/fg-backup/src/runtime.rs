@@ -772,6 +772,33 @@ impl BackupManager {
         name: String,
         options: RestoreOptions,
     ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
+        self.check_local_restore(name, options, false).await
+    }
+
+    /// Revalidates the named archive and live target revision under the pending-state
+    /// transaction lock. The result is a point-in-time check of the restore plan.
+    #[cfg(unix)]
+    pub async fn recheck_local_restore(
+        &self,
+        name: String,
+        options: RestoreOptions,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> std::result::Result<bool, ManagerError> {
+        let preview = self.check_local_restore(name, options, true).await?;
+        Ok(preview.archive_sha256.eq_ignore_ascii_case(archive_sha256)
+            && preview
+                .configuration_revision
+                .eq_ignore_ascii_case(configuration_revision))
+    }
+
+    #[cfg(unix)]
+    async fn check_local_restore(
+        &self,
+        name: String,
+        options: RestoreOptions,
+        lock_configuration: bool,
+    ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
         if let Some(password) = &options.password {
             check_preflight_password(password)?;
         }
@@ -781,16 +808,30 @@ impl BackupManager {
             .try_lock_owned()
             .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
         let downloads = self.downloads.clone();
+        let store = lock_configuration.then(|| self.store.clone());
         let cancel = self.cancel.child_token();
         let _cancel_on_drop = cancel.clone().drop_guard();
         tokio::task::spawn_blocking(move || {
             let _lock = lock;
-            downloads.preflight_archive(
+            let _transaction = store
+                .as_ref()
+                .map(|store| {
+                    downloads.ensure_live_config_dir(store.dir())?;
+                    fg_config::confirm::lock_for_restore(store.dir()).map_err(|_| {
+                        ManagerError::Conflict("configuration transaction unavailable".into())
+                    })
+                })
+                .transpose()?;
+            let preview = downloads.preflight_archive(
                 &name,
                 options.password.as_deref(),
                 options.keep_account,
                 &cancel,
-            )
+            )?;
+            if let Some(store) = &store {
+                downloads.ensure_live_config_dir(store.dir())?;
+            }
+            Ok(preview)
         })
         .await
         .map_err(|_| ManagerError::Io("backup preflight failed".into()))?
