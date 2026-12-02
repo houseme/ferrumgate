@@ -655,7 +655,7 @@ impl Proxy {
                 } else {
                     "http"
                 };
-                let full_url = format!("{scheme}://{host}{}", target.as_str());
+                let full_url = format!("{scheme}://{authority}{}", target.as_str());
                 let outcome = auth::forward_auth::sub_request(
                     forward,
                     request.headers(),

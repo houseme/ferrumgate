@@ -371,19 +371,16 @@ async fn forward_auth_carries_original_target_headers() -> Result<()> {
     let mock = MockAuth::spawn().await?;
     let backend = spawn_echo().await?;
     let gateway = spawn_fa("app.test", &mock, "/ok", |_, _| {}, backend).await?;
-    send(
-        gateway,
-        "POST",
-        "/some/path?q=1",
-        "app.test",
-        &[("X-Forwarded-Host", "app.test".to_owned())],
-    )
-    .await?;
+    let (status, _, _) = send(gateway, "POST", "/some/path?q=1", "app.test:18443", &[]).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mock.hits.load(Relaxed), 1);
     let seen = mock.last_headers.lock().expect("lock");
     for expected in [
         ("x-original-method", "POST"),
+        ("x-original-url", "http://app.test:18443/some/path?q=1"),
         ("x-original-uri", "/some/path?q=1"),
-        ("x-forwarded-host", "app.test"),
+        ("x-forwarded-proto", "http"),
+        ("x-forwarded-host", "app.test:18443"),
         ("x-real-ip", "127.0.0.1"),
     ] {
         assert!(
