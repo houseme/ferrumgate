@@ -89,14 +89,49 @@ impl Inspection {
         }
     }
 
-    fn can_stage(&self, administrator: bool) -> bool {
-        administrator && self.modes.saved_mode == Mode::Detect
+    fn change(&self, administrator: bool) -> Option<Change> {
+        if !administrator {
+            return None;
+        }
+        match (self.modes.saved_mode, self.modes.loaded_mode) {
+            (Mode::Detect, _) => Some(Change::Stage),
+            (Mode::Block, Mode::Detect) => Some(Change::Apply),
+            (Mode::Block, Mode::Block) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Change {
+    Stage,
+    Apply,
+}
+
+impl Change {
+    fn labels(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Stage => (
+                "暂存拦截",
+                "确认将已保存模式从检测改为拦截？重启后生效。",
+                "确认暂存拦截",
+            ),
+            Self::Apply => (
+                "热应用拦截",
+                "确认将此实例当前运行的模式从检测切换为已保存的拦截？",
+                "确认热应用拦截",
+            ),
+        }
     }
 }
 
 #[derive(Serialize)]
 struct StageBlock<'a> {
     mode: &'static str,
+    revision: &'a str,
+}
+
+#[derive(Serialize)]
+struct ApplyBlock<'a> {
     revision: &'a str,
 }
 
@@ -136,6 +171,26 @@ fn stage_notice(
         Err(Error::Http(401 | 403)) => "当前会话无法保存 WAF 防护策略。",
         Err(Error::Http(404 | 405)) => "此服务未提供该 WAF 策略写入，或实例当前不可用。",
         _ => "无法确认保存结果。请核对重新读取的策略。",
+    }
+}
+
+fn apply_notice(
+    applied: &Result<Modes, Error>,
+    observed: &Result<Inspection, Error>,
+) -> &'static str {
+    match applied {
+        Ok(receipt) if receipt.saved_mode == Mode::Block && receipt.loaded_mode == Mode::Block => {
+            if matches!(observed, Ok(current) if current.modes == *receipt) {
+                "拦截策略已热应用并核对。"
+            } else {
+                "服务已返回热应用回执。请重新读取核对运行模式。"
+            }
+        }
+        Err(Error::Http(409 | 412)) => "WAF 配置或运行模式已变化。请重新核对和确认。",
+        Err(Error::Http(401)) => "会话已失效。请重新登录。",
+        Err(Error::Http(403)) => "当前会话无权热应用 WAF 防护策略。",
+        Err(Error::Http(404 | 405)) => "此服务未提供 WAF 热应用，或实例当前不可用。",
+        _ => "无法确认热应用结果。请核对重新读取的运行模式。",
     }
 }
 
@@ -202,15 +257,19 @@ pub(super) fn WafPolicy(administrator: bool) -> impl IntoView {
             });
         }
     };
-    let stage = move |_| {
+    let save_policy = move |_| {
         if busy.get_untracked() || !confirming.get_untracked() {
             return;
         }
         let expected = detail.with_untracked(|state| match state {
-            Some(Load::Ready(policy)) if policy.can_stage(administrator) => Some(policy.clone()),
+            Some(Load::Ready(policy)) => policy
+                .change(administrator)
+                .map(|change| (policy.clone(), change)),
             _ => None,
         });
-        let Some(expected) = expected else { return };
+        let Some((expected, change)) = expected else {
+            return;
+        };
         let path = format!("{INSTANCES_PATH}/{}/enforcement", key.get_untracked());
         batch(|| {
             busy.set(true);
@@ -223,16 +282,33 @@ pub(super) fn WafPolicy(administrator: bool) -> impl IntoView {
                 return;
             }
             let (message, observed) = if matches!(&fresh, Ok(current) if *current == expected) {
-                let receipt = api::put(
-                    &path,
-                    &StageBlock {
-                        mode: "block",
-                        revision: &expected.revision,
-                    },
-                )
-                .await;
+                let receipt = match change {
+                    Change::Stage => {
+                        api::put(
+                            &path,
+                            &StageBlock {
+                                mode: "block",
+                                revision: &expected.revision,
+                            },
+                        )
+                        .await
+                    }
+                    Change::Apply => {
+                        api::post(
+                            &format!("{path}/apply"),
+                            &ApplyBlock {
+                                revision: &expected.revision,
+                            },
+                        )
+                        .await
+                    }
+                };
                 let observed = inspect(&path).await;
-                (stage_notice(&receipt, &observed), observed)
+                let message = match change {
+                    Change::Stage => stage_notice(&receipt, &observed),
+                    Change::Apply => apply_notice(&receipt, &observed),
+                };
+                (message, observed)
             } else {
                 let message = match &fresh {
                     Ok(_) => "WAF 配置已变化。请按当前策略重新确认。",
@@ -295,21 +371,24 @@ pub(super) fn WafPolicy(administrator: bool) -> impl IntoView {
                             <div><dt>"已加载模式"</dt><dd>{loaded}</dd></div>
                         </dl>
                         {pending_restart.then(|| status("已保存模式将在重启后加载。"))}
-                        {policy.can_stage(administrator).then(|| view! {
+                        {policy.change(administrator).map(|change| {
+                            let (label, prompt, confirmation) = change.labels();
+                            view! {
                             {move || if confirming.get() {
                                 view! {
-                                    <p>"确认将已保存模式从检测改为拦截？重启后生效。"</p>
+                                    <p>{prompt}</p>
                                     <div class="configuration-toolbar">
-                                        <button type="button" disabled=move || busy.get() on:click=stage>"确认暂存拦截"</button>
+                                        <button type="button" disabled=move || busy.get() on:click=save_policy>{confirmation}</button>
                                         <button type="button" class="quiet" on:click=move |_| confirming.set(false)>"取消"</button>
                                     </div>
                                 }.into_any()
                             } else {
                                 view! {
                                     <button type="button" class="quiet" disabled=move || busy.get()
-                                        on:click=move |_| confirming.set(true)>"暂存拦截"</button>
+                                        on:click=move |_| confirming.set(true)>{label}</button>
                                 }.into_any()
                             }}
+                            }
                         })}
                     }.into_any()
                 }
@@ -360,9 +439,8 @@ mod tests {
     #[test]
     fn only_an_administrator_can_confirm_detect_to_block() {
         let detection = policy("detect", "detect").unwrap();
-        assert!(detection.can_stage(true));
-        assert!(!detection.can_stage(false));
-        assert!(!policy("block", "detect").unwrap().can_stage(true));
+        assert!(matches!(detection.change(true), Some(Change::Stage)));
+        assert!(detection.change(false).is_none());
         assert!(policy("legacy", "detect").is_err());
 
         assert_eq!(
@@ -378,6 +456,46 @@ mod tests {
             ..detection
         };
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn apply_requires_admin_and_saved_block_with_loaded_detect() {
+        let pending = policy("block", "detect").unwrap();
+        assert!(matches!(pending.change(true), Some(Change::Apply)));
+        assert!(pending.change(false).is_none());
+        assert!(policy("block", "block").unwrap().change(true).is_none());
+        assert_eq!(
+            serde_json::to_value(ApplyBlock {
+                revision: &pending.revision
+            })
+            .unwrap(),
+            json!({"revision":"A".repeat(43)})
+        );
+    }
+
+    #[test]
+    fn reports_effective_apply_only_after_matching_receipt_and_readback() {
+        let pending = || policy("block", "detect");
+        let blocking = || policy("block", "block");
+        let receipt = Ok(blocking().unwrap().modes);
+        assert_eq!(
+            apply_notice(&receipt, &blocking()),
+            "拦截策略已热应用并核对。"
+        );
+        for observed in [pending(), Err(Error::Connection)] {
+            assert!(!apply_notice(&receipt, &observed).contains("已热应用"));
+        }
+        for failed in [
+            Error::Connection,
+            Error::Http(401),
+            Error::Http(403),
+            Error::Http(404),
+            Error::Http(405),
+            Error::Http(409),
+            Error::Http(412),
+        ] {
+            assert!(!apply_notice(&Err(failed), &blocking()).contains("已热应用"));
+        }
     }
 
     #[test]
