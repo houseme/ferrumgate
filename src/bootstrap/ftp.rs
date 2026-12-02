@@ -90,7 +90,11 @@ struct SettingsUpdate {
     #[serde(default, deserialize_with = "provided")]
     expected_passive_end: Option<u16>,
     idle_timeout: Option<u32>,
+    #[serde(default, deserialize_with = "provided")]
+    expected_idle_timeout: Option<u32>,
     connection_timeout: Option<u32>,
+    #[serde(default, deserialize_with = "provided")]
+    expected_connection_timeout: Option<u32>,
     #[serde(default, deserialize_with = "provided")]
     max_connections: Option<usize>,
     #[serde(default, deserialize_with = "provided")]
@@ -246,6 +250,27 @@ fn validate_candidate(state: &RoutesState, config: &Settings) -> Result<(), ApiE
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid staged FTP settings"))
 }
 
+fn check_expected_timeout(
+    new: Option<u32>,
+    expected: Option<u32>,
+    current_seconds: u64,
+    missing_field_message: &'static str,
+    stale_message: &'static str,
+) -> Result<(), ApiError> {
+    if let Some(expected) = expected {
+        if new.is_none() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                missing_field_message,
+            ));
+        }
+        if u64::from(expected) != current_seconds {
+            return Err(ApiError::new(StatusCode::CONFLICT, stale_message));
+        }
+    }
+    Ok(())
+}
+
 fn apply_settings_update(
     mut config: Settings,
     update: SettingsUpdate,
@@ -323,6 +348,20 @@ fn apply_settings_update(
             ));
         }
     }
+    check_expected_timeout(
+        update.idle_timeout,
+        update.expected_idle_timeout,
+        config.effective_idle_timeout().as_secs(),
+        "expectedIdleTimeout requires idleTimeout",
+        "FTP idleTimeout has changed; read it and retry",
+    )?;
+    check_expected_timeout(
+        update.connection_timeout,
+        update.expected_connection_timeout,
+        config.effective_connection_timeout().as_secs(),
+        "expectedConnectionTimeout requires connectionTimeout",
+        "FTP connectionTimeout has changed; read it and retry",
+    )?;
     let idle_timeout = update.idle_timeout.unwrap_or(config.idle_timeout);
     let connection_timeout = update
         .connection_timeout

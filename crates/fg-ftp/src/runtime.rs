@@ -42,6 +42,8 @@ pub struct RuntimeStatus {
     pub tls_mode: TlsMode,
     pub active_connections: usize,
     pub max_connections: usize,
+    pub idle_timeout: u64,
+    pub connection_timeout: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -304,6 +306,8 @@ impl FtpRuntime {
             tls_mode: snap.tls_mode,
             active_connections: self.active_conns.load(Ordering::Relaxed),
             max_connections: snap.effective_max_connections(),
+            idle_timeout: self.timeouts.idle(&snap).as_secs(),
+            connection_timeout: self.timeouts.connection(&snap).as_secs(),
             last_error: self
                 .last_error
                 .lock()

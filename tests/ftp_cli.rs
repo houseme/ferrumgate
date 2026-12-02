@@ -832,7 +832,7 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
 }
 
 #[tokio::test]
-async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Result<()> {
+async fn directory_ftp_stages_control_limits_and_timeouts_until_restart() -> Result<()> {
     const SETTINGS: &str = "/api/ftp/settings";
     const PREVIEW: &str = "/api/ftp/settings/preview";
     const STATUS: &str = "/api/ftp/status";
@@ -841,6 +841,7 @@ async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Re
     let directory = temporary.path().join("private");
     let share = temporary.path().join("share");
     std::fs::create_dir(&share)?;
+    std::fs::write(share.join("fixture.txt"), "FTP timeout fixture")?;
     let store = ConfigStore::open(&directory)?;
     store.save(
         "account",
@@ -857,7 +858,10 @@ async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Re
     }]);
     store.save(
         "ftp",
-        &json!({"enable": true, "port": ftp.port(), "maxConnections": 2, "users": users}),
+        &json!({
+            "enable": true, "port": ftp.port(), "maxConnections": 2, "users": users,
+            "idleTimeout": 0, "connectionTimeout": 0
+        }),
     )?;
     let tokens = TokenManager::open(store.clone(), ["ftp".into()], Instant::now())?;
     let token = |level| {
@@ -897,11 +901,22 @@ async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Re
     };
 
     let (mut fgate, admin, _stderr) = start(&directory).await?;
-    assert_eq!(wait_for_connections(admin, 0).await?["maxConnections"], 2);
+    let loaded = wait_for_connections(admin, 0).await?;
+    assert_eq!(loaded["maxConnections"], 2);
+    assert_eq!(loaded["idleTimeout"], 900);
+    assert_eq!(loaded["connectionTimeout"], 30);
+    let (_, body) = get(admin, SETTINGS, Some(&read)).await?;
+    let saved: Value = serde_json::from_slice(&body)?;
+    assert_eq!(saved["idleTimeout"], 900, "stored zero exposes its default");
+    assert_eq!(saved["connectionTimeout"], 30);
     let before = store
         .load_raw("ftp")?
         .context("FTP config before capacity change")?;
-    let request = json!({"maxConnections": 1, "expectedMaxConnections": 2});
+    let request = json!({
+        "maxConnections": 1, "expectedMaxConnections": 2,
+        "idleTimeout": 2, "expectedIdleTimeout": 900,
+        "connectionTimeout": 1, "expectedConnectionTimeout": 30
+    });
     for (method, path) in [(Method::POST, PREVIEW), (Method::PUT, SETTINGS)] {
         for (token, expected) in [
             (None, StatusCode::UNAUTHORIZED),
@@ -939,6 +954,27 @@ async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Re
                 json!({"maxConnections": 513, "expectedMaxConnections": 2}),
                 StatusCode::BAD_REQUEST,
             ),
+            (json!({"expectedIdleTimeout": 900}), StatusCode::BAD_REQUEST),
+            (
+                json!({"expectedConnectionTimeout": 30}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"idleTimeout": 2, "expectedIdleTimeout": null}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"connectionTimeout": 1, "expectedConnectionTimeout": null}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"idleTimeout": 2, "expectedIdleTimeout": 899}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!({"connectionTimeout": 1, "expectedConnectionTimeout": 29}),
+                StatusCode::CONFLICT,
+            ),
         ] {
             assert_eq!(
                 http(admin, method.clone(), path, Some(&write), Some(&input))
@@ -952,13 +988,18 @@ async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Re
     let (status, headers, bytes) =
         http(admin, Method::POST, PREVIEW, Some(&write), Some(&request)).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&bytes)?["maxConnections"],
-        1
-    );
+    let preview: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(preview["maxConnections"], 1);
+    assert_eq!(preview["idleTimeout"], 2);
+    assert_eq!(preview["connectionTimeout"], 1);
     assert!(!headers.contains_key(ACTIVATION));
     assert_eq!(store.load_raw("ftp")?.as_deref(), Some(before.as_slice()));
     assert!(store.versions("ftp")?.is_empty());
+
+    let mut first = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
+    reply(&mut first, "220 ").await?;
+    send(&mut first, "USER local\r\n", "331 ").await?;
+    send(&mut first, "PASS Fixture-local-FTP\r\n", "230 ").await?;
 
     let (status, headers, bytes) =
         http(admin, Method::PUT, SETTINGS, Some(&write), Some(&request)).await?;
@@ -966,23 +1007,50 @@ async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Re
     assert_eq!(headers[ACTIVATION], "restart");
     let desired: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(desired["maxConnections"], 1);
+    assert_eq!(desired["idleTimeout"], 2);
+    assert_eq!(desired["connectionTimeout"], 1);
     assert_eq!(desired["status"]["maxConnections"], 2);
+    assert_eq!(desired["status"]["idleTimeout"], 900);
+    assert_eq!(desired["status"]["connectionTimeout"], 30);
     let after: Value = serde_json::from_slice(&store.load_raw("ftp")?.context("staged capacity")?)?;
     assert_eq!(after["maxConnections"], 1);
+    assert_eq!(after["idleTimeout"], 2);
+    assert_eq!(after["connectionTimeout"], 1);
     assert_eq!(after["users"], users);
     let history = store.versions("ftp")?;
     assert_eq!(history.len(), 1);
     assert_eq!(store.read_version("ftp", &history[0].id)?, before);
 
-    let mut first = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
-    reply(&mut first, "220 ").await?;
+    let raw = store.load_raw("ftp")?;
+    assert_eq!(
+        http(admin, Method::PUT, SETTINGS, Some(&write), Some(&request))
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("ftp")?, raw);
+    assert_eq!(store.versions("ftp")?.len(), 1);
     let mut second = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
     reply(&mut second, "220 ").await?;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    send(&mut first, "NOOP\r\n", "200 ").await?;
+    send(&mut second, "NOOP\r\n", "200 ").await?;
     assert_eq!(wait_for_connections(admin, 2).await?["maxConnections"], 2);
     fgate.kill().await?;
 
     let (mut fgate, admin, _stderr) = start(&directory).await?;
-    assert_eq!(wait_for_connections(admin, 0).await?["maxConnections"], 1);
+    let loaded = wait_for_connections(admin, 0).await?;
+    assert_eq!(loaded["maxConnections"], 1);
+    assert_eq!(loaded["idleTimeout"], 2);
+    assert_eq!(loaded["connectionTimeout"], 1);
+    let mut unauthenticated = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
+    reply(&mut unauthenticated, "220 ").await?;
+    timeout(
+        Duration::from_secs(5),
+        reply(&mut unauthenticated, "421 Authentication timeout."),
+    )
+    .await??;
+    wait_for_connections(admin, 0).await?;
     let mut control = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
     reply(&mut control, "220 ").await?;
     send(&mut control, "USER local\r\n", "331 ").await?;
@@ -1001,6 +1069,26 @@ async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Re
     wait_for_connections(admin, 0).await?;
     let mut replacement = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
     reply(&mut replacement, "220 ").await?;
+    send(&mut replacement, "USER local\r\n", "331 ").await?;
+    send(&mut replacement, "PASS Fixture-local-FTP\r\n", "230 ").await?;
+    send(&mut replacement, "EPSV\r\n", "229 ").await?;
+    send(&mut replacement, "RETR fixture.txt\r\n", "150 ").await?;
+    timeout(
+        Duration::from_secs(5),
+        reply(
+            &mut replacement,
+            "425 Can't open data connection: passive data connection timed out.",
+        ),
+    )
+    .await??;
+    timeout(
+        Duration::from_secs(5),
+        reply(&mut replacement, "421 Idle timeout"),
+    )
+    .await??;
+    wait_for_connections(admin, 0).await?;
+    let mut after_expiry = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
+    reply(&mut after_expiry, "220 ").await?;
     fgate.kill().await?;
     Ok(())
 }
