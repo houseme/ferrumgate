@@ -1690,6 +1690,7 @@ dependencies = [
  "cap-std",
  "fg-auth",
  "fg-core",
+ "fg-dns",
  "fg-net",
  "fg-page",
  "fg-waf",

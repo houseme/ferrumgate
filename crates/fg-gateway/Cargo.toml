@@ -19,6 +19,7 @@ base64.workspace = true
 bcrypt.workspace = true
 cap-std.workspace = true
 fg-core.workspace = true
+fg-dns.workspace = true
 fg-net.workspace = true
 fg-waf = { workspace = true, optional = true }
 fg-page.workspace = true

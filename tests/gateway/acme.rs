@@ -1531,6 +1531,10 @@ const CF_ZONE: &str = "11111111111111111111111111111111";
 const ACTUAL_RECORD: &str = "22222222222222222222222222222222";
 const ORPHAN_RECORD: &str = "33333333333333333333333333333333";
 const FOREIGN_RECORD: &str = "44444444444444444444444444444444";
+const TENCENT_ZONE: &str = "42";
+const TENCENT_ACTUAL: &str = "101";
+const TENCENT_ORPHAN: &str = "102";
+const TENCENT_FOREIGN: &str = "103";
 const DNS_HOST: &str = "_acme-challenge.example.test";
 const ORPHAN_TAG: &str = "ferrumgate-AAAAAAAAAAAAAAAAAAAAAA";
 static TOKEN: &str = "cloudflare-fixture";
@@ -1542,6 +1546,7 @@ struct CloudflareFixture {
     dns_admin: SocketAddr,
     owner: &'static str,
     zone_name: &'static str,
+    actual_record: &'static str,
     zone_reads: AtomicUsize,
     publishes: AtomicUsize,
     publication_gates: Vec<Arc<DnsValidationGate>>,
@@ -1580,24 +1585,8 @@ impl CloudflareFixture {
                         .unwrap()
                         .starts_with("ferrumgate-")
                 );
-                dns_admin(
-                    self.dns_admin,
-                    "/set-txt",
-                    json!({
-                        "host": format!("{}.", self.owner),
-                        "value": record["content"],
-                    }),
-                )
-                .await?;
                 record["id"] = Value::String(ACTUAL_RECORD.into());
-                self.records.lock().await.push(record.clone());
-                if let Some(gate) = self
-                    .publication_gates
-                    .get(self.publishes.fetch_add(1, Relaxed))
-                {
-                    gate.observed.notify_one();
-                    gate.release.notified().await;
-                }
+                self.publish(&record).await?;
                 Ok(cf_response(200, record))
             }
             (Method::GET, "") => {
@@ -1620,27 +1609,147 @@ impl CloudflareFixture {
             }
             (Method::DELETE, suffix) => {
                 let id = suffix.strip_prefix('/').context("delete record ID")?;
-                assert_ne!(id, FOREIGN_RECORD, "only owned records may be removed");
-                if id == ACTUAL_RECORD && self.refuse_delete.swap(false, Relaxed) {
+                if !self.remove(id).await? {
                     return Ok(cf_response(502, Value::Null));
-                }
-                dns_admin(
-                    self.dns_admin,
-                    "/clear-txt",
-                    json!({"host": format!("{}.", self.owner)}),
-                )
-                .await?;
-                self.records
-                    .lock()
-                    .await
-                    .retain(|record| record["id"] != id);
-                if id == ACTUAL_RECORD {
-                    self.retired_new_record.notify_one();
                 }
                 Ok(cf_response(200, json!({"id": id})))
             }
             _ => Ok(cf_response(400, Value::Null)),
         }
+    }
+
+    async fn handle_tencent(
+        &self,
+        request: hyper::Request<Incoming>,
+    ) -> Result<Response<TestBody>> {
+        let (head, body) = request.into_parts();
+        assert_eq!(head.method, Method::POST);
+        assert_eq!(head.uri.path(), "/");
+        assert_eq!(head.headers["x-tc-version"], "2021-03-23");
+        assert!(
+            head.headers["authorization"]
+                .to_str()?
+                .starts_with("TC3-HMAC-SHA256 Credential=fixture/")
+        );
+        let request: Value = serde_json::from_slice(&body.collect().await?.to_bytes())?;
+        assert_eq!(request["Domain"], self.zone_name);
+        let action = head.headers["x-tc-action"].to_str()?;
+        if action != "DescribeDomain" {
+            assert_eq!(request["DomainId"], 42);
+        } else {
+            assert!(request.get("DomainId").is_none());
+        }
+        let subdomain = self
+            .owner
+            .strip_suffix(".example.test")
+            .context("fixture subdomain")?;
+        let result = match action {
+            "DescribeDomain" => json!({"DomainInfo":{"Domain": self.zone_name, "DomainId":42}}),
+            "CreateRecord" => {
+                assert_eq!(request["SubDomain"], subdomain);
+                assert_eq!(request["RecordType"], "TXT");
+                assert_eq!(request["RecordLineId"], "0");
+                assert!(
+                    request["Remark"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("ferrumgate-")
+                );
+                self.publish(&json!({
+                    "id": TENCENT_ACTUAL, "type": "TXT", "name": self.owner,
+                    "comment": request["Remark"], "content": request["Value"],
+                }))
+                .await?;
+                json!({"RecordId":101})
+            }
+            "DescribeRecordList" => {
+                assert_eq!(request["SubDomain"], subdomain);
+                assert_eq!(request["RecordType"], "TXT");
+                let records = self.records.lock().await;
+                let list = records
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "RecordId": item["id"].as_str().unwrap().parse::<u64>().unwrap(),
+                            "Name": subdomain, "Type": item["type"], "LineId":"0",
+                            "Value": item["content"], "Remark": item["comment"],
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                json!({"RecordList":list,"RecordCountInfo":{"ListCount":list.len()}})
+            }
+            "DescribeRecord" => {
+                let id = request["RecordId"].as_u64().context("record ID")?;
+                let key = id.to_string();
+                let records = self.records.lock().await;
+                if let Some(item) = records.iter().find(|item| item["id"] == key) {
+                    json!({"RecordInfo":{
+                        "Id": id, "DomainId":42, "SubDomain":subdomain,
+                        "RecordType":item["type"], "RecordLineId":"0",
+                        "Value":item["content"], "Remark":item["comment"],
+                    }})
+                } else {
+                    json!({"Error":{"Code":"InvalidParameter.RecordIdInvalid"}})
+                }
+            }
+            "DeleteRecord" => {
+                let id = request["RecordId"]
+                    .as_u64()
+                    .context("record ID")?
+                    .to_string();
+                if self.remove(&id).await? {
+                    json!({})
+                } else {
+                    json!({"Error":{"Code":"InternalError","Message":"sensitive fixture marker"}})
+                }
+            }
+            _ => anyhow::bail!("unexpected DNSPod fixture action"),
+        };
+        let mut result = result;
+        result["RequestId"] = json!("fixture");
+        Ok(Response::new(full(json!({"Response":result}).to_string())))
+    }
+
+    async fn publish(&self, record: &Value) -> Result<()> {
+        dns_admin(
+            self.dns_admin,
+            "/set-txt",
+            json!({"host": format!("{}.", self.owner), "value": record["content"]}),
+        )
+        .await?;
+        self.records.lock().await.push(record.clone());
+        if let Some(gate) = self
+            .publication_gates
+            .get(self.publishes.fetch_add(1, Relaxed))
+        {
+            gate.observed.notify_one();
+            gate.release.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn remove(&self, id: &str) -> Result<bool> {
+        assert!(
+            !matches!(id, FOREIGN_RECORD | TENCENT_FOREIGN),
+            "only owned records may be removed"
+        );
+        if id == self.actual_record && self.refuse_delete.swap(false, Relaxed) {
+            return Ok(false);
+        }
+        dns_admin(
+            self.dns_admin,
+            "/clear-txt",
+            json!({"host": format!("{}.", self.owner)}),
+        )
+        .await?;
+        self.records
+            .lock()
+            .await
+            .retain(|record| record["id"] != id);
+        if id == self.actual_record {
+            self.retired_new_record.notify_one();
+        }
+        Ok(true)
     }
 }
 
@@ -1670,37 +1779,43 @@ async fn dns_admin(address: SocketAddr, path: &str, payload: Value) -> Result<()
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_issues_a_wildcard_and_recovers_failed_provider_cleanup() -> Result<()> {
-    pebble_dns01_lifecycle(false, false, false, None).await
+    pebble_dns01_lifecycle(false, false, false, None, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_follows_cross_zone_cname_and_cleans_the_original_target() -> Result<()> {
-    pebble_dns01_lifecycle(true, false, false, None).await
+    pebble_dns01_lifecycle(true, false, false, None, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_discovers_the_soa_zone_after_cname() -> Result<()> {
-    pebble_dns01_lifecycle(true, true, false, None).await
+    pebble_dns01_lifecycle(true, true, false, None, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_directory_dns01_discovers_and_cleans_a_wildcard_challenge() -> Result<()> {
-    pebble_dns01_lifecycle(true, true, true, None).await
+    pebble_dns01_lifecycle(true, true, true, None, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_directory_dns01_resumes_before_submitting_the_challenge() -> Result<()> {
-    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Resume)).await
+    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Resume), false).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_directory_dns01_orders_again_after_configuration_drift() -> Result<()> {
-    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Drift)).await
+    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Drift), false).await
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_dns01_tencentcloud_resumes_and_cleans_only_owned_txt() -> Result<()> {
+    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Resume), true).await
 }
 
 enum DnsRestart {
@@ -1713,6 +1828,7 @@ async fn pebble_dns01_lifecycle(
     automatic: bool,
     directory_mode: bool,
     restart: Option<DnsRestart>,
+    tencent: bool,
 ) -> Result<()> {
     let validation_gate = restart
         .as_ref()
@@ -1743,12 +1859,29 @@ async fn pebble_dns01_lifecycle(
     let cf_ca = pebble.files.path().join("provider");
     std::fs::create_dir(&cf_ca)?;
     ca.write(&cf_ca)?;
+    let (provider_name, zone_id, actual_record, orphan_record, foreign_record) = if tencent {
+        (
+            "tencentcloud",
+            TENCENT_ZONE,
+            TENCENT_ACTUAL,
+            TENCENT_ORPHAN,
+            TENCENT_FOREIGN,
+        )
+    } else {
+        (
+            "cloudflare",
+            CF_ZONE,
+            ACTUAL_RECORD,
+            ORPHAN_RECORD,
+            FOREIGN_RECORD,
+        )
+    };
     let foreign = json!({
-        "id": FOREIGN_RECORD, "type": "TXT", "name": owner,
-        "content": "preserved", "comment": "external",
+        "id": foreign_record, "type": "TXT", "name": owner,
+        "content": "previous-proof", "comment": "external",
     });
     let orphan = json!({
-        "id": ORPHAN_RECORD, "type": "TXT", "name": owner,
+        "id": orphan_record, "type": "TXT", "name": owner,
         "content": "previous-proof", "comment": ORPHAN_TAG,
     });
     let provider = Arc::new(CloudflareFixture {
@@ -1758,6 +1891,7 @@ async fn pebble_dns01_lifecycle(
         dns_admin: pebble.dns_admin,
         owner,
         zone_name: zone,
+        actual_record,
         zone_reads: AtomicUsize::new(0),
         publishes: AtomicUsize::new(0),
         publication_gates: if restart.is_some() {
@@ -1777,10 +1911,12 @@ async fn pebble_dns01_lifecycle(
                 serve_http(socket, move |request| {
                     let provider = provider.clone();
                     async move {
-                        provider
-                            .handle(request)
-                            .await
-                            .expect("Cloudflare fixture request")
+                        if tencent {
+                            provider.handle_tencent(request).await
+                        } else {
+                            provider.handle(request).await
+                        }
+                        .expect("DNS provider fixture request")
                     }
                 })
                 .await
@@ -1788,7 +1924,8 @@ async fn pebble_dns01_lifecycle(
         }
     })
     .await?;
-    let api_base = format!("https://localhost:{}/client/v4", cloudflare.addr.port());
+    let path = if tencent { "" } else { "/client/v4" };
+    let api_base = format!("https://localhost:{}{path}", cloudflare.addr.port());
 
     let directory = tempfile::tempdir()?;
     let state = if directory_mode {
@@ -1809,20 +1946,25 @@ async fn pebble_dns01_lifecycle(
     } else {
         None
     };
-    std::fs::write(
-        &journal,
-        json!({
-            "zone_id": CF_ZONE, "api_base": api_base,
-            "records": [{"name": owner, "content": "previous-proof", "comment": ORPHAN_TAG,
-                "record_id": null, "created_at": 1,
-                "zone": automatic.then(|| json!({"id": CF_ZONE, "name": zone}))}],
-        })
-        .to_string(),
-    )?;
+    let mut pending = json!({
+        "zone_id": zone_id, "api_base": api_base,
+        "records": [{"name": owner, "content": "previous-proof", "comment": ORPHAN_TAG,
+            "record_id": null, "created_at": 1,
+            "zone": (automatic || tencent).then(|| json!({"id": zone_id, "name": zone}))}],
+    });
+    if tencent {
+        pending["provider"] = json!(provider_name);
+    }
+    std::fs::write(&journal, serde_json::to_vec(&pending)?)?;
     std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o600))?;
 
     let token_file = cf_ca.join("token");
-    std::fs::write(&token_file, TOKEN)?;
+    let token = if tencent {
+        r#"{"SecretId":"fixture","SecretKey":"dns-only-test-key"}"#
+    } else {
+        TOKEN
+    };
+    std::fs::write(&token_file, token)?;
     std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))?;
     let origin = Origin::http("secured").await?;
     let zone_fields = if automatic {
@@ -1859,7 +2001,7 @@ propagation_timeout_secs = 10
             resolver
         ),
     );
-    if !automatic {
+    if !automatic && !tencent {
         let missing_id = settings.replace(&format!("zone_id = \"{CF_ZONE}\""), "");
         assert!(!Gateway::check(pebble.files.path(), &missing_id).await?);
         let legacy_to_auto = settings.replace(&zone_fields, "");
@@ -1883,19 +2025,32 @@ propagation_timeout_secs = 10
             "challenge":"dns", "domains":["*.example.test"], "email":"ops@example.test",
             "acceptTerms":true, "stateDir":"state", "ca":"custom",
             "directoryUrl":format!("https://localhost:{}/dir", pebble.api.port()),
-            "caFile":pebble.files.path().join("ca.pem"), "provider":"cloudflare",
+            "caFile":pebble.files.path().join("ca.pem"), "provider":provider_name,
             "tokenFile": token_file, "apiBase":api_base, "apiCaFile":cf_ca.join("ca.pem"),
             "resolvers":[resolver], "propagationTimeout":10
         });
         if !automatic {
             params["zone"] = json!(zone);
-            params["zoneId"] = json!(CF_ZONE);
+            params["zoneId"] = json!(zone_id);
         }
         let ssl_file = directory.path().join("ssl.json");
         let mut ssl = json!({
             "settings":{"enable":true},
             "certs":[{"key":"issuer", "remark":"issuer", "enable":true, "source":"acme", "acme":params}]
         });
+        if tencent {
+            let mut changed = ssl.clone();
+            changed["certs"][0]["acme"]["provider"] = json!("cloudflare");
+            changed["certs"][0]["acme"]["zoneId"] = json!(CF_ZONE);
+            std::fs::write(&ssl_file, serde_json::to_vec(&changed)?)?;
+            let error = fg_gateway::check_config(directory.path())
+                .await
+                .expect_err("a pending DNSPod journal cannot be reused by Cloudflare");
+            assert!(
+                format!("{error:#}")
+                    .contains("pending DNS-01 records require the original API settings")
+            );
+        }
         ssl["certs"][0]["acme"]["resolvers"] = json!([resolver, resolver]);
         std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
         let invalid = match fg_gateway::check_config(directory.path()).await {
@@ -1964,7 +2119,7 @@ propagation_timeout_secs = 10
         );
         let proof = records
             .iter()
-            .find(|record| record["id"] == ACTUAL_RECORD)
+            .find(|record| record["id"] == actual_record)
             .unwrap();
         match restart {
             DnsRestart::Resume => {
@@ -2000,9 +2155,9 @@ propagation_timeout_secs = 10
             .lock()
             .await
             .iter()
-            .any(|record| record["id"] == ORPHAN_RECORD)
+            .any(|record| record["id"] == orphan_record)
     );
-    assert!(std::fs::read_to_string(&journal)?.contains(ACTUAL_RECORD));
+    assert!(std::fs::read_to_string(&journal)?.contains(actual_record));
     gateway.signal("-TERM").await?;
     gateway.wait_exit().await?;
 
@@ -2043,7 +2198,7 @@ propagation_timeout_secs = 10
     );
     let records = provider.records.lock().await;
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0]["id"], FOREIGN_RECORD);
+    assert_eq!(records[0]["id"], foreign_record);
     assert_eq!(provider.zone_reads.load(Relaxed), usize::from(automatic));
     Ok(())
 }

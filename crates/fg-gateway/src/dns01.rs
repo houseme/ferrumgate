@@ -43,10 +43,35 @@ const JOURNAL_FILE: &str = "dns-cleanup.json";
 const DEFAULT_API: &str = "https://api.cloudflare.com/client/v4";
 const API_TIMEOUT: Duration = Duration::from_secs(10);
 
+mod tencent;
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum ProviderKind {
+    #[default]
+    Cloudflare,
+    TencentCloud,
+}
+
+impl ProviderKind {
+    fn is_cloudflare(&self) -> bool {
+        *self == Self::Cloudflare
+    }
+
+    fn valid_id(self, id: &str) -> bool {
+        match self {
+            Self::Cloudflare => valid_id(id),
+            Self::TencentCloud => tencent::id(id).is_ok(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(serde::Serialize)]
 pub struct RawDns01 {
+    #[serde(default, skip_serializing_if = "ProviderKind::is_cloudflare")]
+    provider: ProviderKind,
     zone: Option<String>,
     zone_id: Option<String>,
     token_file: PathBuf,
@@ -65,10 +90,11 @@ impl RawDns01 {
             optional_string(params, field)
                 .map(|value| (!value.is_empty()).then(|| value.to_owned()))
         };
-        ensure!(
-            optional_string(params, "provider")? == "cloudflare",
-            "directory DNS-01 requires provider = cloudflare"
-        );
+        let provider = match optional_string(params, "provider")? {
+            "cloudflare" => ProviderKind::Cloudflare,
+            "tencentcloud" => ProviderKind::TencentCloud,
+            _ => anyhow::bail!("directory DNS-01 requires provider = cloudflare or tencentcloud"),
+        };
         ensure!(
             params.get("credentials").is_none_or(|value| value.is_null()
                 || value.as_object().is_some_and(|fields| fields.is_empty())),
@@ -111,6 +137,7 @@ impl RawDns01 {
             })
             .transpose()?;
         Ok(Self {
+            provider,
             zone: string("zone")?,
             zone_id: string("zoneId")?,
             token_file: PathBuf::from(
@@ -127,6 +154,7 @@ impl RawDns01 {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Dns01 {
+    provider: ProviderKind,
     zone: Option<Zone>,
     api_base: String,
     api_ca_file: Option<PathBuf>,
@@ -144,6 +172,8 @@ struct Zone {
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    #[serde(default, skip_serializing_if = "ProviderKind::is_cloudflare")]
+    provider: ProviderKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     zone_id: Option<String>,
     api_base: String,
@@ -178,13 +208,36 @@ struct DnsRecord {
 }
 
 struct Cloudflare {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: HttpsClient,
     authorization: HeaderValue,
     api_base: String,
 }
 
+type HttpsClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+enum Provider {
+    Cloudflare(Cloudflare),
+    TencentCloud(tencent::TencentCloud),
+}
+
+impl Provider {
+    async fn create(&self, zone: &Zone, record: &Pending) -> Result<String> {
+        match self {
+            Self::Cloudflare(client) => Ok(client.create(zone, record).await?.id),
+            Self::TencentCloud(client) => client.create(zone, record).await,
+        }
+    }
+
+    async fn retire(&self, zone: &Zone, record: &Pending) -> Result<()> {
+        match self {
+            Self::Cloudflare(client) => client.retire(zone, record).await,
+            Self::TencentCloud(client) => client.retire(zone, record).await,
+        }
+    }
+}
+
 pub(crate) struct OrderDns<'a> {
-    cf: Cloudflare,
+    provider: Provider,
     resolver: TokioResolver,
     journal: Journal,
     config: &'a Dns01,
@@ -196,16 +249,23 @@ impl Dns01 {
     pub async fn compile(raw: RawDns01, dir: &Path, domains: &[String]) -> Result<Self> {
         let follow_cname = raw.follow_cname.unwrap_or(true);
         let zone = match (raw.zone, raw.zone_id) {
-            (None, None) => None,
+            (None, None) if raw.provider.is_cloudflare() => None,
             (Some(name), Some(id)) => {
                 let name = canonical_host(&name)
                     .filter(|name| name.contains('.') && name.parse::<IpAddr>().is_err())
                     .context("DNS-01 zone must be a DNS name")?
                     .into_owned();
-                ensure!(
-                    valid_id(&id),
-                    "DNS-01 zone_id must be a 32-character Cloudflare ID"
-                );
+                let id = if raw.provider.is_cloudflare() {
+                    ensure!(
+                        valid_id(&id),
+                        "DNS-01 zone_id must be a 32-character Cloudflare ID"
+                    );
+                    id.to_ascii_lowercase()
+                } else {
+                    tencent::id(&id)
+                        .context("DNS-01 zoneId must be a positive DNSPod domain ID")?
+                        .to_string()
+                };
                 ensure!(
                     follow_cname
                         || domains.iter().all(|domain| {
@@ -213,12 +273,12 @@ impl Dns01 {
                         }),
                     "DNS-01 domains must be within the configured zone"
                 );
-                Some(Zone {
-                    name,
-                    id: id.to_ascii_lowercase(),
-                })
+                Some(Zone { name, id })
             }
-            _ => anyhow::bail!("provide both DNS-01 zone and zone_id, or omit both for discovery"),
+            _ if raw.provider.is_cloudflare() => {
+                anyhow::bail!("provide both DNS-01 zone and zone_id, or omit both for discovery")
+            }
+            _ => anyhow::bail!("DNSPod DNS-01 requires an explicit zone and zoneId"),
         };
         ensure!(
             !raw.resolver.ip().is_unspecified() && raw.resolver.port() != 0,
@@ -234,7 +294,10 @@ impl Dns01 {
             "DNS-01 propagation_timeout_secs must be in 1..=240"
         );
 
-        let api_base = raw.api_base.unwrap_or_else(|| DEFAULT_API.into());
+        let api_base = raw.api_base.unwrap_or_else(|| match raw.provider {
+            ProviderKind::Cloudflare => DEFAULT_API.into(),
+            ProviderKind::TencentCloud => tencent::DEFAULT_API.into(),
+        });
         let uri: Uri = api_base.parse().context("invalid DNS provider API URL")?;
         ensure!(
             uri.scheme() == Some(&Scheme::HTTPS)
@@ -243,7 +306,11 @@ impl Dns01 {
                 && !api_base.contains('#'),
             "DNS provider API base must be an HTTPS URL"
         );
+        if !raw.provider.is_cloudflare() {
+            ensure!(uri.path() == "/", "DNSPod API URL must have a root path");
+        }
         let mut cfg = Self {
+            provider: raw.provider,
             zone,
             api_base: api_base.trim_end_matches('/').to_owned(),
             api_ca_file: raw.api_ca_file.map(|path| dir.join(path)),
@@ -252,7 +319,10 @@ impl Dns01 {
             propagation_timeout: Duration::from_secs(u64::from(propagation_timeout)),
             follow_cname,
         };
-        cfg.authorization().await?;
+        match cfg.provider {
+            ProviderKind::Cloudflare => drop(cfg.authorization().await?),
+            ProviderKind::TencentCloud => drop(tencent::read_credentials(&cfg.token_file).await?),
+        }
         cfg.token_file = tokio::fs::canonicalize(cfg.token_file)
             .await
             .context("resolve DNS provider token file")?;
@@ -276,9 +346,10 @@ impl Dns01 {
         builder.options_mut().cache_size = 0;
         let resolver = builder.build()?;
         Ok(OrderDns {
-            cf: self.client().await?,
+            provider: self.client().await?,
             resolver,
             journal: Journal {
+                provider: self.provider,
                 zone_id: None,
                 api_base: self.api_base.clone(),
                 records: Vec::new(),
@@ -299,7 +370,7 @@ impl Dns01 {
             return Ok(());
         }
         ensure!(
-            journal.api_base == self.api_base,
+            journal.provider == self.provider && journal.api_base == self.api_base,
             "DNS-01 cleanup journal belongs to another zone or API"
         );
         let client = self.client().await?;
@@ -324,7 +395,7 @@ impl Dns01 {
     fn record_zone<'a>(&'a self, journal: &Journal, record: &'a Pending) -> Result<&'a Zone> {
         if let Some(zone) = &record.zone {
             ensure!(
-                valid_id(&zone.id)
+                self.provider.valid_id(&zone.id)
                     && valid_owner(&zone.name)
                     && self
                         .zone
@@ -334,6 +405,10 @@ impl Dns01 {
             );
             return Ok(zone);
         }
+        ensure!(
+            self.provider.is_cloudflare(),
+            "DNSPod cleanup records require their original explicit zone"
+        );
         self.zone
             .as_ref()
             .filter(|zone| journal.zone_id.as_deref() == Some(zone.id.as_str()))
@@ -372,7 +447,7 @@ impl Dns01 {
         Ok(value)
     }
 
-    async fn client(&self) -> Result<Cloudflare> {
+    async fn client(&self) -> Result<Provider> {
         let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -384,13 +459,19 @@ impl Dns01 {
             .https_only()
             .enable_http1()
             .build();
-        Ok(Cloudflare {
-            client: Client::builder(TokioExecutor::new())
-                .retry_canceled_requests(false)
-                .build(https),
-            authorization: self.authorization().await?,
-            api_base: self.api_base.clone(),
-        })
+        let client = Client::builder(TokioExecutor::new())
+            .retry_canceled_requests(false)
+            .build(https);
+        match self.provider {
+            ProviderKind::Cloudflare => Ok(Provider::Cloudflare(Cloudflare {
+                client,
+                authorization: self.authorization().await?,
+                api_base: self.api_base.clone(),
+            })),
+            ProviderKind::TencentCloud => Ok(Provider::TencentCloud(
+                tencent::TencentCloud::new(client, &self.api_base, &self.token_file).await?,
+            )),
+        }
     }
 }
 
@@ -408,13 +489,19 @@ impl OrderDns<'_> {
             Some(zone) => zone.clone(),
             None => {
                 let name = authority_zone(&self.resolver, &name).await?;
-                self.cf.find_zone(&name).await?
+                let Provider::Cloudflare(client) = &self.provider else {
+                    anyhow::bail!("DNSPod DNS-01 requires an explicit zone");
+                };
+                client.find_zone(&name).await?
             }
         };
         ensure!(
             in_zone(&name, &zone.name),
             "DNS-01 challenge name is outside the zone"
         );
+        if let Provider::TencentCloud(client) = &self.provider {
+            client.check_zone(&zone).await?;
+        }
         let mut random = [0; 16];
         SystemRandom::new()
             .fill(&mut random)
@@ -434,8 +521,8 @@ impl OrderDns<'_> {
             .records
             .last_mut()
             .expect("created journal record");
-        let created = self.cf.create(&zone, record).await?;
-        record.record_id = Some(created.id);
+        let id = self.provider.create(&zone, record).await?;
+        record.record_id = Some(id);
         self.save().await?;
         let record = self.journal.records.last().expect("saved journal record");
         let fqdn = format!("{source}.");
@@ -783,7 +870,7 @@ pub(crate) async fn validate_journal(config: Option<&Dns01>, state_dir: &Path) -
     }
     let config = config.context("pending DNS-01 records require the original API settings")?;
     ensure!(
-        config.api_base == journal.api_base,
+        config.provider == journal.provider && config.api_base == journal.api_base,
         "pending DNS-01 records require the original API settings"
     );
     for record in &journal.records {
