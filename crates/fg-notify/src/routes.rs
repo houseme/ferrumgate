@@ -25,6 +25,8 @@
 //! | PUT | `/api/notify/channels/{key}/metadata` (managed API) | `{"name":string,"remark":string}` | trimmed name and remark |
 //! | GET | `/api/notify/channels/{key}/webhook-endpoint` (managed API) | — | masked endpoint and opaque revision of a disabled Webhook draft |
 //! | PUT | `/api/notify/channels/{key}/webhook-endpoint` (managed API) | `{"url":string,"revision":string}` | conditionally replace the draft URL, return only masked endpoint and updated revision |
+//! | GET | `/api/notify/channels/{key}/webhook-bearer` (managed API) | — | credential presence and opaque draft revision |
+//! | PUT | `/api/notify/channels/{key}/webhook-bearer` (managed API) | `{"token":string\|null,"revision":string}` | conditionally replace or clear the credential on a disabled HTTPS draft |
 //! | GET | `/api/notify/channels/{key}/secrets` | — | `{"config.<field>": value, …}` unmasked |
 //! | POST | `/api/notify/channels/{key}/test` | — | `{"ok":true}` or `500 {"error":…}`; single send, no retry/pending |
 //! | GET | `/api/notify/rules` | — | `[Rule]` (normalized) |
@@ -286,6 +288,7 @@ pub(crate) fn mount_admin(
     let (channels, rules) = (state.clone(), state.clone());
     let draft = state.clone();
     let (endpoint_get, endpoint_put) = (state.clone(), state.clone());
+    let (bearer_get, bearer_put) = (state.clone(), state.clone());
     let (history, pending) = (state.clone(), state.clone());
     let clear = state.clone();
     let (settings_get, settings_put) = (state.clone(), state.clone());
@@ -319,6 +322,24 @@ pub(crate) fn mount_admin(
             move |path: Result<Path<String>, PathRejection>,
                   ApiJson(input): ApiJson<WebhookEndpointUpdate>| {
                 replace_webhook_endpoint(endpoint_put, path, endpoint_revision_key, input)
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/notify/channels/{key}/webhook-bearer",
+            "Read the Bearer credential status and revision of a disabled HTTPS Webhook draft",
+            move |path: Result<Path<String>, PathRejection>| {
+                webhook_bearer_view(bearer_get, path, endpoint_revision_key)
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/notify/channels/{key}/webhook-bearer",
+            "Conditionally replace or clear a disabled HTTPS Webhook draft Bearer credential",
+            4 * 1024,
+            move |path: Result<Path<String>, PathRejection>,
+                  ApiJson(input): ApiJson<WebhookBearerUpdate>| {
+                replace_webhook_bearer(bearer_put, path, endpoint_revision_key, input)
             },
         )
         .route(
@@ -923,17 +944,19 @@ fn invalid_webhook_endpoint() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid Webhook endpoint")
 }
 
-fn webhook_draft_index(config: &FileConfig, key: &str) -> Result<usize, Failure> {
+fn webhook_draft_index(
+    config: &FileConfig,
+    key: &str,
+    allowed: impl FnOnce(&ChannelConfig) -> bool,
+) -> Result<usize, Failure> {
     let index = locate(config, Which::Channels, key)?;
     let channel = &config.channels[index];
-    // A draft must not carry an existing header or body credential to a
-    // different destination after the operator enables it.
     if channel.kind != ChannelKind::Webhook
         || channel.enable
         || channel.config.method != "POST"
-        || !channel.config.headers.is_empty()
         || !channel.config.body.is_empty()
         || channel.config.insecure_skip_verify
+        || !allowed(&channel.config)
     {
         return Err(Failure::Api(
             StatusCode::CONFLICT,
@@ -950,10 +973,45 @@ fn endpoint_mac(revision_key: &[u8; 32], channel: &Channel) -> SimpleHmac<sha2::
     mac
 }
 
+fn draft_revision(revision_key: &[u8; 32], channel: &Channel) -> String {
+    URL_SAFE_NO_PAD.encode(endpoint_mac(revision_key, channel).finalize().into_bytes())
+}
+
+fn decode_draft_revision(revision: &str) -> Result<Vec<u8>, ApiError> {
+    URL_SAFE_NO_PAD
+        .decode(revision)
+        .ok()
+        .filter(|revision| revision.len() == 32)
+        .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid Webhook revision"))
+}
+
+fn check_draft_change(
+    revision_key: &[u8; 32],
+    channel: &Channel,
+    revision: &[u8],
+    changed: bool,
+    dispatcher: &Dispatcher,
+) -> Result<(), Failure> {
+    if endpoint_mac(revision_key, channel)
+        .verify_slice(revision)
+        .is_err()
+    {
+        return Err(Failure::Api(
+            StatusCode::PRECONDITION_FAILED,
+            "Webhook draft changed since inspection".into(),
+        ));
+    }
+    if changed && dispatcher.has_channel_backlog(&channel.key) {
+        return Err(Failure::Api(
+            StatusCode::CONFLICT,
+            "Webhook draft has pending deliveries".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn masked_endpoint(revision_key: &[u8; 32], channel: &Channel) -> Json<serde_json::Value> {
-    let revision =
-        URL_SAFE_NO_PAD.encode(endpoint_mac(revision_key, channel).finalize().into_bytes());
-    Json(json!({ "url": SECRET_MASK, "revision": revision }))
+    Json(json!({ "url": SECRET_MASK, "revision": draft_revision(revision_key, channel) }))
 }
 
 async fn webhook_endpoint_view(
@@ -963,7 +1021,7 @@ async fn webhook_endpoint_view(
 ) -> Result<Json<serde_json::Value>, Failure> {
     let key = item_key(path)?;
     let config = state.config.read().await;
-    let index = webhook_draft_index(&config, &key)?;
+    let index = webhook_draft_index(&config, &key, |config| config.headers.is_empty())?;
     Ok(masked_endpoint(&revision_key, &config.channels[index]))
 }
 
@@ -980,37 +1038,109 @@ async fn replace_webhook_endpoint(
     let Some(url) = webhook_endpoint(&input.url).map(str::to_owned) else {
         return invalid_webhook_endpoint().into_response();
     };
-    let Some(revision) = URL_SAFE_NO_PAD
-        .decode(&input.revision)
-        .ok()
-        .filter(|revision| revision.len() == 32)
-    else {
-        return ApiError::new(StatusCode::BAD_REQUEST, "invalid Webhook revision").into_response();
+    let revision = match decode_draft_revision(&input.revision) {
+        Ok(revision) => revision,
+        Err(error) => return error.into_response(),
     };
     let dispatcher = Arc::clone(&state.dispatcher);
     match mutate_config(
         &state,
         move |config| {
-            let index = webhook_draft_index(config, &key)?;
+            // Clear the credential before moving its destination.
+            let index = webhook_draft_index(config, &key, |config| config.headers.is_empty())?;
             let channel = &mut config.channels[index];
-            if endpoint_mac(&revision_key, channel)
-                .verify_slice(&revision)
-                .is_err()
-            {
-                return Err(Failure::Api(
-                    StatusCode::PRECONDITION_FAILED,
-                    "Webhook draft changed since inspection".into(),
-                ));
-            }
             let changed = channel.config.url != url;
-            if changed && dispatcher.has_channel_backlog(&key) {
-                return Err(Failure::Api(
-                    StatusCode::CONFLICT,
-                    "Webhook draft has pending deliveries".into(),
-                ));
-            }
+            check_draft_change(&revision_key, channel, &revision, changed, &dispatcher)?;
             channel.config.url = url;
             Ok((masked_endpoint(&revision_key, channel), changed))
+        },
+        false,
+    )
+    .await
+    {
+        Ok(saved) => saved.into_response(),
+        Err(response) => response,
+    }
+}
+
+const BEARER_HEADER_PREFIX: &str = "Authorization: Bearer ";
+
+fn valid_webhook_bearer(token: &str) -> bool {
+    let unpadded = token.trim_end_matches('=');
+    token.len() <= 2048
+        && !unpadded.is_empty()
+        && unpadded.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'+' | b'/')
+        })
+}
+
+fn bearer_draft(config: &ChannelConfig) -> bool {
+    webhook_endpoint(&config.url)
+        .is_some_and(|url| url.starts_with("https://") && !url.contains(['{', '}']))
+        && match config.headers.as_slice() {
+            [] => true,
+            [header] => header
+                .strip_prefix(BEARER_HEADER_PREFIX)
+                .is_some_and(valid_webhook_bearer),
+            _ => false,
+        }
+}
+
+fn masked_bearer(revision_key: &[u8; 32], channel: &Channel) -> Json<serde_json::Value> {
+    Json(json!({
+        "configured": !channel.config.headers.is_empty(),
+        "revision": draft_revision(revision_key, channel),
+    }))
+}
+
+async fn webhook_bearer_view(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    revision_key: [u8; 32],
+) -> Result<Json<serde_json::Value>, Failure> {
+    let key = item_key(path)?;
+    let config = state.config.read().await;
+    let index = webhook_draft_index(&config, &key, bearer_draft)?;
+    Ok(masked_bearer(&revision_key, &config.channels[index]))
+}
+
+async fn replace_webhook_bearer(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    revision_key: [u8; 32],
+    input: WebhookBearerUpdate,
+) -> Response {
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(error) => return error.into_response(),
+    };
+    if input
+        .token
+        .as_deref()
+        .is_some_and(|token| !valid_webhook_bearer(token))
+    {
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid Webhook Bearer credential")
+            .into_response();
+    }
+    let revision = match decode_draft_revision(&input.revision) {
+        Ok(revision) => revision,
+        Err(error) => return error.into_response(),
+    };
+    let headers = input
+        .token
+        .map(|token| format!("{BEARER_HEADER_PREFIX}{token}"))
+        .into_iter()
+        .collect::<Vec<_>>();
+    let dispatcher = Arc::clone(&state.dispatcher);
+    match mutate_config(
+        &state,
+        move |config| {
+            let index = webhook_draft_index(config, &key, bearer_draft)?;
+            let channel = &mut config.channels[index];
+            let changed = channel.config.headers != headers;
+            check_draft_change(&revision_key, channel, &revision, changed, &dispatcher)?;
+            channel.config.headers = headers;
+            Ok((masked_bearer(&revision_key, channel), changed))
         },
         false,
     )
@@ -1748,6 +1878,14 @@ struct WebhookDraftConfig {
 #[serde(deny_unknown_fields)]
 struct WebhookEndpointUpdate {
     url: String,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WebhookBearerUpdate {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    token: Option<String>,
     revision: String,
 }
 
@@ -2632,6 +2770,192 @@ mod tests {
             fg_config::Loaded::Found(found) if found == disk
         ));
         assert_eq!(store.versions("notify")?.len(), 2);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_webhook_bearer_is_masked_and_conditionally_changed_by_a_session()
+    -> anyhow::Result<()> {
+        use fg_admin::Principal;
+
+        const PATH: &str = "/api/notify/channels/draft/webhook-bearer";
+        const ENDPOINT: &str = "/api/notify/channels/draft/webhook-endpoint";
+        const URL: &str = "https://hooks.example.test/fixture";
+        const TOKEN: &str = "fixture-bearer_ABC+=";
+        let directory = tempfile::tempdir()?;
+        let store = fg_config::ConfigStore::open(directory.path())?;
+        let original = serde_json::from_value::<FileConfig>(json!({
+            "channels": [
+                {"key":"draft","name":"Draft","kind":"webhook","config":{"url": URL}},
+                {"key":"active","name":"Active","kind":"webhook","enable":true,"config":{"url": URL}},
+                {"key":"plain","name":"Plain","kind":"webhook","config":{"url":"http://hooks.example.test/fixture"}},
+                {"key":"template","name":"Template","kind":"webhook","config":{"url":"https://hooks.example.test/{site}"}},
+                {"key":"custom","name":"Custom","kind":"webhook","config":{"url":URL,"headers":["X-Test: stored-private"]}},
+                {"key":"insecure","name":"Insecure","kind":"webhook","config":{"url":URL,"insecureSkipVerify":true}}
+            ],
+            "settings": {"serverName": " Original server name "}
+        }))?;
+        store.save("notify", &original)?;
+        store.enable_history(4, &[]);
+        let mut module = crate::Module::configured(
+            store.clone(),
+            fg_core::events::EventBus::default(),
+            crate::Deps::default(),
+        )?
+        .expect("configured notify");
+        Arc::get_mut(&mut module.state)
+            .expect("fixture owns routes state")
+            .on_change = Arc::new(|| panic!("a disabled credential edit must not wake delivery"));
+        let admin = module
+            .mount_admin(ApiRouter::new(|headers| {
+                match headers.get("x-notify-test-id")?.to_str().ok()? {
+                    "reader" => Some(Principal::Token {
+                        scopes: vec!["notify:read".into()],
+                    }),
+                    "writer" => Some(Principal::Token {
+                        scopes: vec!["notify:write".into()],
+                    }),
+                    "readonly" => Some(Principal::Session { read_only: true }),
+                    "admin" => Some(Principal::Session { read_only: false }),
+                    _ => None,
+                }
+            }))
+            .finish();
+        let document = admin.document();
+        let route = "/api/notify/channels/{key}/webhook-bearer";
+        assert_eq!(
+            document["paths"][route]["get"]["x-required-scope"],
+            "notify:read"
+        );
+        assert_eq!(document["paths"][route]["put"]["x-token-allowed"], false);
+        assert_eq!(document["paths"][route]["put"]["x-upload-max-bytes"], 4096);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, admin.router).await });
+        let get = |identity| send_request(addr, "GET", PATH, identity, None);
+        let put = |identity, body| send_request(addr, "PUT", PATH, identity, Some(body));
+
+        assert_eq!(get("").await.0, StatusCode::UNAUTHORIZED);
+        let (status, viewed) = get("reader").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(viewed["configured"], false);
+        let revision = viewed["revision"].as_str().expect("opaque revision");
+        for identity in ["reader", "writer", "readonly"] {
+            assert_eq!(
+                put(identity, json!({"token":TOKEN,"revision":revision}))
+                    .await
+                    .0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        for key in ["active", "plain", "template", "custom", "insecure"] {
+            let path = format!("/api/notify/channels/{key}/webhook-bearer");
+            let (status, info) = send_request(addr, "GET", &path, "reader", None).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{key}");
+            assert!(!info.to_string().contains("stored-private"));
+            assert_eq!(
+                send_request(
+                    addr,
+                    "PUT",
+                    &path,
+                    "admin",
+                    Some(json!({
+                        "token":TOKEN,"revision":revision
+                    }))
+                )
+                .await
+                .0,
+                StatusCode::CONFLICT,
+                "{key}"
+            );
+        }
+        for body in [
+            json!({"revision":revision}),
+            json!({"token":"", "revision":revision}),
+            json!({"token":"fixture\r\nX-Private: value","revision":revision}),
+            json!({"token":"{title}","revision":revision}),
+            json!({"token":"not=trailing","revision":revision}),
+            json!({"token":"x".repeat(2049),"revision":revision}),
+            json!({"token":TOKEN,"revision":"bad"}),
+        ] {
+            let (status, error) = put("admin", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+            assert!(!error.to_string().contains("X-Private"));
+        }
+        assert!(
+            module
+                .dispatcher
+                .lock()
+                .pending
+                .push(
+                    "draft",
+                    crate::PendingMessage {
+                        enqueued_at: std::time::SystemTime::now(),
+                        ..crate::PendingMessage::default()
+                    }
+                )
+                .is_none()
+        );
+        let set = || json!({"token":TOKEN,"revision":revision});
+        assert_eq!(put("admin", set()).await.0, StatusCode::CONFLICT);
+        assert!(store.versions("notify")?.is_empty());
+        module.dispatcher.lock().pending.drop_channel("draft");
+
+        let (status, saved) = put("admin", set()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved["configured"], true);
+        assert_ne!(saved["revision"], viewed["revision"]);
+        assert!(!saved.to_string().contains(TOKEN));
+        assert_eq!(get("reader").await, (StatusCode::OK, saved.clone()));
+        assert_eq!(put("admin", set()).await.0, StatusCode::PRECONDITION_FAILED);
+        let (_, channels) = send_request(addr, "GET", "/api/notify/channels", "reader", None).await;
+        assert!(!channels.to_string().contains(TOKEN));
+        assert_eq!(
+            send_request(addr, "GET", ENDPOINT, "reader", None).await.0,
+            StatusCode::CONFLICT
+        );
+        let fg_config::Loaded::Found(disk) = store.load::<FileConfig>("notify")? else {
+            anyhow::bail!("notification config missing after credential update");
+        };
+        let mut expected = original.clone();
+        expected.channels[0]
+            .config
+            .headers
+            .push(format!("{BEARER_HEADER_PREFIX}{TOKEN}"));
+        assert_eq!(disk, expected);
+
+        let current = saved["revision"].as_str().expect("updated revision");
+        assert_eq!(
+            put("admin", json!({"token":TOKEN,"revision":current})).await,
+            (StatusCode::OK, saved.clone())
+        );
+        let (status, cleared) = put("admin", json!({"token":null,"revision":current})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cleared["configured"], false);
+        assert_eq!(
+            send_request(addr, "GET", ENDPOINT, "reader", None).await.0,
+            StatusCode::OK
+        );
+        assert!(
+            matches!(store.load::<FileConfig>("notify")?, fg_config::Loaded::Found(found) if found == original)
+        );
+        assert_eq!(store.versions("notify")?.len(), 2);
+        assert!(module.dispatcher.history().is_empty());
+        let mut drift = original;
+        drift.settings.server_name = "external edit".into();
+        store.save("notify", &drift)?;
+        let cleared_revision = cleared["revision"].as_str().expect("updated revision");
+        assert_eq!(
+            put("admin", json!({"token":TOKEN,"revision":cleared_revision}))
+                .await
+                .0,
+            StatusCode::CONFLICT
+        );
+        assert!(matches!(
+            store.load::<FileConfig>("notify")?,
+            fg_config::Loaded::Found(found) if found == drift
+        ));
         server.abort();
         Ok(())
     }

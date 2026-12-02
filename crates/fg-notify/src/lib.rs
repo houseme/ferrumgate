@@ -1155,6 +1155,7 @@ impl Module {
                                 updated.remark.clone_from(&after.remark);
                                 updated.group.clone_from(&after.group);
                                 updated.config.url.clone_from(&after.config.url);
+                                updated.config.headers.clone_from(&after.config.headers);
                                 &updated == after
                             },
                         );
@@ -1178,6 +1179,9 @@ impl Module {
                         }
                         if before.config.url != after.config.url {
                             saved.config.url.clone_from(&after.config.url);
+                        }
+                        if before.config.headers != after.config.headers {
+                            saved.config.headers.clone_from(&after.config.headers);
                         }
                     }
                 } else if let Some(appended) =

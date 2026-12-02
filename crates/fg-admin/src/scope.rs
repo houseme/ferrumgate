@@ -264,6 +264,15 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     if !read && tail == "shared-users" && matches!(module, "webdav" | "ftp" | "smb") {
         return Access::All(FILE_USERS);
     }
+    if *method == Method::PUT
+        && module == "notify"
+        && tail
+            .strip_prefix("channels/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(key, action)| !key.is_empty() && action == "webhook-bearer")
+    {
+        return Access::SessionOnly;
+    }
     if module == "wol" {
         if *method == Method::GET && tail == "ssh-targets" {
             return Access::All(WOL_READ);
