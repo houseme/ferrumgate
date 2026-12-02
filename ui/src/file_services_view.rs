@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
 use crate::api::{self, Error};
 
+mod ftp_connection_limit;
 mod smb_encryption;
 
 #[derive(Clone, Copy)]
@@ -251,7 +252,7 @@ pub fn FileServicesView(administrator: bool) -> impl IntoView {
     view! {
         <section class="system-page" aria-labelledby="file-services-heading">
             <h1 id="file-services-heading">"文件服务"</h1>
-            <ServiceCard service=Service::Ftp/>
+            <ServiceCard service=Service::Ftp administrator/>
             <ServiceCard service=Service::Webdav/>
             <ServiceCard service=Service::Smb administrator/>
             <crate::shared_users_view::SharedUsersView/>
@@ -289,6 +290,9 @@ fn ServiceCard(service: Service, #[prop(default = false)] administrator: bool) -
                 }}
             </div>
             <SavedPolicyPanel service name heading=policy_heading/>
+            {matches!(service, Service::Ftp).then(|| view! {
+                <ftp_connection_limit::ConnectionLimitPanel administrator/>
+            })}
             {matches!(service, Service::Smb).then(|| view! {
                 <smb_encryption::EncryptionPanel administrator/>
             })}
