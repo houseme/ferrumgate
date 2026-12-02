@@ -62,6 +62,8 @@
 | PUT | `/api/webservice/auth-users/{id}/password` | Stage a shared Web user password reset | !denied |
 | POST | `/api/webservice/listeners/{key}/port/preview` | Preflight a new port for the saved primary loopback Web listener | !denied |
 | PUT | `/api/webservice/listeners/{key}/port` | Stage a guarded restart on a new port for the saved primary loopback Web listener | !denied |
+| POST | `/api/webservice/listeners/{key}/secondary-port/preview` | Preflight a new port for a saved secondary loopback Web listener | !denied |
+| PUT | `/api/webservice/listeners/{key}/secondary-port` | Stage a guarded restart on a new port for a saved secondary loopback Web listener | !denied |
 | GET | `/api/webservice/listeners/{listener}/sites/{site}/upstream-ca` | Read the saved CA filename and revision of an enabled HTTPS proxy site | webservice:read |
 | PUT | `/api/webservice/listeners/{listener}/sites/{site}/upstream-ca` | Conditionally save only the CA filename of an enabled HTTPS proxy site | webservice:write |
 | POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
