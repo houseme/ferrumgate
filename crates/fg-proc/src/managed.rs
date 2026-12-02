@@ -8,6 +8,7 @@ use crate::{LogHandle, Spec, SuperviseError, Supervisor};
 /// A single startup-configured process that is stopped while outbound is restricted.
 pub struct ManagedProcess {
     spec: Spec,
+    logs: LogHandle,
     active: Mutex<Weak<Supervisor>>,
 }
 
@@ -23,8 +24,14 @@ pub struct ProcessStatus {
 
 impl ManagedProcess {
     pub fn new(spec: Spec) -> Self {
+        Self::with_observer(spec, LogHandle::new(|_, _| {}))
+    }
+
+    /// Receives child output for local parsing. Callers must avoid publishing raw lines.
+    pub fn with_observer(spec: Spec, logs: LogHandle) -> Self {
         Self {
             spec,
+            logs,
             active: Mutex::new(Weak::new()),
         }
     }
@@ -64,7 +71,7 @@ impl ManagedProcess {
                 continue;
             }
             // Child output may contain credentials. Only process state is exposed.
-            let supervisor = Supervisor::new(self.spec.clone(), LogHandle::new(|_, _| {}));
+            let supervisor = Supervisor::new(self.spec.clone(), self.logs.clone());
             *self.active.lock().expect("managed supervisor") = Arc::downgrade(&supervisor);
             tokio::select! {
                 biased;

@@ -3,8 +3,7 @@
 //! 所有提供商的请求都经 [`OutboundHttp`] 发送：固定 User-Agent、每个请求有
 //! 超时（任务的 `httpTimeout`，默认 20 秒）、响应体上限 4 MiB、不跟随重定向
 //! （hyper legacy 客户端默认不跟随，满足「不跟随重定向到其他主机」）。
-//! 日志只记录方法、主机、路径与状态码，不记录查询串（DuckDNS 等把令牌放在
-//! 查询串里）、请求头与请求体。
+//! Logs record only the method, host and status.
 //!
 //! 错误按 [`ProviderErrorKind`] 分类：认证失败（401/403）、限速（429，带
 //! `Retry-After`）、未找到（404）、无效输入（其余 4xx）、传输错误（连接、
@@ -121,11 +120,10 @@ impl OutboundHttp {
             Err(_) => return Err(HttpFail::Timeout),
         };
         let (status, retry_after) = response_headers.expect("response headers precede the body");
-        // 只记录主机与路径；查询串可能携带令牌（DuckDNS），不记录。
+        // Keep provider credentials out of request logs.
         tracing::debug!(
             method = method_name,
             host = uri.host().unwrap_or_default(),
-            path = uri.path(),
             status = status.as_u16(),
             "dns provider request"
         );

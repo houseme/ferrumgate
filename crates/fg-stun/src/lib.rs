@@ -84,7 +84,7 @@ impl Module {
         Ok(Self::from_config(store, deps, config, None))
     }
 
-    /// Prepares explicitly configured UDP mapping checks controlled by the live outbound policy.
+    /// Prepares explicit UDP probes and optional NAT-PMP leases controlled by the live outbound policy.
     pub fn configured(
         store: Arc<ConfigStore>,
         events: EventBus,

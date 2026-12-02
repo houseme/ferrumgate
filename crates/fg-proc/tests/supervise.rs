@@ -251,3 +251,34 @@ async fn supervisor_logs_cleaned_and_masked_lines() {
     assert!(!stderr_line.1.contains("token123"), "一次性令牌不进日志");
     supervisor.stop().await.expect("stop");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_reaps_helpers_that_inherit_pipes_after_a_crash() {
+    let (lines, logs) = capture_logs();
+    let supervisor = Supervisor::new(spec_for("helper", &["exit-with-helper"]), logs);
+    start_ok(&supervisor).await;
+    assert!(
+        wait_until(|| supervisor.state().restarts >= 1, Duration::from_secs(3)).await,
+        "an inherited pipe must not delay restart"
+    );
+    supervisor.stop().await.expect("stop");
+    let pid = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(_, line)| {
+            line.strip_prefix("helper ")
+                .and_then(|pid| pid.parse().ok())
+        })
+        .expect("helper pid");
+    assert!(
+        wait_until(
+            || rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap())
+                .is_err(),
+            Duration::from_secs(3),
+        )
+        .await,
+        "helper survived the foreground process"
+    );
+}

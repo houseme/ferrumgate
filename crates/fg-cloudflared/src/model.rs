@@ -57,7 +57,7 @@ pub mod limits {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct FileConfig {
-    /// Locally opts in to supervising one enabled token connector.
+    /// Locally opts in to supervising one enabled token or Quick Tunnel connector.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manage_tunnel: bool,
     pub settings: Settings,

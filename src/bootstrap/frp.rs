@@ -118,18 +118,19 @@ pub(super) fn mount(
                     "configured": true, "readOnly": true, "runtimeAvailable": runtime.is_some()
                 });
                 if let Some(runtime) = runtime {
-                    let clients = runtime.status().await;
-                    let running = clients.iter().filter(|client| client.running).count();
-                    status["runningClients"] = json!(running);
-                    status["clients"] = json!(
-                        clients
-                            .into_iter()
-                            .map(|client| json!({
-                                "key": client.key, "running": client.running, "pid": client.pid,
-                                "restarts": client.restarts
-                            }))
-                            .collect::<Vec<_>>()
-                    );
+                    let instances = runtime.status().await;
+                    for (kind, field, count) in [
+                        ("frpc", "clients", "runningClients"),
+                        ("frps", "servers", "runningServers"),
+                    ] {
+                        let entries = instances.iter().filter(|instance| instance.kind == kind);
+                        status[count] =
+                            json!(entries.clone().filter(|instance| instance.running).count());
+                        status[field] = json!(entries.map(|instance| json!({
+                            "key": instance.key, "running": instance.running, "pid": instance.pid,
+                            "restarts": instance.restarts
+                        })).collect::<Vec<_>>());
+                    }
                 }
                 Json(status)
             },

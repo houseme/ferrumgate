@@ -5402,3 +5402,63 @@ macOS 严格 Clippy、无默认特性编译及严格 Rustdoc 通过。Linux x86_
 原生全量工作区测试完成 253 组，记录 3,201 项通过、1 项存储测试连接重置、22 项按既有条件忽略。用同一测试二进制复跑存储用例，2.68 秒通过。两次共 3,202 个不同用例通过。`308b38b` 的端口转发实际管理回归另行通过，已编码规则键与原请求同为 200，编码斜杠及非法 UTF-8 均返回 400。相应的严格 Clippy 及格式检查通过。新版原生归档重新打包并解包，二进制及所有管理台资源逐字节相同，配置检查通过，Wasm 包体与初次归档一致。从新版解包制品复跑上述证书和备份 Chrome 用例，请求数、分页、候选原因和配置及归档校验均复现。
 
 Wave37 远端 CI 通过 14 个作业，共 15 个。原生工作区流程、Clippy 和管理台门禁通过，唯一失败为供应链作业。[上一轮 CI](https://github.com/houseme/ferrumgate/actions/runs/46738960359)
+
+## WP-40 至 WP-46 网络自动化与隧道增量
+
+所有托管模式均由配置目录显式启用。运行中把 `restrictOutbound` 改为
+`true` 会停止托管程序和 STUN 规则。开启出站后用已加载的配置重新启动。
+保存新配置后按既有配置历史及重启流程生效。
+
+- **WP-40 与 WP-41。** `ddns:write` 可向
+  `PUT /api/ddns/tasks/{key}/credentials` 提交 `provider` 和完整
+  `credentials` 对象。校验当前提供商及编译可用性。Cloudflare API Token
+  模式可以省略 `id`。记录配置用
+  `PUT /api/ddns/tasks/{key}/records/{record}` 完整替换记录字段，保留该记录
+  的键和启停状态。两类写入均使用配置原稿条件保存，返回确认及重启标志。
+  回环验收使用测试凭据和保留地址。DNS 提供商的 HTTP 调试日志只记录方法、
+  主机和响应状态。Pebble 加回环 DNS 夹具验证通配证书签发、跨区 CNAME、
+  SOA 区域发现及提供商清理失败后的重试。
+- **WP-42。** `stun.json` 的 UDP 规则可设置 `natpmp: true` 和显式
+  `natpmpGateway`。地址使用本地 IPv4 字面量，可带端口，默认 5351。
+  规则须指定 IPv4 bind 和 IPv4 STUN 对端。网关请求使用该 bind 地址作为源 IP。
+  规则继续使用 `disableForward`
+  和 `disableCheck`。租约按半寿命续期，失败后再等待 30 秒重试，映射
+  变化、丢失或停用时尝试释放。STUN 发布的端点仍表示 STUN 对端观测值。
+  出站暂停与进程关闭会等待规则执行租约回收。
+- **WP-43。** Unix 监督器为每个前台实例创建进程组。停止信号由负责子进程的
+  任务处理，默认五秒后转强制终止。前台实例退出时回收同组的辅助进程，然后
+  至多等待 300 毫秒排空输出。每行最多保留 8 KiB，输出通道最多缓存 64 行。
+- **WP-44。** `frp.json` 可独立设定 `manageServers: true`。启用项需要
+  可信的 `settings.frpsPath`，以及显式回环 `bindAddr`、`proxyBindAddr`、
+  非空 `token` 和 `allowPorts`。设置 `autoFirewall: false` 并保持附加
+  监听和来源列表关闭。客户端与服务端的键须不同。渲染配置权限为 0600。
+  受保护的状态接口提供进程状态及各类运行数。
+- **WP-45。** `netbird.json` 可设置 `manageInstance: true`，使用可信
+  `settings.programPath` 启动一个启用的用户态 peer。设置密钥使用
+  `NB_SETUP_KEY`，本地状态位于 `netbird/<key>`。可省略管理地址以使用
+  官方服务，或指定 HTTPS origin。以前台模式运行，关闭 DNS、客户端路由和
+  服务端路由，阻止网络入站。显式 SOCKS5 地址须为回环，留空关闭内置代理。
+  macOS arm64 官方 v0.84.1 的 CLI 已识别配置所用参数。
+  [NetBird CLI](https://docs.netbird.io/get-started/cli) ·
+  [NetBird 环境变量](https://docs.netbird.io/client/environment-variables)
+- **WP-46。** `cloudflared.json` 的 `manageTunnel: true` 同时支持现有
+  Token Connector 和一个 `mode: "quick"` 的临时隧道。Quick Tunnel
+  须显式填写 `service`，使用数字回环地址的 HTTP 或 HTTPS origin。
+  `/api/cloudflared/status` 的 `connector` 可报告该进程是否曾注册 Edge，
+  以及 Quick Tunnel 的公开 URL。每次进程启动重新收集状态。Quick Tunnel
+  会发布配置的回环服务，适用于测试服务。
+  [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+
+macOS arm64 上使用已校验的官方 frp v0.72.0 完成回环转发验收。
+验证启动后的客户端与服务端状态、echo 往返和退出后回收转发监听。
+可以用同一命令复验。
+
+```sh
+FERRUMGATE_FRP_TEST_BIN=/path/to/verified/frp-release \
+  cargo test --locked --test frp_cli upstream_frpc_frps_forward_loopback_and_drain -- --ignored
+cargo test --locked --test gateway pebble_dns01 -- --ignored
+```
+
+完整验收还需要真实 DNS 供应商、物理 NAT、组网节点及 Cloudflare Edge 环境。
+内置 STUN 转发、UPnP 管理入口、隧道在线安装和写入热应用、组网身份更新、
+Cloudflare Ingress 管理仍在相应工作包范围内。

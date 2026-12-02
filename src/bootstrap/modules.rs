@@ -150,7 +150,7 @@ pub(super) struct ManagementModules {
     #[cfg(feature = "mod-tailscale")]
     tailscale: Option<tailscale::Module>,
     #[cfg(feature = "mod-netbird")]
-    netbird: Option<fg_netbird::NetBirdInventory>,
+    netbird: Option<netbird::Module>,
     #[cfg(feature = "mod-easytier")]
     easytier: Option<easytier::Module>,
     #[cfg(feature = "mod-cloudflared")]
@@ -518,7 +518,7 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-netbird")]
         let router = match &self.netbird {
-            Some(module) => netbird::mount(router, module),
+            Some(module) => module.mount(router),
             None => router,
         };
         #[cfg(feature = "mod-easytier")]
@@ -590,6 +590,10 @@ impl ManagementModules {
         }
         #[cfg(feature = "mod-easytier")]
         if let Some(module) = self.easytier {
+            tasks.spawn(module.run(drain.clone()));
+        }
+        #[cfg(feature = "mod-netbird")]
+        if let Some(module) = self.netbird {
             tasks.spawn(module.run(drain.clone()));
         }
         #[cfg(feature = "mod-tailscale")]

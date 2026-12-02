@@ -71,15 +71,7 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
         task.remark = task.remark.trim().to_owned();
         (task.interval, task.http_timeout) =
             normalized_task_timing(task.interval, task.http_timeout);
-        task.credentials.id = task.credentials.id.trim().to_owned();
-        task.credentials.secret = task.credentials.secret.trim().to_owned();
-        task.credentials.extra = task
-            .credentials
-            .extra
-            .iter()
-            .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
-            .filter(|(key, _)| !key.is_empty())
-            .collect();
+        normalize_credentials(&mut task.credentials);
         task.ipv4 = normalize_source(&task.ipv4);
         task.ipv6 = normalize_source(&task.ipv6);
         for record in &mut task.records {
@@ -88,6 +80,17 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
         normalize_webhook(&mut task.webhook);
     }
     config
+}
+
+pub(crate) fn normalize_credentials(credentials: &mut crate::model::Credentials) {
+    credentials.id = credentials.id.trim().to_owned();
+    credentials.secret = credentials.secret.trim().to_owned();
+    credentials.extra = credentials
+        .extra
+        .iter()
+        .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+        .filter(|(key, _)| !key.is_empty())
+        .collect();
 }
 
 pub(crate) fn normalized_task_timing(interval: u32, http_timeout: u32) -> (u32, u32) {
@@ -194,7 +197,7 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
                 format!("检查周期不能小于 {} 秒", limits::INTERVAL_MIN),
             ));
         }
-        validate_provider(&prefix, task, &mut problems);
+        validate_provider(&prefix, &task.provider, &task.credentials, &mut problems);
         validate_source(&prefix, "ipv4", &task.ipv4, &mut problems);
         validate_source(&prefix, "ipv6", &task.ipv6, &mut problems);
         validate_records(&prefix, task, &mut problems);
@@ -208,20 +211,31 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
 /// credentials are derived from its `Meta` (`id_label`/`secret_label`
 /// non-empty means required, `Field.required` extra fields must be
 /// filled), plus the semantic check for the Cloudflare proxy field.
-fn validate_provider(prefix: &str, task: &Task, problems: &mut Vec<Problem>) {
-    if task.provider.is_empty() {
+pub(crate) fn credentials_valid(provider: &str, credentials: &crate::model::Credentials) -> bool {
+    let mut problems = Vec::new();
+    validate_provider("task", provider, credentials, &mut problems);
+    problems.is_empty()
+}
+
+fn validate_provider(
+    prefix: &str,
+    provider: &str,
+    creds: &crate::model::Credentials,
+    problems: &mut Vec<Problem>,
+) {
+    if provider.is_empty() {
         problems.push(Problem::new(
             format!("{prefix}.provider"),
             "DNS 服务商不能为空",
         ));
         return;
     }
-    let compiled = remote_meta(task.provider.as_str());
-    let known = compiled.is_some() || fg_dns::ALL_NAMES.contains(&task.provider.as_str());
+    let compiled = remote_meta(provider);
+    let known = compiled.is_some() || fg_dns::ALL_NAMES.contains(&provider);
     if !known {
         problems.push(Problem::new(
             format!("{prefix}.provider"),
-            format!("不支持的 DNS 服务商 {}", task.provider),
+            format!("不支持的 DNS 服务商 {}", provider),
         ));
         return;
     }
@@ -231,8 +245,7 @@ fn validate_provider(prefix: &str, task: &Task, problems: &mut Vec<Problem>) {
         // flags it as unavailable.
         return;
     };
-    let creds = &task.credentials;
-    if !meta.id_label.is_empty() && creds.id.is_empty() {
+    if meta.name != "cloudflare" && !meta.id_label.is_empty() && creds.id.is_empty() {
         problems.push(Problem::new(
             format!("{prefix}.credentials.id"),
             format!("{} 不能为空", meta.id_label),

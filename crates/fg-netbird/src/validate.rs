@@ -402,6 +402,7 @@ mod tests {
         );
         // Normalization keeps secrets untouched.
         let clean = FileConfig {
+            manage_instance: false,
             instances: vec![instance("c", "c")],
             ..Default::default()
         };

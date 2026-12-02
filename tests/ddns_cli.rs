@@ -1653,6 +1653,88 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
         expected_active
     );
 
+    let credentials_path = "/api/ddns/tasks/012345abcdef/credentials";
+    let credentials =
+        r#"{"provider":"cloudflare","credentials":{"secret":"fixture-replacement"}} "#;
+    for (bearer, body, expected) in [
+        (&token, credentials, StatusCode::FORBIDDEN),
+        (
+            &writer,
+            r#"{"provider":"route53","credentials":{"secret":"fixture-replacement"}}"#,
+            StatusCode::CONFLICT,
+        ),
+        (
+            &writer,
+            r#"{"provider":"cloudflare","credentials":{"secret":" ******** "}}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, _, bytes) = request_with_body(
+            address,
+            Method::PUT,
+            credentials_path,
+            Some(bearer),
+            Some(body),
+        )
+        .await?;
+        assert_eq!(status, expected);
+        assert!(!String::from_utf8_lossy(&bytes).contains("fixture-replacement"));
+    }
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(after_group.as_slice())
+    );
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::PUT,
+        credentials_path,
+        Some(&writer),
+        Some(credentials),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"ok":true}));
+    let (_, headers, _) = request_with_body(
+        address,
+        Method::PUT,
+        credentials_path,
+        Some(&writer),
+        Some(credentials),
+    )
+    .await?;
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+
+    let record_path = "/api/ddns/tasks/012345abcdef/records/312345abcdef";
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::PUT,
+        record_path,
+        Some(&writer),
+        Some(r#"{"zone":"example.test","sub":"updated","ttl":300,"value":"192.0.2.1"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"ok":true}));
+    let document: Value =
+        serde_json::from_slice(&store.load_raw("ddns")?.context("staged edits")?)?;
+    let home = document["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["key"] == "012345abcdef")
+        .context("home")?;
+    assert_eq!(home["credentials"]["secret"], "fixture-replacement");
+    let record = home["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "312345abcdef")
+        .context("updated record")?;
+    assert_eq!(record["value"], "192.0.2.1");
+    assert_eq!(store.versions("ddns")?.len(), 19);
+
     child.kill().await?;
     Ok(())
 }
