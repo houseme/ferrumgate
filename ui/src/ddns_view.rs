@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod provider_catalog;
+mod record_ttl;
 mod task_draft;
 
 const TASKS_PATH: &str = "api/ddns/tasks";
@@ -340,7 +341,7 @@ impl SavedTasksPage {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 struct Record {
     key: String,
     enable: bool,
@@ -529,16 +530,26 @@ fn load_record_inventory(
     });
     spawn_local(async move {
         let response = api::get::<Vec<Record>>(&path).await;
-        batch(|| {
-            if let Some(requested) = page.try_get_untracked()
-                && let Some(current) =
-                    inventory.try_update(|state| state.finish(response, requested, count_matches))
-                && current != requested
-            {
-                let _ = page.try_set(current);
-            }
-            let _ = busy.try_set(false);
-        });
+        finish_record_inventory(inventory, busy, page, response, count_matches);
+    });
+}
+
+fn finish_record_inventory(
+    inventory: RwSignal<RecordInventory>,
+    busy: RwSignal<bool>,
+    page: RwSignal<usize>,
+    response: Result<Vec<Record>, Error>,
+    count_matches: impl FnOnce(&[Record]) -> usize,
+) {
+    batch(|| {
+        if let Some(requested) = page.try_get_untracked()
+            && let Some(current) =
+                inventory.try_update(|state| state.finish(response, requested, count_matches))
+            && current != requested
+        {
+            let _ = page.try_set(current);
+        }
+        let _ = busy.try_set(false);
     });
 }
 
@@ -1100,7 +1111,7 @@ fn SavedTasksView(administrator: bool, group_edit: GroupEditState) -> impl IntoV
                     {task_timing_details(task.timing(), "已保存时间选项", "自动")}
                     {administrator.then(|| saved_metadata_editor(task, busy, saving_metadata, result, list, metadata_notice, group_edit))}
                     <SavedTaskComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
-                    <SavedRecords task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
+                    <SavedRecords task_key=task.key.clone() administrator summary_busy=busy pending=detail_pending/>
                     <SavedRecordsComparison task_key=task.key.clone() summary_busy=busy pending=detail_pending/>
                 }.into_any(),
             })}
@@ -1387,6 +1398,7 @@ fn SavedTaskComparison(
 #[component]
 fn SavedRecords(
     task_key: String,
+    administrator: bool,
     summary_busy: Memo<bool>,
     pending: RwSignal<bool>,
 ) -> impl IntoView {
@@ -1399,22 +1411,37 @@ fn SavedRecords(
     });
     let path = saved_records_path(&task_key);
     let has_path = path.is_some();
+    let count_matches = move |records: &[Record]| {
+        record_type.with_untracked(|typ| {
+            query.with_untracked(|query| {
+                if typ.is_empty() && query.trim().is_empty() {
+                    records.len()
+                } else {
+                    matching_saved_records(records, typ, query).count()
+                }
+            })
+        })
+    };
+    let editor = (administrator && has_path).then(|| record_ttl::Editor::new(summary_busy));
+    let editor_view = editor.zip(path.as_ref()).map(|(editor, path)| {
+        editor.view(
+            task_key,
+            path.clone(),
+            inventory,
+            pending,
+            page,
+            count_matches,
+        )
+    });
     let load = move |_| {
         if summary_busy.get_untracked() || pending.get_untracked() {
             return;
         }
         let Some(path) = path.clone() else { return };
-        load_record_inventory(inventory, pending, page, path, move |records| {
-            record_type.with_untracked(|typ| {
-                query.with_untracked(|query| {
-                    if typ.is_empty() && query.trim().is_empty() {
-                        records.len()
-                    } else {
-                        matching_saved_records(records, typ, query).count()
-                    }
-                })
-            })
-        });
+        if let Some(editor) = editor {
+            editor.clear();
+        }
+        load_record_inventory(inventory, pending, page, path, count_matches);
     };
 
     view! {
@@ -1444,8 +1471,10 @@ fn SavedRecords(
                 {record_type_filter("ddns-saved-record-type", "已保存记录类型", record_type, page, filter_disabled)}
             </div>
             {move || inventory.with(|state| record_inventory_view(state, RecordSource::Saved, |records| {
-                record_type.with(|selected| query.with(|query| saved_records_table(records, selected, query, page)))
+                let row_editor = state.error.is_none().then_some(editor).flatten();
+                record_type.with(|selected| query.with(|query| saved_records_table(records, selected, query, page, row_editor)))
             }))}
+            {editor_view}
         </section>
     }
 }
@@ -1491,12 +1520,13 @@ fn saved_records_table(
     typ: &str,
     query: &str,
     requested: RwSignal<usize>,
+    editor: Option<record_ttl::Editor>,
 ) -> AnyView {
     let page = requested.get();
     let (grid, number, count) = if typ.is_empty() && query.trim().is_empty() {
         let window = paginate(records, page, DEFAULT_PAGE_SIZE);
         (
-            record_grid(window.rows.iter(), "已保存 DNS 记录"),
+            record_grid(window.rows.iter(), "已保存 DNS 记录", editor),
             window.number,
             window.count,
         )
@@ -1507,7 +1537,7 @@ fn saved_records_table(
         }
         let window = paginate(&matched, page, DEFAULT_PAGE_SIZE);
         (
-            record_grid(window.rows.iter().copied(), "已保存 DNS 记录"),
+            record_grid(window.rows.iter().copied(), "已保存 DNS 记录", editor),
             window.number,
             window.count,
         )
@@ -1773,7 +1803,7 @@ fn records_table(rows: &[Record], query: &str, typ: &str, requested: RwSignal<us
         return status("没有匹配的 DNS 记录。");
     }
     view! {
-        {record_grid(page.rows.iter().copied(), "当前 DNS 记录")}
+        {record_grid(page.rows.iter().copied(), "当前 DNS 记录", None)}
         {page_controls("记录分页", page.number, page.count, None, move |number| requested.set(number))}
     }.into_any()
 }
@@ -1830,7 +1860,11 @@ fn record_read_notice(error: &Error, source: RecordSource) -> &'static str {
     }
 }
 
-fn record_grid<'a>(rows: impl Iterator<Item = &'a Record>, label: &'static str) -> AnyView {
+fn record_grid<'a>(
+    rows: impl Iterator<Item = &'a Record>,
+    label: &'static str,
+    editor: Option<record_ttl::Editor>,
+) -> AnyView {
     let rendered = rows.map(|record| {
         view! {
             <tr>
@@ -1845,6 +1879,7 @@ fn record_grid<'a>(rows: impl Iterator<Item = &'a Record>, label: &'static str) 
                 <td>{record.ttl}</td>
                 <td>{record.group.clone()}</td>
                 <td>{enabled_badge(record.enable)}</td>
+                {editor.map(|editor| view! { <td>{editor.action(record)}</td> })}
             </tr>
         }
     }).collect_view();
@@ -1853,7 +1888,9 @@ fn record_grid<'a>(rows: impl Iterator<Item = &'a Record>, label: &'static str) 
             <table aria-label=label>
                 <thead><tr><th scope="col">"区域"</th><th scope="col">"主机记录"</th>
                     <th scope="col">"类型"</th><th scope="col">"TTL（秒）"</th>
-                    <th scope="col">"分组"</th><th scope="col">"状态"</th></tr></thead>
+                    <th scope="col">"分组"</th><th scope="col">"状态"</th>
+                    {editor.map(|_| view! { <th scope="col">"操作"</th> })}
+                </tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>
