@@ -72,6 +72,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/system/confirm", "get"),
         ("/api/system/confirm/connect", "get"),
         ("/api/system/confirm/rollback", "post"),
+        ("/api/system/upgrade/checksums/preflight", "post"),
         ("/api/audit", "get"),
         ("/api/webservice/panels/{key}/links", "get"),
     ] {
@@ -204,6 +205,10 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         spec["paths"]["/api/status"]["get"]["x-required-scope"],
         "status:read"
     );
+    let start = "/api/docker/security/container-start/{id}";
+    assert_eq!(spec["paths"][start]["post"]["x-required-scope"], "!denied");
+    assert_eq!(spec["paths"][start]["post"]["x-token-allowed"], false);
+    assert!(markdown.contains(start));
     let native_mutations_supported = cfg!(any(
         target_os = "linux",
         target_os = "android",
@@ -352,6 +357,15 @@ fn api_docs_exports_selected_tunnel_inventory_routes_without_loading_deployment(
                 }
             }
         }
+        let preflight = "/api/cloudflared/tunnels/{key}/ingress-preflight";
+        assert_eq!(markdown.contains(preflight), expected[1]);
+        if expected[1] {
+            let operation = &spec["paths"][preflight]["post"];
+            assert_eq!(operation["x-required-scope"], "cloudflared:write");
+            assert_eq!(operation["x-upload-max-bytes"], 128 * 1024);
+        } else {
+            assert!(spec["paths"][preflight].is_null());
+        }
     }
     assert_eq!(std::fs::read_dir(config.path())?.count(), 2);
     for file in ["frp.json", "cloudflared.json"] {
@@ -479,6 +493,12 @@ fn api_docs_exports_selected_nettools_and_wol_routes_without_loading_deployment(
         let markdown = std::fs::read_to_string(directory.join("API.md"))?;
         for (module, path, method, scope) in [
             ("nettools", "/api/nettools/run", "post", "nettools:write"),
+            (
+                "nettools",
+                "/api/nettools/ping-loopback",
+                "post",
+                "nettools:write",
+            ),
             ("nettools", "/api/nettools/settings", "get", "nettools:read"),
             ("nettools", "/api/nettools/tasks", "get", "nettools:read"),
             (
@@ -657,6 +677,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
 
         let download = &spec["paths"]["/api/system/backup"]["get"];
         let preflight = &spec["paths"]["/api/system/restore/preflight"]["post"];
+        let recheck = &spec["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
         if cfg!(unix) && modules.contains(&"backup") {
             assert_eq!(download["x-token-allowed"], false);
             assert_eq!(download["x-stream"], true);
@@ -666,9 +687,19 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
                 fg_backup::limits::MAX_UPLOAD_BYTES as u64
             );
             assert!(markdown.contains("/api/system/restore/preflight"));
+            assert_eq!(recheck["x-token-allowed"], false);
+            assert_eq!(recheck["x-upload-max-bytes"], 4 * 1024);
         } else {
             assert!(download.is_null());
             assert!(preflight.is_null());
+            assert!(recheck.is_null());
+        }
+        let bearer = &spec["paths"]["/api/notify/channels/{key}/webhook-bearer"];
+        if modules.contains(&"notify") {
+            assert_eq!(bearer["get"]["x-required-scope"], "notify:read");
+            assert_eq!(bearer["put"]["x-token-allowed"], false);
+        } else {
+            assert!(bearer.is_null());
         }
         assert!(spec["paths"]["/api/storage/mounts"].is_null());
         assert!(spec["paths"]["/api/backup/secrets"].is_null());
@@ -773,6 +804,10 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
     for file in ["waf.json", "webterminal.json"] {
         std::fs::write(config.path().join(file), INVALID)?;
     }
+    let terminal_checks = [
+        "/api/webterminal/security/host-key-check/{key}",
+        "/api/webterminal/security/sftp-check/{key}",
+    ];
 
     for modules in [
         &["waf"][..],
@@ -797,11 +832,15 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                 .keys()
                 .filter(|path| path.starts_with(&prefix))
                 .count();
-            let host_key_check = usize::from(present && module == "webterminal");
+            let security_checks = if present && module == "webterminal" {
+                terminal_checks.len()
+            } else {
+                0
+            };
             assert_eq!(
                 registered,
                 if present {
-                    endpoints.len() + host_key_check
+                    endpoints.len() + security_checks
                 } else {
                     0
                 },
@@ -822,13 +861,14 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                 }
             }
         }
-        let probe = "/api/webterminal/security/host-key-check/{key}";
-        assert_eq!(markdown.contains(probe), modules.contains(&"webterminal"));
-        if modules.contains(&"webterminal") {
-            let operations = paths[probe].as_object().expect("host key check operation");
-            assert_eq!(operations.len(), 1);
-            assert_eq!(operations["post"]["x-required-scope"], "!denied");
-            assert_eq!(operations["post"]["x-token-allowed"], false);
+        for probe in terminal_checks {
+            assert_eq!(markdown.contains(probe), modules.contains(&"webterminal"));
+            if modules.contains(&"webterminal") {
+                let operations = paths[probe].as_object().expect("terminal security check");
+                assert_eq!(operations.len(), 1);
+                assert_eq!(operations["post"]["x-required-scope"], "!denied");
+                assert_eq!(operations["post"]["x-token-allowed"], false);
+            }
         }
         assert!(spec["paths"]["/api/filebrowser/settings"].is_null());
     }
@@ -904,6 +944,18 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
                 "protoroute",
                 "/api/protoroute/rules/{key}/enable/preview",
                 "post",
+                "protoroute:write",
+            ),
+            (
+                "protoroute",
+                "/api/protoroute/rules/{key}/fallback",
+                "get",
+                "protoroute:read",
+            ),
+            (
+                "protoroute",
+                "/api/protoroute/rules/{key}/fallback",
+                "put",
                 "protoroute:write",
             ),
             ("stun", "/api/stun/rules", "get", "stun:read"),

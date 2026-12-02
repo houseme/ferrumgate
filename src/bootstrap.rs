@@ -836,7 +836,10 @@ fn mount_api_docs_modules(
     let router = if modules.iter().any(|id| id == fg_nettools::CONFIG_NAME) {
         store.save(
             fg_nettools::CONFIG_NAME,
-            &serde_json::json!({"settings": {"dnsServer": "127.0.0.1:9"}}),
+            &serde_json::json!({"settings": {
+                "dnsServer": "127.0.0.1:9",
+                "loopbackPing": true
+            }}),
         )?;
         let module = nettools::prepare(store.clone(), settings, false)?
             .context("prepare NetTools documentation fixture")?;
@@ -869,7 +872,10 @@ fn mount_api_docs_modules(
     let router = if modules.iter().any(|id| id == "docker") {
         store.save(
             "docker",
-            &serde_json::json!({"host": "unix:///nonexistent-catalog-fixture.sock"}),
+            &serde_json::json!({
+                "host": "unix:///nonexistent-catalog-fixture.sock",
+                "startAllowedContainerIds": ["0".repeat(64)]
+            }),
         )?;
         fg_docker::Inventory::configured(store)?
             .context("prepare Docker documentation fixture")?

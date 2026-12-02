@@ -99,6 +99,7 @@
 | GET | `/api/ssl/settings` | Get certificate renewal settings | ssl:read |
 | PUT | `/api/ssl/settings` | Save certificate renewal settings | ssl:write |
 | GET | `/api/system/update/state` | Get cached update status | status:read |
+| POST | `/api/system/upgrade/checksums/preflight` | Verify a release checksum manifest and read one signed artifact digest | !denied |
 | POST | `/api/system/probe` | Probe backend connectivity | !denied |
 | POST | `/api/system/selfcheck` | Run local system self-checks | !denied |
 | GET | `/api/system/storage` | Get storage usage by category | system:read |
