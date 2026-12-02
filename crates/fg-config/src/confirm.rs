@@ -1817,8 +1817,8 @@ mod tests {
     fn expired_guarded_web_restore_is_bound_to_the_published_bytes() -> Result<()> {
         for superseded in [false, true] {
             let directory = tempfile::tempdir()?;
-            let dir = directory.path();
-            let store = ConfigStore::open(dir)?;
+            let store = ConfigStore::open(directory.path())?;
+            let dir = store.dir();
             let original = b"{ \"listeners\": [] }\n";
             let replacement = serde_json::json!({"listeners":[{"key":"candidate"}]});
             let newer = b"{ \"listeners\": [{\"key\":\"newer\"}] }\n";
