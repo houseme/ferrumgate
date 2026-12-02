@@ -34,7 +34,7 @@ use axum::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 /// Verified audit attribution, independent of authentication's transport peer.
 pub(crate) struct RequestSource(pub(crate) Option<(IpAddr, Option<SocketAddr>)>);
@@ -227,10 +227,15 @@ impl AuditLog {
     /// Returns matching entries newest-first across the rotation chain.
     /// Call from a blocking context.
     pub fn search(&self, query: &Query) -> Result<Page> {
-        self.search_at(query, 0)
+        self.search_at(query, 0, || false)
     }
 
-    fn search_at(&self, query: &Query, offset: usize) -> Result<Page> {
+    fn search_at(
+        &self,
+        query: &Query,
+        offset: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Page> {
         let text = query
             .text
             .as_ref()
@@ -239,6 +244,9 @@ impl AuditLog {
         let mut entries = Vec::new();
         let mut total = 0;
         for name in CHAIN {
+            if cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
             let content = match fs::read(self.shared.dir.join(name)) {
                 Ok(content) => content,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -249,6 +257,9 @@ impl AuditLog {
             // Read each file newest-first so the page can be retained directly.
             // Continue counting after the page fills, without keeping older entries.
             for line in content.rsplit(|&byte| byte == b'\n') {
+                if cancelled() {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+                }
                 if line.is_empty() {
                     continue;
                 }
@@ -293,20 +304,25 @@ pub(crate) fn mount_query(router: ApiRouter, audit: Arc<AuditLog>) -> ApiRouter 
             let query = request.into_query()?;
             let permit = budget.clone().try_acquire_owned().map_err(|_| BUSY)?;
             let audit = audit.clone();
-            tokio::task::spawn_blocking(move || {
+            // Dropping the request future closes the receiver. The worker
+            // releases its permit only after observing cancellation or finishing.
+            let (worker, request) = oneshot::channel::<()>();
+            let result = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                audit.search_at(&query, offset)
+                audit.search_at(&query, offset, || worker.is_closed())
             })
-            .await
-            .map_err(|_| FAILED)?
-            .map(|page| {
-                Json(AuditPage {
-                    entries: page.entries,
-                    total: page.total,
+            .await;
+            drop(request);
+            result
+                .map_err(|_| FAILED)?
+                .map(|page| {
+                    Json(AuditPage {
+                        entries: page.entries,
+                        total: page.total,
+                    })
+                    .into_response()
                 })
-                .into_response()
-            })
-            .map_err(|_| FAILED)
+                .map_err(|_| FAILED)
         },
     )
 }
@@ -553,6 +569,38 @@ mod tests {
             to: None,
             limit: 100,
         }
+    }
+
+    #[test]
+    fn audit_search_stops_counting_after_the_request_is_dropped() -> Result<()> {
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir()?;
+        let audit = AuditLog::open(dir.path())?;
+        for _ in 0..10 {
+            audit.record(entry("operator", "/api/webservice/listeners-enable"));
+        }
+        audit.flush();
+        let (worker, request) = oneshot::channel::<()>();
+        let request = Cell::new(Some(request));
+        let checks = Cell::new(0);
+        let error = audit
+            .search_at(&query(), 0, || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 4 {
+                    drop(request.take());
+                }
+                worker.is_closed()
+            })
+            .err()
+            .context("expected cancelled audit query")?;
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::Interrupted)
+        );
+        assert_eq!(checks.get(), 4);
+        assert_eq!(audit.search(&query())?.total, 10);
+        Ok(())
     }
 
     #[test]
