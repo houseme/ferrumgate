@@ -1,4 +1,4 @@
-//! A bounded static inventory and a request-owned manual wake operation.
+//! A bounded static inventory, manual wake and fixed-endpoint reachability checks.
 
 use std::{
     collections::HashSet,
@@ -13,7 +13,10 @@ use fg_config::ConfigStore;
 use fg_core::settings::Settings;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{Semaphore, watch};
+use tokio::{
+    net::TcpStream,
+    sync::{Semaphore, watch},
+};
 
 use crate::{
     magic::{Mac, UdpBroadcastSender, WakeResult, parse_mac, wake_with_sender},
@@ -27,8 +30,9 @@ const MAX_MACS: usize = 4;
 const MAX_TARGETS: usize = 4;
 const REMARK_MAX_CHARS: usize = 512;
 const WAKE_DEADLINE: Duration = Duration::from_secs(2);
+const STATUS_DEADLINE: Duration = Duration::from_secs(2);
 
-/// WoL management limited to static metadata and explicit unicast wake requests.
+/// WoL management for static metadata, explicit unicast wake and reachability checks.
 #[derive(Clone)]
 pub struct ManagedWol(Arc<State>);
 
@@ -38,7 +42,7 @@ struct State {
     devices: Vec<ManagedDevice>,
     policy: watch::Receiver<Arc<Settings>>,
     sender: UdpBroadcastSender,
-    one_wake: Semaphore,
+    outbound_slot: Semaphore,
 }
 
 /// Public device metadata. The parsed wake parameters are kept out of the inventory.
@@ -54,6 +58,8 @@ pub struct ManagedDevice {
     wake_available: bool,
     #[serde(skip)]
     plan: Option<WakePlan>,
+    #[serde(skip)]
+    check_endpoint: Option<SocketAddr>,
 }
 
 struct WakePlan {
@@ -70,6 +76,23 @@ pub enum ManagedWakeError {
     Busy,
     TimedOut,
     SendFailed,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+enum Reachability {
+    Reachable,
+    Unreachable,
+    Unknown { reason: UnknownReason },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum UnknownReason {
+    Disabled,
+    NoEligibleEndpoint,
+    OutboundRestricted,
+    TimedOut,
 }
 
 /// Result of staging presentation changes in the startup configuration.
@@ -116,6 +139,11 @@ impl ManagedWol {
                 enable: device.enable,
                 wake_available: plan.is_some(),
                 plan,
+                check_endpoint: if device.enable && key_usable {
+                    local_check_endpoint(&device.check_addr)
+                } else {
+                    None
+                },
             });
         }
 
@@ -125,7 +153,7 @@ impl ManagedWol {
             devices,
             policy,
             sender: UdpBroadcastSender::unicast(),
-            one_wake: Semaphore::new(1),
+            outbound_slot: Semaphore::new(1),
         }))))
     }
 
@@ -156,6 +184,36 @@ impl ManagedWol {
             outbound_restricted,
             ready: device.wake_available && !outbound_restricted,
         })
+    }
+
+    /// Checks only the startup-configured local endpoint. No application traffic is sent.
+    pub async fn check_reachability(&self, key: &str) -> Result<impl Serialize, ManagedWakeError> {
+        let device = self.device(key)?;
+        let unknown = |reason| Ok(Reachability::Unknown { reason });
+        if !device.enable {
+            return unknown(UnknownReason::Disabled);
+        }
+        let Some(endpoint) = device.check_endpoint else {
+            return unknown(UnknownReason::NoEligibleEndpoint);
+        };
+        if self.outbound_restricted() {
+            return unknown(UnknownReason::OutboundRestricted);
+        }
+        let _permit = self
+            .0
+            .outbound_slot
+            .try_acquire()
+            .map_err(|_| ManagedWakeError::Busy)?;
+        let mut policy = self.0.policy.clone();
+        tokio::select! {
+            biased;
+            _ = policy.wait_for(|settings| settings.restrict_outbound) => unknown(UnknownReason::OutboundRestricted),
+            result = tokio::time::timeout(STATUS_DEADLINE, TcpStream::connect(endpoint)) => match result {
+                Ok(Ok(_)) => Ok(Reachability::Reachable),
+                Ok(Err(_)) => Ok(Reachability::Unreachable),
+                Err(_) => unknown(UnknownReason::TimedOut),
+            },
+        }
     }
 
     /// Stages group changes for explicitly selected devices and leaves active wake plans intact.
@@ -214,7 +272,7 @@ impl ManagedWol {
         let plan = device.plan.as_ref().ok_or(ManagedWakeError::Unavailable)?;
         let _permit = self
             .0
-            .one_wake
+            .outbound_slot
             .try_acquire()
             .map_err(|_| ManagedWakeError::Busy)?;
         let mut policy = self.0.policy.clone();
@@ -467,9 +525,52 @@ fn unicast_target(raw: &str, port: u16) -> Option<SocketAddr> {
     }
 }
 
+fn local_check_endpoint(raw: &str) -> Option<SocketAddr> {
+    // Port zero rejects the bare-IP fallback so only explicit socket addresses qualify.
+    let address = unicast_target(raw, 0)?;
+    let local = match address.ip() {
+        IpAddr::V4(ip) => (ip.is_loopback() || ip.is_private()) && ip.octets()[3] != u8::MAX,
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+    };
+    local.then_some(address)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_require_one_explicit_private_or_loopback_endpoint() {
+        for target in [
+            "127.0.0.1:80",
+            "192.168.2.3:445",
+            "[::1]:22",
+            "[fd00::1]:443",
+        ] {
+            assert!(local_check_endpoint(target).is_some(), "{target}");
+        }
+        for target in [
+            "127.0.0.1",
+            "127.0.0.1:0",
+            "127.0.0.1:80,127.0.0.1:81",
+            "localhost:80",
+            "0.0.0.0:80",
+            "169.254.169.254:80",
+            "198.51.100.1:80",
+            "8.8.8.8:80",
+            "192.168.2.255:80",
+            "255.255.255.255:80",
+            "224.0.0.1:80",
+            "[ff02::1]:80",
+            "[::ffff:8.8.8.8]:80",
+        ] {
+            assert!(local_check_endpoint(target).is_none(), "{target}");
+        }
+        assert_eq!(
+            local_check_endpoint("[::ffff:127.0.0.1]:80"),
+            Some("127.0.0.1:80".parse().unwrap())
+        );
+    }
 
     #[test]
     fn staged_group_change_rejects_a_stale_configuration_snapshot() {

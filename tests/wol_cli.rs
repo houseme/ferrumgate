@@ -18,8 +18,8 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    net::{TcpStream, UdpSocket},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    net::{TcpListener, TcpStream, UdpSocket},
     process::Command,
     time::timeout,
 };
@@ -30,6 +30,7 @@ const GROUP: &str = "/api/wol/devices-group";
 const NAME: &str = "/api/wol/devices/012345abcdef/name";
 const REMARK: &str = "/api/wol/devices/012345abcdef/remark";
 const READINESS: &str = "/api/wol/devices/012345abcdef/readiness";
+const STATUS: &str = "/api/wol/devices/012345abcdef/status";
 const WAKE: &str = "/api/wol/devices/012345abcdef/wake";
 const SETTINGS: &str = "/api/system/settings";
 
@@ -88,6 +89,9 @@ async fn update_policy(admin: SocketAddr, cookie: &str, restricted: bool) -> Res
 #[tokio::test]
 async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() -> Result<()> {
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let status_peer = TcpListener::bind("127.0.0.1:0").await?;
+    let closing_peer = TcpListener::bind("127.0.0.1:0").await?;
+    let check_addr = status_peer.local_addr()?.to_string();
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save("ferrumgate", &json!({ "restrictOutbound": true }))?;
@@ -101,6 +105,7 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
                     "macs": ["02:01:02:03:04:05"],
                     "broadcastIps": [peer.local_addr()?.to_string()],
                     "repeat": 2,
+                    "checkAddr": check_addr,
                     "agentToken": "fixture-private-agent-token",
                     "shutdownHttp": {
                         "url": "https://fixture.invalid/fixture-private-uri",
@@ -108,11 +113,15 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
                     }
                 }, {
                     "key": "112345abcdef", "name": "automatic broadcast fixture",
-                    "macs": ["02:01:02:03:04:05"]
+                    "macs": ["02:01:02:03:04:05"], "checkAddr": "localhost:5678"
                 }, {
                     "key": "212345abcdef", "name": "disabled fixture",
                     "enable": false, "macs": ["02:01:02:03:04:05"],
+                    "checkAddr": check_addr,
                     "broadcastIps": [peer.local_addr()?.to_string()]
+                }, {
+                    "key": "312345abcdef", "name": "closed port fixture",
+                    "checkAddr": closing_peer.local_addr()?.to_string()
                 }
             ],
         }),
@@ -219,8 +228,32 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     .await?;
     for encoded in [views.to_string(), settings.to_string()] {
         assert!(!encoded.contains("fixture-private"), "{encoded}");
+        assert!(!encoded.contains(&check_addr), "{encoded}");
     }
     assert_eq!(settings["outboundRestricted"], true);
+    for (credentials, expected_status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (read.clone(), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            call(admin, Method::POST, STATUS, credentials, Bytes::new())
+                .await?
+                .0,
+            expected_status
+        );
+    }
+    let (status, blocked, _) =
+        call(admin, Method::POST, STATUS, write.clone(), Bytes::new()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        blocked,
+        json!({"status":"unknown","reason":"outboundRestricted"})
+    );
+    assert!(
+        timeout(Duration::from_millis(50), status_peer.accept())
+            .await
+            .is_err()
+    );
 
     let prior = store.load_raw("wol")?.context("fixture wol.json")?;
     let group = Bytes::from(
@@ -424,6 +457,76 @@ async fn configured_unicast_wake_is_scoped_and_follows_live_outbound_policy() ->
     );
 
     update_policy(admin, &cookie, false).await?;
+    let (status, response, _) = call(
+        admin,
+        Method::POST,
+        &format!("{STATUS}?target=127.0.0.1:1"),
+        write.clone(),
+        Bytes::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    let (status, response, _) = call(
+        admin,
+        Method::POST,
+        STATUS,
+        write.clone(),
+        Bytes::from_static(b"{}"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{response}");
+    assert!(
+        timeout(Duration::from_millis(50), status_peer.accept())
+            .await
+            .is_err()
+    );
+    for (key, expected) in [
+        ("012345abcdef", json!({"status":"reachable"})),
+        (
+            "112345abcdef",
+            json!({"status":"unknown","reason":"noEligibleEndpoint"}),
+        ),
+        (
+            "212345abcdef",
+            json!({"status":"unknown","reason":"disabled"}),
+        ),
+    ] {
+        let path = format!("/api/wol/devices/{key}/status");
+        let (status, result, _) =
+            call(admin, Method::POST, &path, write.clone(), Bytes::new()).await?;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result, expected);
+    }
+    drop(closing_peer);
+    let (status, result, _) = call(
+        admin,
+        Method::POST,
+        "/api/wol/devices/312345abcdef/status",
+        write.clone(),
+        Bytes::new(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result, json!({"status":"unreachable"}));
+    let (mut stream, _) = timeout(DEADLINE, status_peer.accept()).await??;
+    assert_eq!(timeout(DEADLINE, stream.read(&mut [0; 1])).await??, 0);
+    assert!(
+        timeout(Duration::from_millis(50), status_peer.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        call(
+            admin,
+            Method::POST,
+            "/api/wol/devices/missing/status",
+            write.clone(),
+            Bytes::new()
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
     let (status, readiness, _) = call(admin, Method::GET, READINESS, read, Bytes::new()).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(

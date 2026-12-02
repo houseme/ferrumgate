@@ -3,7 +3,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use axum::{
     Json,
-    extract::Path,
+    body::Bytes,
+    extract::{Path, RawQuery},
     http::{HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -53,6 +54,7 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
     let devices = module.clone();
     let settings = module.clone();
     let readiness = module.clone();
+    let reachability = module.clone();
     let wake = module.clone();
     let edit = module.clone();
     let rename = module.clone();
@@ -83,6 +85,25 @@ pub(super) fn mount(router: ApiRouter, module: &ManagedWol) -> ApiRouter {
                     "manualWakeOnly": true,
                     "outboundRestricted": settings.outbound_restricted(),
                 }))
+            },
+        )
+        .upload_route(
+            Method::POST,
+            "/api/wol/devices/{key}/status",
+            "Check one configured Wake-on-LAN endpoint",
+            1,
+            move |Path(key): Path<String>, RawQuery(query): RawQuery, body: Bytes| async move {
+                if query.is_some_and(|query| !query.is_empty()) || !body.is_empty() {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "Wake-on-LAN status accepts only a device key",
+                    ));
+                }
+                let result = reachability
+                    .check_reachability(&key)
+                    .await
+                    .map_err(wake_error)?;
+                Ok::<_, ApiError>(Json(result).into_response())
             },
         )
         .route(
