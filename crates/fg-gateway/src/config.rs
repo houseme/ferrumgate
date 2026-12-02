@@ -146,6 +146,8 @@ pub(crate) struct SiteProxyOptions {
     pub connect_timeout: Option<Duration>,
     /// Optional fixed DNS identity for SNI and certificate verification.
     pub upstream_tls_name: Option<rustls::pki_types::DnsName<'static>>,
+    /// Site-specific verification roots. Unset sites use the default client.
+    pub upstream_tls: Option<Arc<rustls::ClientConfig>>,
     /// Shared by routes with matching overrides within the generation.
     pub upstream_clients: Option<Arc<crate::proxy::UpstreamClients>>,
     /// Per-site response header deadline; None falls back to the
@@ -209,6 +211,7 @@ impl Default for SiteProxyOptions {
             forwarded_headers: true,
             connect_timeout: None,
             upstream_tls_name: None,
+            upstream_tls: None,
             upstream_clients: None,
             response_header_timeout: None,
             client_read_idle: None,

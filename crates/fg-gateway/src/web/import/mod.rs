@@ -1,6 +1,6 @@
 //! Planning and validation for Web service configuration imports.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, path::Path};
 
 use anyhow::{Result, ensure};
 
@@ -201,13 +201,13 @@ fn plan_candidate(
 
 /// Checks the current directory-mode serving constraints before committing
 /// a configuration whose imported listeners or sites are enabled.
-pub async fn check_nginx_candidate(config: &FileConfig) -> Result<()> {
+pub async fn check_nginx_candidate(config: &FileConfig, dir: &Path) -> Result<()> {
     let listeners = super::validate::active_listeners(config.settings.enable, &config.listeners)?;
     if config.settings.enable && config.settings.stats_enabled {
         super::obs::passive::validate_all(&listeners)?;
     }
     for listener in listeners {
-        super::bridge::compile_routes(listener)
+        super::bridge::compile_routes_with_state(listener, dir, None, None, None)
             .await
             .map_err(|_| anyhow::anyhow!("invalid enabled Web routes"))?;
     }

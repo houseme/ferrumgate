@@ -37,4 +37,6 @@ pub use domains::{Pattern, PatternError, capture, normalize_pattern};
 pub use model::{FileConfig, Listener, Settings, Site};
 pub use routes::{ListenerPersistFn, ListenerRoutesState, mount};
 
-pub(crate) use bridge::{CompiledSiteHandler, compile_routes, compile_site_handler};
+#[cfg(test)]
+pub(crate) use bridge::compile_routes;
+pub(crate) use bridge::{CompiledSiteHandler, compile_site_handler};

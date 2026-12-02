@@ -271,16 +271,21 @@ impl Proxy {
             if let RouteAction::Proxy(route) = &mut route.action {
                 let timeout = route.options.connect_timeout.unwrap_or(connect_timeout);
                 let tls_name = &route.options.upstream_tls_name;
-                if timeout == connect_timeout && tls_name.is_none() {
+                let site_tls = route.options.upstream_tls.as_ref();
+                if timeout == connect_timeout && tls_name.is_none() && site_tls.is_none() {
                     continue;
                 }
                 // Compile a pointer into the route so forwarding does not
                 // build a client per request or reuse connections verified
                 // against a different TLS identity at the same address.
                 let clients = overrides
-                    .entry((timeout, tls_name.clone()))
+                    .entry((timeout, tls_name.clone(), site_tls.map(Arc::as_ptr)))
                     .or_insert_with(|| {
-                        Arc::new(UpstreamClients::new(timeout, &tls, tls_name.as_ref()))
+                        Arc::new(UpstreamClients::new(
+                            timeout,
+                            site_tls.map_or(&tls, AsRef::as_ref),
+                            tls_name.as_ref(),
+                        ))
                     });
                 route.options.upstream_clients = Some(Arc::clone(clients));
             }
@@ -373,7 +378,9 @@ impl Proxy {
         let response = if route.upstream_h2c {
             self.clients.h2c_client.request(request)
         } else {
-            let clients = if route.options.upstream_tls_name.is_some() {
+            let clients = if route.options.upstream_tls_name.is_some()
+                || route.options.upstream_tls.is_some()
+            {
                 route
                     .options
                     .upstream_clients

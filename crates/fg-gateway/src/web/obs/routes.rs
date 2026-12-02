@@ -586,9 +586,15 @@ mod tests {
             ..Listener::default()
         };
         let hub = passive::prepare(&listener, None).unwrap();
-        let routes = compile_routes_with_state(&listener, Some(hub.clone()), None, None)
-            .await
-            .unwrap();
+        let routes = compile_routes_with_state(
+            &listener,
+            std::path::Path::new(""),
+            Some(hub.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let site = hub.site("edge", "site").unwrap();
         let (rows, truncated) = pool_status(&routes, &site, &site.meta_snapshot());
         assert!(truncated);

@@ -8,8 +8,14 @@
 //! validation, behavior and error paths stay identical to the legacy
 //! configuration path.
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, io::Read, path::Path, sync::Arc};
 
+use anyhow::{Context, ensure};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 use serde_json::{Map, Value, json};
 
 use std::time::Duration;
@@ -63,7 +69,10 @@ pub(crate) type CompiledSiteHandler = RouteAction;
 /// The compile of static sites touches the filesystem (canonicalizing
 /// and opening the root), so — like `SiteResponse::compile` itself —
 /// this function is async. Unknown `site_type` values are rejected.
-pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Vec<String>> {
+pub async fn compile_site_handler(
+    site: &Site,
+    upstream_tls: Option<Arc<ClientConfig>>,
+) -> Result<CompiledSiteHandler, Vec<String>> {
     let label = site_label(site);
     if site.site_type != "proxy" && !site.locations.is_empty() {
         return Err(vec![format!(
@@ -78,7 +87,7 @@ pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Ve
         .upstream_tls_name()
         .map_err(|error| vec![format!("site {label}: {error}")])?;
     match site.site_type.as_str() {
-        "proxy" => compile_proxy_site(site, &label, upstream_tls_name),
+        "proxy" => compile_proxy_site(site, &label, upstream_tls_name, upstream_tls),
         "redirect" => {
             if site.redirect_to.contains('{') {
                 return SiteResponse::redirect_template(
@@ -140,6 +149,79 @@ pub async fn compile_site_handler(site: &Site) -> Result<CompiledSiteHandler, Ve
             "site {label}: unknown site_type {other:?} (expected proxy, redirect, static, text, panel or close)"
         )]),
     }
+}
+
+const MAX_CA_BYTES: u64 = 64 * 1024;
+const MAX_CA_CERTIFICATES: usize = 16;
+
+fn read_upstream_tls(dir: &Path, file: &str) -> anyhow::Result<ClientConfig> {
+    let root = Dir::open_ambient_dir(dir, ambient_authority())?;
+    let expected = root.symlink_metadata(file)?;
+    ensure!(expected.is_file(), "CA must be a regular file");
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let opened = root.open_with(file, &opts)?;
+    let metadata = opened.metadata()?;
+    ensure!(metadata.is_file(), "CA must be a regular file");
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        ensure!(
+            (expected.dev(), expected.ino()) == (metadata.dev(), metadata.ino()),
+            "CA file changed while opening"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        ensure!(
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "CA must be a regular file"
+        );
+    }
+    ensure!(metadata.len() <= MAX_CA_BYTES, "CA file exceeds 64 KiB");
+    let mut bytes = Vec::new();
+    opened.take(MAX_CA_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        root.symlink_metadata(file)?.is_file(),
+        "CA must be a regular file"
+    );
+    ensure!(bytes.len() as u64 <= MAX_CA_BYTES, "CA file exceeds 64 KiB");
+    let certs = pem::parse_many(bytes).context("invalid CA PEM")?;
+    ensure!(
+        (1..=MAX_CA_CERTIFICATES).contains(&certs.len()),
+        "CA file must have 1 to 16 PEM certificates"
+    );
+    let mut roots = RootCertStore::empty();
+    for cert in certs {
+        ensure!(
+            cert.tag() == "CERTIFICATE",
+            "CA file must contain only certificates"
+        );
+        roots
+            .add(CertificateDer::from(cert.into_contents()))
+            .context("invalid upstream CA certificate")?;
+    }
+    Ok(
+        ClientConfig::builder_with_provider(
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    )
 }
 
 /// Compiles the WP-23 per-site options (identity headers, rewrites,
@@ -241,6 +323,7 @@ fn compile_wp23_options(
         forwarded_headers: site.forwarded_headers,
         connect_timeout,
         upstream_tls_name: None,
+        upstream_tls: None,
         upstream_clients: None,
         response_header_timeout,
         client_read_idle,
@@ -336,12 +419,14 @@ fn compile_forward_auth(
 /// webservice model; the legacy table expresses that as the catch-all
 /// wildcard host `*`. Every problem is collected and returned as a
 /// non-empty error list.
+#[cfg(test)]
 pub async fn compile_routes(listener: &Listener) -> Result<Routes, Vec<String>> {
-    compile_routes_with_state(listener, None, None, None).await
+    compile_routes_with_state(listener, Path::new(""), None, None, None).await
 }
 
 pub(crate) async fn compile_routes_with_state(
     listener: &Listener,
+    dir: &Path,
     observations: Option<Arc<ObsHub>>,
     previous_limits: Option<&crate::config::SiteLimiters>,
     cookie_namespace: Option<&str>,
@@ -381,6 +466,28 @@ pub(crate) async fn compile_routes_with_state(
         if !site.enable {
             continue;
         }
+        let upstream_tls = match site.upstream_ca_file() {
+            Ok(None) => None,
+            Ok(Some(file)) => {
+                let dir = dir.to_owned();
+                let file = file.to_owned();
+                match tokio::task::spawn_blocking(move || read_upstream_tls(&dir, &file)).await {
+                    Ok(Ok(client)) => Some(Arc::new(client)),
+                    Ok(Err(error)) => {
+                        errors.push(format!("site {label}: upstreamCaFile: {error}"));
+                        continue;
+                    }
+                    Err(_) => {
+                        errors.push(format!("site {label}: upstreamCaFile: file read failed"));
+                        continue;
+                    }
+                }
+            }
+            Err(reason) => {
+                errors.push(format!("site {label}: upstreamCaFile: {reason}"));
+                continue;
+            }
+        };
         let access_log = if site.access_log {
             let Some(log) = super::obs::access_log::ResponseLog::compile(&listener.key, &site.key)
                 .filter(|_| log_sites.insert(site.key.as_str()))
@@ -458,7 +565,7 @@ pub(crate) async fn compile_routes_with_state(
             if host.contains('*') && !by_host.contains_key(&host) {
                 wildcards.push(host.clone());
             }
-            let mut action = match compile_site_handler(site).await {
+            let mut action = match compile_site_handler(site, upstream_tls.clone()).await {
                 Ok(action) => action,
                 Err(site_errors) => {
                     errors.extend(
@@ -523,6 +630,7 @@ fn compile_proxy_site(
     site: &Site,
     label: &str,
     upstream_tls_name: Option<rustls::pki_types::DnsName<'static>>,
+    upstream_tls: Option<Arc<ClientConfig>>,
 ) -> Result<CompiledSiteHandler, Vec<String>> {
     let mut errors = Vec::new();
     if site.targets.is_empty() {
@@ -590,6 +698,7 @@ fn compile_proxy_site(
         return Err(errors);
     }
     options.upstream_tls_name = upstream_tls_name;
+    options.upstream_tls = upstream_tls;
     if !site.access_allow.is_empty() || !site.access_deny.is_empty() {
         let source_rule = SourceRule::compile(RawSourceRule {
             allow: (!site.access_allow.is_empty()).then(|| site.access_allow.clone()),
@@ -603,9 +712,24 @@ fn compile_proxy_site(
     }
     let locations =
         compile_locations(site).map_err(|error| vec![format!("site {label}: {error}")])?;
+    let pool = pool.expect("backend pool compiled");
+    if options.upstream_tls.is_some()
+        && pool
+            .iter()
+            .chain(
+                locations
+                    .iter()
+                    .filter_map(|location| location.backends.as_ref())
+                    .flat_map(BackendPool::iter),
+            )
+            .any(|backend| backend.scheme != hyper::http::uri::Scheme::HTTPS)
+    {
+        return Err(vec![format!(
+            "site {label}: upstreamCaFile requires HTTPS targets"
+        )]);
+    }
     Ok(CompiledSiteHandler::Proxy(ProxyRoute {
-        // Checked non-empty above, so the pool compiled.
-        backends: pool.expect("backend pool compiled"),
+        backends: pool,
         locations,
         // The new model has no websocket switch: upgrades are always
         // allowed (WP-23; the legacy `websocket = false` reject semantics
@@ -800,7 +924,8 @@ mod tests {
         proxy.health_fails = 2;
         proxy.health_passes = 1;
 
-        let CompiledSiteHandler::Proxy(route) = compile_site_handler(&proxy).await.unwrap() else {
+        let CompiledSiteHandler::Proxy(route) = compile_site_handler(&proxy, None).await.unwrap()
+        else {
             panic!("proxy site must compile to a proxy handler");
         };
         assert_eq!(route.backends.len(), 2);
@@ -818,7 +943,8 @@ mod tests {
         // An empty health mode compiles to a proxy without a check.
         let mut plain = site("proxy");
         plain.targets = vec!["127.0.0.1:8080".into()];
-        let CompiledSiteHandler::Proxy(route) = compile_site_handler(&plain).await.unwrap() else {
+        let CompiledSiteHandler::Proxy(route) = compile_site_handler(&plain, None).await.unwrap()
+        else {
             panic!("proxy site must compile to a proxy handler");
         };
         assert!(route.health.is_none());
@@ -832,7 +958,7 @@ mod tests {
         redirect.redirect_to = "https://example.com/landing".into();
         redirect.redirect_code = 301;
         let CompiledSiteHandler::Response(response) =
-            compile_site_handler(&redirect).await.unwrap()
+            compile_site_handler(&redirect, None).await.unwrap()
         else {
             panic!("redirect site must compile to a response handler");
         };
@@ -863,7 +989,8 @@ mod tests {
         // redirect_code 0 falls back to the legacy default 302.
         let mut plain = site("redirect");
         plain.redirect_to = "https://example.com/".into();
-        let CompiledSiteHandler::Response(response) = compile_site_handler(&plain).await.unwrap()
+        let CompiledSiteHandler::Response(response) =
+            compile_site_handler(&plain, None).await.unwrap()
         else {
             panic!("redirect site must compile to a response handler");
         };
@@ -885,7 +1012,8 @@ mod tests {
         let mut text = site("text");
         text.text_body = "Under maintenance".into();
         text.text_content_type = "text/plain".into();
-        let CompiledSiteHandler::Response(response) = compile_site_handler(&text).await.unwrap()
+        let CompiledSiteHandler::Response(response) =
+            compile_site_handler(&text, None).await.unwrap()
         else {
             panic!("text site must compile to a response handler");
         };
@@ -919,7 +1047,7 @@ mod tests {
         static_site.clean_urls = true;
         static_site.not_found_page = "missing.html".to_owned();
         let CompiledSiteHandler::Response(response) =
-            compile_site_handler(&static_site).await.unwrap()
+            compile_site_handler(&static_site, None).await.unwrap()
         else {
             panic!("static site must compile to a response handler");
         };
@@ -984,7 +1112,7 @@ mod tests {
     #[tokio::test]
     async fn site_type_validation() {
         let unknown = site("loadbalance");
-        let Err(errors) = compile_site_handler(&unknown).await else {
+        let Err(errors) = compile_site_handler(&unknown, None).await else {
             panic!("an unknown site_type must fail to compile");
         };
         assert!(

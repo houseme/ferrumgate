@@ -192,12 +192,14 @@ async fn finish_import(
 ) -> Result<Response, ApiError> {
     if let Some(candidate) = candidate.filter(|_| apply) {
         if enable {
-            check_nginx_candidate(&candidate).await.map_err(|_| {
-                ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "import would create an invalid enabled Web configuration",
-                )
-            })?;
+            check_nginx_candidate(&candidate, store.dir())
+                .await
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "import would create an invalid enabled Web configuration",
+                    )
+                })?;
         }
         report.applied = tokio::task::spawn_blocking(move || {
             let _permit = permit;

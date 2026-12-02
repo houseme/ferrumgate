@@ -283,6 +283,9 @@ pub struct Site {
     /// Fixed TLS server identity for this site's HTTPS backends.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub upstream_tls_server_name: String,
+    /// PEM trust bundle in the private configuration directory.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub upstream_ca_file: String,
     pub pass_auth_cookies: bool,
     /// Backend timeouts; 0 = the default (connect/TLS 10s, header
     /// unlimited).
@@ -435,6 +438,7 @@ impl Default for Site {
             send_proxy_protocol: false,
             upstream_sni_from_host: false,
             upstream_tls_server_name: String::new(),
+            upstream_ca_file: String::new(),
             pass_auth_cookies: false,
             timeouts_connect_secs: 0,
             timeouts_tls_secs: 0,
@@ -521,6 +525,31 @@ impl Site {
             Ok(ServerName::DnsName(name)) => Ok(Some(name)),
             _ => Err("upstreamTlsServerName requires a valid DNS name"),
         }
+    }
+
+    pub(crate) fn upstream_ca_file(&self) -> Result<Option<&str>, &'static str> {
+        let file = self.upstream_ca_file.trim();
+        if file.is_empty() {
+            return Ok(None);
+        }
+        if self.site_type.trim() != "proxy"
+            || self.upstream_h2c
+            || self.insecure_skip_verify
+            || self.upstream_sni_from_host
+        {
+            return Err("upstreamCaFile requires a verified HTTPS proxy");
+        }
+        if !file.strip_suffix(".pem").is_some_and(|name| {
+            (1..=60).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        }) {
+            return Err(
+                "upstreamCaFile requires a single PEM filename in the configuration directory",
+            );
+        }
+        Ok(Some(file))
     }
 
     /// Validates static-site settings for configuration compilation and migration.

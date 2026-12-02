@@ -278,6 +278,7 @@ async fn load_inner(
         let namespace = multi_listener.then(|| format!("{}:{}", listener.key.len(), listener.key));
         let mut routes = crate::web::bridge::compile_routes_with_state(
             listener,
+            dir,
             observations.clone(),
             previous
                 .and_then(|previous| previous.web_routes(&startup))

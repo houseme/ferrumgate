@@ -754,7 +754,7 @@ where
         return value.into_response();
     }
     if matches!(changed, ConfigChange::Runtime | ConfigChange::Restart)
-        && let Err(error) = routes::check_candidate(&config).await
+        && let Err(error) = routes::check_candidate(&config, state.store.dir()).await
     {
         return candidate_error(error);
     }

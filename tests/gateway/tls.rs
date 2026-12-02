@@ -5,6 +5,110 @@ use super::common::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_upstream_private_ca_is_site_scoped_and_reloads_transactionally() -> Result<()> {
+    use serde_json::json;
+    use std::{os::unix::fs::symlink, sync::Arc};
+    use tokio::{sync::Notify, time::timeout};
+
+    const TLS_NAME: &str = "origin.fixture.test";
+    let directory = tempfile::tempdir()?;
+    let wrong = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    ca.write(directory.path())?;
+    Ca::new()?.write(wrong.path())?;
+    std::fs::copy(
+        wrong.path().join("ca.pem"),
+        directory.path().join("wrong.pem"),
+    )?;
+    symlink(
+        directory.path().join("ca.pem"),
+        directory.path().join("linked.pem"),
+    )?;
+    std::fs::write(
+        directory.path().join("large.pem"),
+        vec![b'x'; 64 * 1024 + 1],
+    )?;
+    let health = Arc::new(Notify::new());
+    let upstream = Origin::spawn({
+        let acceptor = ca.identity(TLS_NAME)?.acceptor(b"http/1.1")?;
+        let health = health.clone();
+        move |socket| {
+            let acceptor = acceptor.clone();
+            let health = health.clone();
+            async move {
+                let stream = acceptor.accept(socket).await?;
+                serve_http(stream, move |request| {
+                    if request.uri().path() == "/health" {
+                        health.notify_one();
+                    }
+                    async { response("private upstream") }
+                })
+                .await
+            }
+        }
+    })
+    .await?;
+    let endpoint = format!("https://{}", upstream.addr);
+    let trusted = json!({
+        "key":"private","domains":["private.test","alias.test"],"siteType":"proxy",
+        "targets":[endpoint],"upstreamTlsServerName":TLS_NAME,"upstreamCaFile":"ca.pem"
+    });
+    let mut sites = vec![
+        trusted.clone(),
+        json!({"key":"wrong","domains":["wrong.test"],"siteType":"proxy",
+               "targets":[endpoint],"upstreamTlsServerName":TLS_NAME,"upstreamCaFile":"wrong.pem"}),
+        json!({"key":"public","domains":["public.test"],"siteType":"proxy",
+               "targets":[endpoint],"upstreamTlsServerName":TLS_NAME}),
+        json!({"key":"health","domains":["health.test"],"siteType":"proxy",
+               "targets":[endpoint],"upstreamTlsServerName":TLS_NAME,"upstreamCaFile":"ca.pem",
+               "healthMode":"http","healthPath":"/health"}),
+        json!({"key":"mismatch","domains":["mismatch.test"],"siteType":"proxy",
+               "targets":[endpoint],"upstreamTlsServerName":"different.fixture.test","upstreamCaFile":"ca.pem"}),
+    ];
+    let write = |dir: &std::path::Path, sites: &[serde_json::Value], port| -> Result<()> {
+        std::fs::write(
+            dir.join("webservice.json"),
+            serde_json::to_vec(&json!({
+                "settings":{"enable":true},
+                "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1",
+                              "port":port,"sites":sites}]
+            }))?,
+        )?;
+        Ok(())
+    };
+    let port = free_tcp_ports(1)?[0];
+    write(directory.path(), &sites, port)?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    timeout(DEADLINE, health.notified()).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    for host in ["private.test", "alias.test", "health.test"] {
+        assert_eq!(
+            get(&mut client, host, "/").await?,
+            (200, Bytes::from_static(b"private upstream"))
+        );
+    }
+    for host in ["wrong.test", "public.test", "mismatch.test"] {
+        assert_eq!(get(&mut client, host, "/").await?.0, 502, "{host}");
+    }
+    for bad_file in ["../ca.pem", "linked.pem", "large.pem"] {
+        sites[0]["upstreamCaFile"] = json!(bad_file);
+        write(gateway.dir.path(), &sites, port)?;
+        gateway.signal("-HUP").await?;
+        gateway.wait_log("configuration reload rejected").await?;
+        assert_eq!(get(&mut client, "private.test", "/").await?.0, 200);
+    }
+    sites[0] = trusted;
+    sites[0]["upstreamCaFile"] = json!("wrong.pem");
+    write(gateway.dir.path(), &sites, port)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    assert_eq!(get(&mut client, "private.test", "/").await?.0, 502);
+    assert_eq!(get(&mut client, "health.test", "/").await?.0, 200);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_upstream_tls_identity_verifies_names_and_isolates_shared_targets() -> Result<()>
 {
     use serde_json::json;

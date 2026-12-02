@@ -305,6 +305,12 @@ fn validate_site(site: &Site, path: &str, problems: &mut Vec<Problem>) {
             reason: reason.to_owned(),
         });
     }
+    if let Err(reason) = site.upstream_ca_file() {
+        problems.push(Problem {
+            field: field("upstreamCaFile"),
+            reason: reason.to_owned(),
+        });
+    }
     if let Some(branding) = &site.login_branding {
         problems.extend(
             branding_problems(&branding.title, &branding.description).map(|(name, reason)| {

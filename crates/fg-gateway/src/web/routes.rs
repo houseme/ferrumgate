@@ -182,9 +182,9 @@ impl IntoResponse for Failure {
 pub type Change<T> = Result<(T, bool), Failure>;
 
 /// Validates the desired file and compiles routes before production commits.
-pub async fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
+pub async fn check_candidate(config: &FileConfig, dir: &std::path::Path) -> Result<(), Failure> {
     validate_candidate(config)?;
-    super::import::check_nginx_candidate(config)
+    super::import::check_nginx_candidate(config, dir)
         .await
         .map_err(|_| Failure::Api(StatusCode::BAD_REQUEST, "invalid enabled Web configuration"))
 }
