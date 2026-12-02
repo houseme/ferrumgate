@@ -1,4 +1,5 @@
 mod session_revoke;
+mod verify_release;
 
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -205,6 +206,7 @@ pub fn SystemView(
             {administrator.then(|| view! { <RuntimeSettingsView/> })}
             {administrator.then(|| view! { <OnboardingView/> })}
             <UpdateStateView/>
+            {administrator.then(|| view! { <verify_release::VerifyReleaseView/> })}
             <PublicAddressView/>
             {nettools_enabled.then(|| view! { <NetToolsView administrator/> })}
             <SecurityView/>

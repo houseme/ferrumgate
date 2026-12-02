@@ -230,7 +230,7 @@ pub(crate) async fn upload_backup_preflight<T: DeserializeOwned>(
     let response = checked(
         "POST",
         "api/system/restore/preflight?compare=true",
-        Some(RequestBody::File(file, signal, "application/zip")),
+        Some(RequestBody::File(file, signal, "application/zip", None)),
         None,
     )
     .await?;
@@ -245,7 +245,7 @@ pub(crate) async fn recheck_uploaded_backup(
     let response = checked(
         "POST",
         path,
-        Some(RequestBody::File(file, signal, "application/zip")),
+        Some(RequestBody::File(file, signal, "application/zip", None)),
         None,
     )
     .await?;
@@ -253,6 +253,59 @@ pub(crate) async fn recheck_uploaded_backup(
         return Err(Error::BadResponse);
     }
     Ok(())
+}
+
+const ARTIFACT_PROOF: &str = "x-ferrumgate-artifact-proof";
+
+pub(crate) async fn prepare_release_artifact<T: DeserializeOwned>(
+    data: &impl Serialize,
+    signal: web_sys::AbortSignal,
+) -> Result<(T, String), Error> {
+    let json_body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
+    let response = checked(
+        "POST",
+        "api/system/upgrade/checksums/preflight",
+        Some(RequestBody::Json(json_body, Some(signal))),
+        None,
+    )
+    .await?;
+    if response.status() != 200 {
+        return Err(Error::BadResponse);
+    }
+    let proof = response
+        .headers()
+        .get(ARTIFACT_PROOF)
+        .map_err(|_| Error::BadResponse)?
+        .filter(|proof| {
+            !proof.is_empty()
+                && proof.len() <= 512
+                && proof.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+        .ok_or(Error::BadResponse)?;
+    Ok((json(&response).await?, proof))
+}
+
+pub(crate) async fn verify_release_artifact<T: DeserializeOwned>(
+    file: web_sys::File,
+    signal: web_sys::AbortSignal,
+    proof: String,
+) -> Result<T, Error> {
+    let response = checked(
+        "POST",
+        "api/system/upgrade/artifact/verify",
+        Some(RequestBody::File(
+            file,
+            signal,
+            "application/octet-stream",
+            Some(proof),
+        )),
+        None,
+    )
+    .await?;
+    if response.status() != 200 {
+        return Err(Error::BadResponse);
+    }
+    json(&response).await
 }
 
 pub(crate) async fn upload_storage_file<T: DeserializeOwned>(
@@ -273,7 +326,12 @@ pub(crate) async fn upload_storage_file<T: DeserializeOwned>(
     let response = checked(
         "POST",
         &path,
-        Some(RequestBody::File(file, signal, "application/octet-stream")),
+        Some(RequestBody::File(
+            file,
+            signal,
+            "application/octet-stream",
+            None,
+        )),
         None,
     )
     .await?;
@@ -354,13 +412,18 @@ async fn acknowledgement(response: Response) -> Result<(), Error> {
 }
 
 enum RequestBody {
-    Json(String),
-    File(web_sys::File, web_sys::AbortSignal, &'static str),
+    Json(String, Option<web_sys::AbortSignal>),
+    File(
+        web_sys::File,
+        web_sys::AbortSignal,
+        &'static str,
+        Option<String>,
+    ),
 }
 
 fn encode(value: &impl Serialize) -> Result<RequestBody, Error> {
     serde_json::to_string(value)
-        .map(RequestBody::Json)
+        .map(|value| RequestBody::Json(value, None))
         .map_err(|_| Error::BadResponse)
 }
 
@@ -402,14 +465,17 @@ async fn fetch(
     options.set_mode(RequestMode::SameOrigin);
     options.set_credentials(RequestCredentials::SameOrigin);
     options.set_redirect(RequestRedirect::Error);
+    let mut proof = None;
     let content_type = match body {
-        Some(RequestBody::Json(value)) => {
+        Some(RequestBody::Json(value, signal)) => {
             options.set_body(&JsValue::from(value));
+            options.set_signal(signal.as_ref());
             Some("application/json")
         }
-        Some(RequestBody::File(file, signal, content_type)) => {
+        Some(RequestBody::File(file, signal, content_type, artifact_proof)) => {
             options.set_body(&JsValue::from(file));
             options.set_signal(Some(&signal));
+            proof = artifact_proof;
             Some(content_type)
         }
         None => None,
@@ -431,6 +497,11 @@ async fn fetch(
     if let Some(id) = expected_id {
         headers
             .set("If-Match", &format!("\"{id}\""))
+            .map_err(|_| Error::BadResponse)?;
+    }
+    if let Some(proof) = proof {
+        headers
+            .set(ARTIFACT_PROOF, &proof)
             .map_err(|_| Error::BadResponse)?;
     }
     JsFuture::from(window.fetch_with_request(&request))
