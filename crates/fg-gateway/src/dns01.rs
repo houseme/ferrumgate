@@ -31,6 +31,7 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use tokio::time::{sleep, timeout};
 
 use crate::{
@@ -54,6 +55,74 @@ pub struct RawDns01 {
     api_ca_file: Option<PathBuf>,
     propagation_timeout_secs: Option<u32>,
     follow_cname: Option<bool>,
+}
+
+impl RawDns01 {
+    pub(crate) fn from_directory(params: &Map<String, Value>) -> Result<Self> {
+        use crate::certs::validate::optional_string;
+
+        let string = |field| {
+            optional_string(params, field)
+                .map(|value| (!value.is_empty()).then(|| value.to_owned()))
+        };
+        ensure!(
+            optional_string(params, "provider")? == "cloudflare",
+            "directory DNS-01 requires provider = cloudflare"
+        );
+        ensure!(
+            params.get("credentials").is_none_or(|value| value.is_null()
+                || value.as_object().is_some_and(|fields| fields.is_empty())),
+            "directory DNS-01 requires tokenFile for credentials"
+        );
+        for field in ["skipPropagationCheck", "disableAuthoritativeCheck"] {
+            ensure!(
+                params
+                    .get(field)
+                    .is_none_or(|value| value.as_bool() == Some(false)),
+                "directory DNS-01 does not support {field}"
+            );
+        }
+        let resolvers = params
+            .get("resolvers")
+            .and_then(Value::as_array)
+            .filter(|resolvers| resolvers.len() == 1)
+            .context("directory DNS-01 requires one resolver address in resolvers")?;
+        let resolver = resolvers[0]
+            .as_str()
+            .context("resolver must be an IP socket address")?
+            .parse()
+            .context("resolver must be an IP socket address")?;
+        let propagation_timeout_secs = params
+            .get("propagationTimeout")
+            .map(|value| {
+                value
+                    .as_u64()
+                    .and_then(|seconds| u32::try_from(seconds).ok())
+                    .context("propagationTimeout must be an unsigned 32-bit number of seconds")
+            })
+            .transpose()?;
+        let follow_cname = params
+            .get("disableCname")
+            .map(|value| {
+                value
+                    .as_bool()
+                    .map(|disabled| !disabled)
+                    .context("disableCname must be a boolean")
+            })
+            .transpose()?;
+        Ok(Self {
+            zone: string("zone")?,
+            zone_id: string("zoneId")?,
+            token_file: PathBuf::from(
+                string("tokenFile")?.context("directory DNS-01 requires tokenFile")?,
+            ),
+            resolver,
+            api_base: string("apiBase")?,
+            api_ca_file: string("apiCaFile")?.map(PathBuf::from),
+            propagation_timeout_secs,
+            follow_cname,
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]

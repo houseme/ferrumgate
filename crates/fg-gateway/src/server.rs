@@ -581,7 +581,7 @@ async fn serve_gateway(
     {
         match Certificates::prepare(acme.clone(), managed.clone()).await {
             Ok(runtime) => certificates = Some(runtime),
-            Err(error) => tracing::warn!(%error, "directory HTTP-01 issuer could not start"),
+            Err(error) => tracing::warn!(%error, "directory ACME issuer could not start"),
         }
         managed.register_directory(acme, certificates.is_some() && acme.can_order());
         state.load().certs.refresh_acme();

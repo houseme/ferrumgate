@@ -144,18 +144,18 @@ fn check_acme_entry(
         decode_eab_key(hmac.trim()).context("invalid ACME eabHmac")?;
     }
 
+    ensure!(
+        acme.get("acceptTerms").is_none_or(Value::is_boolean),
+        "acceptTerms must be a boolean"
+    );
+    optional_string(acme, "stateDir")?;
+    optional_string(acme, "caFile")?;
     match optional_string(acme, "challenge")? {
         "" | "dns" => {
             check_identifiers(acme, true, profile)?;
             check_dns01(acme)
         }
         "http" => {
-            ensure!(
-                acme.get("acceptTerms").is_none_or(Value::is_boolean),
-                "acceptTerms must be a boolean"
-            );
-            optional_string(acme, "stateDir")?;
-            optional_string(acme, "caFile")?;
             check_http01(acme, https_enabled, business_ports)?;
             check_identifiers(acme, false, profile)
         }
@@ -163,7 +163,10 @@ fn check_acme_entry(
     }
 }
 
-fn optional_string<'a>(record: &'a Map<String, Value>, field: &str) -> anyhow::Result<&'a str> {
+pub(crate) fn optional_string<'a>(
+    record: &'a Map<String, Value>,
+    field: &str,
+) -> anyhow::Result<&'a str> {
     match record.get(field) {
         None | Some(Value::Null) => Ok(""),
         Some(Value::String(value)) => Ok(value),
@@ -304,9 +307,9 @@ pub fn normalize(config: &mut FileConfig) -> Result<(), CertError> {
     for cert in &mut config.certs {
         cert.key = cert.key.trim().to_string();
         let invalid_key = cert.key.is_empty() || !keys.insert(cert.key.clone());
-        if invalid_key && directory_http01_opt_in(cert) {
+        if invalid_key && directory_acme_opt_in(cert) {
             return Err(CertError::BadSource(
-                "directory HTTP-01 requires an explicit, unique certificate key",
+                "directory ACME requires an explicit, unique certificate key",
             ));
         }
         if invalid_key && let Some(key) = generate_key(&random, &mut keys) {
@@ -317,10 +320,13 @@ pub fn normalize(config: &mut FileConfig) -> Result<(), CertError> {
     Ok(())
 }
 
-pub(crate) fn directory_http01_opt_in(cert: &Cert) -> bool {
+pub(crate) fn directory_acme_opt_in(cert: &Cert) -> bool {
     cert.enable
         && cert.source == CertSource::Acme
-        && cert.acme.get("challenge").and_then(Value::as_str) == Some("http")
+        && matches!(
+            cert.acme.get("challenge").and_then(Value::as_str),
+            Some("http" | "dns")
+        )
         && cert.acme.get("acceptTerms").and_then(Value::as_bool) == Some(true)
 }
 

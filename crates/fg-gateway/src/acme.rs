@@ -279,6 +279,7 @@ pub(crate) struct AcmeConfig {
 struct DirectoryEntry {
     config_dir: PathBuf,
     key: String,
+    enabled_at_start: bool,
     params: serde_json::Map<String, serde_json::Value>,
     deploys: serde_json::Value,
 }
@@ -429,13 +430,13 @@ impl AcmeConfig {
         let mut candidates = config
             .certs
             .iter()
-            .filter(|cert| crate::certs::validate::directory_http01_opt_in(cert));
+            .filter(|cert| crate::certs::validate::directory_acme_opt_in(cert));
         let Some(cert) = candidates.next() else {
             return Ok(None);
         };
         ensure!(
             candidates.next().is_none(),
-            "only one directory HTTP-01 issuer can be active"
+            "only one directory ACME issuer can be active"
         );
         let string = |field| {
             cert.acme
@@ -445,39 +446,49 @@ impl AcmeConfig {
         };
         ensure!(
             string("keyType").is_none_or(|key| key == "P256"),
-            "directory HTTP-01 uses P256 keys"
+            "directory ACME uses P256 keys"
         );
         let directory = match (string("directoryUrl"), string("ca").unwrap_or("")) {
             (Some(url), _) => Some(url.to_owned()),
             (None, "letsencrypt") => Some("https://acme-v02.api.letsencrypt.org/directory".into()),
             (None, "" | "letsencrypt-staging") => None,
-            _ => anyhow::bail!("directory HTTP-01 issuer requires directoryUrl"),
+            _ => anyhow::bail!("directory ACME issuer requires directoryUrl"),
         };
         ensure!(
             string("eabKid").is_none() && string("eabHmac").is_none(),
-            "directory HTTP-01 external account binding is unavailable"
+            "directory ACME external account binding is unavailable"
         );
         let domains = serde_json::from_value(
             cert.acme
                 .get("domains")
                 .cloned()
-                .context("HTTP-01 requires domains")?,
+                .context("ACME requires domains")?,
         )
-        .context("invalid HTTP-01 domains")?;
+        .context("invalid ACME domains")?;
         let state_dir =
-            PathBuf::from(string("stateDir").context("HTTP-01 requires a private stateDir")?);
-        let port = cert.acme.get("httpPort").map_or(Ok(80), |value| {
-            value
-                .as_u64()
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|&port| port > 0)
-                .context("httpPort must be a TCP port in 1..=65535")
-        })?;
-        let ipv6_only = string("network") == Some("tcp6");
-        let address = if ipv6_only {
-            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            PathBuf::from(string("stateDir").context("ACME requires a private stateDir")?);
+        let is_http = string("challenge") == Some("http");
+        let ipv6_only = is_http && string("network") == Some("tcp6");
+        let (challenge_listen, dns01) = if is_http {
+            let port = cert.acme.get("httpPort").map_or(Ok(80), |value| {
+                value
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|&port| port > 0)
+                    .context("httpPort must be a TCP port in 1..=65535")
+            })?;
+            let address = if ipv6_only {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            };
+            (Some(SocketAddr::new(address, port)), None)
         } else {
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            ensure!(
+                cert.acme.get("httpPort").is_none(),
+                "httpPort is only for HTTP-01"
+            );
+            (None, Some(RawDns01::from_directory(&cert.acme)?))
         };
         let profile = string("profile").map(str::to_owned);
         let lead = if profile.as_deref() == Some("shortlived") {
@@ -495,11 +506,11 @@ impl AcmeConfig {
                 state_dir,
                 directory,
                 ca_file: string("caFile").map(PathBuf::from),
-                challenge_listen: Some(SocketAddr::new(address, port)),
+                challenge_listen,
                 renew_before_hours: Some(lead),
                 profile,
                 eab: None,
-                dns01: None,
+                dns01,
                 deploy: Vec::new(),
             },
             dir,
@@ -507,11 +518,12 @@ impl AcmeConfig {
         .await?;
         ensure!(
             compiled.state_dir != dir && compiled.state_dir.starts_with(dir),
-            "HTTP-01 stateDir must be inside the configuration directory"
+            "ACME stateDir must be inside the configuration directory"
         );
         compiled.directory_entry = Some(DirectoryEntry {
             config_dir: dir.to_owned(),
             key: cert.key.clone(),
+            enabled_at_start: config.settings.enable,
             params: cert.acme.clone(),
             deploys: serde_json::to_value(&cert.deploys)?,
         });
@@ -535,7 +547,9 @@ impl AcmeConfig {
     }
 
     pub fn can_order(&self) -> bool {
-        self.directory_entry.is_none() || self.challenge_listen.is_some()
+        self.directory_entry
+            .as_ref()
+            .is_none_or(|entry| entry.enabled_at_start)
     }
 
     async fn issuance_enabled(&self) -> bool {
@@ -724,6 +738,11 @@ impl AcmeConfig {
     pub async fn run(self, managed: Arc<Managed>, lock: Arc<std::fs::File>, mut renew_at: i64) {
         let mut delay = Duration::from_secs(30);
         loop {
+            let remaining = renew_at.saturating_sub(unix_now());
+            if (remaining <= 0 || self.dns01.is_some()) && !self.issuance_enabled().await {
+                sleep(Duration::from_secs(30)).await;
+                continue;
+            }
             if !self.cleanup_dns(&lock).await {
                 sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(3600));
@@ -732,10 +751,6 @@ impl AcmeConfig {
             let remaining = renew_at.saturating_sub(unix_now());
             if remaining > 0 {
                 sleep(Duration::from_secs((remaining as u64).min(3600))).await;
-                continue;
-            }
-            if !self.issuance_enabled().await {
-                sleep(Duration::from_secs(30)).await;
                 continue;
             }
             match timeout(Duration::from_secs(360), self.issue(&managed, &lock)).await {
@@ -819,6 +834,9 @@ impl AcmeConfig {
 
     async fn cleanup_dns(&self, lock: &Arc<std::fs::File>) -> bool {
         let Some(dns) = &self.dns01 else { return true };
+        if !self.issuance_enabled().await {
+            return false;
+        }
         match timeout(Duration::from_secs(60), dns.cleanup(&self.state_dir, lock)).await {
             Ok(Ok(())) => true,
             Ok(Err(error)) => {
@@ -990,7 +1008,10 @@ impl AcmeConfig {
                 .info
                 .dns_names
                 .iter()
-                .map(|name| canonical_host(name).map(|name| name.into_owned()))
+                .map(|name| match name.strip_prefix("*.") {
+                    Some(suffix) => canonical_host(suffix).map(|suffix| format!("*.{suffix}")),
+                    None => canonical_host(name).map(|name| name.into_owned()),
+                })
                 .collect::<Option<_>>()
                 .context("directory ACME certificate contains an invalid DNS SAN")?;
             names.extend(loaded.info.ip_addresses.iter().map(|ip| match ip {

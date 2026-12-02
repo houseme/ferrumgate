@@ -1248,22 +1248,32 @@ async fn dns_admin(address: SocketAddr, path: &str, payload: Value) -> Result<()
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_issues_a_wildcard_and_recovers_failed_provider_cleanup() -> Result<()> {
-    pebble_dns01_lifecycle(false, false).await
+    pebble_dns01_lifecycle(false, false, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_follows_cross_zone_cname_and_cleans_the_original_target() -> Result<()> {
-    pebble_dns01_lifecycle(true, false).await
+    pebble_dns01_lifecycle(true, false, false).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_discovers_the_soa_zone_after_cname() -> Result<()> {
-    pebble_dns01_lifecycle(true, true).await
+    pebble_dns01_lifecycle(true, true, false).await
 }
 
-async fn pebble_dns01_lifecycle(delegated: bool, automatic: bool) -> Result<()> {
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_dns01_discovers_and_cleans_a_wildcard_challenge() -> Result<()> {
+    pebble_dns01_lifecycle(true, true, true).await
+}
+
+async fn pebble_dns01_lifecycle(
+    delegated: bool,
+    automatic: bool,
+    directory_mode: bool,
+) -> Result<()> {
     let pebble = pebble(false).await?;
     let (zone, owner) = match (delegated, automatic) {
         (true, true) => ("sub.validation.test", "proof.sub.validation.test"),
@@ -1329,7 +1339,13 @@ async fn pebble_dns01_lifecycle(delegated: bool, automatic: bool) -> Result<()> 
     .await?;
     let api_base = format!("https://localhost:{}/client/v4", cloudflare.addr.port());
 
-    let state = pebble.files.path().join("state");
+    let directory = tempfile::tempdir()?;
+    let state = if directory_mode {
+        directory.path()
+    } else {
+        pebble.files.path()
+    }
+    .join("state");
     std::fs::create_dir(&state)?;
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
     let journal = state.join("dns-cleanup.json");
@@ -1393,9 +1409,51 @@ propagation_timeout_secs = 10
         let overridden = settings.replace("[acme.dns01]", "[acme.dns01]\nfollow_cname = false");
         assert!(!Gateway::check(pebble.files.path(), &overridden).await?);
     }
-    let mut gateway = Gateway::spawn(&settings).await?;
+    let mut gateway = if directory_mode {
+        let config = json!({
+            "settings": {"enable": true},
+            "listeners": [{"key":"edge", "enable":true, "listenIp":"127.0.0.1", "port":0, "tls":true,
+                "sites":[{"domains":["acme.example.test"], "siteType":"text", "textBody":"secured"}]}]
+        });
+        std::fs::write(
+            directory.path().join("webservice.json"),
+            serde_json::to_vec(&config)?,
+        )?;
+        let mut params = json!({
+            "challenge":"dns", "domains":["*.example.test"], "email":"ops@example.test",
+            "acceptTerms":true, "stateDir":"state", "ca":"custom",
+            "directoryUrl":format!("https://localhost:{}/dir", pebble.api.port()),
+            "caFile":pebble.files.path().join("ca.pem"), "provider":"cloudflare",
+            "tokenFile": token_file, "apiBase":api_base, "apiCaFile":cf_ca.join("ca.pem"),
+            "resolvers":[resolver], "propagationTimeout":10
+        });
+        if !automatic {
+            params["zone"] = json!(zone);
+            params["zoneId"] = json!(CF_ZONE);
+        }
+        let ssl_file = directory.path().join("ssl.json");
+        let mut ssl = json!({
+            "settings":{"enable":true},
+            "certs":[{"key":"issuer", "remark":"issuer", "enable":true, "source":"acme", "acme":params}]
+        });
+        ssl["certs"][0]["acme"]["resolvers"] = json!([resolver, resolver]);
+        std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
+        let invalid = match fg_gateway::check_config(directory.path()).await {
+            Err(error) => error,
+            Ok(()) => anyhow::bail!("directory DNS-01 accepted multiple resolvers"),
+        };
+        assert!(format!("{invalid:#}").contains("one resolver address"));
+        ssl["certs"][0]["acme"]["resolvers"] = json!([resolver]);
+        std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
+        fg_gateway::check_config(directory.path()).await?;
+        assert!(!state.join("account.json").exists());
+        assert_eq!(provider.records.lock().await.len(), 2);
+        Gateway::spawn_directory(directory).await?
+    } else {
+        Gateway::spawn(&settings).await?
+    };
     gateway.wait_log("ACME certificate installed").await?;
-    let issued = presented_certificate(gateway.addr, pebble.root.clone()).await?;
+    let issued = wait_for_directory_certificate(gateway.addr, pebble.root.clone()).await?;
     gateway.wait_log("ACME DNS cleanup will retry").await?;
     assert!(
         !provider
@@ -1417,7 +1475,11 @@ propagation_timeout_secs = 10
         )
         .await?;
     }
-    let mut restored = Gateway::spawn(&settings).await?;
+    let mut restored = if directory_mode {
+        Gateway::spawn_directory(gateway.dir).await?
+    } else {
+        Gateway::spawn(&settings).await?
+    };
     assert_eq!(
         presented_certificate(restored.addr, pebble.root.clone()).await?,
         issued
