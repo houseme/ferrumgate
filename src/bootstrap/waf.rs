@@ -25,8 +25,9 @@ use tokio::sync::Semaphore;
 use super::listener_preflight::preview_mac;
 
 const ENFORCEMENT_PATH: &str = "/api/waf/instances/{key}/enforcement";
+const APPLY_ENFORCEMENT_PATH: &str = "/api/waf/instances/{key}/enforcement/apply";
 const ACTIVATION_HEADER: &str = "x-ferrumgate-activation";
-const REVISION_DOMAIN: &[u8] = b"ferrumgate:waf-enforcement:v1\0";
+const REVISION_DOMAIN: &[u8] = b"ferrumgate:waf-enforcement:v2\0";
 
 pub(super) struct ManagedWaf {
     inventory: WafInventory,
@@ -38,6 +39,7 @@ pub(super) struct ManagedWaf {
 struct SavedEnforcement {
     store: Arc<ConfigStore>,
     loaded: HashMap<String, Instance>,
+    manager: Option<Arc<WafManager>>,
     revision_key: [u8; 32],
     worker: Arc<Semaphore>,
 }
@@ -61,7 +63,14 @@ struct EnforcementInspection {
 struct EnforcementChange {
     /// Enforcement mode must be `block`.
     mode: String,
-    /// Exact saved-document revision from a recent inspection.
+    /// Exact saved-document and runtime revision from a recent inspection.
+    revision: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EnforcementActivation {
+    /// Exact revision from an inspection after the blocking policy was saved.
     revision: String,
 }
 
@@ -85,6 +94,7 @@ pub(super) fn prepare(
     };
     let mut active = false;
     let mut loaded = HashMap::new();
+    let mut active_manager = None;
     let runtime = if let Loaded::Found(web) =
         store.load::<fg_gateway::web::model::FileConfig>("webservice")?
         && web.settings.enable
@@ -148,6 +158,7 @@ pub(super) fn prepare(
                     .active
                     .then(|| (instance.key.clone(), instance))
             }));
+            active_manager = Some(Arc::clone(&manager));
             Some(Arc::new(WafRuntime::new(manager)))
         }
     } else {
@@ -162,6 +173,7 @@ pub(super) fn prepare(
         enforcement: Arc::new(SavedEnforcement {
             store: store.clone(),
             loaded,
+            manager: active_manager,
             revision_key,
             worker: Arc::new(Semaphore::new(1)),
         }),
@@ -174,6 +186,7 @@ pub(super) fn mount(router: ApiRouter, waf: &ManagedWaf) -> ApiRouter {
     let active = waf.active;
     let read_enforcement = waf.enforcement.clone();
     let write_enforcement = waf.enforcement.clone();
+    let apply_enforcement = waf.enforcement.clone();
     router
         .route(
             Method::GET,
@@ -225,9 +238,23 @@ pub(super) fn mount(router: ApiRouter, waf: &ManagedWaf) -> ApiRouter {
                 .response::<EnforcementState>()
                 .response_header(ACTIVATION_HEADER, "Restart required after a saved change")
                 .error_response(StatusCode::CONFLICT, "Saved WAF configuration is unavailable for changes")
-                .error_response(StatusCode::PRECONDITION_FAILED, "Saved WAF configuration changed since inspection"),
+                .error_response(StatusCode::PRECONDITION_FAILED, "Saved or loaded WAF configuration changed since inspection"),
             move |Path(key): Path<String>, ApiJson(request): ApiJson<EnforcementChange>| async move {
                 with_enforcement(write_enforcement, move |saved| saved.stage(&key, request)).await
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            APPLY_ENFORCEMENT_PATH,
+            "Apply saved blocking enforcement to an active native WAF instance",
+            1024,
+            RouteModels::default()
+                .request::<EnforcementActivation>()
+                .response::<EnforcementState>()
+                .error_response(StatusCode::CONFLICT, "Saved blocking enforcement cannot be applied to the active instance")
+                .error_response(StatusCode::PRECONDITION_FAILED, "Saved or loaded WAF configuration changed since inspection"),
+            move |Path(key): Path<String>, ApiJson(request): ApiJson<EnforcementActivation>| async move {
+                with_enforcement(apply_enforcement, move |saved| saved.apply(&key, request)).await
             },
         )
 }
@@ -263,6 +290,11 @@ impl SavedEnforcement {
                 "active native WAF instance not found",
             )
         })?;
+        let live_mode = self
+            .manager
+            .as_ref()
+            .and_then(|manager| manager.native_enforcement_mode(key))
+            .ok_or_else(unavailable)?;
         let raw = self
             .store
             .load_raw(CONFIG_NAME)
@@ -285,25 +317,42 @@ impl SavedEnforcement {
             index,
             EnforcementState {
                 saved_mode: saved_mode.as_str(),
-                loaded_mode: loaded.mode.as_str(),
+                loaded_mode: live_mode.as_str(),
             },
         ))
     }
 
-    fn revision(&self, key: &str, raw: &[u8]) -> SimpleHmac<Sha256> {
+    fn revision(&self, key: &str, raw: &[u8], loaded_mode: &str) -> SimpleHmac<Sha256> {
         preview_mac(
             REVISION_DOMAIN,
             &self.revision_key,
             Some(raw),
             true,
-            &[key.to_owned()],
+            &[key.to_owned(), loaded_mode.to_owned()],
         )
     }
 
     fn inspect(&self, key: &str) -> Result<(HeaderMap, Json<EnforcementInspection>), ApiError> {
         let (raw, _, state) = self.snapshot(key)?;
-        let revision = BASE64URL_NOPAD.encode(&self.revision(key, &raw).finalize().into_bytes());
+        let revision = BASE64URL_NOPAD.encode(
+            &self
+                .revision(key, &raw, state.loaded_mode)
+                .finalize()
+                .into_bytes(),
+        );
         Ok((no_store(), Json(EnforcementInspection { state, revision })))
+    }
+
+    fn lock_change(&self) -> Result<fg_config::confirm::RestoreGuard<'_>, ApiError> {
+        let transaction =
+            fg_config::confirm::lock_for_restore(self.store.dir()).map_err(|_| busy())?;
+        if fg_config::confirm::read_status(self.store.dir())
+            .map_err(|_| store_error())?
+            .is_some_and(|pending| pending.modules().any(|name| name == CONFIG_NAME))
+        {
+            return Err(unavailable());
+        }
+        Ok(transaction)
     }
 
     fn stage(
@@ -317,27 +366,10 @@ impl SavedEnforcement {
                 "WAF enforcement can only be strengthened to block",
             ));
         }
-        let mut tag = [0; 32];
-        if request.revision.len() != 43
-            || BASE64URL_NOPAD
-                .decode_mut(request.revision.as_bytes(), &mut tag)
-                .is_err()
-        {
-            return Err(ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid WAF enforcement revision",
-            ));
-        }
-        let _transaction =
-            fg_config::confirm::lock_for_restore(self.store.dir()).map_err(|_| busy())?;
-        if fg_config::confirm::read_status(self.store.dir())
-            .map_err(|_| store_error())?
-            .is_some_and(|pending| pending.modules().any(|name| name == CONFIG_NAME))
-        {
-            return Err(unavailable());
-        }
+        let tag = parse_revision(&request.revision)?;
+        let _transaction = self.lock_change()?;
         let (raw, index, mut state) = self.snapshot(key)?;
-        self.revision(key, &raw)
+        self.revision(key, &raw, state.loaded_mode)
             .verify_slice(&tag)
             .map_err(|_| stale())?;
         let mut headers = no_store();
@@ -362,6 +394,58 @@ impl SavedEnforcement {
         }
         Ok((headers, Json(state)))
     }
+
+    fn apply(
+        &self,
+        key: &str,
+        request: EnforcementActivation,
+    ) -> Result<(HeaderMap, Json<EnforcementState>), ApiError> {
+        let tag = parse_revision(&request.revision)?;
+        let _transaction = self.lock_change()?;
+        let (raw, _, mut state) = self.snapshot(key)?;
+        self.revision(key, &raw, state.loaded_mode)
+            .verify_slice(&tag)
+            .map_err(|_| stale())?;
+        if state.saved_mode != Mode::Block.as_str() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "save blocking enforcement before applying it",
+            ));
+        }
+        if !self
+            .store
+            .raw_matches(CONFIG_NAME, Some(&raw))
+            .map_err(|_| store_error())?
+        {
+            return Err(stale());
+        }
+        if state.loaded_mode == Mode::Detect.as_str() {
+            if !self
+                .manager
+                .as_ref()
+                .is_some_and(|manager| manager.strengthen_native_enforcement(key))
+            {
+                return Err(unavailable());
+            }
+            state.loaded_mode = Mode::Block.as_str();
+        }
+        Ok((no_store(), Json(state)))
+    }
+}
+
+fn parse_revision(revision: &str) -> Result<[u8; 32], ApiError> {
+    let mut tag = [0; 32];
+    if revision.len() != 43
+        || BASE64URL_NOPAD
+            .decode_mut(revision.as_bytes(), &mut tag)
+            .is_err()
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid WAF enforcement revision",
+        ));
+    }
+    Ok(tag)
 }
 
 fn no_store() -> HeaderMap {
@@ -378,7 +462,7 @@ fn unavailable() -> ApiError {
 fn stale() -> ApiError {
     ApiError::new(
         StatusCode::PRECONDITION_FAILED,
-        "saved WAF configuration changed since inspection",
+        "saved or loaded WAF configuration changed since inspection",
     )
 }
 

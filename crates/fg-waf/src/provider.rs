@@ -242,6 +242,7 @@ struct InstanceCounters {
     last_safeline_error: Mutex<Option<String>>,
 }
 
+#[derive(Clone)]
 struct CompiledInstance {
     key: String,
     enable: bool,
@@ -252,6 +253,12 @@ struct CompiledInstance {
     compile_error: Option<String>,
     rule_count: usize,
     counters: Arc<InstanceCounters>,
+}
+
+impl CompiledInstance {
+    fn is_active_native(&self) -> bool {
+        self.enable && self.waf.is_some() && self.compile_error.is_none() && self.safeline.is_none()
+    }
 }
 
 /// Live WAF instance manager holding an atomically swappable map of compiled
@@ -350,6 +357,35 @@ impl WafManager {
             safeline_error,
             safeline_failures: inst.counters.safeline_failures.load(Ordering::Relaxed),
         }
+    }
+
+    /// Returns the actual mode of an active instance that uses only the native engine.
+    pub fn native_enforcement_mode(&self, key: &str) -> Option<Mode> {
+        let snapshot = self.snapshot.load();
+        let instance = snapshot.get(key)?;
+        instance.is_active_native().then_some(instance.mode)
+    }
+
+    /// Publishes blocking mode for an active native detection instance.
+    ///
+    /// The same rules, body policy, counters, and logs remain in use. A
+    /// concurrent snapshot replacement causes this operation to return false.
+    pub fn strengthen_native_enforcement(&self, key: &str) -> bool {
+        let snapshot = self.snapshot.load_full();
+        let Some(instance) = snapshot
+            .get(key)
+            .filter(|instance| instance.is_active_native() && instance.mode == Mode::Detect)
+        else {
+            return false;
+        };
+        let mut strengthened = instance.as_ref().clone();
+        strengthened.mode = Mode::Block;
+        let mut replacement = (*snapshot).clone();
+        replacement.insert(key.to_owned(), Arc::new(strengthened));
+        let previous = self
+            .snapshot
+            .compare_and_swap(&snapshot, Arc::new(replacement));
+        Arc::ptr_eq(&snapshot, &previous)
     }
 
     /// Body policy for an enabled instance with a usable inspection engine.

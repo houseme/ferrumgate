@@ -197,8 +197,9 @@ async fn request_json(
 }
 
 #[tokio::test]
-async fn active_native_waf_can_be_conditionally_strengthened_after_restart() -> Result<()> {
+async fn active_native_waf_can_apply_saved_blocking_enforcement_without_restart() -> Result<()> {
     const ENFORCEMENT: &str = "/api/waf/instances/fixture/enforcement";
+    const APPLY: &str = "/api/waf/instances/fixture/enforcement/apply";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-waf$321"))?;
@@ -221,7 +222,10 @@ async fn active_native_waf_can_be_conditionally_strengthened_after_restart() -> 
         "settings":{"enable":true},
         "listeners":[{
             "key":"edge", "enable":true, "listenIp":"127.0.0.1", "port":gateway.port(),
-            "sites":[{"key":"sample","domains":["fixture.test"],"siteType":"proxy","targets":[target],"waf":"fixture"}]
+            "sites":[
+                {"key":"sample","domains":["fixture.test"],"siteType":"proxy","targets":[target],"waf":"fixture"},
+                {"key":"sibling","domains":["sibling.test"],"siteType":"proxy","targets":[target],"waf":"sibling"}
+            ]
         }]
     }))?;
     let mut saved = json!({"instances":[{
@@ -231,12 +235,18 @@ async fn active_native_waf_can_be_conditionally_strengthened_after_restart() -> 
     },{
         "key":"unused","enable":true,"mode":"detect"
     }]});
+    let mut sibling = saved["instances"][0].clone();
+    sibling["key"] = json!("sibling");
+    saved["instances"]
+        .as_array_mut()
+        .context("fixture instances")?
+        .push(sibling);
     store.save("waf", &saved)?;
     drop(reserved);
 
     let (mut child, admin) = start(&store).await?;
     let upstream = tokio::spawn(async move {
-        for _ in 0..3 {
+        for _ in 0..4 {
             let (stream, _) = backend.accept().await?;
             hyper::server::conn::http1::Builder::new()
                 .keep_alive(false)
@@ -297,6 +307,28 @@ async fn active_native_waf_can_be_conditionally_strengthened_after_restart() -> 
     assert_eq!(initial["savedMode"], "detect");
     assert_eq!(initial["loadedMode"], "detect");
     assert!(!initial.to_string().contains("fixture-note"));
+    let initial_apply = json!({"revision":initial["revision"]});
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (
+            Some((header::AUTHORIZATION, format!("Bearer {write}"))),
+            StatusCode::FORBIDDEN,
+        ),
+        (cookie(), StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            request_json(
+                admin,
+                Method::POST,
+                APPLY,
+                credential,
+                Some(initial_apply.clone())
+            )
+            .await?
+            .0,
+            expected
+        );
+    }
     let initial_revision = json!({"mode":"block","revision":initial["revision"]});
     assert_eq!(
         request_json(
@@ -397,6 +429,68 @@ async fn active_native_waf_can_be_conditionally_strengthened_after_restart() -> 
         visit("match").await?,
         (StatusCode::OK, Bytes::from_static(b"upstream"))
     );
+    assert_eq!(
+        request_json(admin, Method::POST, APPLY, cookie(), Some(initial_apply))
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let apply = json!({"revision":staged["revision"]});
+    let original = current_raw.as_deref().context("staged configuration")?;
+    let mut drifted: Value = serde_json::from_slice(original)?;
+    drifted["instances"][0]["bodyLimitMb"] = json!(2);
+    store.save("waf", &drifted)?;
+    assert_eq!(
+        request_json(admin, Method::POST, APPLY, cookie(), Some(apply.clone()))
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    store.write_raw("waf", original)?;
+    let (_, still_detecting) = request(admin, Method::GET, ENFORCEMENT, Some(&read)).await?;
+    assert_eq!(still_detecting, staged);
+    let (status, headers, applied) =
+        request_json(admin, Method::POST, APPLY, cookie(), Some(apply.clone())).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(applied, json!({"savedMode":"block","loadedMode":"block"}));
+    assert_eq!(store.load_raw("waf")?, current_raw);
+    assert_eq!(store.versions("waf")?.len(), history);
+    assert_eq!(visit("match").await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        visit("different").await?,
+        (StatusCode::OK, Bytes::from_static(b"upstream"))
+    );
+    let (status, untouched) = request(
+        admin,
+        Method::GET,
+        "/api/waf/instances/sibling/enforcement",
+        Some(&read),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(untouched["savedMode"], "detect");
+    assert_eq!(untouched["loadedMode"], "detect");
+    assert_eq!(
+        request_json(admin, Method::POST, APPLY, cookie(), Some(apply))
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let (_, updated) = request(admin, Method::GET, ENFORCEMENT, Some(&read)).await?;
+    assert_eq!(updated["loadedMode"], "block");
+    assert_ne!(updated["revision"], staged["revision"]);
+    let (status, _, already_applied) = request_json(
+        admin,
+        Method::POST,
+        APPLY,
+        cookie(),
+        Some(json!({"revision":updated["revision"]})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(already_applied, applied);
     child.kill().await?;
 
     let (mut child, admin) = start(&store).await?;
