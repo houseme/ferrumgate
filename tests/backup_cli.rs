@@ -24,6 +24,7 @@ use tokio::{
 const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const EXPORT_PATH: &str = "/api/system/backup";
 const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
+const UPLOAD_RECHECK_PATH: &str = "/api/system/restore/preflight/recheck";
 const SETTINGS_PATH: &str = "/api/backup/settings";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-归档-password";
@@ -901,6 +902,21 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             uploaded_preflight["x-upload-max-bytes"],
             fg_backup::model::limits::MAX_UPLOAD_BYTES as u64
         );
+        let uploaded_recheck = &doc["paths"][UPLOAD_RECHECK_PATH]["post"];
+        assert_eq!(uploaded_recheck["x-token-allowed"], false);
+        assert_eq!(
+            uploaded_recheck["x-upload-max-bytes"],
+            fg_backup::model::limits::MAX_UPLOAD_BYTES as u64
+        );
+        assert!(uploaded_recheck["responses"]["204"].is_object());
+        let parameters = uploaded_recheck["parameters"].as_array().context("recheck query")?;
+        for field in ["archiveSha256", "configurationRevision", "keepAccount"] {
+            assert!(parameters.iter().any(|parameter| {
+                parameter["name"] == field
+                    && parameter["in"] == "query"
+                    && parameter["required"] == true
+            }));
+        }
         let verify = &doc["paths"]["/api/backup/local/{name}/verify"]["post"];
         assert_eq!(verify["x-token-allowed"], false);
         assert_eq!(verify["x-upload-max-bytes"], 1024);
@@ -1221,7 +1237,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 account_summary_path.as_str(),
                 None,
                 Some(admin_cookie.as_str()),
-                plain,
+                plain.clone(),
                 StatusCode::OK,
             ),
         ] {
@@ -1311,6 +1327,94 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             }
         }
 
+        let plain_recheck = format!(
+            "{UPLOAD_RECHECK_PATH}?archiveSha256={}&configurationRevision={saved_revision}",
+            plain_digest.to_ascii_uppercase()
+        );
+        let preserve = format!("{plain_recheck}&keepAccount=true");
+        let replace = format!("{plain_recheck}&keepAccount=false");
+        let confirmed_replace = replace.replace(&saved_revision, &account_revision);
+        let wrong_digest = preserve.replace(&plain_digest.to_ascii_uppercase(), &"0".repeat(64));
+        let invalid_digest = preserve.replace(&plain_digest.to_ascii_uppercase(), "invalid");
+        let encrypted_recheck =
+            preserve.replace(&plain_digest.to_ascii_uppercase(), &encrypted_digest);
+        let check_recheck = async |path: &str,
+                                   identity: Option<(&str, &str)>,
+                                   bytes: Bytes,
+                                   password: Option<&str>,
+                                   expected: StatusCode| {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri(path)
+                .header(header::HOST, address.to_string());
+            if let Some((name, value)) = identity {
+                request = request.header(name, value);
+            }
+            if let Some(password) = password {
+                request = request.header("x-backup-password", password.as_bytes());
+            }
+            let (parts, bytes) = send_once(address, request.body(Full::new(bytes))?).await?;
+            assert_eq!(parts.status, expected, "{path}");
+            assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+            assert!(!std::str::from_utf8(&bytes)?.contains("fixture-"));
+            if expected == StatusCode::NO_CONTENT {
+                assert!(bytes.is_empty());
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let writer = format!("Bearer {writer}");
+        let admin = Some(("cookie", admin_cookie.as_str()));
+        for (identity, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (
+                Some(("authorization", writer.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(("cookie", viewer_cookie.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            check_recheck(&preserve, identity, plain.clone(), None, expected).await?;
+        }
+        for (path, expected) in [
+            (&plain_recheck, StatusCode::BAD_REQUEST),
+            (&invalid_digest, StatusCode::BAD_REQUEST),
+            (&wrong_digest, StatusCode::CONFLICT),
+            (&replace, StatusCode::CONFLICT),
+            (&preserve, StatusCode::NO_CONTENT),
+            (&confirmed_replace, StatusCode::NO_CONTENT),
+        ] {
+            check_recheck(path, admin, plain.clone(), None, expected).await?;
+        }
+        for (password, expected) in [
+            (None, StatusCode::UNPROCESSABLE_ENTITY),
+            (Some("fixture-wrong-password"), StatusCode::BAD_REQUEST),
+            (Some(PREFLIGHT_PASSWORD), StatusCode::NO_CONTENT),
+        ] {
+            check_recheck(
+                &encrypted_recheck,
+                admin,
+                encoded.clone(),
+                password,
+                expected,
+            )
+            .await?;
+        }
+        {
+            let _transaction = fg_config::confirm::lock_for_restore(store.dir())?;
+            check_recheck(&preserve, admin, plain.clone(), None, StatusCode::CONFLICT).await?;
+        }
+        std::fs::write(
+            dir.path().join("fixture.json"),
+            br#"{"fixture":"concurrent-config"}"#,
+        )?;
+        check_recheck(&preserve, admin, plain, None, StatusCode::CONFLICT).await?;
+        std::fs::write(
+            dir.path().join("fixture.json"),
+            fixture_before.as_deref().context("saved fixture")?,
+        )?;
+
         let (parts, bytes) = send_once(
             address,
             Request::builder()
@@ -1371,11 +1475,16 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(store.load_raw("tokens")?, tokens_before);
         assert_eq!(store.versions("backup")?.len(), 1);
         assert_eq!(std::fs::read(encrypted_path)?, encrypted);
+        for entry in std::fs::read_dir(dir.path())? {
+            assert!(!entry?.file_name().to_string_lossy().starts_with("backup-"));
+        }
     }
     stop_backup(&mut child).await?;
     let audit = std::fs::read_to_string(dir.path().join("audit.log"))?;
     assert!(audit.contains(&format!("\"path\":\"/api/backup/local/{name}\"")));
     assert!(audit.contains("\"path\":\"/api/backup/settings\""));
+    assert!(audit.contains(&format!("\"path\":\"{UPLOAD_RECHECK_PATH}\"")));
+    assert!(!audit.contains("archiveSha256="));
     assert!(!audit.contains("fixture-archive-secret"));
     assert!(!audit.contains("fixture-backup-secret"));
     assert!(!audit.contains("fixture-attempted-password"));

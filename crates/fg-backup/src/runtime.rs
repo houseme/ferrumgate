@@ -137,6 +137,13 @@ struct RunningGuard {
     _lock: OwnedMutexGuard<()>,
 }
 
+#[cfg(unix)]
+enum UploadPreflightMode {
+    Check,
+    Compare,
+    Recheck,
+}
+
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
@@ -815,12 +822,7 @@ impl BackupManager {
             let _lock = lock;
             let _transaction = store
                 .as_ref()
-                .map(|store| {
-                    downloads.ensure_live_config_dir(store.dir())?;
-                    fg_config::confirm::lock_for_restore(store.dir()).map_err(|_| {
-                        ManagerError::Conflict("configuration transaction unavailable".into())
-                    })
-                })
+                .map(|store| lock_preflight_targets(&downloads, store.dir()))
                 .transpose()?;
             let preview = downloads.preflight_archive(
                 &name,
@@ -859,6 +861,40 @@ impl BackupManager {
         compare: bool,
         options: RestoreOptions,
     ) -> std::result::Result<restore::UploadedRestorePreflight, ManagerError> {
+        let mode = if compare {
+            UploadPreflightMode::Compare
+        } else {
+            UploadPreflightMode::Check
+        };
+        self.check_uploaded_restore(body, options, mode).await
+    }
+
+    /// Checks a resubmitted archive against its preview under the pending-state
+    /// transaction lock without staging the upload or applying the archive.
+    #[cfg(unix)]
+    pub async fn recheck_uploaded_restore(
+        &self,
+        body: axum::body::Body,
+        options: RestoreOptions,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> std::result::Result<bool, ManagerError> {
+        let preview = self
+            .check_uploaded_restore(body, options, UploadPreflightMode::Recheck)
+            .await?;
+        Ok(preview.archive_sha256.eq_ignore_ascii_case(archive_sha256)
+            && preview
+                .configuration_revision
+                .is_some_and(|observed| observed.eq_ignore_ascii_case(configuration_revision)))
+    }
+
+    #[cfg(unix)]
+    async fn check_uploaded_restore(
+        &self,
+        body: axum::body::Body,
+        options: RestoreOptions,
+        mode: UploadPreflightMode,
+    ) -> std::result::Result<restore::UploadedRestorePreflight, ManagerError> {
         if let Some(password) = &options.password {
             check_preflight_password(password)?;
         }
@@ -887,7 +923,9 @@ impl BackupManager {
             .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
         let cancel = self.cancel.child_token();
         let _cancel = cancel.clone().drop_guard();
-        let downloads = compare.then(|| self.downloads.clone());
+        let downloads =
+            (!matches!(mode, UploadPreflightMode::Check)).then(|| self.downloads.clone());
+        let store = matches!(mode, UploadPreflightMode::Recheck).then(|| self.store.clone());
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _lock = lock;
@@ -900,12 +938,19 @@ impl BackupManager {
             let zip = restore::preflight_zip(bytes, options.password.as_deref())?;
             let keep_account = options.keep_account;
             if let Some(downloads) = downloads {
+                let _transaction = store
+                    .as_ref()
+                    .map(|store| lock_preflight_targets(&downloads, store.dir()))
+                    .transpose()?;
                 let compared = downloads.compare_restore_archive(
                     &zip,
                     archive_sha256,
                     keep_account,
                     &cancel,
                 )?;
+                if let Some(store) = &store {
+                    downloads.ensure_live_config_dir(store.dir())?;
+                }
                 return Ok(restore::UploadedRestorePreflight {
                     entry_count: compared.entry_count,
                     has_account: compared.has_account,
@@ -1314,6 +1359,18 @@ pub(crate) fn format_rfc3339(dt: OffsetDateTime) -> String {
     dt.to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(unix)]
+fn lock_preflight_targets<'a>(
+    downloads: &crate::download::LocalDownloads,
+    path: &'a Path,
+) -> Result<fg_config::confirm::RestoreGuard<'a>, ManagerError> {
+    downloads.ensure_live_config_dir(path)?;
+    let guard = fg_config::confirm::lock_for_restore(path)
+        .map_err(|_| ManagerError::Conflict("configuration transaction unavailable".into()))?;
+    downloads.ensure_live_config_dir(path)?;
+    Ok(guard)
 }
 
 #[cfg(unix)]

@@ -29,6 +29,9 @@ const PREFLIGHT_RECHECK_PATH: &str = "/api/backup/local/{name}/preflight/recheck
 const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 
 #[cfg(unix)]
+const UPLOAD_PREFLIGHT_RECHECK_PATH: &str = "/api/system/restore/preflight/recheck";
+
+#[cfg(unix)]
 const UPLOAD_PREFLIGHT_PASSWORD: &str = "x-backup-password";
 
 #[cfg(unix)]
@@ -89,6 +92,18 @@ struct UploadPreflightQuery {
     compare: bool,
     /// Preserve the current account and token files.
     #[serde(default = "default_keep_account")]
+    keep_account: bool,
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UploadPreflightRecheckQuery {
+    /// SHA-256 of the original archive bytes from the comparison.
+    archive_sha256: String,
+    /// Configuration target revision from the same comparison.
+    configuration_revision: String,
+    /// Account preservation policy selected for the comparison.
     keep_account: bool,
 }
 
@@ -183,6 +198,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
         let recheck = manager.clone();
         let verify = manager.clone();
         let upload_preflight = manager.clone();
+        let upload_recheck = manager.clone();
         let router = router
             .modeled_route(
                 Method::GET,
@@ -236,18 +252,11 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                     .response_status(StatusCode::NO_CONTENT),
                 move |axum::extract::Path(name): axum::extract::Path<String>,
                       ApiJson(body): ApiJson<LocalPreflightRecheck>| async move {
-                    if [&body.archive_sha256, &body.configuration_revision]
-                        .into_iter()
-                        .any(|value| {
-                            value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        })
-                    {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "restore preview identities must contain 64 hexadecimal digits",
-                        ));
-                    }
-                    recheck
+                    validate_preview_identities(
+                        &body.archive_sha256,
+                        &body.configuration_revision,
+                    )?;
+                    let matches = recheck
                         .recheck_local_restore(
                             name,
                             RestoreOptions {
@@ -258,11 +267,8 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                             &body.configuration_revision,
                         )
                         .await
-                        .map_err(preflight_error)?
-                        .then_some(StatusCode::NO_CONTENT)
-                        .ok_or_else(|| {
-                            ApiError::new(StatusCode::CONFLICT, "restore preview has changed")
-                        })
+                        .map_err(preflight_error)?;
+                    recheck_status(matches)
                 },
             )
             .upload_route(
@@ -316,6 +322,38 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                         .await
                         .map(Json)
                         .map_err(preflight_error)
+                },
+            )
+            .modeled_upload_route(
+                Method::POST,
+                UPLOAD_PREFLIGHT_RECHECK_PATH,
+                "Recheck a compared backup upload without restoring the archive",
+                fg_backup::model::limits::MAX_UPLOAD_BYTES as u64,
+                RouteModels::default()
+                    .query::<UploadPreflightRecheckQuery>()
+                    .response_status(StatusCode::NO_CONTENT),
+                move |query: Result<Query<UploadPreflightRecheckQuery>, QueryRejection>,
+                      headers: HeaderMap,
+                      body: axum::body::Body| async move {
+                    let Query(query) = query.map_err(|_| invalid_preflight_query())?;
+                    validate_preview_identities(
+                        &query.archive_sha256,
+                        &query.configuration_revision,
+                    )?;
+                    let password = upload_preflight_password(&headers)?;
+                    let matches = upload_recheck
+                        .recheck_uploaded_restore(
+                            body,
+                            RestoreOptions {
+                                password,
+                                keep_account: query.keep_account,
+                            },
+                            &query.archive_sha256,
+                            &query.configuration_revision,
+                        )
+                        .await
+                        .map_err(preflight_error)?;
+                    recheck_status(matches)
                 },
             );
         router.stream_route(
@@ -451,6 +489,31 @@ fn upload_preflight_password(headers: &HeaderMap) -> Result<Option<String>, ApiE
 #[cfg(unix)]
 fn invalid_preflight_query() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid backup preflight query")
+}
+
+#[cfg(unix)]
+fn validate_preview_identities(
+    archive_sha256: &str,
+    configuration_revision: &str,
+) -> Result<(), ApiError> {
+    if [archive_sha256, configuration_revision]
+        .into_iter()
+        .all(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "restore preview identities must contain 64 hexadecimal digits",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn recheck_status(matches: bool) -> Result<StatusCode, ApiError> {
+    matches
+        .then_some(StatusCode::NO_CONTENT)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "restore preview has changed"))
 }
 
 #[cfg(unix)]
