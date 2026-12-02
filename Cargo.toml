@@ -186,6 +186,7 @@ authors.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+data-encoding.workspace = true
 fg-admin.workspace = true
 fg-auth.workspace = true
 fg-config.workspace = true
@@ -197,6 +198,7 @@ fg-net.workspace = true
 fg-release-sig.workspace = true
 fg-service.workspace = true
 getrandom.workspace = true
+hmac.workspace = true
 http-body-util.workspace = true
 httpdate.workspace = true
 hyper.workspace = true
@@ -286,7 +288,6 @@ rustix.workspace = true
 [dev-dependencies]
 aws-lc-rs.workspace = true
 bcrypt.workspace = true
-data-encoding.workspace = true
 futures-util = { workspace = true, features = ["sink"] }
 h2.workspace = true
 hickory-proto.workspace = true

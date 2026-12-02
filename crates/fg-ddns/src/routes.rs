@@ -93,7 +93,7 @@ use tokio::sync::{RwLock, Semaphore};
 
 use crate::{
     ip_source::{self, Family, SourceFilter},
-    model::{FileConfig, IpSource, Record, RecordType, Settings, Task, limits},
+    model::{Credentials, FileConfig, IpSource, Record, RecordType, Settings, Task, limits},
     remote,
     runtime::{RoundOutcome, Scheduler, SyncNow, TaskStatus},
     validate::{self, Problem, merge_credentials},
@@ -175,6 +175,10 @@ pub(crate) fn mount_admin(
     let layout_worker = worker.clone();
     let draft_store = store.clone();
     let draft_worker = worker.clone();
+    let credentials_store = store.clone();
+    let credentials_worker = worker.clone();
+    let record_edit_store = store.clone();
+    let record_edit_worker = worker.clone();
     let record_store = store.clone();
     let record_worker = worker.clone();
     let delete_store = store.clone();
@@ -394,6 +398,36 @@ pub(crate) fn mount_admin(
                     Ok((json!({"key": record_key}), changed))
                 })
                 .await
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/credentials",
+            "Stage replacement DNS credentials for the next restart",
+            16 * 1024,
+            move |Path(key): Path<String>, ApiJson(edit): ApiJson<ManagedCredentials>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(credentials_store, credentials_worker, move |store, raw, config| {
+                    let changed = stage_credentials(store, raw, config, &key, edit)?;
+                    Ok((json!({"ok": true}), changed))
+                }).await
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/records/{record}",
+            "Stage a DDNS record replacement for the next restart",
+            8 * 1024,
+            move |Path((key, record_key)): Path<(String, String)>, ApiJson(draft): ApiJson<ManagedRecordDraft>| async move {
+                if !valid_key(&key) || !valid_key(&record_key) || draft.key.is_some() {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(record_edit_store, record_edit_worker, move |store, raw, config| {
+                    let changed = stage_record_edit(store, raw, config, &key, &record_key, draft)?;
+                    Ok((json!({"ok": true}), changed))
+                }).await
             },
         )
         .route(
@@ -629,6 +663,13 @@ struct ManagedTaskDraft {
     group: String,
     #[serde(default)]
     remark: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedCredentials {
+    provider: String,
+    credentials: Credentials,
 }
 
 #[derive(Default, Deserialize)]
@@ -1275,29 +1316,100 @@ fn validate_staged_task(settings: Settings, task: Task) -> Result<(), ApiError> 
     Ok(())
 }
 
-fn stage_record_draft(
+fn stage_credentials(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    key: &str,
+    edit: ManagedCredentials,
+) -> Result<bool, ApiError> {
+    let (index, task) = unique_managed_task(config.tasks, key)?;
+    let provider = task.provider.trim();
+    if provider != edit.provider {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "DDNS task provider changed",
+        ));
+    }
+    let mut credentials = edit.credentials;
+    if remote::meta_for(provider).is_none()
+        || credentials.extra.len() > 32
+        || [&credentials.id, &credentials.secret]
+            .into_iter()
+            .chain(credentials.extra.keys())
+            .chain(credentials.extra.values())
+            .any(|value| {
+                value.trim() == validate::SECRET_MASK
+                    || value.len() > 4096
+                    || value.chars().any(char::is_control)
+            })
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid DNS credentials",
+        ));
+    }
+    validate::normalize_credentials(&mut credentials);
+    if task.credentials == credentials {
+        return Ok(false);
+    }
+    // Validate provider requirements even for a disabled task draft.
+    if !validate::credentials_valid(provider, &credentials) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid DNS credentials",
+        ));
+    }
+    let credentials = serde_json::to_value(credentials).map_err(|_| config_error())?;
+    update_managed_document(store, raw, |document| {
+        let task = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(index))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(config_error)?;
+        task.insert("credentials".into(), credentials);
+        Ok(())
+    })
+}
+
+fn stage_record_edit(
     store: &ConfigStore,
     raw: &[u8],
     config: FileConfig,
     task_key: &str,
+    key: &str,
     draft: ManagedRecordDraft,
-) -> Result<(String, bool), ApiError> {
+) -> Result<bool, ApiError> {
     let (task_index, mut task) = unique_managed_task(config.tasks, task_key)?;
-    let key = match draft.key {
-        Some(key) if valid_key(&key) => key,
-        Some(_) => return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid record key")),
-        None => (0..8)
-            .map(|_| crate::model::new_key())
-            .find(|key| {
-                task.records
-                    .iter()
-                    .all(|record| record.key.trim() != key.as_str())
-            })
-            .ok_or_else(config_error)?,
-    };
+    let index = unique_managed_record_index(&task.records, key)?;
+    let original = &task.records[index];
+    let record = normalize_managed_record(original.key.clone(), original.enable, draft)?;
+    if validate::normalize_record(original) == record {
+        return Ok(false);
+    }
+    let value = serde_json::to_value(&record).map_err(|_| config_error())?;
+    task.records[index] = record;
+    validate_staged_task(config.settings, task)?;
+    update_managed_document(store, raw, |document| {
+        let entry = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(task_index))
+            .and_then(|task| task.get_mut("records"))
+            .and_then(|records| records.get_mut(index))
+            .ok_or_else(config_error)?;
+        *entry = value;
+        Ok(())
+    })
+}
+
+fn normalize_managed_record(
+    key: String,
+    enable: bool,
+    draft: ManagedRecordDraft,
+) -> Result<Record, ApiError> {
     let record = validate::normalize_record(&Record {
-        key: key.clone(),
-        enable: false,
+        key,
+        enable,
         zone: draft.zone,
         sub: draft.sub,
         typ: draft.typ,
@@ -1326,6 +1438,31 @@ fn stage_record_draft(
             "invalid DDNS record metadata",
         ));
     }
+
+    Ok(record)
+}
+
+fn stage_record_draft(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    task_key: &str,
+    mut draft: ManagedRecordDraft,
+) -> Result<(String, bool), ApiError> {
+    let (task_index, mut task) = unique_managed_task(config.tasks, task_key)?;
+    let key = match draft.key.take() {
+        Some(key) if valid_key(&key) => key,
+        Some(_) => return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid record key")),
+        None => (0..8)
+            .map(|_| crate::model::new_key())
+            .find(|key| {
+                task.records
+                    .iter()
+                    .all(|record| record.key.trim() != key.as_str())
+            })
+            .ok_or_else(config_error)?,
+    };
+    let record = normalize_managed_record(key.clone(), false, draft)?;
 
     let mut matching = task
         .records

@@ -6,10 +6,11 @@ use std::{
 use axum::{
     Json,
     extract::Path,
-    http::{HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
+use data_encoding::BASE64URL_NOPAD;
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SECRET_MASK, WEB_LISTENER_PREVIEW};
 use fg_config::{ConfigStore, Loaded};
 use fg_core::access_path::PathRisk;
 use fg_gateway::web::{
@@ -18,7 +19,9 @@ use fg_gateway::web::{
     model::AuthUserSite,
     routes::{self, BatchEnable, Enable, Keys},
 };
+use hmac::{KeyInit, Mac, SimpleHmac};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use tokio::sync::Semaphore;
 
 mod panel_admin;
@@ -35,14 +38,16 @@ const LOGIN_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\"
 struct WebAdmin {
     store: Arc<ConfigStore>,
     workers: Arc<Semaphore>,
+    preview_key: Option<[u8; 32]>,
 }
 
 /// Simulates the saved listener edit, then probes only new TCP addresses.
 pub(super) fn check_batch_listeners(
     store: &ConfigStore,
     body: &serde_json::Value,
-) -> Result<Vec<PathRisk>, ApiError> {
-    check_batch_listeners_with(store, body, |tcp| {
+    key: &[u8],
+) -> Result<(Vec<PathRisk>, Option<HeaderValue>), ApiError> {
+    check_batch_listeners_with(store, body, key, |tcp| {
         super::listener_preflight::probe_with_tcp_families(
             CONFIG,
             &["listenIp", "port"],
@@ -56,8 +61,9 @@ pub(super) fn check_batch_listeners(
 fn check_batch_listeners_with(
     store: &ConfigStore,
     body: &serde_json::Value,
+    key: &[u8],
     probe: impl FnOnce(Vec<fg_gateway::web::model::ListenerBind>) -> Vec<PathRisk>,
-) -> Result<Vec<PathRisk>, ApiError> {
+) -> Result<(Vec<PathRisk>, Option<HeaderValue>), ApiError> {
     let batch = BatchEnable::deserialize(body).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -65,6 +71,7 @@ fn check_batch_listeners_with(
         )
     })?;
     let raw = store.load_raw(CONFIG).map_err(|_| internal())?;
+    let mac = preview_mac(key, raw.as_deref(), &batch);
     let config = raw
         .as_deref()
         .map(serde_json::from_slice::<FileConfig>)
@@ -88,13 +95,59 @@ fn check_batch_listeners_with(
             "Web configuration changed during preflight",
         ));
     }
-    findings
+    findings.map(|findings| {
+        let receipt = findings.is_empty().then(|| {
+            HeaderValue::from_str(&BASE64URL_NOPAD.encode(&mac.finalize().into_bytes()))
+                .expect("base64url is a valid header value")
+        });
+        (findings, receipt)
+    })
 }
 
-pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
+fn preview_mac(key: &[u8], raw: Option<&[u8]>, batch: &BatchEnable) -> SimpleHmac<Sha256> {
+    let mut mac = SimpleHmac::<Sha256>::new_from_slice(key).expect("HMAC key");
+    mac.update(b"ferrumgate:web-listeners-enable:v1\0");
+    mac.update(&[u8::from(raw.is_some()), u8::from(batch.enable)]);
+    let raw = raw.unwrap_or_default();
+    mac.update(&(raw.len() as u64).to_be_bytes());
+    mac.update(raw);
+    for key in &batch.keys {
+        mac.update(&(key.len() as u64).to_be_bytes());
+        mac.update(key.as_bytes());
+    }
+    mac
+}
+
+fn preview_header(headers: &HeaderMap) -> Result<Option<[u8; 32]>, ApiError> {
+    let mut values = headers.get_all(WEB_LISTENER_PREVIEW).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid Web listener preview receipt",
+        )
+    };
+    if values.next().is_some() || value.as_bytes().len() != 43 {
+        return Err(invalid());
+    }
+    let mut tag = [0; 32];
+    BASE64URL_NOPAD
+        .decode_mut(value.as_bytes(), &mut tag)
+        .map_err(|_| invalid())?;
+    Ok(Some(tag))
+}
+
+pub(super) fn mount(
+    router: ApiRouter,
+    store: Arc<ConfigStore>,
+    preview_key: Option<[u8; 32]>,
+) -> ApiRouter {
     let state = Arc::new(WebAdmin {
         store,
         workers: Arc::new(Semaphore::new(4)),
+        preview_key,
     });
     let router = panel_admin::mount(router, state.clone());
     let router = shared_auth::mount(router, state.clone());
@@ -191,14 +244,49 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 }
             },
         )
-        .route(
+        .modeled_route(
             Method::PUT,
             "/api/webservice/listeners-enable",
             "Enable or disable Web listeners",
+            RouteModels::default().optional_header(
+                WEB_LISTENER_PREVIEW,
+                "Exact candidate receipt from the access path preflight; mismatched candidates or saved configuration return 409",
+            ),
             {
                 let state = state.clone();
-                move |ApiJson(BatchEnable { keys, enable }): ApiJson<BatchEnable>| {
-                    change_config(state, move |file| routes::batch_enable(file, keys, enable))
+                move |headers: HeaderMap, ApiJson(batch): ApiJson<BatchEnable>| async move {
+                    let tag = match preview_header(&headers) {
+                        Ok(tag) => tag,
+                        Err(error) => return error.into_response(),
+                    };
+                    let Some(tag) = tag else {
+                        return change_config(state, move |file| {
+                            routes::batch_enable(file, batch.keys, batch.enable)
+                        })
+                        .await;
+                    };
+                    let key = state.preview_key;
+                    edit_config_with_snapshot(state, move |file, raw| {
+                        if !key.is_some_and(|key| {
+                            preview_mac(&key, raw, &batch).verify_slice(&tag).is_ok()
+                        }) {
+                            return Err(routes::Failure::Api(
+                                StatusCode::CONFLICT,
+                                "Web listener preview no longer matches; run preflight again",
+                            ));
+                        }
+                        let (value, changed) =
+                            routes::batch_enable(file, batch.keys, batch.enable)?;
+                        Ok((
+                            value,
+                            if changed {
+                                ConfigChange::Runtime
+                            } else {
+                                ConfigChange::Unchanged
+                            },
+                        ))
+                    })
+                    .await
                 }
             },
         )
@@ -581,6 +669,18 @@ async fn edit_config<T>(
 where
     T: IntoResponse + Send + 'static,
 {
+    edit_config_with_snapshot(state, move |file, _| apply(file)).await
+}
+
+async fn edit_config_with_snapshot<T>(
+    state: Arc<WebAdmin>,
+    apply: impl FnOnce(&mut FileConfig, Option<&[u8]>) -> Result<(T, ConfigChange), routes::Failure>
+    + Send
+    + 'static,
+) -> Response
+where
+    T: IntoResponse + Send + 'static,
+{
     let Ok(permit) = state.workers.clone().try_acquire_owned() else {
         return busy().into_response();
     };
@@ -618,7 +718,7 @@ where
             )
         };
         let previous = restart_settings(&config);
-        let (value, changed) = apply(&mut config)?;
+        let (value, changed) = apply(&mut config, raw.as_deref())?;
         let activation =
             if changed != ConfigChange::Restart && restart_settings(&config) == previous {
                 "reload-or-restart"
@@ -711,8 +811,9 @@ mod tests {
             }],
         }))?;
         let candidate = serde_json::json!({"keys":["draft"],"enable":true});
-        let findings = check_batch_listeners(&store, &candidate).unwrap();
+        let (findings, receipt) = check_batch_listeners(&store, &candidate, &[7; 32]).unwrap();
         assert!(findings.iter().any(|risk| risk.addr == extra.to_string()));
+        assert!(receipt.is_none());
         Ok(())
     }
 
@@ -743,8 +844,9 @@ mod tests {
         )?;
         let candidate = serde_json::json!({"keys":["draft"],"enable":true});
         assert!(
-            check_batch_listeners(&store, &candidate)
+            check_batch_listeners(&store, &candidate, &[7; 32])
                 .unwrap()
+                .0
                 .is_empty()
         );
         Ok(())
@@ -769,17 +871,18 @@ mod tests {
             ipv6_only: false,
         };
         assert!(
-            check_batch_listeners_with(&store, &candidate, |tcp| {
+            check_batch_listeners_with(&store, &candidate, &[7; 32], |tcp| {
                 assert_eq!(tcp, [address]);
                 Vec::new()
             })
             .expect("unchanged candidate")
-            .is_empty()
+            .1
+            .is_some()
         );
         assert!(store.raw_matches(CONFIG, Some(&original))?);
         assert!(store.versions(CONFIG)?.is_empty());
 
-        let stale = check_batch_listeners_with(&store, &candidate, |tcp| {
+        let stale = check_batch_listeners_with(&store, &candidate, &[7; 32], |tcp| {
             assert_eq!(tcp, [address]);
             store
                 .save(CONFIG, &config("afterx"))
@@ -827,6 +930,7 @@ mod tests {
         let state = Arc::new(WebAdmin {
             store: store.clone(),
             workers: Arc::new(Semaphore::new(1)),
+            preview_key: None,
         });
         store.save(CONFIG, &FileConfig::default())?;
         let (started, loaded) = tokio::sync::oneshot::channel();

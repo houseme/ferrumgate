@@ -282,7 +282,15 @@ async fn setup_natpmp(
     let Some(gateway) = target.natpmp_gateway else {
         return Err(UpnpError::NoGatewayAddress);
     };
-    let wan = natpmp::public_address(gateway, timeout, token).await?;
+    let wan = natpmp::request_from(
+        target.internal_ip,
+        gateway,
+        &natpmp::encode_public_address_request(),
+        timeout,
+        token,
+    )
+    .await?;
+    let wan = natpmp::parse_public_address_response(&wan)?;
     let multi_nat = public.is_some_and(|public| public.ip() != wan.address);
     // Behind a second NAT the public port belongs to the outer layer: let
     // the gateway pick, otherwise request the observed public port.
@@ -290,16 +298,21 @@ async fn setup_natpmp(
         (false, Some(public)) if public.port() != 0 => public.port(),
         _ => 0,
     };
-    let answer = natpmp::map_port(
-        gateway,
+    let request = natpmp::encode_map_request(
         target.protocol,
         target.channel_port,
         requested,
         natpmp::SUGGESTED_LIFETIME_SECS,
-        timeout,
-        token,
-    )
-    .await?;
+    );
+    let response =
+        natpmp::request_from(target.internal_ip, gateway, &request, timeout, token).await?;
+    let answer = natpmp::parse_map_response(&response, target.protocol)?;
+    if answer.internal_port != target.channel_port
+        || answer.external_port == 0
+        || answer.lifetime_secs == 0
+    {
+        return Err(natpmp::NatPmpError::Malformed("网关未授予请求端口的租约").into());
+    }
     tracing::info!(
         module = "stun",
         rule = %target.description,
@@ -329,15 +342,18 @@ async fn teardown_natpmp(
     if applied.external_port == 0 {
         return Ok(());
     }
-    natpmp::unmap_port(
-        gateway,
+    let request = natpmp::encode_map_request(
         target.protocol,
         target.channel_port,
         applied.external_port,
-        timeout,
-        token,
-    )
-    .await?;
+        0,
+    );
+    let response =
+        natpmp::request_from(target.internal_ip, gateway, &request, timeout, token).await?;
+    let answer = natpmp::parse_map_response(&response, target.protocol)?;
+    if answer.internal_port != target.channel_port || answer.lifetime_secs != 0 {
+        return Err(natpmp::NatPmpError::Malformed("网关未确认释放租约").into());
+    }
     tracing::info!(
         module = "stun",
         rule = %target.description,

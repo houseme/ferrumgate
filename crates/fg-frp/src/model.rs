@@ -84,6 +84,9 @@ pub struct FileConfig {
     /// Locally opts in to supervising enabled frpc clients.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub manage_clients: bool,
+    /// Locally opts in to supervising enabled loopback frps servers.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manage_servers: bool,
     pub settings: Settings,
     pub install: InstallConfig,
     pub clients: Vec<Client>,

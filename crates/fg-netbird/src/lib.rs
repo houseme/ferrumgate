@@ -25,6 +25,7 @@
 pub mod args;
 pub mod external;
 mod inventory;
+mod managed;
 pub mod model;
 pub mod routes;
 pub mod runtime;
@@ -37,6 +38,7 @@ use anyhow::Result;
 use fg_config::{ConfigStore, Loaded};
 use tokio::sync::{RwLock, watch};
 
+pub use fg_proc::ManagedProcess;
 pub use inventory::{InstanceMetadata, InventoryStatus, NetBirdInventory};
 pub use model::{ExtraEnv, FileConfig, Instance, ProgramSettings};
 pub use routes::{PersistFn, RoutesState, mount};

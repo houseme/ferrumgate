@@ -916,6 +916,10 @@ fn document<'a>(operations: impl Iterator<Item = &'a Operation>) -> Value {
         if let Some(response) = &route.models.response {
             definition["responses"][success]["content"] = response.clone();
         }
+        if !route.models.response_headers.is_empty() {
+            definition["responses"][success]["headers"] =
+                Value::Object(route.models.response_headers.clone());
+        }
         paths.entry(route.path.clone()).or_insert_with(|| json!({}))
             [route.method.as_str().to_ascii_lowercase()] = definition;
     }

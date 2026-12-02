@@ -66,6 +66,14 @@ fn main() {
             println!("\u{1b}[31m2026-01-02 03:04:05 [E] connection refused\u{1b}[0m\r");
             eprintln!("login at https://login.tailscale.com/a/token123?x=1 done");
         }
+        Some("exit-with-helper") => {
+            let child = process::Command::new(env::current_exe().expect("fixture path"))
+                .args(["sleep", "30"])
+                .spawn()
+                .expect("spawn fixture helper");
+            println!("helper {}", child.id());
+            process::exit(1);
+        }
         Some("ignoreterm") => {
             let seconds = seconds_arg(&args, 30);
             #[cfg(unix)]
@@ -77,6 +85,7 @@ fn main() {
                     signal(SIGTERM, SIG_IGN);
                 }
             }
+            println!("termination handler ready");
             thread::sleep(Duration::from_secs(seconds));
             println!("ignoreterm finished");
         }

@@ -75,7 +75,7 @@ pub(super) fn mount(
                 });
                 if let Some(connector) = managed {
                     let state = connector.status();
-                    status["runtimeActive"] = json!(state.running);
+                    status["runtimeActive"] = json!(state.process.running);
                     status["connector"] = json!(state);
                 }
                 Json(status)

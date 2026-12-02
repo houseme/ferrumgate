@@ -413,3 +413,81 @@ async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> R
     wait_for_exit(resumed_pid).await?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a verified local frp release via FERRUMGATE_FRP_TEST_BIN"]
+async fn upstream_frpc_frps_forward_loopback_and_drain() -> Result<()> {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let release = std::path::PathBuf::from(
+        std::env::var_os("FERRUMGATE_FRP_TEST_BIN").context("frp release directory")?,
+    );
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let frpc = store.dir().join("frpc");
+    let frps = store.dir().join("frps");
+    std::fs::copy(release.join("frpc"), &frpc)?;
+    std::fs::copy(release.join("frps"), &frps)?;
+    let service = TcpListener::bind("127.0.0.1:0").await?;
+    let control = TcpListener::bind("127.0.0.1:0").await?;
+    let remote = TcpListener::bind("127.0.0.1:0").await?;
+    let service_port = service.local_addr()?.port();
+    let control_port = control.local_addr()?.port();
+    let remote_addr = remote.local_addr()?;
+    drop((control, remote));
+    let echo = tokio::spawn(async move {
+        let (mut socket, _) = service.accept().await?;
+        let mut payload = [0; 4];
+        socket.read_exact(&mut payload).await?;
+        socket.write_all(&payload).await?;
+        Ok::<_, std::io::Error>(())
+    });
+    AccountManager::open(store.clone(), Some("Fixture-frp$321"))?;
+    let tokens = TokenManager::open(store.clone(), ["frp".into()], std::time::Instant::now())?;
+    let read = token(&tokens, "frp-upstream-reader", "frp:read")?;
+    drop(tokens);
+    store.save("frp", &json!({
+        "manageClients":true, "manageServers":true,
+        "settings":{"frpcPath":frpc,"frpsPath":frps},
+        "clients":[{"key":"local-client","name":"client","enable":true,"serverAddr":"127.0.0.1",
+            "serverPort":control_port,"token":"loopback-frp-test"}],
+        "servers":[{"key":"local-server","name":"server","enable":true,"bindAddr":"127.0.0.1",
+            "proxyBindAddr":"127.0.0.1","bindPort":control_port,"allowPorts":remote_addr.port().to_string(),
+            "autoFirewall":false,"token":"loopback-frp-test"}],
+        "proxies":[{"key":"local-proxy","client":"local-client","name":"echo","enable":true,
+            "type":"tcp","localIp":"127.0.0.1","localPort":service_port,"remotePort":remote_addr.port()}],
+    }))?;
+    let (mut child, admin) = start(&store).await?;
+    timeout(DEADLINE, async {
+        loop {
+            if let Ok(mut socket) = TcpStream::connect(remote_addr).await {
+                socket.write_all(b"ping").await?;
+                let mut payload = [0; 4];
+                socket.read_exact(&mut payload).await?;
+                assert_eq!(&payload, b"ping");
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    echo.await??;
+    let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(status["runningServers"], 1);
+    assert_eq!(status["runningClients"], 1);
+    assert!(!status.to_string().contains("loopback-frp-test"));
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+    assert!(TcpStream::connect(remote_addr).await.is_err());
+    Ok(())
+}

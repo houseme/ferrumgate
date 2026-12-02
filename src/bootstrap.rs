@@ -6,8 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
+use axum::Router;
 use axum::{
-    Router,
     extract::{ConnectInfo, Request, State},
     http::{HeaderName, Method, StatusCode},
     middleware::{self, Next},
@@ -196,6 +197,11 @@ pub async fn serve(
             .admin_listen
             .is_none_or(|address| address.ip().is_loopback()),
         "management listener must bind to loopback"
+    );
+    #[cfg(not(unix))]
+    ensure!(
+        options.gateway_socket.is_none(),
+        "--gateway-socket requires a Unix platform"
     );
     let events = EventBus::default();
     let _auth_log = events.subscribe(|event| {
@@ -541,9 +547,13 @@ struct ManagementService {
     process_start: (SystemTime, Instant),
 }
 
-fn mount_directory_routes(router: ApiRouter, store: &Arc<ConfigStore>) -> ApiRouter {
+fn mount_directory_routes(
+    router: ApiRouter,
+    store: &Arc<ConfigStore>,
+    preview_key: Option<[u8; 32]>,
+) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
-    let router = web_admin::mount(router, store.clone());
+    let router = web_admin::mount(router, store.clone(), preview_key);
     let router = portforward_admin::mount(router, store.clone());
     cert_admin::mount(router, store.clone())
 }
@@ -673,7 +683,7 @@ pub(crate) fn export_api_docs(
         )
         .with_settings(settings.clone(), accounts.clone(), None);
     let router = mount_restart_route(router, RestartTrigger::default());
-    let router = mount_directory_routes(router, &store);
+    let router = mount_directory_routes(router, &store, None);
     let router = mount_api_docs_modules(router, &store, &settings, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
@@ -858,7 +868,7 @@ fn mount_api_docs_modules(
         store.save(fg_netbird::CONFIG_NAME, &fg_netbird::FileConfig::default())?;
         let inventory = fg_netbird::NetBirdInventory::configured(store)?
             .context("prepare NetBird documentation fixture")?;
-        netbird::mount(router, &inventory)
+        netbird::mount(router, &inventory, None)
     } else {
         router
     };
@@ -1097,8 +1107,12 @@ impl ManagementService {
             .with_managed_third_login(third_login.clone())
             .with_settings(settings.clone(), accounts.clone(), on_guarded_restart);
         let router = mount_restart_route(router, restart.clone());
+        // A process restart invalidates the path and listener previews issued by it.
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).context("generate path signing key")?;
+        let signing_key = Arc::new(key.to_vec());
         let router = if shared_config_dir {
-            mount_directory_routes(router, &store)
+            mount_directory_routes(router, &store, Some(key))
         } else {
             router
         };
@@ -1146,10 +1160,6 @@ impl ManagementService {
             ),
             None => None,
         };
-        // Path headers are signed with a fresh per-process key.
-        let mut key = [0u8; 32];
-        getrandom::fill(&mut key).context("generate path signing key")?;
-        let signing_key = Arc::new(key.to_vec());
         // fnOS unified gateway: mount the trusted-gateway login while the
         // routes are still open. The route refuses requests without the
         // gateway marker, so the TCP port is unaffected. Cookies carry the
@@ -1319,6 +1329,7 @@ impl ManagementService {
         // inside it and `rewrite_response` rewrites exits (Location,
         // Set-Cookie paths, the index page). Confirmed origins are loaded
         // from the configuration store and shared with the guard.
+        #[cfg(unix)]
         let gateway_serving = match options.gateway_socket.as_ref() {
             Some(path) => {
                 let normalized = gateway_prefix
@@ -1371,6 +1382,7 @@ impl ManagementService {
         // The gateway socket needs no accept-time filtering: it is a
         // root-group-only Unix socket behind an already-authenticated
         // gateway. It drains with the same signal as the TCP loop.
+        #[cfg(unix)]
         let gateway_task = gateway_serving.map(|(socket, service)| {
             let mut gateway_drain = drain.clone();
             tokio::spawn(async move {
@@ -1424,6 +1436,7 @@ impl ManagementService {
             Ok(())
         };
         let served = tokio::try_join!(serve, run_modules, run_updates).map(|((), (), ())| ());
+        #[cfg(unix)]
         if let Some(task) = gateway_task {
             task.abort();
         }

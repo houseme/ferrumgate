@@ -8,7 +8,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::model::Proto;
@@ -198,11 +198,8 @@ pub async fn public_address(
     timeout: Duration,
     token: &CancellationToken,
 ) -> Result<PublicAddress, NatPmpError> {
-    let socket = UdpSocket::bind(SocketAddr::new(local_bind_hint(gateway), 0))
-        .await
-        .map_err(|error| NatPmpError::Io(error.to_string()))?;
     let request = encode_public_address_request();
-    let answer = transact(&socket, gateway, &request, timeout, token).await?;
+    let answer = request_from(local_bind_hint(gateway), gateway, &request, timeout, token).await?;
     parse_public_address_response(&answer)
 }
 
@@ -217,16 +214,13 @@ pub async fn map_port(
     timeout: Duration,
     token: &CancellationToken,
 ) -> Result<MappingAnswer, NatPmpError> {
-    let socket = UdpSocket::bind(SocketAddr::new(local_bind_hint(gateway), 0))
-        .await
-        .map_err(|error| NatPmpError::Io(error.to_string()))?;
     let request = encode_map_request(
         protocol,
         internal_port,
         requested_external_port,
         lifetime_secs,
     );
-    let answer = transact(&socket, gateway, &request, timeout, token).await?;
+    let answer = request_from(local_bind_hint(gateway), gateway, &request, timeout, token).await?;
     parse_map_response(&answer, protocol)
 }
 
@@ -265,37 +259,38 @@ fn local_bind_hint(gateway: SocketAddr) -> IpAddr {
     }
 }
 
-/// Sends and retransmits per RFC 6886 §2 until one answer arrives.
-async fn transact(
-    socket: &UdpSocket,
+/// Uses the channel's source IP so the gateway maps the same local host.
+pub(super) async fn request_from(
+    local: IpAddr,
     gateway: SocketAddr,
     request: &[u8],
     timeout: Duration,
     token: &CancellationToken,
 ) -> Result<Vec<u8>, NatPmpError> {
-    let mut wait = RETRANSMIT_INITIAL;
-    let mut buf = vec![0u8; 64];
-    loop {
-        if wait > RETRANSMIT_MAX || wait >= timeout {
-            return Err(NatPmpError::Timeout);
+    let exchange = async {
+        let socket = UdpSocket::bind(SocketAddr::new(local, 0)).await?;
+        socket.connect(gateway).await?;
+        let mut wait = RETRANSMIT_INITIAL;
+        let mut buf = [0_u8; 64];
+        loop {
+            socket.send(request).await?;
+            let retry_at = Instant::now() + wait;
+            while let Ok(received) = tokio::time::timeout_at(retry_at, socket.recv(&mut buf)).await
+            {
+                let size = received?;
+                if size >= 2 && buf[0] == 0 && buf[1] == request[1] | 0x80 {
+                    return Ok::<_, std::io::Error>(buf[..size].to_vec());
+                }
+            }
+            wait = wait.saturating_mul(2).min(RETRANSMIT_MAX);
         }
-        socket
-            .send_to(request, gateway)
-            .await
-            .map_err(|error| NatPmpError::Io(error.to_string()))?;
-        let received = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(NatPmpError::Cancelled),
-            result = tokio::time::timeout(wait.min(timeout), socket.recv_from(&mut buf)) => match result {
-                Err(_elapsed) => None,
-                Ok(Err(error)) => return Err(NatPmpError::Io(error.to_string())),
-                Ok(Ok((size, from))) => (from == gateway).then_some(size),
-            },
-        };
-        if let Some(size) = received {
-            return Ok(buf[..size].to_vec());
-        }
-        wait = wait.saturating_mul(2);
+    };
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => Err(NatPmpError::Cancelled),
+        result = tokio::time::timeout(timeout, exchange) => result
+            .map_err(|_| NatPmpError::Timeout)?
+            .map_err(|error| NatPmpError::Io(error.to_string())),
     }
 }
 

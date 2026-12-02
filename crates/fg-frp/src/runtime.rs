@@ -172,31 +172,74 @@ pub struct Runtime {
     reload_tx: watch::Sender<u64>,
 }
 
-/// Startup-only frpc supervision from a locally trusted configuration.
+/// Startup-only frpc and frps supervision from locally trusted configuration.
 pub struct ManagedClients {
     runtime: Arc<Runtime>,
-    desired: HashMap<String, (PathBuf, String)>,
+    clients: HashMap<String, (PathBuf, String)>,
+    servers: HashMap<String, (PathBuf, String)>,
 }
 
 impl ManagedClients {
     pub(crate) fn new(store: &ConfigStore, config: FileConfig) -> Result<Self> {
         let mut config = validate::normalize(config);
-        config.clients.retain(|client| client.enable);
+        config
+            .clients
+            .retain(|client| config.manage_clients && client.enable);
+        config
+            .servers
+            .retain(|server| config.manage_servers && server.enable);
         ensure!(
-            config.clients.len() <= limits::MANAGED_CLIENTS_MAX,
-            "too many enabled FRP clients for managed startup",
+            config.clients.len() + config.servers.len() <= limits::MANAGED_CLIENTS_MAX,
+            "too many enabled FRP instances for managed startup",
         );
         ensure!(
-            config.clients.iter().all(|client| {
-                client.key.len() <= limits::NAME_MAX_CHARS
-                    && client
-                        .key
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            config
+                .clients
+                .iter()
+                .map(|client| &client.key)
+                .chain(config.servers.iter().map(|server| &server.key))
+                .all(|key| {
+                    key.len() <= limits::NAME_MAX_CHARS
+                        && key
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                }),
+            "managed FRP instance keys must use letters, digits, underscores or hyphens",
+        );
+        ensure!(
+            config.servers.iter().all(|server| {
+                server
+                    .bind_addr
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| address.is_loopback())
+                    && server
+                        .proxy_bind_addr
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|address| address.is_loopback())
+                    && !server.token.trim().is_empty()
+                    && server.token != crate::model::SECRET_MASK
+                    && !server.allow_ports.trim().is_empty()
+                    && !server.auto_firewall
+                    && server.vhost_http_port == 0
+                    && server.vhost_https_port == 0
+                    && server.kcp_bind_port == 0
+                    && server.quic_bind_port == 0
+                    && server.dashboard_port == 0
+                    && server.ip_mode.is_empty()
+                    && server.ip_list.is_empty()
+                    && server.ip_sets.is_empty()
+                    && server.ip_deny_list.is_empty()
+                    && server.ip_deny_sets.is_empty()
             }),
-            "managed FRP client keys must use letters, digits, underscores or hyphens",
+            "managed frps requires loopback addresses, token and allowed ports, with ancillary listeners and access lists disabled",
         );
-        config.servers.clear();
+        ensure!(
+            config
+                .servers
+                .iter()
+                .all(|server| config.clients.iter().all(|client| client.key != server.key)),
+            "managed FRP client and server keys must be distinct",
+        );
         config.proxies.retain(|proxy| {
             proxy.enable
                 && config
@@ -206,18 +249,36 @@ impl ManagedClients {
         });
         ensure!(
             validate::validate(&config).is_empty(),
-            "invalid managed FRP client configuration"
+            "invalid managed FRP configuration"
         );
-        let executable = fg_proc::resolve::trusted_executable(
-            Path::new(&config.settings.frpc_path),
-            store.dir(),
-        )
-        .context("validate managed frpcPath")?;
-        let mut desired = HashMap::with_capacity(config.clients.len());
-        for client in &config.clients {
-            let rendered = validate::render_client_toml(client, &config.proxies)
-                .map_err(|_| anyhow::anyhow!("cannot render managed FRP client configuration"))?;
-            desired.insert(client.key.clone(), (executable.clone(), rendered));
+        let mut clients = HashMap::with_capacity(config.clients.len());
+        if config.manage_clients {
+            let executable = fg_proc::resolve::trusted_executable(
+                Path::new(&config.settings.frpc_path),
+                store.dir(),
+            )
+            .context("validate managed frpcPath")?;
+            for client in &config.clients {
+                let rendered =
+                    validate::render_client_toml(client, &config.proxies).map_err(|_| {
+                        anyhow::anyhow!("cannot render managed FRP client configuration")
+                    })?;
+                clients.insert(client.key.clone(), (executable.clone(), rendered));
+            }
+        }
+        let mut servers = HashMap::with_capacity(config.servers.len());
+        if config.manage_servers {
+            let executable = fg_proc::resolve::trusted_executable(
+                Path::new(&config.settings.frps_path),
+                store.dir(),
+            )
+            .context("validate managed frpsPath")?;
+            for server in &config.servers {
+                let rendered = validate::render_server_toml(server, None).map_err(|_| {
+                    anyhow::anyhow!("cannot render managed FRP server configuration")
+                })?;
+                servers.insert(server.key.clone(), (executable.clone(), rendered));
+            }
         }
         for name in [limits::CONFIG_DIR, "bin"] {
             match std::fs::symlink_metadata(store.data_dir(name)?) {
@@ -241,21 +302,28 @@ impl ManagedClients {
             store,
         )?;
         *runtime.secrets.0.lock().expect("secrets lock") = secrets;
-        Ok(Self { runtime, desired })
+        Ok(Self {
+            runtime,
+            clients,
+            servers,
+        })
     }
 
     pub async fn status(&self) -> Vec<InstanceStatus> {
         self.runtime.status().await
     }
 
-    /// Starts enabled clients while outbound networking is allowed and
+    /// Starts enabled instances while outbound networking is allowed and
     /// stops them on restriction or process drain.
     pub async fn run(
         &self,
         mut outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
         mut drain: watch::Receiver<bool>,
     ) -> Result<()> {
-        while !*drain.borrow_and_update() && outbound.has_changed().is_ok() {
+        while drain.has_changed().is_ok()
+            && !*drain.borrow_and_update()
+            && outbound.has_changed().is_ok()
+        {
             let restricted = outbound.borrow_and_update().restrict_outbound;
             if restricted {
                 tokio::select! {
@@ -271,14 +339,15 @@ impl ManagedClients {
                 _ = outbound.wait_for(|settings| settings.restrict_outbound) => {}
                 () = async {
                     let config = self.runtime.config.read().await;
-                    self.runtime.apply_set("frpc", &self.desired, &config).await;
+                    self.runtime.apply_set("frps", &self.servers, &config).await;
+                    self.runtime.apply_set("frpc", &self.clients, &config).await;
                     drop(config);
                     std::future::pending().await
                 } => {}
             }
             tokio::time::timeout(limits::DRAIN_STOP, self.runtime.stop_all())
                 .await
-                .context("managed FRP clients did not drain before the deadline")?;
+                .context("managed FRP instances did not drain before the deadline")?;
         }
         Ok(())
     }
@@ -559,7 +628,20 @@ impl Runtime {
                 &pending.exe,
             );
             spec.args = vec!["-c".into(), pending.conf.clone().into_os_string()];
+            spec.clear_env = snapshot.manage_clients || snapshot.manage_servers;
             let supervisor = self.proc.supervisor(spec, logs);
+            match kind {
+                "frpc" => self
+                    .clients
+                    .lock()
+                    .expect("supervisors lock")
+                    .insert(pending.key.clone(), Arc::clone(&supervisor)),
+                _ => self
+                    .servers
+                    .lock()
+                    .expect("supervisors lock")
+                    .insert(pending.key.clone(), Arc::clone(&supervisor)),
+            };
             match supervisor.start().await {
                 Ok(()) => {
                     *self
@@ -572,18 +654,6 @@ impl Runtime {
                         .lock()
                         .expect("rendered lock")
                         .insert(pending.key.clone(), pending.text.clone());
-                    match kind {
-                        "frpc" => self
-                            .clients
-                            .lock()
-                            .expect("supervisors lock")
-                            .insert(pending.key.clone(), Arc::clone(&supervisor)),
-                        _ => self
-                            .servers
-                            .lock()
-                            .expect("supervisors lock")
-                            .insert(pending.key.clone(), Arc::clone(&supervisor)),
-                    };
                     if kind == "frps" {
                         // A restarted server starts with a clean slate.
                         self.forget_server_state(&pending.key);

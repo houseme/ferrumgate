@@ -42,13 +42,29 @@ pub const OUTPUT_TAIL_CAP: usize = 4000;
 
 /// 进程输出日志句柄：模块把清理打码后的每行接到自己的日志来源。
 #[derive(Clone)]
-pub struct LogHandle(LogFn);
+pub struct LogHandle {
+    line: LogFn,
+    start: Option<StartFn>,
+}
 
+type StartFn = Arc<dyn Fn(Option<u32>) + Send + Sync + 'static>;
 type LogFn = Arc<dyn Fn(Level, &str) + Send + Sync>;
 
 impl LogHandle {
     pub fn new(handle: impl Fn(Level, &str) + Send + Sync + 'static) -> Self {
-        Self(Arc::new(handle))
+        Self {
+            line: Arc::new(handle),
+            start: None,
+        }
+    }
+
+    /// Receives a new process ID before any lines from that process.
+    pub fn with_start_notice(
+        mut self,
+        start: impl Fn(Option<u32>) + Send + Sync + 'static,
+    ) -> Self {
+        self.start = Some(Arc::new(start));
+        self
     }
 
     /// 按文档口径接 tracing：target 固定为 `fg_proc::supervise`。注意
@@ -64,7 +80,7 @@ impl LogHandle {
     }
 
     pub fn write(&self, level: Level, line: &str) {
-        (self.0)(level, line);
+        (self.line)(level, line);
     }
 }
 
@@ -176,18 +192,12 @@ struct Inner {
     /// 停止代号：每调用一次 `stop` / Drop 就增加一次；监督任务只在代号
     /// 与自己启动时一致时继续重启。
     stop_tx: watch::Sender<u64>,
-    exited_tx: watch::Sender<u64>,
-    exited_rx: watch::Receiver<u64>,
     /// 串行化 start / stop。
     op: tokio::sync::Mutex<()>,
-    session: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    session: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Inner {
-    fn bump_exited(&self) {
-        self.exited_tx.send_modify(|generation| *generation += 1);
-    }
-
     fn stop_generation(&self) -> u64 {
         *self.stop_tx.subscribe().borrow()
     }
@@ -202,7 +212,6 @@ pub struct Supervisor {
 impl Supervisor {
     pub fn new(spec: Spec, logs: LogHandle) -> Arc<Self> {
         let (stop_tx, _) = watch::channel(0u64);
-        let (exited_tx, exited_rx) = watch::channel(0u64);
         Arc::new(Self {
             inner: Arc::new(Inner {
                 spec,
@@ -216,10 +225,8 @@ impl Supervisor {
                     failed: None,
                 }),
                 stop_tx,
-                exited_tx,
-                exited_rx,
                 op: tokio::sync::Mutex::new(()),
-                session: Mutex::new(None),
+                session: tokio::sync::Mutex::new(None),
             }),
         })
     }
@@ -228,9 +235,10 @@ impl Supervisor {
     /// 没有执行权限）时不重试：记录状态与日志，等待用户修正配置。
     pub async fn start(&self) -> Result<(), SuperviseError> {
         let _op = self.inner.op.lock().await;
-        if self.inner.session.lock().expect("session lock").is_some() {
+        if self.inner.session.lock().await.is_some() {
             self.stop_locked().await?;
         }
+        let mut session = self.inner.session.lock().await;
         let (first_tx, first_rx) = oneshot::channel();
         let stop_gen = self.inner.stop_generation();
         let handle = tokio::spawn(session_loop(
@@ -239,7 +247,8 @@ impl Supervisor {
             first_tx,
             self.inner.stop_tx.subscribe(),
         ));
-        *self.inner.session.lock().expect("session lock") = Some(handle);
+        *session = Some(handle);
+        drop(session);
         match first_rx.await {
             Ok(result) => result,
             Err(_) => Err(SuperviseError::Start("监督任务意外退出".into())),
@@ -267,46 +276,18 @@ impl Supervisor {
     }
 
     async fn stop_locked(&self) -> Result<(), SuperviseError> {
-        let pid = self.inner.state.lock().expect("state lock").pid;
         self.inner
             .stop_tx
             .send_modify(|generation| *generation += 1);
-        if self.inner.state.lock().expect("state lock").running
-            && let Some(pid) = pid
-        {
-            signal_term(pid);
-        }
-        if !self.wait_not_running(STOP_GRACE).await {
-            if let Some(pid) = self.inner.state.lock().expect("state lock").pid {
-                tracing::warn!(owner = %self.inner.spec.owner, "优雅停止超时，强制结束进程");
-                force_kill(pid);
-            }
-            if !self.wait_not_running(KILL_GRACE).await {
+        let mut session = self.inner.session.lock().await;
+        if let Some(handle) = session.as_mut() {
+            let deadline = STOP_GRACE + KILL_GRACE + Duration::from_secs(1);
+            if tokio::time::timeout(deadline, handle).await.is_err() {
                 return Err(SuperviseError::Stop("停止超时，进程仍未退出".into()));
             }
-        }
-        let handle = self.inner.session.lock().expect("session lock").take();
-        if let Some(handle) = handle {
-            let _ = handle.await;
+            session.take();
         }
         Ok(())
-    }
-
-    async fn wait_not_running(&self, timeout: Duration) -> bool {
-        let mut exited = self.inner.exited_rx.clone();
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            if !self.inner.state.lock().expect("state lock").running {
-                return true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::select! {
-                _ = exited.changed() => {}
-                _ = tokio::time::sleep_until(deadline) => return false,
-            }
-        }
     }
 }
 
@@ -314,19 +295,8 @@ impl Drop for Supervisor {
     fn drop(&mut self) {
         let inner = &self.inner;
         inner.stop_tx.send_modify(|generation| *generation += 1);
-        let (running, pid) = {
-            let st = inner.state.lock().expect("state lock");
-            (st.running, st.pid)
-        };
-        if running && let Some(pid) = pid {
-            signal_term(pid);
-        }
-        // 中止监督任务：其持有的 Child（kill_on_drop）随之被杀，进程不会
-        // 成为孤儿。之后再补一次登记表清理。
-        if let Some(handle) = inner.session.lock().expect("session lock").take() {
-            handle.abort();
-        }
-        registry::remove(&inner.spec.owner);
+        // The session owns the child and observes the stop even if a spawn
+        // is in progress. Dropping its join handle leaves cleanup running.
     }
 }
 
@@ -340,6 +310,8 @@ fn program_name(spec: &Spec) -> String {
 fn build_command(spec: &Spec) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(&spec.exe);
     command.args(&spec.args);
+    #[cfg(unix)]
+    command.process_group(0);
     if spec.clear_env {
         command.env_clear();
     }
@@ -362,7 +334,7 @@ fn signal_term(pid: u32) {
     let Some(pid) = rustix::process::Pid::from_raw(pid as i32) else {
         return;
     };
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
 }
 
 #[cfg(unix)]
@@ -370,7 +342,17 @@ fn force_kill(pid: u32) {
     let Some(pid) = rustix::process::Pid::from_raw(pid as i32) else {
         return;
     };
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+}
+
+#[cfg(unix)]
+struct ProcessGroup(u32);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        force_kill(self.0);
+    }
 }
 
 #[cfg(windows)]
@@ -381,7 +363,7 @@ fn signal_term(_pid: u32) {
 #[cfg(windows)]
 fn force_kill(pid: u32) {
     let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/PID", &pid.to_string()])
+        .args(["/F", "/T", "/PID", &pid.to_string()])
         .spawn();
 }
 
@@ -407,7 +389,7 @@ struct OutputTasks {
 }
 
 async fn spawn_output_tasks(inner: &Inner, child: &mut Child) -> OutputTasks {
-    let (line_tx, line_rx) = mpsc::unbounded_channel::<String>();
+    let (line_tx, line_rx) = mpsc::channel::<String>(64);
     let mut readers = Vec::new();
     if let Some(pipe) = child.stdout.take() {
         readers.push(tokio::spawn(read_lines(pipe, line_tx.clone())));
@@ -429,50 +411,62 @@ async fn spawn_output_tasks(inner: &Inner, child: &mut Child) -> OutputTasks {
 }
 
 async fn finish_output(tasks: OutputTasks) -> String {
-    for reader in tasks.readers {
-        let _ = reader.await;
+    let mut readers = tasks.readers;
+    let mut processor = tasks.processor;
+    if tokio::time::timeout(Duration::from_millis(300), async {
+        for reader in &mut readers {
+            let _ = reader.await;
+        }
+        let _ = (&mut processor).await;
+    })
+    .await
+    .is_err()
+    {
+        for reader in readers {
+            reader.abort();
+        }
+        processor.abort();
     }
-    // 进程死亡后管道很快 EOF；给处理任务一点时间排空剩余行。
-    let _ = tokio::time::timeout(Duration::from_millis(300), tasks.processor).await;
     match Arc::try_unwrap(tasks.tail) {
         Ok(tail) => tail.into_inner().expect("tail lock"),
         Err(tail) => tail.lock().expect("tail lock").clone(),
     }
 }
 
-async fn read_lines<R>(pipe: R, line_tx: mpsc::UnboundedSender<String>)
+async fn read_lines<R>(pipe: R, line_tx: mpsc::Sender<String>)
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncBufReadExt;
 
     let mut reader = tokio::io::BufReader::new(pipe);
-    let mut buf = Vec::with_capacity(1024);
-    loop {
-        buf.clear();
-        // 超长单行会在 read_until 中完整缓冲（截断到 LINE_CAP）；托管程序
-        // 的日志行不会达到这个量级，先接受这个权衡。
-        match reader.read_until(b'\n', &mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if buf.last() == Some(&b'\n') {
-            buf.pop();
-        }
-        if buf.len() > LINE_CAP {
-            buf.truncate(LINE_CAP);
-        }
-        if line_tx
-            .send(String::from_utf8_lossy(&buf).into_owned())
-            .is_err()
-        {
+    let mut line = Vec::with_capacity(1024);
+    while let Ok(chunk) = reader.fill_buf().await {
+        if chunk.is_empty() {
+            if !line.is_empty() {
+                let _ = line_tx
+                    .send(String::from_utf8_lossy(&line).into_owned())
+                    .await;
+            }
             break;
+        }
+        let newline = chunk.iter().position(|byte| *byte == b'\n');
+        let length = newline.unwrap_or(chunk.len());
+        let retained = length.min(LINE_CAP - line.len());
+        line.extend_from_slice(&chunk[..retained]);
+        reader.consume(length + usize::from(newline.is_some()));
+        if newline.is_some() {
+            let text = String::from_utf8_lossy(&line).into_owned();
+            if line_tx.send(text).await.is_err() {
+                break;
+            }
+            line.clear();
         }
     }
 }
 
 async fn process_lines(
-    mut line_rx: mpsc::UnboundedReceiver<String>,
+    mut line_rx: mpsc::Receiver<String>,
     logs: LogHandle,
     tail: Arc<Mutex<String>>,
 ) {
@@ -508,7 +502,7 @@ async fn session_loop(
     let mut restarts = inner.state.lock().expect("state lock").restarts;
     let mut backoff =
         backoff::Backoff::new(backoff::INITIAL, backoff::MAX, inner.spec.stable_after);
-    loop {
+    while *stop_rx.borrow_and_update() == stop_gen {
         let mut child = match build_command(&inner.spec).spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -523,7 +517,6 @@ async fn session_loop(
                     st.failed = Some(message.clone());
                 }
                 registry::remove(&inner.spec.owner);
-                inner.bump_exited();
                 if let Some(first) = first.take() {
                     let _ = first.send(Err(SuperviseError::Start(message)));
                 }
@@ -531,6 +524,11 @@ async fn session_loop(
             }
         };
         let pid = child.id();
+        #[cfg(unix)]
+        let group = pid.map(ProcessGroup);
+        if let Some(start) = &inner.logs.start {
+            start(pid);
+        }
         let since = SystemTime::now();
         {
             let mut st = inner.state.lock().expect("state lock");
@@ -550,18 +548,29 @@ async fn session_loop(
             let _ = first.send(Ok(()));
         }
         let output = spawn_output_tasks(&inner, &mut child).await;
-        let status = {
-            let mut waiting = std::pin::pin!(child.wait());
-            loop {
-                tokio::select! {
-                    biased;
-                    // stop() 已发送终止信号；继续等待进程退出。stop_tx 活
-                    // 在 Inner 里，监督任务活着它就不会消失。
-                    _ = stop_rx.changed() => {}
-                    status = &mut waiting => break status,
+        let status = tokio::select! {
+            biased;
+            () = async { let _ = stop_rx.wait_for(|generation| *generation != stop_gen).await; } => {
+                if let Some(pid) = pid {
+                    signal_term(pid);
+                }
+                match tokio::time::timeout(STOP_GRACE, child.wait()).await {
+                    Ok(status) => status,
+                    Err(_) => {
+                        if let Some(pid) = pid {
+                            force_kill(pid);
+                        }
+                        let _ = child.start_kill();
+                        child.wait().await
+                    }
                 }
             }
+            status = child.wait() => status,
         };
+        // A foreground child can exit while its helpers still own the
+        // output pipes or network resources. Reap its process group first.
+        #[cfg(unix)]
+        drop(group);
         drop(child);
         let tail = finish_output(output).await;
         let ran_for = since.elapsed().unwrap_or(Duration::ZERO);
@@ -577,7 +586,6 @@ async fn session_loop(
                 output_tail: tail,
             });
         }
-        inner.bump_exited();
         // 正常停止（stop 被调用）不重启。
         if *stop_rx.borrow_and_update() != stop_gen {
             inner.logs.write(Level::Info, "进程已停止");

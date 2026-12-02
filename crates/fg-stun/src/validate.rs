@@ -101,12 +101,27 @@ pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig
         };
         ensure!(
             !rule.upnp
-                && !rule.natpmp
                 && !rule.auto_firewall
                 && !rule.script_enable
                 && webhook.url.trim().is_empty(),
-            "STUN rules[{index}] uses unsupported mapping, firewall or notification settings",
+            "STUN rules[{index}] uses unsupported UPnP, firewall or notification settings",
         );
+        if rule.natpmp {
+            let gateway = crate::runtime::parse_natpmp_gateway(&rule.natpmp_gateway);
+            let local = rule.bind.ip.trim().parse::<std::net::Ipv4Addr>();
+            ensure!(
+                local.is_ok_and(|ip| !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !ip.is_broadcast())
+                    && gateway.is_some_and(|addr| matches!(addr.ip(), IpAddr::V4(ip)
+                        if ip.is_private() || ip.is_link_local() || ip.is_loopback()))
+                    && peers.iter().all(|peer| peer
+                        .trim()
+                        .parse::<SocketAddr>()
+                        .is_ok_and(|addr| addr.is_ipv4())),
+                "STUN rules[{index}] NAT-PMP requires an explicit IPv4 bind, IPv4 STUN peers and a local IPv4 gateway",
+            );
+        }
     }
     let mut config = normalize(config);
     if let Some(problem) = validate(&config).first() {

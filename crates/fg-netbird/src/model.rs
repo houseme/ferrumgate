@@ -54,6 +54,9 @@ pub const MASK: &str = "********";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct FileConfig {
+    /// Locally opts in to supervising a single userspace peer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manage_instance: bool,
     pub settings: ProgramSettings,
     pub instances: Vec<Instance>,
 }
