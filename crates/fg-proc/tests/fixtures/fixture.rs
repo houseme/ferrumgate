@@ -85,6 +85,7 @@ fn main() {
                     signal(SIGTERM, SIG_IGN);
                 }
             }
+            println!("termination handler ready");
             thread::sleep(Duration::from_secs(seconds));
             println!("ignoreterm finished");
         }
