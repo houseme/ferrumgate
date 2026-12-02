@@ -34,10 +34,22 @@ struct IngressTarget {
 #[serde(rename_all = "camelCase")]
 pub struct IngressSummary {
     version: u64,
+    #[serde(skip)]
+    comparable_version: Option<u64>,
     source: &'static str,
     rule_count: usize,
     catch_all_status: Option<u16>,
     has_origin_request: bool,
+}
+
+impl IngressSummary {
+    /// Whether the observed, remotely managed configuration has the expected version.
+    ///
+    /// The comparison applies to this observation only. A writer must recheck
+    /// the version before updating the configuration.
+    pub fn matches_expected_version(&self, version: u64) -> bool {
+        self.comparable_version == Some(version)
+    }
 }
 
 #[derive(Default)]
@@ -210,11 +222,20 @@ impl ManagedConnector {
             return Ok(None);
         };
         let client = crate::CfClient::new(limits::CF_ENDPOINT, &target.api_token, http);
-        let remote = client.get_config(&target.account, &target.tunnel).await?;
+        let (remote, reported_version) = client
+            .get_config_with_version(&target.account, &target.tunnel)
+            .await?;
         let (rules, catch_all) = crate::ingress::split_ingress(&remote.config)
             .map_err(|_| crate::CfError::Network("invalid remote ingress metadata".into()))?;
+        let comparable_version = reported_version.filter(|_| {
+            remote.source == "cloudflare"
+                && remote.config.is_object()
+                && (remote.tunnel_id.is_empty()
+                    || remote.tunnel_id.eq_ignore_ascii_case(&target.tunnel))
+        });
         Ok(Some(IngressSummary {
             version: remote.version,
+            comparable_version,
             source: match remote.source.as_str() {
                 "cloudflare" => "cloudflare",
                 "local" => "local",
@@ -289,6 +310,8 @@ mod tests {
             .ingress_summary("fixture", fetch.clone())
             .await?
             .expect("configured ingress");
+        assert!(summary.matches_expected_version(4));
+        assert!(!summary.matches_expected_version(5));
         assert_eq!(
             serde_json::to_value(summary)?,
             json!({
@@ -297,6 +320,35 @@ mod tests {
             })
         );
         assert!(connector.ingress_summary("another", fetch).await?.is_none());
+        for (metadata, comparable) in [
+            (json!({"version":0,"source":"cloudflare"}), true),
+            (json!({"version":null,"source":"cloudflare"}), false),
+            (json!({"source":"cloudflare"}), false),
+            (json!({"version":0,"source":"local"}), false),
+            (json!({"version":0,"source":"unknown"}), false),
+            (
+                json!({"version":0,"source":"cloudflare","tunnel_id":"another-tunnel"}),
+                false,
+            ),
+        ] {
+            let fetch: crate::FetchFn = Arc::new(move |request| {
+                let response = json!({"success":true,"result":metadata});
+                Box::pin(async move {
+                    assert_eq!(request.method, "GET");
+                    assert!(request.body.is_none());
+                    Ok(crate::cf_api::FetchResponse {
+                        status: 200,
+                        body: serde_json::to_vec(&response)?,
+                    })
+                })
+            });
+            let summary = connector
+                .ingress_summary("fixture", fetch)
+                .await?
+                .expect("configured ingress");
+            assert_eq!(serde_json::to_value(&summary)?["version"], 0);
+            assert_eq!(summary.matches_expected_version(0), comparable);
+        }
         Ok(())
     }
 }

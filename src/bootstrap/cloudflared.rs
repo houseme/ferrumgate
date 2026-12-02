@@ -3,17 +3,19 @@ use std::sync::Arc;
 use anyhow::{Result, ensure};
 use axum::{
     Json,
-    extract::Path,
+    extract::{Path, Query, rejection::QueryRejection},
     http::{Method, StatusCode},
     response::IntoResponse as _,
 };
-use fg_admin::{ApiError, ApiRouter, SettingsState};
+use fg_admin::{ApiError, ApiRouter, RouteModels, SettingsState};
 use fg_cloudflared::{CloudflaredInventory, ManagedConnector};
 use fg_config::ConfigStore;
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes, header};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
 
@@ -21,6 +23,13 @@ pub(super) struct Module {
     inventory: CloudflaredInventory,
     managed: Option<Arc<ManagedConnector>>,
     outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct IngressSummaryQuery {
+    /// Compare the expected version with the currently observed remote configuration.
+    expected_version: Option<u64>,
 }
 
 impl Module {
@@ -99,11 +108,15 @@ pub(super) fn mount(
                 Json(status)
             },
         )
-        .route(
+        .modeled_route(
             Method::GET,
             "/api/cloudflared/tunnels/{key}/ingress-summary",
             "Get Cloudflare Tunnel ingress metadata",
-            move |Path(key): Path<String>| async move {
+            RouteModels::default().query::<IngressSummaryQuery>(),
+            move |Path(key): Path<String>, query: Result<Query<IngressSummaryQuery>, QueryRejection>| async move {
+                let Query(query) = query.map_err(|_| {
+                    ApiError::new(StatusCode::BAD_REQUEST, "invalid Cloudflare ingress query")
+                })?;
                 let (Some(connector), Some(fetch), Some(mut policy)) = (ingress_connector, fetch, policy) else {
                     return Err(ingress_unavailable());
                 };
@@ -118,6 +131,8 @@ pub(super) fn mount(
                     biased;
                     () = async { let _ = policy.wait_for(|settings| settings.restrict_outbound).await; } => Err(blocked()),
                     result = connector.ingress_summary(&key, fetch) => match result {
+                        Ok(Some(summary)) if query.expected_version.is_some_and(|expected| !summary.matches_expected_version(expected)) =>
+                            Err(ApiError::new(StatusCode::CONFLICT, "Cloudflare ingress version changed or could not be verified")),
                         Ok(Some(summary)) => Ok(Json(summary)),
                         Ok(None) => Err(ingress_unavailable()),
                         Err(_) => Err(ApiError::new(StatusCode::BAD_GATEWAY, "Cloudflare ingress query failed")),

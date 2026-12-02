@@ -101,7 +101,7 @@ impl std::error::Error for CfError {}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RemoteConfig {
-    #[serde(default)]
+    #[serde(default, alias = "tunnel_id")]
     pub tunnel_id: String,
     pub version: u64,
     /// `cloudflare` when the rules are managed remotely; `local` when the
@@ -262,7 +262,27 @@ impl CfClient {
 
     /// Reads the tunnel's remote configuration.
     pub async fn get_config(&self, account: &str, tunnel: &str) -> Result<RemoteConfig, CfError> {
-        let mut config: RemoteConfig = self
+        self.get_config_with_version(account, tunnel)
+            .await
+            .map(|(config, _)| config)
+    }
+
+    /// Keeps the provider's optional version separate from the legacy default value.
+    pub(crate) async fn get_config_with_version(
+        &self,
+        account: &str,
+        tunnel: &str,
+    ) -> Result<(RemoteConfig, Option<u64>), CfError> {
+        #[derive(Deserialize)]
+        struct VersionedConfig {
+            version: Option<u64>,
+            #[serde(flatten)]
+            remote: RemoteConfig,
+        }
+        let VersionedConfig {
+            mut remote,
+            version,
+        } = self
             .call(
                 "GET",
                 self.config_url(account, tunnel)
@@ -270,10 +290,11 @@ impl CfClient {
                 None::<&()>,
             )
             .await?;
-        if config.config.is_null() {
-            config.config = serde_json::json!({});
+        remote.version = version.unwrap_or_default();
+        if remote.config.is_null() {
+            remote.config = serde_json::json!({});
         }
-        Ok(config)
+        Ok((remote, version))
     }
 
     /// Writes the tunnel's remote configuration (`{"config": …}`, the

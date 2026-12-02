@@ -284,6 +284,22 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
         request(admin, Method::GET, ingress, None).await?.0,
         StatusCode::UNAUTHORIZED
     );
+    let invalid_version = format!("{ingress}?expectedVersion=invalid");
+    assert_eq!(
+        request(admin, Method::GET, &invalid_version, Some(&read))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let compare = format!("{ingress}?expectedVersion=0");
+    assert_eq!(
+        request(admin, Method::GET, &compare, Some(&read)).await?.0,
+        if quick {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+    );
     let (code, response) = request(admin, Method::GET, ingress, Some(&read)).await?;
     assert_eq!(
         code,
