@@ -151,6 +151,32 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
         exchange(admin, stage(&enabled, Some(fresh))?).await?.0,
         StatusCode::OK
     );
+    let (_, _, pending) = exchange(
+        admin,
+        request(Method::GET, "/api/system/confirm", &Value::Null)?,
+    )
+    .await?;
+    assert_eq!(pending["modules"], json!(["protoroute"]));
+    assert_eq!(pending["status"], "waitRestart");
+    let version = pending["id"].as_str().context("staged version")?;
+    let mut cancel = request(Method::POST, "/api/system/confirm/rollback", &Value::Null)?;
+    cancel
+        .headers_mut()
+        .insert(header::IF_MATCH, format!("\"{version}\"").parse()?);
+    assert_eq!(
+        exchange(admin, cancel).await?.2,
+        json!({"result":"rolledBack"})
+    );
+    assert_eq!(
+        store.load_raw("protoroute")?.as_deref(),
+        Some(original.as_slice())
+    );
+    let (_, headers, _) = exchange(admin, preview()?).await?;
+    let fresh = headers.get(RECEIPT).context("preview after cancellation")?;
+    assert_eq!(
+        exchange(admin, stage(&enabled, Some(fresh))?).await?.0,
+        StatusCode::OK
+    );
     assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
     assert!(!management_ready(&mut logs).await?);
     assert_eq!(child.id(), pid);

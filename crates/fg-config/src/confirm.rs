@@ -1839,6 +1839,8 @@ mod tests {
             (GuardedConfig::Webservice, true),
             (GuardedConfig::Portforward, false),
             (GuardedConfig::Portforward, true),
+            (GuardedConfig::Protoroute, false),
+            (GuardedConfig::Protoroute, true),
         ] {
             let name = config.name();
             let directory = tempfile::tempdir()?;
