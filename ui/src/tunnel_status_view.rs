@@ -3,6 +3,8 @@ use serde::Deserialize;
 
 use crate::api::{self, Error};
 
+mod cloudflare_activation;
+
 type Labels = [&'static str; 3];
 
 #[derive(Deserialize)]
@@ -78,7 +80,7 @@ fn result_labels(result: Option<&Result<Labels, Error>>) -> Labels {
 }
 
 #[component]
-pub fn TunnelStatusView() -> impl IntoView {
+pub fn TunnelStatusView(administrator: bool) -> impl IntoView {
     let frp = Action::new_local(|_: &()| async {
         api::get::<FrpStatus>("api/frp/status")
             .await
@@ -142,6 +144,7 @@ pub fn TunnelStatusView() -> impl IntoView {
                     }.into_any()
                 }}
             </section>
+            <cloudflare_activation::ActivationPanel administrator/>
         </section>
     }
 }
