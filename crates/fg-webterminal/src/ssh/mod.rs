@@ -35,7 +35,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::inventory::{SftpDirectoryEntry, SftpDirectoryEntryKind, SftpOperation};
+use crate::inventory::{
+    SftpDirectoryEntry, SftpDirectoryEntryKind, SftpFileMetadata, SftpOperation, SftpOutcome,
+};
 use crate::model::{AuthKind, ConnKind, Connection, HostKey, Preset, Proxy, limits};
 use crate::session::{Backend, BackendError, ExitReason, OutputSink};
 use crate::validate::host_key_label;
@@ -324,8 +326,8 @@ pub(crate) async fn configured_sftp(
     username: &str,
     password: &str,
     directory: Option<&str>,
-    operation: SftpOperation,
-) -> Result<Vec<SftpDirectoryEntry>, SftpCheckError> {
+    operation: SftpOperation<'_>,
+) -> Result<SftpOutcome, SftpCheckError> {
     let (mut handle, _shutdown) = connect_pinned(address, host_key).await?;
     let auth = handle
         .authenticate_password(username, password)
@@ -344,7 +346,10 @@ pub(crate) async fn configured_sftp(
         .map_err(|_| SftpCheckError::SubsystemFailed)?;
     // Initialize without requesting server-specific extensions.
     let stream = channel.into_stream();
-    let session = if operation == SftpOperation::ListDirectory {
+    let session = if matches!(
+        operation,
+        SftpOperation::ListDirectory | SftpOperation::StatFile(_)
+    ) {
         RawSftpSession::new_with_config(
             stream,
             SftpConfig {
@@ -363,12 +368,17 @@ pub(crate) async fn configured_sftp(
         return Err(SftpCheckError::SubsystemFailed);
     }
     if operation == SftpOperation::Initialize {
-        return Ok(Vec::new());
+        return Ok(SftpOutcome::Verified);
     }
     let path = directory.ok_or(SftpCheckError::DirectoryNotConfigured)?;
     verify_sftp_directory(&session, path).await?;
     if operation == SftpOperation::CheckDirectory {
-        return Ok(Vec::new());
+        return Ok(SftpOutcome::Verified);
+    }
+    if let SftpOperation::StatFile(name) = operation {
+        return stat_sftp_file(&session, path, name)
+            .await
+            .map(SftpOutcome::File);
     }
 
     let handle = session
@@ -389,7 +399,67 @@ pub(crate) async fn configured_sftp(
         .map_err(|_| SftpCheckError::DirectoryListingFailed);
     let entries = entries?;
     closed?;
-    Ok(entries)
+    Ok(SftpOutcome::Directory(entries))
+}
+
+fn valid_sftp_basename(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && name.len() <= MAX_DIRECTORY_NAME_BYTES
+        && !name
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+}
+
+pub(crate) fn valid_sftp_file_name(name: &str) -> bool {
+    valid_sftp_basename(name) && !name.contains(':') && !name.ends_with('.') && name.trim() == name
+}
+
+async fn sftp_regular_file_attributes(
+    session: &RawSftpSession,
+    path: &str,
+) -> Result<(u64, Option<u32>), SftpCheckError> {
+    let attributes = session
+        .lstat(path)
+        .await
+        .map_err(|error| match error {
+            SftpError::Status(status) if status.status_code == SftpStatus::NoSuchFile => {
+                SftpCheckError::FileNotFound
+            }
+            _ => SftpCheckError::FileUnverified,
+        })?
+        .attrs;
+    if !attributes.is_regular() {
+        return Err(SftpCheckError::FileUnverified);
+    }
+    Ok((
+        attributes.size.ok_or(SftpCheckError::FileUnverified)?,
+        attributes.mtime,
+    ))
+}
+
+async fn stat_sftp_file(
+    session: &RawSftpSession,
+    directory: &str,
+    name: &str,
+) -> Result<SftpFileMetadata, SftpCheckError> {
+    let path = format!("{directory}/{name}");
+    let observed = sftp_regular_file_attributes(session, &path).await?;
+    let canonical = session
+        .realpath(&path)
+        .await
+        .map_err(|_| SftpCheckError::FileUnverified)?;
+    if !matches!(canonical.files.as_slice(), [entry] if entry.filename.as_bytes() == path.as_bytes())
+        || sftp_regular_file_attributes(session, &path).await? != observed
+    {
+        return Err(SftpCheckError::FileUnverified);
+    }
+    // SFTP v3 path checks are separate observations. No file is opened.
+    verify_sftp_directory(session, directory).await?;
+    Ok(SftpFileMetadata {
+        name: name.to_owned(),
+        kind: SftpDirectoryEntryKind::File,
+        size: observed.0,
+    })
 }
 
 async fn verify_sftp_directory(session: &RawSftpSession, path: &str) -> Result<(), SftpCheckError> {
@@ -433,12 +503,7 @@ async fn read_sftp_directory(
             if matches!(name, "." | "..") {
                 continue;
             }
-            if name.is_empty()
-                || name.len() > MAX_DIRECTORY_NAME_BYTES
-                || name
-                    .chars()
-                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
-            {
+            if !valid_sftp_basename(name) {
                 return Err(SftpCheckError::DirectoryListingFailed);
             }
             if entries.len() == MAX_DIRECTORY_ENTRIES {

@@ -8,7 +8,7 @@ use axum::{
     http::{Method, StatusCode},
     response::IntoResponse as _,
 };
-use fg_admin::{ApiError, ApiRouter, SettingsState};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
 use fg_webterminal::{HostKeyCheckError, SftpCheckError, WebTerminalInventory};
 use serde_json::json;
@@ -39,6 +39,7 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
     let sftp = connections.clone();
     let sftp_directory = connections.clone();
     let sftp_listing = connections.clone();
+    let sftp_file = connections.clone();
     router
         .route(
             Method::GET,
@@ -119,6 +120,35 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
                 Ok::<_, ApiError>(Json(json!({ "entries": entries })))
             },
         )
+        .modeled_upload_route(
+            Method::POST,
+            "/api/webterminal/security/sftp-file-stat/{key}",
+            "Read regular file metadata from the configured pinned SFTP directory",
+            1024,
+            RouteModels::default().request::<SftpFileName>(),
+            move |Path(key): Path<String>,
+                  RawQuery(query): RawQuery,
+                  ApiJson(SftpFileName { name }): ApiJson<SftpFileName>| async move {
+                if query.is_some() {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "SFTP file metadata does not accept query parameters",
+                    ));
+                }
+                let metadata = sftp_file
+                    .stat_sftp_file(&key, &name)
+                    .await
+                    .map_err(sftp_check_error)?;
+                Ok::<_, ApiError>(Json(metadata))
+            },
+        )
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SftpFileName {
+    /// One filename of at most 255 UTF-8 bytes, with no directory components.
+    name: String,
 }
 
 fn host_key_error(error: HostKeyCheckError) -> ApiError {
@@ -186,6 +216,12 @@ fn sftp_check_error(error: SftpCheckError) -> ApiError {
         SftpCheckError::DirectoryListingLimit => (
             StatusCode::BAD_GATEWAY,
             "SFTP directory listing exceeds the supported limits",
+        ),
+        SftpCheckError::InvalidFileName => (StatusCode::BAD_REQUEST, "invalid SFTP file name"),
+        SftpCheckError::FileNotFound => (StatusCode::NOT_FOUND, "SFTP file not found"),
+        SftpCheckError::FileUnverified => (
+            StatusCode::BAD_GATEWAY,
+            "SFTP server did not confirm regular file metadata",
         ),
     };
     ApiError::new(status, message)

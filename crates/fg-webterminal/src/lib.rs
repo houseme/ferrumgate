@@ -38,7 +38,7 @@ use crate::validate::normalize;
 
 pub use inventory::{
     HostKeyCheckError, SftpCheckError, SftpDirectoryEntry, SftpDirectoryEntryKind,
-    WebTerminalInventory,
+    SftpFileMetadata, WebTerminalInventory,
 };
 
 /// Config name in `fg-config` (`webterminal.json`).

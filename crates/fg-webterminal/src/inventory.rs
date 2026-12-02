@@ -86,6 +86,9 @@ pub enum SftpCheckError {
     DirectoryUnverified,
     DirectoryListingFailed,
     DirectoryListingLimit,
+    InvalidFileName,
+    FileNotFound,
+    FileUnverified,
 }
 
 impl From<HostKeyCheckError> for SftpCheckError {
@@ -95,10 +98,25 @@ impl From<HostKeyCheckError> for SftpCheckError {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SftpOperation {
+pub(crate) enum SftpOperation<'a> {
     Initialize,
     CheckDirectory,
     ListDirectory,
+    StatFile(&'a str),
+}
+
+pub(crate) enum SftpOutcome {
+    Verified,
+    Directory(Vec<SftpDirectoryEntry>),
+    File(SftpFileMetadata),
+}
+
+/// Redacted metadata for a regular file in the configured SFTP directory.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SftpFileMetadata {
+    pub name: String,
+    pub kind: SftpDirectoryEntryKind,
+    pub size: u64,
 }
 
 /// The basename and kind of one immediate member of the configured directory.
@@ -237,14 +255,32 @@ impl WebTerminalInventory {
         &self,
         key: &str,
     ) -> Result<Vec<SftpDirectoryEntry>, SftpCheckError> {
-        self.run_sftp(key, SftpOperation::ListDirectory).await
+        match self.run_sftp(key, SftpOperation::ListDirectory).await? {
+            SftpOutcome::Directory(entries) => Ok(entries),
+            _ => Err(SftpCheckError::DirectoryListingFailed),
+        }
+    }
+
+    /// Observes one regular file without opening it or reading its contents.
+    pub async fn stat_sftp_file(
+        &self,
+        key: &str,
+        name: &str,
+    ) -> Result<SftpFileMetadata, SftpCheckError> {
+        if !crate::ssh::valid_sftp_file_name(name) {
+            return Err(SftpCheckError::InvalidFileName);
+        }
+        match self.run_sftp(key, SftpOperation::StatFile(name)).await? {
+            SftpOutcome::File(metadata) => Ok(metadata),
+            _ => Err(SftpCheckError::FileUnverified),
+        }
     }
 
     async fn run_sftp(
         &self,
         key: &str,
-        operation: SftpOperation,
-    ) -> Result<Vec<SftpDirectoryEntry>, SftpCheckError> {
+        operation: SftpOperation<'_>,
+    ) -> Result<SftpOutcome, SftpCheckError> {
         let target = self.host_key_target(key)?;
         let mut policy = self.outbound.clone().ok_or(HostKeyCheckError::Restricted)?;
         let permit = Arc::clone(&self.host_key_checks)
@@ -253,17 +289,13 @@ impl WebTerminalInventory {
         let store = Arc::clone(&self.store);
         let digest = self.startup_digest;
         let key = key.to_owned();
+        let requires_directory = operation != SftpOperation::Initialize;
         let check = async move {
             // Keep the permit in the worker until any blocking config read
             // finishes, even if the request times out or is cancelled.
             let (_permit, (username, password, directory)) =
                 tokio::task::spawn_blocking(move || {
-                    let config = sftp_config(
-                        &store,
-                        &digest,
-                        &key,
-                        operation != SftpOperation::Initialize,
-                    )?;
+                    let config = sftp_config(&store, &digest, &key, requires_directory)?;
                     Ok::<_, SftpCheckError>((permit, config))
                 })
                 .await

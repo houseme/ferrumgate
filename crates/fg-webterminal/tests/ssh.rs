@@ -816,10 +816,16 @@ async fn sftp_directory_listing_closes_pending_kex_when_outbound_policy_changes(
     assert_pending_kex_cancelled(Probe::DirectoryList).await;
 }
 
+#[tokio::test]
+async fn sftp_file_stat_closes_pending_kex_when_outbound_policy_changes() {
+    assert_pending_kex_cancelled(Probe::FileStat).await;
+}
+
 enum Probe {
     HostKey,
     DirectoryCheck,
     DirectoryList,
+    FileStat,
 }
 
 async fn assert_pending_kex_cancelled(probe: Probe) {
@@ -845,6 +851,10 @@ async fn assert_pending_kex_cancelled(probe: Probe) {
             Probe::DirectoryCheck => inventory.check_sftp_directory("aabbccddeeff").await,
             Probe::DirectoryList => inventory
                 .list_sftp_directory("aabbccddeeff")
+                .await
+                .map(drop),
+            Probe::FileStat => inventory
+                .stat_sftp_file("aabbccddeeff", "fixture.txt")
                 .await
                 .map(drop),
         }
@@ -965,6 +975,109 @@ async fn listing_only_returns_bounded_immediate_entries_and_closes_the_handle() 
         Some("close")
     );
     assert!(server.exec_log.lock().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sftp_file_stat_returns_only_regular_file_metadata_in_the_configured_directory() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let server = start_ssh_server(vec![ed25519_key_from_seed(4)], "alice", "secret", None).await;
+    let reports = server.sftp_root.join("reports");
+    fs::create_dir_all(reports.join("daily")).unwrap();
+    fs::write(reports.join("fixture.txt"), "fixture data").unwrap();
+    fs::write(reports.join("empty"), "").unwrap();
+    symlink(reports.join("fixture.txt"), reports.join("link")).unwrap();
+    symlink(&reports, server.sftp_root.join("alias")).unwrap();
+
+    let mut pinned = make_ssh_conn(server.port, "secret");
+    pinned.host_key = Some(HostKey {
+        key_type: Some(HostKeyType::Ed25519),
+        fingerprint: server.host_key_fp.clone(),
+    });
+    pinned.sftp_directory = Some("/reports".into());
+    let mut alias = pinned.clone();
+    alias.key = "aabbccddeefe".into();
+    alias.sftp_directory = Some("/alias".into());
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    let (inventory, _policy) = host_key_probe_inventory(&store, vec![pinned, alias]);
+
+    for name in [
+        "",
+        ".",
+        "..",
+        "/fixture.txt",
+        "daily/entry",
+        "daily\\entry",
+        "file:stream",
+        "file.",
+        " file",
+        "file\nname",
+        &"é".repeat(128),
+    ] {
+        assert_eq!(
+            inventory.stat_sftp_file("aabbccddeeff", name).await,
+            Err(SftpCheckError::InvalidFileName)
+        );
+    }
+    assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
+    assert!(server.sftp_log.lock().unwrap().is_empty());
+
+    let metadata = inventory
+        .stat_sftp_file("aabbccddeeff", "fixture.txt")
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(metadata).unwrap(),
+        json!({"name":"fixture.txt","kind":"file","size":12})
+    );
+    assert_eq!(
+        std::mem::take(&mut *server.sftp_log.lock().unwrap()),
+        [
+            ("realpath", SftpString::from("/reports")),
+            ("lstat", SftpString::from("/reports")),
+            ("lstat", SftpString::from("/reports/fixture.txt")),
+            ("realpath", SftpString::from("/reports/fixture.txt")),
+            ("lstat", SftpString::from("/reports/fixture.txt")),
+            ("realpath", SftpString::from("/reports")),
+            ("lstat", SftpString::from("/reports")),
+        ]
+    );
+    assert_eq!(
+        inventory
+            .stat_sftp_file("aabbccddeeff", "empty")
+            .await
+            .unwrap()
+            .size,
+        0
+    );
+    for (key, name, expected) in [
+        ("aabbccddeeff", "link", SftpCheckError::FileUnverified),
+        ("aabbccddeeff", "daily", SftpCheckError::FileUnverified),
+        ("aabbccddeeff", "missing", SftpCheckError::FileNotFound),
+        (
+            "aabbccddeefe",
+            "fixture.txt",
+            SftpCheckError::DirectoryUnverified,
+        ),
+    ] {
+        assert_eq!(inventory.stat_sftp_file(key, name).await, Err(expected));
+    }
+    let log = server.sftp_log.lock().unwrap();
+    assert!(
+        log.iter()
+            .all(|(action, _)| matches!(*action, "realpath" | "lstat"))
+    );
+    assert!(
+        !log.iter()
+            .any(|(action, path)| *action == "realpath" && path.as_bytes() == b"/reports/link")
+    );
+    assert!(server.exec_log.lock().unwrap().is_empty());
+    assert_eq!(
+        fs::read(reports.join("fixture.txt")).unwrap(),
+        b"fixture data"
+    );
 }
 
 // =========================================================================

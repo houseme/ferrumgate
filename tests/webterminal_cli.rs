@@ -26,6 +26,7 @@ const HOST_KEY_CHECK: &str = "/api/webterminal/security/host-key-check/012345abc
 const SFTP_CHECK: &str = "/api/webterminal/security/sftp-check/012345abcdef";
 const SFTP_DIRECTORY_CHECK: &str = "/api/webterminal/security/sftp-directory-check/012345abcdef";
 const SFTP_DIRECTORY_LIST: &str = "/api/webterminal/security/sftp-directory-list/012345abcdef";
+const SFTP_FILE_STAT: &str = "/api/webterminal/security/sftp-file-stat/012345abcdef";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -103,6 +104,9 @@ async fn request_with_body(
         if let Some((name, value)) = auth {
             builder = builder.header(name, value);
         }
+        if !body.is_empty() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
         let response = sender.send_request(builder.body(Full::new(body))?).await?;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();
@@ -175,6 +179,7 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
         SFTP_CHECK,
         SFTP_DIRECTORY_CHECK,
         SFTP_DIRECTORY_LIST,
+        SFTP_FILE_STAT,
     ] {
         assert_eq!(
             request(addr, Method::POST, path, None).await?.0,
@@ -241,6 +246,43 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
             status
         );
     }
+    let valid_file = Bytes::from_static(br#"{"name":"report.txt"}"#);
+    let file_query = format!("{SFTP_FILE_STAT}?name=ignored");
+    for (path, body, status) in [
+        (
+            file_query.as_str(),
+            valid_file.clone(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            SFTP_FILE_STAT,
+            Bytes::from_static(br#"{"name":"../report.txt"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            SFTP_FILE_STAT,
+            Bytes::from_static(br#"{"name":"report.txt","host":"ignored"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            SFTP_FILE_STAT,
+            Bytes::from(format!(r#"{{"name":"{}"}}"#, "a".repeat(1024))),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        assert_eq!(
+            request_with_body(
+                addr,
+                Method::POST,
+                path,
+                Some((header::COOKIE, admin_cookie.clone())),
+                body,
+            )
+            .await?
+            .0,
+            status
+        );
+    }
     assert!(
         timeout(Duration::from_millis(50), target.accept())
             .await
@@ -251,6 +293,7 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
         SFTP_CHECK,
         SFTP_DIRECTORY_CHECK,
         SFTP_DIRECTORY_LIST,
+        SFTP_FILE_STAT,
     ] {
         let incoming = async {
             let (connection, _) = timeout(DEADLINE, target.accept()).await??;
@@ -259,17 +302,23 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
         };
         let ((), (status, error)) = tokio::try_join!(
             incoming,
-            request_with_auth(
+            request_with_body(
                 addr,
                 Method::POST,
                 path,
-                Some((header::COOKIE, admin_cookie.clone()))
+                Some((header::COOKIE, admin_cookie.clone())),
+                if path == SFTP_FILE_STAT {
+                    valid_file.clone()
+                } else {
+                    Bytes::new()
+                },
             )
         )?;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(!error.to_string().contains(&fingerprint));
         assert!(!error.to_string().contains("fixture-sftp-password"));
         assert!(!error.to_string().contains("fixture-directory"));
+        assert!(!error.to_string().contains("report.txt"));
     }
     assert_eq!(store.load_raw("webterminal")?, original);
     child.kill().await?;
@@ -281,13 +330,19 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
         SFTP_CHECK,
         SFTP_DIRECTORY_CHECK,
         SFTP_DIRECTORY_LIST,
+        SFTP_FILE_STAT,
     ] {
         assert_eq!(
-            request_with_auth(
+            request_with_body(
                 addr,
                 Method::POST,
                 path,
                 Some((header::COOKIE, admin_cookie.clone())),
+                if path == SFTP_FILE_STAT {
+                    valid_file.clone()
+                } else {
+                    Bytes::new()
+                },
             )
             .await?
             .0,
