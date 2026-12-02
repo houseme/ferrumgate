@@ -48,13 +48,17 @@ pub(crate) struct WebGeneration {
 }
 
 impl Generation {
-    fn new(config: Config, web_bans: Option<Arc<BanTable>>) -> Self {
+    fn new(config: Config, guard: &GuardOptions) -> Self {
         let web = config
             .web
             .into_iter()
             .map(|listener| {
                 let mut proxy = Proxy::new(listener.routes, &config.settings, listener.tls.client)
-                    .with_ban_table(web_bans.clone());
+                    .with_ban_table(guard.web_bans.clone());
+                #[cfg(feature = "waf")]
+                {
+                    proxy.waf = guard.waf.clone();
+                }
                 if let Some(authenticator) = listener.authenticator {
                     proxy = proxy.with_authenticator(authenticator);
                 }
@@ -109,6 +113,8 @@ pub struct GuardOptions {
     pub portforward_bans: Option<Arc<BanTable>>,
     pub web_bans: Option<Arc<BanTable>>,
     pub observe_web_auth_failures: bool,
+    #[cfg(feature = "waf")]
+    pub waf: Option<Arc<crate::WafRuntime>>,
 }
 
 pub struct ManagementReady {
@@ -404,16 +410,14 @@ async fn serve_gateway(
     #[cfg(unix)]
     let disabled_modules = config.disabled_modules.clone();
 
-    let web_bans = guard
+    let mut guard = guard;
+    guard.web_bans = guard
         .web_bans
         .filter(|_| directory_config && http_addr.is_some());
-    let web_bans_active = web_bans.is_some();
-    let state = Arc::new(ArcSwap::from_pointee(Generation::new(
-        config,
-        web_bans.clone(),
-    )));
+    let web_bans_active = guard.web_bans.is_some();
+    let state = Arc::new(ArcSwap::from_pointee(Generation::new(config, &guard)));
     let (publications, generations) = watch::channel(state.load_full());
-    let portforward_bans = guard.portforward_bans.filter(|_| directory_config);
+    let portforward_bans = guard.portforward_bans.take().filter(|_| directory_config);
     let portforward_bans_active = portforward_bans.is_some()
         && enabled.contains(L4::ID)
         && (!tcp_rules.is_empty() || !udp_rules.is_empty());
@@ -577,7 +581,7 @@ async fn serve_gateway(
                         && next.acme == acme_config,
                     "server, forwarding, ACME, and module settings require restart"
                 );
-                let next = Arc::new(Generation::new(next, web_bans.clone()));
+                let next = Arc::new(Generation::new(next, &guard));
                 state.store(next.clone());
                 publications.send_replace(next);
                 Ok::<_, anyhow::Error>(())
@@ -676,7 +680,10 @@ mod tests {
         )?;
         let config = crate::dir_config::check(directory.path()).await?;
         let settings = config.settings.clone();
-        let state = Arc::new(ArcSwap::from_pointee(Generation::new(config, None)));
+        let state = Arc::new(ArcSwap::from_pointee(Generation::new(
+            config,
+            &GuardOptions::default(),
+        )));
         let (_publish, generations) = watch::channel(state.load_full());
         let (drain, shutdown) = watch::channel(false);
         let budget = Arc::new(Semaphore::new(1));

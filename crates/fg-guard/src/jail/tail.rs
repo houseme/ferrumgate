@@ -27,7 +27,7 @@ use std::{
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
 /// FerrumGate protection: bytes read per poll; leftovers are picked up
 /// on the next tick.
-pub const MAX_READ_BYTES: u64 = 8 << 20;
+pub const MAX_READ_BYTES: u64 = 256 * 1024;
 
 /// One followed file.
 pub struct Tail {
@@ -63,15 +63,15 @@ impl Tail {
         let mut drained: Vec<String> = Vec::new();
         let metadata = fs::metadata(&self.path);
         match (&self.file, metadata) {
-            (None, Ok(metadata)) => {
-                let mut file = fs::File::open(&self.path)?;
+            (None, Ok(_)) => {
+                let mut file = open_regular(&self.path)?;
                 if self.attached {
                     // The path reappeared after a rename/delete: read the
                     // new file from its start.
                     self.position = 0;
                 } else {
                     // First attach: start at the end, no history replay.
-                    self.position = metadata.len();
+                    self.position = file.metadata()?.len();
                     self.attached = true;
                 }
                 file.seek(io::SeekFrom::Start(self.position))?;
@@ -80,9 +80,14 @@ impl Tail {
             (Some(_), Ok(metadata)) => {
                 let rotated = rotated_away(self.file.as_ref().expect("checked"), &metadata);
                 if rotated {
-                    drained = self.drain_old()?;
-                    let mut file = fs::File::open(&self.path)?;
+                    let before = self.position;
+                    drained = self.read_appended()?;
+                    if self.position - before == MAX_READ_BYTES {
+                        return Ok(drained);
+                    }
+                    let mut file = open_regular(&self.path)?;
                     self.position = 0;
+                    self.partial.clear();
                     file.seek(io::SeekFrom::Start(0))?;
                     self.file = Some(file);
                 } else if metadata.len() < self.position {
@@ -92,6 +97,7 @@ impl Tail {
                     let mut file = self.file.take().expect("checked");
                     file.seek(io::SeekFrom::Start(0))?;
                     self.position = 0;
+                    self.partial.clear();
                     self.file = Some(file);
                 }
             }
@@ -99,9 +105,14 @@ impl Tail {
                 // The path is gone (mid-rotation): finish the old file so
                 // lines written up to the rename are not lost, then wait
                 // for the new one.
-                drained = self.drain_old()?;
+                let before = self.position;
+                drained = self.read_appended()?;
+                if self.position - before == MAX_READ_BYTES {
+                    return Ok(drained);
+                }
                 self.file = None;
                 self.position = 0;
+                self.partial.clear();
                 return Ok(drained);
             }
             (None, Err(_)) => {}
@@ -110,18 +121,6 @@ impl Tail {
         // The drained tail of the old file precedes the new file's lines.
         lines.splice(0..0, drained);
         Ok(lines)
-    }
-
-    /// Reads to the end of the old handle (rotation drain); the read is
-    /// bounded like every poll, and anything beyond the budget is left
-    /// unread with the handle closed (documented cap behavior).
-    fn drain_old(&mut self) -> io::Result<Vec<String>> {
-        let file = self.file.as_mut().expect("drain needs a file");
-        file.seek(io::SeekFrom::Start(self.position))?;
-        let mut bytes = Vec::new();
-        file.take(MAX_READ_BYTES).read_to_end(&mut bytes)?;
-        self.position += bytes.len() as u64;
-        Ok(split_lines_from(&mut self.partial, &bytes))
     }
 
     /// Reads the appended bytes of the open file and returns complete
@@ -137,6 +136,30 @@ impl Tail {
         self.position += bytes.len() as u64;
         Ok(split_lines_from(&mut self.partial, &bytes))
     }
+}
+
+fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "jail source must be a regular file",
+        ));
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "jail source must be a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Rotation detection: the path's inode no longer matches the open file.

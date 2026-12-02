@@ -1,5 +1,4 @@
-//! The bounded directory-mode guard runtime. Enabled event rules consume
-//! administrator, Web password, and supported file-service login failures.
+//! Bounded directory-mode guard event and file jail runtime.
 
 use std::{
     future,
@@ -9,11 +8,11 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use fg_config::ConfigStore;
 use fg_core::events::{Event, EventBus, Kind};
-use tokio::sync::watch;
+use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
     bans::GuardService,
-    jail::{JailEngine, JailSource, event_source::event_ip},
+    jail::{JailEngine, JailSource, event_source::event_ip, file_source},
     model::{FILE_NAME, FileConfig},
     validate,
 };
@@ -30,6 +29,14 @@ pub struct ManagedGuard {
 impl ManagedGuard {
     /// Loads the explicit production configuration and the optional ban file.
     pub fn configured(store: &ConfigStore, events: EventBus) -> Result<Option<Self>> {
+        Self::configured_with_protected(store, events, &[])
+    }
+
+    pub fn configured_with_protected(
+        store: &ConfigStore,
+        events: EventBus,
+        protected_ranges: &[String],
+    ) -> Result<Option<Self>> {
         let Some(raw) = store.load_raw(FILE_NAME)? else {
             return Ok(None);
         };
@@ -51,22 +58,37 @@ impl ManagedGuard {
             "managed guard accepts at most {MAX_JAILS} jail rules"
         );
         ensure!(
-            raw.jails.iter().all(|rule| !rule.enable
-                || (rule.source == JailSource::Event
-                    && matches!(
+            raw.jails
+                .iter()
+                .filter(|rule| rule.enable)
+                .all(|rule| match rule.source {
+                    JailSource::File => crate::jail::split_lines(&rule.target).len() <= 4,
+                    JailSource::Event => matches!(
                         rule.target.trim(),
-                        "auth.failed" | "web.auth.failed" | "fileauth.failed"
-                    ))),
-            "managed guard supports only auth.failed, web.auth.failed and fileauth.failed event jails"
+                        "auth.failed"
+                            | "web.auth.failed"
+                            | "fileauth.failed"
+                            | "waf.blocked"
+                            | "knock.failed"
+                    ),
+                    _ => false,
+                }),
+            "unsupported managed guard jail source, target or event"
         );
         let config = validate::normalize(raw);
         if let Some(problem) = validate::validate(&config).first() {
             anyhow::bail!("invalid guard configuration field {}", problem.field);
         }
-        let service = if config.settings.persist_bans {
-            GuardService::open(store, &config.settings, events.clone())?
+        let mut policy = config.settings.clone();
+        policy.ignore_list.extend(
+            protected_ranges
+                .iter()
+                .filter_map(|range| validate::parse_net(range).map(|net| net.to_string())),
+        );
+        let service = if policy.persist_bans {
+            GuardService::open(store, &policy, events.clone())?
         } else {
-            GuardService::open_memory(&config.settings, events.clone())
+            GuardService::open_memory(&policy, events.clone())
         };
         let engine = Arc::new(JailEngine::new(service, fg_net::banlist::system_clock()));
         engine.reload(&config).context("compile guard jails")?;
@@ -93,13 +115,19 @@ impl ManagedGuard {
 }
 
 fn observe(engine: &JailEngine, event: &Event) {
-    if matches!(
+    let trusted = matches!(
         (event.kind, event.module),
         (Kind::AuthFailed, "auth")
             | (Kind::WebAuthFailed, "webservice")
             | (Kind::FileAuthFailed, "ftp" | "webdav")
-    ) && let Some(peer) = event_ip(event)
-    {
+            | (Kind::WafBlocked, "waf")
+    ) || event.kind == Kind::KnockFailed
+        && event.module == "knock"
+        && event
+            .fields
+            .iter()
+            .any(|(key, value)| *key == "via" && value == "tcp");
+    if trusted && let Some(peer) = event_ip(event) {
         engine.on_event(event.kind.info().name, peer, event.time);
     }
 }
@@ -111,8 +139,31 @@ impl fg_core::module::Module for ManagedGuard {
         if *drain.borrow() {
             return Ok(());
         }
+        let mut files = JoinSet::new();
+        for jail in self
+            .config
+            .jails
+            .iter()
+            .filter(|jail| jail.enable && jail.source == JailSource::File)
+        {
+            let paths: std::collections::BTreeSet<_> =
+                crate::jail::split_lines(&jail.target).into_iter().collect();
+            for path in paths {
+                files.spawn(file_source::run(
+                    self.engine(),
+                    jail.key.clone(),
+                    path,
+                    file_source::POLL_INTERVAL,
+                ));
+            }
+        }
         let stopped = Arc::new(Mutex::new(false));
-        let subscription = if self.config.jails.iter().any(|jail| jail.enable) {
+        let subscription = if self
+            .config
+            .jails
+            .iter()
+            .any(|jail| jail.enable && jail.source == JailSource::Event)
+        {
             let engine = self.engine();
             let stopped = stopped.clone();
             Some(self.events.subscribe(move |event| {
@@ -127,6 +178,7 @@ impl fg_core::module::Module for ManagedGuard {
         };
         let _ = drain.wait_for(|stop| *stop).await;
         drop(subscription);
+        files.shutdown().await;
         if self.config.settings.persist_bans {
             tokio::task::spawn_blocking(move || {
                 // Finish a running handler before taking the final snapshot.
@@ -147,6 +199,49 @@ mod tests {
     use fg_core::module::Module;
 
     use super::*;
+
+    #[tokio::test]
+    async fn managed_file_jail_skips_history_and_protects_trusted_sources() -> Result<()> {
+        use std::io::Write as _;
+
+        let path = tempfile::tempdir()?;
+        let store = ConfigStore::open(path.path())?;
+        let log = path.path().join("fixture.log");
+        std::fs::write(&log, "login denied from 203.0.113.1\n")?;
+        store.save(
+            FILE_NAME,
+            &serde_json::json!({
+                "settings":{"enable":true},
+                "jails":[{"key":"fixture-log","name":"Fixture log","enable":true,"source":"file",
+                    "target":log,"filter":"login denied from <HOST>","maxRetry":1}]
+            }),
+        )?;
+        let guard = ManagedGuard::configured_with_protected(
+            &store,
+            EventBus::default(),
+            &["203.0.113.2".into()],
+        )?
+        .context("enable file jail")?;
+        let service = guard.engine().service().clone();
+        let (stop, drain) = watch::channel(false);
+        let running = tokio::spawn(guard.run(drain));
+        let mut file = std::fs::OpenOptions::new().append(true).open(log)?;
+        let source = "203.0.113.3".parse()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !service.is_banned(source) {
+                writeln!(file, "login denied from 203.0.113.2")?;
+                writeln!(file, "login denied from 203.0.113.3")?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        stop.send(true)?;
+        running.await??;
+        assert!(!service.is_banned("203.0.113.1".parse()?));
+        assert!(!service.is_banned("203.0.113.2".parse()?));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn configured_guard_requires_opt_in_and_supports_only_auth_events() -> Result<()> {

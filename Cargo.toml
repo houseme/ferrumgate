@@ -208,6 +208,7 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+hex.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
 time = { workspace = true, features = ["formatting", "parsing"] }
@@ -257,7 +258,7 @@ mod-netbird = ["dep:fg-netbird", "fg-core/mod-netbird"]
 mod-easytier = ["dep:fg-easytier", "fg-core/mod-easytier"]
 mod-frp = ["dep:fg-frp", "fg-core/mod-frp"]
 mod-cloudflared = ["dep:fg-cloudflared", "fg-core/mod-cloudflared"]
-mod-waf = ["dep:fg-waf", "fg-core/mod-waf"]
+mod-waf = ["dep:fg-waf", "fg-core/mod-waf", "fg-gateway/waf"]
 mod-guard = ["dep:fg-guard", "fg-core/mod-guard"]
 mod-knock = ["dep:fg-knock", "fg-core/mod-knock"]
 mod-wol = ["dep:fg-wol", "fg-core/mod-wol"]

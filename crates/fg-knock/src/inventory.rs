@@ -46,6 +46,10 @@ pub struct RuleView {
 impl KnockInventory {
     /// Loads an explicit configuration and keeps a bounded projection.
     pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
+        Ok(Self::load(store)?.map(|(inventory, _)| inventory))
+    }
+
+    pub fn load(store: &ConfigStore) -> Result<Option<(Self, FileConfig)>> {
         let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
             return Ok(None);
         };
@@ -64,44 +68,50 @@ impl KnockInventory {
             config.rules.len() <= MAX_INVENTORY_RULES,
             "knock.json exceeds the 500-rule inventory limit"
         );
-        let FileConfig { settings, rules } = normalize(config);
+        let config = normalize(config);
         let Settings {
             port,
             auto_firewall,
             allow_lan,
             allow_list,
             max_age,
-        } = settings;
-        Ok(Some(Self {
-            settings: SettingsView {
-                port,
-                auto_firewall,
-                allow_lan,
-                allow_list_count: allow_list.len(),
-                max_age,
+            ..
+        } = &config.settings;
+        Ok(Some((
+            Self {
+                settings: SettingsView {
+                    port: *port,
+                    auto_firewall: *auto_firewall,
+                    allow_lan: *allow_lan,
+                    allow_list_count: allow_list.len(),
+                    max_age: *max_age,
+                },
+                rules: config
+                    .rules
+                    .iter()
+                    .map(|rule| RuleView {
+                        key: rule.key.chars().take(limits::NAME_MAX_CHARS).collect(),
+                        name: rule.name.chars().take(limits::NAME_MAX_CHARS).collect(),
+                        group: rule.group.chars().take(limits::GROUP_MAX_CHARS).collect(),
+                        enable: rule.enable,
+                        ports: rule
+                            .ports
+                            .iter()
+                            .take(limits::RULE_PORTS_MAX)
+                            .copied()
+                            .collect(),
+                        firewall: rule.firewall,
+                        timeout: rule.timeout,
+                        max_timeout: rule.max_timeout,
+                        require_addr: rule.require_addr,
+                        shared_key_off: rule.shared_key_off,
+                        single_addr: rule.single_addr,
+                        identity_count: rule.identities.len(),
+                    })
+                    .collect(),
             },
-            rules: rules
-                .into_iter()
-                .map(|rule| RuleView {
-                    key: rule.key.chars().take(limits::NAME_MAX_CHARS).collect(),
-                    name: rule.name.chars().take(limits::NAME_MAX_CHARS).collect(),
-                    group: rule.group.chars().take(limits::GROUP_MAX_CHARS).collect(),
-                    enable: rule.enable,
-                    ports: rule
-                        .ports
-                        .into_iter()
-                        .take(limits::RULE_PORTS_MAX)
-                        .collect(),
-                    firewall: rule.firewall,
-                    timeout: rule.timeout,
-                    max_timeout: rule.max_timeout,
-                    require_addr: rule.require_addr,
-                    shared_key_off: rule.shared_key_off,
-                    single_addr: rule.single_addr,
-                    identity_count: rule.identities.len(),
-                })
-                .collect(),
-        }))
+            config,
+        )))
     }
 }
 

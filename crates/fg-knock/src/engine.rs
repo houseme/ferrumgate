@@ -423,6 +423,24 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub fn from_config(config: &FileConfig, hooks: Hooks, clock: Option<Clock>) -> Arc<Self> {
+        let clock = clock.unwrap_or_else(system_clock);
+        let started = if config.settings.runtime_enable {
+            clock() + Duration::from_secs(1)
+        } else {
+            clock()
+        };
+        let engine = Self::new(
+            Arc::new(Grants::new()),
+            ReplayCache::new(started),
+            RateLimiter::new(),
+            hooks,
+            clock,
+        );
+        engine.apply_config(None, config);
+        engine
+    }
+
     /// Assembles an engine over the shared grant registry.
     pub fn new(
         grants: Arc<Grants>,
@@ -431,7 +449,7 @@ impl Engine {
         hooks: Hooks,
         clock: Clock,
     ) -> Arc<Self> {
-        let started = (clock)();
+        let started = replay.started();
         Arc::new(Self {
             compiled: ArcSwap::from_pointee(Compiled::default()),
             grants,
@@ -561,6 +579,9 @@ impl Engine {
 
     /// Processes one packet from `peer` that arrived over `via`.
     pub async fn handle(self: &Arc<Self>, packet: &[u8], peer: SocketAddr, via: Via) -> Outcome {
+        if self.root_token.is_cancelled() {
+            return Outcome::Ignored;
+        }
         let now = (self.clock)();
         let snapshot = self.compiled.load();
 
@@ -610,7 +631,11 @@ impl Engine {
         // 5–6. Field checks: time window, replay, rule match.
         let replay_key =
             ReplayKey::new(entry.cred.clone(), message.rand.clone(), message.timestamp);
-        let replay_hit = self.replay.contains(&replay_key);
+        if snapshot.settings.runtime_enable && message.timestamp > unix_secs(now) {
+            bump!(self.counters, rejected);
+            self.reject(peer.ip(), via, Reject::Expired, Some(&rule.name), now);
+            return Outcome::Rejected(Reject::Expired);
+        }
         let plan = match check_message(
             &message,
             CheckContext {
@@ -619,7 +644,7 @@ impl Engine {
                 peer: peer.ip(),
                 now,
                 started: self.started,
-                replay_hit,
+                replay_hit: false,
                 credential: (&entry.cred, entry.identity.as_deref()),
             },
         ) {
@@ -631,6 +656,14 @@ impl Engine {
             }
         };
 
+        if !self.replay.record_since(
+            replay_key,
+            unix_secs(now).saturating_sub(i64::from(limits::MAX_AGE_MAX)),
+        ) {
+            bump!(self.counters, rejected);
+            self.reject(peer.ip(), via, Reject::Replay, Some(&rule.name), now);
+            return Outcome::Rejected(Reject::Replay);
+        }
         // 7. Register the grant (single-address rules revoke first).
         let until = now + Duration::from_secs(u64::from(plan.duration_secs));
         let grant = Grant {
@@ -638,6 +671,7 @@ impl Engine {
             rule: rule.key.clone(),
             until,
             source: GrantSource::Knock,
+            ports: message.access,
             identity: plan.identity.clone(),
             user: plan.user.clone(),
             cred: plan.cred.clone(),
@@ -647,7 +681,6 @@ impl Engine {
             self.reject(peer.ip(), via, Reject::NoRule, Some(&rule.name), now);
             return Outcome::Rejected(Reject::NoRule);
         };
-        self.replay.record(replay_key);
         bump!(self.counters, opened);
 
         // A successful knock shields its address against trap/scan bans
@@ -847,6 +880,7 @@ impl Engine {
     /// Cancels every close timer and closes every open window (shutdown).
     pub async fn shutdown(self: &Arc<Self>) {
         self.root_token.cancel();
+        self.grants.clear();
         let rules: Vec<String> = self
             .timers
             .lock()

@@ -352,6 +352,14 @@ impl WafManager {
         }
     }
 
+    /// Body policy for an enabled instance with a usable inspection engine.
+    pub fn body_policy(&self, key: &str) -> Option<BodyPolicy> {
+        let snap = self.snapshot.load();
+        let instance = snap.get(key)?;
+        (instance.enable && (instance.compile_error.is_none() || instance.safeline.is_some()))
+            .then(|| instance.body_policy.clone())
+    }
+
     /// Queries the bounded in-memory hit log buffer (most recent last).
     pub fn query_logs(&self, filter: &LogFilter) -> Vec<HitLogEntry> {
         let guard = self.logs.lock().expect("waf logs lock poisoned");
