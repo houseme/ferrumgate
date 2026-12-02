@@ -73,6 +73,7 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/system/confirm/connect", "get"),
         ("/api/system/confirm/rollback", "post"),
         ("/api/system/upgrade/checksums/preflight", "post"),
+        ("/api/system/upgrade/artifact/verify", "post"),
         ("/api/audit", "get"),
         ("/api/webservice/panels/{key}/links", "get"),
     ] {
@@ -82,6 +83,17 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         );
         assert!(markdown.contains(path));
     }
+    let artifact = &spec["paths"]["/api/system/upgrade/artifact/verify"]["post"];
+    assert_eq!(artifact["x-upload-max-bytes"], 128 * 1024 * 1024);
+    assert_eq!(
+        artifact["requestBody"]["content"]["application/octet-stream"]["schema"]["format"],
+        "binary"
+    );
+    assert_eq!(
+        spec["paths"]["/api/system/upgrade/checksums/preflight"]["post"]["responses"]["200"]["headers"]
+            ["x-ferrumgate-artifact-proof"]["schema"]["type"],
+        "string"
+    );
     assert_eq!(
         std::fs::read(unrelated)?,
         b"this is deliberately invalid config"
@@ -211,6 +223,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         ("/api/ddns/tasks-saved", "get", "ddns:read"),
         (
             "/api/ddns/tasks/{key}/records/{record}/ttl",
+            "put",
+            "ddns:write",
+        ),
+        (
+            "/api/ddns/tasks/{key}/records/{record}/enable",
             "put",
             "ddns:write",
         ),
@@ -1072,6 +1089,12 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
             ),
             (
                 "protoroute",
+                "/api/protoroute/rules/{key}/listeners/preview",
+                "post",
+                "protoroute:write",
+            ),
+            (
+                "protoroute",
                 "/api/protoroute/rules/{key}/fallback",
                 "get",
                 "protoroute:read",
@@ -1097,6 +1120,12 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
             }
         }
         if selected.contains(&"protoroute") {
+            let append_path = "/api/protoroute/rules/{key}/listeners";
+            let append = &spec["paths"][append_path]["post"];
+            assert!(markdown.contains(append_path));
+            assert_eq!(append["x-token-allowed"], false);
+            assert_eq!(append["x-required-scope"], "!denied");
+            assert_eq!(append["x-upload-max-bytes"], 1024);
             let path = "/api/protoroute/rules/{key}/enable";
             let header = "x-ferrumgate-protoroute-preview";
             assert_eq!(
@@ -1123,6 +1152,8 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
                     "string"
                 );
             }
+        } else {
+            assert!(spec["paths"]["/api/protoroute/rules/{key}/listeners"].is_null());
         }
     }
     assert_eq!(std::fs::read_dir(config.path())?.count(), fixtures.len());
