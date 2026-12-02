@@ -14,7 +14,7 @@
 //! (WP-37) receives the channel port via `want` when a rule enables
 //! auto-firewall; the assembler injects it through [`crate::Deps`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{
     Arc, Mutex,
@@ -174,6 +174,12 @@ struct EntryHandle {
     notify: Arc<EntryNotify>,
 }
 
+struct RuleLoop {
+    id: u64,
+    stop: CancellationToken,
+    done: CancellationToken,
+}
+
 /// The STUN mapping runtime. Share it (`Arc`) between the module loop
 /// ([`Runtime::run`]), the management routes ([`Runtime::restart`]) and the
 /// L4 / protoroute consumers ([`Runtime::snapshot`]).
@@ -188,7 +194,9 @@ pub struct Runtime {
     /// loop is joined promptly.
     task_count_tx: watch::Sender<usize>,
     task_count_rx: watch::Receiver<usize>,
-    loops: Mutex<BTreeMap<String, (u64, CancellationToken)>>,
+    /// Serializes lifecycle changes and records whether restarts are allowed.
+    rule_changes: tokio::sync::Mutex<bool>,
+    loops: Mutex<BTreeMap<String, RuleLoop>>,
     handles: Mutex<BTreeMap<String, Arc<EntryHandle>>>,
     connections: Mutex<BTreeMap<String, u64>>,
     pub(crate) udp_sessions: Arc<tokio::sync::Semaphore>,
@@ -221,6 +229,7 @@ impl Runtime {
             tasks: Arc::new(tokio::sync::Mutex::new(JoinSet::new())),
             task_count_tx,
             task_count_rx,
+            rule_changes: tokio::sync::Mutex::new(true),
             loops: Mutex::new(BTreeMap::new()),
             handles: Mutex::new(BTreeMap::new()),
             connections: Mutex::new(BTreeMap::new()),
@@ -320,26 +329,41 @@ impl Runtime {
         self.inflight_ops.load(Ordering::SeqCst)
     }
 
-    /// Manually restarts one rule's loop. Returns `false` when the rule is
-    /// missing or disabled.
+    /// Manually restarts one rule after its previous loop finishes cleanup.
+    /// Returns `false` when unavailable or when cleanup reaches its deadline.
     pub async fn restart(self: &Arc<Self>, key: &str) -> bool {
-        let (rule, settings, module_enabled) = {
+        let accepting = self.rule_changes.lock().await;
+        if !*accepting || self.exec_root.is_cancelled() {
+            return false;
+        }
+        let previous = self.loops.lock().expect("loops lock").get(key).map(|rule| {
+            rule.stop.cancel();
+            rule.done.clone()
+        });
+        if let Some(previous) = previous
+            && tokio::time::timeout(limits::SHUTDOWN_DEADLINE, previous.cancelled())
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        if self.exec_root.is_cancelled() {
+            return false;
+        }
+        let (rule, settings) = {
             let config = self.config.read().await;
-            (
-                config.rules.iter().find(|rule| rule.key == key).cloned(),
-                EntrySettings::capture(&config),
-                config.settings.enable,
-            )
+            if !config.settings.enable {
+                return false;
+            }
+            let Some(rule) = config
+                .rules
+                .iter()
+                .find(|rule| rule.key == key && rule.enable)
+            else {
+                return false;
+            };
+            (rule.clone(), EntrySettings::capture(&config))
         };
-        let Some(rule) = rule else {
-            return false;
-        };
-        if !module_enabled || !rule.enable {
-            return false;
-        }
-        if let Some((_, token)) = self.loops.lock().expect("loops lock").get(key) {
-            token.cancel();
-        }
         self.spawn_rule(rule, settings).await;
         self.publish();
         true
@@ -369,8 +393,12 @@ impl Runtime {
         let mut reload_rx = self.reload_rx.clone();
         let mut task_count_rx = self.task_count_rx.clone();
         let mut generation = *reload_rx.borrow_and_update();
-        if allowed {
-            self.spawn_enabled().await;
+        {
+            let mut accepting = self.rule_changes.lock().await;
+            *accepting = allowed;
+            if allowed {
+                self.spawn_enabled().await;
+            }
         }
         loop {
             let tasks_pending = *task_count_rx.borrow_and_update() > 0;
@@ -390,11 +418,13 @@ impl Runtime {
                         .as_mut()
                         .is_none_or(|policy| !policy.borrow_and_update().restrict_outbound);
                     if next_allowed != allowed {
+                        let mut accepting = self.rule_changes.lock().await;
                         allowed = next_allowed;
+                        *accepting = allowed;
                         if allowed {
                             self.spawn_enabled().await;
                         } else {
-                            self.stop_managed_tasks().await;
+                            self.stop_rule_tasks().await;
                         }
                     }
                 }
@@ -406,7 +436,16 @@ impl Runtime {
                     if current != generation {
                         generation = current;
                         if allowed {
-                            self.restart_all_loops().await;
+                            let mut accepting = self.rule_changes.lock().await;
+                            self.stop_rule_tasks().await;
+                            *accepting = drain.has_changed().is_ok()
+                                && !*drain.borrow()
+                                && outbound.as_ref().is_none_or(|policy| {
+                                    policy.has_changed().is_ok() && !policy.borrow().restrict_outbound
+                                });
+                            if *accepting {
+                                self.spawn_enabled().await;
+                            }
                         }
                     }
                 }
@@ -428,17 +467,19 @@ impl Runtime {
                 }
             }
         }
-        if managed {
-            self.stop_managed_tasks().await;
-        } else {
-            self.drain().await;
+        self.exec_root.cancel();
+        let mut accepting = self.rule_changes.lock().await;
+        *accepting = false;
+        self.stop_rule_tasks().await;
+        if !managed && let Some(group) = &self.fw_open {
+            group.shutdown(Duration::from_secs(2)).await;
         }
         Ok(())
     }
 
-    // Await owned NAT-PMP cleanup before allowing another generation to
+    // Await owned gateway cleanup before allowing another generation to
     // acquire the same port. A stuck task still has a bounded shutdown.
-    async fn stop_managed_tasks(&self) {
+    async fn stop_rule_tasks(&self) {
         self.stop_loops();
         let mut tasks = self.tasks.lock().await;
         if tokio::time::timeout(limits::SHUTDOWN_DEADLINE, async {
@@ -455,29 +496,11 @@ impl Runtime {
         }
         self.task_count_tx.send_replace(0);
         self.inflight_ops.store(0, Ordering::SeqCst);
-        self.handles.lock().expect("handles lock").clear();
+        let remaining = std::mem::take(&mut *self.handles.lock().expect("handles lock"));
+        for key in remaining.keys() {
+            self.revoke_firewall(key);
+        }
         self.publish();
-    }
-
-    async fn drain(&self) {
-        self.exec_root.cancel();
-        self.stop_loops();
-        let deadline = Instant::now() + limits::SHUTDOWN_DEADLINE;
-        while self.inflight() > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        if self.inflight() > 0 {
-            tracing::warn!(
-                module = "stun",
-                remaining = self.inflight(),
-                "stun shutdown deadline reached with operations still active"
-            );
-        }
-        if let Some(group) = &self.fw_open {
-            group.shutdown(Duration::from_secs(2)).await;
-        }
-        let mut tasks = self.tasks.lock().await;
-        while tasks.join_next().await.is_some() {}
     }
 
     async fn spawn_enabled(self: &Arc<Self>) {
@@ -494,47 +517,25 @@ impl Runtime {
         self.publish();
     }
 
-    /// Config change: stop every loop cooperatively (their exit paths clean
-    /// up), drop the status entries and start fresh ones.
-    async fn restart_all_loops(self: &Arc<Self>) {
-        self.stop_loops();
-        let removed: Vec<String> = {
-            let mut handles = self.handles.lock().expect("handles lock");
-            let keys: Vec<String> = handles.keys().cloned().collect();
-            handles.clear();
-            keys
-        };
-        let still_enabled: HashSet<String> = {
-            let config = self.config.read().await;
-            config
-                .rules
-                .iter()
-                .filter(|rule| rule.enable)
-                .map(|rule| rule.key.clone())
-                .collect()
-        };
-        for key in &removed {
-            if !still_enabled.contains(key) {
-                self.revoke_firewall(key);
-            }
-        }
-        self.spawn_enabled().await;
-    }
-
     fn stop_loops(&self) {
         let loops = std::mem::take(&mut *self.loops.lock().expect("loops lock"));
-        for (_, (_, token)) in loops {
-            token.cancel();
+        for rule in loops.into_values() {
+            rule.stop.cancel();
         }
     }
 
     async fn spawn_rule(self: &Arc<Self>, rule: Rule, settings: EntrySettings) {
         let loop_id = self.next_loop_id.fetch_add(1, Ordering::SeqCst);
         let token = self.exec_root.child_token();
-        self.loops
-            .lock()
-            .expect("loops lock")
-            .insert(rule.key.clone(), (loop_id, token.clone()));
+        let done = CancellationToken::new();
+        self.loops.lock().expect("loops lock").insert(
+            rule.key.clone(),
+            RuleLoop {
+                id: loop_id,
+                stop: token.clone(),
+                done: done.clone(),
+            },
+        );
         let notify = Arc::new(EntryNotify::from_rule(&rule, &settings));
         let handle = Arc::new(EntryHandle {
             key: rule.key.clone(),
@@ -549,7 +550,9 @@ impl Runtime {
             .expect("handles lock")
             .insert(rule.key.clone(), Arc::clone(&handle));
         let runtime = Arc::clone(self);
+        let signal = done.drop_guard();
         self.tasks.lock().await.spawn(async move {
+            let _signal = signal;
             entry_loop(runtime, rule, settings, token, handle).await;
         });
         // The count tracks unjoined tasks; the module loop's join arm
@@ -819,26 +822,28 @@ fn named_interface(name: &str, port: u16) -> Option<SocketAddr> {
         .map(|iface| SocketAddr::new(iface.ip(), port))
 }
 
-/// Spawns the gateway mapping task (UPnP / NAT-PMP) for a rule loop: it
-/// maps the channel port once the STUN endpoint is known, follows mapping
-/// changes, refreshes leases and deletes the mapping when the loop stops.
-fn spawn_port_mapping(
-    runtime: &Arc<Runtime>,
+/// Keep mapping ownership inside the rule loop and join its teardown
+/// before allowing a replacement binding.
+async fn run_channel(
+    runtime: &Runtime,
     rule: &Rule,
     local: SocketAddr,
     token: &CancellationToken,
-    handle: &Arc<EntryHandle>,
+    handle: &EntryHandle,
+    channel: impl Future<Output = ()>,
 ) {
     if !rule.upnp && !rule.natpmp {
+        channel.await;
         return;
     }
-    tokio::spawn(port_mapping_loop(
-        Arc::clone(runtime),
-        rule.clone(),
-        local,
-        token.child_token(),
-        Arc::clone(handle),
-    ));
+    let mapping_token = token.child_token();
+    tokio::join!(
+        async {
+            channel.await;
+            mapping_token.cancel();
+        },
+        port_mapping_loop(runtime, rule, local, &mapping_token, handle),
+    );
 }
 
 /// Builds the mapping target from the rule plus the bound channel socket.
@@ -876,13 +881,13 @@ pub(crate) fn parse_natpmp_gateway(raw: &str) -> Option<SocketAddr> {
 /// endpoint: (re)maps on endpoint changes, refreshes at half lease and
 /// deletes the mapping on exit (WP-42 §3.3 "停止规则时 DeletePortMapping").
 async fn port_mapping_loop(
-    runtime: Arc<Runtime>,
-    rule: Rule,
+    runtime: &Runtime,
+    rule: &Rule,
     local: SocketAddr,
-    token: CancellationToken,
-    handle: Arc<EntryHandle>,
+    token: &CancellationToken,
+    handle: &EntryHandle,
 ) {
-    let target = mapping_target(&rule, local);
+    let target = mapping_target(rule, local);
     let use_upnp = rule.upnp;
     let mut applied: Option<MappingResult> = None;
     let mut built_for: Option<SocketAddr> = None;
@@ -923,7 +928,7 @@ async fn port_mapping_loop(
                 Some(public),
                 use_upnp,
                 upnp::control_timeout(),
-                &token,
+                token,
             )
             .await;
             runtime.inflight_ops.fetch_sub(1, Ordering::SeqCst);
@@ -1085,24 +1090,7 @@ async fn entry_loop(
                     udp_channel(&runtime, &servers, &mut input, &token, &handle, &timing).await;
                 }
             };
-            if rule.natpmp || rule.upnp {
-                let mapping_token = token.child_token();
-                tokio::join!(
-                    async {
-                        channel.await;
-                        mapping_token.cancel();
-                    },
-                    port_mapping_loop(
-                        Arc::clone(&runtime),
-                        rule.clone(),
-                        local,
-                        mapping_token.clone(),
-                        Arc::clone(&handle),
-                    ),
-                );
-            } else {
-                channel.await;
-            }
+            run_channel(&runtime, &rule, local, &token, &handle, channel).await;
         }
         Proto::Tcp => {
             let Some(listener) = retry_opt(&token, 3, || TcpListener::bind(bind)).await else {
@@ -1120,22 +1108,36 @@ async fn entry_loop(
                     socket2::SockRef::from(&listener).only_v6().unwrap_or(true),
                 );
             }
-            spawn_port_mapping(&runtime, &rule, local, &token, &handle);
-            // TCP rules hold plain long connections to the keep-alive
-            // targets so the NAT mapping survives between heartbeats.
-            let keep_alive = client::resolve_servers(&effective_keep_alive(&rule, &live_settings))
-                .await
-                .into_iter()
-                .take(limits::KEEP_ALIVE_CONNECTIONS_MAX)
-                .collect::<Vec<_>>();
-            if !keep_alive.is_empty() {
-                tokio::spawn(keep_alive_loop(
-                    rule.name.clone(),
-                    keep_alive,
-                    token.child_token(),
-                ));
-            }
-            tcp_channel(&runtime, servers, listener, &token, &handle, &timing).await;
+            let tcp_token = token.child_token();
+            let channel = async {
+                tokio::join!(
+                    async {
+                        tcp_channel(&runtime, servers, &tcp_token, &handle, &timing).await;
+                        tcp_token.cancel();
+                    },
+                    async {
+                        // Keep connections to the configured targets between
+                        // STUN heartbeats. Resolution and connection setup
+                        // are cancellable along with the binding channel.
+                        let keep_alive = effective_keep_alive(&rule, &live_settings);
+                        let peers = tokio::select! {
+                            biased;
+                            () = tcp_token.cancelled() => return,
+                            peers = client::resolve_servers(&keep_alive) => peers,
+                        };
+                        let peers: Vec<_> = peers
+                            .into_iter()
+                            .take(limits::KEEP_ALIVE_CONNECTIONS_MAX)
+                            .collect();
+                        if !peers.is_empty() {
+                            keep_alive_loop(&rule.name, &peers, &tcp_token).await;
+                        }
+                    },
+                );
+            };
+            run_channel(&runtime, &rule, local, &token, &handle, channel).await;
+            // The bound port stays owned until the gateway mapping is removed.
+            drop(listener);
         }
     }
     finish_entry(&runtime, &handle, &key).await;
@@ -1146,9 +1148,7 @@ async fn entry_loop(
 async fn finish_entry(runtime: &Arc<Runtime>, handle: &Arc<EntryHandle>, key: &str) {
     let superseded = {
         let loops = runtime.loops.lock().expect("loops lock");
-        loops
-            .get(key)
-            .is_some_and(|(loop_id, _)| *loop_id != handle.loop_id)
+        loops.get(key).is_some_and(|rule| rule.id != handle.loop_id)
     };
     if !superseded {
         runtime.revoke_firewall(key);
@@ -1332,9 +1332,6 @@ async fn udp_channel(
 async fn tcp_channel(
     runtime: &Arc<Runtime>,
     servers: Vec<SocketAddr>,
-    // Held (dropped on exit) so the channel port stays bound for the
-    // future inbound pipe.
-    _listener: TcpListener,
     token: &CancellationToken,
     handle: &Arc<EntryHandle>,
     timing: &Timings,
@@ -1525,14 +1522,13 @@ async fn probe_consistency(
 
 /// TCP keep-alive: one long-lived connection per target, reconnecting with
 /// the configured delay when it drops.
-async fn keep_alive_loop(name: String, servers: Vec<SocketAddr>, token: CancellationToken) {
+async fn keep_alive_loop(name: &str, servers: &[SocketAddr], token: &CancellationToken) {
     let mut index = 0usize;
     while !token.is_cancelled() {
         let server = servers[index % servers.len()];
         index += 1;
-        let connect = TcpStream::connect(server);
-        match tokio::time::timeout(limits::KEEP_ALIVE_CONNECT_TIMEOUT, connect).await {
-            Ok(Ok(mut stream)) => {
+        match client::connect_tcp(server, limits::KEEP_ALIVE_CONNECT_TIMEOUT, token).await {
+            Ok(mut stream) => {
                 tracing::debug!(
                     module = "stun",
                     rule = %name,

@@ -43,6 +43,7 @@ struct GatewayState {
     requests: Vec<String>,
     mappings: HashMap<(u16, String), (String, u16)>,
     allow_add_response: Option<CancellationToken>,
+    allow_delete_response: Option<CancellationToken>,
 }
 
 /// A fake UPnP gateway: serves the device description and the WANIPConnection
@@ -191,11 +192,18 @@ async fn handle_http(
         external_ip,
         description,
     );
-    if action.ends_with("#AddPortMapping") {
-        let allow = state.lock().expect("state").allow_add_response.clone();
-        if let Some(allow) = allow {
-            allow.cancelled().await;
+    let allow = {
+        let state = state.lock().expect("state");
+        if action.ends_with("#AddPortMapping") {
+            state.allow_add_response.clone()
+        } else if action.ends_with("#DeletePortMapping") {
+            state.allow_delete_response.clone()
+        } else {
+            None
         }
+    };
+    if let Some(allow) = allow {
+        allow.cancelled().await;
     }
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
@@ -920,6 +928,136 @@ async fn upnp_preserves_the_applied_mapping_when_shutdown_precedes_acknowledgmen
     upnp::teardown_mapping(&target, &applied, upnp::control_timeout(), &token()).await;
     assert!(gateway.mappings().is_empty());
     gateway.stop();
+}
+
+#[tokio::test]
+async fn tcp_rule_shutdown_joins_inflight_mapping_and_cleanup() -> anyhow::Result<()> {
+    let gateway = FakeGateway::spawn(false, "127.0.0.1").await;
+    let stun = FakeStun::tcp().await;
+    let keep_alive = TcpListener::bind("127.0.0.1:0").await?;
+    let add = CancellationToken::new();
+    let delete = CancellationToken::new();
+    {
+        let mut state = gateway.state.lock().expect("state");
+        state.allow_add_response = Some(add.clone());
+        state.allow_delete_response = Some(delete.clone());
+    }
+    let mut rule = channel_rule(true, false);
+    rule.protocol = Proto::Tcp;
+    rule.stun_servers = vec![stun.tcp_addr().to_string()];
+    rule.keep_alive_servers = vec![keep_alive.local_addr()?.to_string()];
+    rule.upnp_control_url = gateway.control_url();
+    let (runtime, drain, task) = started(rule).await;
+    let (mut held, _) = tokio::time::timeout(Duration::from_secs(5), keep_alive.accept()).await??;
+    assert!(wait_until(|| !gateway.mappings().is_empty()).await);
+    let snapshot = runtime.snapshot();
+    let local = snapshot.entries[0].local_addr.expect("bound TCP listener");
+    let public = snapshot.entries[0].public_addr.expect("STUN response");
+    assert_eq!(
+        gateway.mappings(),
+        vec![(
+            (public.port(), "TCP".into()),
+            ("127.0.0.1".into(), local.port())
+        )]
+    );
+
+    drain.send(true)?;
+    add.cancel();
+    assert!(
+        wait_until(|| gateway
+            .requests()
+            .iter()
+            .any(|request| request.contains("#DeletePortMapping")))
+        .await
+    );
+    assert!(
+        !task.is_finished(),
+        "shutdown must still own the pending delete"
+    );
+    assert!(TcpListener::bind(local).await.is_err());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), held.read(&mut [0])).await??,
+        0
+    );
+    delete.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task).await???;
+    assert!(gateway.mappings().is_empty());
+    assert!(runtime.snapshot().entries.is_empty());
+    let _listener = TcpListener::bind(local).await?;
+    stun.stop();
+    gateway.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn tcp_rule_replacements_wait_for_old_cleanup() -> anyhow::Result<()> {
+    let gateway = FakeGateway::spawn(false, "127.0.0.1").await;
+    let stun = FakeStun::tcp().await;
+    let other = FakeStun::udp().await;
+    let mut rule = channel_rule(true, false);
+    rule.protocol = Proto::Tcp;
+    rule.stun_servers = vec![stun.tcp_addr().to_string()];
+    rule.upnp_control_url = gateway.control_url();
+    let mut other_rule = channel_rule(false, false);
+    other_rule.key = "other".into();
+    other_rule.stun_servers = vec![other.udp_server()];
+    let config = Arc::new(AsyncRwLock::new(normalize(FileConfig {
+        settings: Settings {
+            enable: true,
+            ..Settings::default()
+        },
+        rules: vec![rule, other_rule],
+    })));
+    let runtime = Arc::new(Runtime::new(config.clone(), None, None));
+    let (drain, stopping) = watch::channel(false);
+    let task = tokio::spawn(runtime.clone().run(stopping));
+    let count_actions = |action: &str| {
+        gateway
+            .requests()
+            .iter()
+            .filter(|request| request.contains(action))
+            .count()
+    };
+    assert!(wait_until(|| count_actions("#AddPortMapping") == 1).await);
+    assert!(wait_until(|| runtime.mapped_endpoint("other").is_some()).await);
+    let other_endpoint = runtime.mapped_endpoint("other");
+
+    let delete = CancellationToken::new();
+    gateway.state.lock().expect("state").allow_delete_response = Some(delete.clone());
+    let restart = tokio::spawn({
+        let runtime = runtime.clone();
+        async move { runtime.restart("ch1").await }
+    });
+    assert!(wait_until(|| count_actions("#DeletePortMapping") == 1).await);
+    assert!(
+        !restart.is_finished(),
+        "restart must await its rule's delete"
+    );
+    assert_eq!(count_actions("#AddPortMapping"), 1);
+    assert_eq!(runtime.mapped_endpoint("other"), other_endpoint);
+    delete.cancel();
+    assert!(tokio::time::timeout(Duration::from_secs(10), restart).await??);
+    assert!(wait_until(|| count_actions("#AddPortMapping") == 2).await);
+    assert_eq!(runtime.mapped_endpoint("other"), other_endpoint);
+
+    let delete = CancellationToken::new();
+    gateway.state.lock().expect("state").allow_delete_response = Some(delete.clone());
+    config.write().await.rules[0].name = "replacement".into();
+    (runtime.on_change_handle())();
+    assert!(wait_until(|| count_actions("#DeletePortMapping") == 2).await);
+    assert_eq!(runtime.snapshot().entries[0].name, "channel");
+    assert_eq!(count_actions("#AddPortMapping"), 2);
+    delete.cancel();
+    assert!(wait_until(|| count_actions("#AddPortMapping") == 3).await);
+    assert_eq!(runtime.snapshot().entries[0].name, "replacement");
+
+    drain.send(true)?;
+    tokio::time::timeout(Duration::from_secs(10), task).await???;
+    assert!(gateway.mappings().is_empty());
+    stun.stop();
+    other.stop();
+    gateway.stop();
+    Ok(())
 }
 
 #[tokio::test]
