@@ -15,6 +15,9 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod restore_candidate;
+use restore_candidate::{CandidatePanel, CandidateState};
+
 const MAX_PREFLIGHT_ENTRIES: usize = 256;
 const MAX_PREFLIGHT_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const RECHECK_NOTICE_LIFETIME: Duration = Duration::from_secs(30);
@@ -413,7 +416,7 @@ struct UploadComparison {
 }
 
 impl UploadComparison {
-    fn recheck_path(&self) -> Option<String> {
+    fn identity_query(&self) -> Option<String> {
         let archive = self
             .archive_sha256
             .as_deref()
@@ -422,16 +425,17 @@ impl UploadComparison {
             .configuration_revision
             .as_deref()
             .filter(|value| valid_sha256(value))?;
-        (self.keep_account == Some(true)).then(|| format!(
-            "api/system/restore/preflight/recheck?archiveSha256={archive}&configurationRevision={revision}&keepAccount=true"
-        ))
+        (self.keep_account == Some(true)).then(|| {
+            format!("archiveSha256={archive}&configurationRevision={revision}&keepAccount=true")
+        })
     }
 }
 
 struct UploadPreview {
     name: String,
     comparison: RestorePreflight,
-    recheck_path: Option<String>,
+    identity_query: Option<String>,
+    recheck_available: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1503,13 +1507,40 @@ fn upload_recheck_notice(error: &Error) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UploadOperation {
+    Preflight,
+    Recheck,
+    Stage,
+}
+
+impl UploadOperation {
+    fn progress(self) -> &'static str {
+        match self {
+            Self::Preflight => "正在上传并预检归档…",
+            Self::Recheck => "正在上传并复验归档…",
+            Self::Stage => "正在上传并暂存恢复候选…",
+        }
+    }
+
+    fn cancel(self) -> &'static str {
+        match self {
+            Self::Preflight => "取消预检",
+            Self::Recheck => "取消复验",
+            Self::Stage => "取消暂存上传",
+        }
+    }
+}
+
 #[component]
 fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl IntoView {
     let input = NodeRef::<html::Input>::new();
     let selected = RwSignal::new_local(None::<File>);
     let active = StoredValue::new_local(None::<AbortController>);
     let result = RwSignal::new(None::<Result<UploadPreview, &'static str>>);
-    let rechecking = RwSignal::new(false);
+    let uploading = RwSignal::new(None::<UploadOperation>);
+    let candidate = CandidateState::new();
+    let staging_supported = RwSignal::new(true);
     let confirmed = RwSignal::new(false);
     let expiry = StoredValue::new(None::<TimeoutHandle>);
     let clear_confirmation = move || {
@@ -1521,10 +1552,12 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
     Effect::new(move |_| {
         generation.track();
         clear_confirmation();
+        candidate.clear(None);
         result.set(None);
     });
     on_cleanup(move || {
         clear_confirmation();
+        candidate.clear(None);
         if let Some(Some(controller)) = active.try_update_value(Option::take) {
             controller.abort();
         }
@@ -1543,6 +1576,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             .and_then(|files| files.get(0));
         batch(|| {
             clear_confirmation();
+            candidate.clear(None);
             result.set(None);
             if file
                 .as_ref()
@@ -1564,6 +1598,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             return;
         };
         clear_confirmation();
+        candidate.clear(None);
         let Ok(controller) = AbortController::new() else {
             result.set(Some(Err("此浏览器无法开始归档预检。")));
             return;
@@ -1572,6 +1607,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
         active.set_value(Some(controller));
         batch(|| {
             busy.set(true);
+            uploading.set(Some(UploadOperation::Preflight));
             result.set(None);
         });
         spawn_local(async move {
@@ -1579,11 +1615,12 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             let outcome = api::upload_backup_preflight::<UploadComparison>(file, signal.clone())
                 .await
                 .and_then(|upload| {
-                    let recheck_path = upload.recheck_path();
+                    let identity_query = upload.identity_query();
                     Ok(UploadPreview {
                         name,
                         comparison: upload.preview.validate()?,
-                        recheck_path,
+                        recheck_available: identity_query.is_some(),
+                        identity_query,
                     })
                 });
             let outcome = if signal.aborted() {
@@ -1594,6 +1631,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             let _ = active.try_update_value(Option::take);
             batch(|| {
                 let _ = result.try_set(Some(outcome));
+                let _ = uploading.try_set(None);
                 let _ = busy.try_set(false);
             });
         });
@@ -1603,9 +1641,11 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
         if busy.get_untracked() {
             return;
         }
-        let Some(path) =
-            result.with_untracked(|state| state.as_ref()?.as_ref().ok()?.recheck_path.clone())
-        else {
+        let Some(query) = result.with_untracked(|state| {
+            let preview = state.as_ref()?.as_ref().ok()?;
+            preview.recheck_available.then_some(())?;
+            preview.identity_query.clone()
+        }) else {
             return;
         };
         let Some(file) = selected.get_untracked() else {
@@ -1616,10 +1656,11 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             return;
         };
         let signal = controller.signal();
+        let path = format!("api/system/restore/preflight/recheck?{query}");
         active.set_value(Some(controller));
         batch(|| {
             busy.set(true);
-            rechecking.set(true);
+            uploading.set(Some(UploadOperation::Recheck));
         });
         spawn_local(async move {
             let outcome = api::recheck_uploaded_backup(&path, file, signal.clone()).await;
@@ -1632,7 +1673,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
                 } else if result
                     .try_update(|state| {
                         if let Some(Ok(preview)) = state {
-                            preview.recheck_path = None;
+                            preview.recheck_available = false;
                         }
                     })
                     .is_some()
@@ -1646,7 +1687,66 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
                     expiry.set_value(Some(timer));
                     let _ = confirmed.try_set(true);
                 }
-                let _ = rechecking.try_set(false);
+                let _ = uploading.try_set(None);
+                let _ = busy.try_set(false);
+            });
+        });
+    };
+
+    let stage = move |_| {
+        if busy.get_untracked() || !staging_supported.get_untracked() {
+            return;
+        }
+        let Some(query) =
+            result.with_untracked(|state| state.as_ref()?.as_ref().ok()?.identity_query.clone())
+        else {
+            return;
+        };
+        let Some(file) = selected
+            .get_untracked()
+            .filter(|file| restore_candidate::eligible_size(file.size()))
+        else {
+            return;
+        };
+        let (Some(requested_at), Ok(controller)) =
+            (restore_candidate::monotonic_now(), AbortController::new())
+        else {
+            candidate.clear(Some("此浏览器无法开始候选暂存。"));
+            return;
+        };
+        let signal = controller.signal();
+        let path = format!("{}?{query}", restore_candidate::PATH);
+        active.set_value(Some(controller));
+        batch(|| {
+            clear_confirmation();
+            candidate.clear(None);
+            busy.set(true);
+            uploading.set(Some(UploadOperation::Stage));
+        });
+        spawn_local(async move {
+            let outcome = api::stage_uploaded_backup(&path, file, signal.clone()).await;
+            let _ = active.try_update_value(Option::take);
+            batch(|| {
+                if signal.aborted() {
+                    candidate.clear(Some("已取消上传。请读取当前候选以核对暂存结果。"));
+                    let _ = result.try_set(None);
+                } else {
+                    match outcome {
+                        Ok(receipt) => {
+                            candidate.show(receipt, Some(&query), requested_at, "已暂存恢复候选。");
+                            let _ = result.try_set(None);
+                        }
+                        Err(error) => {
+                            candidate.clear(Some(restore_candidate::stage_notice(&error)));
+                            if matches!(error, Error::Http(404 | 405)) {
+                                let _ = staging_supported.try_set(false);
+                            } else {
+                                let _ = result.try_set(None);
+                            }
+                        }
+                    }
+                }
+                let _ = uploading.try_set(None);
                 let _ = busy.try_set(false);
             });
         });
@@ -1666,27 +1766,34 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
                     node_ref=input disabled=move || busy.get() on:change=select_file/>
                 <button class="quiet" type="button" disabled=move || busy.get() || selected.with(Option::is_none)
                     on:click=submit>"确认上传并预检"</button>
-                {move || busy.get().then(|| view! {
+                {move || uploading.get().map(|operation| view! {
                     <button class="quiet" type="button" on:click=move |_| {
                         active.with_value(|controller| {
                             if let Some(controller) = controller { controller.abort(); }
                         });
-                    }>{if rechecking.get() { "取消复验" } else { "取消预检" }}</button>
+                    }>{operation.cancel()}</button>
                 })}
             </div>
             {move || {
-                if busy.get() {
-                    let message = if rechecking.get() { "正在上传并复验归档…" } else { "正在上传并预检归档…" };
-                    return view! { <p class="help" role="status">{message}</p> }.into_any();
+                if let Some(operation) = uploading.get() {
+                    return view! { <p class="help" role="status">{operation.progress()}</p> }.into_any();
                 }
                 result.with(|result| match result {
                     None => ().into_any(),
                     Some(Ok(preview)) => view! {
                         <h3>"预检结果 · "{preview.name.clone()}</h3>
                         {preflight_details(&preview.comparison, "backup-upload-preflight-category")}
-                        {preview.recheck_path.is_some().then(|| view! {
+                        {preview.recheck_available.then(|| view! {
                             <p class="help">"复验将再次上传同一归档，核对预检时的归档内容和配置，并保留当前账号及令牌。"</p>
-                            <button class="quiet" type="button" on:click=recheck>"确认重新上传并复验"</button>
+                            <button class="quiet" type="button" disabled=move || busy.get()
+                                on:click=recheck>"确认重新上传并复验"</button>
+                        })}
+                        {(preview.identity_query.is_some()
+                            && staging_supported.get()
+                            && selected.with(|file| file.as_ref().is_some_and(|file| restore_candidate::eligible_size(file.size())))).then(|| view! {
+                            <p class="help">"可再次上传同一 ZIP，并暂存为内存恢复候选。暂存上限为 16 MiB。"</p>
+                            <button class="quiet" type="button" disabled=move || busy.get() || candidate.has_candidate()
+                                on:click=stage>"确认暂存恢复候选"</button>
                         })}
                         {move || confirmed.get().then(|| view! {
                             <p class="help" role="status">"本次复验通过，归档和配置在复验时一致。"</p>
@@ -1696,6 +1803,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
                 })
             }}
         </section>
+        <CandidatePanel state=candidate busy=busy/>
     }
 }
 
@@ -2433,13 +2541,11 @@ mod tests {
         });
         let path = |response: &serde_json::Value| {
             let comparison: UploadComparison = serde_json::from_value(response.clone()).unwrap();
-            comparison.recheck_path()
+            comparison.identity_query()
         };
         assert_eq!(
             path(&response).unwrap(),
-            format!(
-                "api/system/restore/preflight/recheck?archiveSha256={archive}&configurationRevision={revision}&keepAccount=true"
-            )
+            format!("archiveSha256={archive}&configurationRevision={revision}&keepAccount=true")
         );
 
         response["configurationRevision"] =

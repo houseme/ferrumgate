@@ -255,6 +255,45 @@ pub(crate) async fn recheck_uploaded_backup(
     Ok(())
 }
 
+pub(crate) async fn stage_uploaded_backup<T: DeserializeOwned>(
+    path: &str,
+    file: web_sys::File,
+    signal: web_sys::AbortSignal,
+) -> Result<T, Error> {
+    let response = checked(
+        "POST",
+        path,
+        Some(RequestBody::File(file, signal, "application/zip", None)),
+        None,
+    )
+    .await?;
+    if response.status() != 201 {
+        return Err(Error::BadResponse);
+    }
+    json(&response).await
+}
+
+pub(crate) async fn recheck_restore_candidate(data: &impl Serialize) -> Result<(), Error> {
+    let response = checked(
+        "POST",
+        "api/system/restore/candidate/recheck",
+        Some(encode(data)?),
+        None,
+    )
+    .await?;
+    if response.status() != 204 {
+        return Err(Error::BadResponse);
+    }
+    Ok(())
+}
+
+pub(crate) async fn discard_restore_candidate(path: &str) -> Result<(), Error> {
+    if checked("DELETE", path, None, None).await?.status() != 204 {
+        return Err(Error::BadResponse);
+    }
+    Ok(())
+}
+
 const ARTIFACT_PROOF: &str = "x-ferrumgate-artifact-proof";
 
 pub(crate) async fn prepare_release_artifact<T: DeserializeOwned>(
