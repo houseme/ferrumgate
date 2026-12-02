@@ -69,7 +69,7 @@ impl FrpInventory {
             return Ok(None);
         };
         let inventory = Self::from_config(&config);
-        let managed = if config.manage_clients {
+        let managed = if config.manage_clients || config.manage_servers {
             Some(ManagedClients::new(store, config)?)
         } else {
             None

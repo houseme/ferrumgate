@@ -83,6 +83,8 @@
 | portforward | WP-34 由来源规则热重载扩展到已预检的监听和目标切换。补 Lucky 导入和防火墙集成。 | 多目标、TCP 半关闭、UDP 会话固定及总预算通过回环。冲突和中途失败时旧监听及已有会话按契约处理，实机放行另验。 |
 | 配置迁移 | WP-38、WP-39 补各模块脱敏上游配置样本，优先目录 ACME、监听和路由关键语义。保留需要管理员确认的停用候选。 | 验证源只读、目标原子发布、重复导入及不可等价字段报告。结合 fgate check --dir 和实际启动验证生效语义。 |
 
+目录 HTTP-01 的首次签发、账户复用、重启恢复、续期和 Unix 本机证书发布已接入。单监听启用复用绑定预检，与单键批量启用绑定候选票据。该流程仍需关闭动态拓扑、其余传输协议、其他证书签发与部署能力，以及实际平台和上游兼容性剩余验收。[本轮执行记录](EXECUTION.md#核心网关与证书)
+
 ## 协议分流与运行防护
 
 主要改动路径为 [fg-protoroute](../crates/fg-protoroute)、[fg-net](../crates/fg-net)、[fg-guard](../crates/fg-guard)、[fg-knock](../crates/fg-knock) 和 [fg-waf](../crates/fg-waf)。
@@ -97,6 +99,8 @@
 ## 网络自动化与隧道
 
 主要改动路径为 [fg-ddns](../crates/fg-ddns)、[fg-dns](../crates/fg-dns)、[fg-stun](../crates/fg-stun) 和 [fg-proc](../crates/fg-proc)。
+
+本轮已接 DDNS 凭据及记录条件暂存、IPv4 NAT-PMP、Unix 进程组回收、显式回环 frps、NetBird 用户态前台托管与 Cloudflare Quick Tunnel。下表保留各工作包的完整退出条件。配置及回环验收见 [网络自动化执行记录](EXECUTION.md#wp-40-至-wp-46-网络自动化与隧道增量)。
 
 | 模块 | 实现任务与退出条件 |
 |---|---|

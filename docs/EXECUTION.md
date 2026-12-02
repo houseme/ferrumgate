@@ -5443,6 +5443,98 @@ fnOS 网关的 Socket 绑定与服务任务仅在 Unix 编译。其他平台显�
 
 原生工作区全量测试两次因主机重启中断。首次有 106 组跑完，共 1,113 项通过、无失败、9 项忽略。后一次有 3 组跑完，共 69 项通过、无失败。以上定向回归在重启后补验。全量结果由远端 CI 继续验证。
 
+## WP-40 至 WP-46 网络自动化与隧道增量
+
+所有托管模式均由配置目录显式启用。运行中把 `restrictOutbound` 改为
+`true` 会停止托管程序和 STUN 规则。开启出站后用已加载的配置重新启动。
+保存新配置后按既有配置历史及重启流程生效。
+
+- **WP-40 与 WP-41。** `ddns:write` 可向
+  `PUT /api/ddns/tasks/{key}/credentials` 提交 `provider` 和完整
+  `credentials` 对象。校验当前提供商及编译可用性。Cloudflare API Token
+  模式可以省略 `id`。记录配置用
+  `PUT /api/ddns/tasks/{key}/records/{record}` 完整替换记录字段，保留该记录
+  的键和启停状态。两类写入均使用配置原稿条件保存，返回确认及重启标志。
+  回环验收使用测试凭据和保留地址。DNS 提供商的 HTTP 调试日志只记录方法、
+  主机和响应状态。Pebble 加回环 DNS 夹具验证通配证书签发、跨区 CNAME、
+  SOA 区域发现及提供商清理失败后的重试。
+- **WP-42。** `stun.json` 的 UDP 规则可设置 `natpmp: true` 和显式
+  `natpmpGateway`。地址使用本地 IPv4 字面量，可带端口，默认 5351。
+  规则须指定 IPv4 bind 和 IPv4 STUN 对端。网关请求使用该 bind 地址作为源 IP。
+  规则继续使用 `disableForward`
+  和 `disableCheck`。租约按半寿命续期，失败后再等待 30 秒重试，映射
+  变化、丢失或停用时尝试释放。STUN 发布的端点仍表示 STUN 对端观测值。
+  出站暂停与进程关闭会等待规则执行租约回收。
+- **WP-43。** Unix 监督器为每个前台实例创建进程组。停止信号由负责子进程的
+  任务处理，默认五秒后转强制终止。前台实例退出时回收同组的辅助进程，然后
+  至多等待 300 毫秒排空输出。每行最多保留 8 KiB，输出通道最多缓存 64 行。
+- **WP-44。** `frp.json` 可独立设定 `manageServers: true`。启用项需要
+  可信的 `settings.frpsPath`，以及显式回环 `bindAddr`、`proxyBindAddr`、
+  非空 `token` 和 `allowPorts`。设置 `autoFirewall: false` 并保持附加
+  监听和来源列表关闭。客户端与服务端的键须不同。渲染配置权限为 0600。
+  受保护的状态接口提供进程状态及各类运行数。
+- **WP-45。** `netbird.json` 可设置 `manageInstance: true`，使用可信
+  `settings.programPath` 启动一个启用的用户态 peer。设置密钥使用
+  `NB_SETUP_KEY`，本地状态位于 `netbird/<key>`。可省略管理地址以使用
+  官方服务，或指定 HTTPS origin。以前台模式运行，关闭 DNS、客户端路由和
+  服务端路由，阻止网络入站。显式 SOCKS5 地址须为回环，留空关闭内置代理。
+  macOS arm64 官方 v0.84.1 的 CLI 已识别配置所用参数。
+  [NetBird CLI](https://docs.netbird.io/get-started/cli) ·
+  [NetBird 环境变量](https://docs.netbird.io/client/environment-variables)
+- **WP-46。** `cloudflared.json` 的 `manageTunnel: true` 同时支持现有
+  Token Connector 和一个 `mode: "quick"` 的临时隧道。Quick Tunnel
+  须显式填写 `service`，使用数字回环地址的 HTTP 或 HTTPS origin。
+  `/api/cloudflared/status` 的 `connector` 可报告该进程是否曾注册 Edge，
+  以及 Quick Tunnel 的公开 URL。每次进程启动重新收集状态。Quick Tunnel
+  会发布配置的回环服务，适用于测试服务。
+  [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+
+macOS arm64 上使用已校验的官方 frp v0.72.0 完成回环转发验收。
+验证启动后的客户端与服务端状态、echo 往返和退出后回收转发监听。
+可以用同一命令复验。
+
+```sh
+FERRUMGATE_FRP_TEST_BIN=/path/to/verified/frp-release \
+  cargo test --locked --test frp_cli upstream_frpc_frps_forward_loopback_and_drain -- --ignored
+cargo test --locked --test gateway pebble_dns01 -- --ignored
+```
+
+完整验收还需要真实 DNS 供应商、物理 NAT、组网节点及 Cloudflare Edge 环境。
+内置 STUN 转发、UPnP 管理入口、隧道在线安装和写入热应用、组网身份更新、
+Cloudflare Ingress 管理仍在相应工作包范围内。
+
+
+### 核心网关与证书
+
+#### Web 单监听启用预检
+
+向 `POST /api/system/access-path/check` 提交 `method: "PUT"`、`path: "/api/webservice/listeners/{key}/enable"` 和只有布尔 `enable` 的候选。管理端复用批量启用的实际配置校验和仅绑定检查，包括新增的额外 HTTP 端点。检查后核对已保存配置原稿。预检不保留套接字。无风险时返回的票据可用于同一键的批量启用请求。
+
+#### 目录 HTTP-01 签发与本机部署
+
+在配置目录内预先创建权限为 `0700` 的专用状态子目录，并配置启用的 HTTPS 业务监听。每个实例可显式启用一个目录 HTTP-01 条目，配置唯一 `key`、`source: "acme"` 和以下 `acme` 字段。
+
+```json
+{
+  "challenge": "http",
+  "domains": ["app.example.test"],
+  "email": "ops@example.test",
+  "acceptTerms": true,
+  "stateDir": "acme-state",
+  "ca": "letsencrypt-staging",
+  "network": "tcp4",
+  "httpPort": 80
+}
+```
+
+默认使用 P-256。自定义 CA 使用 HTTPS `directoryUrl`，按需指定 `caFile`。`fgate check --dir` 验证配置和私有状态目录，检查不请求 CA。运行时在业务与转发端口之后绑定挑战端口。挑战窗口、连接名额和超时沿用旧签发器。保存外联限制、关闭续签或更换签发参数会阻止新订单。签发器参数和挑战端口的启用状态在重启时装配。
+
+通过校验的身份先以私有文件持久化，再进入现有证书索引供新握手选证。重启复用账户和未过期身份。关闭续签后重启仍可恢复已安装身份。证书清单区分签发入口就绪、续签配置与已发布证书有效期。
+
+Unix 上可在同一个条目的 `deploys` 配置最多 16 个启用的本机目标。使用 `type: "local"`、安全的绝对 `dir`，可成对设置 `certName` 和 `keyName`。默认名称为 `fullchain.pem` 和 `privkey.pem`。目标使用独立所有权和代际配对发布。目标发生冲突时，现有部署配对继续可读，SNI 可使用已验证的新证书。迁移保留旧 HTTP-01 的 CA 信任路径，账户与订单由源实例保留，目录模式签发需显式授权。
+
+Pebble 回归覆盖真实 HTTP-01 验证、HTTPS 请求、账户复用、重启恢复、续期换证、受阻部署和暂停续签后恢复。本地夹具与真实 CA、通用 DNS-01、外部账户绑定、未完成订单恢复和 SSH/Docker 部署分别验收。网关监听热切换、HTTP/3、PROXY 协议以及真实生产性能仍按工作包验收。
+
 ### WP-04 与 WP-15 Web 监听的守护登记与回退
 
 Unix 实例从同一配置目录启动 Web 与管理服务，使用已配置的管理监听时，直连同源管理员可在批量启停请求上同时提交 `x-gately-confirm: 1` 与准确的预检凭据。请求缺少凭据返回 428，陈旧凭据或其他有效候选占用登记时返回 409。配置锁内先持久化原稿和准确候选，再发布 Web 配置。已有设置状态文件继续兼容。

@@ -19,9 +19,12 @@ impl Certificates {
         let (lock, renew_at) = config.restore(&managed).await?;
         let challenge = match config.challenge_listen {
             Some(addr) => Some(
-                TcpListener::bind(addr)
-                    .await
-                    .context("bind ACME HTTP-01 listener")?,
+                crate::server::bind_web_listener(crate::web::model::ListenerBind {
+                    address: addr,
+                    ipv6_only: config.challenge_ipv6_only,
+                })
+                .await
+                .context("bind ACME HTTP-01 listener")?,
             ),
             None => None,
         };
@@ -50,7 +53,9 @@ impl Module for Certificates {
                 .clone()
                 .run_deployments(self.managed.clone(), self.lock.clone()),
         );
-        tasks.spawn(self.config.run(self.managed, self.lock, self.renew_at));
+        if self.config.can_order() {
+            tasks.spawn(self.config.run(self.managed, self.lock, self.renew_at));
+        }
         loop {
             tokio::select! {
                 biased;

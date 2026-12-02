@@ -150,6 +150,12 @@ fn check_acme_entry(
             check_dns01(acme)
         }
         "http" => {
+            ensure!(
+                acme.get("acceptTerms").is_none_or(Value::is_boolean),
+                "acceptTerms must be a boolean"
+            );
+            optional_string(acme, "stateDir")?;
+            optional_string(acme, "caFile")?;
             check_http01(acme, https_enabled, business_ports)?;
             check_identifiers(acme, false, profile)
         }
@@ -297,14 +303,25 @@ pub fn normalize(config: &mut FileConfig) -> Result<(), CertError> {
     let mut keys = HashSet::new();
     for cert in &mut config.certs {
         cert.key = cert.key.trim().to_string();
-        if (cert.key.is_empty() || !keys.insert(cert.key.clone()))
-            && let Some(key) = generate_key(&random, &mut keys)
-        {
+        let invalid_key = cert.key.is_empty() || !keys.insert(cert.key.clone());
+        if invalid_key && directory_http01_opt_in(cert) {
+            return Err(CertError::BadSource(
+                "directory HTTP-01 requires an explicit, unique certificate key",
+            ));
+        }
+        if invalid_key && let Some(key) = generate_key(&random, &mut keys) {
             cert.key = key;
         }
         validate_cert(cert)?;
     }
     Ok(())
+}
+
+pub(crate) fn directory_http01_opt_in(cert: &Cert) -> bool {
+    cert.enable
+        && cert.source == CertSource::Acme
+        && cert.acme.get("challenge").and_then(Value::as_str) == Some("http")
+        && cert.acme.get("acceptTerms").and_then(Value::as_bool) == Some(true)
 }
 
 /// Validates one certificate entry against its source's requirements:

@@ -588,13 +588,14 @@ struct ManagementService {
 fn mount_directory_routes(
     router: ApiRouter,
     store: &Arc<ConfigStore>,
+    certificates: Option<fg_gateway::DirectoryCertificates>,
     preview_key: Option<[u8; 32]>,
     guarded_web: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
 ) -> ApiRouter {
     let router = nginx_import::mount(router, store.clone());
     let router = web_admin::mount(router, store.clone(), preview_key, guarded_web);
     let router = portforward_admin::mount(router, store.clone());
-    cert_admin::mount(router, store.clone())
+    cert_admin::mount(router, store.clone(), certificates)
 }
 
 fn mount_restart_route(router: ApiRouter, restart: RestartTrigger) -> ApiRouter {
@@ -722,7 +723,7 @@ pub(crate) fn export_api_docs(
         )
         .with_settings(settings.clone(), accounts.clone(), None);
     let router = mount_restart_route(router, RestartTrigger::default());
-    let router = mount_directory_routes(router, &store, None, None);
+    let router = mount_directory_routes(router, &store, None, None, None);
     let router = mount_api_docs_modules(router, &store, &settings, modules)?;
     let router = fg_admin::update::mount_cached_state(
         router,
@@ -907,7 +908,7 @@ fn mount_api_docs_modules(
         store.save(fg_netbird::CONFIG_NAME, &fg_netbird::FileConfig::default())?;
         let inventory = fg_netbird::NetBirdInventory::configured(store)?
             .context("prepare NetBird documentation fixture")?;
-        netbird::mount(router, &inventory)
+        netbird::mount(router, &inventory, None)
     } else {
         router
     };
@@ -1049,7 +1050,7 @@ impl ManagementService {
         } = self;
         let started = settings.snapshot();
         #[cfg(any(feature = "mod-webdav", feature = "mod-ftp"))]
-        if shared_config_dir && let Some(certificates) = ready.directory_certificates {
+        if shared_config_dir && let Some(certificates) = ready.directory_certificates.clone() {
             modules.attach_directory_tls(certificates);
         }
         let updates = settings.subscribe();
@@ -1138,6 +1139,7 @@ impl ManagementService {
             mount_directory_routes(
                 router,
                 &store,
+                ready.directory_certificates,
                 Some(key),
                 guarded_web.then(|| (settings.clone(), accounts.clone())),
             )

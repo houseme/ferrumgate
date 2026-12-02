@@ -243,6 +243,34 @@ async fn web_listener_batch_preflight_checks_only_new_bindings_and_leaves_files_
     assert_eq!(findings[0]["module"], "webservice");
     assert_eq!(findings[0]["addr"], occupied.local_addr()?.to_string());
     assert_eq!(findings[0]["fields"], json!(["listenIp", "port"]));
+    let single = |key, method, body| {
+        json!({
+            "method": method,
+            "path": format!("/api/webservice/listeners/{key}/enable"),
+            "body": body
+        })
+    };
+    let (status, _, single_findings) = api(
+        &mut admin,
+        Method::POST,
+        PREVIEW,
+        Some(&session),
+        single("b%75sy", "PUT", json!({"enable": true})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{single_findings}");
+    assert_eq!(single_findings, json!(findings));
+    for candidate in [
+        single("b%75sy", "POST", json!({"enable": true})),
+        single("b%75sy", "PUT", json!({"enable": true, "port": busy_port})),
+    ] {
+        assert_eq!(
+            api(&mut admin, Method::POST, PREVIEW, Some(&session), candidate)
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     assert_eq!(
         api(
             &mut admin,
@@ -304,7 +332,12 @@ async fn web_listener_batch_preflight_checks_only_new_bindings_and_leaves_files_
         );
         Ok(tag)
     }
-    let tag = receipt(&mut admin, &session, preview(&["free"], true)).await?;
+    let tag = receipt(
+        &mut admin,
+        &session,
+        single("free", "PUT", json!({"enable":true})),
+    )
+    .await?;
     let enable = json!({"keys":["free"],"enable":true});
     const ENABLE: &str = "/api/webservice/listeners-enable";
     for (candidate, header, expected) in [
