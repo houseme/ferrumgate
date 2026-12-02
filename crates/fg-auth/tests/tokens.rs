@@ -35,9 +35,9 @@ fn conditional_update_preserves_usage_and_prevents_restoring_stale_grants() -> R
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;
     let tokens = TokenManager::open(store.clone(), domains(), Instant::now())?;
-    let expires_at = Some(NOW + time::Duration::hours(1));
+    let expires_at = NOW + time::Duration::hours(1);
     let original = || TokenInput {
-        expires_at,
+        expires_at: Some(expires_at),
         ..input()
     };
     let (view, raw) = tokens.create(original(), NOW)?;
@@ -70,7 +70,7 @@ fn conditional_update_preserves_usage_and_prevents_restoring_stale_grants() -> R
         ["logs:read"]
     );
     assert!(matches!(
-        tokens.authenticate(&raw, expires_at.unwrap(), None),
+        tokens.authenticate(&raw, expires_at, None),
         Err(TokenError::Expired)
     ));
     Ok(())

@@ -34,6 +34,7 @@ async fn management_https_serves_only_the_configured_identity_and_redirects_when
     let store = fg_config::ConfigStore::open(directory.path())?;
     let (accounts, _) = fg_auth::AccountManager::open(store.clone(), Some("Initial-fixture$42"))?;
     accounts.change_credentials("Initial-fixture$42", "operator", PASSWORD)?;
+    drop(accounts);
     store.save(
         "ferrumgate",
         &json!({"listen":"127.0.0.1:1", "httpsListen":"127.0.0.1:0", "forceHTTPS":true}),
