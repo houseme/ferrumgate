@@ -24,6 +24,7 @@ use tokio::{
 
 const PATH: &str = "/api/system/upgrade/artifact/verify";
 const STAGE_PATH: &str = "/api/system/upgrade/artifact/stage";
+const INSPECT_PATH: &str = "/api/system/upgrade/artifact/stage/inspect";
 const PROOF_HEADER: &str = "x-ferrumgate-artifact-proof";
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -115,6 +116,10 @@ async fn release_artifact_verification_requires_admin_session_and_build_trust() 
         schema["paths"][STAGE_PATH]["post"]["x-upload-max-bytes"],
         128 << 20
     );
+    let inspect = &schema["paths"][INSPECT_PATH]["post"];
+    assert_eq!(inspect["x-required-scope"], "!denied");
+    assert_eq!(inspect["x-token-allowed"], false);
+    assert_eq!(inspect["x-upload-max-bytes"], 1024);
 
     for identity in [
         None,
@@ -167,6 +172,28 @@ async fn release_artifact_verification_requires_admin_session_and_build_trust() 
             });
             assert_eq!(status, expected, "{path}");
         }
+        let mut inspect =
+            request(Method::POST, INSPECT_PATH).header(header::CONTENT_TYPE, "application/json");
+        if let Some((header, value)) = identity {
+            inspect = inspect.header(header, value);
+        }
+        let (status, _) = send(
+            address,
+            inspect.body(Full::new(Bytes::from(
+                json!({"id":"0".repeat(32)}).to_string(),
+            )))?,
+        )
+        .await?;
+        assert_eq!(
+            status,
+            denial.unwrap_or_else(|| {
+                if fg_release_sig::trusted_keys().is_empty() || !cfg!(unix) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            })
+        );
     }
     child.kill().await?;
     Ok(())

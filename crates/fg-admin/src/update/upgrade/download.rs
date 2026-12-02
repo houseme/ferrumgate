@@ -3,7 +3,8 @@
 
 use std::{
     cmp::Ordering,
-    io::{self, Read},
+    collections::BTreeMap,
+    io::{self, BufRead, BufReader, Read},
     sync::Arc,
 };
 
@@ -36,6 +37,7 @@ pub const FIRST_SIGNED_RELEASE: &str = "v0.1.0";
 
 const MAX_TAR_META_BYTES: usize = 64 << 10;
 const MAX_DECOMPRESSED_STREAM_BYTES: u64 = MAX_UPGRADE_BINARY + (16 << 20);
+const MAX_INSPECTED_MEMBERS: usize = 1024;
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const ZIP_LOCAL_MAGIC: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
 const ZIP_EMPTY_MAGIC: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
@@ -412,6 +414,222 @@ fn extract_binary_from_tar_gz(archive: &[u8]) -> Result<Vec<u8>> {
         .ok_or_else(|| anyhow!("no executable binary found in archive"))
 }
 
+/// Check the release archive layout without retaining member data or extracting files.
+pub(super) fn inspect_release_tar_gz(
+    input: impl Read,
+    cancelled: impl Fn() -> bool,
+) -> Result<(usize, u64)> {
+    let mut compressed = BufReader::new(InspectionReader {
+        inner: input,
+        cancelled: &cancelled,
+    });
+    // The release builder writes a single gzip stream with a fixed header.
+    // Reject optional fields before a decoder can allocate space for them.
+    let mut gzip_header = [0; 4];
+    compressed.read_exact(&mut gzip_header)?;
+    ensure!(
+        gzip_header == [0x1f, 0x8b, 8, 0],
+        "invalid release gzip header"
+    );
+    let gzip = flate2::bufread::GzDecoder::new(gzip_header.as_slice().chain(&mut compressed));
+    let mut reader = LimitedReader::new(
+        InspectionReader {
+            inner: gzip,
+            cancelled: &cancelled,
+        },
+        MAX_DECOMPRESSED_STREAM_BYTES,
+    );
+    let mut paths = BTreeMap::new();
+    let mut binary_bytes = None;
+    let mut pending_pax = false;
+    let mut header = [0; 512];
+    loop {
+        ensure!(
+            read_tar_block(&mut reader, &mut header)?,
+            "missing tar terminator"
+        );
+        if header.iter().all(|byte| *byte == 0) {
+            ensure!(
+                !pending_pax,
+                "release archive ends with unbound PAX metadata"
+            );
+            ensure!(
+                read_tar_block(&mut reader, &mut header)?,
+                "missing second tar terminator"
+            );
+            ensure!(
+                header.iter().all(|byte| *byte == 0),
+                "invalid second tar terminator"
+            );
+            while read_tar_block(&mut reader, &mut header)? {
+                ensure!(
+                    header.iter().all(|byte| *byte == 0),
+                    "data after tar terminator"
+                );
+            }
+            break;
+        }
+        ensure!(
+            paths.len() < MAX_INSPECTED_MEMBERS,
+            "too many release archive members"
+        );
+        verify_tar_checksum(&header)?;
+        let entry_type = header[156];
+        let directory = entry_type == b'5';
+        let raw_name = parse_tar_name(&header);
+        let path = if directory {
+            raw_name.strip_suffix('/').unwrap_or(&raw_name)
+        } else {
+            &raw_name
+        };
+        validate_tar_path(path)?;
+        ensure!(
+            path.len() <= 256
+                && path.split('/').all(|segment| {
+                    !segment.is_empty()
+                        && segment != "."
+                        && segment.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                        })
+                }),
+            "invalid release member path"
+        );
+        let size = parse_tar_size(&header[124..136])?;
+        if entry_type == b'x' {
+            // BSD tar writes per-member timestamps and extended attributes.
+            // Accept harmless metadata while rejecting keys that change layout.
+            ensure!(
+                !pending_pax && size <= MAX_TAR_META_BYTES as u64,
+                "invalid release PAX metadata"
+            );
+            let mut metadata = vec![0; size as usize];
+            reader.read_exact(&mut metadata)?;
+            inspect_release_pax(&metadata)?;
+            skip_exact(&mut reader, tar_padding(size))?;
+            pending_pax = true;
+            continue;
+        }
+        ensure!(
+            matches!(entry_type, b'0' | 0 | b'5'),
+            "unsupported release archive member type"
+        );
+        pending_pax = false;
+        ensure!(
+            paths.insert(path.to_ascii_lowercase(), directory).is_none(),
+            "duplicate release member"
+        );
+        let mode = parse_tar_octal(&header[100..108])?;
+        ensure!(
+            size <= MAX_UPGRADE_BINARY && (!directory || size == 0) && mode & !0o777 == 0,
+            "invalid release archive member size or mode"
+        );
+        if path == "fgate" {
+            let mut prefix = [0; 20];
+            ensure!(
+                !directory && size >= prefix.len() as u64 && mode & 0o111 != 0,
+                "missing executable fgate member"
+            );
+            reader.read_exact(&mut prefix)?;
+            ensure!(
+                release_executable_prefix(&prefix, size),
+                "invalid fgate executable header"
+            );
+            binary_bytes = Some(size);
+            skip_exact(&mut reader, size - prefix.len() as u64 + tar_padding(size))?;
+        } else {
+            skip_exact(&mut reader, size + tar_padding(size))?;
+        }
+    }
+    // The gzip reader has consumed and validated its trailer. A second member
+    // or stray compressed bytes are outside the expected release format.
+    drop(reader);
+    ensure!(
+        compressed.fill_buf()?.is_empty(),
+        "trailing compressed release data"
+    );
+    for path in paths.keys() {
+        for (slash, _) in path.match_indices('/') {
+            ensure!(
+                paths.get(&path[..slash]) != Some(&false),
+                "release member overlaps a file"
+            );
+        }
+    }
+    let binary_bytes = binary_bytes.context("missing root fgate executable")?;
+    Ok((paths.len(), binary_bytes))
+}
+
+fn inspect_release_pax(mut remaining: &[u8]) -> Result<()> {
+    while !remaining.is_empty() {
+        let space = remaining
+            .iter()
+            .position(|byte| *byte == b' ')
+            .context("invalid PAX record")?;
+        let length = std::str::from_utf8(&remaining[..space])?.parse::<usize>()?;
+        // Use the declared record length so a binary xattr value can contain newlines.
+        let (record, rest) = remaining
+            .split_at_checked(length)
+            .context("truncated PAX record")?;
+        let fields = record.get(space + 1..).context("truncated PAX record")?;
+        let fields = fields
+            .strip_suffix(b"\n")
+            .context("unterminated PAX record")?;
+        let equals = fields
+            .iter()
+            .position(|byte| *byte == b'=')
+            .context("invalid PAX field")?;
+        let key = &fields[..equals];
+        ensure!(
+            matches!(
+                key,
+                b"atime" | b"ctime" | b"mtime" | b"uid" | b"gid" | b"uname" | b"gname"
+            ) || key.starts_with(b"LIBARCHIVE.xattr.")
+                || key.starts_with(b"SCHILY.xattr."),
+            "unsupported PAX field"
+        );
+        remaining = rest;
+    }
+    Ok(())
+}
+
+fn release_executable_prefix(prefix: &[u8; 20], size: u64) -> bool {
+    match prefix[..4] {
+        [0x7f, b'E', b'L', b'F'] => {
+            let header_size = match prefix[4] {
+                1 => 52,
+                2 => 64,
+                _ => return false,
+            };
+            let object_type = match prefix[5] {
+                1 => u16::from_le_bytes([prefix[16], prefix[17]]),
+                2 => u16::from_be_bytes([prefix[16], prefix[17]]),
+                _ => return false,
+            };
+            size >= header_size
+                && prefix[6] == 1
+                && matches!(object_type, 2 | 3)
+                && prefix[18..20] != [0, 0]
+        }
+        [0xcf, 0xfa, 0xed, 0xfe] => size >= 32 && prefix[12..16] == [2, 0, 0, 0],
+        [0xfe, 0xed, 0xfa, 0xcf] => size >= 32 && prefix[12..16] == [0, 0, 0, 2],
+        _ => false,
+    }
+}
+
+struct InspectionReader<'a, R, F> {
+    inner: R,
+    cancelled: &'a F,
+}
+
+impl<R: Read, F: Fn() -> bool> Read for InspectionReader<'_, R, F> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("release inspection cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
 struct LimitedReader<R> {
     inner: R,
     remaining: u64,
@@ -617,14 +835,33 @@ fn is_non_binary_doc(basename: &str) -> bool {
         || matches!(lower.as_str(), "readme" | "license" | "checksums")
 }
 
+#[cfg(test)]
+pub(crate) fn release_elf_fixture() -> [u8; 64] {
+    let mut header = [0; 64];
+    header[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    header[16..20].copy_from_slice(&[2, 0, 62, 0]);
+    header
+}
+
 /// Builds a valid USTAR `.tar.gz` archive containing the given `(name, mode, data)` entries.
 #[cfg(test)]
 pub(crate) fn build_test_tar_gz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
+    build_typed_test_tar_gz(
+        entries
+            .iter()
+            .map(|&(name, mode, data)| (name, mode, b'0', data)),
+    )
+}
+
+#[cfg(test)]
+fn build_typed_test_tar_gz<'a>(
+    entries: impl IntoIterator<Item = (&'a str, u32, u8, &'a [u8])>,
+) -> Vec<u8> {
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
 
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
-    for &(name, mode, data) in entries {
+    for (name, mode, kind, data) in entries {
         let mut header = [0u8; 512];
         let name_bytes = name.as_bytes();
         header[..name_bytes.len()].copy_from_slice(name_bytes);
@@ -634,7 +871,7 @@ pub(crate) fn build_test_tar_gz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
         write!(&mut header[124..135], "{:011o}", data.len()).unwrap();
         write!(&mut header[136..147], "{:011o}", 0u64).unwrap();
         header[148..156].fill(b' ');
-        header[156] = b'0';
+        header[156] = kind;
         header[257..263].copy_from_slice(b"ustar\0");
         header[263..265].copy_from_slice(b"00");
         let checksum: u32 = header.iter().map(|&b| b as u32).sum();
@@ -656,6 +893,50 @@ pub(crate) fn build_test_tar_gz(entries: &[(&str, u32, &[u8])]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_inspection_checks_members_and_the_complete_gzip_stream() -> Result<()> {
+        let binary = release_elf_fixture();
+        let valid = build_test_tar_gz(&[("fgate", 0o755, &binary), ("README.md", 0o644, b"docs")]);
+        assert_eq!(inspect_release_tar_gz(valid.as_slice(), || false)?, (2, 64));
+        assert!(inspect_release_tar_gz(valid.as_slice(), || true).is_err());
+        assert!(inspect_release_tar_gz(&valid[..valid.len() - 1], || false).is_err());
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(&valid);
+        assert!(inspect_release_tar_gz(trailing.as_slice(), || false).is_err());
+
+        let pax = build_typed_test_tar_gz([
+            ("PaxHeader/fgate", 0o644, b'x', b"12 mtime=10\n".as_slice()),
+            ("fgate", 0o755, b'0', binary.as_slice()),
+        ]);
+        assert_eq!(inspect_release_tar_gz(pax.as_slice(), || false)?, (1, 64));
+
+        let unsupported = [
+            build_test_tar_gz(&[("fgate", 0o755, &binary), ("FGATE", 0o755, &binary)]),
+            build_test_tar_gz(&[
+                ("fgate", 0o755, &binary),
+                ("fgate/README.md", 0o644, b"docs"),
+            ]),
+            build_test_tar_gz(&[("./fgate", 0o755, &binary)]),
+            build_test_tar_gz(&[("nested/fgate", 0o755, &binary)]),
+            build_test_tar_gz(&[("fgate", 0o644, &binary)]),
+            build_test_tar_gz(&[("fgate", 0o755, b"\x7fELFtruncated")]),
+            build_typed_test_tar_gz([("fgate", 0o755, b'2', b"".as_slice())]),
+            build_typed_test_tar_gz([
+                (
+                    "PaxHeader/fgate",
+                    0o644,
+                    b'x',
+                    b"18 path=alternate\n".as_slice(),
+                ),
+                ("fgate", 0o755, b'0', binary.as_slice()),
+            ]),
+        ];
+        for archive in &unsupported {
+            assert!(inspect_release_tar_gz(archive.as_slice(), || false).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn checksum_for_parses_sha256sum_format() {

@@ -2,7 +2,7 @@
 
 use std::{
     fs::File,
-    io::Write,
+    io::{Seek, SeekFrom, Write},
     path::Path,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -27,12 +27,14 @@ use super::{
     artifact::{
         INVALID_PROOF, MAX_PROOF_BYTES, PROOF_HEADER, ProofSigner, UPLOAD_TIMEOUT, upload_proof,
     },
-    download::MAX_UPGRADE_ARCHIVE,
+    download::{MAX_UPGRADE_ARCHIVE, inspect_release_tar_gz},
 };
-use crate::{ApiError, ApiRouter, RouteModels};
+use crate::{ApiError, ApiJson, ApiRouter, RouteModels};
 
 const PATH: &str = "/api/system/upgrade/artifact/stage";
+const INSPECT_PATH: &str = "/api/system/upgrade/artifact/stage/inspect";
 const STAGE_TTL: Duration = Duration::from_secs(5 * 60);
+const INSPECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UNAVAILABLE: ApiError = ApiError::new(
     StatusCode::SERVICE_UNAVAILABLE,
     "release artifact staging is unavailable",
@@ -43,6 +45,10 @@ const EXISTS: ApiError = ApiError::new(
     "discard the current staged artifact before staging another",
 );
 const NO_STORE: [(header::HeaderName, &str); 1] = [(header::CACHE_CONTROL, "no-store")];
+const INVALID_LAYOUT: ApiError = ApiError::new(
+    StatusCode::UNPROCESSABLE_ENTITY,
+    "staged artifact does not match the expected release tar.gz layout",
+);
 
 #[derive(Clone, schemars::JsonSchema, serde::Serialize)]
 struct Receipt {
@@ -54,14 +60,24 @@ struct Receipt {
 
 #[derive(schemars::JsonSchema, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DiscardQuery {
+struct ReceiptId {
     id: String,
+}
+
+#[derive(schemars::JsonSchema, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectedArtifact {
+    #[serde(flatten)]
+    receipt: Receipt,
+    member_count: usize,
+    binary_bytes: u64,
 }
 
 struct Pending {
     receipt: Receipt,
     expires: Instant,
-    _file: File,
+    file: File,
+    active: Arc<()>,
     _cancel_expiry: oneshot::Sender<()>,
 }
 
@@ -113,7 +129,8 @@ impl Staging {
         *pending = Some(Pending {
             receipt: receipt.clone(),
             expires,
-            _file: file,
+            file,
+            active: Arc::new(()),
             _cancel_expiry: stop_expiry,
         });
         let weak = Arc::downgrade(self);
@@ -129,6 +146,63 @@ impl Staging {
         });
         Ok(receipt)
     }
+
+    async fn inspect(
+        &self,
+        id: &str,
+        permit: OwnedSemaphorePermit,
+    ) -> Result<InspectedArtifact, ApiError> {
+        let (receipt, mut file, active, expires) = {
+            let pending = self.active();
+            let item = pending
+                .as_ref()
+                .filter(|item| item.receipt.id == id)
+                .ok_or(NOT_FOUND)?;
+            if !item.receipt.artifact.ends_with(".tar.gz") {
+                return Err(INVALID_LAYOUT);
+            }
+            (
+                item.receipt.clone(),
+                item.file.try_clone().map_err(|_| UNAVAILABLE)?,
+                Arc::downgrade(&item.active),
+                item.expires,
+            )
+        };
+        let deadline = (Instant::now() + INSPECT_TIMEOUT).min(expires);
+        let (worker, _request) = oneshot::channel::<()>();
+        let pending_result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            file.seek(SeekFrom::Start(0)).map_err(|_| UNAVAILABLE)?;
+            inspect_release_tar_gz(file, || {
+                worker.is_closed() || active.strong_count() == 0 || Instant::now() >= deadline
+            })
+            .map_err(|_| INVALID_LAYOUT)
+        });
+        let result = tokio::time::timeout_at(deadline, pending_result).await;
+        if !self
+            .active()
+            .as_ref()
+            .is_some_and(|item| item.receipt.id == receipt.id)
+        {
+            return Err(NOT_FOUND);
+        }
+        if Instant::now() >= deadline {
+            return Err(ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "artifact inspection timed out",
+            ));
+        }
+        let (member_count, binary_bytes) = result
+            .map_err(|_| {
+                ApiError::new(StatusCode::REQUEST_TIMEOUT, "artifact inspection timed out")
+            })?
+            .map_err(|_| UNAVAILABLE)??;
+        Ok(InspectedArtifact {
+            receipt,
+            member_count,
+            binary_bytes,
+        })
+    }
 }
 
 pub(super) fn mount(
@@ -143,6 +217,8 @@ pub(super) fn mount(
         .map(Arc::new);
     let read_slot = slot.clone();
     let discard_slot = slot.clone();
+    let inspect_slot = slot.clone();
+    let inspect_permits = uploads.clone();
     let mut upload_models = RouteModels::default()
         .binary_request()
         .response::<Receipt>()
@@ -238,19 +314,48 @@ pub(super) fn mount(
                 Ok::<_, ApiError>((NO_STORE, Json(receipt)))
             },
         )
+        .modeled_upload_route(
+            Method::POST,
+            INSPECT_PATH,
+            "Check the layout of the current staged Unix release archive",
+            1024,
+            RouteModels::default()
+                .request::<ReceiptId>()
+                .response::<InspectedArtifact>()
+                .error_response(
+                    StatusCode::NOT_FOUND,
+                    "No staged artifact with the supplied ID",
+                )
+                .error_response(StatusCode::REQUEST_TIMEOUT, "Inspection deadline exceeded")
+                .error_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "Unsupported or invalid release archive layout",
+                )
+                .error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Inspection unavailable or busy",
+                ),
+            move |ApiJson(request): ApiJson<ReceiptId>| async move {
+                let slot = inspect_slot.ok_or(UNAVAILABLE)?;
+                let permit = inspect_permits
+                    .try_acquire_owned()
+                    .map_err(|_| UNAVAILABLE)?;
+                Ok::<_, ApiError>((NO_STORE, Json(slot.inspect(&request.id, permit).await?)))
+            },
+        )
         .modeled_route(
             Method::DELETE,
             PATH,
             "Discard the matching private staged release artifact",
             RouteModels::default()
-                .query::<DiscardQuery>()
+                .query::<ReceiptId>()
                 .response_status(StatusCode::NO_CONTENT)
                 .error_response(
                     StatusCode::NOT_FOUND,
                     "No staged artifact with the supplied ID",
                 )
                 .error_response(StatusCode::SERVICE_UNAVAILABLE, "Staging unavailable"),
-            move |query: Result<Query<DiscardQuery>, QueryRejection>| async move {
+            move |query: Result<Query<ReceiptId>, QueryRejection>| async move {
                 let slot = discard_slot.ok_or(UNAVAILABLE)?;
                 let Query(query) = query.map_err(|_| {
                     ApiError::new(StatusCode::BAD_REQUEST, "invalid staged artifact ID")
@@ -372,7 +477,7 @@ mod tests {
             .unwrap()
             .as_mut()
             .unwrap()
-            ._file
+            .file
             .read_to_end(&mut bytes)?;
         assert_eq!(bytes, b"fixture");
         tokio::time::advance(STAGE_TTL).await;
