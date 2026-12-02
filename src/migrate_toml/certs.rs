@@ -156,19 +156,19 @@ fn acme_entry(
             });
         }
     }
-    if !acme["ca_file"].is_null() {
+    if acme["dns01"].is_object() && !acme["ca_file"].is_null() {
         drop_field(
             report,
             "acme.ca_file",
-            "目录证书配置暂无自定义 CA 信任文件字段",
+            "目录 DNS-01 尚未装配 CA 信任文件",
             "保留旧 CA 信任配置",
         );
     }
     drop_field(
         report,
         "acme.accept_terms",
-        "目录模式当前不运行 ACME 签发",
-        "保留旧服务条款授权记录",
+        "迁移产物保留为未授权新订单的草稿",
+        "核对目录 CA 与私有状态后显式设置 acceptTerms",
     );
     drop_field(
         report,
@@ -178,7 +178,7 @@ fn acme_entry(
     );
     report.warnings.push(Warning {
         field: "acme".into(),
-        message: "目录模式可提供现有证书与签发参数预检，ACME 签发仍未接入".into(),
+        message: "目录模式可复用现有证书。HTTP-01 需要显式授权及新建私有状态目录".into(),
     });
     let mut cert = Cert {
         enable: true,
@@ -251,6 +251,24 @@ pub(super) fn carry_legacy_acme_state(
         .find(|cert| cert.source == CertSource::Acme)
         .context("missing converted ACME entry")?;
     let mut directories = Vec::new();
+    if cert.acme.get("challenge").and_then(Value::as_str) == Some("http")
+        && let Some(file) = acme.migration_trust_file()
+    {
+        let path = std::path::absolute(config_dir.join(file)).context("解析旧 ACME CA 信任文件")?;
+        let canonical = path.canonicalize().context("解析旧 ACME CA 信任文件")?;
+        anyhow::ensure!(canonical.is_file(), "旧 ACME CA 信任文件必须为普通文件");
+        anyhow::ensure!(
+            path.to_str().is_some(),
+            "旧 ACME CA 信任文件路径必须为 UTF-8"
+        );
+        directories.push(canonical);
+        cert.acme.insert("caFile".into(), json!(path));
+        map(
+            "acme.ca_file",
+            &mut converted.report,
+            "ssl.certs[].acme.caFile",
+        );
+    }
     let state = acme.migration_state(config_dir)?;
     if let Some(state) = &state {
         directories.push(state.directory.clone());

@@ -5503,6 +5503,38 @@ cargo test --locked --test gateway pebble_dns01 -- --ignored
 内置 STUN 转发、UPnP 管理入口、隧道在线安装和写入热应用、组网身份更新、
 Cloudflare Ingress 管理仍在相应工作包范围内。
 
+
+### 核心网关与证书
+
+#### Web 单监听启用预检
+
+向 `POST /api/system/access-path/check` 提交 `method: "PUT"`、`path: "/api/webservice/listeners/{key}/enable"` 和只有布尔 `enable` 的候选。管理端复用批量启用的实际配置校验和仅绑定检查，包括新增的额外 HTTP 端点。检查后核对已保存配置原稿。预检不保留套接字。无风险时返回的票据可用于同一键的批量启用请求。
+
+#### 目录 HTTP-01 签发与本机部署
+
+在配置目录内预先创建权限为 `0700` 的专用状态子目录，并配置启用的 HTTPS 业务监听。每个实例可显式启用一个目录 HTTP-01 条目，配置唯一 `key`、`source: "acme"` 和以下 `acme` 字段。
+
+```json
+{
+  "challenge": "http",
+  "domains": ["app.example.test"],
+  "email": "ops@example.test",
+  "acceptTerms": true,
+  "stateDir": "acme-state",
+  "ca": "letsencrypt-staging",
+  "network": "tcp4",
+  "httpPort": 80
+}
+```
+
+默认使用 P-256。自定义 CA 使用 HTTPS `directoryUrl`，按需指定 `caFile`。`fgate check --dir` 验证配置和私有状态目录，检查不请求 CA。运行时在业务与转发端口之后绑定挑战端口。挑战窗口、连接名额和超时沿用旧签发器。保存外联限制、关闭续签或更换签发参数会阻止新订单。签发器参数和挑战端口的启用状态在重启时装配。
+
+通过校验的身份先以私有文件持久化，再进入现有证书索引供新握手选证。重启复用账户和未过期身份。关闭续签后重启仍可恢复已安装身份。证书清单区分签发入口就绪、续签配置与已发布证书有效期。
+
+Unix 上可在同一个条目的 `deploys` 配置最多 16 个启用的本机目标。使用 `type: "local"`、安全的绝对 `dir`，可成对设置 `certName` 和 `keyName`。默认名称为 `fullchain.pem` 和 `privkey.pem`。目标使用独立所有权和代际配对发布。目标发生冲突时，现有部署配对继续可读，SNI 可使用已验证的新证书。迁移保留旧 HTTP-01 的 CA 信任路径，账户与订单由源实例保留，目录模式签发需显式授权。
+
+Pebble 回归覆盖真实 HTTP-01 验证、HTTPS 请求、账户复用、重启恢复、续期换证、受阻部署和暂停续签后恢复。本地夹具与真实 CA、通用 DNS-01、外部账户绑定、未完成订单恢复和 SSH/Docker 部署分别验收。网关监听热切换、HTTP/3、PROXY 协议以及真实生产性能仍按工作包验收。
+
 ## 2026-12-02 身份与访问策略生产接线
 
 以下切片来自 [模块实现任务与验收计划](IMPLEMENTATION_TASKS_ZH.md#身份与访问策略)。调整仅涉及对应的生产入口、权限边界及配置契约。

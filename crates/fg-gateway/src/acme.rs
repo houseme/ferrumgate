@@ -2,9 +2,9 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     io::Write,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -52,7 +52,7 @@ use crate::{
 const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 const STAGING_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 const ACCOUNT_FILE: &str = "account.json";
-const MAX_DEPLOY_TARGETS: usize = 16;
+pub(crate) const MAX_DEPLOY_TARGETS: usize = 16;
 const IDENTITY_FILE: &str = "identity.pem";
 const PROFILE_MARKER: &str = "# ferrumgate-acme-profile=";
 
@@ -88,6 +88,10 @@ pub struct MigratedIdentity {
 }
 
 impl RawAcme {
+    pub fn migration_trust_file(&self) -> Option<&Path> {
+        self.ca_file.as_deref()
+    }
+
     /// Preserve the local destination layout as disabled directory targets.
     pub fn migration_deploy_targets(
         &self,
@@ -267,11 +271,32 @@ pub(crate) struct AcmeConfig {
     eab: Option<ExternalBinding>,
     dns01: Option<Dns01>,
     deploy: Vec<DeployTarget>,
+    directory_entry: Option<DirectoryEntry>,
+    pub challenge_ipv6_only: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DirectoryEntry {
+    config_dir: PathBuf,
+    key: String,
+    params: serde_json::Map<String, serde_json::Value>,
+    deploys: serde_json::Value,
+}
+
+impl DirectoryEntry {
+    fn matches(&self, cert: &crate::certs::model::Cert) -> bool {
+        cert.key == self.key
+            && cert.enable
+            && cert.source == crate::certs::model::CertSource::Acme
+            && cert.acme == self.params
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Managed {
     pub certificate: ArcSwapOption<ManagedCertificate>,
+    pub identity_changed: tokio::sync::Notify,
+    directory_registration: OnceLock<(DirectoryEntry, bool)>,
     #[cfg(unix)]
     deployment_changed: tokio::sync::Notify,
     challenges: RwLock<HashMap<String, (String, Bytes)>>,
@@ -281,6 +306,26 @@ pub(crate) struct ManagedCertificate {
     pub key: Arc<CertifiedKey>,
     pub starts: i64,
     pub expires: i64,
+    pub directory: Option<Arc<crate::certs::provider::LoadedCert>>,
+    pub issued_profile: Option<String>,
+}
+
+impl Managed {
+    pub fn register_directory(&self, config: &AcmeConfig, ready: bool) {
+        if let Some(entry) = &config.directory_entry {
+            let _ = self.directory_registration.set((entry.clone(), ready));
+        }
+    }
+
+    pub fn directory_status(
+        &self,
+        cert: &crate::certs::model::Cert,
+    ) -> (bool, Option<Arc<ManagedCertificate>>) {
+        match self.directory_registration.get() {
+            Some((entry, ready)) if entry.matches(cert) => (*ready, self.certificate.load_full()),
+            _ => (false, None),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -374,6 +419,137 @@ pub(crate) fn valid_eab_key_id(key_id: &str) -> bool {
 }
 
 impl AcmeConfig {
+    /// Only an explicit terms acknowledgment activates a directory issuer.
+    pub async fn from_directory(
+        config: &crate::certs::model::FileConfig,
+        dir: &Path,
+    ) -> Result<Option<Self>> {
+        use serde_json::Value;
+
+        let mut candidates = config
+            .certs
+            .iter()
+            .filter(|cert| crate::certs::validate::directory_http01_opt_in(cert));
+        let Some(cert) = candidates.next() else {
+            return Ok(None);
+        };
+        ensure!(
+            candidates.next().is_none(),
+            "only one directory HTTP-01 issuer can be active"
+        );
+        let string = |field| {
+            cert.acme
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        ensure!(
+            string("keyType").is_none_or(|key| key == "P256"),
+            "directory HTTP-01 uses P256 keys"
+        );
+        let directory = match (string("directoryUrl"), string("ca").unwrap_or("")) {
+            (Some(url), _) => Some(url.to_owned()),
+            (None, "letsencrypt") => Some("https://acme-v02.api.letsencrypt.org/directory".into()),
+            (None, "" | "letsencrypt-staging") => None,
+            _ => anyhow::bail!("directory HTTP-01 issuer requires directoryUrl"),
+        };
+        ensure!(
+            string("eabKid").is_none() && string("eabHmac").is_none(),
+            "directory HTTP-01 external account binding is unavailable"
+        );
+        let domains = serde_json::from_value(
+            cert.acme
+                .get("domains")
+                .cloned()
+                .context("HTTP-01 requires domains")?,
+        )
+        .context("invalid HTTP-01 domains")?;
+        let state_dir =
+            PathBuf::from(string("stateDir").context("HTTP-01 requires a private stateDir")?);
+        let port = cert.acme.get("httpPort").map_or(Ok(80), |value| {
+            value
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|&port| port > 0)
+                .context("httpPort must be a TCP port in 1..=65535")
+        })?;
+        let ipv6_only = string("network") == Some("tcp6");
+        let address = if ipv6_only {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        };
+        let profile = string("profile").map(str::to_owned);
+        let lead = if profile.as_deref() == Some("shortlived") {
+            config.settings.short_lived_renew_hours
+        } else {
+            config.settings.renew_before_days.clamp(1, 30) * 24
+        };
+        let mut compiled = Self::compile(
+            RawAcme {
+                domains,
+                email: string("email")
+                    .unwrap_or(&config.settings.default_email)
+                    .to_owned(),
+                accept_terms: true,
+                state_dir,
+                directory,
+                ca_file: string("caFile").map(PathBuf::from),
+                challenge_listen: Some(SocketAddr::new(address, port)),
+                renew_before_hours: Some(lead),
+                profile,
+                eab: None,
+                dns01: None,
+                deploy: Vec::new(),
+            },
+            dir,
+        )
+        .await?;
+        ensure!(
+            compiled.state_dir != dir && compiled.state_dir.starts_with(dir),
+            "HTTP-01 stateDir must be inside the configuration directory"
+        );
+        compiled.directory_entry = Some(DirectoryEntry {
+            config_dir: dir.to_owned(),
+            key: cert.key.clone(),
+            params: cert.acme.clone(),
+            deploys: serde_json::to_value(&cert.deploys)?,
+        });
+        if !config.settings.enable {
+            compiled.challenge_listen = None;
+        }
+        compiled.challenge_ipv6_only = ipv6_only;
+        Ok(Some(compiled))
+    }
+
+    pub fn add_directory_targets(&mut self, targets: Vec<(&str, DeployTarget)>) -> usize {
+        let Some(entry) = &self.directory_entry else {
+            return targets.len();
+        };
+        let total = targets.len();
+        self.deploy = targets
+            .into_iter()
+            .filter_map(|(key, target)| (entry.key == key).then_some(target))
+            .collect();
+        total - self.deploy.len()
+    }
+
+    pub fn can_order(&self) -> bool {
+        self.directory_entry.is_none() || self.challenge_listen.is_some()
+    }
+
+    async fn issuance_enabled(&self) -> bool {
+        let Some(entry) = &self.directory_entry else {
+            return true;
+        };
+        crate::dir_config::acme_outbound_permitted(&entry.config_dir).await
+            && crate::certs::read_config(&entry.config_dir)
+                .await
+                .is_ok_and(|config| {
+                    config.settings.enable && config.certs.iter().any(|cert| entry.matches(cert))
+                })
+    }
+
     pub async fn compile(raw: RawAcme, dir: &Path) -> Result<Self> {
         ensure!(raw.accept_terms, "ACME requires accept_terms = true");
         ensure!(
@@ -493,6 +669,8 @@ impl AcmeConfig {
             profile: raw.profile,
             eab,
             deploy,
+            directory_entry: None,
+            challenge_ipv6_only: false,
         })
     }
 
@@ -524,6 +702,9 @@ impl AcmeConfig {
             Some(bytes) => match self.parse_identity(&bytes) {
                 Ok((key, renew_at)) => {
                     managed.certificate.store(Some(Arc::new(key)));
+                    if self.directory_entry.is_some() {
+                        managed.identity_changed.notify_one();
+                    }
                     if stored_profile(&bytes) == self.profile.as_deref() {
                         renew_at
                     } else {
@@ -551,6 +732,10 @@ impl AcmeConfig {
             let remaining = renew_at.saturating_sub(unix_now());
             if remaining > 0 {
                 sleep(Duration::from_secs((remaining as u64).min(3600))).await;
+                continue;
+            }
+            if !self.issuance_enabled().await {
+                sleep(Duration::from_secs(30)).await;
                 continue;
             }
             match timeout(Duration::from_secs(360), self.issue(&managed, &lock)).await {
@@ -591,6 +776,19 @@ impl AcmeConfig {
         managed: &Managed,
         lock: &Arc<std::fs::File>,
     ) -> Result<()> {
+        if let Some(entry) = &self.directory_entry
+            && !crate::certs::read_config(&entry.config_dir)
+                .await
+                .is_ok_and(|config| {
+                    config.certs.iter().any(|cert| {
+                        entry.matches(cert)
+                            && serde_json::to_value(&cert.deploys)
+                                .is_ok_and(|deploys| deploys == entry.deploys)
+                    })
+                })
+        {
+            return Ok(());
+        }
         let Some(installed) = managed.certificate.load_full() else {
             return Ok(());
         };
@@ -681,6 +879,10 @@ impl AcmeConfig {
 
     async fn issue(&self, managed: &Managed, lock: &Arc<std::fs::File>) -> Result<i64> {
         let account = self.account(lock).await?;
+        ensure!(
+            self.issuance_enabled().await,
+            "ACME configuration changed before ordering"
+        );
         let mut dns = match &self.dns01 {
             Some(dns) => Some(dns.order(&self.state_dir, lock).await?),
             None => None,
@@ -771,13 +973,39 @@ impl AcmeConfig {
         let (certificate, renew_at) = self.parse_identity(bundle.as_bytes())?;
         persist_private(&self.state_dir, IDENTITY_FILE, lock, bundle.into_bytes()).await?;
         managed.certificate.store(Some(Arc::new(certificate)));
+        if self.directory_entry.is_some() {
+            managed.identity_changed.notify_one();
+        }
         #[cfg(unix)]
         managed.deployment_changed.notify_one();
         Ok(renew_at)
     }
 
     fn parse_identity(&self, bytes: &[u8]) -> Result<(ManagedCertificate, i64)> {
-        let certificate = validate_identity(bytes, &self.domains)?;
+        let mut certificate = validate_identity(bytes, &self.domains)?;
+        if let Some(entry) = &self.directory_entry {
+            let bundle = std::str::from_utf8(bytes)?;
+            let loaded = crate::certs::provider::LoadedCert::parse(&entry.key, bundle, bundle)?;
+            let mut names: std::collections::BTreeSet<_> = loaded
+                .info
+                .dns_names
+                .iter()
+                .map(|name| canonical_host(name).map(|name| name.into_owned()))
+                .collect::<Option<_>>()
+                .context("directory ACME certificate contains an invalid DNS SAN")?;
+            names.extend(loaded.info.ip_addresses.iter().map(|ip| match ip {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            }));
+            ensure!(
+                names.len() == self.domains.len()
+                    && self.domains.iter().all(|name| names.contains(name)),
+                "directory ACME certificate SANs must match configured identifiers"
+            );
+            certificate.key = loaded.tls.clone();
+            certificate.directory = Some(Arc::new(loaded));
+            certificate.issued_profile = stored_profile(bytes).map(str::to_owned);
+        }
         let lead = i64::from(self.renew_before_hours) * 3600;
         let renew_at =
             certificate.expires - lead.min((certificate.expires - certificate.starts) / 3);
@@ -817,6 +1045,8 @@ fn validate_identity(bytes: &[u8], domains: &[String]) -> Result<ManagedCertific
         key: Arc::new(key),
         starts,
         expires,
+        directory: None,
+        issued_profile: None,
     })
 }
 

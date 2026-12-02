@@ -356,19 +356,48 @@ async fn check_change(
         path: request.path,
         body: request.body,
     };
-    if change.path == "/api/webservice/listeners-enable" {
+    let web_listener = change
+        .path
+        .strip_prefix("/api/webservice/listeners/")
+        .and_then(|path| path.strip_suffix("/enable"))
+        .filter(|key| !key.is_empty() && !key.contains('/'));
+    if change.path == "/api/webservice/listeners-enable" || web_listener.is_some() {
         if change.method != "PUT" {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
-                "batch listener preflight requires PUT",
+                if web_listener.is_some() {
+                    "single-listener preflight requires PUT"
+                } else {
+                    "batch listener preflight requires PUT"
+                },
             ));
         }
         let check = state
             .listener_batch_checks
             .webservice
             .ok_or(CHECK_UNAVAILABLE)?;
+        let body = if let Some(key) = web_listener {
+            let key = percent_decode_str(key)
+                .decode_utf8()
+                .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"))?;
+            let enable = change
+                .body
+                .as_object()
+                .filter(|body| body.len() == 1)
+                .and_then(|body| body.get("enable"))
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "invalid Web listener enable candidate",
+                    )
+                })?;
+            serde_json::json!({"keys": [key], "enable": enable})
+        } else {
+            change.body
+        };
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
-            check(&state.confirm.store, &change.body, &state.signing_key)
+            check(&state.confirm.store, &body, &state.signing_key)
         })
         .await?;
     }

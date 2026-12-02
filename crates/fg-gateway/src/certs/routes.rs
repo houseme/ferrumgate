@@ -79,21 +79,60 @@ fn error(status: StatusCode, message: &str) -> hyper::Response<axum::body::Body>
 /// The certificate collection view masks stored PEM and exposes only
 /// known public fields of the untyped ACME configuration.
 pub fn list_view(config: &FileConfig, now: SystemTime) -> Value {
+    list(config, now, None)
+}
+
+pub(crate) fn list_view_with_runtime(
+    config: &FileConfig,
+    now: SystemTime,
+    state: &super::SslState,
+) -> Value {
+    list(config, now, Some(state))
+}
+
+fn list(config: &FileConfig, now: SystemTime, runtime: Option<&super::SslState>) -> Value {
     let mut settings = config.settings.clone();
     validate::normalize_settings(&mut settings);
     let certs: Vec<_> = config
         .certs
         .iter()
-        .map(|cert| view_cert(cert, &settings, now))
+        .map(|cert| view_cert(cert, &settings, now, runtime))
         .collect();
     json!({"certs": certs})
 }
 
-fn view_cert(cert: &Cert, settings: &ModelSettings, now: SystemTime) -> Value {
-    let info = crate::certs::info::CertInfo::parse(&cert.cert_pem).ok();
+fn view_cert(
+    cert: &Cert,
+    settings: &ModelSettings,
+    now: SystemTime,
+    runtime: Option<&super::SslState>,
+) -> Value {
+    let (issuer_available, managed) =
+        runtime.map_or((false, None), |state| state.acme_status(cert));
+    let installed = managed.as_ref().and_then(|cert| cert.directory.as_deref());
+    let saved = if installed.is_none() {
+        crate::certs::info::CertInfo::parse(&cert.cert_pem).ok()
+    } else {
+        None
+    };
+    let info = installed.map(|cert| &cert.info).or(saved.as_ref());
     let is_acme = cert.source == CertSource::Acme;
     let renewal_reason = is_acme
-        .then(|| super::renewal_reason(cert, info.as_ref(), settings, now))
+        .then(|| {
+            if let Some(managed) = &managed
+                && installed.is_some()
+            {
+                super::renewal_reason_for(
+                    cert,
+                    info,
+                    managed.issued_profile.as_deref().unwrap_or(""),
+                    settings,
+                    now,
+                )
+            } else {
+                super::renewal_reason(cert, info, settings, now)
+            }
+        })
         .flatten();
     let not_after = info.as_ref().and_then(|info| info.not_after);
     let issuer = info
@@ -102,7 +141,7 @@ fn view_cert(cert: &Cert, settings: &ModelSettings, now: SystemTime) -> Value {
         .unwrap_or_default();
     let mut domains = Vec::new();
     if let Some(info) = info {
-        domains = info.dns_names;
+        domains.clone_from(&info.dns_names);
         domains.extend(info.ip_addresses.iter().map(ToString::to_string));
     }
     let masked = |pem: &str| {
@@ -134,7 +173,7 @@ fn view_cert(cert: &Cert, settings: &ModelSettings, now: SystemTime) -> Value {
         "needsRenewal": renewal_reason.is_some(),
         "acmeRenewal": is_acme.then(|| json!({
             "automaticEnabled": settings.enable && cert.enable,
-            "issuerAvailable": false,
+            "issuerAvailable": issuer_available,
             "reason": renewal_reason,
         })),
         "updatedAt": cert.updated_at.map(humantime),
