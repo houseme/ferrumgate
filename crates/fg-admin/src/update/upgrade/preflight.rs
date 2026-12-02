@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use axum::{
     Json,
@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 use super::{
     artifact::{self, PROOF_HEADER, ProofSigner},
     download::{MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY, SignatureVerifier, signed_checksum_for},
+    stage,
 };
 use crate::{ApiError, ApiJson, ApiRouter, RouteModels, http::run_blocking};
 
@@ -74,16 +75,29 @@ impl ChecksumsPreflight {
 /// Verifies a release manifest using independent build-time trust and returns
 /// the signed checksum of one listed artifact.
 pub fn mount_checksums_preflight(router: ApiRouter) -> ApiRouter {
+    mount_with_build_trust(router, None)
+}
+
+/// Mounts the release verification and private staging routes for a configuration root.
+pub fn mount_checksums_preflight_with_staging(router: ApiRouter, config_dir: &Path) -> ApiRouter {
+    mount_with_build_trust(router, Some(config_dir))
+}
+
+fn mount_with_build_trust(router: ApiRouter, config_dir: Option<&Path>) -> ApiRouter {
     let keys = fg_release_sig::trusted_keys();
     let verifier = (!keys.is_empty()).then(|| {
         Arc::new(SignatureVerifier::from_minisign_keys(
             keys.into_iter().map(str::to_owned).collect(),
         ))
     });
-    mount_with_verifier(router, verifier)
+    mount_with_verifier(router, verifier, config_dir)
 }
 
-fn mount_with_verifier(router: ApiRouter, verifier: Option<Arc<SignatureVerifier>>) -> ApiRouter {
+fn mount_with_verifier(
+    router: ApiRouter,
+    verifier: Option<Arc<SignatureVerifier>>,
+    config_dir: Option<&Path>,
+) -> ApiRouter {
     let proofs = verifier
         .as_ref()
         .and_then(|_| ProofSigner::new())
@@ -142,7 +156,9 @@ fn mount_with_verifier(router: ApiRouter, verifier: Option<Arc<SignatureVerifier
             Ok::<_, ApiError>((headers, Json(result)))
         },
     );
-    artifact::mount(router, proofs)
+    let uploads = Arc::new(Semaphore::new(1));
+    let router = artifact::mount(router, proofs.clone(), uploads.clone());
+    stage::mount(router, proofs, uploads, config_dir)
 }
 
 #[cfg(test)]
@@ -226,6 +242,7 @@ mod tests {
     -> anyhow::Result<()> {
         const MANIFEST_PATH: &str = "/api/system/upgrade/checksums/preflight";
         const ARTIFACT_PATH: &str = "/api/system/upgrade/artifact/verify";
+        let config = tempfile::tempdir()?;
         let key = SecretKey::from_seed(KeyId([23; 8]), [9; 32]);
         let verifier = Arc::new(SignatureVerifier::from_minisign_keys(vec![
             key.public_key().to_pub_file("fixture signing trust"),
@@ -238,6 +255,7 @@ mod tests {
                     .map(|_| crate::Principal::Session { read_only: false })
             }),
             Some(verifier),
+            Some(config.path()),
         )
         .finish()
         .router;
@@ -270,19 +288,23 @@ mod tests {
         assert_eq!(prepared.0, StatusCode::OK);
         let proof = prepared.1[PROOF_HEADER].to_str()?;
         assert_eq!(prepared.1[header::CACHE_CONTROL], "no-store");
-        let upload = |proof: &str, pieces: &'static [&'static [u8]]| {
+        let upload = |path: &str, proof: &str, pieces: &'static [&'static [u8]]| {
             // A stream with no exact length hint takes the chunked upload path.
             let frames = tokio_stream::iter(pieces.iter().map(|piece| {
                 Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(piece)))
             }));
-            Request::post(ARTIFACT_PATH)
+            Request::post(path)
                 .header(header::HOST, address.to_string())
                 .header(header::COOKIE, "fixture=session")
                 .header(header::CONTENT_TYPE, "application/octet-stream")
                 .header(PROOF_HEADER, proof)
                 .body(Body::new(http_body_util::StreamBody::new(frames)))
         };
-        let receipt = send(address, upload(proof, &[b"fixture ", b"artifact"])?).await?;
+        let receipt = send(
+            address,
+            upload(ARTIFACT_PATH, proof, &[b"fixture ", b"artifact"])?,
+        )
+        .await?;
         assert_eq!(receipt.0, StatusCode::OK);
         assert_eq!(receipt.1[header::CACHE_CONTROL], "no-store");
         assert_eq!(
@@ -290,26 +312,90 @@ mod tests {
             json!({"artifact":artifact, "sha256":sha256, "bytes":16})
         );
 
-        let mismatch = send(address, upload(proof, &[b"other"])?).await?;
+        let mismatch = send(address, upload(ARTIFACT_PATH, proof, &[b"other"])?).await?;
         assert_eq!(mismatch.0, StatusCode::CONFLICT);
         assert!(!mismatch.2.to_string().contains("other"));
         let tampered = proof.replace(artifact, "different.tar.gz");
         assert_eq!(
-            send(address, upload(&tampered, &[b"fixture artifact"])?)
-                .await?
-                .0,
+            send(
+                address,
+                upload(ARTIFACT_PATH, &tampered, &[b"fixture artifact"])?
+            )
+            .await?
+            .0,
             StatusCode::BAD_REQUEST
         );
         assert_eq!(
-            send(address, upload(proof, &[])?).await?.0,
+            send(address, upload(ARTIFACT_PATH, proof, &[])?).await?.0,
             StatusCode::BAD_REQUEST
         );
-        let mut unauthenticated = upload(proof, &[b"fixture artifact"])?;
+        let mut unauthenticated = upload(ARTIFACT_PATH, proof, &[b"fixture artifact"])?;
         unauthenticated.headers_mut().remove(header::COOKIE);
         assert_eq!(
             send(address, unauthenticated).await?.0,
             StatusCode::UNAUTHORIZED
         );
+
+        #[cfg(unix)]
+        {
+            const STAGE: &str = "/api/system/upgrade/artifact/stage";
+            let request = |method, path: &str| {
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header(header::HOST, address.to_string())
+                    .header(header::COOKIE, "fixture=session")
+                    .body(Body::empty())
+            };
+            assert_eq!(
+                send(address, upload(STAGE, proof, &[b"other"])?).await?.0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(std::fs::read_dir(config.path())?.count(), 0);
+            assert_eq!(
+                send(address, request(Method::GET, STAGE)?).await?.0,
+                StatusCode::NOT_FOUND
+            );
+            let (status, headers, staged) =
+                send(address, upload(STAGE, proof, &[b"fixture ", b"artifact"])?).await?;
+            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert_eq!(staged["artifact"], artifact);
+            assert_eq!(staged["sha256"], sha256);
+            assert_eq!(staged["bytes"], 16);
+            let id = staged["id"].as_str().unwrap();
+            assert_eq!(id.len(), 32);
+            assert_eq!(std::fs::read_dir(config.path())?.count(), 0);
+            assert_eq!(
+                send(address, upload(STAGE, proof, &[b"fixture artifact"])?)
+                    .await?
+                    .0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                send(
+                    address,
+                    request(Method::DELETE, &format!("{STAGE}?id=stale"))?
+                )
+                .await?
+                .0,
+                StatusCode::NOT_FOUND
+            );
+            assert_eq!(send(address, request(Method::GET, STAGE)?).await?.2, staged);
+            assert_eq!(
+                send(
+                    address,
+                    request(Method::DELETE, &format!("{STAGE}?id={id}"))?
+                )
+                .await?
+                .0,
+                StatusCode::NO_CONTENT
+            );
+            assert_eq!(
+                send(address, request(Method::GET, STAGE)?).await?.0,
+                StatusCode::NOT_FOUND
+            );
+        }
         server.abort();
         Ok(())
     }
@@ -324,11 +410,13 @@ mod tests {
                 hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
             tokio::spawn(connection);
             let (parts, body) = sender.send_request(request).await?.into_parts();
-            Ok((
-                parts.status,
-                parts.headers,
-                serde_json::from_slice(&body.collect().await?.to_bytes())?,
-            ))
+            let bytes = body.collect().await?.to_bytes();
+            let value = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes)?
+            };
+            Ok((parts.status, parts.headers, value))
         })
         .await?
     }

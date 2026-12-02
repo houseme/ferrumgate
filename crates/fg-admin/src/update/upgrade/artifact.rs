@@ -22,14 +22,14 @@ use crate::{ApiError, ApiRouter, RouteModels};
 
 pub(super) const PROOF_HEADER: &str = "x-ferrumgate-artifact-proof";
 const PROOF_TTL: Duration = Duration::from_secs(10 * 60);
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub(super) const UPLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const VERIFY_PATH: &str = "/api/system/upgrade/artifact/verify";
-const MAX_PROOF_BYTES: usize = 512;
+pub(super) const MAX_PROOF_BYTES: usize = 512;
 pub(super) const UNAVAILABLE: ApiError = ApiError::new(
     StatusCode::SERVICE_UNAVAILABLE,
     "release artifact verification is unavailable",
 );
-const INVALID_PROOF: ApiError = ApiError::new(
+pub(super) const INVALID_PROOF: ApiError = ApiError::new(
     StatusCode::BAD_REQUEST,
     "invalid or expired release artifact proof",
 );
@@ -57,7 +57,7 @@ impl ProofSigner {
         format!("{payload}.{tag}")
     }
 
-    fn verify<'a>(&self, proof: &'a str) -> Option<(&'a str, [u8; 32])> {
+    pub(super) fn verify<'a>(&self, proof: &'a str) -> Option<(&'a str, [u8; 32])> {
         if proof.len() > MAX_PROOF_BYTES {
             return None;
         }
@@ -88,8 +88,11 @@ struct VerifiedArtifact {
     bytes: u64,
 }
 
-pub(super) fn mount(router: ApiRouter, proofs: Option<Arc<ProofSigner>>) -> ApiRouter {
-    let uploads = Arc::new(Semaphore::new(1));
+pub(super) fn mount(
+    router: ApiRouter,
+    proofs: Option<Arc<ProofSigner>>,
+    uploads: Arc<Semaphore>,
+) -> ApiRouter {
     let mut models = RouteModels::default()
         .binary_request()
         .response::<VerifiedArtifact>()
@@ -132,25 +135,7 @@ pub(super) fn mount(router: ApiRouter, proofs: Option<Arc<ProofSigner>>) -> ApiR
         models,
         move |headers: HeaderMap, body: Body| async move {
             let proofs = proofs.ok_or(UNAVAILABLE)?;
-            if !headers
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|media| media.eq_ignore_ascii_case("application/octet-stream"))
-                || headers.contains_key(header::CONTENT_ENCODING)
-            {
-                return Err(ApiError::new(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "expected raw application/octet-stream bytes",
-                ));
-            }
-            let mut fields = headers.get_all(PROOF_HEADER).iter();
-            let proof = fields
-                .next()
-                .and_then(|value| value.to_str().ok())
-                .ok_or(INVALID_PROOF)?;
-            if fields.next().is_some() {
-                return Err(INVALID_PROOF);
-            }
+            let proof = upload_proof(&headers)?;
             let (artifact, expected) = proofs.verify(proof).ok_or(INVALID_PROOF)?;
             let _permit = uploads.try_acquire().map_err(|_| {
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "verification is busy")
@@ -176,6 +161,29 @@ pub(super) fn mount(router: ApiRouter, proofs: Option<Arc<ProofSigner>>) -> ApiR
             ))
         },
     )
+}
+
+pub(super) fn upload_proof(headers: &HeaderMap) -> Result<&str, ApiError> {
+    if !headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|media| media.eq_ignore_ascii_case("application/octet-stream"))
+        || headers.contains_key(header::CONTENT_ENCODING)
+    {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected raw application/octet-stream bytes",
+        ));
+    }
+    let mut fields = headers.get_all(PROOF_HEADER).iter();
+    let proof = fields
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .ok_or(INVALID_PROOF)?;
+    if fields.next().is_some() {
+        return Err(INVALID_PROOF);
+    }
+    Ok(proof)
 }
 
 async fn hash_upload(mut body: Body) -> Result<([u8; 32], u64), ApiError> {

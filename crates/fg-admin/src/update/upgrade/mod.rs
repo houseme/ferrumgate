@@ -5,10 +5,11 @@ mod artifact;
 pub mod download;
 pub mod install;
 mod preflight;
+mod stage;
 pub mod status;
 pub mod support;
 
-pub use preflight::mount_checksums_preflight;
+pub use preflight::{mount_checksums_preflight, mount_checksums_preflight_with_staging};
 
 use std::{cmp::Ordering, sync::Arc, time::Duration};
 

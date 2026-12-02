@@ -23,6 +23,7 @@ use tokio::{
 };
 
 const PATH: &str = "/api/system/upgrade/artifact/verify";
+const STAGE_PATH: &str = "/api/system/upgrade/artifact/stage";
 const PROOF_HEADER: &str = "x-ferrumgate-artifact-proof";
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -84,7 +85,7 @@ async fn release_artifact_verification_requires_admin_session_and_build_trust() 
         anyhow::bail!("management listener did not start")
     })
     .await??;
-    let request = |method, path| {
+    let request = |method, path: &str| {
         Request::builder()
             .method(method)
             .uri(path)
@@ -105,6 +106,15 @@ async fn release_artifact_verification_requires_admin_session_and_build_trust() 
     assert_eq!(operation["requestBody"]["required"], true);
     assert_eq!(operation["parameters"][0]["name"], PROOF_HEADER);
     assert_eq!(operation["parameters"][0]["required"], true);
+    for method in ["get", "post", "delete"] {
+        let operation = &schema["paths"][STAGE_PATH][method];
+        assert_eq!(operation["x-required-scope"], "!denied");
+        assert_eq!(operation["x-token-allowed"], false);
+    }
+    assert_eq!(
+        schema["paths"][STAGE_PATH]["post"]["x-upload-max-bytes"],
+        128 << 20
+    );
 
     for identity in [
         None,
@@ -112,26 +122,51 @@ async fn release_artifact_verification_requires_admin_session_and_build_trust() 
         Some((&header::AUTHORIZATION, &token)),
         Some((&header::COOKIE, &admin)),
     ] {
-        let mut request = request(Method::POST, PATH)
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header(PROOF_HEADER, "malformed-fixture-proof");
-        if let Some((header, value)) = identity {
-            request = request.header(header, value);
-        }
-        let (status, body) = send(
-            address,
-            request.body(Full::new(Bytes::from_static(b"fixture bytes")))?,
-        )
-        .await?;
-        let expected = match identity {
-            None => StatusCode::UNAUTHORIZED,
-            Some((_, value)) if value != &admin => StatusCode::FORBIDDEN,
-            Some(_) if fg_release_sig::trusted_keys().is_empty() => StatusCode::SERVICE_UNAVAILABLE,
-            Some(_) => StatusCode::BAD_REQUEST,
+        let denial = match identity {
+            None => Some(StatusCode::UNAUTHORIZED),
+            Some((_, value)) if value != &admin => Some(StatusCode::FORBIDDEN),
+            _ => None,
         };
-        assert_eq!(status, expected);
-        assert!(!body.to_string().contains("malformed-fixture-proof"));
-        assert!(!body.to_string().contains("fixture bytes"));
+        for path in [PATH, STAGE_PATH] {
+            let mut request = request(Method::POST, path)
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(PROOF_HEADER, "malformed-fixture-proof");
+            if let Some((header, value)) = identity {
+                request = request.header(header, value);
+            }
+            let (status, body) = send(
+                address,
+                request.body(Full::new(Bytes::from_static(b"fixture bytes")))?,
+            )
+            .await?;
+            let expected = denial.unwrap_or_else(|| {
+                if fg_release_sig::trusted_keys().is_empty() || (path == STAGE_PATH && !cfg!(unix))
+                {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                }
+            });
+            assert_eq!(status, expected, "{path}");
+            assert!(!body.to_string().contains("malformed-fixture-proof"));
+            assert!(!body.to_string().contains("fixture bytes"));
+        }
+        let delete_path = format!("{STAGE_PATH}?id={}", "0".repeat(32));
+        for (method, path) in [(Method::GET, STAGE_PATH), (Method::DELETE, &delete_path)] {
+            let mut request = request(method, path);
+            if let Some((header, value)) = identity {
+                request = request.header(header, value);
+            }
+            let (status, _) = send(address, request.body(Full::new(Bytes::new()))?).await?;
+            let expected = denial.unwrap_or_else(|| {
+                if fg_release_sig::trusted_keys().is_empty() || !cfg!(unix) {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            });
+            assert_eq!(status, expected, "{path}");
+        }
     }
     child.kill().await?;
     Ok(())
