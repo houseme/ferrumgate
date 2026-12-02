@@ -249,9 +249,9 @@ fn linux_reader(parent: Option<u32>, baselines: LinuxBaselines) -> RawReader {
         let Some(pid) = handle.pid else {
             return RawProc::default();
         };
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
+        let stat = fs::read(format!("/proc/{pid}/stat"))
             .ok()
-            .and_then(|text| linux_stat(&text))
+            .and_then(|bytes| linux_stat(&bytes))
             .filter(|stat| parent.is_none_or(|parent| parent == stat.parent));
         let now = Instant::now();
         let mut baselines = baselines.lock().expect("proc baselines poisoned");
@@ -296,12 +296,19 @@ impl LinuxProc {
     }
 }
 
-/// Parse fields 4, 14–15, 22 and 24 after the parenthesized command.
+/// Parse fields 3–4, 14–15, 22 and 24 after the parenthesized command.
 #[cfg(any(target_os = "linux", test))]
-fn linux_stat(stat: &str) -> Option<LinuxProc> {
-    let after_command = stat.rsplit_once(')')?.1;
-    let mut fields = after_command.split_whitespace();
-    let parent = fields.nth(1)?.parse().ok()?;
+fn linux_stat(stat: &[u8]) -> Option<LinuxProc> {
+    // The kernel prints comm verbatim, so it can contain non-UTF-8 bytes and
+    // closing parentheses. Only the fields after the last ')' are parsed.
+    let command_end = stat.iter().rposition(|byte| *byte == b')')?;
+    let mut fields = std::str::from_utf8(&stat[command_end + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    if matches!(fields.next()?, "Z" | "X" | "x") {
+        return None;
+    }
+    let parent = fields.next()?.parse().ok()?;
     let utime: u64 = fields.nth(9)?.parse().ok()?;
     let stime: u64 = fields.next()?.parse().ok()?;
     let start_ticks = fields.nth(6)?.parse().ok()?;
@@ -608,7 +615,7 @@ mod tests {
 
     #[test]
     fn linux_stat_uses_kernel_start_time_for_cpu_baseline() {
-        let line = "123 (my ) proc) R 1 2 3 4 5 6 7 8 9 10 40 15 17 0 0 0 0 0 27 32 8";
+        let line = b"123 (my ) \xffproc) R 1 2 3 4 5 6 7 8 9 10 40 15 17 0 0 0 0 0 27 32 8";
         let stat = linux_stat(line).expect("valid stat");
         assert_eq!(
             stat,
@@ -629,7 +636,13 @@ mod tests {
             None
         );
         assert_eq!(LinuxProc { ticks: 54, ..stat }.cpu_delta(stat), None);
-        assert_eq!(linux_stat("garbage"), None);
+        assert_eq!(linux_stat(b"garbage"), None);
+        let mut dead = *line;
+        let state = line.iter().position(|byte| *byte == b'R').unwrap();
+        for exit_state in *b"ZXx" {
+            dead[state] = exit_state;
+            assert_eq!(linux_stat(&dead), None);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -653,5 +666,55 @@ mod tests {
         registered.instance = "fixture".into();
         registered.program = "quantum --token hidden".into();
         assert!(registered_process(registered).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_reader_drops_cpu_baseline_before_reaping_zombie() -> std::io::Result<()> {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+        let temporary = tempfile::tempdir()?;
+        let executable = temporary
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"sleep\xff)"));
+        symlink("/bin/sleep", &executable)?;
+        let mut child = std::process::Command::new(executable).arg("45").spawn()?;
+        let pid = child.id();
+        let path = format!("/proc/{pid}/stat");
+        let process = handle("perf:child", Some(pid));
+        let baselines = LinuxBaselines::default();
+        let read = linux_reader(Some(std::process::id()), Arc::clone(&baselines));
+        let report = (|| {
+            let original_stat = fs::read(&path)?;
+            let first = read(&process);
+            let second = read(&process);
+            child.kill()?;
+            let start_wait = Instant::now();
+            let exited = loop {
+                if fs::read(&path)?
+                    .rsplit(|byte| *byte == b')')
+                    .next()
+                    .is_some_and(|fields| fields.starts_with(b" Z "))
+                {
+                    break true;
+                }
+                if start_wait.elapsed() >= Duration::from_secs(2) {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            Ok::<_, std::io::Error>((original_stat, first, second, exited, read(&process)))
+        })();
+        let _ = child.kill();
+        child.wait()?;
+        let (original_stat, first, second, exited, dead) = report?;
+        assert!(std::str::from_utf8(&original_stat).is_err());
+        assert!(first.rss_bytes.is_some());
+        assert!(first.cpu_percent.is_none());
+        assert!(second.cpu_percent.is_some_and(|value| value >= 0.0));
+        assert!(exited, "the child must be sampled before reaping");
+        assert_eq!(dead, RawProc::default());
+        assert!(!baselines.lock().unwrap().contains_key(&pid));
+        Ok(())
     }
 }

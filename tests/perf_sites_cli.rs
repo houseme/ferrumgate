@@ -193,16 +193,25 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
     drop(tokens);
 
     let ports = free_tcp_ports(
-        if cfg!(all(target_os = "macos", feature = "mod-filebrowser")) {
+        if cfg!(all(
+            any(target_os = "linux", target_os = "macos"),
+            feature = "mod-filebrowser"
+        )) {
             2
         } else {
             1
         },
     )?;
     let port = ports[0];
-    #[cfg(all(target_os = "macos", feature = "mod-filebrowser"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "mod-filebrowser"
+    ))]
     let managed_fixture = tempfile::tempdir()?;
-    #[cfg(all(target_os = "macos", feature = "mod-filebrowser"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "mod-filebrowser"
+    ))]
     {
         let executable = managed_fixture.path().join("filebrowser-perf-fixture");
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -459,7 +468,10 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
     })
     .await
     .context("site replacement after reload")??;
-    #[cfg(all(target_os = "macos", feature = "mod-filebrowser"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        feature = "mod-filebrowser"
+    ))]
     {
         const PROCESSES: &str = "/api/perf/processes?scope=filebrowser";
         assert_eq!(
