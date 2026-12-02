@@ -154,6 +154,7 @@ enum UploadPreflightMode {
 enum LocalRestorePolicy {
     Retention,
     Schedule,
+    ScheduleAndRetention,
 }
 
 impl Drop for RunningGuard {
@@ -1052,6 +1053,26 @@ impl BackupManager {
         .await
     }
 
+    /// Restores the explicit local schedule and both retention fields together.
+    /// The saved policy takes effect when the process next starts.
+    #[cfg(unix)]
+    pub async fn restore_candidate_schedule_and_retention(
+        self: &Arc<Self>,
+        candidate_id: String,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> Result<bool, ManagerError> {
+        self.restore_candidate_local_policy(
+            candidate_id,
+            password,
+            archive_sha256,
+            configuration_revision,
+            LocalRestorePolicy::ScheduleAndRetention,
+        )
+        .await
+    }
+
     #[cfg(unix)]
     async fn restore_candidate_local_policy(
         self: &Arc<Self>,
@@ -1086,6 +1107,8 @@ impl BackupManager {
         let manager = self.clone();
         tokio::task::spawn_blocking(move || {
             let (_permit, _lock) = (permit, lock);
+            let restore_schedule = !matches!(policy, LocalRestorePolicy::Retention);
+            let restore_retention = !matches!(policy, LocalRestorePolicy::Schedule);
             let digest = crate::download::preflight_archive_digest(&bytes, &cancel)?;
             let zip = restore::preflight_zip(bytes, password.as_deref())?;
             let store = &manager.store;
@@ -1113,15 +1136,23 @@ impl BackupManager {
             let compared =
                 downloads.compare_restore_archive(&zip, digest, true, &cancel, |entry| {
                     if entry.name == "backup.json" {
-                        if matches!(policy, LocalRestorePolicy::Schedule) {
+                        if restore_schedule {
                             let original: serde_json::Value = serde_json::from_slice(&entry.data)
                                 .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
-                            if !original["settings"]["schedule"]
+                            let settings = &original["settings"];
+                            if !settings["schedule"]
                                 .as_str()
                                 .is_some_and(|schedule| !schedule.trim().is_empty())
                             {
                                 return Err(ManagerError::BadRequest(
                                     "backup schedule restore requires an explicit archived schedule".into(),
+                                ));
+                            }
+                            if restore_retention
+                                && (!settings["keepCount"].is_u64() || !settings["keepDays"].is_u64())
+                            {
+                                return Err(ManagerError::BadRequest(
+                                    "combined backup restore requires explicit archived keepCount and keepDays".into(),
                                 ));
                             }
                         }
@@ -1138,11 +1169,10 @@ impl BackupManager {
                 ManagerError::BadRequest("restore archive does not contain backup settings".into())
             })?;
             let current = local_restore_settings(&raw)?;
-            let changed = match policy {
-                LocalRestorePolicy::Retention => (current.keep_count, current.keep_days)
-                    != (archived.keep_count, archived.keep_days),
-                LocalRestorePolicy::Schedule => current.schedule != archived.schedule,
-            };
+            let retention_changed = restore_retention
+                && (current.keep_count, current.keep_days) != (archived.keep_count, archived.keep_days);
+            let schedule_changed = restore_schedule && current.schedule != archived.schedule;
+            let changed = retention_changed || schedule_changed;
             let mut document: serde_json::Value = serde_json::from_slice(&raw)
                 .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
             if changed {
@@ -1151,14 +1181,12 @@ impl BackupManager {
                     .ok_or_else(|| ManagerError::BadRequest("invalid backup settings".into()))?
                     .entry("settings")
                     .or_insert_with(|| serde_json::json!({}));
-                match policy {
-                    LocalRestorePolicy::Retention => {
-                        settings["keepCount"] = archived.keep_count.into();
-                        settings["keepDays"] = archived.keep_days.into();
-                    }
-                    LocalRestorePolicy::Schedule => {
-                        settings["schedule"] = archived.schedule.into();
-                    }
+                if retention_changed {
+                    settings["keepCount"] = archived.keep_count.into();
+                    settings["keepDays"] = archived.keep_days.into();
+                }
+                if schedule_changed {
+                    settings["schedule"] = archived.schedule.into();
                 }
             }
             downloads.ensure_live_config_dir(store.dir())?;

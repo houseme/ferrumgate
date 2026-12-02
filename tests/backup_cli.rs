@@ -1668,8 +1668,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
 }
 
 #[tokio::test]
-async fn restores_observed_local_backup_retention_and_schedule_and_can_roll_them_back() -> Result<()>
-{
+async fn restores_observed_local_backup_policy_and_can_roll_it_back() -> Result<()> {
     use std::{
         collections::BTreeMap,
         time::{Duration, SystemTime},
@@ -1677,6 +1676,8 @@ async fn restores_observed_local_backup_retention_and_schedule_and_can_roll_them
 
     const APPLY: &str = "/api/system/restore/candidate/apply-backup-retention";
     const APPLY_SCHEDULE: &str = "/api/system/restore/candidate/apply-backup-schedule";
+    const APPLY_COMBINED: &str =
+        "/api/system/restore/candidate/apply-backup-schedule-and-retention";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save("storage", &json!({}))?;
@@ -1959,6 +1960,117 @@ async fn restores_observed_local_backup_retention_and_schedule_and_can_roll_them
     );
     assert_eq!(store.versions("backup")?.len(), 2);
 
+    let before_combined = store.load_raw("backup")?.context("restored schedule")?;
+    let apply_combined = async |identity, request: &Value| {
+        call(
+            Method::POST,
+            APPLY_COMBINED,
+            identity,
+            Bytes::from(request.to_string()),
+        )
+        .await
+    };
+    for settings in [
+        json!({"schedule":"not a schedule","keepCount":5,"keepDays":8}),
+        json!({"schedule":"@daily","keepCount":5,"keepDays":u32::MAX}),
+        json!({"schedule":"@daily","keepCount":5}),
+        json!({"keepCount":5,"keepDays":8}),
+    ] {
+        std::fs::write(
+            source.path().join("backup.json"),
+            serde_json::to_vec(&json!({"settings": settings}))?,
+        )?;
+        let invalid = Bytes::from(fg_backup::archive::pack_config_dir(
+            source.path(),
+            OffsetDateTime::now_utc(),
+        )?);
+        let request = stage_archive(&invalid).await?;
+        assert_eq!(
+            apply_combined(admin, &request).await?.0.status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(store.load_raw("backup")?, Some(before_combined.clone()));
+        assert_eq!(store.versions("backup")?.len(), 2);
+        let discard = format!(
+            "{CANDIDATE_PATH}?candidateId={}",
+            request["candidateId"]
+                .as_str()
+                .context("invalid combined candidate ID")?
+        );
+        assert_eq!(
+            call(Method::DELETE, &discard, admin, Bytes::new())
+                .await?
+                .0
+                .status,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    std::fs::write(
+        source.path().join("backup.json"),
+        br#"{"settings":{"schedule":"@daily","keepCount":5,"keepDays":8,"enable":true}}"#,
+    )?;
+    let combined = Bytes::from(fg_backup::archive::pack_config_dir(
+        source.path(),
+        OffsetDateTime::now_utc(),
+    )?);
+    let selected = stage_archive(&combined).await?;
+    assert_eq!(
+        apply_combined(Some(("authorization", bearer.as_str())), &selected)
+            .await?
+            .0
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    let mut wrong_revision = selected.clone();
+    wrong_revision["configurationRevision"] = json!("0".repeat(64));
+    assert_eq!(
+        apply_combined(admin, &wrong_revision).await?.0.status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("backup")?, Some(before_combined.clone()));
+    assert_eq!(store.versions("backup")?.len(), 2);
+
+    let (parts, body) = apply_combined(admin, &selected).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"changed": true})
+    );
+    assert_eq!(
+        apply_combined(admin, &selected).await?.0.status,
+        StatusCode::NOT_FOUND
+    );
+    restored["settings"]["schedule"] = json!("@daily");
+    restored["settings"]["keepCount"] = json!(5);
+    restored["settings"]["keepDays"] = json!(8);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&store.load_raw("backup")?.context("combined restore")?)?,
+        restored
+    );
+    assert_eq!(store.load_raw("account")?, account);
+    assert_eq!(store.load_raw("tokens")?, tokens);
+    assert_eq!(store.load_raw("ferrumgate")?, settings);
+    let combined_versions = store.versions("backup")?;
+    assert_eq!(combined_versions.len(), 3);
+    let combined_version = combined_versions
+        .into_iter()
+        .find(|version| version.id != versions[0].id && version.id != schedule_version.id)
+        .context("combined restore history")?;
+    assert_eq!(
+        store.read_version("backup", &combined_version.id)?,
+        before_combined
+    );
+    let (parts, body) = apply_combined(admin, &stage_archive(&combined).await?).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert!(!parts.headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"changed": false})
+    );
+    assert_eq!(store.versions("backup")?.len(), 3);
+
     let active_schedule = async |address: SocketAddr| -> Result<Value> {
         let (parts, body) = send_once(
             address,
@@ -1992,10 +2104,10 @@ async fn restores_observed_local_backup_retention_and_schedule_and_can_roll_them
     );
     stop_backup(&mut child).await?;
     let (mut child, address, _logs) = start_backup(directory.path(), &[]).await?;
-    assert_eq!(active(address).await?["keepCount"], 3);
-    assert_eq!(active(address).await?["keepDays"], 42);
+    assert_eq!(active(address).await?["keepCount"], 5);
+    assert_eq!(active(address).await?["keepDays"], 8);
     let status = active_schedule(address).await?;
-    assert_eq!(status["schedule"], "@hourly");
+    assert_eq!(status["schedule"], "@daily");
     assert_eq!(status["enabled"], false);
     assert!(status["nextRunAt"].is_null());
     stop_backup(&mut child).await?;
@@ -2013,6 +2125,8 @@ async fn restores_observed_local_backup_retention_and_schedule_and_can_roll_them
         assert!(rollback.status.success(), "{:?}", rollback.stderr);
         Ok(())
     };
+    rollback_to(&combined_version.id.to_string()).await?;
+    assert_eq!(store.load_raw("backup")?, Some(before_combined));
     rollback_to(&schedule_version.id.to_string()).await?;
     assert_eq!(store.load_raw("backup")?, Some(before_schedule));
     let version = versions[0].id.to_string();
