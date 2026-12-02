@@ -3,8 +3,11 @@
 
 pub mod download;
 pub mod install;
+mod preflight;
 pub mod status;
 pub mod support;
+
+pub use preflight::mount_checksums_preflight;
 
 use std::{cmp::Ordering, sync::Arc, time::Duration};
 

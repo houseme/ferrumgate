@@ -758,6 +758,7 @@ pub(crate) fn export_api_docs(
         fg_admin::update::UpdateCache::default(),
         env!("CARGO_PKG_VERSION"),
     );
+    let router = fg_admin::update::upgrade::mount_checksums_preflight(router);
     let catalogue = fg_admin::SystemRoutes {
         config_dir: store.dir().to_owned(),
         modules: Arc::new((MANAGEMENT_REGISTRY, enabled)),

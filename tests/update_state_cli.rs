@@ -19,6 +19,7 @@ use tokio::{
 };
 
 const STATE: &str = "/api/system/update/state";
+const CHECKSUMS_PREFLIGHT: &str = "/api/system/upgrade/checksums/preflight";
 
 #[tokio::test]
 async fn cached_update_state_is_scoped_available_in_demo_and_safe_to_display() -> Result<()> {
@@ -197,11 +198,25 @@ async fn cached_state_case(demo: bool, restricted: bool, opt_in: bool) -> Result
         let manual = "/api/system/update";
         if demo {
             assert!(doc["paths"][manual].is_null());
+            assert!(doc["paths"][CHECKSUMS_PREFLIGHT].is_null());
         } else {
             assert_eq!(
                 doc["paths"][manual]["post"]["x-required-scope"],
                 "status:write"
             );
+            let preflight = &doc["paths"][CHECKSUMS_PREFLIGHT]["post"];
+            assert_eq!(preflight["x-token-allowed"], false);
+            assert_eq!(preflight["x-upload-max-bytes"], 2 << 20);
+            for (token, expected) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some(writer.as_str()), StatusCode::FORBIDDEN),
+            ] {
+                let mut request = request(CHECKSUMS_PREFLIGHT, token)?;
+                *request.method_mut() = hyper::Method::POST;
+                let response = sender.send_request(request).await?;
+                assert_eq!(response.status(), expected);
+                response.into_body().collect().await?;
+            }
         }
         let mut checks = vec![(&reader, StatusCode::FORBIDDEN)];
         if demo {

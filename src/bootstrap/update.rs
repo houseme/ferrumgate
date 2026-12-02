@@ -6,7 +6,7 @@ use fg_admin::{
     update::{
         DEFAULT_API_BASE, FetchFn, FetchRequest, FetchResponse, UpdateCache, UpdateChecker,
         UpdateCheckerConfig, UpdateSettingsSnapshot, UpgradeSupport, mount_cached_state,
-        mount_manual_check,
+        mount_manual_check, upgrade::mount_checksums_preflight,
     },
 };
 use fg_config::ConfigStore;
@@ -57,7 +57,11 @@ pub(super) fn mount(
         });
         let checker = UpdateChecker::with_cache(config, cache);
         (
-            mount_manual_check(router, checker.clone(), drain.clone()),
+            mount_manual_check(
+                mount_checksums_preflight(router),
+                checker.clone(),
+                drain.clone(),
+            ),
             auto_check.then_some((checker, setting_events)),
         )
     };
