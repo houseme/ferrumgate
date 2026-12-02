@@ -7,7 +7,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use http_body_util::{BodyExt, Either, Empty, Full};
+use futures_util::StreamExt;
+use http_body_util::{
+    BodyExt, BodyStream, Either, Empty, Full, StreamBody, combinators::UnsyncBoxBody,
+};
 use hyper::{
     Method, Request, Response, StatusCode, Uri, Version,
     body::{Body, Bytes, Frame, Incoming, SizeHint},
@@ -24,7 +27,11 @@ use hyper_util::{
     client::legacy::{Client, Error as SendError, connect::HttpConnector},
     rt::{TokioExecutor, TokioTimer},
 };
-use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
+use tokio::{
+    sync::{Semaphore, oneshot},
+    task::JoinSet,
+    time::{self, Sleep, timeout},
+};
 
 use crate::{
     config::{self, RouteAction, Routes, Settings, milliseconds},
@@ -32,6 +39,7 @@ use crate::{
     tls::ConnectionIdentity,
     web::{
         auth::{self, AuthPathReply, AuthSite, Authenticator, BasicOutcome},
+        compress,
         error_pages::{self, ErrorPageOptions, RequestMeta},
         identity::{self, Visitor},
         obs::{ObsHub, SiteObs, passive},
@@ -45,11 +53,13 @@ use crate::{
     websocket::{Handshake, Tunnel},
 };
 
-/// The request bodies the proxy clients accept (WP-23 3b): the streaming
-/// downstream body, a buffered body that can be replayed on the next
-/// backend after a dial failure, and the empty body of bodyless requests.
+type UploadError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The request bodies the proxy clients accept. Streaming bodies cannot be
+/// replayed after a dial failure; only buffered and empty bodies can be reused.
 pub(crate) enum RequestBody {
     Data(DataBody),
+    IdleUpload(Box<IdleUploadBody>),
     Replay(ReplayBody),
     Empty(Empty<Bytes>),
 }
@@ -65,12 +75,19 @@ impl From<Either<DataBody, Empty<Bytes>>> for RequestBody {
     }
 }
 
-type ProxyBody = Either<DataBody, LocalBody>;
+type OriginBody = Either<DataBody, UnsyncBoxBody<Bytes, hyper::Error>>;
+type ProxyBody = Either<OriginBody, LocalBody>;
 type Reply = Response<ProxyBody>;
 type UpgradedTunnel = (Tunnel, Option<Permit>);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Disconnect;
+
+/// Attached by a same-port TLS listener to an admitted plaintext request.
+#[derive(Clone, Copy)]
+pub(crate) struct RedirectPlainHttp {
+    pub https_port: Option<u16>,
+}
 
 impl std::fmt::Display for Disconnect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -169,6 +186,8 @@ impl Body for ResponseBody {
 /// Buffer size above which a request body is no longer replayed and the
 /// attempt plan collapses to a single backend (WP-23 3b).
 const MAX_REPLAY_BYTES: usize = 256 * 1024;
+const PROXY_GZIP_BUDGET: Duration = Duration::from_millis(20);
+static PROXY_GZIP_WORKERS: Semaphore = Semaphore::const_new(8);
 
 // Shared across listener and configuration generations so reload does not
 // add more concurrent password work.
@@ -463,7 +482,7 @@ impl Proxy {
             return reply(StatusCode::BAD_REQUEST);
         }
         let host = config::canonical_host(authority.host()).expect("validated authority");
-        let (route, pool, location_headers, mut attempts, error_page) = {
+        let (route, pool, location_headers, mut attempts, error_page, gzip_enabled, gzip_request) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
             }
@@ -506,6 +525,24 @@ impl Proxy {
                 // responses and upstream responses may also carry status 444.
                 let mut response = reply(DISCONNECT_STATUS);
                 response.extensions_mut().insert(Disconnect);
+                return response;
+            }
+            if let Some(redirect) = request.extensions().get::<RedirectPlainHttp>() {
+                let location = match redirect.https_port {
+                    None => format!("https://{authority}{target}"),
+                    Some(443) => format!("https://{}{target}", authority.host()),
+                    Some(port) => format!("https://{}:{port}{target}", authority.host()),
+                };
+                let Ok(location) = HeaderValue::from_str(&location) else {
+                    return reply(StatusCode::BAD_REQUEST);
+                };
+                let status = if matches!(*request.method(), Method::GET | Method::HEAD) {
+                    StatusCode::MOVED_PERMANENTLY
+                } else {
+                    StatusCode::PERMANENT_REDIRECT
+                };
+                let mut response = reply(status);
+                response.headers_mut().insert(LOCATION, location);
                 return response;
             }
             if let Some(limiter) = &route.limiter {
@@ -555,6 +592,16 @@ impl Proxy {
                     };
                 }
             };
+            let gzip_enabled = matches!(&route.action, RouteAction::Proxy(proxy) if proxy.gzip)
+                && !options.basic_auth
+                && !options.web_auth
+                && !options.shared_users
+                && options.forward_auth.is_none()
+                && !options.trust_auth_users;
+            let gzip_request = gzip_enabled
+                && request.method() == Method::GET
+                && compress::accepts_gzip(request.method(), request.headers())
+                && !compress::bypass_proxy_gzip(request.headers());
             // WP-23 per-site options. Every step below is a no-op on the
             // TOML path (`SiteProxyOptions::default`), so legacy routes
             // behave byte-for-byte as before.
@@ -849,7 +896,15 @@ impl Proxy {
                 };
                 vec![backend]
             };
-            (route, pool, location_headers, attempts, error_page)
+            (
+                route,
+                pool,
+                location_headers,
+                attempts,
+                error_page,
+                gzip_enabled,
+                gzip_request,
+            )
         };
         let grpc = is_grpc(request.headers());
         if grpc && !downstream_h2 {
@@ -967,6 +1022,7 @@ impl Proxy {
         // fully edited headers (strip, forwarding, identity, edits). Each
         // attempt clones it and only swaps the `Host`/target authority.
         let (mut template, body) = request.into_parts();
+        let gzip_request = gzip_request && !compress::bypass_proxy_gzip(&template.headers);
         template.version = if upstream_h2_required {
             Version::HTTP_2
         } else {
@@ -983,10 +1039,12 @@ impl Proxy {
                 .exact()
                 .is_some_and(|length| length <= MAX_REPLAY_BYTES as u64)
             {
-                match BodyExt::collect(body).await {
-                    Ok(collected) => BodyPlan::Replay(collected.to_bytes()),
-                    // The client aborted mid-body; nothing to forward.
-                    Err(_) => return reply(StatusCode::BAD_REQUEST),
+                match collect_replay_upload(body, route.options.client_read_idle).await {
+                    Ok(collected) => BodyPlan::Replay(collected),
+                    Err(StatusCode::REQUEST_TIMEOUT) => {
+                        return upload_timeout_reply(downstream_h2);
+                    }
+                    Err(status) => return reply(status),
                 }
             } else {
                 attempts.truncate(1);
@@ -1031,7 +1089,9 @@ impl Proxy {
                 .path_and_query(upstream_path)
                 .build()
                 .expect("validated authority and origin-form target");
-            let request = Request::from_parts(parts, body_plan.take_body(upstream_trailers));
+            let (body, idle_alarm) =
+                body_plan.take_body(upstream_trailers, route.options.client_read_idle);
+            let request = Request::from_parts(parts, body);
             let pending = if handshake.is_some() {
                 clients.upgrade_client.request(request)
             } else if route.upstream_h2c {
@@ -1039,7 +1099,16 @@ impl Proxy {
             } else {
                 clients.client.request(request)
             };
-            let result = timeout(deadline, pending).await;
+            let pending = timeout(deadline, pending);
+            let result = if let Some(alarm) = idle_alarm {
+                tokio::select! {
+                    biased;
+                    Ok(()) = alarm => return upload_timeout_reply(downstream_h2),
+                    result = pending => result,
+                }
+            } else {
+                pending.await
+            };
             drop(attempt);
             match result {
                 Ok(Ok(response)) => {
@@ -1113,6 +1182,14 @@ impl Proxy {
                 response.map(|_| Either::Right(Either::Left(Full::default())))
             }
             AttemptOutcome::Served(mut response) if !response.status().is_informational() => {
+                let gzip_length = if gzip_enabled
+                    && matches!(template.method, Method::GET | Method::HEAD)
+                    && matches!(response.version(), Version::HTTP_10 | Version::HTTP_11)
+                {
+                    compress::proxy_gzip_length(response.status(), response.headers())
+                } else {
+                    None
+                };
                 if strip_hop_headers(response.headers_mut()).is_err() {
                     return gateway_error(StatusCode::BAD_GATEWAY);
                 }
@@ -1134,8 +1211,26 @@ impl Proxy {
                     page_reply(page)
                 } else {
                     headers::apply(response.headers_mut(), &route.options.response_headers);
+                    let gzip_length = gzip_length.filter(|length| {
+                        compress::proxy_gzip_length(response.status(), response.headers())
+                            == Some(*length)
+                    });
+                    if gzip_length.is_some() {
+                        compress::add_proxy_gzip_vary(response.headers_mut());
+                    }
                     let trailers = downstream_h2 && response.version() == Version::HTTP_2;
-                    response.map(|body| Either::Left(DataBody::new(body, trailers)))
+                    let response = response.map(|body| DataBody::new(body, trailers));
+                    if let Some(length) = gzip_length
+                        && gzip_request
+                        && response.body().size_hint().exact() == Some(length as u64)
+                    {
+                        match gzip_proxy_response(response, length).await {
+                            Ok(encoded) => encoded,
+                            Err(()) => gateway_error(StatusCode::BAD_GATEWAY),
+                        }
+                    } else {
+                        response.map(|body| Either::Left(Either::Left(body)))
+                    }
                 };
                 if let Some(origin) = cors_origin.as_deref()
                     && let Some(cors) = route.options.cors.as_ref()
@@ -1258,6 +1353,90 @@ impl Proxy {
             reply(StatusCode::UNAUTHORIZED)
         })
     }
+}
+
+async fn gzip_proxy_response(response: Response<DataBody>, length: usize) -> Result<Reply, ()> {
+    let Ok(permit) = PROXY_GZIP_WORKERS.try_acquire() else {
+        return Ok(response.map(|body| Either::Left(Either::Left(body))));
+    };
+    let (mut parts, mut body) = response.into_parts();
+    let mut prefix = Vec::with_capacity(length);
+    let deadline = tokio::time::Instant::now() + PROXY_GZIP_BUDGET;
+    let prefetch = tokio::time::timeout_at(deadline, async {
+        while prefix.len() < length {
+            let data = body.frame().await.ok_or(())?.map_err(|_| ())?;
+            let data = data.into_data().map_err(|_| ())?;
+            if data.len() > length - prefix.len() {
+                return Err(());
+            }
+            prefix.extend_from_slice(&data);
+        }
+        Ok::<_, ()>(())
+    })
+    .await;
+
+    match prefetch {
+        Ok(Ok(())) => {}
+        Ok(Err(())) => return Err(()),
+        Err(_) if prefix.is_empty() => {
+            return Ok(Response::from_parts(
+                parts,
+                Either::Left(Either::Left(body)),
+            ));
+        }
+        Err(_) => {
+            // Retain admission until the replay buffer enters Hyper's
+            // backpressure path, or until the downstream drops the body.
+            let prefix = futures_util::stream::once(async move {
+                let _permit = permit;
+                Ok(Frame::data(Bytes::from(prefix)))
+            });
+            let body = StreamBody::new(prefix.chain(BodyStream::new(body))).boxed_unsync();
+            return Ok(Response::from_parts(
+                parts,
+                Either::Left(Either::Right(body)),
+            ));
+        }
+    }
+
+    let original = Bytes::from(prefix);
+    let input = original.clone();
+    let mut worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        compress::gzip_compress(&input)
+            .ok()
+            .filter(|gzip| gzip.len() < input.len())
+    });
+    let gzip = match tokio::time::timeout_at(deadline, &mut worker).await {
+        Ok(result) => result.ok().flatten(),
+        Err(_) => {
+            worker.abort();
+            None
+        }
+    };
+    let data = if let Some(gzip) = gzip {
+        let headers = &mut parts.headers;
+        headers.insert(
+            hyper::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(gzip.len()));
+        headers.remove(hyper::header::ACCEPT_RANGES);
+        if let Some(etag) = headers
+            .get(hyper::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|etag| HeaderValue::from_str(&compress::weaken_etag(etag)).ok())
+        {
+            headers.insert(hyper::header::ETAG, etag);
+        }
+        Bytes::from(gzip)
+    } else {
+        original
+    };
+    Ok(Response::from_parts(
+        parts,
+        Either::Right(Either::Left(Full::new(data))),
+    ))
 }
 
 /// Running bcrypt cannot be interrupted. The job holds its permit until it
@@ -1580,17 +1759,38 @@ enum BodyPlan {
 impl BodyPlan {
     /// Builds the body for one attempt. The stream slot is taken at most
     /// once — streaming requests never retry.
-    fn take_body(&mut self, trailers: bool) -> RequestBody {
-        match self {
-            Self::Stream(slot) => RequestBody::Data(DataBody::new(
-                slot.take().expect("streaming bodies are single-shot"),
-                trailers,
-            )),
+    fn take_body(
+        &mut self,
+        trailers: bool,
+        read_idle: Option<Duration>,
+    ) -> (RequestBody, Option<oneshot::Receiver<()>>) {
+        let body = match self {
+            Self::Stream(slot) => {
+                let body = DataBody::new(
+                    slot.take().expect("streaming bodies are single-shot"),
+                    trailers,
+                );
+                if let Some(idle) = read_idle.filter(|_| !body.is_end_stream()) {
+                    let (signal, alarm) = oneshot::channel();
+                    return (
+                        RequestBody::IdleUpload(Box::new(IdleUploadBody {
+                            body,
+                            idle,
+                            signal: Some(signal),
+                            timer: None,
+                            waiting: false,
+                        })),
+                        Some(alarm),
+                    );
+                }
+                RequestBody::Data(body)
+            }
             // `Bytes` clones are reference-counted, so each attempt gets
             // an independent cursor over the same buffer.
             Self::Replay(bytes) => RequestBody::Replay(ReplayBody::new(bytes.clone())),
             Self::Empty => RequestBody::Empty(Empty::new()),
-        }
+        };
+        (body, None)
     }
 }
 
@@ -1656,17 +1856,113 @@ impl Body for DataBody {
     }
 }
 
+async fn collect_replay_upload(
+    mut body: Incoming,
+    idle: Option<Duration>,
+) -> Result<Bytes, StatusCode> {
+    let Some(idle) = idle else {
+        return body
+            .collect()
+            .await
+            .map(|body| body.to_bytes())
+            .map_err(|_| StatusCode::BAD_REQUEST);
+    };
+    // This path is selected only for exact lengths within MAX_REPLAY_BYTES.
+    let expected = body.size_hint().exact().expect("known replay size");
+    let mut buffer = Vec::with_capacity(expected as usize);
+    while let Some(frame) = timeout(idle, body.frame())
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+    {
+        if let Ok(data) = frame.into_data() {
+            if data.len() > expected as usize - buffer.len() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            buffer.extend_from_slice(&data);
+        }
+    }
+    if buffer.len() != expected as usize {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Bytes::from(buffer))
+}
+
+fn upload_timeout_reply(downstream_h2: bool) -> Reply {
+    let mut response = reply(StatusCode::REQUEST_TIMEOUT);
+    if !downstream_h2 {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
+pub(crate) struct IdleUploadBody {
+    body: DataBody,
+    idle: Duration,
+    signal: Option<oneshot::Sender<()>>,
+    timer: Option<Pin<Box<Sleep>>>,
+    waiting: bool,
+}
+
+impl IdleUploadBody {
+    fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, UploadError>>> {
+        if self.signal.is_none() {
+            return Poll::Ready(None);
+        }
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if frame.is_ready() {
+            self.waiting = false;
+            return frame.map(|frame| frame.map(|result| result.map_err(Into::into)));
+        }
+        // Arm the timer only while Hyper wants a frame from the visitor.
+        // Backend backpressure leaves the application timer unarmed.
+        if !self.waiting {
+            self.waiting = true;
+            let deadline = time::Instant::now() + self.idle;
+            if let Some(timer) = &mut self.timer {
+                timer.as_mut().reset(deadline);
+            } else {
+                self.timer = Some(Box::pin(time::sleep_until(deadline)));
+            }
+        }
+        let timer = self.timer.as_mut().expect("a pending read has a timer");
+        if timer.as_mut().poll(cx).is_ready()
+            && let Some(signal) = self.signal.take()
+        {
+            let _ = signal.send(());
+            // Never send a successful end-of-body for a truncated upload.
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "idle downstream upload",
+            )
+            .into())));
+        }
+        Poll::Pending
+    }
+}
+
 impl Body for RequestBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = UploadError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         match &mut *self {
-            Self::Data(inner) => Pin::new(inner).poll_frame(cx),
-            Self::Replay(inner) => Pin::new(inner).poll_frame(cx),
+            Self::Data(inner) => Pin::new(inner)
+                .poll_frame(cx)
+                .map(|frame| frame.map(|result| result.map_err(Into::into))),
+            Self::IdleUpload(inner) => inner.poll_frame(cx),
+            Self::Replay(inner) => Pin::new(inner)
+                .poll_frame(cx)
+                .map(|frame| frame.map(|result| result.map_err(Into::into))),
             // `Empty` never fails: its infallible error coerces away.
             Self::Empty(inner) => Pin::new(inner)
                 .poll_frame(cx)
@@ -1677,6 +1973,7 @@ impl Body for RequestBody {
     fn is_end_stream(&self) -> bool {
         match self {
             Self::Data(inner) => inner.is_end_stream(),
+            Self::IdleUpload(inner) => inner.body.is_end_stream(),
             Self::Replay(inner) => inner.sent,
             Self::Empty(inner) => inner.is_end_stream(),
         }
@@ -1685,6 +1982,7 @@ impl Body for RequestBody {
     fn size_hint(&self) -> SizeHint {
         match self {
             Self::Data(inner) => inner.size_hint(),
+            Self::IdleUpload(inner) => inner.body.size_hint(),
             Self::Replay(inner) => inner.size_hint(),
             Self::Empty(inner) => inner.size_hint(),
         }

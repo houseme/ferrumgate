@@ -52,6 +52,7 @@ use crate::{
 const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 const STAGING_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 const ACCOUNT_FILE: &str = "account.json";
+const MAX_DEPLOY_TARGETS: usize = 16;
 const IDENTITY_FILE: &str = "identity.pem";
 const PROFILE_MARKER: &str = "# ferrumgate-acme-profile=";
 
@@ -87,6 +88,26 @@ pub struct MigratedIdentity {
 }
 
 impl RawAcme {
+    /// Preserve the local destination layout as disabled directory targets.
+    pub fn migration_deploy_targets(
+        &self,
+        config_dir: &Path,
+    ) -> Result<Vec<crate::certs::model::Deploy>> {
+        ensure!(
+            self.deploy.len() <= MAX_DEPLOY_TARGETS,
+            "ACME supports up to {MAX_DEPLOY_TARGETS} deployment targets"
+        );
+        self.deploy
+            .iter()
+            .enumerate()
+            .map(|(index, target)| {
+                target
+                    .migration_draft(config_dir, format!("legacy-local-{}", index + 1))
+                    .with_context(|| format!("acme.deploy[{index}]"))
+            })
+            .collect()
+    }
+
     /// Reads just the installed certificate identity from the legacy state.
     /// Migration does not load the ACME account, pending DNS state or credentials.
     pub fn migration_state(&self, config_dir: &Path) -> Result<Option<MigrationState>> {
@@ -331,27 +352,32 @@ fn normalized_domains(raw: &RawAcme) -> Result<Vec<String>> {
     Ok(domains)
 }
 
-fn valid_profile(profile: &str) -> bool {
+pub(crate) fn valid_profile(profile: &str) -> bool {
     (1..=64).contains(&profile.len())
         && profile
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+pub(crate) fn valid_account_email(email: &str) -> bool {
+    email.is_ascii()
+        && !email.bytes().any(|byte| {
+            byte.is_ascii_whitespace() || byte.is_ascii_control() || matches!(byte, b'?' | b'#')
+        })
+        && email.split_once('@').is_some_and(|(name, domain)| {
+            !name.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+}
+
+pub(crate) fn valid_eab_key_id(key_id: &str) -> bool {
+    (1..=256).contains(&key_id.len()) && key_id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 impl AcmeConfig {
     pub async fn compile(raw: RawAcme, dir: &Path) -> Result<Self> {
         ensure!(raw.accept_terms, "ACME requires accept_terms = true");
         ensure!(
-            raw.email.is_ascii()
-                && !raw.email.bytes().any(|byte| byte.is_ascii_whitespace()
-                    || byte.is_ascii_control()
-                    || matches!(byte, b'?' | b'#'))
-                && raw
-                    .email
-                    .split_once('@')
-                    .is_some_and(|(name, domain)| !name.is_empty()
-                        && !domain.is_empty()
-                        && !domain.contains('@')),
+            valid_account_email(&raw.email),
             "ACME email must be a valid mail address"
         );
         let domains = normalized_domains(&raw)?;
@@ -409,11 +435,7 @@ impl AcmeConfig {
             CertificateDer::from_pem_slice(&bytes).context("parse ACME CA certificate")?;
         }
         let eab = if let Some(mut eab) = raw.eab {
-            ensure!(
-                (1..=256).contains(&eab.key_id.len())
-                    && eab.key_id.bytes().all(|byte| byte.is_ascii_graphic()),
-                "invalid ACME EAB key ID"
-            );
+            ensure!(valid_eab_key_id(&eab.key_id), "invalid ACME EAB key ID");
             ensure!(
                 !eab.hmac_key_file.as_os_str().is_empty(),
                 "ACME EAB HMAC key file is required"
@@ -444,8 +466,8 @@ impl AcmeConfig {
         };
         crate::dns01::validate_journal(dns01.as_ref(), &state_dir).await?;
         ensure!(
-            raw.deploy.len() <= 16,
-            "ACME supports up to 16 deployment targets"
+            raw.deploy.len() <= MAX_DEPLOY_TARGETS,
+            "ACME supports up to {MAX_DEPLOY_TARGETS} deployment targets"
         );
         let mut deploy = Vec::<DeployTarget>::with_capacity(raw.deploy.len());
         for target in raw.deploy {
@@ -829,20 +851,25 @@ impl ExternalBinding {
         let encoded = std::str::from_utf8(&bytes)
             .context("ACME EAB key must be base64url")?
             .trim();
-        ensure!(
-            !encoded.is_empty() && encoded.len() <= 4096,
-            "invalid ACME EAB HMAC key length"
-        );
-        let key = URL_SAFE_NO_PAD
-            .decode(encoded)
-            .or_else(|_| URL_SAFE.decode(encoded))
-            .map_err(|_| anyhow::anyhow!("invalid ACME EAB base64url key"))?;
-        ensure!(
-            key.len() >= 32,
-            "ACME EAB HS256 key needs at least 32 bytes"
-        );
+        let key = decode_eab_key(encoded)?;
         Ok(ExternalAccountKey::new(self.key_id.clone(), &key))
     }
+}
+
+pub(crate) fn decode_eab_key(encoded: &str) -> Result<Vec<u8>> {
+    ensure!(
+        !encoded.is_empty() && encoded.len() <= 4096,
+        "invalid ACME EAB HMAC key length"
+    );
+    let key = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .or_else(|_| URL_SAFE.decode(encoded))
+        .map_err(|_| anyhow::anyhow!("invalid ACME EAB base64url key"))?;
+    ensure!(
+        key.len() >= 32,
+        "ACME EAB HS256 key needs at least 32 bytes"
+    );
+    Ok(key)
 }
 
 pub(crate) async fn read_saved(path: &Path) -> Result<Option<Vec<u8>>> {

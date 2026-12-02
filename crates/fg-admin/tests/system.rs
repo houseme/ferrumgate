@@ -64,6 +64,7 @@ fn system_routes(config_dir: PathBuf, settings: Settings) -> SystemRoutes {
                 as std::pin::Pin<Box<dyn std::future::Future<Output = Result<u16, String>> + Send>>
         }),
         clock: None,
+        module_selfchecks: None,
         onboarding_store: {
             let dir = tempfile::tempdir().unwrap();
             fg_config::ConfigStore::open(dir.path()).unwrap()
@@ -91,7 +92,11 @@ async fn runtime_uptime_survives_an_independent_wall_clock() -> Result<()> {
     let monotonic_start = Instant::now() - Duration::from_secs(8);
     let router = ApiRouter::new(|_| Some(Principal::Session { read_only: false }));
     let admin = routes
-        .register_from_start(router, monotonic_start, None)
+        .register_from_start(
+            router,
+            monotonic_start,
+            fg_admin::ListenerBatchChecks::default(),
+        )
         .finish();
 
     let (status, info) = get(&admin, "/api/status").await?;
@@ -273,6 +278,7 @@ async fn configuration_history_reports_bounded_metadata_to_administrator_session
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
         clock: None,
+        module_selfchecks: None,
         onboarding_store: store,
         hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse()?,
@@ -896,6 +902,7 @@ async fn onboarding_scenes_done_and_dismiss_follow_the_validation_rules() -> Res
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
         clock: None,
+        module_selfchecks: None,
         onboarding_store: store.clone(),
         hold: std::sync::Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse().unwrap(),
@@ -1041,6 +1048,7 @@ async fn confirmation_status_is_bounded_read_only_and_admin_session_only() -> Re
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
         clock: None,
+        module_selfchecks: None,
         onboarding_store: store,
         hold: Arc::new(fg_core::apply_hold::ApplyHold::new()),
         admin_listen: "127.0.0.1:16680".parse()?,
@@ -1379,6 +1387,7 @@ async fn changeset_endpoints_hold_and_release_with_session_only_access() -> Resu
         public_ip: unreachable_lookup(),
         probe_head: unreachable_head(),
         clock: None,
+        module_selfchecks: None,
         onboarding_store: store.clone(),
         hold: hold.clone(),
         admin_listen: "127.0.0.2:16680".parse().unwrap(),

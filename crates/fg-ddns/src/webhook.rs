@@ -145,12 +145,8 @@ fn render(
     }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find('{') {
-        let Some(end) = rest[start..].find('}') else {
-            break;
-        };
-        let name = &rest[start + 1..start + end];
-        out.push_str(&rest[..start]);
+    while let Some((span, name)) = crate::vars::next_variable(rest) {
+        out.push_str(&rest[..span.start]);
         match resolve(name) {
             Some(value) => {
                 if encode {
@@ -166,10 +162,10 @@ fn render(
                 if encode {
                     return None;
                 }
-                out.push_str(&rest[start..start + end + 1]);
+                out.push_str(&rest[span.clone()]);
             }
         }
-        rest = &rest[start + end + 1..];
+        rest = &rest[span.end..];
     }
     out.push_str(rest);
     Some(out)

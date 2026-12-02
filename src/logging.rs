@@ -12,8 +12,18 @@ use fg_core::settings::{
 use fg_logging::{ArchiveOptions, LogHandle, Logs, Options};
 use tracing::Level;
 use tracing_subscriber::{
-    Registry, filter::LevelFilter, layer::SubscriberExt, reload, util::SubscriberInitExt,
+    Layer, Registry,
+    filter::{LevelFilter, filter_fn},
+    layer::SubscriberExt,
+    reload,
+    util::SubscriberInitExt,
 };
+
+fn echo_target_allowed(target: &str, level: Level) -> bool {
+    // Hickory's H2 diagnostics include complete DoH URIs, which can contain
+    // private resolver IDs in their path or query.
+    target != "hickory_net::h2" || !matches!(level, Level::DEBUG | Level::TRACE)
+}
 
 pub(crate) struct RuntimeLogs {
     logs: Arc<Mutex<Option<Logs>>>,
@@ -54,7 +64,10 @@ impl RuntimeLogs {
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_writer(logs.echo())
-                    .with_ansi(false),
+                    .with_ansi(false)
+                    .with_filter(filter_fn(|metadata| {
+                        echo_target_allowed(metadata.target(), *metadata.level())
+                    })),
             )
             .try_init()?;
         let handle = logs.handle();
@@ -145,5 +158,24 @@ impl RuntimeLogs {
             }
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_omits_doh_request_traces_only() {
+        let dns_http = "hickory_net::h2";
+        assert!(!echo_target_allowed(dns_http, Level::DEBUG));
+        assert!(!echo_target_allowed(dns_http, Level::TRACE));
+        assert!(echo_target_allowed(dns_http, Level::WARN));
+        assert!(echo_target_allowed(dns_http, Level::INFO));
+        assert!(echo_target_allowed(
+            "hickory_resolver::resolver",
+            Level::DEBUG
+        ));
+        assert!(echo_target_allowed("fg_core::cron", Level::DEBUG));
     }
 }

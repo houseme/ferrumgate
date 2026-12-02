@@ -15,7 +15,7 @@ Unix 管理实例可用 `--admin-ui-dir <构建目录>` 加载部署方提供的
 
 要运行代理样例，可先用 `fgate migrate --config ferrumgate.example.toml --dir ./demo-data` 转换配置，再用 `fgate run -c ./demo-data` 启动。样例将 `app.test:8080` 转发至 `127.0.0.1:9000`。[执行手册](docs/EXECUTION.md)
 
-目录模式支持代理站点按路径分流、静态文件流式 gzip、Nginx 和 Nginx Proxy Manager 配置导入，以及证书上传和轮换。站点支持批量分组、Prometheus 指标和可选响应日志。通知设置、规则及渠道启停可在线管理，计划任务按全局时区调度并输出执行结果日志。Linux 和 macOS 可用 `fgate service install --dry-run` 预览服务配置。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
+目录模式支持显式 TCP 地址族监听、额外 HTTP 端口、代理站点按路径分流、静态文件流式 gzip、可选的小型代理响应 gzip、Nginx 和 Nginx Proxy Manager 配置导入，以及证书上传和轮换。站点支持批量分组、Prometheus 指标、可选响应日志和目录反代上传读空闲期限。通知设置、规则及渠道启停可在线管理，计划任务按全局时区调度并输出执行结果日志。Linux 和 macOS 可用 `fgate service install --dry-run` 预览服务配置。[配置与模块状态](docs/GATELY_PARITY_PLAN_ZH.md#17-进度跟踪表)
 
 ## WebSocket
 
@@ -51,7 +51,7 @@ TLS 监听器通过 ALPN 提供 HTTP/2 和 HTTP/1.1。明文 HTTP/2 后端的路
 
 目录模式支持最低 TLS 版本、文件证书更新、显式 frpc 托管和转发封禁。Unix 回环管理台可回退符合条件的已生效守护设置。时钟自检可选择固定参考地址，Cron HTTP 可按当前设置使用自定义 DNS。 [配置与验收](docs/EXECUTION.md#2026-12-02-平台回退与运行接线)
 
-管理台支持安全上下文内的 Passkey 登记、登录与删除，以及验证 Passkey 后停用密码登录。目录实例支持固定拓扑多监听和原子重载。活动可写本地挂载支持同文件系统流式上传，离线签名工具可生成独立验证的制品清单。 [配置与验收](docs/EXECUTION.md#2026-12-02-多监听与受控运维)
+管理台支持 Passkey 和可写本地挂载根条目改名。目录 TLS 监听可配置同端口明文服务或跳转，Cron HTTP 可使用显式 DoH，标签发布可选择对安装包清单签名。 [配置与验收](docs/EXECUTION.md#2026-12-02-同端口传输与运行验证)
 
 静态站点支持目录索引、Clean URLs、自定义 404、HEAD 和单区间 Range，目录访问受配置根限制。[静态站点配置](docs/EXECUTION.md#静态站点)
 

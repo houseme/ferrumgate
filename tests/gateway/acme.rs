@@ -367,6 +367,142 @@ async fn directory_http01_preflight_rejects_invalid_prerequisites_without_secret
 }
 
 #[tokio::test]
+async fn directory_dns01_preflight_checks_challenge_and_credentials_offline() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let unopened_ca = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let valid = json!({
+        "challenge": "dns",
+        "domains": ["example.test", "*.EXAMPLE.TEST.", "api.example.test"],
+        "ca": "custom",
+        "directoryUrl": format!("https://{}/directory", unopened_ca.local_addr()?),
+        "profile": "shortlived",
+        "email": "operator@example.test",
+        "eabKid": "fixture-private-kid",
+        "eabHmac": EAB_KEY,
+        "provider": "cloudflare",
+        "credentials": {"Secret": "fixture-private-credential"},
+        "network": "tcp4",
+        "zone": "example.test",
+        "resolvers": ["127.0.0.1:53"],
+        "propagationTimeout": 120,
+        "disableCname": false
+    });
+    let check = async |acme: &Value| -> Result<std::process::Output> {
+        std::fs::write(
+            directory.path().join("ssl.json"),
+            serde_json::to_vec(&json!({
+                "certs": [{"key":"dns","remark":"dns","source":"acme","enable":true,"acme":acme}]
+            }))?,
+        )?;
+        Ok(timeout(
+            DEADLINE,
+            Command::new(env!("CARGO_BIN_EXE_fgate"))
+                .args(["check", "--dir"])
+                .arg(directory.path())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??)
+    };
+    let mut pending = valid.clone();
+    pending.as_object_mut().unwrap().remove("eabHmac");
+    pending["credentials"] = Value::Null;
+    for candidate in [&valid, &pending] {
+        let output = check(candidate).await?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("directory ACME issuance is unavailable"));
+        assert!(!stderr.contains("fixture-private-"));
+    }
+
+    for (field, value, expected) in [
+        ("domains", json!([]), "DNS-01 requires 1..=20 identifiers"),
+        (
+            "domains",
+            json!(["192.0.2.10"]),
+            "DNS-01 domains cannot contain IP identifiers",
+        ),
+        (
+            "domains",
+            json!(["*.EXAMPLE.TEST", "*.example.test."]),
+            "duplicate DNS-01 identifier",
+        ),
+        (
+            "domains",
+            json!(["*.localhost"]),
+            "DNS-01 requires a qualified DNS name",
+        ),
+        (
+            "zone",
+            json!("127.0.0.1"),
+            "zone must be a qualified DNS name",
+        ),
+        (
+            "profile",
+            json!("fixture-private-invalid profile"),
+            "invalid ACME profile name",
+        ),
+        (
+            "email",
+            json!("fixture-private-invalid"),
+            "ACME email must be a valid mail address",
+        ),
+        (
+            "network",
+            json!("fixture-private-network"),
+            "network must be tcp4 or tcp6",
+        ),
+        ("eabKid", json!(""), "eabHmac requires eabKid"),
+        (
+            "eabHmac",
+            json!("fixture-private-invalid-key"),
+            "invalid ACME eabHmac",
+        ),
+        ("provider", json!(""), "credentials require a DNS provider"),
+        (
+            "credentials",
+            json!("fixture-private-credential"),
+            "credentials must be an object",
+        ),
+        (
+            "credentials",
+            json!({"Secret":["fixture-private-credential"]}),
+            "credentials id and secret must be strings",
+        ),
+        (
+            "resolvers",
+            json!([" "]),
+            "resolvers must be an array of nonempty strings",
+        ),
+        (
+            "propagationTimeout",
+            json!(-1),
+            "propagationTimeout must be an unsigned",
+        ),
+        (
+            "disableCname",
+            json!("fixture-private-flag"),
+            "disableCname must be a boolean",
+        ),
+    ] {
+        let mut candidate = valid.clone();
+        candidate[field] = value;
+        let output = check(&candidate).await?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success(), "{field}: {stderr}");
+        assert!(stderr.contains(expected), "{field}: {stderr}");
+        assert!(!stderr.contains("fixture-private-") && !stderr.contains(EAB_KEY));
+    }
+    assert!(
+        timeout(Duration::from_millis(40), unopened_ca.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(directory.path())?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_acme_diagnostic_retains_uploaded_tls_on_reload() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let key = rcgen::KeyPair::generate()?;

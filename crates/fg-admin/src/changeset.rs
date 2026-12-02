@@ -36,8 +36,14 @@ const CHECK_UNAVAILABLE: ApiError = ApiError::new(
 const PATH_CHECK_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
 
-pub type PortforwardBatchCheck =
+pub type ListenerBatchCheck =
     fn(&fg_config::ConfigStore, &serde_json::Value) -> Result<Vec<PathRisk>, ApiError>;
+
+#[derive(Default)]
+pub struct ListenerBatchChecks {
+    pub portforward: Option<ListenerBatchCheck>,
+    pub webservice: Option<ListenerBatchCheck>,
+}
 
 pub struct ChangesetState {
     pub hold: Arc<ApplyHold>,
@@ -50,7 +56,7 @@ pub struct ChangesetState {
     pub hops: Arc<HopRegistry>,
     /// Signing key for path headers (owned by the Web service handoff).
     pub signing_key: Arc<Vec<u8>>,
-    pub portforward_batch_check: Option<PortforwardBatchCheck>,
+    pub listener_batch_checks: ListenerBatchChecks,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -314,17 +320,22 @@ async fn check_change(
         .strip_prefix("/api/portforward/rules/")
         .and_then(|path| path.strip_suffix("/enable"))
         .filter(|key| !key.is_empty() && !key.contains('/'));
-    let batch = change.path == "/api/portforward/rules-enable";
-    if batch || single_rule_key.is_some() {
+    let listener_check = match change.path.as_str() {
+        "/api/portforward/rules-enable" => Some(state.listener_batch_checks.portforward),
+        "/api/webservice/listeners-enable" => Some(state.listener_batch_checks.webservice),
+        _ if single_rule_key.is_some() => Some(state.listener_batch_checks.portforward),
+        _ => None,
+    };
+    if let Some(check) = listener_check {
         if change.method != "PUT" {
-            let message = if batch {
+            let message = if single_rule_key.is_none() {
                 "batch listener preflight requires PUT"
             } else {
                 "rule listener preflight requires PUT"
             };
             return Err(ApiError::new(StatusCode::BAD_REQUEST, message));
         }
-        let check = state.portforward_batch_check.ok_or(CHECK_UNAVAILABLE)?;
+        let check = check.ok_or(CHECK_UNAVAILABLE)?;
         let single_candidate = single_rule_key
             .map(|key| {
                 let invalid = ApiError::new(
@@ -421,8 +432,7 @@ fn change_method(name: &str) -> Result<&'static str, ApiError> {
 }
 
 fn bind_probe(address: SocketAddr) -> Result<(), String> {
-    // Only availability matters; the socket is released immediately.
-    std::net::TcpListener::bind(address)
+    fg_net::bind::bind_tcp_candidate(address)
         .map(drop)
         .map_err(|error| error.to_string())
 }
@@ -464,7 +474,7 @@ mod tests {
             settings: Arc::default(),
             hops: Arc::default(),
             signing_key: Arc::default(),
-            portforward_batch_check: None,
+            listener_batch_checks: ListenerBatchChecks::default(),
         });
         let request = |body| AccessCheckRequest {
             method: "PUT".to_owned(),

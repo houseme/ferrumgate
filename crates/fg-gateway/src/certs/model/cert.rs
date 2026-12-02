@@ -56,10 +56,24 @@ pub enum CertSource {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Mapping {}
 
-/// WP-33 placeholder: one deploy target.
+/// WP-33 saved local target. Old key/enable-only entries are retained.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Deploy {
     pub key: String,
     pub enable: bool,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DeployKind>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub dir: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cert_name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key_name: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum DeployKind {
+    Local,
 }

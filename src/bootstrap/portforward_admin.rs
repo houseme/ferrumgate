@@ -8,14 +8,14 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter};
 use fg_config::ConfigStore;
-use fg_core::access_path::{PathRisk, RiskKind};
+use fg_core::access_path::PathRisk;
 use fg_gateway::l4::portforward::{
     FileConfig, Rule, Settings, normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
+    startup_udp_session_limit,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Semaphore;
 
 const CONFIG: &str = "portforward";
@@ -30,7 +30,9 @@ pub(super) fn check_batch_listeners(
     store: &ConfigStore,
     body: &Value,
 ) -> Result<Vec<PathRisk>, ApiError> {
-    check_batch_listeners_with(store, body, probe_batch_listeners)
+    check_batch_listeners_with(store, body, |tcp, udp| {
+        super::listener_preflight::probe(CONFIG, &["listen_address", "listen_ports"], tcp, udp)
+    })
 }
 
 fn check_batch_listeners_with(
@@ -68,45 +70,6 @@ fn check_batch_listeners_with(
     findings
 }
 
-fn probe_batch_listeners(tcp: Vec<SocketAddr>, udp: Vec<SocketAddr>) -> Vec<PathRisk> {
-    let mut held = Vec::with_capacity(tcp.len() + udp.len());
-    let mut findings = Vec::new();
-    for (addresses, kind, protocol, name) in [
-        (tcp, Type::STREAM, Protocol::TCP, "TCP"),
-        (udp, Type::DGRAM, Protocol::UDP, "UDP"),
-    ] {
-        for address in addresses {
-            let reason = if address.port() == 0 {
-                "port 0 selects a dynamic port and cannot be preflighted".to_owned()
-            } else {
-                let attempt = Socket::new(Domain::for_address(address), kind, Some(protocol))
-                    .and_then(|socket| {
-                        socket.bind(&address.into())?;
-                        Ok(socket)
-                    });
-                match attempt {
-                    Ok(socket) => {
-                        // TCP stays bound without listen(), so this preview
-                        // never accepts connections on a proposed address.
-                        held.push(socket);
-                        continue;
-                    }
-                    Err(error) => error.to_string(),
-                }
-            };
-            findings.push(PathRisk {
-                kind: RiskKind::ListenUnavailable,
-                hop: 0,
-                module: CONFIG.to_owned(),
-                fields: vec!["listen_address".to_owned(), "listen_ports".to_owned()],
-                addr: address.to_string(),
-                error: format!("{name}: {reason}"),
-            });
-        }
-    }
-    findings
-}
-
 fn load_config(store: &ConfigStore) -> Result<(Option<Vec<u8>>, FileConfig), Failure> {
     let raw = store
         .load_raw(CONFIG)
@@ -138,6 +101,7 @@ enum ChangeKind {
     Metadata,
     Restart,
     RuleReplacement,
+    SettingsReplacement,
 }
 
 pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
@@ -158,7 +122,22 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             Method::GET,
             "/api/portforward/settings",
             "Get port forwarding settings",
-            move || settings.with_config(|_, _, config| Ok(Json(normalize(config).settings))),
+            move || {
+                settings.with_config(|_, _, config| {
+                    let configured = config.settings.max_udp_sessions;
+                    let headers = [
+                        (
+                            "x-ferrumgate-saved-udp-max-sessions",
+                            HeaderValue::from(configured),
+                        ),
+                        (
+                            "x-ferrumgate-saved-udp-startup-limit",
+                            HeaderValue::from(startup_udp_session_limit(configured)),
+                        ),
+                    ];
+                    Ok((headers, Json(normalize(config).settings)))
+                })
+            },
         )
         .route(
             Method::POST,
@@ -284,7 +263,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
             "/api/portforward/settings",
             "Replace port forwarding settings",
             move |ApiJson(settings): ApiJson<Settings>| {
-                admin.change(ChangeKind::Restart, move |config| {
+                admin.change(ChangeKind::SettingsReplacement, move |config| {
                     routes::replace_settings(config, settings)
                 })
             },
@@ -300,6 +279,8 @@ impl PortforwardAdmin {
         let (value, activation) = self
             .with_config(move |store, raw, mut config| {
                 let previous = matches!(kind, ChangeKind::RuleReplacement).then(|| config.clone());
+                let previous_settings = matches!(kind, ChangeKind::SettingsReplacement)
+                    .then(|| config.settings.clone());
                 let (value, changed) = apply(&mut config)?;
                 if !changed {
                     return Ok((value, None));
@@ -321,6 +302,14 @@ impl PortforwardAdmin {
                         } else {
                             "restart"
                         })
+                    }
+                    (ChangeKind::SettingsReplacement, _) => {
+                        routes::check_candidate(&config)?;
+                        previous_settings
+                            .is_none_or(|previous| {
+                                settings_require_restart(previous, &config.settings)
+                            })
+                            .then_some("restart")
                     }
                     _ => {
                         routes::check_candidate(&config)?;
@@ -370,6 +359,20 @@ impl PortforwardAdmin {
         .await
         .map_err(|_| internal("port forwarding configuration operation failed"))?
     }
+}
+
+fn settings_require_restart(previous: Settings, candidate: &Settings) -> bool {
+    let mut previous = normalize(FileConfig {
+        settings: previous,
+        ..FileConfig::default()
+    })
+    .settings;
+    if startup_udp_session_limit(previous.max_udp_sessions)
+        == startup_udp_session_limit(candidate.max_udp_sessions)
+    {
+        previous.max_udp_sessions = candidate.max_udp_sessions;
+    }
+    previous != *candidate
 }
 
 fn item_key(path: Result<Path<String>, PathRejection>) -> Result<String, Failure> {

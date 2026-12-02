@@ -23,40 +23,73 @@ fn default_key() -> String {
 }
 
 impl DeployTarget {
+    pub(crate) fn migration_draft(
+        &self,
+        config_dir: &Path,
+        key: String,
+    ) -> Result<crate::certs::model::Deploy> {
+        use crate::certs::model::{Deploy, DeployKind};
+
+        self.validate_layout()?;
+        let directory = std::path::absolute(config_dir.join(&self.directory))?;
+        let dir = directory
+            .to_str()
+            .context("ACME deployment directory must be UTF-8")?
+            .to_owned();
+        Ok(Deploy {
+            key,
+            enable: false,
+            kind: Some(DeployKind::Local),
+            dir,
+            cert_name: self.fullchain_name.clone(),
+            key_name: self.key_name.clone(),
+        })
+    }
+
     pub async fn compile(mut self, config_dir: &Path, state_dir: &Path) -> Result<Self> {
-        ensure!(cfg!(unix), "local ACME deployment requires Unix");
-        ensure!(
-            file_name(&self.fullchain_name)
-                && file_name(&self.key_name)
-                && self.fullchain_name != self.key_name,
-            "ACME deployment requires distinct simple certificate and key filenames"
-        );
-        ensure!(
-            !self.directory.as_os_str().is_empty(),
-            "ACME deployment directory is required"
-        );
-        let directory = config_dir.join(&self.directory);
-        let metadata = tokio::fs::symlink_metadata(&directory)
-            .await
-            .context("inspect ACME deployment directory")?;
-        ensure!(metadata.is_dir(), "ACME deployment needs a real directory");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                metadata.permissions().mode() & 0o022 == 0,
-                "ACME deployment directory must not be writable by group or others"
-            );
-        }
-        self.directory = tokio::fs::canonicalize(directory)
-            .await
-            .context("resolve ACME deployment directory")?;
+        self.validate_layout()?;
+        self.directory = checked_directory(&config_dir.join(&self.directory)).await?;
         ensure!(
             !self.directory.starts_with(state_dir) && !state_dir.starts_with(&self.directory),
             "ACME deployment and state directories must be separate"
         );
         Ok(self)
     }
+
+    fn validate_layout(&self) -> Result<()> {
+        ensure!(
+            valid_file_pair(&self.fullchain_name, &self.key_name),
+            "ACME deployment requires distinct simple certificate and key filenames"
+        );
+        ensure!(
+            !self.directory.as_os_str().is_empty(),
+            "ACME deployment directory is required"
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn valid_file_pair(cert_name: &str, key_name: &str) -> bool {
+    file_name(cert_name) && file_name(key_name) && cert_name != key_name
+}
+
+pub(crate) async fn checked_directory(directory: &Path) -> Result<PathBuf> {
+    ensure!(cfg!(unix), "local ACME deployment requires Unix");
+    let metadata = tokio::fs::symlink_metadata(directory)
+        .await
+        .context("inspect ACME deployment directory")?;
+    ensure!(metadata.is_dir(), "ACME deployment needs a real directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            metadata.permissions().mode() & 0o022 == 0,
+            "ACME deployment directory must not be writable by group or others"
+        );
+    }
+    tokio::fs::canonicalize(directory)
+        .await
+        .context("resolve ACME deployment directory")
 }
 
 fn file_name(name: &str) -> bool {

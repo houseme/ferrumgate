@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use crate::{ApiRouter, PortforwardBatchCheck};
+use crate::{ApiRouter, ListenerBatchChecks};
 use fg_core::{registry::CATALOG, settings::Settings, sysstat::Procfs};
 
 /// Inputs for the system routes: configuration directory, module
@@ -36,6 +36,8 @@ pub struct SystemRoutes {
     pub probe_head: probe::HeadLookup,
     /// Samples an explicitly configured time reference during self-check.
     pub clock: Option<selfcheck::ClockLookup>,
+    /// Read-only findings from mounted modules.
+    pub module_selfchecks: Option<selfcheck::ModuleSelfchecks>,
     /// Configuration storage for onboarding state.
     pub onboarding_store: Arc<fg_config::ConfigStore>,
     /// The batch-apply hold shared with the modules.
@@ -69,7 +71,7 @@ impl SystemRoutes {
             start: Instant::now(),
             offset: self.started_at.elapsed().unwrap_or_default(),
         };
-        self.register_with_uptime(router, uptime, None)
+        self.register_with_uptime(router, uptime, ListenerBatchChecks::default(), None)
     }
 
     /// Registers the routes with the host's monotonic process start.
@@ -78,7 +80,18 @@ impl SystemRoutes {
         self,
         router: ApiRouter,
         start: Instant,
-        portforward_batch_check: Option<PortforwardBatchCheck>,
+        listener_batch_checks: ListenerBatchChecks,
+    ) -> ApiRouter {
+        self.register_from_start_with_metrics(router, start, listener_batch_checks, None)
+    }
+
+    /// Registers optional live module samples on the protected metrics route.
+    pub fn register_from_start_with_metrics(
+        self,
+        router: ApiRouter,
+        start: Instant,
+        listener_batch_checks: ListenerBatchChecks,
+        module_samples: Option<metrics::ModuleSamples>,
     ) -> ApiRouter {
         self.register_with_uptime(
             router,
@@ -86,7 +99,8 @@ impl SystemRoutes {
                 start,
                 offset: Duration::ZERO,
             },
-            portforward_batch_check,
+            listener_batch_checks,
+            module_samples,
         )
     }
 
@@ -94,7 +108,8 @@ impl SystemRoutes {
         self,
         router: ApiRouter,
         uptime: Uptime,
-        portforward_batch_check: Option<PortforwardBatchCheck>,
+        listener_batch_checks: ListenerBatchChecks,
+        module_samples: Option<metrics::ModuleSamples>,
     ) -> ApiRouter {
         let source = Arc::new(SummarySource {
             proc_rss_bytes: <Procfs as fg_core::sysstat::Sysstat>::proc(&Procfs).rss_bytes,
@@ -106,13 +121,13 @@ impl SystemRoutes {
         let public_ip = publicip::PublicIpCache::new(self.public_ip);
         let onboarding_store = self.onboarding_store;
         let router = probe::mount(router, self.probe_head);
-        let router = selfcheck::mount(router, self.clock);
+        let router = selfcheck::mount(router, self.clock, self.module_selfchecks);
         let external_logs = PathBuf::from(&source.settings.log_dir);
         let external_logs = (!source.settings.disable_log_persist && external_logs.is_absolute())
             .then_some(external_logs);
         let router = storage::mount(router, source.config_dir.clone(), external_logs);
         let router = onboarding::mount(router, onboarding_store.clone(), self.accounts.clone());
-        let router = metrics::mount(router, uptime);
+        let router = metrics::mount(router, uptime, module_samples);
         let router = diagnostics::mount(router, source.clone(), uptime);
         let router = history::mount(router, onboarding_store.clone());
         let confirm = crate::confirm::ConfirmState {
@@ -134,7 +149,7 @@ impl SystemRoutes {
                 settings: source.settings.clone(),
                 hops: self.hops,
                 signing_key: self.signing_key,
-                portforward_batch_check,
+                listener_batch_checks,
             }),
         );
         public_ip.mount(info::mount(status::mount(router, &source, uptime), &source))

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fs::DirBuilder, net::TcpListener, path::Path, sync::Arc};
+use std::{collections::BTreeMap, fs::DirBuilder, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -254,12 +254,14 @@ impl SettingsState {
                 "save confirmation requires a different listener address",
             ));
         }
-        TcpListener::bind(candidate).map(drop).map_err(|_| {
-            ApiError::new(
-                StatusCode::CONFLICT,
-                "candidate management listener cannot currently bind",
-            )
-        })
+        fg_net::bind::bind_tcp_candidate(candidate)
+            .map(drop)
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::CONFLICT,
+                    "candidate management listener cannot currently bind",
+                )
+            })
     }
 
     fn save(

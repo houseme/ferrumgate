@@ -158,6 +158,29 @@ pub(super) struct ManagementModules {
 }
 
 impl ManagementModules {
+    pub(super) fn metric_samples(&self) -> Option<fg_admin::ModuleSamples> {
+        #[cfg(feature = "mod-stun")]
+        if let Some(module) = &self.stun {
+            let runtime = module.runtime();
+            return Some(Arc::new(move || runtime.metrics()));
+        }
+        None
+    }
+
+    pub(super) fn module_selfchecks(&self) -> Option<fg_admin::ModuleSelfchecks> {
+        #[cfg(feature = "mod-stun")]
+        if let Some(module) = &self.stun {
+            let runtime = module.runtime();
+            return Some(Arc::new(move || {
+                let check = fg_stun::StunCheck {
+                    runtime: runtime.clone(),
+                };
+                Box::pin(async move { Vec::from(check.runtime_checks().await) })
+            }));
+        }
+        None
+    }
+
     #[cfg(any(feature = "mod-webdav", feature = "mod-ftp"))]
     pub(super) fn attach_directory_tls(&self, certificates: fg_gateway::DirectoryCertificates) {
         let certificates = Arc::new(certificates);
@@ -383,6 +406,7 @@ impl ManagementModules {
         router: ApiRouter,
         _portforward_bans_active: bool,
         _web_bans_active: bool,
+        _trusted_proxies: &[String],
     ) -> ApiRouter {
         #[cfg(feature = "mod-cron")]
         let router = match &self.cron {
@@ -458,9 +482,13 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-guard")]
         let router = match &self.guard {
-            Some(module) => {
-                guard::mount(router, module, _portforward_bans_active, _web_bans_active)
-            }
+            Some(module) => guard::mount(
+                router,
+                module,
+                _portforward_bans_active,
+                _web_bans_active,
+                _trusted_proxies,
+            ),
             None => router,
         };
         #[cfg(feature = "mod-waf")]

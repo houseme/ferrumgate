@@ -183,6 +183,13 @@ pub type Change<T> = Result<(T, bool), Failure>;
 
 /// Validates the desired file and compiles routes before production commits.
 pub async fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
+    validate_candidate(config)?;
+    super::import::check_nginx_candidate(config)
+        .await
+        .map_err(|_| Failure::Api(StatusCode::BAD_REQUEST, "invalid enabled Web configuration"))
+}
+
+fn validate_candidate(config: &FileConfig) -> Result<(), Failure> {
     let problems = validate(config);
     if !problems.is_empty() {
         return Err(Failure::Problems(problems));
@@ -193,18 +200,7 @@ pub async fn check_candidate(config: &FileConfig) -> Result<(), Failure> {
             "enabled Web service requires an enabled listener",
         ));
     }
-    for (index, listener) in config.listeners.iter().enumerate() {
-        if !listener.listen_ip.is_empty() && listener.listen_ip.parse::<std::net::IpAddr>().is_err()
-        {
-            return Err(Failure::Problems(vec![Problem {
-                field: format!("listeners[{index}].listenIp"),
-                reason: "invalid listener IP address".to_owned(),
-            }]));
-        }
-    }
-    super::import::check_nginx_candidate(config)
-        .await
-        .map_err(|_| Failure::Api(StatusCode::BAD_REQUEST, "invalid enabled Web configuration"))
+    Ok(())
 }
 
 /// Serializes writers, applies the change to a candidate, persists the
@@ -687,6 +683,49 @@ pub fn batch_enable(
         }
     }
     Ok((Json(json!({ "changed": changed })), changed > 0))
+}
+
+/// Projects the newly enabled TCP addresses. This validates listener
+/// configuration and topology without building a new Web routing generation.
+pub fn batch_enable_listeners(
+    mut config: FileConfig,
+    BatchEnable { keys, enable }: BatchEnable,
+) -> Result<Vec<super::model::ListenerBind>, Failure> {
+    use super::validate::active_listeners;
+
+    let bindings = |listener: &Listener| {
+        [
+            listener.binding().ok(),
+            listener.extra_http_binding().ok().flatten(),
+        ]
+        .into_iter()
+        .flatten()
+    };
+    let previous: HashSet<_> = if enable && config.settings.enable {
+        config
+            .listeners
+            .iter()
+            .filter(|listener| listener.enable)
+            .flat_map(bindings)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let (_, changed) = batch_enable(&mut config, keys, enable)?;
+    if !changed {
+        return Ok(Vec::new());
+    }
+    validate_candidate(&config)?;
+    let active = active_listeners(config.settings.enable, &config.listeners)
+        .map_err(|_| Failure::Api(StatusCode::BAD_REQUEST, "invalid enabled Web configuration"))?;
+    if !enable || !config.settings.enable {
+        return Ok(Vec::new());
+    }
+    Ok(active
+        .into_iter()
+        .flat_map(bindings)
+        .filter(|binding| !previous.contains(binding))
+        .collect())
 }
 
 /// Applies the listener order operation to a candidate snapshot.

@@ -9,7 +9,7 @@ use fg_core::{
 };
 use fg_net::banlist::BanTable;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpSocket},
     sync::{Semaphore, oneshot, watch},
     task::JoinSet,
     time::timeout,
@@ -43,6 +43,8 @@ pub(crate) struct WebGeneration {
     startup: WebStartup,
     pub proxy: Proxy,
     pub tls: Option<ServerTls>,
+    pub plain_http: crate::web::model::PlainHttpMode,
+    pub extra_https_port: Option<u16>,
 }
 
 impl Generation {
@@ -60,6 +62,8 @@ impl Generation {
                     startup: listener.startup,
                     proxy,
                     tls: listener.tls.server,
+                    plain_http: listener.plain_http,
+                    extra_https_port: listener.extra_https_port,
                 }
             })
             .collect();
@@ -386,11 +390,11 @@ async fn serve_gateway(
     let mut http = Vec::new();
     if enabled.contains(Web::ID) && settings.http_enabled {
         for listener in &config.web {
-            let address = listener.startup.listen;
+            let binding = listener.startup.binding;
             http.push(
-                TcpListener::bind(address)
+                bind_web_listener(binding)
                     .await
-                    .with_context(|| format!("bind business listener {address}"))?,
+                    .with_context(|| format!("bind business listener {}", binding.address))?,
             );
         }
     }
@@ -428,6 +432,23 @@ async fn serve_gateway(
     } else {
         None
     };
+    // Optional plaintext ports must never displace a main Web or L4 bind.
+    let mut extra_http = Vec::with_capacity(http.len());
+    for slot in 0..http.len() {
+        let binding = state.load().web[slot].startup.extra_http;
+        let socket = if let Some(binding) = binding {
+            match bind_web_listener(binding).await {
+                Ok(socket) => Some(socket),
+                Err(error) => {
+                    tracing::warn!(address = %binding.address, %error, "extra HTTP listener unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        extra_http.push(socket);
+    }
     let ready_addr = if let Some(addr) = http_addr {
         Some(addr)
     } else if let Some(l4) = &l4 {
@@ -476,10 +497,11 @@ async fn serve_gateway(
     let events = events.unwrap_or_default();
     let shared_connections =
         (http.len() > 1).then(|| Arc::new(Semaphore::new(settings.max_connections)));
-    for (slot, listener) in http.into_iter().enumerate() {
+    for (slot, (listener, extra)) in http.into_iter().zip(extra_http).enumerate() {
         let web = Web {
             slot,
             listener,
+            extra,
             settings: settings.clone(),
             state: state.clone(),
             generations: generations.clone(),
@@ -601,6 +623,21 @@ async fn serve_gateway(
     shutdown_result.context("wait for gateway shutdown")
 }
 
+async fn bind_web_listener(
+    binding: crate::web::model::ListenerBind,
+) -> std::io::Result<TcpListener> {
+    if !binding.ipv6_only {
+        return TcpListener::bind(binding.address).await;
+    }
+
+    let socket = TcpSocket::new_v6()?;
+    socket2::SockRef::from(&socket).set_only_v6(true)?;
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(binding.address)?;
+    socket.listen(1024)
+}
+
 fn start<M: Module>(module: M, drain: watch::Receiver<bool>, tasks: &mut JoinSet<()>) {
     tasks.spawn(async move {
         if let Err(error) = module.run(drain).await {
@@ -648,6 +685,7 @@ mod tests {
             let web = Web {
                 slot,
                 listener,
+                extra: None,
                 settings: settings.clone(),
                 state: state.clone(),
                 generations: generations.clone(),

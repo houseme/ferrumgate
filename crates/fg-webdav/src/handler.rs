@@ -16,7 +16,7 @@ use std::{
 use arc_swap::ArcSwap;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use fg_files::{
-    DirError, EntryInfo, FileUsersStore, MultiRoot, ResolvedAuth, ResolvedMount,
+    AuthError, DirError, EntryInfo, FileUsersStore, MultiRoot, ResolvedAuth, ResolvedMount,
     authenticate_local_or_shared, verify_password,
 };
 use fg_net::client_addr;
@@ -214,9 +214,6 @@ impl WebDavHandler {
 
         let Some((username, password)) = parse_basic_auth(auth_val) else {
             throttle.record_failure_now(client_ip);
-            self.shared_users
-                .reporter()
-                .report_now("webdav", client_ip, None);
             return Err(Box::new(unauthorized_challenge()));
         };
 
@@ -245,9 +242,14 @@ impl WebDavHandler {
             let (owner, root) = match auth {
                 Ok(ResolvedAuth::Local(user)) => (user.name.to_lowercase(), user.open_multi_root()),
                 Ok(ResolvedAuth::Shared(user)) => (user.name.to_lowercase(), user.open_multi_root()),
-                Err(_) => {
+                Err(error) => {
                     shared_store.throttle().record_failure_now(client_ip);
-                    shared_store.reporter().report_now("webdav", client_ip, Some(&username));
+                    if matches!(error, AuthError::InvalidCredentials)
+                        && !username.is_empty()
+                        && !password.is_empty()
+                    {
+                        shared_store.reporter().report_now("webdav", client_ip, Some(&username));
+                    }
                     return Err(Box::new(unauthorized_challenge()));
                 }
             };

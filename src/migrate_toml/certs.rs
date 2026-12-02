@@ -164,17 +164,6 @@ fn acme_entry(
             "保留旧 CA 信任配置",
         );
     }
-    if acme["deploy"]
-        .as_array()
-        .is_some_and(|targets| !targets.is_empty())
-    {
-        drop_field(
-            report,
-            "acme.deploy",
-            "目录证书发布尚未接入",
-            "保留旧部署路径及配置",
-        );
-    }
     drop_field(
         report,
         "acme.accept_terms",
@@ -247,26 +236,26 @@ pub fn convert(
     Ok(file)
 }
 
-pub(super) fn carry_issued_identity(
+pub(super) fn carry_legacy_acme_state(
     raw: &RawConfig,
     converted: &mut Converted,
     config_dir: &Path,
-) -> anyhow::Result<Option<PathBuf>> {
+) -> anyhow::Result<Vec<PathBuf>> {
     let Some(acme) = &raw.acme else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let (directory, identity) = acme
-        .migration_state(config_dir)?
-        .map_or((None, None), |state| {
-            (Some(state.directory), state.identity)
-        });
-    if let Some(identity) = identity {
-        let cert = converted
-            .ssl
-            .certs
-            .iter_mut()
-            .find(|cert| cert.source == CertSource::Acme)
-            .context("missing converted ACME entry")?;
+    let cert = converted
+        .ssl
+        .certs
+        .iter_mut()
+        .find(|cert| cert.source == CertSource::Acme)
+        .context("missing converted ACME entry")?;
+    let mut directories = Vec::new();
+    let state = acme.migration_state(config_dir)?;
+    if let Some(state) = &state {
+        directories.push(state.directory.clone());
+    }
+    if let Some(identity) = state.and_then(|state| state.identity) {
         cert.cert_pem = identity.cert_pem;
         cert.key_pem = identity.key_pem;
         cert.issued_profile = identity.issued_profile;
@@ -281,7 +270,23 @@ pub(super) fn carry_issued_identity(
             message: "旧状态目录没有签发证书。切换前按需配置上传或文件来源证书".into(),
         });
     }
-    Ok(directory)
+    cert.deploys = acme.migration_deploy_targets(config_dir)?;
+    if !cert.deploys.is_empty() {
+        directories.extend(cert.deploys.iter().map(|target| {
+            let path = PathBuf::from(&target.dir);
+            path.canonicalize().unwrap_or(path)
+        }));
+        map(
+            "acme.deploy",
+            &mut converted.report,
+            "ssl.certs[].deploys（停用草稿）",
+        );
+        converted.report.warnings.push(Warning {
+            field: "acme.deploy".into(),
+            message: "已保留停用的本机目标。旧目标的部署文件及所有权记录由原实例管理".into(),
+        });
+    }
+    Ok(directories)
 }
 
 #[cfg(test)]

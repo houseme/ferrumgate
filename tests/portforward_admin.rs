@@ -186,10 +186,14 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
     let (status, before) = call(admin, Method::GET, RULES, Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(before[0]["key"], "edge");
-    let (status, settings) = call(admin, Method::GET, SETTINGS, Some(&read), None).await?;
+    let (status, settings, headers) =
+        call_with_headers(admin, Method::GET, SETTINGS, Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(settings["default_max_connections"], 256);
     assert_eq!(settings["dial_timeout"], 9);
+    assert_eq!(settings["max_udp_sessions"], 1024);
+    assert_eq!(headers["x-ferrumgate-saved-udp-max-sessions"], "0");
+    assert_eq!(headers["x-ferrumgate-saved-udp-startup-limit"], "1024");
 
     let (status, schema) = call(admin, Method::GET, "/api/openapi.json", Some(&read), None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -444,8 +448,40 @@ async fn portforward_admin_reads_saved_settings_and_groups_without_interrupting_
             Some(settings.clone())
         )
         .await?,
-        (StatusCode::OK, settings, None)
+        (StatusCode::OK, settings.clone(), None)
     );
+
+    let mut candidate = settings;
+    for (configured, activation) in [
+        (5000, Some("restart")),
+        (6000, None),
+        (4095, Some("restart")),
+    ] {
+        candidate["max_udp_sessions"] = json!(configured);
+        let (status, result, reported) = call_with_activation(
+            admin,
+            Method::PUT,
+            SETTINGS,
+            Some(&write),
+            Some(candidate.clone()),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result, candidate);
+        assert_eq!(reported.as_deref(), activation);
+        let (status, saved, headers) =
+            call_with_headers(admin, Method::GET, SETTINGS, Some(&read), None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(saved, candidate);
+        assert_eq!(
+            headers["x-ferrumgate-saved-udp-max-sessions"].to_str()?,
+            configured.to_string()
+        );
+        assert_eq!(
+            headers["x-ferrumgate-saved-udp-startup-limit"].to_str()?,
+            configured.min(4096).to_string()
+        );
+    }
 
     forwarded.write_all(b"after!").await?;
     timeout(DEADLINE, upstream.read_exact(&mut buffer)).await??;

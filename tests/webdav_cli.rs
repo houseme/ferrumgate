@@ -836,6 +836,97 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
             .is_ok_and(|bytes| bytes == before_rotation)
     }));
 
+    let read_only_path = "/api/fileusers/SHARED/read-only";
+    let writable = json!({"readOnly":false});
+    let before_policy = store
+        .load_raw("fileusers")?
+        .context("shared users before policy")?;
+    for (credential, denied) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(bearer.as_str()), StatusCode::FORBIDDEN),
+        (Some(writer.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::PUT,
+                read_only_path,
+                credential,
+                Some(&writable)
+            )
+            .await?
+            .0,
+            denied,
+        );
+    }
+    for (invalid, expected) in [
+        (json!({"readOnly":"false"}), StatusCode::BAD_REQUEST),
+        (
+            json!({"readOnly":false,"root":"/"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"readOnly":false,"extra":"x".repeat(1024)}),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::PUT,
+                read_only_path,
+                Some(&fileuser_writer),
+                Some(&invalid)
+            )
+            .await?
+            .0,
+            expected,
+        );
+    }
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(before_policy.as_slice())
+    );
+    assert_eq!(store.versions("fileusers")?.len(), 2);
+    for changed in [true, false] {
+        let (status, headers, body) = request(
+            admin,
+            Method::PUT,
+            read_only_path,
+            Some(&fileuser_writer),
+            Some(&writable),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers
+                .get("x-ferrumgate-activation")
+                .and_then(|value| value.to_str().ok()),
+            changed.then_some("restart"),
+        );
+        assert_eq!(serde_json::from_slice::<Value>(&body)?, writable);
+    }
+    let mut expected: Value = serde_json::from_slice(&before_policy)?;
+    expected["users"][0]["readOnly"] = false.into();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&store.load_raw("fileusers")?.context("saved policy")?)?,
+        expected
+    );
+    let history = store.versions("fileusers")?;
+    assert_eq!(history.len(), 3);
+    assert!(history.iter().any(|version| {
+        store
+            .read_version("fileusers", &version.id)
+            .is_ok_and(|bytes| bytes == before_policy)
+    }));
+    assert_eq!(
+        call(dav, Method::PUT, "/still-read-only.txt", Some(credentials))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN,
+    );
+    assert!(!temporary.path().join("still-read-only.txt").exists());
+
     // The live store keeps its previous snapshot until the next startup.
     let new_credentials = "Basic c2hhcmVkOkZpeHR1cmUtV2ViREFWLXJvdGF0ZWQtMTIzIQ==";
     assert_eq!(
@@ -860,6 +951,7 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
     let view: Value = serde_json::from_slice(&body)?;
     assert_eq!(view["users"][0]["remark"], "after");
     assert_eq!(view["users"][0]["password"], "********");
+    assert_eq!(view["users"][0]["readOnly"], false);
     assert_eq!(
         call(next, Method::GET, "/visible.txt", Some(credentials))
             .await?
@@ -871,6 +963,20 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
             .await?
             .0,
         StatusCode::OK,
+    );
+    let payload = json!({"fixture": true});
+    let (status, _, _) = request(
+        next,
+        Method::PUT,
+        "/new-from-shared-user.txt",
+        Some(new_credentials),
+        Some(&payload),
+    )
+    .await?;
+    assert!(status.is_success(), "{status}");
+    assert_eq!(
+        std::fs::read(temporary.path().join("new-from-shared-user.txt"))?,
+        serde_json::to_vec(&payload)?,
     );
     stop(&mut restarted).await?;
     Ok(())
@@ -945,6 +1051,10 @@ async fn explicit_shared_users_mount_metadata_without_webdav() -> Result<()> {
         paths["/api/fileusers/{name}/remark"]["put"]["x-required-scope"],
         "fileusers:write"
     );
+    assert_eq!(
+        paths["/api/fileusers/{name}/read-only"]["put"]["x-required-scope"],
+        "fileusers:write"
+    );
     assert!(paths.get("/api/webdav/status").is_none());
     assert_eq!(
         call(admin, Method::GET, "/api/fileusers", None).await?.0,
@@ -979,6 +1089,27 @@ async fn explicit_shared_users_mount_metadata_without_webdav() -> Result<()> {
     expected["users"][1]["remark"] = "preview".into();
     let raw = store.load_raw("fileusers")?.context("staged users")?;
     assert_eq!(serde_json::from_slice::<Value>(&raw)?, expected);
+    for (name, expected) in [
+        ("missing", StatusCode::NOT_FOUND),
+        ("mount-user", StatusCode::CONFLICT),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::PUT,
+                &format!("/api/fileusers/{name}/read-only"),
+                Some(&writer),
+                Some(&json!({"readOnly":true}))
+            )
+            .await?
+            .0,
+            expected,
+        );
+    }
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(raw.as_slice())
+    );
     assert_eq!(store.versions("fileusers")?.len(), 1);
     stop(&mut child).await?;
     Ok(())

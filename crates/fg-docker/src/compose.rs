@@ -428,16 +428,17 @@ pub fn aggregate_compose_projects(
 }
 
 pub fn compute_compose_status(services: &[ComposeService]) -> ComposeStatus {
-    if services.is_empty() {
-        return ComposeStatus::Stopped;
-    }
     let running = services
         .iter()
         .filter(|s| s.state.eq_ignore_ascii_case("running"))
         .count();
+    compose_status_from_counts(running, services.len())
+}
+
+pub(crate) fn compose_status_from_counts(running: usize, total: usize) -> ComposeStatus {
     if running == 0 {
         ComposeStatus::Stopped
-    } else if running == services.len() {
+    } else if running == total {
         ComposeStatus::Running
     } else {
         ComposeStatus::Partial

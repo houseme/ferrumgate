@@ -2,8 +2,10 @@
 //! `checksums.txt` format validation.
 
 use std::collections::HashSet;
+use std::io::{self, Read};
 
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 
 use crate::minisign::{ALG_PREHASHED, parse_public_key, parse_signature};
 
@@ -86,6 +88,37 @@ pub fn verify(keys: &[&str], checksums: &[u8], sig_bytes: &[u8]) -> Result<Strin
         "signature key ID {} is not in the trusted release keys",
         sig.key_id
     );
+}
+
+/// Verifies the detached signature before interpreting the canonical checksum manifest.
+pub fn verify_manifest(
+    keys: &[&str],
+    checksums: &[u8],
+    signature: &[u8],
+) -> Result<(String, Vec<ChecksumEntry>)> {
+    let key_id = verify(keys, checksums, signature).context("verify release checksum signature")?;
+    let checksums = std::str::from_utf8(checksums).context("checksum file is not valid UTF-8")?;
+    Ok((key_id, verify_checksums_file(checksums)?))
+}
+
+/// Streams an artifact's SHA-256 digest as lowercase hexadecimal with fixed memory.
+pub fn sha256_reader(mut reader: impl Read) -> io::Result<String> {
+    use std::fmt::Write as _;
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 16 << 10];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    let mut encoded = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Ok(encoded)
 }
 
 /// A validated entry in `checksums.txt`.

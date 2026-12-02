@@ -19,10 +19,10 @@
 //! missing fields — and the problem clears on the next save.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     net::IpAddr,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -32,7 +32,7 @@ use fg_core::events::{Event, EventBus, Kind};
 use fg_dns::{ProviderError, UpsertAction, http::OutboundHttp};
 use time::OffsetDateTime;
 use tokio::{
-    sync::{RwLock as AsyncRwLock, watch},
+    sync::{Notify, RwLock as AsyncRwLock, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -55,9 +55,13 @@ pub type OutboundBlocked = Arc<dyn Fn() -> fg_dns::BoxFut<'static, ()> + Send + 
 /// pierced yet.
 pub type StunLookup = Arc<dyn Fn(&str, vars::StunPart) -> Option<vars::StunValue> + Send + Sync>;
 
-/// Provider factory; defaults to [`fg_dns::new`], tests inject fakes.
+/// Creates a provider with the task's per-request HTTP timeout.
 pub type ProviderNew = Arc<
-    dyn Fn(&str, fg_dns::Credentials) -> Result<Box<dyn fg_dns::DnsProvider>, ProviderError>
+    dyn Fn(
+            &str,
+            fg_dns::Credentials,
+            Duration,
+        ) -> Result<Box<dyn fg_dns::DnsProvider>, ProviderError>
         + Send
         + Sync,
 >;
@@ -104,7 +108,9 @@ pub struct Deps {
 impl Default for Deps {
     fn default() -> Self {
         Self {
-            provider_new: Arc::new(|name, creds| fg_dns::new(name, creds, shared_http())),
+            provider_new: Arc::new(|name, creds, timeout| {
+                fg_dns::new(name, creds, shared_http().for_timeout(timeout))
+            }),
             http: None,
             delete_remote: None,
             stun: None,
@@ -116,15 +122,11 @@ impl Default for Deps {
     }
 }
 
-static SHARED_HTTP: Mutex<Option<Arc<OutboundHttp>>> = Mutex::new(None);
+static SHARED_HTTP: OnceLock<Arc<OutboundHttp>> = OnceLock::new();
 
-fn shared_http() -> Arc<OutboundHttp> {
-    let mut guard = SHARED_HTTP.lock().expect("shared http lock");
-    guard
-        .get_or_insert_with(|| {
-            Arc::new(OutboundHttp::new().expect("build the outbound HTTP client"))
-        })
-        .clone()
+fn shared_http() -> &'static Arc<OutboundHttp> {
+    SHARED_HTTP
+        .get_or_init(|| Arc::new(OutboundHttp::new().expect("build the outbound HTTP client")))
 }
 
 /// In-memory sync state of one task (never persisted; the management API
@@ -277,10 +279,21 @@ pub fn next_check_delay(
 /// the flow; the pure helper for the next-check computation is
 /// [`next_check_delay`].
 pub async fn perform_round(task: &Task, state: &mut TaskState, env: &RoundEnv<'_>) -> RoundOutcome {
+    perform_triggered_round(task, state, env, None).await
+}
+
+async fn perform_triggered_round(
+    task: &Task,
+    state: &mut TaskState,
+    env: &RoundEnv<'_>,
+    webhook_rule: Option<&StunRule>,
+) -> RoundOutcome {
     let now = (env.now)();
     state.last_check = Some(now);
     let mut outcome = RoundOutcome::default();
-    let timeout = Duration::from_secs(u64::from(task.http_timeout.max(1)));
+    let (_, http_timeout) =
+        crate::validate::normalized_task_timing(task.interval, task.http_timeout);
+    let timeout = Duration::from_secs(u64::from(http_timeout));
 
     // 1. Fetch the enabled IP sources. A failure fails the round: the
     //    previous address stays in the state for comparison and no
@@ -316,7 +329,16 @@ pub async fn perform_round(task: &Task, state: &mut TaskState, env: &RoundEnv<'_
     outcome.ipv6 = state.ipv6;
 
     if outcome.failed {
-        finish_round(task, state, env, &mut outcome, retry_after, now).await;
+        finish_round(
+            task,
+            state,
+            env,
+            &mut outcome,
+            retry_after,
+            now,
+            webhook_rule,
+        )
+        .await;
         return outcome;
     }
 
@@ -328,11 +350,21 @@ pub async fn perform_round(task: &Task, state: &mut TaskState, env: &RoundEnv<'_
             secret: task.credentials.secret.clone(),
             extra: task.credentials.extra.clone(),
         },
+        timeout,
     ) {
         Ok(provider) => provider,
         Err(error) => {
             note_failure(&mut outcome, error.to_string());
-            finish_round(task, state, env, &mut outcome, retry_after, now).await;
+            finish_round(
+                task,
+                state,
+                env,
+                &mut outcome,
+                retry_after,
+                now,
+                webhook_rule,
+            )
+            .await;
             return outcome;
         }
     };
@@ -451,7 +483,16 @@ pub async fn perform_round(task: &Task, state: &mut TaskState, env: &RoundEnv<'_
         }
     }
 
-    finish_round(task, state, env, &mut outcome, retry_after, now).await;
+    finish_round(
+        task,
+        state,
+        env,
+        &mut outcome,
+        retry_after,
+        now,
+        webhook_rule,
+    )
+    .await;
     outcome
 }
 
@@ -541,6 +582,7 @@ async fn finish_round(
     outcome: &mut RoundOutcome,
     retry_after: Option<Duration>,
     now: OffsetDateTime,
+    webhook_rule: Option<&StunRule>,
 ) {
     if outcome.failed {
         state.fail_streak = state.fail_streak.saturating_add(1);
@@ -570,26 +612,27 @@ async fn finish_round(
     }
     let delay = next_check_delay(task.interval_duration(), state.fail_streak, retry_after);
     state.next_check = Some(now + time::Duration::try_from(delay).unwrap_or_default());
-    maybe_send_webhook(task, state, env, outcome).await;
+    if task.webhook.enable
+        && (outcome.changed
+            || outcome.failed
+            || webhook_rule.is_some_and(|rule| webhook_mapping_live(task, rule, env.stun)))
+    {
+        send_webhook(task, state.ipv4, state.ipv6, env.stun).await;
+    }
 }
 
-/// Sends the task webhook when the address changed or the round failed.
-async fn maybe_send_webhook(
+async fn send_webhook(
     task: &Task,
-    state: &TaskState,
-    env: &RoundEnv<'_>,
-    outcome: &RoundOutcome,
+    ipv4: Option<IpAddr>,
+    ipv6: Option<IpAddr>,
+    stun: Option<&StunLookup>,
 ) {
-    if !task.webhook.enable || (!outcome.changed && !outcome.failed) {
-        return;
-    }
-    let stun = env.stun;
     let resolve = |name: &str| -> Option<String> {
         vars::resolve_variable(
             name,
             &vars::ValueCtx {
-                ipv4: state.ipv4,
-                ipv6: state.ipv6,
+                ipv4,
+                ipv6,
                 stun: &|rule, part| stun.and_then(|lookup| lookup(rule, part)),
             },
         )
@@ -620,7 +663,7 @@ fn publish(
 pub struct Scheduler {
     config: Arc<AsyncRwLock<FileConfig>>,
     states: RwLock<BTreeMap<String, TaskState>>,
-    running: Arc<RwLock<HashSet<String>>>,
+    activity: Arc<Mutex<HashMap<String, TaskActivity>>>,
     load_errors: RwLock<BTreeMap<String, Vec<String>>>,
     inflight: Arc<AtomicUsize>,
     exec_root: CancellationToken,
@@ -651,7 +694,7 @@ impl Scheduler {
         Self {
             config,
             states: RwLock::new(BTreeMap::new()),
-            running: Arc::new(RwLock::new(HashSet::new())),
+            activity: Arc::new(Mutex::new(HashMap::new())),
             load_errors: RwLock::new(load_errors),
             inflight: Arc::new(AtomicUsize::new(0)),
             exec_root: CancellationToken::new(),
@@ -755,7 +798,6 @@ impl Scheduler {
     /// Drops a task's state (the task is gone).
     pub fn forget(&self, key: &str) {
         self.states.write().expect("states lock").remove(key);
-        self.running.write().expect("running lock").remove(key);
     }
 
     /// Runs the module: spawns a loop per enabled task and restarts them
@@ -848,20 +890,21 @@ impl Scheduler {
 
     async fn sync_stun_tasks(self: &Arc<Self>, rule: &str, key: Option<&str>) {
         let config = self.config.read().await;
-        if !config.settings.enable {
+        if !config.settings.enable || self.exec_root.is_cancelled() {
             return;
         }
-        let tasks: Vec<Task> = {
+        let tasks: Vec<_> = {
             let load_errors = self.load_errors.read().expect("load errors lock");
+            let references = |template: &str| vars::references_stun_rule(template, rule, key);
             config
                 .tasks
                 .iter()
-                .filter(|task| {
-                    task.enable
-                        && !load_errors.contains_key(&task.key)
-                        && task_references_stun(task, rule, key)
+                .filter(|task| task.enable && !load_errors.contains_key(&task.key))
+                .filter_map(|task| {
+                    let records = record_templates_match(task, references);
+                    let webhook = webhook_templates_match(task, references);
+                    (records || webhook).then(|| (task.key.clone(), records, webhook))
                 })
-                .cloned()
                 .collect()
         };
         drop(config);
@@ -869,18 +912,127 @@ impl Scheduler {
             return;
         }
         tracing::debug!(rule = %rule, tasks = tasks.len(), "stun.changed 触发 DDNS 立即同步");
-        for task in tasks {
-            let Some(_guard) = self.try_start(&task.key) else {
-                continue; // a round is already running; the change guard covers it
+        let rule = Arc::new(StunRule {
+            name: rule.to_owned(),
+            key: key.map(str::to_owned),
+        });
+        for (key, records, webhook) in tasks {
+            let work = StunWork {
+                records: records.then(|| rule.clone()),
+                webhook: webhook.then(|| rule.clone()),
+            };
+            let idle = {
+                let mut tasks = self.activity.lock().expect("activity lock");
+                let activity = tasks.entry(key.clone()).or_default();
+                if let Some(stun) = &mut activity.stun
+                    && stun.idle.strong_count() != 0
+                {
+                    stun.pending.merge(work);
+                    continue;
+                }
+                let idle = Arc::new(Notify::new());
+                activity.stun = Some(StunActivity {
+                    pending: work,
+                    idle: Arc::downgrade(&idle),
+                });
+                idle
             };
             let scheduler = Arc::clone(self);
-            tokio::spawn(async move {
-                let outcome = scheduler.execute_round(&task).await;
-                tracing::debug!(task = %task.name, changed = outcome.changed, failed = outcome.failed, "stun-triggered round finished");
-                drop(_guard);
-                scheduler.kick_tx.send_modify(|generation| *generation += 1);
-            });
+            tokio::spawn(async move { scheduler.run_stun_rounds(&key, &idle).await });
         }
+    }
+
+    async fn run_stun_rounds(&self, key: &str, idle: &Notify) {
+        loop {
+            let (guard, work) = match self.next_stun_round(key) {
+                StunRound::Finished => return,
+                StunRound::Busy => {
+                    tokio::select! {
+                        () = idle.notified() => {}
+                        () = self.exec_root.cancelled() => {}
+                    }
+                    continue;
+                }
+                StunRound::Ready(guard, work) => (guard, work),
+            };
+            // Re-read the active task after the previous round. This also drops
+            // queued work for a task disabled or removed during that round.
+            let task = {
+                let config = self.config.read().await;
+                if config.settings.enable {
+                    config
+                        .tasks
+                        .iter()
+                        .find(|task| task.key == key && task.enable)
+                        .cloned()
+                } else {
+                    None
+                }
+            };
+            let Some(task) = task.filter(|_| self.load_errors(key).is_empty()) else {
+                continue;
+            };
+            let records = work.records.as_ref().is_some_and(|rule| {
+                record_templates_match(&task, |template| {
+                    vars::references_stun_rule(template, &rule.name, rule.key.as_deref())
+                })
+            });
+            if records && !self.in_failure_backoff(key) {
+                let outcome = self.execute_round(&task, work.webhook.as_deref()).await;
+                tracing::debug!(task = %task.name, changed = outcome.changed, failed = outcome.failed, "stun-triggered round finished");
+                drop(guard);
+                self.kick_tx.send_modify(|generation| *generation += 1);
+            } else if let Some(rule) = work.webhook.as_deref()
+                && webhook_mapping_live(&task, rule, self.deps.stun.as_ref())
+            {
+                self.execute_webhook(&task).await;
+            }
+        }
+    }
+
+    fn next_stun_round(&self, key: &str) -> StunRound {
+        let mut tasks = self.activity.lock().expect("activity lock");
+        let activity = tasks.get_mut(key).expect("registered STUN worker");
+        if self.exec_root.is_cancelled()
+            || activity
+                .stun
+                .as_ref()
+                .is_none_or(|stun| stun.pending.is_empty())
+        {
+            activity.stun = None;
+            if !activity.running {
+                tasks.remove(key);
+            }
+            return StunRound::Finished;
+        }
+        if activity.running {
+            return StunRound::Busy;
+        }
+        let work = std::mem::take(
+            &mut activity
+                .stun
+                .as_mut()
+                .expect("registered STUN worker")
+                .pending,
+        );
+        StunRound::Ready(self.start_round(key, activity), work)
+    }
+
+    fn in_failure_backoff(&self, key: &str) -> bool {
+        let next = self
+            .states
+            .read()
+            .expect("states lock")
+            .get(key)
+            .filter(|state| state.fail_streak > 0)
+            .and_then(|state| state.next_check);
+        next.is_some_and(|next| {
+            next > self
+                .deps
+                .clock
+                .as_ref()
+                .map_or_else(OffsetDateTime::now_utc, |clock| clock())
+        })
     }
 
     /// Runs one round immediately (management route): bypasses the
@@ -907,7 +1059,7 @@ impl Scheduler {
         let Some(_guard) = self.try_start(key) else {
             return SyncNow::Busy;
         };
-        let outcome = self.execute_round(&task).await;
+        let outcome = self.execute_round(&task, None).await;
         drop(_guard);
         self.kick_tx.send_modify(|generation| *generation += 1);
         SyncNow::Done(outcome)
@@ -921,22 +1073,30 @@ impl Scheduler {
     /// Marks a task as running (single round per task); the guard
     /// releases the flag on drop.
     fn try_start(&self, key: &str) -> Option<RunningGuard> {
-        let mut running = self.running.write().expect("running lock");
-        if self.exec_root.is_cancelled() || running.contains(key) {
+        let mut tasks = self.activity.lock().expect("activity lock");
+        if self.exec_root.is_cancelled() {
             return None;
         }
-        running.insert(key.to_owned());
+        let activity = tasks.entry(key.to_owned()).or_default();
+        if activity.running {
+            return None;
+        }
+        Some(self.start_round(key, activity))
+    }
+
+    fn start_round(&self, key: &str, activity: &mut TaskActivity) -> RunningGuard {
+        activity.running = true;
         self.inflight.fetch_add(1, Ordering::SeqCst);
-        Some(RunningGuard {
+        RunningGuard {
             key: key.to_owned(),
-            running: Arc::clone(&self.running),
+            activity: Arc::clone(&self.activity),
             inflight: Arc::clone(&self.inflight),
-        })
+        }
     }
 
     /// Runs a round with the scheduler's deps, swapping the task state in
     /// and out so no lock is held across the network calls.
-    async fn execute_round(&self, task: &Task) -> RoundOutcome {
+    async fn execute_round(&self, task: &Task, webhook_rule: Option<&StunRule>) -> RoundOutcome {
         let mut state = self
             .states
             .write()
@@ -945,19 +1105,12 @@ impl Scheduler {
             .or_default()
             .clone();
         let env = RoundEnv::from(&self.deps);
-        let blocked = async {
-            if let Some(blocked) = &self.deps.outbound_blocked {
-                blocked().await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
         let outcome = tokio::select! {
             biased;
             () = self.exec_root.cancelled() => {
                 return RoundOutcome { failure: Some("DDNS is stopping".into()), failed: true, ..RoundOutcome::default() };
             }
-            () = blocked => {
+            () = self.wait_until_outbound_blocked() => {
                 // Do not advance the comparison baseline for a partial round.
                 // Delay rechecks so a paused task cannot spin on its old deadline.
                 let now = (env.now)();
@@ -967,13 +1120,36 @@ impl Scheduler {
                 current.last_error = Some((now, "DDNS outbound is restricted".into()));
                 return RoundOutcome { failure: Some("DDNS outbound is restricted".into()), failed: true, ..RoundOutcome::default() };
             }
-            outcome = perform_round(task, &mut state, &env) => outcome,
+            outcome = perform_triggered_round(task, &mut state, &env, webhook_rule) => outcome,
         };
         self.states
             .write()
             .expect("states lock")
             .insert(task.key.clone(), state);
         outcome
+    }
+
+    async fn execute_webhook(&self, task: &Task) {
+        let (ipv4, ipv6) = self
+            .states
+            .read()
+            .expect("states lock")
+            .get(&task.key)
+            .map_or((None, None), |state| (state.ipv4, state.ipv6));
+        tokio::select! {
+            biased;
+            () = self.exec_root.cancelled() => {}
+            () = self.wait_until_outbound_blocked() => {}
+            () = send_webhook(task, ipv4, ipv6, self.deps.stun.as_ref()) => {}
+        }
+    }
+
+    async fn wait_until_outbound_blocked(&self) {
+        if let Some(blocked) = &self.deps.outbound_blocked {
+            blocked().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
     }
 
     fn pending_delay(&self, task: &Task) -> Duration {
@@ -1039,32 +1215,96 @@ impl Scheduler {
     }
 }
 
+#[derive(Default)]
+struct TaskActivity {
+    running: bool,
+    stun: Option<StunActivity>,
+}
+
+struct StunActivity {
+    pending: StunWork,
+    idle: Weak<Notify>,
+}
+
+#[derive(Default)]
+struct StunWork {
+    // Keep one reference per action. Each round renders from the live mappings.
+    records: Option<Arc<StunRule>>,
+    webhook: Option<Arc<StunRule>>,
+}
+
+impl StunWork {
+    fn is_empty(&self) -> bool {
+        self.records.is_none() && self.webhook.is_none()
+    }
+
+    fn merge(&mut self, newer: Self) {
+        self.records = newer.records.or(self.records.take());
+        self.webhook = newer.webhook.or(self.webhook.take());
+    }
+}
+
+struct StunRule {
+    name: String,
+    key: Option<String>,
+}
+
+impl StunRule {
+    fn matches(&self, name: &str) -> bool {
+        name == self.name || Some(name) == self.key.as_deref()
+    }
+}
+
+enum StunRound {
+    Finished,
+    Busy,
+    Ready(RunningGuard, StunWork),
+}
+
 struct RunningGuard {
     key: String,
-    running: Arc<RwLock<HashSet<String>>>,
+    activity: Arc<Mutex<HashMap<String, TaskActivity>>>,
     inflight: Arc<AtomicUsize>,
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.running
-            .write()
-            .expect("running lock")
-            .remove(&self.key);
+        let mut tasks = self.activity.lock().expect("activity lock");
+        let activity = tasks.get_mut(&self.key).expect("registered running round");
+        activity.running = false;
+        let notify_idle = activity.stun.as_ref().and_then(|stun| stun.idle.upgrade());
+        if notify_idle.is_none() {
+            tasks.remove(&self.key);
+        }
+        drop(tasks);
         self.inflight.fetch_sub(1, Ordering::SeqCst);
+        if let Some(idle) = notify_idle {
+            idle.notify_one();
+        }
     }
 }
 
-/// Whether an enabled record or webhook uses the changed rule.
-fn task_references_stun(task: &Task, rule: &str, key: Option<&str>) -> bool {
-    let references = |template: &str| vars::references_stun_rule(template, rule, key);
+fn record_templates_match(task: &Task, references: impl Fn(&str) -> bool) -> bool {
     task.records
         .iter()
         .any(|record| record.enable && references(&record.value))
-        || (task.webhook.enable
-            && (references(&task.webhook.url)
-                || references(&task.webhook.body)
-                || task.webhook.headers.iter().any(|header| references(header))))
+}
+
+fn webhook_templates_match(task: &Task, references: impl Fn(&str) -> bool) -> bool {
+    task.webhook.enable
+        && (references(&task.webhook.url)
+            || references(&task.webhook.body)
+            || task.webhook.headers.iter().any(|header| references(header)))
+}
+
+fn webhook_mapping_live(task: &Task, rule: &StunRule, stun: Option<&StunLookup>) -> bool {
+    stun.is_some_and(|lookup| {
+        webhook_templates_match(task, |template| {
+            vars::matching_stun_variable(template, |name, part| {
+                rule.matches(name) && lookup(name, part).is_some()
+            })
+        })
+    })
 }
 
 /// The per-task loop: delay the first round by the startup delay, then
@@ -1113,7 +1353,7 @@ impl Scheduler {
         let Some(_guard) = self.try_start(&task.key) else {
             return;
         };
-        let outcome = self.execute_round(task).await;
+        let outcome = self.execute_round(task, None).await;
         drop(_guard);
         tracing::debug!(
             task = %task.name,
@@ -1174,7 +1414,7 @@ mod tests {
         let provider_new: ProviderNew = {
             let log = Arc::clone(&log);
             let calls = Arc::clone(&calls);
-            Arc::new(move |_name, _creds| {
+            Arc::new(move |_name, _creds, _timeout| {
                 struct Fake {
                     log: Arc<Mutex<FakeLog>>,
                     calls: Arc<Mutex<Vec<String>>>,
@@ -1435,7 +1675,7 @@ mod tests {
             Deps {
                 provider_new: Arc::new({
                     let started = started.clone();
-                    move |_, _| Ok(Box::new(WaitingProvider(started.clone())))
+                    move |_, _, _| Ok(Box::new(WaitingProvider(started.clone())))
                 }),
                 outbound_blocked: Some(Arc::new(move || {
                     let mut blocked = blocked.clone();

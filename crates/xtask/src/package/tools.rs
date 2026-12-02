@@ -6,10 +6,10 @@
 //! pinned hash before execution and placed in a dedicated isolated directory.
 
 use std::fs::File;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
+use fg_release_sig::sha256_reader;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -37,7 +37,7 @@ pub const FNPACK_TOOL: PinnedTool = PinnedTool {
     name: "fnpack",
     version: "1.2.3",
     source: "https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-amd64",
-    sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    sha256: "54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93",
     kind: ToolKind::Binary,
 };
 
@@ -90,25 +90,9 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 
 /// Computes the lowercase hex SHA-256 digest of a file on disk using streaming I/O.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)
+    let file = File::open(path)
         .with_context(|| format!("failed to open {} for SHA-256 verification", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let read = file
-            .read(&mut buf)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    Ok(out)
+    sha256_reader(file).with_context(|| format!("failed to read {}", path.display()))
 }
 
 /// Verifies `path` matches `expected_hex` (case-sensitive 64 lowercase hex chars).

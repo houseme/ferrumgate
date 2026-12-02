@@ -22,13 +22,16 @@ use tokio::{
 
 use crate::{
     config::{Settings, milliseconds},
+    proxy::{Disconnect, RedirectPlainHttp},
     server::Generation,
     tls::ConnectionIdentity,
+    web::model::PlainHttpMode,
 };
 
 pub(crate) struct Web {
     pub slot: usize,
     pub listener: TcpListener,
+    pub extra: Option<TcpListener>,
     pub settings: Settings,
     pub state: Arc<ArcSwap<Generation>>,
     pub generations: watch::Receiver<Arc<Generation>>,
@@ -43,12 +46,18 @@ impl Module for Web {
         let Self {
             slot,
             listener,
+            extra,
             settings,
             state,
             mut generations,
             events,
             shared_connections,
         } = self;
+        let main_port = if extra.is_some() {
+            listener.local_addr()?.port()
+        } else {
+            0
+        };
         let mut connections = JoinSet::new();
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())
@@ -63,6 +72,7 @@ impl Module for Web {
             .max_send_buf_size(64 * 1024);
 
         let handshake_timeout = milliseconds(settings.tls_handshake_timeout_ms);
+        let sniff_timeout = milliseconds(settings.header_timeout_ms);
         {
             let health = async {
                 loop {
@@ -87,7 +97,7 @@ impl Module for Web {
             // most one waiting socket. An idle listener owns no allowance.
             let mut pending = None;
             'accept: loop {
-                let ((stream, peer), deadline, permit) = loop {
+                let ((stream, peer, from_extra), deadline, permit) = loop {
                     let pending_deadline = pending.as_ref().map(|(_, deadline)| *deadline);
                     tokio::select! {
                         biased;
@@ -112,7 +122,16 @@ impl Module for Web {
                             let (accepted, deadline) = pending.take().expect("socket is waiting");
                             break (accepted, deadline, Some(permit));
                         }
-                        accepted = listener.accept(), if pending.is_none() && connections.len() < settings.max_connections => {
+                        accepted = async {
+                            let main = listener.accept();
+                            let Some(extra) = &extra else {
+                                return main.await.map(|(stream, peer)| (stream, peer, false));
+                            };
+                            tokio::select! {
+                                accepted = main => accepted.map(|(stream, peer)| (stream, peer, false)),
+                                accepted = extra.accept() => accepted.map(|(stream, peer)| (stream, peer, true)),
+                            }
+                        }, if pending.is_none() && connections.len() < settings.max_connections => {
                             let accepted = match accepted {
                                 Ok(accepted) => accepted,
                                 Err(error) => {
@@ -130,7 +149,11 @@ impl Module for Web {
                     }
                 };
                 let _ = stream.set_nodelay(true);
-                let tls = state.load().web[slot].tls.clone();
+                let (tls, plain_http) = {
+                    let current = state.load();
+                    let listener = &current.web[slot];
+                    (listener.tls.clone(), listener.plain_http)
+                };
                 let state = state.clone();
                 let mut drain = drain.clone();
                 let http = http.clone();
@@ -138,7 +161,27 @@ impl Module for Web {
                 connections.spawn(async move {
                     let _permit = permit;
                     let _ = timeout_at(deadline, async {
-                        if let Some(tls) = tls {
+                        if from_extra {
+                            serve_http(&http, stream, &state, slot, peer, Http1Ingress::ExtraPlain(main_port), drain)
+                                .await;
+                        } else if let Some(tls) = tls {
+                            if plain_http != PlainHttpMode::Off {
+                                // Keep the first byte in the socket for the selected parser.
+                                let mut first = [0];
+                                let peeked = tokio::select! {
+                                    biased;
+                                    _ = drain.changed() => return,
+                                    result = timeout(sniff_timeout, stream.peek(&mut first)) => result,
+                                };
+                                if !matches!(peeked, Ok(Ok(1))) {
+                                    return;
+                                }
+                                if first[0] != 0x16 {
+                                    serve_http(&http, stream, &state, slot, peer, Http1Ingress::MixedPlain, drain)
+                                        .await;
+                                    return;
+                                }
+                            }
                             let negotiated = tokio::select! {
                                 biased;
                                 _ = drain.changed() => return,
@@ -157,7 +200,7 @@ impl Module for Web {
                                             &state,
                                             slot,
                                             peer,
-                                            Some(&identity),
+                                            Http1Ingress::Tls(&identity),
                                             drain,
                                         )
                                         .await;
@@ -166,7 +209,8 @@ impl Module for Web {
                                 _ => tracing::debug!("TLS handshake failed or timed out"),
                             }
                         } else {
-                            serve_http(&http, stream, &state, slot, peer, None, drain).await;
+                            serve_http(&http, stream, &state, slot, peer, Http1Ingress::Plain, drain)
+                                .await;
                         }
                     })
                     .await;
@@ -174,9 +218,18 @@ impl Module for Web {
             }
         }
         drop(listener);
+        drop(extra);
         while connections.join_next().await.is_some() {}
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum Http1Ingress<'a> {
+    Plain,
+    MixedPlain,
+    ExtraPlain(u16),
+    Tls(&'a ConnectionIdentity),
 }
 
 async fn serve_http(
@@ -185,14 +238,44 @@ async fn serve_http(
     state: &ArcSwap<Generation>,
     slot: usize,
     peer: SocketAddr,
-    tls_identity: Option<&ConnectionIdentity>,
+    ingress: Http1Ingress<'_>,
     mut drain: watch::Receiver<bool>,
 ) {
     let tunnel = OnceLock::new();
     let result = {
-        let service = service_fn(|request| async {
+        let service = service_fn(|mut request: hyper::Request<hyper::body::Incoming>| async {
             let current = state.load_full();
-            current.web[slot]
+            let listener = &current.web[slot];
+            let tls_identity = match ingress {
+                Http1Ingress::Plain => None,
+                Http1Ingress::Tls(identity) => Some(identity),
+                Http1Ingress::MixedPlain => {
+                    match listener.plain_http {
+                        PlainHttpMode::Off => return Err(Disconnect),
+                        PlainHttpMode::Redirect => {
+                            request
+                                .extensions_mut()
+                                .insert(RedirectPlainHttp { https_port: None });
+                        }
+                        PlainHttpMode::Serve => {}
+                    }
+                    None
+                }
+                Http1Ingress::ExtraPlain(main_port) => {
+                    if let Some(configured) = listener.extra_https_port {
+                        let port = if configured == 0 {
+                            main_port
+                        } else {
+                            configured
+                        };
+                        request.extensions_mut().insert(RedirectPlainHttp {
+                            https_port: Some(port),
+                        });
+                    }
+                    None
+                }
+            };
+            listener
                 .proxy
                 .forward(request, peer, tls_identity, Some(&tunnel))
                 .await

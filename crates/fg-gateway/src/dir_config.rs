@@ -99,7 +99,17 @@ async fn load_inner(
     let ports: Vec<_> = listeners
         .iter()
         .filter(|_| webservice.settings.enable)
-        .map(|listener| listener.port)
+        .flat_map(|listener| {
+            [
+                Some(listener.port),
+                listener
+                    .extra_http_binding()
+                    .expect("active listener binding validated")
+                    .map(|binding| binding.address.port()),
+            ]
+            .into_iter()
+            .flatten()
+        })
         .collect();
     let https = webservice.settings.enable && listeners.iter().any(|listener| listener.tls);
     match crate::certs::validate::preflight_acme_on_ports(&ssl_config, https, &ports) {
@@ -117,6 +127,26 @@ async fn load_inner(
             error = %error,
             reason = %error.root_cause(),
             "invalid directory ACME prerequisites; directory issuance is unavailable"
+        ),
+    }
+    let static_roots = listeners
+        .iter()
+        .filter(|_| webservice.settings.enable)
+        .flat_map(|listener| &listener.sites)
+        .filter(|site| site.enable && site.site_type == "static")
+        .map(|site| Path::new(&site.root))
+        .collect::<Vec<_>>();
+    match crate::certs::deploy::preflight_local(&ssl_config, dir, &static_roots).await {
+        Ok(true) if checking => {
+            eprintln!("Warning: directory local certificate deployment is unavailable");
+        }
+        Ok(true) => tracing::warn!("directory local certificate deployment is unavailable"),
+        Ok(false) => (),
+        Err(error) if checking => return Err(error),
+        Err(error) => tracing::warn!(
+            error = %error,
+            reason = %error.root_cause(),
+            "invalid directory local certificate deployment target"
         ),
     }
     let ssl_state = crate::certs::load_config(dir, ssl_config).await;
@@ -174,7 +204,12 @@ async fn load_inner(
     for listener in listeners {
         let startup = WebStartup {
             key: listener.key.clone(),
-            listen: listener_address(listener),
+            binding: listener
+                .binding()
+                .expect("active listener binding validated"),
+            extra_http: listener
+                .extra_http_binding()
+                .expect("active listener binding validated"),
             tls: listener.tls,
         };
         let minimum = MinimumVersion::parse(&listener.min_tls)
@@ -230,6 +265,10 @@ async fn load_inner(
                 client: client.clone(),
             },
             authenticator,
+            plain_http: listener.plain_http.mode(),
+            extra_https_port: (listener.tls
+                && listener.http_port_mode != crate::web::model::PlainHttpMode::Serve)
+                .then_some(listener.access_port),
         });
     }
 
@@ -247,16 +286,6 @@ async fn load_inner(
     })
 }
 
-fn listener_address(listener: &Listener) -> std::net::SocketAddr {
-    std::net::SocketAddr::new(
-        listener
-            .listen_ip
-            .parse()
-            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])),
-        listener.port,
-    )
-}
-
 /// Derives the legacy server settings the serving pipeline still
 /// consumes; the new model fixes the ingress protection values (5s
 /// handshake, 30s header timeout) and uses the configured upstream
@@ -269,7 +298,10 @@ fn derive_settings(
     webservice: &WebSettings,
 ) -> LegacySettings {
     LegacySettings {
-        listen: listener_address(listener),
+        listen: listener
+            .binding()
+            .expect("listener binding validated")
+            .address,
         metrics_listen: None,
         http_enabled: webservice.enable,
         tls: listener.tls,

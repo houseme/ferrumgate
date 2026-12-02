@@ -1,7 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -53,7 +53,8 @@ pub(crate) struct Config {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct WebStartup {
     pub key: String,
-    pub listen: SocketAddr,
+    pub binding: crate::web::model::ListenerBind,
+    pub extra_http: Option<crate::web::model::ListenerBind>,
     pub tls: bool,
 }
 
@@ -62,6 +63,9 @@ pub(crate) struct WebConfig {
     pub routes: Routes,
     pub tls: Tls,
     pub authenticator: Option<Arc<crate::web::auth::Authenticator>>,
+    pub plain_http: crate::web::model::PlainHttpMode,
+    /// An extra HTTP redirect uses the bound TLS port when this is `Some(0)`.
+    pub extra_https_port: Option<u16>,
 }
 
 pub(crate) struct Routes {
@@ -112,6 +116,7 @@ pub(crate) struct ProxyRoute {
     pub locations: Box<[ProxyLocation]>,
     pub websocket: bool,
     pub upstream_h2c: bool,
+    pub gzip: bool,
     pub health: Option<HealthCheck>,
     /// WP-23 per-site options. The TOML path uses the legacy behavior:
     /// always send the target host, always forward, nothing else.
@@ -139,6 +144,8 @@ pub(crate) struct SiteProxyOptions {
     /// Per-site response header deadline; None falls back to the
     /// settings-level timeout.
     pub response_header_timeout: Option<Duration>,
+    /// Explicit timeout while waiting for the visitor's next upload frame.
+    pub client_read_idle: Option<Duration>,
     /// Stripped from every request on this site (forgery guard).
     pub identity: Vec<IdentityHeader>,
     pub rewrites: Vec<Rewrite>,
@@ -194,6 +201,7 @@ impl Default for SiteProxyOptions {
             connect_timeout: None,
             upstream_clients: None,
             response_header_timeout: None,
+            client_read_idle: None,
             identity: Vec::new(),
             rewrites: Vec::new(),
             request_headers: Vec::new(),
@@ -439,7 +447,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
         udp_forward.len() + json_udp.len() <= MAX_LISTENERS,
         "udp_forward supports up to {MAX_LISTENERS} listeners"
     );
-    for rule in json_udp {
+    for mut rule in json_udp {
         ensure!(
             rule.listen.port() == 0 || udp_listens.insert(rule.listen),
             "duplicate UDP listener in portforward.json rule {}",
@@ -450,6 +458,10 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             udp_sessions <= 4096,
             "udp_forward supports up to 4096 total sessions"
         );
+        // A TOML startup reserves capacity by each listener's limit, even
+        // for rules loaded from the sibling JSON file.
+        rule.shared_sessions = None;
+        rule.limit_listener_sessions = true;
         udp_forward.push(rule);
     }
     let acme = if let Some(acme) = raw.acme {
@@ -530,6 +542,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
                 locations: Box::default(),
                 websocket: route.websocket,
                 upstream_h2c: route.upstream_h2c,
+                gzip: false,
                 health,
                 // Legacy behavior: Host is the target authority and the
                 // forwarding headers are always written.
@@ -577,7 +590,11 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
         web: vec![WebConfig {
             startup: WebStartup {
                 key: String::new(),
-                listen: settings.listen,
+                binding: crate::web::model::ListenerBind {
+                    address: settings.listen,
+                    ipv6_only: false,
+                },
+                extra_http: None,
                 tls: settings.tls,
             },
             tls,
@@ -591,6 +608,8 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
                 access_logs: false,
             },
             authenticator: None,
+            plain_http: crate::web::model::PlainHttpMode::Off,
+            extra_https_port: None,
         }],
         settings,
         certs,
@@ -643,6 +662,32 @@ pub(crate) fn milliseconds(value: u64) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn toml_forwarding_keeps_the_listener_limits_of_sibling_json() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("gateway.toml");
+        fs::write(&path, "schema_version = 1\n[server]\nhttp_enabled = false").await?;
+        fs::write(
+            directory.path().join("portforward.json"),
+            r#"{
+              "settings": {"max_udp_sessions": 512, "default_max_connections": 4},
+              "rules": [{
+                "key": "udp", "enable": true, "protocols": ["udp"],
+                "listen_address": "127.0.0.1", "listen_ports": "16681",
+                "target_addresses": ["127.0.0.1:16682"]
+              }]
+            }"#,
+        )
+        .await?;
+        let config = load(&path, Arc::default()).await?;
+        assert_eq!(config.udp_forward.len(), 1);
+        let rule = &config.udp_forward[0];
+        assert!(rule.shared_sessions.is_none());
+        assert!(rule.limit_listener_sessions);
+        assert_eq!(rule.max_sessions, 4);
+        Ok(())
+    }
 
     #[test]
     fn normalizes_only_the_routing_hostname() {

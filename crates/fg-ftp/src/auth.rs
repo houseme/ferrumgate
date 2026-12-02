@@ -123,7 +123,9 @@ impl FtpAuth {
             );
             if matches!(&outcome, Err(AuthError::InvalidCredentials)) {
                 shared.throttle().record_failure_now(client_ip);
-                shared.reporter().report_now("ftp", client_ip, Some(&uname));
+                if !uname.is_empty() && !pw.is_empty() {
+                    shared.reporter().report_now("ftp", client_ip, Some(&uname));
+                }
             }
             outcome
         })

@@ -252,6 +252,120 @@ fn signed_bundle_requires_the_independent_public_key_and_publishes_both_files() 
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[test]
+fn release_signing_requires_the_complete_set_and_explicit_trust() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflow = fs::read_to_string(root.join("../../.github/workflows/release.yml"))?;
+    let (_, job) = workflow
+        .split_once("\n  sign-manifest:\n")
+        .context("signing job")?;
+    let (job, _) = job.split_once("\n  image:\n").context("signing job end")?;
+    assert!(job.contains("vars.FERRUMGATE_SIGNING_PUBKEY != ''"));
+    assert!(job.contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"));
+    assert_eq!(job.matches("digest-mismatch: error").count(), 3);
+    let (_, step) = job
+        .split_once("SIGNING_PUBLIC_KEY: ${{ vars.FERRUMGATE_SIGNING_PUBKEY }}\n")
+        .context("independent key input")?;
+    let (_, script) = step
+        .split_once("\n        run: |\n")
+        .context("signing script")?;
+    let (script, _) = script
+        .split_once("\n      - ")
+        .context("manifest upload step")?;
+
+    let scratch = tempfile::tempdir()?;
+    let runner = scratch.path();
+    let mut artifacts = Vec::new();
+    for (family, suffix, count) in [
+        ("archives", "tar.gz", 5),
+        ("macos", "tar.gz", 2),
+        ("openwrt", "ipk", 3),
+        ("openwrt", "apk", 3),
+    ] {
+        let directory = runner.join("release-to-sign").join(family);
+        fs::create_dir_all(&directory)?;
+        for index in 0..count {
+            let name = format!("{family}-{index}.{suffix}");
+            let artifact = directory.join(&name);
+            fs::write(&artifact, &name)?;
+            artifacts.push(artifact);
+        }
+    }
+    fs::create_dir(runner.join("release-to-sign/archives/stage-luci"))?;
+    let tool = runner.join("release-sign-tool/debug");
+    fs::create_dir_all(&tool)?;
+    symlink(env!("CARGO_BIN_EXE_xtask"), tool.join("xtask"))?;
+    let output = runner.join("signed-release-manifest");
+    let key = SecretKey::from_seed(KeyId([10; 8]), [10; 32]);
+    let wrong = SecretKey::from_seed(KeyId([10; 8]), [11; 32]);
+    let trusted = key.public_key().to_pub_file("test key");
+    let password = "fixture-only-release-signing";
+    let private = key.encode_encrypted(
+        password,
+        fg_release_sig::KDF_OPSLIMIT_MIN,
+        fg_release_sig::KDF_MEMLIMIT_MIN,
+    )?;
+    let sign = |private: &str, public: &str| {
+        Command::new("bash")
+            .args(["-eo", "pipefail", "-c", script])
+            .env("RUNNER_TEMP", runner)
+            .env("RELEASE_VERSION", "v0.1.0")
+            .env("SIGNING_PRIVATE_KEY", private)
+            .env("SIGNING_PASSWORD", password)
+            .env("SIGNING_PUBLIC_KEY", public)
+            .output()
+    };
+    for (secret, public, error) in [
+        ("", trusted.clone(), "private key and password secrets"),
+        (
+            private.as_str(),
+            wrong.public_key().to_pub_file("wrong key"),
+            "verify release checksum signature",
+        ),
+    ] {
+        let failed = sign(secret, &public)?;
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains(error));
+        assert!(!output.exists());
+    }
+    let last = artifacts.last().unwrap();
+    let bytes = fs::read(last)?;
+    fs::remove_file(last)?;
+    let incomplete = sign(&private, &trusted)?;
+    assert!(!incomplete.status.success());
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("3 IPKs and 3 APKs"));
+    assert!(!output.exists());
+    fs::write(last, bytes)?;
+
+    let signed = sign(&private, &trusted)?;
+    assert!(signed.status.success(), "{signed:?}");
+    assert_eq!(fs::read_dir(&output)?.count(), 2);
+    let checksums = fs::read(output.join("checksums.txt"))?;
+    let signature = fs::read(output.join(fg_release_sig::SIGNATURE_FILE))?;
+    fg_release_sig::verify(&[&trusted], &checksums, &signature)?;
+    let entries = fg_release_sig::verify_checksums_file(std::str::from_utf8(&checksums)?)?;
+    assert_eq!(entries.len(), artifacts.len());
+    for artifact in artifacts {
+        let name = artifact.file_name().unwrap().to_str().unwrap();
+        let entry = entries.iter().find(|entry| entry.filename == name).unwrap();
+        assert_eq!(entry.sha256, sha256_bytes(&fs::read(artifact)?));
+    }
+    for entry in fs::read_dir(runner)? {
+        assert!(
+            !entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with("release-sign-keys.")
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn verifies_explicit_artifact_against_signed_checksums() {
     let directory = tempfile::tempdir().unwrap();
@@ -438,5 +552,88 @@ fn verifies_exact_set_of_signed_artifacts_without_partial_success() -> anyhow::R
     assert!(!unsafe_name.status.success());
     assert!(unsafe_name.stdout.is_empty());
     assert!(String::from_utf8(unsafe_name.stderr)?.contains("reserved device"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn verifies_the_complete_flat_release_directory_without_following_links() -> anyhow::Result<()> {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let scratch = tempfile::tempdir()?;
+    let release = scratch.path().join("release");
+    fs::create_dir(&release)?;
+    let key = SecretKey::from_seed(KeyId([12; 8]), [13; 32]);
+    let trusted = scratch.path().join("trusted.pub");
+    fs::write(&trusted, key.public_key().to_pub_file("fixture key"))?;
+    let archive = release.join("fgate.tar.gz");
+    let installer = release.join("fgate.fpk");
+    fs::write(&archive, b"tar payload")?;
+    fs::write(&installer, b"fpk payload")?;
+    let checksums = format!(
+        "{}  fgate.fpk\n{}  fgate.tar.gz\n",
+        sha256_bytes(b"fpk payload"),
+        sha256_bytes(b"tar payload")
+    );
+    let signature = release.join(fg_release_sig::SIGNATURE_FILE);
+    let valid_signature = key.sign(checksums.as_bytes(), "fixture signature", "fixture release")?;
+    fs::write(release.join("checksums.txt"), checksums)?;
+    fs::write(&signature, &valid_signature)?;
+
+    let run = |directory: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .args(["sign", "verify-dir", "--dir"])
+            .arg(directory)
+            .arg("--public-key")
+            .arg(&trusted)
+            .output()
+    };
+    let verified = run(&release)?;
+    assert!(verified.status.success(), "{verified:?}");
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("2 signed artifacts"));
+
+    let extra = release.join("unsigned.ipk");
+    fs::write(&extra, b"unsigned")?;
+    let rejected = run(&release)?;
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("unsigned.ipk"));
+    fs::remove_file(extra)?;
+
+    fs::remove_file(&installer)?;
+    let missing = run(&release)?;
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("fgate.fpk` is absent"));
+    fs::create_dir(&installer)?;
+    assert!(!run(&release)?.status.success());
+    fs::remove_dir(&installer)?;
+    let backing = scratch.path().join("outside.fpk");
+    fs::write(&backing, b"fpk payload")?;
+    symlink(backing, &installer)?;
+    assert!(!run(&release)?.status.success());
+    fs::remove_file(&installer)?;
+    fs::write(&installer, b"changed artifact")?;
+    let tampered = run(&release)?;
+    assert!(!tampered.status.success());
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("SHA-256 mismatch"));
+    fs::write(&installer, b"fpk payload")?;
+
+    let detached = scratch.path().join("signature-copy");
+    fs::write(&detached, &valid_signature)?;
+    fs::remove_file(&signature)?;
+    symlink(detached, &signature)?;
+    assert!(!run(&release)?.status.success());
+    fs::remove_file(&signature)?;
+    fs::write(&signature, valid_signature)?;
+    let link = scratch.path().join("release-link");
+    symlink(&release, &link)?;
+    assert!(
+        !run(Path::new(&format!("{}/", link.display())))?
+            .status
+            .success()
+    );
+    assert!(run(&release)?.status.success());
     Ok(())
 }

@@ -20,7 +20,7 @@ use tokio::sync::{RwLock, watch};
 
 pub use fg_files::{
     FileUsersStore,
-    users::{StagePasswordError, StageRemarkError},
+    users::{StagePasswordError, StageReadOnlyError, StageRemarkError},
 };
 pub use model::{LocalUser, RuntimeTimeouts, Settings, limits};
 pub use routes::{PersistFn, RoutesState, mount, mount_fileusers};

@@ -319,6 +319,7 @@ const WEBSERVICE_LISTENER_KNOWN: &[&str] = &[
     "minTls",
     "plainHttp",
     "httpPort",
+    "httpPortMode",
     "acceptProxyProtocol",
     "accessScheme",
     "accessPort",

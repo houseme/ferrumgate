@@ -28,7 +28,10 @@ use serde_json::json;
 
 use super::model::{FileConfig, Protocol, RawAccess};
 use super::{compile, validate};
-use crate::{tcp_forward::RawForward, udp_forward::RawUdpForward};
+use crate::{
+    tcp_forward::RawForward,
+    udp_forward::{RawUdpForward, SharedSessionBudget},
+};
 
 /// Parses, validates, compiles and bridges a portforward.json document into
 /// the legacy forward rules the gateway serves. Validation problems and
@@ -70,6 +73,9 @@ pub(super) fn compile_config(
         .map_err(|errors| anyhow::anyhow!("invalid portforward.json: {}", errors.join("; ")))?;
     let mut tcp = Vec::new();
     let mut udp = Vec::new();
+    let shared_sessions = SharedSessionBudget::new(super::startup_udp_session_limit(
+        file.settings.max_udp_sessions,
+    ));
     for rule in &compiled {
         let key = &rule.cfg.key;
         if rule.cfg.protocols.contains(&Protocol::Tcp) {
@@ -82,7 +88,13 @@ pub(super) fn compile_config(
             let raw = to_udp_forward(rule).map_err(anyhow::Error::msg)?;
             let rules = crate::udp_forward::UdpForward::compile(raw)
                 .with_context(|| format!("invalid portforward rule {key}"))?;
-            udp.extend(rules);
+            udp.extend(rules.into_iter().map(|mut udp| {
+                udp.shared_sessions = Some(shared_sessions.clone());
+                // A directory rule consumes the shared pool unless a
+                // legacy per-listener limit was explicitly requested.
+                udp.limit_listener_sessions = rule.cfg.max_connections != 0;
+                udp
+            }));
         }
     }
     Ok((tcp, udp))
@@ -248,6 +260,30 @@ mod tests {
         assert_eq!(rule.first_data_timeout, std::time::Duration::from_secs(60));
         assert_eq!(rule.proxy_protocol, None);
         assert!(rule.source.permits("192.0.2.1".parse().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn udp_budget_changes_require_restart() {
+        let mut rule = tcp_rule();
+        rule.protocols = vec![Protocol::Udp];
+        let mut config = FileConfig {
+            rules: vec![rule],
+            ..FileConfig::default()
+        };
+        let original = compile_config(&config).unwrap().1;
+        config.settings.max_udp_sessions = super::super::validate::MAX_UDP_SESSIONS;
+        let same = compile_config(&config).unwrap().1;
+        assert!(original[0].same_startup(&same[0]));
+        config.settings.max_udp_sessions = 1;
+        let changed = compile_config(&config).unwrap().1;
+        assert!(!original[0].same_startup(&changed[0]));
+        config.settings.max_udp_sessions = u32::MAX;
+        let over_limit = compile_config(&config).unwrap().1;
+        config.settings.max_udp_sessions = crate::udp_forward::MAX_SESSIONS as u32;
+        config.settings.default_max_connections = 32;
+        let clamped = compile_config(&config).unwrap().1;
+        assert!(over_limit[0].same_startup(&clamped[0]));
     }
 
     #[test]

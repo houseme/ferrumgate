@@ -11,6 +11,7 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter, SECRET_MASK};
 use fg_config::{ConfigStore, Loaded};
+use fg_core::access_path::PathRisk;
 use fg_gateway::web::{
     FileConfig, Listener, Settings, Site,
     auth::login_page::{self, LoginBranding, LoginPage},
@@ -33,6 +34,60 @@ const LOGIN_PREVIEW_POLICY: &str = "<meta http-equiv=\"Content-Security-Policy\"
 struct WebAdmin {
     store: Arc<ConfigStore>,
     workers: Arc<Semaphore>,
+}
+
+/// Simulates the saved listener edit, then probes only new TCP addresses.
+pub(super) fn check_batch_listeners(
+    store: &ConfigStore,
+    body: &serde_json::Value,
+) -> Result<Vec<PathRisk>, ApiError> {
+    check_batch_listeners_with(store, body, |tcp| {
+        super::listener_preflight::probe_with_tcp_families(
+            CONFIG,
+            &["listenIp", "port"],
+            tcp.into_iter()
+                .map(|binding| (binding.address, binding.ipv6_only)),
+            Vec::new(),
+        )
+    })
+}
+
+fn check_batch_listeners_with(
+    store: &ConfigStore,
+    body: &serde_json::Value,
+    probe: impl FnOnce(Vec<fg_gateway::web::model::ListenerBind>) -> Vec<PathRisk>,
+) -> Result<Vec<PathRisk>, ApiError> {
+    let batch = BatchEnable::deserialize(body).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid Web listener batch candidate",
+        )
+    })?;
+    let raw = store.load_raw(CONFIG).map_err(|_| internal())?;
+    let config = raw
+        .as_deref()
+        .map(serde_json::from_slice::<FileConfig>)
+        .transpose()
+        .map_err(|_| internal())?
+        .unwrap_or_default();
+    let findings = routes::batch_enable_listeners(config, batch)
+        .map(probe)
+        .map_err(|error| match error {
+            routes::Failure::Api(status, message) => ApiError::new(status, message),
+            routes::Failure::Problems(_) => {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid Web configuration")
+            }
+        });
+    if !store
+        .raw_matches(CONFIG, raw.as_deref())
+        .map_err(|_| internal())?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Web configuration changed during preflight",
+        ));
+    }
+    findings
 }
 
 pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
@@ -546,11 +601,12 @@ where
                     .iter()
                     .filter(|listener| listener.enable)
                     .map(|listener| {
-                        let ip = listener
-                            .listen_ip
-                            .parse::<std::net::IpAddr>()
-                            .unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into());
-                        (listener.key.clone(), ip, listener.port, listener.tls)
+                        (
+                            listener.key.clone(),
+                            listener.binding().ok(),
+                            listener.extra_http_binding().ok().flatten(),
+                            listener.tls,
+                        )
                     })
                     .collect::<Vec<_>>(),
             )
@@ -633,6 +689,107 @@ fn internal() -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_batch_preflight_checks_the_extra_http_port() -> anyhow::Result<()> {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let extra = occupied.local_addr()?;
+        let primary = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.save(CONFIG, &serde_json::json!({
+            "settings":{"enable":true},
+            "listeners":[{
+                "key":"draft", "listenIp":"127.0.0.1", "port":primary.port(), "httpPort":extra.port()
+            }],
+        }))?;
+        let candidate = serde_json::json!({"keys":["draft"],"enable":true});
+        let findings = check_batch_listeners(&store, &candidate).unwrap();
+        assert!(findings.iter().any(|risk| risk.addr == extra.to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn web_batch_preflight_checks_ipv6_only_with_an_occupied_ipv4_port() -> anyhow::Result<()> {
+        match std::net::TcpListener::bind("[::1]:0") {
+            Ok(socket) => drop(socket),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                eprintln!("IPv6 loopback is unavailable: {error}");
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let ipv4 = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.save(
+            CONFIG,
+            &serde_json::json!({
+                "settings":{"enable":true},
+                "listeners":[{"key":"draft", "network":"tcp6", "port":ipv4.local_addr()?.port()}],
+            }),
+        )?;
+        let candidate = serde_json::json!({"keys":["draft"],"enable":true});
+        assert!(
+            check_batch_listeners(&store, &candidate)
+                .unwrap()
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn web_batch_preflight_rejects_same_length_changes_during_bind() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        store.enable_history(10, &[]);
+        let config = |name| {
+            serde_json::json!({
+                "settings":{"enable":true},
+                "listeners":[{"key":"draft","name":name,"listenIp":"127.0.0.1","port":16681}]
+            })
+        };
+        store.save(CONFIG, &config("before"))?;
+        let original = store.load_raw(CONFIG)?.expect("initial config");
+        let candidate = serde_json::json!({"keys":["draft"],"enable":true});
+        let address = fg_gateway::web::model::ListenerBind {
+            address: "127.0.0.1:16681".parse()?,
+            ipv6_only: false,
+        };
+        assert!(
+            check_batch_listeners_with(&store, &candidate, |tcp| {
+                assert_eq!(tcp, [address]);
+                Vec::new()
+            })
+            .expect("unchanged candidate")
+            .is_empty()
+        );
+        assert!(store.raw_matches(CONFIG, Some(&original))?);
+        assert!(store.versions(CONFIG)?.is_empty());
+
+        let stale = check_batch_listeners_with(&store, &candidate, |tcp| {
+            assert_eq!(tcp, [address]);
+            store
+                .save(CONFIG, &config("afterx"))
+                .expect("concurrent save");
+            Vec::new()
+        });
+        assert!(matches!(stale, Err(error) if error.status == StatusCode::CONFLICT));
+        let updated = store.load_raw(CONFIG)?.expect("newer config");
+        assert_eq!(updated.len(), original.len());
+        assert_ne!(updated, original);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&updated)?,
+            config("afterx")
+        );
+        assert_eq!(store.versions(CONFIG)?.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn group_sites_rejects_ambiguous_stored_keys_without_changing_groups() -> anyhow::Result<()> {

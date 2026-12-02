@@ -594,6 +594,7 @@ fn fpk_manifest_matches_version_and_platform() {
         "v0.5.4",
         FpkPlatform::Arm,
         &stage,
+        None,
     )
     .expect("stage fpk");
     assert_eq!(
@@ -602,10 +603,73 @@ fn fpk_manifest_matches_version_and_platform() {
     );
     assert!(stage.join("app/server/fgate").is_file());
 
-    let args = fnpack_args(&stage, &temp.path().join("out.fpk"));
+    let args = fnpack_args(&stage);
     assert_eq!(args[0], "build");
     assert_eq!(args[1], "--directory");
-    assert_eq!(args[3], "--output");
+    assert_eq!(args[2], stage.as_os_str());
+}
+
+#[cfg(unix)]
+#[test]
+fn fpk_cli_verifies_the_tool_and_publishes_the_expected_archive() -> anyhow::Result<()> {
+    use std::fs;
+
+    let temp = TempDir::new()?;
+    let binary = temp.path().join("fgate-bin");
+    fs::write(&binary, b"fixture executable")?;
+    let template = temp.path().join("template");
+    fs::create_dir_all(template.join("cmd"))?;
+    fs::write(template.join("cmd/main"), b"fixture launcher")?;
+    let ui = temp.path().join("published-ui");
+    write_admin_ui_fixture(&ui);
+    let tool = temp.path().join("fnpack");
+    let script = br#"#!/bin/sh
+set -eu
+[ "$#" -eq 3 ] && [ "$1" = build ] && [ "$2" = --directory ] || exit 7
+[ -f "$3/cmd/main" ] || exit 0
+cat "$3/app/server/fgate" "$3/app/server/admin-ui/index.html" > ferrumgate.fpk
+"#;
+    fs::write(&tool, script)?;
+    let digest = sha256_bytes(script);
+    let out = temp.path().join("out");
+    let run = |hash: &str| {
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .current_dir(repo_root())
+            .args(["package", "fpk", "--binary"])
+            .arg(&binary)
+            .args(["--version", "v0.5.4", "--target", "fnos-arm", "--out"])
+            .arg(&out)
+            .arg("--template-dir")
+            .arg(&template)
+            .arg("--admin-ui-dir")
+            .arg(&ui)
+            .arg("--fnpack")
+            .arg(&tool)
+            .args(["--fnpack-sha256", hash])
+            .output()
+    };
+    let archive = out.join("fgate_v0.5.4_fnos-arm.fpk");
+    let wrong = run(&"0".repeat(64))?;
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("SHA-256 mismatch"));
+    assert!(!archive.exists());
+
+    let result = run(&digest)?;
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(fs::read(&archive)?, b"fixture executableindex.html");
+    let staged = out.join("stage-fnos-arm/app/server/admin-ui");
+    for asset in ADMIN_UI_FILES {
+        assert_eq!(fs::read(staged.join(asset))?, asset.as_bytes());
+    }
+
+    fs::remove_file(template.join("cmd/main"))?;
+    let missing = run(&digest)?;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("fnpack did not produce ferrumgate.fpk")
+    );
+    assert_eq!(fs::read(&archive)?, b"fixture executableindex.html");
+    Ok(())
 }
 
 #[test]

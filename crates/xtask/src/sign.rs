@@ -12,13 +12,17 @@ use fg_release_sig::{ChecksumEntry, SecretKey, artifact_name_key};
 
 use crate::package::tools::{sha256_file, verify_file_sha256};
 
+#[cfg(unix)]
+mod directory;
+
 const USAGE: &str = "cargo run -p xtask -- sign <command>\n\
     keygen --dir <dir> --password-file <file>\n\
     checksums --output <file> <artifact>...\n\
     sign --checksums <file> --key <file> --password-file <file> --trusted-comment <text>\n\
     bundle --out-dir <dir> --key <file> --password-file <file> --public-key <file> --trusted-comment <text> --artifacts <file>...\n\
     verify --checksums <file> --signature <file> --public-key <file> --artifact <file>\n\
-    verify-all --checksums <file> --signature <file> --public-key <file> --artifacts <file>...";
+    verify-all --checksums <file> --signature <file> --public-key <file> --artifacts <file>...\n\
+    verify-dir --dir <flat-release-dir> --public-key <file> (Unix)";
 // Use the same checksum and signature limits as the online upgrade path.
 const MAX_CHECKSUMS: u64 = 1 << 20;
 const MAX_SIGNATURE: u64 = 64 << 10;
@@ -37,6 +41,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             "bundle" => bundle(flags)?,
             "verify" => verify(flags)?,
             "verify-all" => verify_all(flags)?,
+            #[cfg(unix)]
+            "verify-dir" => directory::verify(flags)?,
+            #[cfg(not(unix))]
+            "verify-dir" => bail!("release directory verification requires a Unix host"),
             _ => bail!("unknown sign subcommand; usage: {USAGE}"),
         },
     }
@@ -338,11 +346,7 @@ fn verify_manifest_bytes(
 ) -> Result<(String, Vec<ChecksumEntry>)> {
     let key = read_metadata(public_key, MAX_PUBLIC_KEY)?;
     let key = std::str::from_utf8(&key).context("public key is not valid UTF-8")?;
-    let key_id = fg_release_sig::verify(&[key], checksums, signature)
-        .context("verify release checksum signature")?;
-
-    let checksums = std::str::from_utf8(checksums).context("checksum file is not valid UTF-8")?;
-    Ok((key_id, fg_release_sig::verify_checksums_file(checksums)?))
+    fg_release_sig::verify_manifest(&[key], checksums, signature)
 }
 
 fn artifact_filename(path: &Path) -> Result<&str> {
@@ -368,7 +372,7 @@ fn open_regular_file(path: &Path) -> Result<(File, fs::Metadata)> {
     Ok((file, metadata))
 }
 
-fn read_bounded(file: File, limit: u64) -> Result<Vec<u8>> {
+fn read_bounded(file: impl Read, limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     file.take(limit + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= limit, "input exceeds {limit} bytes");

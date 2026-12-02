@@ -248,6 +248,63 @@ async fn bounds_udp_associations_and_releases_idle_slots() -> Result<()> {
 }
 
 #[tokio::test]
+async fn shares_the_udp_session_budget_across_directory_rules() -> Result<()> {
+    let (target, _peers) = echo_target().await?;
+    let ports = free_udp_ports(2)?;
+    let first = SocketAddr::from(([127, 0, 0, 1], ports[0]));
+    let second = SocketAddr::from(([127, 0, 0, 1], ports[1]));
+    let targets = [target.to_string()];
+    let settings = forwarding_json(
+        json!({"max_udp_sessions": 2, "default_max_connections": 1}),
+        &[
+            forwarding_rule(
+                "first",
+                "udp",
+                &first.to_string(),
+                &targets,
+                json!({"udp_session_timeout": 1}),
+            ),
+            forwarding_rule("second", "udp", &second.to_string(), &targets, json!({})),
+        ],
+    );
+    let _gateway =
+        Gateway::spawn_forwarding(&config("", "http_enabled = false", ""), &settings).await?;
+    let admitted = client(first).await?;
+    let same_listener = client(first).await?;
+    let waiting = client(second).await?;
+    let mut buffer = [0; 16];
+    admitted.send(b"first").await?;
+    let size = timeout(DEADLINE, admitted.recv(&mut buffer)).await??;
+    assert_eq!(&buffer[..size], b"first");
+    same_listener.send(b"same listener").await?;
+    let size = timeout(DEADLINE, same_listener.recv(&mut buffer)).await??;
+    assert_eq!(&buffer[..size], b"same listener");
+
+    waiting.send(b"second").await?;
+    assert!(
+        timeout(Duration::from_millis(60), waiting.recv(&mut buffer))
+            .await
+            .is_err()
+    );
+    admitted.send(b"still active").await?;
+    let size = timeout(DEADLINE, admitted.recv(&mut buffer)).await??;
+    assert_eq!(&buffer[..size], b"still active");
+
+    let size = timeout(DEADLINE, async {
+        loop {
+            waiting.send(b"second").await?;
+            if let Ok(result) = timeout(Duration::from_millis(70), waiting.recv(&mut buffer)).await
+            {
+                break result;
+            }
+        }
+    })
+    .await??;
+    assert_eq!(&buffer[..size], b"second");
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_invalid_udp_targets_duplicate_binds_and_excessive_sessions() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let addr: SocketAddr = "127.0.0.1:9000".parse()?;
@@ -322,6 +379,7 @@ async fn rejects_invalid_udp_targets_duplicate_binds_and_excessive_sessions() ->
     }
     for settings in [
         rule(addr, json!({}))?,
+        forwarding_with(json!({"max_udp_sessions": 4097}), &[addr], json!({}))?,
         multi_target_rule(&[addr], json!({}))?,
         forwarding_json(
             json!({}),

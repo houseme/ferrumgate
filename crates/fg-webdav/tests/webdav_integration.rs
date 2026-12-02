@@ -766,8 +766,19 @@ async fn webdav_429_after_throttle() {
     };
     let (rt, addr) = start_runtime(settings, shared, RuntimeTimeouts::default()).await;
 
-    // 10 failed attempts -> 401.
-    for _ in 0..10 {
+    for header in ["Basic invalid!", &basic_auth("alice", "")] {
+        let (status, _, _) = send_dav(addr, "OPTIONS", "/", Some(header), &[], b"").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err()
+    );
+
+    // Both malformed or empty submissions still count in the local
+    // throttle, without reporting a verified-credential failure.
+    for _ in 0..8 {
         let (status, _, _) = send_dav(
             addr,
             "OPTIONS",

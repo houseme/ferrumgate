@@ -34,6 +34,9 @@ mod udp;
 #[path = "gateway/websocket.rs"]
 mod websocket;
 #[cfg(unix)]
+#[path = "gateway/wp23_idle_upload.rs"]
+mod wp23_idle_upload;
+#[cfg(unix)]
 #[path = "gateway/wp27_compression.rs"]
 mod wp27_compression;
 #[cfg(unix)]

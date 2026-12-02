@@ -1222,6 +1222,7 @@ dependencies = [
  "fg-notify",
  "fg-perf",
  "fg-protoroute",
+ "fg-release-sig",
  "fg-service",
  "fg-smb",
  "fg-storage",
@@ -1243,6 +1244,7 @@ dependencies = [
  "if-addrs",
  "rcgen",
  "rpassword",
+ "rustix",
  "rustls",
  "schemars 1.2.3",
  "serde",
@@ -1287,6 +1289,7 @@ dependencies = [
  "fg-logging",
  "fg-net",
  "fg-page",
+ "fg-release-sig",
  "flate2",
  "getrandom 0.4.3",
  "hmac 0.13.0",
@@ -1707,6 +1710,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -1807,6 +1811,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "socket2",
  "tempfile",
 ]
 
@@ -1992,6 +1997,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "scrypt",
+ "sha2 0.11.3",
  "subtle",
  "tempfile",
 ]
@@ -2572,21 +2578,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea9b43710d47761c90da994eeec7e1bee50095f2b4bcdfd42acd67ca5f814e47"
 dependencies = [
  "async-trait",
+ "bytes",
  "cfg-if",
  "data-encoding",
+ "form_urlencoded",
  "futures-channel",
  "futures-io",
  "futures-util",
+ "h2",
  "hickory-proto",
+ "http",
  "idna",
  "ipnet",
  "jni",
  "rand 0.10.4",
+ "rustls",
  "thiserror 2.0.21",
  "tinyvec",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "url",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -2624,10 +2637,13 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "rand 0.10.4",
+ "rustls",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4490,6 +4506,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",

@@ -1,4 +1,7 @@
-use std::fs;
+use std::{
+    fs,
+    io::{self, Read, Write},
+};
 
 use anyhow::Result;
 use fg_config::{ConfigStore, apply::apply_config_dir};
@@ -105,6 +108,53 @@ fn apply_rejects_invalid_json_and_names_the_file() -> Result<()> {
         .to_string();
     assert!(error.contains("broken.json"), "{error}");
     assert!(error.contains("1 candidate file"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn apply_rejects_oversized_final_bytes_before_replacing_earlier_files() -> Result<()> {
+    const LIMIT: u64 = 64 * 1024 * 1024;
+    let config = tempfile::tempdir()?;
+    let store = ConfigStore::open(config.path())?;
+    store.enable_history(10, &[]);
+    let original = b"{\"original\":true}\n";
+    store.write_raw("aa-first", original)?;
+
+    let source = tempfile::tempdir()?;
+    fs::write(
+        source.path().join("aa-first.json"),
+        r#"{"replacement":true}"#,
+    )?;
+    let mut later = fs::File::create(source.path().join("zz-limit.json"))?;
+    later.write_all(b"{}")?;
+    io::copy(&mut io::repeat(b' ').take(LIMIT - 2), &mut later)?;
+
+    // This file is valid JSON and exactly meets the read limit. Its
+    // normalized form would exceed the store limit by a single newline.
+    let error = apply_config_dir(&store, source.path()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("normalize declarative file zz-limit.json"),
+        "{error:#}"
+    );
+    assert_eq!(
+        store.load_raw("aa-first")?.as_deref(),
+        Some(original.as_slice())
+    );
+    assert!(store.versions("aa-first")?.is_empty());
+    assert!(store.load_raw("zz-limit")?.is_none());
+
+    // A source already above the limit is rejected before reading its body.
+    later.set_len(LIMIT + 1)?;
+    let error = apply_config_dir(&store, source.path()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("read declarative file zz-limit.json (limit 64 MiB)"),
+        "{error:#}"
+    );
+    assert_eq!(
+        store.load_raw("aa-first")?.as_deref(),
+        Some(original.as_slice())
+    );
+    assert!(store.versions("aa-first")?.is_empty());
     Ok(())
 }
 

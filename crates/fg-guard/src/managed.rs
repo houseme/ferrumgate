@@ -1,5 +1,5 @@
-//! The bounded directory-mode guard runtime. Administrator and opted-in
-//! Web password failures feed the shared ban table.
+//! The bounded directory-mode guard runtime. Enabled event rules consume
+//! administrator, Web password, and supported file-service login failures.
 
 use std::{
     future,
@@ -53,8 +53,11 @@ impl ManagedGuard {
         ensure!(
             raw.jails.iter().all(|rule| !rule.enable
                 || (rule.source == JailSource::Event
-                    && matches!(rule.target.trim(), "auth.failed" | "web.auth.failed"))),
-            "managed guard supports only auth.failed and web.auth.failed event jails"
+                    && matches!(
+                        rule.target.trim(),
+                        "auth.failed" | "web.auth.failed" | "fileauth.failed"
+                    ))),
+            "managed guard supports only auth.failed, web.auth.failed and fileauth.failed event jails"
         );
         let config = validate::normalize(raw);
         if let Some(problem) = validate::validate(&config).first() {
@@ -92,7 +95,9 @@ impl ManagedGuard {
 fn observe(engine: &JailEngine, event: &Event) {
     if matches!(
         (event.kind, event.module),
-        (Kind::AuthFailed, "auth") | (Kind::WebAuthFailed, "webservice")
+        (Kind::AuthFailed, "auth")
+            | (Kind::WebAuthFailed, "webservice")
+            | (Kind::FileAuthFailed, "ftp" | "webdav")
     ) && let Some(peer) = event_ip(event)
     {
         engine.on_event(event.kind.info().name, peer, event.time);
@@ -221,6 +226,50 @@ mod tests {
         event.fields.push(("ip", source.to_string()));
         observe(&engine, &event);
         assert!(engine.service().is_banned(source));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_service_events_require_known_publishers_and_share_the_cooldown() -> Result<()> {
+        use std::time::SystemTime;
+
+        let dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(dir.path())?;
+        store.save(
+            FILE_NAME,
+            &serde_json::json!({
+                "settings": {"enable": true},
+                "jails": [{
+                    "key": "file-auth", "name": "File login", "enable": true,
+                    "source": "event", "target": "fileauth.failed", "maxRetry": 2
+                }],
+            }),
+        )?;
+        let guard =
+            ManagedGuard::configured(&store, EventBus::default())?.context("guard config")?;
+        let engine = guard.engine();
+        let source: std::net::IpAddr = "203.0.113.42".parse()?;
+        let mut event = Event::new(Kind::FileAuthFailed, "smb");
+        event.time = SystemTime::UNIX_EPOCH;
+        event.fields.push(("ip", source.to_string()));
+        observe(&engine, &event);
+        assert_eq!(
+            engine.event_jail_stats("file-auth").unwrap().events_matched,
+            0
+        );
+        event.module = "ftp";
+        observe(&engine, &event);
+        event.module = "webdav";
+        observe(&engine, &event);
+        assert!(!engine.service().is_banned(source));
+        assert_eq!(
+            engine.event_jail_stats("file-auth").unwrap().events_matched,
+            1
+        );
+        event.time += Duration::from_secs(5);
+        observe(&engine, &event);
+        assert!(engine.service().is_banned(source));
+        assert_eq!(engine.event_jail_stats("file-auth").unwrap().bans, 1);
         Ok(())
     }
 

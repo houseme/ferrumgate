@@ -2,7 +2,10 @@
 //! sites, settings, and the shared site field groups. Field names follow
 //! the upstream model (camelCase).
 
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -78,18 +81,21 @@ pub struct Listener {
     pub key: String,
     pub name: String,
     pub enable: bool,
-    /// `tcp` (dual-stack) for now; upstream also knows `udp` variants.
+    /// Empty or `tcp` uses the configured address family; `tcp4` and `tcp6` constrain it.
     pub network: String,
-    /// Empty = all addresses.
+    /// An empty value selects the IPv6 wildcard for `tcp6`, otherwise the IPv4 wildcard.
     pub listen_ip: String,
     pub port: u16,
     pub tls: bool,
     /// Minimum TLS version. Empty, 1.0 and 1.1 select the 1.2 minimum.
     pub min_tls: String,
-    /// Serve plain HTTP on the same port alongside TLS.
-    pub plain_http: bool,
-    /// Extra plain HTTP port ("" disables).
+    /// Plain HTTP handling on the same port as TLS.
+    pub plain_http: PlainHttp,
+    /// Extra plaintext HTTP port. Empty or 0 disables it.
+    #[serde(deserialize_with = "deserialize_http_port")]
     pub http_port: String,
+    /// The extra port redirects by default for a TLS listener; `serve` is opt-in.
+    pub http_port_mode: PlainHttpMode,
     pub accept_proxy_protocol: bool,
     /// Access scheme the interface uses to build links: "" | http | https.
     pub access_scheme: String,
@@ -100,6 +106,115 @@ pub struct Listener {
     /// This listener is the default site target.
     pub default: bool,
     pub remark: String,
+}
+
+/// The TCP binding shared by startup, reload comparison and preflight.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct ListenerBind {
+    pub address: SocketAddr,
+    pub ipv6_only: bool,
+}
+
+impl Listener {
+    pub fn binding(&self) -> Result<ListenerBind, (&'static str, &'static str)> {
+        let ipv6_only = match self.network.as_str() {
+            "" | "tcp" | "tcp4" => false,
+            "tcp6" => true,
+            _ => return Err(("network", "network must be empty, tcp, tcp4 or tcp6")),
+        };
+        let ip = if self.listen_ip.is_empty() {
+            if ipv6_only {
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+            } else {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            }
+        } else {
+            self.listen_ip
+                .parse()
+                .map_err(|_| ("listenIp", "invalid listener IP address"))?
+        };
+        if (self.network == "tcp4" && !ip.is_ipv4())
+            || (ipv6_only && !matches!(ip, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_none()))
+        {
+            return Err(("listenIp", "listenIp does not match the configured network"));
+        }
+        Ok(ListenerBind {
+            address: SocketAddr::new(ip, self.port),
+            ipv6_only,
+        })
+    }
+
+    pub fn extra_http_binding(&self) -> Result<Option<ListenerBind>, (&'static str, &'static str)> {
+        if self.http_port.is_empty() {
+            return Ok(None);
+        }
+        let port = self.http_port.parse::<u16>().map_err(|_| {
+            (
+                "httpPort",
+                "httpPort must be empty or a TCP port in 0..=65535",
+            )
+        })?;
+        if port == 0 {
+            return Ok(None);
+        }
+        if port == self.port {
+            return Err((
+                "httpPort",
+                "httpPort must differ from the main listener port",
+            ));
+        }
+        let mut binding = self.binding()?;
+        binding.address.set_port(port);
+        Ok(Some(binding))
+    }
+}
+
+fn deserialize_http_port<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Port {
+        Number(u16),
+        String(String),
+    }
+    Ok(match Port::deserialize(deserializer)? {
+        Port::Number(port) => port.to_string(),
+        Port::String(port) => port,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PlainHttp {
+    Legacy(bool),
+    Mode(PlainHttpMode),
+}
+
+impl Default for PlainHttp {
+    fn default() -> Self {
+        Self::Legacy(false)
+    }
+}
+
+impl PlainHttp {
+    pub(crate) fn mode(self) -> PlainHttpMode {
+        match self {
+            Self::Legacy(false) => PlainHttpMode::Off,
+            Self::Legacy(true) => PlainHttpMode::Redirect,
+            Self::Mode(mode) => mode,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlainHttpMode {
+    #[default]
+    #[serde(rename = "")]
+    Off,
+    Redirect,
+    Serve,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -145,8 +260,9 @@ pub struct Site {
     pub timeouts_tls_secs: u32,
     /// 0 = unlimited.
     pub timeouts_response_secs: u32,
-    /// Visitor idle timeouts; 0 = the default 60s.
+    /// Idle upload reads in seconds; 0 keeps the existing proxy behavior.
     pub client_idle_read_secs: u32,
+    /// Visitor write idle timeout, reserved for transport integration.
     pub client_idle_write_secs: u32,
     /// WP-23 traffic features.
     pub rewrites: Vec<RewriteSite>,
@@ -156,7 +272,7 @@ pub struct Site {
     /// Opt in to the site's built-in error page and upstream interception.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_page: Option<ErrorPageSite>,
-    /// Opt in to gzip for a public fixed-text or static site.
+    /// Opt in to gzip for a public proxy, fixed-text or static site.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compression: Option<super::compress::CompressConfig>,
     /// Opt in to per-peer request rate limiting.
@@ -380,13 +496,16 @@ impl Site {
 
     pub(crate) fn validate_compression(&self) -> Result<(), &'static str> {
         if self.compression.is_some_and(|config| config.enabled)
-            && (!matches!(self.site_type.as_str(), "text" | "static")
+            && (!matches!(self.site_type.as_str(), "proxy" | "text" | "static")
                 || self.basic_auth
                 || self.web_auth
                 || self.shared_users
+                || self.trust_auth_users
                 || self.forward_auth.is_some())
         {
-            return Err("compression requires a fixed-text or static site without authentication");
+            return Err(
+                "compression requires a proxy, fixed-text or static site without authentication",
+            );
         }
         Ok(())
     }
@@ -549,7 +668,7 @@ mod tests {
         assert_eq!(web.port, 443);
         assert!(web.tls);
         assert_eq!(web.min_tls, "1.2");
-        assert!(!web.plain_http);
+        assert_eq!(web.plain_http, PlainHttp::Legacy(false));
         assert_eq!(web.http_port, "80");
         assert!(web.accept_proxy_protocol);
         assert_eq!(web.access_scheme, "https");
@@ -668,8 +787,9 @@ mod tests {
                     port: 443,
                     tls: true,
                     min_tls: "1.2".into(),
-                    plain_http: true,
+                    plain_http: PlainHttp::Legacy(true),
                     http_port: "80".into(),
+                    http_port_mode: PlainHttpMode::Off,
                     accept_proxy_protocol: true,
                     access_scheme: "https".into(),
                     access_port: 8443,

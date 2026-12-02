@@ -319,3 +319,78 @@ async fn keeps_last_config_and_drains_inflight_requests() -> Result<()> {
     gateway.wait_exit().await?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn directory_tcp6_shares_a_port_with_external_ipv4_and_never_accepts_it() -> Result<()> {
+    use serde_json::json;
+    use tokio::net::TcpListener;
+
+    match TcpListener::bind("[::1]:0").await {
+        Ok(socket) => drop(socket),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::AddrNotAvailable
+            ) =>
+        {
+            eprintln!("IPv6 loopback is unavailable: {error}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let ipv4 = TcpListener::bind("127.0.0.1:0").await?;
+    let ipv4_address = ipv4.local_addr()?;
+    let port = ipv4_address.port();
+    let directory = tempfile::tempdir()?;
+    let mut config = json!({
+        "settings":{"enable":true},
+        "listeners":[{"key":"edge", "enable":true, "network":"tcp6", "port":port,
+            "sites":[{"domains":["v6.test"], "siteType":"text", "textBody":"ipv6"}]}],
+    });
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    assert_eq!(
+        gateway.addr,
+        std::net::SocketAddr::new(std::net::Ipv6Addr::UNSPECIFIED.into(), port),
+    );
+    let addr = std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port);
+    let mut client = http_client(connect(addr).await?).await?;
+    assert_eq!(get(&mut client, "v6.test", "/").await?.1, "ipv6");
+
+    // The difference between tcp6 and tcp is a socket option even when
+    // the IP address and port stay the same.
+    config["listeners"][0]["network"] = json!("tcp");
+    config["listeners"][0]["listenIp"] = json!("::");
+    std::fs::write(
+        gateway.dir.path().join("webservice.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    gateway.signal("-HUP").await?;
+    let rejected = gateway.wait_log("configuration reload rejected").await?;
+    assert!(
+        rejected.contains("listener topology requires restart"),
+        "{rejected}"
+    );
+    assert_eq!(get(&mut client, "v6.test", "/").await?.1, "ipv6");
+
+    drop(ipv4);
+    assert!(connect(ipv4_address).await.is_err());
+    config["listeners"][0]["network"] = json!("tcp6");
+    config["listeners"][0]["listenIp"] = json!("127.0.0.1");
+    std::fs::write(
+        gateway.dir.path().join("webservice.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let error = fg_gateway::check_config(gateway.dir.path())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("listenIp does not match"),
+        "{error}"
+    );
+    Ok(())
+}

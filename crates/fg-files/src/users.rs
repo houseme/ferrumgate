@@ -167,6 +167,14 @@ pub enum StageRemarkError {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub enum StageReadOnlyError {
+    NotFound,
+    HasNamedMounts,
+    Conflict,
+    Unavailable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum StagePasswordError {
     InvalidPassword,
     NotFound,
@@ -764,6 +772,41 @@ impl FileUsersStore {
             .map_err(|_| StageRemarkError::Unavailable)?
             .ok_or(StageRemarkError::Conflict)?;
         Ok((remark.to_owned(), saved.changed))
+    }
+
+    /// Stages a single-root user's write policy for the next startup.
+    /// Named mounts retain their individual policies.
+    pub fn stage_read_only(&self, name: &str, read_only: bool) -> Result<bool, StageReadOnlyError> {
+        let raw = self
+            .store
+            .load_raw(CONFIG_NAME)
+            .map_err(|_| StageReadOnlyError::Unavailable)?
+            .ok_or(StageReadOnlyError::NotFound)?;
+        let mut config: FileUsers =
+            serde_json::from_slice(&raw).map_err(|_| StageReadOnlyError::Unavailable)?;
+        if !validate_users(&config.users, false).is_empty() {
+            return Err(StageReadOnlyError::Unavailable);
+        }
+        let name = name.to_lowercase();
+        let user = config
+            .users
+            .iter_mut()
+            .find(|user| user.name.to_lowercase() == name)
+            .ok_or(StageReadOnlyError::NotFound)?;
+        if !user.mounts.is_empty() {
+            return Err(StageReadOnlyError::HasNamedMounts);
+        }
+        if user.read_only == read_only {
+            return Ok(false);
+        }
+
+        user.read_only = read_only;
+        let saved = self
+            .store
+            .save_if_unchanged(CONFIG_NAME, Some(&raw), &config)
+            .map_err(|_| StageReadOnlyError::Unavailable)?
+            .ok_or(StageReadOnlyError::Conflict)?;
+        Ok(saved.changed)
     }
 
     /// Stages a password for an existing bcrypt account. Plaintext accounts

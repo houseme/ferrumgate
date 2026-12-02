@@ -43,14 +43,9 @@ pub(crate) fn active_listeners(
             listeners.len() < MAX_ACTIVE_LISTENERS,
             "Web supports at most {MAX_ACTIVE_LISTENERS} enabled listeners"
         );
-        ensure!(
-            matches!(item.network.as_str(), "" | "tcp"),
-            "enabled Web listener network must be empty or tcp"
-        );
-        ensure!(
-            item.listen_ip.is_empty() || item.listen_ip.parse::<std::net::IpAddr>().is_ok(),
-            "invalid enabled Web listener IP address"
-        );
+        item.binding()
+            .and_then(|_| item.extra_http_binding())
+            .map_err(|(field, reason)| anyhow::anyhow!("Web listener {field}: {reason}"))?;
         ensure!(
             keys.insert(item.key.as_str()),
             "enabled Web listener keys must be distinct"
@@ -83,7 +78,7 @@ pub(crate) fn active_listeners(
 /// - listener keys are unique across the file, site keys unique within
 ///   their listener; empty or clashing keys are replaced by a fresh
 ///   12-lowercase-hex value;
-/// - an empty `listenIp` becomes `0.0.0.0`.
+/// - an empty `listenIp` becomes the wildcard for the selected network.
 pub fn normalize(mut config: FileConfig) -> FileConfig {
     config.panels = super::panel::normalize_panels(config.panels);
     let random = aws_lc_rs::rand::SystemRandom::new();
@@ -98,8 +93,10 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
         listener.name = listener.name.trim().to_string();
         listener.remark = listener.remark.trim().to_string();
         listener.listen_ip = listener.listen_ip.trim().to_string();
-        if listener.listen_ip.is_empty() {
-            listener.listen_ip = "0.0.0.0".to_string();
+        if listener.listen_ip.is_empty()
+            && let Ok(binding) = listener.binding()
+        {
+            listener.listen_ip = binding.address.ip().to_string();
         }
         let mut site_keys = HashSet::new();
         for site in &mut listener.sites {
@@ -159,7 +156,7 @@ fn dedupe_domains(domains: &[String]) -> Vec<String> {
 
 /// Validates a (normalized) config, collecting every problem.
 ///
-/// Listener rules: `port != 0`, `network` is `""` or `"tcp"`, listener keys
+/// Listener rules: `port != 0`, the address matches the selected network, listener keys
 /// unique across the file, ports unique across *enabled* listeners. Site
 /// rules: at least one domain, each domain passing [`normalize_pattern`], a
 /// known `siteType` with its type-specific field filled in, group names
@@ -206,10 +203,13 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
                 reason: "监听端口不能为 0".to_string(),
             });
         }
-        if !listener.network.is_empty() && listener.network != "tcp" {
+        if let Err((name, reason)) = listener
+            .binding()
+            .and_then(|_| listener.extra_http_binding())
+        {
             problems.push(Problem {
-                field: field("network"),
-                reason: format!("network 只能为空或 tcp，当前为 {:?}", listener.network),
+                field: field(name),
+                reason: reason.to_owned(),
             });
         }
         if let Err(reason) = crate::tls::MinimumVersion::parse(&listener.min_tls) {
@@ -634,6 +634,29 @@ mod tests {
             && key
                 .chars()
                 .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    }
+
+    #[test]
+    fn listener_network_sets_wildcards_and_rejects_family_mismatches() {
+        let mut v4 = listener("v4", 8080, Vec::new());
+        v4.network = "tcp4".to_owned();
+        let mut v6 = listener("v6", 8081, Vec::new());
+        v6.network = "tcp6".to_owned();
+        let mut config = normalize(config(vec![v4, v6]));
+        assert!(validate(&config).is_empty());
+        assert_eq!(config.listeners[0].listen_ip, "0.0.0.0");
+        assert_eq!(config.listeners[1].listen_ip, "::");
+        assert!(!config.listeners[0].binding().unwrap().ipv6_only);
+        assert!(config.listeners[1].binding().unwrap().ipv6_only);
+        config.listeners[0].listen_ip = "::1".to_owned();
+        config.listeners[1].listen_ip = "::ffff:127.0.0.1".to_owned();
+        assert_eq!(
+            validate(&config)
+                .iter()
+                .map(|problem| problem.field.as_str())
+                .collect::<Vec<_>>(),
+            ["listeners[0].listenIp", "listeners[1].listenIp"]
+        );
     }
 
     #[test]

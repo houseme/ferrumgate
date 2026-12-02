@@ -7,6 +7,7 @@
 //! wiring follow in later batches.
 #![allow(dead_code)]
 
+pub(crate) mod deploy;
 pub mod index;
 pub mod info;
 pub(crate) mod legacy;

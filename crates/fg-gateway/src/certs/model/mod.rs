@@ -1,5 +1,5 @@
 //! `ssl.json` serde model (WP-31 step 1): settings, certificate entries
-//! and ACME accounts. `mapping` and `deploys` are WP-33 placeholders.
+//! and ACME accounts. WP-33 local targets can be checked before deployment.
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 // The full model surface is exported for the later WP-31 batches
 // (sources, provider, routes); the unused ones quiet until then.
 #[allow(unused_imports)]
-pub use cert::{Cert, CertSource, Deploy, Mapping};
+pub use cert::{Cert, CertSource, Deploy, DeployKind, Mapping};
 pub use settings::Settings;
 
 pub mod account;

@@ -8,6 +8,237 @@ use tokio::time::timeout;
 use crate::common::{DEADLINE, Gateway, connect, full, http_client, request, send};
 
 #[tokio::test]
+async fn directory_proxy_gzip_preserves_identity_and_replays_delayed_bytes() -> Result<()> {
+    use std::sync::Arc;
+
+    use futures_util::{StreamExt as _, stream};
+    use http_body_util::StreamBody;
+    use hyper::{
+        Response,
+        body::{Bytes, Frame},
+    };
+    use tokio::sync::Semaphore;
+
+    use crate::common::{Origin, serve_http};
+
+    let public = Bytes::from("A public upstream fixture without interpolation.\n".repeat(20));
+    let encoded = Bytes::from(gzip_compress(&public)?);
+    let release = Arc::new(Semaphore::new(0));
+    let origin = Origin::spawn({
+        let release = release.clone();
+        let public = public.clone();
+        let encoded = encoded.clone();
+        move |socket| {
+            let release = release.clone();
+            let public = public.clone();
+            let encoded = encoded.clone();
+            serve_http(socket, move |request| {
+                let release = release.clone();
+                let public = public.clone();
+                let encoded = encoded.clone();
+                async move {
+                    let mut response = Response::builder()
+                        .header(header::CONTENT_TYPE, "text/plain")
+                        .header(header::ETAG, "\"fixture\"")
+                        .header(header::VARY, "Origin, Accept-Encoding, Cookie")
+                        .header(header::ACCEPT_RANGES, "bytes");
+                    let body = match request.uri().path() {
+                        "/encoded" => {
+                            response = response.header(header::CONTENT_ENCODING, "gzip");
+                            full(encoded)
+                        }
+                        "/cookie" => {
+                            response = response.header(header::SET_COOKIE, "fixture=private");
+                            full(public)
+                        }
+                        "/immutable" => {
+                            response =
+                                response.header(header::CACHE_CONTROL, "public, No-Transform");
+                            full(public)
+                        }
+                        "/events" => {
+                            *response
+                                .headers_mut()
+                                .unwrap()
+                                .get_mut(header::CONTENT_TYPE)
+                                .unwrap() = header::HeaderValue::from_static("text/event-stream");
+                            full(public)
+                        }
+                        "/short" => full("x".repeat(255)),
+                        "/large" => full("x".repeat(64 * 1024 + 1)),
+                        "/delayed" => {
+                            response = response.header(header::CONTENT_LENGTH, public.len());
+                            let head = public.slice(..512);
+                            let tail = public.slice(512..);
+                            let first = stream::once(std::future::ready(Ok(Frame::data(head))));
+                            let rest = stream::once(async move {
+                                release.acquire().await.unwrap().forget();
+                                Ok(Frame::data(tail))
+                            });
+                            StreamBody::new(first.chain(rest)).boxed_unsync()
+                        }
+                        _ => full(public),
+                    };
+                    response.body(body).unwrap()
+                }
+            })
+        }
+    })
+    .await?;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "listeners":[{"key":"edge", "enable":true, "listenIp":"127.0.0.1", "port":0, "sites":[
+                {"domains":["proxy.test"], "siteType":"proxy", "targets":[format!("http://{}", origin.addr)],
+                 "compression":{"enabled":true}},
+                {"domains":["default.test"], "siteType":"proxy", "targets":[format!("http://{}", origin.addr)]}
+            ]}]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    let gzip = |method, path, host| {
+        let mut req = request(method, path, host, full(""));
+        req.headers_mut()
+            .insert(header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
+        req
+    };
+
+    let reply = send(&mut client, gzip(Method::GET, "/", "proxy.test")).await?;
+    assert_eq!(reply.headers()[header::CONTENT_ENCODING], "gzip");
+    assert_eq!(reply.headers()[header::ETAG], "W/\"fixture\"");
+    assert!(!reply.headers().contains_key(header::ACCEPT_RANGES));
+    assert_eq!(
+        reply.headers()[header::CONTENT_LENGTH]
+            .to_str()?
+            .parse::<usize>()?,
+        encoded.len()
+    );
+    let vary: Vec<_> = reply
+        .headers()
+        .get_all(header::VARY)
+        .iter()
+        .flat_map(|value| value.to_str().unwrap().split(',').map(str::trim))
+        .collect();
+    for name in [
+        "Origin",
+        "Accept-Encoding",
+        "Cookie",
+        "Authorization",
+        "Range",
+    ] {
+        assert_eq!(
+            vary.iter()
+                .filter(|value| value.eq_ignore_ascii_case(name))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(
+        timeout(DEADLINE, reply.into_body().collect())
+            .await??
+            .to_bytes(),
+        encoded
+    );
+
+    let head = send(&mut client, gzip(Method::HEAD, "/", "proxy.test")).await?;
+    assert!(!head.headers().contains_key(header::CONTENT_ENCODING));
+    assert_eq!(head.headers()[header::ETAG], "\"fixture\"");
+    assert_eq!(
+        head.headers()[header::CONTENT_LENGTH]
+            .to_str()?
+            .parse::<usize>()?,
+        public.len()
+    );
+    assert!(
+        timeout(DEADLINE, head.into_body().collect())
+            .await??
+            .to_bytes()
+            .is_empty()
+    );
+    for (name, value) in [
+        (header::AUTHORIZATION, "Bearer fixture"),
+        (header::PROXY_AUTHORIZATION, "Bearer fixture"),
+        (header::COOKIE, "session=fixture"),
+        (header::RANGE, "bytes=0-127"),
+        (header::IF_MATCH, "\"fixture\""),
+        (header::CACHE_CONTROL, "max-age=0, No-Transform"),
+        (header::ACCEPT_ENCODING, "gzip;q=0, *"),
+    ] {
+        let mut req = gzip(Method::GET, "/", "proxy.test");
+        req.headers_mut().insert(name, value.parse()?);
+        let reply = send(&mut client, req).await?;
+        assert!(!reply.headers().contains_key(header::CONTENT_ENCODING));
+        assert_eq!(
+            timeout(DEADLINE, reply.into_body().collect())
+                .await??
+                .to_bytes(),
+            public
+        );
+    }
+    let short = Bytes::from("x".repeat(255));
+    let large = Bytes::from("x".repeat(64 * 1024 + 1));
+    for (path, host, expected) in [
+        ("/", "default.test", &public),
+        ("/cookie", "proxy.test", &public),
+        ("/immutable", "proxy.test", &public),
+        ("/events", "proxy.test", &public),
+        ("/short", "proxy.test", &short),
+        ("/large", "proxy.test", &large),
+    ] {
+        let reply = send(&mut client, gzip(Method::GET, path, host)).await?;
+        assert!(
+            !reply.headers().contains_key(header::CONTENT_ENCODING),
+            "{path}"
+        );
+        assert_eq!(
+            timeout(DEADLINE, reply.into_body().collect())
+                .await??
+                .to_bytes(),
+            *expected
+        );
+    }
+    let reply = send(&mut client, gzip(Method::GET, "/encoded", "proxy.test")).await?;
+    assert_eq!(reply.headers()[header::CONTENT_ENCODING], "gzip");
+    assert_eq!(reply.headers()[header::ETAG], "\"fixture\"");
+    assert_eq!(
+        timeout(DEADLINE, reply.into_body().collect())
+            .await??
+            .to_bytes(),
+        encoded
+    );
+
+    let mut delayed = send(&mut client, gzip(Method::GET, "/delayed", "proxy.test")).await?;
+    assert!(!delayed.headers().contains_key(header::CONTENT_ENCODING));
+    let first = timeout(DEADLINE, delayed.body_mut().frame())
+        .await?
+        .unwrap()?;
+    let first = first.into_data().unwrap();
+    assert!(!first.is_empty());
+    assert_eq!(first, public.slice(..first.len()));
+    release.add_permits(1);
+    let tail = timeout(DEADLINE, delayed.into_body().collect())
+        .await??
+        .to_bytes();
+    assert_eq!([first.as_ref(), tail.as_ref()].concat(), public);
+    let path = gateway.dir.path().join("webservice.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    config["listeners"][0]["sites"][0]["basicAuth"] = json!(true);
+    config["listeners"][0]["sites"][0]["users"] = json!(["fixture:fixture-password"]);
+    std::fs::write(path, serde_json::to_vec(&config)?)?;
+    let error = fg_gateway::check_config(gateway.dir.path())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("without authentication"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_fixed_text_gzip_respects_variants_and_bypasses() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let public = "A public fixture served without request interpolation.\n".repeat(20);

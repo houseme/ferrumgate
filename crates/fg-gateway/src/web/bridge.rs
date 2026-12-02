@@ -210,6 +210,15 @@ fn compile_wp23_options(
     };
     let connect_timeout = checked_timeout(site.connect_timeout());
     let response_header_timeout = checked_timeout(site.response_header_timeout());
+    let client_read_idle = if site.client_idle_read_secs <= 3_600 {
+        (site.client_idle_read_secs != 0)
+            .then(|| Duration::from_secs(u64::from(site.client_idle_read_secs)))
+    } else {
+        errors.push(format!(
+            "site {label}: clientIdleReadSecs must be in 0..=3600"
+        ));
+        None
+    };
     // WP-24 site authentication (§3.4): basic auth needs at least one
     // user; web auth needs one user or an enabled shared-user pool.
     if site.basic_auth && site.users.is_empty() {
@@ -226,6 +235,7 @@ fn compile_wp23_options(
         connect_timeout,
         upstream_clients: None,
         response_header_timeout,
+        client_read_idle,
         identity,
         rewrites,
         request_headers,
@@ -578,6 +588,9 @@ fn compile_proxy_site(site: &Site, label: &str) -> Result<CompiledSiteHandler, V
         // was dropped by the migration mapping).
         websocket: true,
         upstream_h2c: site.upstream_h2c,
+        gzip: site
+            .compression
+            .is_some_and(|compression| compression.enabled),
         health,
         options: Box::new(options),
     }))

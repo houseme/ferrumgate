@@ -11,6 +11,7 @@ use ferrumgate::migrate_toml;
 
 mod offline;
 mod publicip;
+mod release_verify;
 mod restart;
 mod service;
 
@@ -101,6 +102,8 @@ enum Command {
         #[arg(long, requires = "admin_ui_dir", value_parser = fg_admin::gateway::normalize_prefix)]
         gateway_prefix: Option<String>,
     },
+    /// Verify a local release artifact against a signed checksum manifest.
+    VerifyRelease(release_verify::VerifyReleaseArgs),
     /// Run the gateway and management API from a configuration directory.
     Run(RunOptions),
     /// Manage the system service.
@@ -327,6 +330,7 @@ async fn main() -> Result<()> {
             println!("configuration is valid");
             Ok(())
         }
+        Command::VerifyRelease(args) => release_verify::run(args),
         Command::Migrate {
             config,
             dir,

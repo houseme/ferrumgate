@@ -1717,9 +1717,12 @@ async fn http_routes_check_online_upgrade_cancel_and_manual_upload() -> Result<(
     let archive_sha = HEXLOWER.encode(&Sha256::digest(&archive_bytes));
     let checksums_bytes = format!("{archive_sha}  {archive_name}\n").into_bytes();
 
-    let signing_kp = ed25519_keypair(0x42);
-    let sig_bytes = signing_kp.sign(&checksums_bytes).as_ref().to_vec();
-    let verifier = SignatureVerifier::from_keys(vec![key_verify_fn(&signing_kp)]);
+    let signing_key =
+        fg_release_sig::SecretKey::from_seed(fg_release_sig::KeyId([0x42; 8]), [0x42; 32]);
+    let sig_bytes = signing_key.sign(&checksums_bytes, "fixture signature", "FerrumGate v1.3.0")?;
+    let verifier = SignatureVerifier::from_minisign_keys(vec![
+        signing_key.public_key().to_pub_file("fixture key"),
+    ]);
 
     let releases_payload = serde_json::to_vec(&vec![GhRelease {
         tag_name: "v1.3.0".into(),
@@ -1735,6 +1738,11 @@ async fn http_routes_check_online_upgrade_cancel_and_manual_upload() -> Result<(
                 name: "checksums.txt".into(),
                 browser_download_url: "https://releases.test/checksums.txt".into(),
                 size: checksums_bytes.len() as u64,
+            },
+            GhAsset {
+                name: "checksums.txt.sig".into(),
+                browser_download_url: "https://releases.test/checksums.txt.sig".into(),
+                size: 1,
             },
             GhAsset {
                 name: "checksums.txt.minisig".into(),
@@ -2150,6 +2158,121 @@ fn build_multipart_file(boundary: &str, filename: &str, payload: &[u8]) -> Vec<u
 // ===========================================================================
 // Additional security-boundary tests for online upgrade & `mount_cached_state`
 // ===========================================================================
+
+#[tokio::test]
+async fn signed_upgrade_metadata_failures_stop_before_archive_download() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let installed = dir.path().join("fgate");
+    fs::write(&installed, b"installed fixture")?;
+    let archive_name = "ferrumgate_v1.3.0_linux_amd64.tar.gz";
+    let archive = build_tar_gz(&[TarItem::File {
+        name: "fgate",
+        mode: 0o755,
+        data: b"artifact fixture",
+    }]);
+    let digest = HEXLOWER.encode(&Sha256::digest(&archive));
+    let manifest = format!("{digest}  {archive_name}\n");
+    let duplicate = format!(
+        "{manifest}{digest}  {}\n",
+        archive_name.to_ascii_uppercase()
+    );
+    let trusted =
+        fg_release_sig::SecretKey::from_seed(fg_release_sig::KeyId([0x51; 8]), [0x51; 32]);
+    let wrong = fg_release_sig::SecretKey::from_seed(fg_release_sig::KeyId([0x51; 8]), [0x52; 32]);
+    let verifier = SignatureVerifier::from_minisign_keys(vec![
+        trusted.public_key().to_pub_file("pinned test key"),
+    ]);
+    let releases = serde_json::to_vec(&[GhRelease {
+        tag_name: "v1.3.0".into(),
+        assets: vec![
+            GhAsset {
+                name: archive_name.into(),
+                browser_download_url: "https://fixture.test/archive.tar.gz".into(),
+                size: archive.len() as u64,
+            },
+            GhAsset {
+                name: "checksums.txt".into(),
+                browser_download_url: "https://fixture.test/checksums.txt".into(),
+                size: manifest.len() as u64,
+            },
+            GhAsset {
+                name: "checksums.txt.minisig".into(),
+                browser_download_url: "https://fixture.test/checksums.txt.minisig".into(),
+                size: 0,
+            },
+        ],
+        ..Default::default()
+    }])?;
+    for (sums, status, signature, expected_error) in [
+        (
+            manifest.as_bytes().to_vec(),
+            404,
+            Vec::new(),
+            "failed to download release signature (HTTP 404)",
+        ),
+        (
+            manifest.as_bytes().to_vec(),
+            200,
+            wrong.sign(manifest.as_bytes(), "fixture", "wrong key")?,
+            "release signature verification failed",
+        ),
+        (
+            duplicate.as_bytes().to_vec(),
+            200,
+            trusted.sign(duplicate.as_bytes(), "fixture", "duplicate entries")?,
+            "invalid signed checksums.txt",
+        ),
+    ] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let archive_attempts = Arc::clone(&attempts);
+        let releases = releases.clone();
+        let exe = installed.clone();
+        let mut config = UpgradeManagerConfig::new(
+            "v1.2.0",
+            Arc::new(move |req| {
+                let (status, body) = if req.url.contains("/releases?") {
+                    (200, releases.clone())
+                } else if req.url.ends_with("/checksums.txt") {
+                    (200, sums.clone())
+                } else if req.url.ends_with("/checksums.txt.minisig") {
+                    (status, signature.clone())
+                } else {
+                    archive_attempts.fetch_add(1, AtomicOrdering::SeqCst);
+                    (404, Vec::new())
+                };
+                Box::pin(async move { Ok(FetchResponse { status, body }) })
+            }),
+            Arc::new(move || UpgradeSupport {
+                supported: true,
+                reason: None,
+                executable: Some(exe.clone()),
+                custom: false,
+            }),
+            Arc::new(|| panic!("failed metadata verification must never restart")),
+        );
+        config.asset_os = "linux".into();
+        config.asset_arch = "amd64".into();
+        config.first_signed_release = "v2.0.0".into();
+        config.verifier = verifier.clone();
+        let status = UpgradeManager::new(config)
+            .run_online_and_wait()
+            .await
+            .map_err(|(_, error)| anyhow!(error))?;
+        assert_eq!(status.state, Some(UpgradeState::Failed));
+        assert!(
+            status
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(expected_error),
+            "{status:?}"
+        );
+        assert!(!status.unsigned);
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(fs::read(&installed)?, b"installed fixture");
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn online_upgrade_rejects_already_latest_bad_checksum_missing_sig_and_allows_pre_signed_warn()

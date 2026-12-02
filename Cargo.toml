@@ -194,6 +194,7 @@ fg-gateway.workspace = true
 fg-i18n.workspace = true
 fg-logging.workspace = true
 fg-net.workspace = true
+fg-release-sig.workspace = true
 fg-service.workspace = true
 getrandom.workspace = true
 http-body-util.workspace = true
@@ -277,6 +278,8 @@ mod-backup = ["dep:fg-backup", "fg-core/mod-backup"]
 name = "fgate"
 path = "src/main.rs"
 
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 aws-lc-rs.workspace = true

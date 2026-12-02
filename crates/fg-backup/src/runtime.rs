@@ -786,7 +786,7 @@ impl BackupManager {
             .await
     }
 
-    /// Reads and checks one administrator's plain backup upload without staging it.
+    /// Reads and checks one administrator's backup upload without staging it.
     /// The input slot covers both upload and validation, even if the client disconnects
     /// while the blocking validator is running.
     #[cfg(unix)]
@@ -794,7 +794,11 @@ impl BackupManager {
         &self,
         body: axum::body::Body,
         compare: bool,
+        password: Option<String>,
     ) -> std::result::Result<restore::UploadedRestorePreflight, ManagerError> {
+        if let Some(password) = &password {
+            check_preflight_password(password)?;
+        }
         let permit = self
             .upload_preflight_slot
             .clone()
@@ -824,7 +828,12 @@ impl BackupManager {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _lock = lock;
-            let zip = restore::preflight_zip(bytes, None)?;
+            if cancel.is_cancelled() {
+                return Err(ManagerError::Conflict(
+                    "backup preflight was canceled".into(),
+                ));
+            }
+            let zip = restore::preflight_zip(bytes, password.as_deref())?;
             if let Some(downloads) = downloads {
                 let compared = downloads.compare_restore_archive(&zip, &cancel)?;
                 return Ok(restore::UploadedRestorePreflight {
@@ -857,14 +866,7 @@ impl BackupManager {
         name: String,
         password: String,
     ) -> std::result::Result<restore::RestorePreflight, ManagerError> {
-        if password.is_empty() {
-            return Err(RestoreError::PasswordRequired.into());
-        }
-        if password.len() > limits::MAX_PASSWORD_LEN {
-            return Err(ManagerError::BadRequest(
-                "backup password exceeds preflight size limit".into(),
-            ));
-        }
+        check_preflight_password(&password)?;
         self.check_local_archive(name, Some(password)).await
     }
 
@@ -1226,6 +1228,19 @@ pub(crate) fn format_rfc3339(dt: OffsetDateTime) -> String {
     dt.to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(unix)]
+fn check_preflight_password(password: &str) -> Result<(), ManagerError> {
+    if password.is_empty() {
+        return Err(RestoreError::PasswordRequired.into());
+    }
+    if password.len() > limits::MAX_PASSWORD_LEN {
+        return Err(ManagerError::BadRequest(
+            "backup password exceeds preflight size limit".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn map_fs_error(err: FsError) -> ManagerError {

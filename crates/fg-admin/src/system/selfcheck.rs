@@ -41,13 +41,20 @@ const CLOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub type ClockLookup = Arc<dyn Fn() -> BoxFut<'static, Option<SystemTime>> + Send + Sync>;
 
+/// A source of module findings from already published runtime state.
+pub type ModuleSelfchecks = Arc<dyn Fn() -> BoxFut<'static, Vec<CheckResult>> + Send + Sync>;
+
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SelfcheckResponse {
     pub results: Vec<CheckResult>,
 }
 
-pub(super) fn mount(router: ApiRouter, clock: Option<ClockLookup>) -> ApiRouter {
+pub(super) fn mount(
+    router: ApiRouter,
+    clock: Option<ClockLookup>,
+    module_selfchecks: Option<ModuleSelfchecks>,
+) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(1));
     let clock_slot = Arc::new(Semaphore::new(1));
     router.modeled_route(
@@ -71,6 +78,9 @@ pub(super) fn mount(router: ApiRouter, clock: Option<ClockLookup>) -> ApiRouter 
             };
             results.push(clock_check(skew));
             results.extend(port_checks().await);
+            if let Some(module_selfchecks) = module_selfchecks {
+                results.extend(module_selfchecks().await);
+            }
             Ok::<_, ApiError>(Json(SelfcheckResponse { results }))
         },
     )

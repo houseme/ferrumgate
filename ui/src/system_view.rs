@@ -1,3 +1,5 @@
+mod session_revoke;
+
 use leptos::prelude::*;
 use serde::Deserialize;
 
@@ -208,6 +210,7 @@ pub fn SystemView(
             <SecurityView/>
             {administrator.then(|| view! { <TwoFactorView on_factor_changed/> })}
             {administrator.then(|| view! { <PasskeysView/> })}
+            {administrator.then(|| view! { <session_revoke::SessionRevokeView/> })}
             {administrator.then(|| view! { <ReadonlyAccountsView/> })}
             <LogSourcesView administrator/>
             <section class="module-panel" aria-labelledby="system-build-heading">
