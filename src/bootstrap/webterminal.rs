@@ -1,10 +1,15 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::{Json, http::Method, response::IntoResponse as _};
-use fg_admin::{ApiRouter, SettingsState};
+use axum::{
+    Json,
+    extract::Path,
+    http::{Method, StatusCode},
+    response::IntoResponse as _,
+};
+use fg_admin::{ApiError, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
-use fg_webterminal::WebTerminalInventory;
+use fg_webterminal::{HostKeyCheckError, WebTerminalInventory};
 use serde_json::json;
 
 pub(super) fn prepare(
@@ -21,13 +26,15 @@ pub(super) fn prepare(
     {
         return Ok(None);
     }
-    WebTerminalInventory::configured(store)
+    Ok(WebTerminalInventory::configured(store)?
+        .map(|inventory| inventory.with_outbound_policy(settings.subscribe())))
 }
 
 pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiRouter {
     let connections = Arc::new(inventory.clone());
     let credentials = connections.clone();
     let settings = connections.clone();
+    let probes = connections.clone();
     router
         .route(
             Method::GET,
@@ -59,4 +66,40 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
                 }))
             },
         )
+        .route(
+            Method::POST,
+            "/api/webterminal/security/host-key-check/{key}",
+            "Verify the pinned host key of a configured direct SSH target",
+            move |Path(key): Path<String>| async move {
+                probes.check_host_key(&key).await.map_err(host_key_error)?;
+                Ok::<_, ApiError>(Json(json!({ "verified": true })))
+            },
+        )
+}
+
+fn host_key_error(error: HostKeyCheckError) -> ApiError {
+    let (status, message) = match error {
+        HostKeyCheckError::NotConfigured => (
+            StatusCode::NOT_FOUND,
+            "direct numeric SSH target with a pinned host key is not configured",
+        ),
+        HostKeyCheckError::Restricted => {
+            (StatusCode::FORBIDDEN, "SSH host key checks are restricted")
+        }
+        HostKeyCheckError::Busy => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SSH host key checks are busy",
+        ),
+        HostKeyCheckError::TimedOut => {
+            (StatusCode::GATEWAY_TIMEOUT, "SSH host key check timed out")
+        }
+        HostKeyCheckError::Mismatch => (
+            StatusCode::CONFLICT,
+            "SSH host key does not match the configured pin",
+        ),
+        HostKeyCheckError::HandshakeFailed => {
+            (StatusCode::BAD_GATEWAY, "SSH host key handshake failed")
+        }
+    };
+    ApiError::new(status, message)
 }

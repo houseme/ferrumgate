@@ -1,26 +1,37 @@
-use std::net::IpAddr;
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use fg_config::ConfigStore;
+use fg_core::settings::Settings as GlobalSettings;
 use serde::Serialize;
+use tokio::sync::{Semaphore, watch};
 
 use crate::{
     CONFIG_NAME,
-    model::{AuthKind, ConnKind, Connection, FileConfig, Preset, Settings, limits},
+    model::{AuthKind, ConnKind, Connection, FileConfig, HostKey, Preset, Settings, limits},
+    ssh::verify_host_key,
     validate::{is_secret_placeholder, normalize_settings, valid_fingerprint},
 };
 
 const MAX_INVENTORY_CONFIG_BYTES: usize = 1024 * 1024;
 const MAX_INVENTORY_ENTRIES: usize = 500;
+const MAX_HOST_KEY_CHECKS: usize = 4;
+const HOST_KEY_CHECK_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Static Web Terminal configuration projections for the read-only API.
-/// This type neither retains credentials nor prepares terminal resources.
+/// Static Web Terminal configuration projections and pinned SSH probe targets.
+/// This type does not retain credentials or open sessions.
 #[derive(Clone)]
 pub struct WebTerminalInventory {
     pub connections: Vec<ConnectionEntry>,
     pub credentials: Vec<CredentialEntry>,
     pub settings: Settings,
+    outbound: Option<watch::Receiver<Arc<GlobalSettings>>>,
+    host_key_checks: Arc<Semaphore>,
 }
 
 #[derive(Clone, Serialize)]
@@ -36,6 +47,26 @@ pub struct ConnectionEntry {
     auth_kind: AuthKind,
     trusted: bool,
     ssh_prerequisites: SshPrerequisites,
+    #[serde(skip)]
+    host_key_target: Option<HostKeyTarget>,
+}
+
+#[derive(Clone)]
+struct HostKeyTarget {
+    address: SocketAddr,
+    host_key: HostKey,
+    timeout: Duration,
+}
+
+/// Bounded, redacted outcomes for the production handshake check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostKeyCheckError {
+    NotConfigured,
+    Restricted,
+    Busy,
+    TimedOut,
+    Mismatch,
+    HandshakeFailed,
 }
 
 /// The first unmet offline prerequisite for the configured SSH target.
@@ -107,7 +138,41 @@ impl WebTerminalInventory {
                 })
                 .collect(),
             settings,
+            outbound: None,
+            host_key_checks: Arc::new(Semaphore::new(MAX_HOST_KEY_CHECKS)),
         }))
+    }
+
+    /// Attaches the live outbound policy. Missing or closed policy disables checks.
+    pub fn with_outbound_policy(mut self, outbound: watch::Receiver<Arc<GlobalSettings>>) -> Self {
+        self.outbound = Some(outbound);
+        self
+    }
+
+    /// Checks the pinned host identity of one configured direct numeric SSH target.
+    pub async fn check_host_key(&self, key: &str) -> Result<(), HostKeyCheckError> {
+        let mut matching = self.connections.iter().filter(|entry| entry.key == key);
+        let target = matching
+            .next()
+            .and_then(|entry| entry.host_key_target.as_ref())
+            .ok_or(HostKeyCheckError::NotConfigured)?;
+        if matching.next().is_some() {
+            return Err(HostKeyCheckError::NotConfigured);
+        }
+        let mut policy = self.outbound.clone().ok_or(HostKeyCheckError::Restricted)?;
+        let _permit = self
+            .host_key_checks
+            .try_acquire()
+            .map_err(|_| HostKeyCheckError::Busy)?;
+        tokio::select! {
+            biased;
+            _ = policy.wait_for(|settings| {
+                settings.restrict_outbound || settings.disabled_modules.iter().any(|id| id == "webterminal")
+            }) => Err(HostKeyCheckError::Restricted),
+            result = tokio::time::timeout(target.timeout, verify_host_key(target.address, &target.host_key)) => {
+                result.map_err(|_| HostKeyCheckError::TimedOut)?
+            }
+        }
     }
 }
 
@@ -120,8 +185,12 @@ impl ConnectionEntry {
                 || host.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
                 }));
+        let key = label(&connection.key, limits::NAME_MAX_CHARS);
+        let host_key_target = (key == connection.key)
+            .then(|| HostKeyTarget::of(connection))
+            .flatten();
         Self {
-            key: label(&connection.key, limits::NAME_MAX_CHARS),
+            key,
             name: label(&connection.name, limits::NAME_MAX_CHARS),
             kind: connection.kind,
             group: label(&connection.group, limits::GROUP_MAX_CHARS),
@@ -135,7 +204,33 @@ impl ConnectionEntry {
                     .as_ref()
                     .is_some_and(|key| valid_fingerprint(&key.fingerprint)),
             ssh_prerequisites: SshPrerequisites::of(connection, presets),
+            host_key_target,
         }
+    }
+}
+
+impl HostKeyTarget {
+    fn of(connection: &Connection) -> Option<Self> {
+        if !connection.enable || connection.kind != ConnKind::Ssh || connection.proxy.is_some() {
+            return None;
+        }
+        let address: IpAddr = connection.host.trim().parse().ok()?;
+        let canonical = address.to_canonical();
+        if canonical.is_unspecified()
+            || canonical.is_multicast()
+            || canonical == IpAddr::V4(Ipv4Addr::BROADCAST)
+        {
+            return None;
+        }
+        let host_key = connection.host_key.as_ref()?;
+        if !is_canonical_fingerprint(&host_key.fingerprint) {
+            return None;
+        }
+        Some(Self {
+            address: SocketAddr::new(address, connection.effective_port()?),
+            host_key: host_key.clone(),
+            timeout: connection.effective_timeout().min(HOST_KEY_CHECK_DEADLINE),
+        })
     }
 }
 
@@ -160,15 +255,7 @@ impl SshPrerequisites {
         let Some(key) = &connection.host_key else {
             return Self::MissingHostKey;
         };
-        let mut decoded = [0; 32];
-        // The SSH transport compares the canonical, unpadded fingerprint.
-        if !key
-            .fingerprint
-            .strip_prefix("SHA256:")
-            .is_some_and(|digest| {
-                digest.len() == 43 && STANDARD_NO_PAD.decode_slice(digest, &mut decoded) == Ok(32)
-            })
-        {
+        if !is_canonical_fingerprint(&key.fingerprint) {
             return Self::InvalidHostKey;
         }
 
@@ -206,6 +293,14 @@ impl SshPrerequisites {
             Self::Configured
         }
     }
+}
+
+fn is_canonical_fingerprint(fingerprint: &str) -> bool {
+    // The SSH transport compares the canonical, unpadded fingerprint.
+    let mut decoded = [0; 32];
+    fingerprint.strip_prefix("SHA256:").is_some_and(|digest| {
+        digest.len() == 43 && STANDARD_NO_PAD.decode_slice(digest, &mut decoded) == Ok(32)
+    })
 }
 
 fn configured_pasted_key(key: &str) -> bool {

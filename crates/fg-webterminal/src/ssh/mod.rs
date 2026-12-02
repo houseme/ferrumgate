@@ -16,6 +16,7 @@ pub mod proxy;
 use std::borrow::Cow;
 use std::future::Future;
 use std::io;
+use std::net::{Shutdown, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -26,8 +27,10 @@ use russh::keys::PublicKeyOrCertificate;
 use russh::{ChannelMsg, Disconnect};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use crate::HostKeyCheckError;
 use crate::model::{AuthKind, ConnKind, Connection, HostKey, Preset, Proxy, limits};
 use crate::session::{Backend, BackendError, ExitReason, OutputSink};
 use crate::validate::host_key_label;
@@ -282,6 +285,53 @@ impl russh::client::Handler for SshClientHandler {
                 }
             }
         }
+    }
+}
+
+// russh owns the stream in a spawned task once SSH identification completes.
+// Closing the socket on drop also stops an unfinished key exchange on cancel.
+struct ShutdownSocket(std::net::TcpStream);
+
+impl Drop for ShutdownSocket {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+/// Completes a single pinned handshake without authentication or channels.
+pub(crate) async fn verify_host_key(
+    address: SocketAddr,
+    host_key: &HostKey,
+) -> Result<(), HostKeyCheckError> {
+    let failed = |_| HostKeyCheckError::HandshakeFailed;
+    let mut config = russh::client::Config::default();
+    if let Some(family) = host_key.key_type {
+        let algorithms = algorithms_of(family);
+        if algorithms.is_empty() {
+            return Err(HostKeyCheckError::NotConfigured);
+        }
+        config.preferred.key = Cow::Owned(algorithms);
+    }
+    let stream = TcpStream::connect(address)
+        .await
+        .map_err(failed)?
+        .into_std()
+        .map_err(failed)?;
+    let _shutdown = ShutdownSocket(stream.try_clone().map_err(failed)?);
+    let stream = TcpStream::from_std(stream).map_err(failed)?;
+    let state = Arc::new(Mutex::new(VerifyState::default()));
+    let handler = SshClientHandler {
+        expected_fp: Some(host_key.fingerprint.clone()),
+        state: Arc::clone(&state),
+    };
+    let result = russh::client::connect_stream(Arc::new(config), stream, handler).await;
+    let observed = state.lock().expect("verify state");
+    if result.is_ok() && observed.observed.is_some() {
+        Ok(())
+    } else if observed.rejected_mismatch {
+        Err(HostKeyCheckError::Mismatch)
+    } else {
+        Err(HostKeyCheckError::HandshakeFailed)
     }
 }
 

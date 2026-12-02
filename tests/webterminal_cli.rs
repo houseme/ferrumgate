@@ -22,6 +22,7 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const CONNECTIONS: &str = "/api/webterminal/connections";
+const HOST_KEY_CHECK: &str = "/api/webterminal/security/host-key-check/012345abcdef";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -61,6 +62,21 @@ async fn request(
     path: &str,
     token: Option<&str>,
 ) -> Result<(StatusCode, Value)> {
+    request_with_auth(
+        admin,
+        method,
+        path,
+        token.map(|token| (header::AUTHORIZATION, format!("Bearer {token}"))),
+    )
+    .await
+}
+
+async fn request_with_auth(
+    admin: SocketAddr,
+    method: Method,
+    path: &str,
+    auth: Option<(header::HeaderName, String)>,
+) -> Result<(StatusCode, Value)> {
     timeout(DEADLINE, async move {
         let stream = TcpStream::connect(admin).await?;
         let (mut sender, connection) =
@@ -71,8 +87,8 @@ async fn request(
             .uri(path)
             .header(header::HOST, admin.to_string())
             .header(header::CONNECTION, "close");
-        if let Some(token) = token {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some((name, value)) = auth {
+            builder = builder.header(name, value);
         }
         let response = sender
             .send_request(builder.body(Empty::<Bytes>::new())?)
@@ -87,6 +103,138 @@ async fn request(
         Ok((status, json))
     })
     .await?
+}
+
+#[tokio::test]
+async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-probe$321"))?;
+    accounts.change_credentials("Fixture-probe$321", "operator", "Local-probe$321")?;
+    let administrator = accounts
+        .login("operator", "Local-probe$321")?
+        .context("administrator session")?;
+    accounts.add_readonly_user(&administrator.token, "viewer", "Local-observe$321")?;
+    let viewer = accounts
+        .login("viewer", "Local-observe$321")?
+        .context("read-only session")?;
+    let admin_cookie = format!("gately_token={}", administrator.token);
+    let viewer_cookie = format!("gately_token={}", viewer.token);
+    drop(accounts);
+    let tokens = TokenManager::open(
+        store.clone(),
+        ["webterminal".into()],
+        std::time::Instant::now(),
+    )?;
+    let scoped_writer = token(&tokens, "terminal-writer", "webterminal:write")?;
+    drop(tokens);
+    let target = TcpListener::bind("127.0.0.1:0").await?;
+    let fingerprint = format!("SHA256:{}", "A".repeat(43));
+    store.save(
+        "webterminal",
+        &json!({
+            "connections": [{
+                "key": "012345abcdef",
+                "kind": "ssh",
+                "host": "127.0.0.1",
+                "port": target.local_addr()?.port(),
+                "hostKey": {"keyType":"ed25519", "fingerprint": fingerprint}
+            }, {
+                "key": "012345abcde0",
+                "kind": "ssh",
+                "host": "127.0.0.1",
+                "port": target.local_addr()?.port()
+            }, {
+                "key": "012345abcde1",
+                "kind": "ssh",
+                "host": "127.0.0.1",
+                "port": target.local_addr()?.port(),
+                "hostKey": {"keyType":"ed25519", "fingerprint": fingerprint},
+                "proxy": {"kind":"socks5", "host":"127.0.0.1"}
+            }]
+        }),
+    )?;
+    let original = store.load_raw("webterminal")?;
+    let (mut child, addr) = start(&store).await?;
+    assert_eq!(
+        request(addr, Method::POST, HOST_KEY_CHECK, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(addr, Method::POST, HOST_KEY_CHECK, Some(&scoped_writer))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request_with_auth(
+            addr,
+            Method::POST,
+            HOST_KEY_CHECK,
+            Some((header::COOKIE, viewer_cookie)),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for key in ["012345abcde0", "012345abcde1", "012345abcde2"] {
+        let path = format!("/api/webterminal/security/host-key-check/{key}");
+        assert_eq!(
+            request_with_auth(
+                addr,
+                Method::POST,
+                &path,
+                Some((header::COOKIE, admin_cookie.clone())),
+            )
+            .await?
+            .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert!(
+        timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err()
+    );
+    let incoming = async {
+        let (connection, _) = timeout(DEADLINE, target.accept()).await??;
+        drop(connection);
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((), (status, error)) = tokio::try_join!(
+        incoming,
+        request_with_auth(
+            addr,
+            Method::POST,
+            HOST_KEY_CHECK,
+            Some((header::COOKIE, admin_cookie.clone()))
+        )
+    )?;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert!(!error.to_string().contains(&fingerprint));
+    assert_eq!(store.load_raw("webterminal")?, original);
+    child.kill().await?;
+
+    store.save("ferrumgate", &json!({ "restrictOutbound": true }))?;
+    let (mut child, addr) = start(&store).await?;
+    assert_eq!(
+        request_with_auth(
+            addr,
+            Method::POST,
+            HOST_KEY_CHECK,
+            Some((header::COOKIE, admin_cookie)),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err()
+    );
+    child.kill().await?;
+    Ok(())
 }
 
 fn token(manager: &TokenManager, name: &str, scope: &str) -> Result<String> {

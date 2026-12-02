@@ -17,7 +17,7 @@ use fg_webterminal::model::{
 };
 use fg_webterminal::ssh::hostkey::HostKeyObservation;
 use fg_webterminal::ssh::{self, HostKeyOutcome, PushFile, SshConnectError, SshTarget};
-use fg_webterminal::{SshPushRequest, WebTerminalHandle};
+use fg_webterminal::{HostKeyCheckError, SshPushRequest, WebTerminalHandle, WebTerminalInventory};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
@@ -542,6 +542,94 @@ fn make_ssh_conn(port: u16, password: &str) -> Connection {
         connect_timeout: 5,
         ..Connection::default()
     }
+}
+
+fn host_key_probe_inventory(
+    connections: Vec<Connection>,
+) -> (
+    WebTerminalInventory,
+    tokio::sync::watch::Sender<Arc<fg_core::settings::Settings>>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(dir.path()).unwrap();
+    store
+        .save(
+            "webterminal",
+            &fg_webterminal::model::FileConfig {
+                connections,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (settings, policy) = tokio::sync::watch::channel(Arc::default());
+    let inventory = WebTerminalInventory::configured(&store)
+        .unwrap()
+        .unwrap()
+        .with_outbound_policy(policy);
+    (inventory, settings)
+}
+
+#[tokio::test]
+async fn host_key_probe_verifies_pinned_identity_without_authentication() {
+    let server = start_ssh_server(vec![ed25519_key_from_seed(2)], "alice", "secret", None).await;
+    let mut pinned = make_ssh_conn(server.port, "secret");
+    pinned.host_key = Some(HostKey {
+        key_type: Some(HostKeyType::Ed25519),
+        fingerprint: server.host_key_fp.clone(),
+    });
+    let mut mismatched = pinned.clone();
+    mismatched.key = "aabbccddeefe".into();
+    mismatched.host_key.as_mut().unwrap().fingerprint = format!("SHA256:{}", "A".repeat(43));
+    let (inventory, _policy) = host_key_probe_inventory(vec![pinned, mismatched]);
+    assert_eq!(inventory.check_host_key("aabbccddeeff").await, Ok(()));
+    assert_eq!(
+        inventory.check_host_key("aabbccddeefe").await,
+        Err(HostKeyCheckError::Mismatch)
+    );
+    assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
+    assert!(server.exec_log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_key_probe_closes_pending_kex_when_outbound_policy_changes() {
+    use tokio::io::AsyncBufReadExt;
+    use tokio::time::timeout;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut pinned = make_ssh_conn(listener.local_addr().unwrap().port(), "secret");
+    pinned.host_key = Some(HostKey {
+        key_type: Some(HostKeyType::Ed25519),
+        fingerprint: format!("SHA256:{}", "A".repeat(43)),
+    });
+    let (inventory, policy) = host_key_probe_inventory(vec![pinned]);
+    let in_flight = tokio::spawn(async move { inventory.check_host_key("aabbccddeeff").await });
+    let wait = Duration::from_secs(2);
+    let (mut peer, _) = timeout(wait, listener.accept()).await.unwrap().unwrap();
+    peer.write_all(b"SSH-2.0-fixture\r\n").await.unwrap();
+    let mut peer = tokio::io::BufReader::new(peer);
+    let mut banner = Vec::new();
+    timeout(wait, peer.read_until(b'\n', &mut banner))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(banner.starts_with(b"SSH-2.0-"));
+    let first_kex_byte = timeout(wait, peer.read_u8()).await;
+    assert!(first_kex_byte.unwrap().is_ok());
+
+    let mut locked_down = fg_core::settings::Settings::default();
+    locked_down.restrict_outbound = true;
+    policy.send_replace(Arc::new(locked_down));
+    assert_eq!(
+        timeout(wait, in_flight).await.unwrap().unwrap(),
+        Err(HostKeyCheckError::Restricted)
+    );
+    let closed = timeout(wait, peer.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap();
+    assert!(
+        closed.is_ok()
+            || closed.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
+    );
 }
 
 // =========================================================================
