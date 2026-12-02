@@ -2373,12 +2373,18 @@ async fn check_managed_uploads(
     let path = format!("{UPLOAD}?path=oversized.bin");
     let mut oversized = start_chunked_upload(admin, &path, writer).await?;
     wait_for_upload_staging(config, 1).await?;
-    oversized.write_all(b"10000\r\n").await?;
-    oversized.write_all(&vec![b'x'; 65536]).await?;
-    let _ = oversized.write_all(b"\r\n0\r\n\r\n").await;
-    let mut response = Vec::new();
-    timeout(DEADLINE, oversized.read_to_end(&mut response)).await??;
-    assert!(response.starts_with(b"HTTP/1.1 413 "), "{response:?}");
+    // The first chunk contains five bytes. Send exactly one byte over the limit
+    // and leave the stream open so that a 413 must precede the chunk terminator.
+    oversized.write_all(b"fffc\r\n").await?;
+    oversized.write_all(&vec![b'x'; 65_532]).await?;
+    let expected = b"HTTP/1.1 413 ";
+    let mut status_prefix = [0; b"HTTP/1.1 413 ".len()];
+    timeout(DEADLINE, oversized.read_exact(&mut status_prefix))
+        .await
+        .context("chunked upload rejection timed out")?
+        .context("read chunked upload rejection status")?;
+    assert_eq!(&status_prefix, expected);
+    drop(oversized);
     wait_for_upload_staging(config, 0).await?;
     assert!(!root.join("oversized.bin").exists());
 
