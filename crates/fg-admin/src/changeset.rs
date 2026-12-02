@@ -36,6 +36,8 @@ const CHECK_UNAVAILABLE: ApiError = ApiError::new(
 );
 const PATH_CHECK_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
+const LISTENER_PREFLIGHT_BODY_LIMIT: u64 = 32 * 1024;
+const LISTENER_PREFLIGHT_CANDIDATES: usize = 2;
 
 pub const WEB_LISTENER_PREVIEW: &str = "x-ferrumgate-web-listener-preview";
 pub const PORTFORWARD_LISTENER_PREVIEW: &str = "x-ferrumgate-portforward-preview";
@@ -124,6 +126,88 @@ pub struct ApplyView {
     pub timeout_seconds: u64,
 }
 
+#[derive(serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListenerPreflightRequest {
+    #[schemars(length(min = 1, max = "LISTENER_PREFLIGHT_CANDIDATES"))]
+    candidates: Vec<ListenerPreflightCandidate>,
+}
+
+#[derive(serde::Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListenerPreflightCandidate {
+    module: ListenerPreflightModule,
+    keys: Vec<String>,
+    enable: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum ListenerPreflightModule {
+    Webservice,
+    Portforward,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+enum ListenerPreflightScope {
+    IndividualCandidates,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ListenerPreflightView {
+    scope: ListenerPreflightScope,
+    results: Vec<ListenerPreflightResult>,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ListenerPreflightResult {
+    module: ListenerPreflightModule,
+    #[serde(flatten)]
+    outcome: ListenerPreflightOutcome,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum ListenerPreflightOutcome {
+    Ready {
+        receipt_header: &'static str,
+        receipt: String,
+    },
+    Findings {
+        risks: Vec<RiskView>,
+    },
+    Missing,
+    ConfigurationChanged,
+    Invalid,
+    Unavailable,
+}
+
+impl ListenerPreflightOutcome {
+    fn from_check(check: Result<PathCheck, ApiError>, receipt_header: &'static str) -> Self {
+        match check {
+            Ok((findings, _)) if !findings.is_empty() => Self::Findings {
+                risks: findings.iter().map(RiskView::from).collect(),
+            },
+            Ok((_, Some(receipt))) => match receipt.to_str() {
+                Ok(value) => Self::Ready {
+                    receipt_header,
+                    receipt: value.to_owned(),
+                },
+                Err(_) => Self::Unavailable,
+            },
+            Err(error) if error.status == StatusCode::NOT_FOUND => Self::Missing,
+            Err(error) if error.status == StatusCode::CONFLICT => Self::ConfigurationChanged,
+            Err(error) if error.status == StatusCode::BAD_REQUEST => Self::Invalid,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
 /// The response view for one access-path finding; mirrors
 /// `fg_core::access_path::PathRisk`, which does not implement
 /// `JsonSchema` itself. `RiskKind::as_str` matches serde's camelCase
@@ -158,8 +242,10 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
     let apply = state.clone();
     let discard = state.clone();
     let path_view = state.clone();
+    let grouped_preflight = state.clone();
     let path_check = state;
     let path_checks = Arc::new(Semaphore::new(1));
+    let grouped_checks = path_checks.clone();
     let operations = Arc::new(Semaphore::new(1));
     let begin_gate = operations.clone();
     let check_gate = operations.clone();
@@ -224,6 +310,39 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                         timeout_seconds: timeout.as_secs(),
                     }))
                 }
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            "/api/system/changeset/listeners/preflight",
+            "Preflight Web and port forwarding listener candidates independently",
+            LISTENER_PREFLIGHT_BODY_LIMIT,
+            RouteModels::default()
+                .request::<ListenerPreflightRequest>()
+                .response::<ListenerPreflightView>()
+                .error_response(StatusCode::BAD_REQUEST, "Provide one or two distinct module candidates")
+                .error_response(StatusCode::PAYLOAD_TOO_LARGE, "Listener preflight request exceeds 32 KiB")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "The listener probe slot is busy"),
+            move |ApiJson(request): ApiJson<ListenerPreflightRequest>| async move {
+                let candidates = request.candidates;
+                if !(1..=LISTENER_PREFLIGHT_CANDIDATES).contains(&candidates.len())
+                    || (candidates.len() == 2 && candidates[0].module == candidates[1].module)
+                {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "listener preflight requires one or two distinct module candidates",
+                    ));
+                }
+                run_blocking(&grouped_checks, PATH_CHECK_BUSY, move || {
+                    Json(ListenerPreflightView {
+                        scope: ListenerPreflightScope::IndividualCandidates,
+                        results: candidates
+                            .into_iter()
+                            .map(|candidate| check_listener_candidate(&grouped_preflight, candidate))
+                            .collect(),
+                    })
+                })
+                .await
             },
         )
         .modeled_route(
@@ -330,6 +449,42 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                 Ok::<_, ApiError>(response)
             },
         )
+}
+
+fn check_listener_candidate(
+    state: &ChangesetState,
+    candidate: ListenerPreflightCandidate,
+) -> ListenerPreflightResult {
+    let body = serde_json::json!({"keys": candidate.keys, "enable": candidate.enable});
+    let store = &state.confirm.store;
+    let signing_key = &state.signing_key;
+    let (result, header) = match candidate.module {
+        ListenerPreflightModule::Webservice => (
+            state
+                .listener_batch_checks
+                .webservice
+                .map(|check| check(store, &body, signing_key)),
+            WEB_LISTENER_PREVIEW,
+        ),
+        ListenerPreflightModule::Portforward => (
+            state.listener_batch_checks.portforward.map(|check| {
+                check(
+                    store,
+                    PortforwardListenerCandidate::BatchEnable,
+                    &body,
+                    signing_key,
+                )
+            }),
+            PORTFORWARD_LISTENER_PREVIEW,
+        ),
+    };
+    ListenerPreflightResult {
+        module: candidate.module,
+        outcome: ListenerPreflightOutcome::from_check(
+            result.unwrap_or(Err(CHECK_UNAVAILABLE)),
+            header,
+        ),
+    }
 }
 
 fn confirm_timeout(settings: &fg_core::settings::Settings) -> Duration {
@@ -547,6 +702,22 @@ fn saved_config(settings: &fg_core::settings::Settings, admin: &SocketAddr) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_listener_preflight_reports_configuration_drift_without_a_receipt() {
+        let check = Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "Web configuration changed during preflight",
+        ));
+        assert_eq!(
+            serde_json::to_value(ListenerPreflightOutcome::from_check(
+                check,
+                WEB_LISTENER_PREVIEW
+            ))
+            .unwrap(),
+            serde_json::json!({"status":"configurationChanged"})
+        );
+    }
 
     #[tokio::test]
     async fn policy_preview_does_not_spend_the_listener_probe_budget() -> anyhow::Result<()> {

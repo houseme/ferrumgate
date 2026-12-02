@@ -1,0 +1,171 @@
+use super::*;
+
+const PREFLIGHT: &str = "/api/system/changeset/listeners/preflight";
+
+async fn preflight(
+    address: SocketAddr,
+    credential: Option<&str>,
+    body: Value,
+) -> Result<(StatusCode, Value)> {
+    // An early upload rejection may close the connection without consuming
+    // the request. Use a new connection for each preflight.
+    let mut client = http_client(connect(address).await?).await?;
+    let (status, _, body) = api(&mut client, Method::POST, PREFLIGHT, credential, body).await?;
+    Ok((status, body))
+}
+
+#[tokio::test]
+async fn grouped_listener_preflight_checks_each_candidate_without_writing() -> Result<()> {
+    const PASSWORD: &str = "Fixture-grouped-preview$321";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash(PASSWORD, 4)?,
+            "sessionSecret": "fixture-session-secret-for-grouped-preflight"
+        }),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let write = token(&tokens, "write")?;
+    drop(tokens);
+
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let busy_port = occupied.local_addr()?.port();
+    let ports = free_tcp_ports(2)?;
+    let port = ports[0];
+    store.save(
+        "webservice",
+        &json!({
+            "settings": {"enable":true},
+            "listeners": [
+                {"key":"edge","enable":true,"listenIp":"127.0.0.1","port":ports[1],
+                 "sites":[{"key":"keep","enable":true,"domains":["keep.test"],
+                           "siteType":"text","textBody":"still serving"}]},
+                {"key":"busy","enable":false,"listenIp":"127.0.0.1","port":busy_port},
+                {"key":"shared","enable":false,"listenIp":"127.0.0.1","port":port}
+            ]
+        }),
+    )?;
+    store.save(
+        "portforward",
+        &json!({"rules":[{
+            "key":"shared","enable":false,"protocols":["tcp"],
+            "listen_address":"127.0.0.1","listen_ports":port.to_string(),
+            "target_addresses":[occupied.local_addr()?.to_string()]
+        }]}),
+    )?;
+    let original_web = store.load_raw("webservice")?.context("Web configuration")?;
+    let original_forward = store.load_raw("portforward")?;
+
+    let (mut child, _logs, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let login = api_response(
+        &mut admin,
+        Method::POST,
+        "/api/login",
+        None,
+        json!({"username":"operator","password":PASSWORD}),
+        None,
+    )
+    .await?;
+    assert_eq!(login.status(), StatusCode::OK);
+    let session = login.headers()[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .and_then(|value| value.strip_prefix("gately_token="))
+        .context("administrator session")?
+        .to_owned();
+    login.into_body().collect().await?;
+
+    let forward = json!({"module":"portforward","keys":["shared"],"enable":true});
+    let web = |key: &str| json!({"module":"webservice","keys":[key],"enable":true});
+    let batch = |key| json!({"candidates":[forward,web(key)]});
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(write.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        let (status, _) = preflight(address, credential, batch("busy")).await?;
+        assert_eq!(status, expected);
+    }
+    for rejected in [
+        json!({"candidates":[]}),
+        json!({"candidates":[web("busy"),web("shared")]}),
+        json!({"candidates":[{"module":"settings","keys":["shared"],"enable":true}]}),
+    ] {
+        let (status, _) = preflight(address, Some(&session), rejected).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let (status, _) = preflight(
+        address,
+        Some(&session),
+        json!({"candidates":[web(&"x".repeat(33 * 1024))]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let (status, view) = preflight(address, Some(&session), batch("busy")).await?;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    assert_eq!(view["scope"], "individualCandidates");
+    let results = &view["results"];
+    assert_eq!(results[0]["module"], "portforward");
+    assert_eq!(results[0]["status"], "ready");
+    assert_eq!(
+        results[0]["receiptHeader"],
+        "x-ferrumgate-portforward-preview"
+    );
+    assert_eq!(results[1]["module"], "webservice");
+    assert_eq!(results[1]["status"], "findings");
+    assert_eq!(
+        results[1]["risks"][0]["addr"],
+        occupied.local_addr()?.to_string()
+    );
+    assert!(results[1].get("receipt").is_none());
+
+    let (status, missing) = preflight(address, Some(&session), batch("absent")).await?;
+    assert_eq!(status, StatusCode::OK, "{missing}");
+    assert_eq!(missing["results"][0]["status"], "ready");
+    assert_eq!(missing["results"][1]["status"], "missing");
+
+    // Both candidates use the same port. The response explicitly reports
+    // independent checks, and carries the regular Web save receipt.
+    let (status, ready) = preflight(address, Some(&session), batch("shared")).await?;
+    assert_eq!(status, StatusCode::OK, "{ready}");
+    assert_eq!(ready["scope"], "individualCandidates");
+    assert_eq!(ready["results"][0]["status"], "ready");
+    assert_eq!(ready["results"][1]["status"], "ready");
+    assert_eq!(ready["results"][1]["receiptHeader"], WEB_PREVIEW);
+    let receipt = ready["results"][1]["receipt"]
+        .as_str()
+        .context("Web receipt")?;
+
+    assert_eq!(
+        store.load_raw("webservice")?.as_deref(),
+        Some(original_web.as_slice())
+    );
+    assert_eq!(store.load_raw("portforward")?, original_forward);
+    assert!(store.versions("webservice")?.is_empty());
+    assert!(store.versions("portforward")?.is_empty());
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+
+    let mut drifted = original_web;
+    drifted.push(b'\n');
+    store.write_raw("webservice", &drifted)?;
+    let rejected = api_response(
+        &mut admin,
+        Method::PUT,
+        "/api/webservice/listeners-enable",
+        Some(&session),
+        json!({"keys":["shared"],"enable":true}),
+        Some(receipt),
+    )
+    .await?;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(store.load_raw("webservice")?, Some(drifted));
+    child.kill().await?;
+    child.wait().await?;
+    Ok(())
+}

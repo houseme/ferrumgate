@@ -61,6 +61,7 @@ fn skipped_write(method: &Method, path: &str) -> bool {
                 | "/api/webservice/panels/sunpanel"
                 | "/api/system/access-path/check"
                 | "/api/system/changeset/check"
+                | "/api/system/changeset/listeners/preflight"
         )
     )
 }
@@ -91,6 +92,7 @@ mod tests {
             "/api/webservice/panels/sunpanel",
             "/api/system/access-path/check",
             "/api/system/changeset/check",
+            "/api/system/changeset/listeners/preflight",
         ] {
             assert_eq!(classify("POST", path), None, "{path}");
         }
