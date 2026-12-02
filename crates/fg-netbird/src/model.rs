@@ -66,6 +66,9 @@ pub struct FileConfig {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct ProgramSettings {
     pub program_path: String,
+    /// The supervised startup peer's program digest, as 64 hexadecimal characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
     pub download_proxy: String,
 }
 

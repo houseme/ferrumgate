@@ -106,7 +106,8 @@ async fn netbird_inventory_is_opt_in_scoped_and_excludes_runtime_configuration()
 async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     use anyhow::Context as _;
     use hyper::header;
-    use std::{process::Stdio, time::Duration};
+    use sha2::{Digest, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt as _, process::Stdio, time::Duration};
     use tokio::{process::Command, time::timeout};
     const DEADLINE: Duration = Duration::from_secs(10);
     let directory = tempfile::tempdir()?;
@@ -123,6 +124,7 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
             .await?
             .success()
     );
+    let digest = hex::encode(Sha256::digest(fs::read(&binary)?));
 
     let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-netbird$123"))?;
     accounts.change_credentials("Fixture-netbird$123", "operator", "Managed-NetBird$321")?;
@@ -138,12 +140,28 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     store.save("ferrumgate", &json!({"restrictOutbound":true}))?;
     store.save("netbird", &json!({
         "manageInstance":true,
-        "settings":{"programPath":binary},
+        "settings":{"programPath":binary,"programSha256":digest},
         "instances":[{"key":"012345abcdef","enable":true,"setupKey":"fixture-netbird-setup-key"}],
     }))?;
     let original = store.load_raw("netbird")?;
     let ready = store.dir().join("netbird/012345abcdef/fixture-ready");
     let (mut child, admin) = start(&store).await?;
+    let snapshot = fs::read_dir(store.dir())?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".netbird-program-")
+        })
+        .context("verified NetBird executable snapshot")?
+        .path();
+    assert_eq!(fs::metadata(&snapshot)?.permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(snapshot.join("netbird"))?.permissions().mode() & 0o777,
+        0o500
+    );
     let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(status["runtimeAvailable"], true);
@@ -196,6 +214,7 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
             let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
             assert_eq!(code, StatusCode::OK);
             assert!(!status.to_string().contains("fixture-netbird-setup-key"));
+            assert!(!status.to_string().contains(&digest));
             if let Some(pid) = status["instance"]["pid"].as_u64()
                 && ready.exists()
             {
@@ -221,6 +240,21 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
 
     policy(false).await?;
     let pid = timeout(DEADLINE, running_pid()).await??;
+    fs::rename(&binary, store.dir().join("previous-trusted-netbird"))?;
+    fs::write(&binary, b"replacement fixture without configured digest")?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+    fs::remove_file(&ready)?;
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid])
+            .status()
+            .await?
+            .success()
+    );
+    timeout(DEADLINE, wait_stopped(pid.clone())).await??;
+    let restarted = timeout(DEADLINE, running_pid()).await??;
+    assert_ne!(pid, restarted);
+    let pid = restarted;
     for _ in 0..2 {
         assert_eq!(
             pause(writer(), json!({"paused": true})).await?,
@@ -269,5 +303,15 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
             .success()
     );
     assert!(timeout(DEADLINE, child.wait()).await??.success());
+    assert!(!snapshot.exists());
+    assert!(start(&store).await.is_err());
+    for entry in fs::read_dir(store.dir())? {
+        assert!(
+            !entry?
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".netbird-program-")
+        );
+    }
     Ok(())
 }

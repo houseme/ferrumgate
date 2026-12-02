@@ -184,9 +184,17 @@ impl Runtime {
 
     async fn resolve_cli(&self) -> Option<PathBuf> {
         let config = self.config.read().await;
+        self.resolve_program(&config.settings)
+    }
+
+    fn resolve_program(&self, settings: &ProgramSettings) -> Option<PathBuf> {
+        if settings.program_sha256.is_some() {
+            return None;
+        }
+        let path = settings.program_path.trim();
         self.proc
-            .resolve(configured_path(&config.settings), PROGRAM)
-            .map(|(_, exe)| exe)
+            .resolve((!path.is_empty()).then(|| Path::new(path)), PROGRAM)
+            .map(|(_, executable)| executable)
     }
 
     async fn start_instance(
@@ -363,9 +371,7 @@ impl Runtime {
     pub async fn apply(&self) {
         let config = self.config.read().await.clone();
         let blocked = self.blocked_reasons(&config).await;
-        let resolved = self
-            .proc
-            .resolve(configured_path(&config.settings), PROGRAM);
+        let resolved = self.resolve_program(&config.settings);
         let epoch = self.epoch.load(Ordering::SeqCst);
         let mut handles = self.handles.lock().await;
         let mut live: HashSet<&str> = HashSet::new();
@@ -383,7 +389,7 @@ impl Runtime {
                 instance.fingerprint(),
                 resolved
                     .as_ref()
-                    .map(|(_, exe)| exe.display().to_string())
+                    .map(|exe| exe.display().to_string())
                     .unwrap_or_default(),
             );
             let keep = matches!(handles.get(instance.key.as_str()), Some(handle)
@@ -410,7 +416,7 @@ impl Runtime {
                 }
             } else if instance.managed {
                 match &resolved {
-                    Some((_, daemon_exe)) => {
+                    Some(daemon_exe) => {
                         let (supervisor, extras) = self.start_instance(instance, daemon_exe).await;
                         Handle {
                             name: instance.name.clone(),
@@ -777,15 +783,6 @@ fn snapshot_of(config: &FileConfig, handles: &BTreeMap<String, Handle>) -> Vec<I
 async fn futures_all(tasks: Vec<tokio::task::JoinHandle<()>>) {
     for task in tasks {
         let _ = task.await;
-    }
-}
-
-fn configured_path(settings: &ProgramSettings) -> Option<&Path> {
-    let path = settings.program_path.trim();
-    if path.is_empty() {
-        None
-    } else {
-        Some(Path::new(path))
     }
 }
 
