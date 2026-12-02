@@ -530,23 +530,18 @@ impl Dispatcher {
                 let Ok(_permit) = self.sends.try_acquire() else {
                     break;
                 };
-                let work = {
-                    let mut state = self.lock();
-                    state.pending.take_due(&key, now)
-                };
-                let Some(message) = work else {
-                    break;
-                };
-                let Some((channel, effective)) = ({
+                let Some((channel, effective, message)) = ({
+                    // Select the endpoint and its pending item from the same
+                    // enabled generation before releasing the config guard.
                     let live = self.config.read().await;
                     let found = live
                         .channels
                         .iter()
-                        .find(|channel| channel.key == key && channel.enable)
-                        .cloned();
-                    found.map(|channel| {
-                        let effective = self.effective_proxy(&live.settings, &channel);
-                        (channel, effective)
+                        .find(|channel| channel.key == key && channel.enable);
+                    found.and_then(|channel| {
+                        let message = self.lock().pending.take_due(&key, now)?;
+                        let effective = self.effective_proxy(&live.settings, channel);
+                        Some((channel.clone(), effective, message))
                     })
                 }) else {
                     break;
@@ -651,6 +646,10 @@ impl Dispatcher {
     /// The number of queued messages.
     pub fn pending_total(&self) -> usize {
         self.lock().pending.total()
+    }
+
+    pub(crate) fn has_channel_backlog(&self, key: &str) -> bool {
+        self.lock().pending.has_backlog(key)
     }
 
     /// Drops every backlog entry ("放弃全部"), with failure records.
@@ -1070,6 +1069,7 @@ pub struct Module {
     events: EventBus,
     dispatcher: Arc<Dispatcher>,
     state: Arc<RoutesState>,
+    endpoint_revision_key: [u8; 32],
 }
 
 impl Module {
@@ -1118,6 +1118,9 @@ impl Module {
         deps: Deps,
         config: FileConfig,
     ) -> Result<Self> {
+        let mut endpoint_revision_key = [0; 32];
+        getrandom::fill(&mut endpoint_revision_key)
+            .map_err(|_| anyhow::anyhow!("generate notification endpoint revision key"))?;
         let config = Arc::new(RwLock::new(config));
         let notify_dir = store.data_dir(model::FILE_NAME)?;
         let pending_path = notify_dir.join(model::limits::PENDING_FILE_NAME);
@@ -1137,7 +1140,7 @@ impl Module {
             }
             let mut disk = disk;
             if candidate.channels != current.channels {
-                // Activation and display edits leave other stored fields untouched,
+                // Narrow edits leave unrelated stored fields untouched,
                 // including their original spelling and defaults.
                 let limited_edit =
                     current.channels.len() == candidate.channels.len()
@@ -1151,6 +1154,7 @@ impl Module {
                                 updated.name.clone_from(&after.name);
                                 updated.remark.clone_from(&after.remark);
                                 updated.group.clone_from(&after.group);
+                                updated.config.url.clone_from(&after.config.url);
                                 &updated == after
                             },
                         );
@@ -1171,6 +1175,9 @@ impl Module {
                         }
                         if before.group != after.group {
                             saved.group.clone_from(&after.group);
+                        }
+                        if before.config.url != after.config.url {
+                            saved.config.url.clone_from(&after.config.url);
                         }
                     }
                 } else if let Some(appended) =
@@ -1256,6 +1263,7 @@ impl Module {
             events,
             dispatcher,
             state,
+            endpoint_revision_key,
         })
     }
 
@@ -1268,7 +1276,7 @@ impl Module {
 
     /// Registers protected notification operations on the management API.
     pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
-        routes::mount_admin(router, Arc::clone(&self.state))
+        routes::mount_admin(router, Arc::clone(&self.state), self.endpoint_revision_key)
     }
 
     /// The live desired config snapshot (already normalized once loaded).
