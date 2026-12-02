@@ -14,16 +14,17 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, BufReader, Lines},
     net::TcpStream,
-    process::{Child, Command},
+    process::{Child, ChildStderr, Command},
     time::timeout,
 };
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/knock/rules";
+const STATUS: &str = "/api/knock/status";
 
-async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
+async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr, Lines<BufReader<ChildStderr>>)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["run", "-c"])
         .arg(store.dir())
@@ -52,7 +53,7 @@ async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
         anyhow::bail!("management listener did not start")
     })
     .await??;
-    Ok((child, address))
+    Ok((child, address, lines))
 }
 
 async fn request(
@@ -119,7 +120,7 @@ async fn knock_inventory_is_opt_in_scoped_and_read_only() -> Result<()> {
     let other = token(&tokens, "system-reader", "status:read")?;
     drop(tokens);
 
-    let (mut child, admin) = start(&store).await?;
+    let (mut child, admin, _logs) = start(&store).await?;
     let (status, schema) = request(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert!(schema["paths"][RULES].is_null());
@@ -145,7 +146,7 @@ async fn knock_inventory_is_opt_in_scoped_and_read_only() -> Result<()> {
         }),
     )?;
     let original = store.load_raw("knock")?;
-    let (mut child, admin) = start(&store).await?;
+    let (mut child, admin, _logs) = start(&store).await?;
     assert_eq!(
         request(admin, Method::GET, RULES, None).await?.0,
         StatusCode::UNAUTHORIZED
@@ -169,7 +170,7 @@ async fn knock_inventory_is_opt_in_scoped_and_read_only() -> Result<()> {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(settings["allowListCount"], 1);
     assert!(!settings.to_string().contains("192.0.2.8"));
-    let (status, inventory) = request(admin, Method::GET, "/api/knock/status", Some(&read)).await?;
+    let (status, inventory) = request(admin, Method::GET, STATUS, Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(inventory["runtimeActive"], false);
     assert_eq!(inventory["enabledRules"], 1);
@@ -190,6 +191,44 @@ async fn knock_inventory_is_opt_in_scoped_and_read_only() -> Result<()> {
 }
 
 #[cfg(feature = "mod-protoroute")]
+async fn wait_for_udp_listener(admin: SocketAddr, bearer: &str) -> Result<()> {
+    timeout(DEADLINE, async {
+        loop {
+            let (code, status) = request(admin, Method::GET, STATUS, Some(bearer)).await?;
+            assert_eq!(code, StatusCode::OK);
+            if status["udpListening"] == true {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("knock UDP listener did not become ready")?
+}
+
+#[cfg(feature = "mod-protoroute")]
+async fn wait_for_udp_rejection(
+    logs: &mut Lines<BufReader<ChildStderr>>,
+    reason: &str,
+) -> Result<()> {
+    timeout(DEADLINE, async {
+        while let Some(line) = logs.next_line().await? {
+            if line.contains("fg_knock:")
+                && line
+                    .split_ascii_whitespace()
+                    .filter_map(|field| field.strip_prefix("reason="))
+                    .any(|tag| tag.trim_matches('"') == reason)
+            {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("receiver exited before logging {reason}")
+    })
+    .await
+    .with_context(|| format!("receiver did not log {reason}"))?
+}
+
+#[cfg(feature = "mod-protoroute")]
 #[tokio::test]
 async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Result<()> {
     use fg_knock::{Access, HmacType, Proto, client::generate_key, spa};
@@ -198,7 +237,10 @@ async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Res
         net::{TcpListener, UdpSocket},
     };
 
-    const STATUS: &str = "/api/knock/status";
+    const UDP_LEASE_SECONDS: u32 = 2;
+    // The TCP assertion observes a live grant with a separate HTTP request.
+    // Keep that lease longer than the request deadline.
+    const TCP_LEASE_SECONDS: u32 = 30;
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     AccountManager::open(store.clone(), Some("Fixture-knock$321"))?;
@@ -221,7 +263,8 @@ async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Res
     store.save("knock", &json!({
         "settings":{"runtimeEnable":true,"autoFirewall":false,"port":address.port()},
         "rules":[{"enable":true,"key":"admit","name":"Fixture grants","user":"fixture","requireAddr":true,
-            "timeout":2,"ports":[format!("tcp/{}",a.port()),format!("tcp/{}",b.port())],"encKey":enc,"hmacKey":mac}]
+            "timeout":TCP_LEASE_SECONDS,"maxTimeout":TCP_LEASE_SECONDS,
+            "ports":[format!("tcp/{}",a.port()),format!("tcp/{}",b.port())],"encKey":enc,"hmacKey":mac}]
     }))?;
     store.save("protoroute", &json!({"rules":[{
         "key":"relay","name":"Fixture relay","enable":true,"knock":"admit",
@@ -234,17 +277,8 @@ async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Res
         "routes":[{"name":"fixture SPA","protocol":"spa"}]
     }]}))?;
     drop((first, second, receiver, udp));
-    let (mut child, admin) = start(&store).await?;
-    timeout(DEADLINE, async {
-        loop {
-            let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
-            if status["udpListening"] == true {
-                return Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
+    let (mut child, admin, mut logs) = start(&store).await?;
+    wait_for_udp_listener(admin, &read).await?;
     let closed = |addr| async move {
         let mut stream = TcpStream::connect(addr).await?;
         let read = timeout(DEADLINE, stream.read(&mut [0])).await?;
@@ -256,16 +290,16 @@ async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Res
     tokio::time::sleep(Duration::from_secs(1)).await;
     let sender = UdpSocket::bind("127.0.0.1:0").await?;
     let mut message = spa::Message {
-        rand: "0123456789012345".into(),
+        rand: String::new(),
         user: "unrecognized".into(),
         timestamp: OffsetDateTime::now_utc().unix_timestamp(),
         version: "3.0.0".into(),
-        msg_type: spa::MsgType::Access,
+        msg_type: spa::MsgType::ClientTimeoutAccess,
         addr: Some(a.ip()),
         access: vec![Access::new(Proto::Tcp, a.port())],
         nat: None,
         server_auth: None,
-        client_timeout: None,
+        client_timeout: Some(UDP_LEASE_SECONDS),
         digest: String::new(),
     };
     let encode = |message: &spa::Message| {
@@ -273,12 +307,12 @@ async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Res
             .map_err(|error| anyhow::anyhow!("fixture packet: {error:?}"))
     };
     sender.send_to(&encode(&message)?, address).await?;
+    wait_for_udp_rejection(&mut logs, "user-mismatch").await?;
     assert_eq!(
         request(admin, Method::GET, STATUS, Some(&read)).await?.1["grants"],
         0
     );
     message.user = "fixture".into();
-    message.rand = "0123456789012346".into();
     let packet = encode(&message)?;
     sender.send_to(&packet, address).await?;
     timeout(DEADLINE, async {
@@ -298,12 +332,17 @@ async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Res
     let mut forwarded = vec![0; frame.len()];
     timeout(DEADLINE, backend.read_exact(&mut forwarded)).await??;
     assert_eq!(forwarded, frame);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(UDP_LEASE_SECONDS.into())).await;
     sender.send_to(&packet, address).await?;
+    wait_for_udp_rejection(&mut logs, "replay").await?;
     closed(a).await?;
     message.timestamp = OffsetDateTime::now_utc().unix_timestamp();
-    message.rand = "0123456789012347".into();
-    let mut tcp_packet = encode(&message)?;
+    message.msg_type = spa::MsgType::Access;
+    message.client_timeout = None;
+    // Stable test entropy keeps this fixture's TCP protocol classification
+    // independent of the encrypted packet's randomized wire prefix.
+    let mut tcp_packet = spa::encode(&message, &credential, &[0xa5; 16])
+        .map_err(|error| anyhow::anyhow!("fixture packet: {error:?}"))?;
     let mut spa_client = TcpStream::connect(spa_address).await?;
     tcp_packet.push(b'\n');
     spa_client.write_all(&tcp_packet).await?;
@@ -313,8 +352,10 @@ async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Res
         1
     );
     child.kill().await?;
-    let (mut restarted, admin) = start(&store).await?;
+    let (mut restarted, admin, mut logs) = start(&store).await?;
+    wait_for_udp_listener(admin, &read).await?;
     sender.send_to(&packet, address).await?;
+    wait_for_udp_rejection(&mut logs, "before-start").await?;
     assert_eq!(
         request(admin, Method::GET, STATUS, Some(&read)).await?.1["grants"],
         0
