@@ -128,6 +128,10 @@ impl Writes {
                 StatusCode::PRECONDITION_FAILED,
                 "API token rotation candidate no longer matches",
             ),
+            Some(TokenChangeError::UpdatePrecondition) => ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "API token update candidate no longer matches",
+            ),
             None => ApiError::internal(),
         })
     }
@@ -184,12 +188,26 @@ pub(super) fn mount(
             Method::PUT,
             "/api/tokens/{id}",
             "Update an API token",
-            RouteModels::default()
-                .request::<TokenInput>()
-                .response::<TokenView>(),
-            move |Path(id): Path<String>, ApiJson(input): ApiJson<TokenInput>| async move {
+            RouteModels {
+                parameters: vec![serde_json::json!({
+                    "name":"If-Match", "in":"header", "required":false,
+                    "description":"Strong updateRevision from the management token view. A stale, removed, or unsupported candidate returns 412.",
+                    "schema":{"type":"string", "pattern":"^\"[0-9a-f]{64}\"$"}
+                })],
+                ..RouteModels::default()
+                    .request::<TokenInput>()
+                    .response::<TokenView>()
+            },
+            move |Path(id): Path<String>, headers: HeaderMap, ApiJson(input): ApiJson<TokenInput>| async move {
+                let revision = strong_revision(&headers, "invalid API token update revision")?.map(str::to_owned);
                 update
-                    .run(move |tokens| tokens.update(&id, input, OffsetDateTime::now_utc()))
+                    .run(move |tokens| {
+                        let now = OffsetDateTime::now_utc();
+                        match revision.as_deref() {
+                            Some(revision) => tokens.update_if_revision(&id, input, revision, now),
+                            None => tokens.update(&id, input, now),
+                        }
+                    })
                     .await
             },
         )
@@ -206,7 +224,7 @@ pub(super) fn mount(
                 ..RouteModels::default().response::<Issued>()
             },
             move |Path(id): Path<String>, headers: HeaderMap| async move {
-                let revision = rotation_precondition(&headers)?.map(str::to_owned);
+                let revision = strong_revision(&headers, "invalid API token rotation revision")?.map(str::to_owned);
                 rotate
                     .run(move |tokens| {
                         let (token, secret) = match revision.as_deref() {
@@ -266,7 +284,10 @@ pub(super) fn mount(
         )
 }
 
-fn rotation_precondition(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+fn strong_revision<'a>(
+    headers: &'a HeaderMap,
+    invalid: &'static str,
+) -> Result<Option<&'a str>, ApiError> {
     single_header(headers, header::IF_MATCH)
         .map(|header| {
             header
@@ -278,12 +299,7 @@ fn rotation_precondition(headers: &HeaderMap) -> Result<Option<&str>, ApiError> 
                             .bytes()
                             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
                 })
-                .ok_or_else(|| {
-                    ApiError::new(
-                        StatusCode::BAD_REQUEST,
-                        "invalid API token rotation revision",
-                    )
-                })
+                .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, invalid))
         })
         .transpose()
 }

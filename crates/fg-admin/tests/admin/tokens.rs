@@ -184,8 +184,28 @@ async fn token_management_routes_preserve_scope_and_secret_boundaries() -> Resul
 
     let beta_path = format!("{path}/{beta_id}");
     let update = json!({"name":"Beta paused","scopes":["logs:read"],"disabled":true}).to_string();
-    let (status, _, view) = server.call("PUT", &beta_path, &edit, update).await?;
+    let revision = list[1]["updateRevision"]
+        .as_str()
+        .context("token update revision")?;
+    let quoted = format!("\"{revision}\"");
+    let conditional = [edit[0], edit[1], ("if-match", quoted.as_str())];
+    let (status, _, view) = server
+        .call("PUT", &beta_path, &conditional, update.clone())
+        .await?;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        server
+            .call("PUT", &beta_path, &conditional, update.clone())
+            .await?
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let weak = format!("W/{quoted}");
+    let weak = [edit[0], edit[1], ("if-match", weak.as_str())];
+    assert_eq!(
+        server.call("PUT", &beta_path, &weak, update).await?.0,
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(view["disabled"], true);
     assert_eq!(view["group"], "jobs");
     assert!(matches!(
