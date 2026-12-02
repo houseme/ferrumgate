@@ -409,7 +409,33 @@ async fn web_listener_batch_preflight_checks_only_new_bindings_and_leaves_files_
     })
     .await
     .context("wait for conditional Web save audit entries")??;
+
+    let old_process_tag = receipt(&mut admin, &session, preview(&["free"], true)).await?;
     child.kill().await?;
+    let (mut restarted, _logs, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let mut client = http_client(connect(service).await?).await?;
+    assert_eq!(
+        get(&mut client, "keep.test", "/").await?,
+        (200, Bytes::from_static(b"live snapshot"))
+    );
+    let new_listener = SocketAddr::from(([127, 0, 0, 1], ports[1]));
+    drop(connect(new_listener).await?);
+
+    // The saved bytes and the requested no-op did not change between
+    // preview and save. The restarted process must still reject the tag.
+    let response = api_response(
+        &mut admin,
+        Method::PUT,
+        ENABLE,
+        Some(&write),
+        json!({"keys":["free"],"enable":true}),
+        Some(&old_process_tag),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    response.into_body().collect().await?;
+    restarted.kill().await?;
     Ok(())
 }
 
