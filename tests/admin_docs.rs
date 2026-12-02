@@ -283,6 +283,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         ),
         ("/api/storage/mounts", "get", "storage:read"),
         ("/api/storage/mounts/{key}/remark", "put", "storage:write"),
+        (
+            "/api/storage/mounts/{key}/webdav-check",
+            "post",
+            "storage:write",
+        ),
     ] {
         assert_eq!(spec["paths"][path][method]["x-required-scope"], scope);
         assert_eq!(spec["paths"][path][method]["x-token-allowed"], true);
@@ -291,6 +296,10 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     assert_eq!(
         spec["paths"]["/api/status"]["get"]["x-required-scope"],
         "status:read"
+    );
+    assert_eq!(
+        spec["paths"]["/api/storage/mounts/{key}/webdav-check"]["post"]["x-upload-max-bytes"],
+        1
     );
     for path in [
         "/api/docker/security/container-start/{id}",
@@ -541,6 +550,18 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
                 "cron",
                 "/api/cron/tasks/{key}/http-timeout",
                 "put",
+                "cron:write",
+            ),
+            (
+                "cron",
+                "/api/cron/tasks/{key}/cleanup/preview",
+                "post",
+                "cron:write",
+            ),
+            (
+                "cron",
+                "/api/cron/tasks/{key}/cleanup",
+                "post",
                 "cron:write",
             ),
             ("perf", "/api/perf/overview", "get", "perf:read"),
@@ -1054,7 +1075,7 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                 .count();
             let extra_routes = match module {
                 "webterminal" => terminal_checks.len(),
-                "waf" => 1,
+                "waf" => 2,
                 _ => unreachable!("known optional catalog module"),
             };
             assert_eq!(
@@ -1082,7 +1103,12 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
             }
         }
         let enforcement = "/api/waf/instances/{key}/enforcement";
+        let apply_enforcement = "/api/waf/instances/{key}/enforcement/apply";
         assert_eq!(markdown.contains(enforcement), modules.contains(&"waf"));
+        assert_eq!(
+            markdown.contains(apply_enforcement),
+            modules.contains(&"waf")
+        );
         if modules.contains(&"waf") {
             let operations = &paths[enforcement];
             assert_eq!(operations["get"]["x-required-scope"], "waf:read");
@@ -1090,8 +1116,13 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
             assert_eq!(operations["put"]["x-required-scope"], "!denied");
             assert_eq!(operations["put"]["x-token-allowed"], false);
             assert_eq!(operations["put"]["x-upload-max-bytes"], 1024);
+            let apply = &paths[apply_enforcement]["post"];
+            assert_eq!(apply["x-required-scope"], "!denied");
+            assert_eq!(apply["x-token-allowed"], false);
+            assert_eq!(apply["x-upload-max-bytes"], 1024);
         } else {
             assert!(!paths.contains_key(enforcement));
+            assert!(!paths.contains_key(apply_enforcement));
         }
         for probe in terminal_checks {
             assert_eq!(markdown.contains(probe), modules.contains(&"webterminal"));
