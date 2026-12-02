@@ -112,13 +112,13 @@ impl Module {
             "invalid perf.json ({} validation problems)",
             problems.len()
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (processes, process_reader) = procs::managed_readers();
         let deps = Deps {
             sysstat: procs::self_stats(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             managed_procs: Some(processes),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             proc_reader: process_reader,
             ..Deps::default()
         };

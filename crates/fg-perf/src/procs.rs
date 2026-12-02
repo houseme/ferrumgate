@@ -1,22 +1,21 @@
 //! Managed-process CPU and resident memory (WP-69 §3.3 托管进程): the
 //! registry (WP-43) lists the running programs. Production managed-process
-//! sampling reads a bounded registry snapshot on Linux. A process that
+//! sampling reads a bounded registry snapshot on Linux and macOS. A process that
 //! vanished keeps its row for one window grace ([`limits::GONE_GRACE`]).
-//! Linux measures CPU from the same PID and kernel start time.
+//! CPU deltas use a stable kernel start time for the same PID.
 //!
 //! The raw reader is injectable so the tracker logic is testable without
-//! processes; the production reader keeps per-PID tick baselines for the
-//! Linux CPU percentage.
+//! processes; the managed readers keep per-PID CPU baselines.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::time::Instant;
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::{
     collections::BTreeMap,
     sync::Arc,
     time::{Duration, SystemTime},
 };
-#[cfg(target_os = "linux")]
-use std::{fs, sync::Mutex};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{sync::Mutex, time::Instant};
 
 use fg_core::sysstat::{HostStats, ProcStats, Procfs, Sysstat};
 use serde::Serialize;
@@ -199,10 +198,7 @@ pub(crate) fn managed_readers() -> (crate::ManagedProcsReader, RawReader) {
     let baselines = LinuxBaselines::default();
     let read = linux_reader(Some(std::process::id()), baselines.clone());
     let list = Arc::new(move || {
-        let handles: Vec<_> = fg_proc::registry::running_limited(limits::MANAGED_PROCESS_MAX)
-            .into_iter()
-            .filter_map(registered_process)
-            .collect();
+        let handles = registered_processes();
         baselines
             .lock()
             .expect("proc baselines poisoned")
@@ -212,7 +208,15 @@ pub(crate) fn managed_readers() -> (crate::ManagedProcsReader, RawReader) {
     (list, read)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn registered_processes() -> Vec<ProcHandle> {
+    fg_proc::registry::running_limited(limits::MANAGED_PROCESS_MAX)
+        .into_iter()
+        .filter_map(registered_process)
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn registered_process(proc: fg_proc::RunningProc) -> Option<ProcHandle> {
     let safe_component = |value: &str| {
         !value.is_empty()
@@ -310,47 +314,163 @@ fn linux_stat(stat: &str) -> Option<LinuxProc> {
     })
 }
 
-/// macOS `ps` reading: `%cpu` is provided directly, `rss` is kilobytes.
+#[cfg(target_os = "macos")]
+struct MacSample {
+    start: String,
+    cpu_centis: u64,
+    at: Instant,
+    value: RawProc,
+}
+
+/// Take one process table snapshot per tick for at most MANAGED_PROCESS_MAX
+/// registered children. A failed or partial query clears the missing rows.
+#[cfg(target_os = "macos")]
+pub(crate) fn managed_readers() -> (crate::ManagedProcsReader, RawReader) {
+    let samples = Arc::new(Mutex::new(BTreeMap::<u32, MacSample>::new()));
+    let list = {
+        let samples = Arc::clone(&samples);
+        Arc::new(move || {
+            let handles = registered_processes();
+            let pids: Vec<_> = handles.iter().filter_map(|handle| handle.pid).collect();
+            let output = if pids.is_empty() {
+                None
+            } else {
+                let filter = pids
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                ps_output(&["-p", &filter, "-o", "pid=,ppid=,lstart=,time=,rss=,stat="])
+            };
+            let now = Instant::now();
+            let mut samples = samples.lock().expect("proc samples poisoned");
+            *samples = output
+                .as_deref()
+                .into_iter()
+                .flat_map(str::lines)
+                .take(limits::MANAGED_PROCESS_MAX)
+                .filter_map(|line| {
+                    let (pid, mut sample) = macos_task(line, std::process::id(), now)?;
+                    if !pids.contains(&pid) {
+                        return None;
+                    }
+                    sample.value.cpu_percent = samples.get(&pid).and_then(|previous| {
+                        let elapsed = now.duration_since(previous.at).as_secs_f64();
+                        if sample.start != previous.start || elapsed == 0.0 {
+                            return None;
+                        }
+                        let centis = sample.cpu_centis.checked_sub(previous.cpu_centis)?;
+                        // One centisecond per elapsed second is one percent.
+                        Some(centis as f64 / elapsed)
+                    });
+                    Some((pid, sample))
+                })
+                .collect();
+            handles
+        })
+    };
+    let read: RawReader = Arc::new(move |handle| {
+        let samples = samples.lock().expect("proc samples poisoned");
+        handle
+            .pid
+            .and_then(|pid| samples.get(&pid))
+            .map_or_else(RawProc::default, |sample| sample.value)
+    });
+    (list, read)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_task(line: &str, parent: u32, at: Instant) -> Option<(u32, MacSample)> {
+    let mut fields = line.split_whitespace();
+    let pid: u32 = fields.next()?.parse().ok()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    if pid == 0 || ppid != parent {
+        return None;
+    }
+    // lstart is five fields with the C locale, including a seconds-resolution
+    // kernel start timestamp. The configured parent must still own the PID.
+    let start = [
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+    ]
+    .join(" ");
+    let (minutes, seconds) = fields.next()?.split_once(':')?;
+    let (seconds, centis) = seconds.split_once('.')?;
+    let (minutes, seconds, centis): (u64, u64, u64) = (
+        minutes.parse().ok()?,
+        seconds.parse().ok()?,
+        centis.parse().ok()?,
+    );
+    if seconds >= 60 || centis >= 100 {
+        return None;
+    }
+    let cpu_centis = minutes
+        .checked_mul(6_000)?
+        .checked_add(seconds * 100 + centis)?;
+    let rss = fields.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
+    if fields.next()?.starts_with('Z') || fields.next().is_some() {
+        return None;
+    }
+    Some((
+        pid,
+        MacSample {
+            start,
+            cpu_centis,
+            at,
+            value: RawProc {
+                cpu_percent: None,
+                rss_bytes: Some(rss),
+            },
+        },
+    ))
+}
+
+/// macOS self-process reading: %cpu is provided directly, RSS is kilobytes.
 #[cfg(target_os = "macos")]
 fn ps_reader() -> RawReader {
-    use std::process::{Command, Stdio};
-
     Arc::new(|handle: &ProcHandle| {
         let Some(pid) = handle.pid else {
             return RawProc::default();
         };
-        let child = Command::new("/bin/ps")
-            .args(["-p", &pid.to_string(), "-o", "%cpu=,rss="])
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        let Ok(mut child) = child else {
-            return RawProc::default();
-        };
-        let deadline = Instant::now() + limits::PROCESS_READ_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => {
-                    // The fixed arguments produce one short row; the child has exited.
-                    return child.wait_with_output().map_or_else(
-                        |_| RawProc::default(),
-                        |output| parse_ps_output(&String::from_utf8_lossy(&output.stdout)),
-                    );
-                }
-                Ok(Some(_)) => return RawProc::default(),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Ok(None) | Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return RawProc::default();
-                }
+        ps_output(&["-p", &pid.to_string(), "-o", "%cpu=,rss="])
+            .as_deref()
+            .map_or_else(RawProc::default, parse_ps_output)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn ps_output(args: &[&str]) -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("/bin/ps")
+        .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + limits::PROCESS_READ_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                // Only short fixed-format columns for a bounded list of PIDs.
+                return String::from_utf8(child.wait_with_output().ok()?.stdout).ok();
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
             }
         }
-    })
+    }
 }
 
 /// Parses one line of `ps -o %cpu=,rss=` output (`<percent> <kb>`).
@@ -392,6 +512,27 @@ mod tests {
 
     fn at(secs: u64) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reads_only_live_owned_rows_with_bounded_numeric_fields() {
+        let now = Instant::now();
+        let line = "10 2 Wed Dec 2 12:00:12 2026 123:59.12 4096 S";
+        let (pid, sample) = macos_task(line, 2, now).unwrap();
+        assert_eq!(pid, 10);
+        assert_eq!(sample.start, "Wed Dec 2 12:00:12 2026");
+        assert_eq!(sample.cpu_centis, 743_912);
+        assert_eq!(sample.value.rss_bytes, Some(4 * 1024 * 1024));
+        assert!(macos_task(line, 3, now).is_none());
+        for invalid in [
+            "0 2 Wed Dec 2 12:00:12 2026 0:00.00 0 S",
+            "10 2 Wed Dec 2 12:00:12 2026 0:00.00 0 Z",
+            "10 2 Wed Dec 2 12:00:12 2026 0:60.00 4096 S",
+            "10 2 Wed Dec 2 12:00:12 2026 0:00.00 18446744073709551615 S",
+        ] {
+            assert!(macos_task(invalid, 2, now).is_none(), "{invalid}");
+        }
     }
 
     #[test]

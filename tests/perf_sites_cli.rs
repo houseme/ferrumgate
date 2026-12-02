@@ -192,7 +192,44 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
     )?;
     drop(tokens);
 
-    let port = free_tcp_ports(1)?[0];
+    let ports = free_tcp_ports(
+        if cfg!(all(target_os = "macos", feature = "mod-filebrowser")) {
+            2
+        } else {
+            1
+        },
+    )?;
+    let port = ports[0];
+    #[cfg(all(target_os = "macos", feature = "mod-filebrowser"))]
+    let managed_fixture = tempfile::tempdir()?;
+    #[cfg(all(target_os = "macos", feature = "mod-filebrowser"))]
+    {
+        let executable = managed_fixture.path().join("filebrowser-perf-fixture");
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/fg-filebrowser/tests/fixtures/filebrowser.rs");
+        let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let status = Command::new(compiler)
+            .arg("--edition=2021")
+            .arg(source)
+            .arg("-o")
+            .arg(&executable)
+            .status()
+            .await?;
+        anyhow::ensure!(status.success(), "compile File Browser performance fixture");
+        let shared = managed_fixture.path().join("fixture-shared");
+        std::fs::create_dir(&shared)?;
+        store.save(
+            "filebrowser",
+            &json!({
+                "settings": {"binPath": executable},
+                "instances": [{
+                    "key": "perfchild", "name": "Performance fixture", "enable": true,
+                    "port": ports[1], "sources": [{"path": shared}],
+                    "adminPassword": "fixture-perf-child-secret"
+                }]
+            }),
+        )?;
+    }
     #[derive(Default)]
     struct HeldResponse {
         entered: Notify,
@@ -422,6 +459,37 @@ async fn perf_samples_opt_in_site_counters_and_reloads_site_identity() -> Result
     })
     .await
     .context("site replacement after reload")??;
+    #[cfg(all(target_os = "macos", feature = "mod-filebrowser"))]
+    {
+        const PROCESSES: &str = "/api/perf/processes?scope=filebrowser";
+        assert_eq!(
+            call(&mut admin, Method::GET, PROCESSES, None, None)
+                .await?
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, payload) =
+            call(&mut admin, Method::GET, PROCESSES, Some(&token), None).await?;
+        assert_eq!(status, StatusCode::OK);
+        let rows = payload["processes"]
+            .as_array()
+            .context("managed processes")?;
+        assert_eq!(rows.len(), 1, "{payload}");
+        let row = &rows[0];
+        assert_eq!(row["key"], "filebrowser:perfchild");
+        assert_eq!(row["name"], "filebrowser-perf-fixture");
+        assert!(row["pid"].as_u64().is_some_and(|pid| pid > 0));
+        assert_eq!(row["gone"], false);
+        assert!(row["rss"].as_u64().is_some_and(|rss| rss > 0));
+        assert!(row["cpu"].as_f64().is_some_and(|cpu| cpu >= 0.0));
+        assert!(
+            row["history"]
+                .as_array()
+                .is_some_and(|points| points.len() >= 2)
+        );
+        assert!(!payload.to_string().contains("fixture-perf-child-secret"));
+        assert!(!payload.to_string().contains("fixture-shared"));
+    }
     drop(admin);
     drop(web);
     let pid = pid.to_string();
