@@ -33,6 +33,8 @@ pub mod limits {
     pub const MAX_MANAGED_MKDIR_PATH_BYTES: usize = 4096;
     /// Maximum length of an unnormalized management metadata path.
     pub const MAX_MANAGED_STAT_PATH_BYTES: usize = 4096;
+    /// Maximum size of a regular file accepted by the local checksum endpoint.
+    pub const MAX_MANAGED_DIGEST_BYTES: u64 = 64 * 1024 * 1024;
     /// Maximum length of either unnormalized management rename or copy path.
     pub const MAX_MANAGED_RENAME_PATH_BYTES: usize = 4096;
     /// Maximum JSON body size for a management rename or copy.

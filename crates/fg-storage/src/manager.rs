@@ -611,6 +611,83 @@ impl StorageManager {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(crate) fn sha256_local_file(
+        &self,
+        key: &str,
+        path: &str,
+        cancelled: &tokio_util::sync::CancellationToken,
+    ) -> Result<(u64, String), FsError> {
+        use std::{fmt::Write as _, io::Read, os::unix::fs::MetadataExt};
+
+        use sha2::{Digest, Sha256};
+
+        use crate::{fs::local::map_dir_error, model::limits};
+
+        let check_cancelled = || {
+            if cancelled.is_cancelled() {
+                return Err(FsError::Backend("checksum cancelled".into()));
+            }
+            Ok(())
+        };
+        let io_error = |error: std::io::Error| FsError::Backend(error.to_string());
+        check_cancelled()?;
+        let config = self.snapshot();
+        let mount = enabled_local_mount(&config, key)?;
+        let root =
+            fg_files::ConfinedRoot::open(&mount.path).map_err(|err| map_dir_error(err, key))?;
+        let source = root
+            .open_read_no_follow(path)
+            .map_err(|error| map_dir_error(error, "checksum source"))?
+            .into_std();
+        let initial = source.metadata().map_err(io_error)?;
+        if initial.nlink() != 1 {
+            return Err(FsError::PathTraversal(
+                "checksum source must have exactly one link".into(),
+            ));
+        }
+        let limit = limits::MAX_MANAGED_DIGEST_BYTES;
+        if initial.len() > limit {
+            return Err(FsError::TooLarge { limit });
+        }
+        let mut source = source.take(initial.len() + 1);
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; limits::STREAM_CHUNK_BYTES];
+        let mut size = 0;
+        loop {
+            check_cancelled()?;
+            let count = source.read(&mut buffer).map_err(io_error)?;
+            if count == 0 {
+                break;
+            }
+            size += count as u64;
+            if size > initial.len() {
+                return Err(FsError::SourceChanged);
+            }
+            hasher.update(&buffer[..count]);
+        }
+        check_cancelled()?;
+        let current = root
+            .open_read_no_follow(path)
+            .map_err(|error| match error {
+                fg_files::DirError::NotFound | fg_files::DirError::Forbidden => {
+                    FsError::SourceChanged
+                }
+                other => map_dir_error(other, "checksum source"),
+            })?
+            .into_std()
+            .metadata()
+            .map_err(io_error)?;
+        if size != initial.len() || local_file_revision(&current) != local_file_revision(&initial) {
+            return Err(FsError::SourceChanged);
+        }
+        let mut encoded = String::with_capacity(64);
+        for byte in hasher.finalize() {
+            write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        Ok((size, encoded))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     pub(crate) fn copy_local_file(
         &self,
         key: &str,
@@ -618,7 +695,7 @@ impl StorageManager {
         to: &str,
         cancelled: &tokio_util::sync::CancellationToken,
     ) -> Result<u64, FsError> {
-        use std::{fs::Metadata, io::Read, os::unix::fs::MetadataExt};
+        use std::{io::Read, os::unix::fs::MetadataExt};
 
         use crate::{fs::local::map_dir_error, model::limits};
 
@@ -684,19 +761,7 @@ impl StorageManager {
             .into_std()
             .metadata()
             .map_err(io_error)?;
-        let version = |meta: &Metadata| {
-            (
-                meta.dev(),
-                meta.ino(),
-                meta.len(),
-                meta.nlink(),
-                meta.mtime(),
-                meta.mtime_nsec(),
-                meta.ctime(),
-                meta.ctime_nsec(),
-            )
-        };
-        if size != initial.len() || version(&current) != version(&initial) {
+        if size != initial.len() || local_file_revision(&current) != local_file_revision(&initial) {
             return Err(FsError::SourceChanged);
         }
         check_cancelled()?;
@@ -965,6 +1030,22 @@ fn enabled_mount<'a>(config: &'a FileConfig, key: &str) -> Result<&'a Mount, FsE
         return Err(FsError::Disabled(key.to_owned()));
     }
     Ok(mount)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn local_file_revision(meta: &std::fs::Metadata) -> (u64, u64, u64, u64, i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.nlink(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
 }
 
 #[cfg(unix)]

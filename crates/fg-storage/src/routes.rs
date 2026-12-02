@@ -17,6 +17,7 @@
 //! and upstream `/api/storage/files/{key}/*` paths):
 //! - `GET  /api/storage/{mounts,files}/{key}/list?path=...`
 //! - `GET  /api/storage/{mounts,files}/{key}/download?path=...` (streaming + HTTP `Range`)
+//! - `POST /api/storage/files/{key}/sha256` (confined local regular file, read-only on disk)
 //! - `POST /api/storage/{mounts,files}/{key}/upload?path=...` (constant-memory streaming)
 //! - `POST /api/storage/{mounts,files}/{key}/mkdir`
 //! - `POST /api/storage/{mounts,files}/{key}/rename`
@@ -237,6 +238,8 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
             let rename = manager.clone();
             let upload = manager.clone();
             let copy = manager.clone();
+            let digest = manager.clone();
+            let digest_budget = budget.clone();
             let uploads = Arc::new(Semaphore::new(limits::MAX_MANAGED_UPLOADS));
             let copy_budget = uploads.clone();
             router
@@ -262,6 +265,21 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                     move |path: Result<Path<String>, PathRejection>,
                           ApiJson(input): ApiJson<FilePathPair>| {
                         managed_copy(copy, copy_budget, path, input)
+                    },
+                )
+                .modeled_upload_route(
+                    Method::POST,
+                    "/api/storage/files/{key}/sha256",
+                    "Compute SHA-256 for a confined local file up to 64 MiB without reading through links",
+                    32 * 1024,
+                    RouteModels::default()
+                        .request::<PathBody>()
+                        .response::<LocalDigestReceipt>()
+                        .error_response(StatusCode::CONFLICT, "The source file changed during hashing")
+                        .error_response(StatusCode::GATEWAY_TIMEOUT, "The checksum read exceeded five seconds")
+                        .error_response(StatusCode::PAYLOAD_TOO_LARGE, "The request or local file exceeds its size limit"),
+                    move |path: Result<Path<String>, PathRejection>, ApiJson(input): ApiJson<PathBody>| {
+                        managed_digest(digest, digest_budget, path, input)
                     },
                 )
                 .modeled_upload_route(
@@ -699,6 +717,76 @@ async fn managed_copy(
         Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
         _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage copy failed")
             .into_response(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+struct LocalDigestReceipt {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn managed_digest(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    path: Result<Path<String>, PathRejection>,
+    input: PathBody,
+) -> Response {
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if input.path.len() > limits::MAX_MANAGED_STAT_PATH_BYTES {
+        return bad_request("checksum path exceeds 4096 bytes");
+    }
+    if input.path.starts_with('/') {
+        return bad_request("checksum path must be relative to the mount");
+    }
+    let clean = match normalize_rel_path(&input.path) {
+        Ok(segments) if !segments.is_empty() => join_segments(&segments),
+        Ok(_) => return bad_request("checksum path is required"),
+        Err(error) => return fs_error_response(error),
+    };
+    let Ok(permit) = budget.try_acquire_owned() else {
+        return managed_busy();
+    };
+    let cancelled = CancellationToken::new();
+    let _cancel_on_drop = cancelled.clone().drop_guard();
+    let task = tokio::task::spawn_blocking(move || {
+        // Timeout releases the response, but this blocking worker retains its
+        // read permit until the in-progress filesystem operation has stopped.
+        let _permit = permit;
+        let (size, sha256) = manager.sha256_local_file(&key, &clean, &cancelled)?;
+        Ok::<_, FsError>(LocalDigestReceipt {
+            path: clean,
+            size,
+            sha256,
+        })
+    });
+    match tokio::time::timeout(Duration::from_secs(5), task).await {
+        Ok(Ok(Ok(receipt))) => Json(receipt).into_response(),
+        Ok(Ok(Err(FsError::SourceChanged))) => {
+            fg_admin::ApiError::new(StatusCode::CONFLICT, "checksum source changed").into_response()
+        }
+        Ok(Ok(Err(FsError::TooLarge { limit }))) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"error": "file exceeds the checksum size limit", "limit": limit})),
+        )
+            .into_response(),
+        Ok(Ok(Err(error))) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
+        Ok(_) => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local checksum read failed")
+            .into_response(),
+        Err(_) => {
+            fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, "local checksum read timed out")
+                .into_response()
+        }
     }
 }
 
@@ -1856,7 +1944,7 @@ fn parse_delete_query(uri: &Uri) -> DeleteQuery {
     out
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PathBody {
     path: String,

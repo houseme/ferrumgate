@@ -43,6 +43,7 @@ async fn request(
     range: Option<&str>,
     json: Option<&str>,
 ) -> Result<(StatusCode, HeaderMap, Bytes)> {
+    let operation = format!("{method} {path}");
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -65,13 +66,15 @@ async fn request(
         let body = Bytes::copy_from_slice(json.unwrap_or_default().as_bytes());
         let response = sender.send_request(request.body(Full::new(body))?).await?;
         let (parts, body) = response.into_parts();
-        Ok((
+        Ok::<_, anyhow::Error>((
             parts.status,
             parts.headers,
             body.collect().await?.to_bytes(),
         ))
     })
-    .await?
+    .await
+    .with_context(|| format!("{operation} timed out"))?
+    .with_context(|| operation)
 }
 
 fn token(manager: &TokenManager, level: &str) -> Result<String> {
@@ -822,6 +825,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     {
         check_managed_uploads(admin, &reader, &writer, fixture.path(), &directory).await?;
         check_managed_copies(admin, &reader, &writer, fixture.path(), &directory).await?;
+        check_managed_digest(admin, &reader, &writer, fixture.path()).await?;
     }
 
     let store = ConfigStore::open(&directory)?;
@@ -1588,6 +1592,86 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(local.group, "备份节点");
     assert_eq!(local.remark, "Backup clients");
     assert!(!local.read_only);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn check_managed_digest(
+    admin: SocketAddr,
+    reader: &str,
+    writer: &str,
+    mount: &std::path::Path,
+) -> Result<()> {
+    const SHA256: &str = "/api/storage/files/local/sha256";
+    const FILE: &str = r#"{"path":"visible.txt"}"#;
+    for (credential, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader), StatusCode::FORBIDDEN),
+    ] {
+        let (actual, _, _) =
+            request(admin, Method::POST, SHA256, credential, None, Some(FILE)).await?;
+        assert_eq!(actual, status);
+    }
+    let (status, _, body) =
+        request(admin, Method::POST, SHA256, Some(writer), None, Some(FILE)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({
+            "path": "visible.txt", "size": 10,
+            "sha256": "84d89877f0d4041efb6bf91a16f0248f2fd573e6af05c19f96bedb9f882f7882"
+        })
+    );
+
+    let fixtures = tempfile::tempdir_in(mount)?;
+    let parent = fixtures
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("checksum fixture path")?;
+    let archived = fixtures.path().join("large");
+    std::fs::File::create(&archived)?.set_len(fg_storage::limits::MAX_MANAGED_DIGEST_BYTES + 1)?;
+    std::os::unix::fs::symlink(mount.join("visible.txt"), fixtures.path().join("symbolic"))?;
+    let original = fixtures.path().join("original");
+    std::fs::write(&original, "checksum fixture")?;
+    std::fs::hard_link(&original, fixtures.path().join("hard"))?;
+
+    for (path, expected) in [
+        (String::new(), StatusCode::BAD_REQUEST),
+        ("/visible.txt".to_owned(), StatusCode::BAD_REQUEST),
+        ("../visible.txt".to_owned(), StatusCode::FORBIDDEN),
+        (
+            "private-config/hidden.txt".to_owned(),
+            StatusCode::FORBIDDEN,
+        ),
+        (parent.to_owned(), StatusCode::FORBIDDEN),
+        (format!("{parent}/missing"), StatusCode::NOT_FOUND),
+        (format!("{parent}/symbolic"), StatusCode::FORBIDDEN),
+        (format!("{parent}/hard"), StatusCode::FORBIDDEN),
+        (format!("{parent}/large"), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let input = json!({"path": path}).to_string();
+        let (status, _, body) = request(
+            admin,
+            Method::POST,
+            SHA256,
+            Some(writer),
+            None,
+            Some(&input),
+        )
+        .await?;
+        assert_eq!(status, expected, "unexpected response for {path}: {body:?}");
+        assert!(!String::from_utf8_lossy(&body).contains(mount.to_str().unwrap()));
+    }
+    for (path, expected) in [
+        ("/api/storage/files/disabled/sha256", StatusCode::FORBIDDEN),
+        ("/api/storage/files/dav/sha256", StatusCode::NOT_IMPLEMENTED),
+    ] {
+        let (status, _, _) =
+            request(admin, Method::POST, path, Some(writer), None, Some(FILE)).await?;
+        assert_eq!(status, expected);
+    }
+    assert_eq!(std::fs::read(mount.join("visible.txt"))?, b"0123456789");
     Ok(())
 }
 
