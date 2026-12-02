@@ -18,15 +18,33 @@ pub(super) struct Editor {
 
 enum Step {
     Closed,
-    Edit(Record),
-    Review(Record, u32),
-    Saving,
+    EditTtl(Record),
+    Review(Record, Change),
+    Saving(Change),
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum Change {
+    Ttl(u32),
+    Enable(bool),
+}
+
+impl Change {
+    fn updated(self, mut record: Record) -> Record {
+        match self {
+            Self::Ttl(ttl) => record.ttl = ttl,
+            Self::Enable(enable) => record.enable = enable,
+        }
+        record
+    }
 }
 
 #[derive(Serialize)]
-struct TtlUpdate<'a> {
+struct RecordEdit<'a> {
     expected: &'a Record,
-    ttl: u32,
+    #[serde(flatten)]
+    change: Change,
 }
 
 impl Editor {
@@ -52,6 +70,10 @@ impl Editor {
         }
         let record = record.clone();
         let label = format!("修改记录 {} 的 TTL", record.key);
+        let enable = !record.enable;
+        let action = if enable { "启用" } else { "停用" };
+        let enable_label = format!("{action}记录 {}", record.key);
+        let activation_record = record.clone();
         view! {
             <button type="button" class="quiet" aria-label=label
                 disabled=move || self.busy.get()
@@ -60,10 +82,20 @@ impl Editor {
                         batch(|| {
                             self.draft.set(record.ttl.to_string());
                             self.notice.set(None);
-                            self.step.set(Step::Edit(record.clone()));
+                            self.step.set(Step::EditTtl(record.clone()));
                         });
                     }
                 }>"修改 TTL"</button>
+            <button type="button" class="quiet" aria-label=enable_label
+                disabled=move || self.busy.get()
+                on:click=move |_| {
+                    if !self.busy.get_untracked() {
+                        batch(|| {
+                            self.notice.set(None);
+                            self.step.set(Step::Review(activation_record.clone(), Change::Enable(enable)));
+                        });
+                    }
+                }>{action}</button>
         }
         .into_any()
     }
@@ -85,7 +117,7 @@ impl Editor {
                 return;
             }
             let Some(record) = self.step.with_untracked(|step| match step {
-                Step::Edit(record) => Some(record.clone()),
+                Step::EditTtl(record) => Some(record.clone()),
                 _ => None,
             }) else {
                 return;
@@ -100,19 +132,19 @@ impl Editor {
                 return;
             }
             self.notice.set(None);
-            self.step.set(Step::Review(record, ttl));
+            self.step.set(Step::Review(record, Change::Ttl(ttl)));
         };
         let save = move |_| {
             if self.busy.get_untracked() {
                 return;
             }
-            let Some((record, ttl)) = self.step.with_untracked(|step| match step {
-                Step::Review(record, ttl) => Some((record.clone(), *ttl)),
+            let Some((record, change)) = self.step.with_untracked(|step| match step {
+                Step::Review(record, change) => Some((record.clone(), *change)),
                 _ => None,
             }) else {
                 return;
             };
-            let Some(path) = task_key.with_value(|key| ttl_path(key, &record.key)) else {
+            let Some(path) = task_key.with_value(|key| edit_path(key, &record.key, change)) else {
                 return;
             };
             if !inventory.with_untracked(|state| {
@@ -134,19 +166,19 @@ impl Editor {
                     state.reading = true;
                     state.snapshot = None;
                 });
-                self.step.set(Step::Saving);
+                self.step.set(Step::Saving(change));
             });
             spawn_local(async move {
                 let outcome = api::put::<MetadataAck>(
                     &path,
-                    &TtlUpdate {
+                    &RecordEdit {
                         expected: &record,
-                        ttl,
+                        change,
                     },
                 )
                 .await;
                 let response = api::get::<Vec<Record>>(&read_path).await;
-                let message = write_notice(outcome, &response, &Record { ttl, ..record });
+                let message = write_notice(change, outcome, &response, &change.updated(record));
                 batch(|| {
                     let _ = self.step.try_set(Step::Closed);
                     let _ = self.notice.try_set(Some(message));
@@ -158,13 +190,14 @@ impl Editor {
             {move || self.notice.get().map(status)}
             {move || self.step.with(|step| match step {
                 Step::Closed => ().into_any(),
-                Step::Saving => status("正在保存 TTL 并重新读取记录…"),
-                Step::Edit(record) | Step::Review(record, _) => {
+                Step::Saving(Change::Ttl(_)) => status("正在保存 TTL 并重新读取记录…"),
+                Step::Saving(Change::Enable(_)) => status("正在保存启用状态并重新读取记录…"),
+                Step::EditTtl(record) | Step::Review(record, _) => {
                     let sub = if record.sub.is_empty() { "@" } else { &record.sub };
                     let target = format!("记录 {}（{}，{}，{}）", record.key, record.zone, sub, record.typ);
                     let current = record.ttl;
                     let body = match step {
-                        Step::Edit(_) => {
+                        Step::EditTtl(_) => {
                             let input = NodeRef::<html::Input>::new();
                             input.on_load(|input| {
                                 let _ = input.focus();
@@ -184,16 +217,24 @@ impl Editor {
                                 <p class="help">"输入 0 使用 DNS 提供商的默认 TTL。"</p>
                             }.into_any()
                         }
-                        Step::Review(_, ttl) => view! {
+                        Step::Review(_, Change::Ttl(ttl)) => view! {
                             <p>"将已保存的 TTL 从 "{current}" 秒改为 "{*ttl}" 秒，重启后生效。"</p>
                             <button type="button" disabled=move || self.busy.get()
                                 on:click=save>"确认保存 TTL"</button>
                         }.into_any(),
+                        Step::Review(_, Change::Enable(enable)) => {
+                            let action = if *enable { "启用" } else { "停用" };
+                            view! {
+                                <p>{format!("确认{action}已保存的记录？重启后生效。")}</p>
+                                <button type="button" disabled=move || self.busy.get()
+                                    on:click=save>{format!("确认{action}")}</button>
+                            }.into_any()
+                        }
                         _ => unreachable!(),
                     };
                     view! {
-                        <div class="configuration-panel" aria-labelledby="ddns-saved-ttl-heading">
-                            <h4 id="ddns-saved-ttl-heading">{target}</h4>
+                        <div class="configuration-panel" aria-labelledby="ddns-saved-record-edit-heading">
+                            <h4 id="ddns-saved-record-edit-heading">{target}</h4>
                             {body}
                             <button type="button" class="quiet" disabled=move || self.busy.get()
                                 on:click=move |_| self.clear()>"取消"</button>
@@ -206,9 +247,13 @@ impl Editor {
     }
 }
 
-fn ttl_path(task: &str, record: &str) -> Option<String> {
+fn edit_path(task: &str, record: &str, change: Change) -> Option<String> {
     let prefix = records_path(task)?;
-    valid_task_key(record).then(|| format!("{prefix}/{record}/ttl"))
+    let operation = match change {
+        Change::Ttl(_) => "ttl",
+        Change::Enable(_) => "enable-conditional",
+    };
+    valid_task_key(record).then(|| format!("{prefix}/{record}/{operation}"))
 }
 
 fn parse_ttl(raw: &str) -> Option<u32> {
@@ -224,6 +269,7 @@ fn observes_record(records: &[Record], expected: &Record) -> bool {
 }
 
 fn write_notice(
+    change: Change,
     outcome: Result<MetadataAck, Error>,
     readback: &Result<Vec<Record>, Error>,
     expected: &Record,
@@ -233,17 +279,24 @@ fn write_notice(
             Ok(records)
                 if records.len() <= super::RECORD_LIMIT && observes_record(records, expected) =>
             {
-                "TTL 已保存并核对，将在重启后生效。"
+                match change {
+                    Change::Ttl(_) => "TTL 已保存并核对，将在重启后生效。",
+                    Change::Enable(_) => "启用状态已保存并核对，将在重启后生效。",
+                }
             }
-            Ok(_) => "服务已确认保存。刷新后未能核对该 TTL，请查看当前记录。",
-            Err(_) => "服务已确认保存。请重新读取记录核对已保存的 TTL。",
+            Ok(_) => "服务已确认保存。刷新后未能核对修改，请查看当前记录。",
+            Err(_) => "服务已确认保存。请重新读取记录核对保存结果。",
         },
         Ok(_) | Err(Error::BadResponse | Error::Connection | Error::Http(500..=599)) => {
             "保存结果未确认，请核对已保存记录后再编辑。"
         }
         Err(Error::Http(409)) => "已保存的记录或配置已变化，请核对刷新后的记录再编辑。",
-        Err(Error::Http(403)) => "当前会话无权保存记录 TTL。",
-        Err(error) => ddns_notice(error, "记录不存在，或此实例未提供 TTL 编辑接口。"),
+        Err(Error::Http(403)) => "当前会话无权编辑记录。",
+        Err(Error::Http(404 | 405)) => match change {
+            Change::Ttl(_) => "记录不存在，或此实例未提供 TTL 编辑接口。",
+            Change::Enable(_) => "记录不存在，或此实例未提供条件启停接口。",
+        },
+        Err(error) => ddns_notice(error, "记录不存在。"),
     }
 }
 
@@ -253,7 +306,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn submits_only_the_exact_public_record_and_integer_ttl() {
+    fn submits_only_the_exact_public_record_and_one_change() {
         let expected = json!({
             "key":"edge", "enable":true, "zone":"example.test", "sub":"@",
             "typ":"A", "ttl":60, "group":"ops"
@@ -261,22 +314,36 @@ mod tests {
         let mut response = expected.clone();
         response["remoteId"] = json!("ignored");
         let record: Record = serde_json::from_value(response).unwrap();
-        assert_eq!(
-            serde_json::to_value(TtlUpdate {
-                expected: &record,
-                ttl: 0
-            })
-            .unwrap(),
-            json!({"expected":expected, "ttl":0})
-        );
-        assert_eq!(
-            ttl_path("home-1", "edge_2").as_deref(),
-            Some("api/ddns/tasks/home-1/records/edge_2/ttl")
-        );
-        for key in ["", "batch-delete", "a/b", "r%2f", "a?b", "../x"] {
-            assert!(ttl_path(key, "edge").is_none());
-            assert!(ttl_path("home", key).is_none());
+        for (change, body, path) in [
+            (
+                Change::Ttl(0),
+                json!({"expected":expected, "ttl":0}),
+                "api/ddns/tasks/home-1/records/edge_2/ttl",
+            ),
+            (
+                Change::Enable(false),
+                json!({"expected":expected, "enable":false}),
+                "api/ddns/tasks/home-1/records/edge_2/enable-conditional",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(RecordEdit {
+                    expected: &record,
+                    change,
+                })
+                .unwrap(),
+                body
+            );
+            assert_eq!(edit_path("home-1", "edge_2", change).as_deref(), Some(path));
+            for key in ["", "batch-delete", "a/b", "r%2f", "a?b", "../x"] {
+                assert!(edit_path(key, "edge", change).is_none());
+                assert!(edit_path("home", key, change).is_none());
+            }
         }
+    }
+
+    #[test]
+    fn ttl_accepts_only_unsigned_integer_seconds() {
         assert_eq!(parse_ttl("0"), Some(0));
         assert_eq!(parse_ttl("4294967295"), Some(u32::MAX));
         for raw in [
@@ -301,20 +368,43 @@ mod tests {
         }))
         .unwrap();
         let ack = || Ok(MetadataAck { ok: true });
-        let verified = write_notice(ack(), &Ok(vec![record.clone()]), &record);
-        assert!(verified.contains("已保存并核对"));
-        assert_ne!(
-            write_notice(ack(), &Ok(vec![record.clone(), record.clone()]), &record),
-            verified
-        );
-        let old = Record {
-            ttl: 60,
-            ..record.clone()
-        };
-        assert_ne!(write_notice(ack(), &Ok(vec![old]), &record), verified);
-        assert!(
-            write_notice(Err(Error::Http(409)), &Ok(vec![record.clone()]), &record)
+        for change in [Change::Ttl(60), Change::Enable(false)] {
+            let expected = change.updated(record.clone());
+            let verified = write_notice(change, ack(), &Ok(vec![expected.clone()]), &expected);
+            assert!(verified.contains("已保存并核对"));
+            assert_ne!(
+                write_notice(
+                    change,
+                    ack(),
+                    &Ok(vec![expected.clone(), expected.clone()]),
+                    &expected
+                ),
+                verified
+            );
+            assert_ne!(
+                write_notice(change, ack(), &Ok(vec![record.clone()]), &expected),
+                verified
+            );
+            assert!(
+                write_notice(
+                    change,
+                    Err(Error::Http(409)),
+                    &Ok(vec![expected.clone()]),
+                    &expected
+                )
                 .contains("已变化")
-        );
+            );
+            for status in [404, 405] {
+                assert!(
+                    write_notice(
+                        change,
+                        Err(Error::Http(status)),
+                        &Ok(vec![expected.clone()]),
+                        &expected
+                    )
+                    .contains("未提供")
+                );
+            }
+        }
     }
 }

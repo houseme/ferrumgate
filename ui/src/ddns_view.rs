@@ -11,7 +11,7 @@ use crate::{
 };
 
 mod provider_catalog;
-mod record_ttl;
+mod record_edit;
 mod task_draft;
 
 const TASKS_PATH: &str = "api/ddns/tasks";
@@ -1422,7 +1422,7 @@ fn SavedRecords(
             })
         })
     };
-    let editor = (administrator && has_path).then(|| record_ttl::Editor::new(summary_busy));
+    let editor = (administrator && has_path).then(|| record_edit::Editor::new(summary_busy));
     let editor_view = editor.zip(path.as_ref()).map(|(editor, path)| {
         editor.view(
             task_key,
@@ -1520,7 +1520,7 @@ fn saved_records_table(
     typ: &str,
     query: &str,
     requested: RwSignal<usize>,
-    editor: Option<record_ttl::Editor>,
+    editor: Option<record_edit::Editor>,
 ) -> AnyView {
     let page = requested.get();
     let (grid, number, count) = if typ.is_empty() && query.trim().is_empty() {
@@ -1863,7 +1863,7 @@ fn record_read_notice(error: &Error, source: RecordSource) -> &'static str {
 fn record_grid<'a>(
     rows: impl Iterator<Item = &'a Record>,
     label: &'static str,
-    editor: Option<record_ttl::Editor>,
+    editor: Option<record_edit::Editor>,
 ) -> AnyView {
     let rendered = rows.map(|record| {
         view! {

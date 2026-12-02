@@ -1893,7 +1893,19 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(store.load_raw("ddns")?.as_deref(), Some(after.as_slice()));
     assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
 
-    let enable_path = format!("{record_path}/enable");
+    let enable_path = format!("{record_path}/enable-conditional");
+    for missing_expected in [r#"{"enable":true}"#, r#"{"enable":true,"expected":null}"#] {
+        let (status, headers, _) = request_with_body(
+            address,
+            Method::PUT,
+            &enable_path,
+            Some(&writer),
+            Some(missing_expected),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+    }
     let (status, inventory) =
         request(address, Method::GET, saved_records_path, Some(&token)).await?;
     assert_eq!(status, StatusCode::OK);

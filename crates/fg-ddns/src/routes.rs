@@ -35,6 +35,7 @@
 //! | GET | `/api/ddns/tasks/{key}/records` | — | redacted record inventory from the managed runtime snapshot |
 //! | POST | `/api/ddns/tasks/{key}/records` | record draft | `{"key":"…"}` — managed staging of a disabled record for the next restart |
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable` | `{"enable":bool,"expected"?: saved record metadata}` | `{"ok":true}` — stage activation for the next restart, or `409` on metadata drift |
+//! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable-conditional` | `{"enable":bool,"expected": saved record metadata}` | `{"ok":true}` — stage activation only if the saved record matches |
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/ttl` | `{"expected": saved record metadata, "ttl": integer}` | `{"ok":true}` — stage just the TTL, or `409` on metadata drift |
 //! | POST | `/api/ddns/tasks/{key}/sync` | — | `{"ok":true,"changed":N,"results":[…]}` or `{"ok":true,"skipped":true}` while a round runs, or `500 {"error":…}` |
 //! | GET | `/api/ddns/tasks/{key}/secrets` | — | `{"credentials.id":…, "credentials.secret":…, "credentials.extra.<k>":…}` |
@@ -186,6 +187,8 @@ pub(crate) fn mount_admin(
     let record_ttl_worker = worker.clone();
     let record_store = store.clone();
     let record_worker = worker.clone();
+    let conditional_record_store = store.clone();
+    let conditional_record_worker = worker.clone();
     let delete_store = store.clone();
     let delete_worker = worker.clone();
     let delete_config = tasks.config.clone();
@@ -583,18 +586,28 @@ pub(crate) fn mount_admin(
                     StatusCode::CONFLICT,
                     "The observed record metadata or saved DDNS configuration has changed",
                 ),
-            move |Path((key, record)): Path<(String, String)>,
-                  ApiJson(edit): ApiJson<ManagedRecordEnableEdit>| async move {
-                if !valid_key(&key) || !valid_key(&record) {
-                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
-                }
-                with_managed_config(record_store, record_worker, move |store, raw, config| {
-                    let changed = stage_record_enable(
-                        store, raw, config, &key, &record, edit.enable, edit.expected.as_ref(),
-                    )?;
-                    Ok((json!({"ok": true}), changed))
-                })
-                .await
+            move |Path(keys): Path<(String, String)>,
+                  ApiJson(edit): ApiJson<ManagedRecordEnableEdit>| {
+                managed_record_enable(record_store, record_worker, keys, edit.enable, edit.expected)
+            },
+        )
+        .modeled_upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/records/{record}/enable-conditional",
+            "Stage only the activation of an unchanged saved DDNS record for the next restart",
+            4096,
+            RouteModels::default()
+                .request::<ConditionalRecordEnableEdit>()
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "The observed record metadata or saved DDNS configuration has changed",
+                ),
+            move |Path(keys): Path<(String, String)>,
+                  ApiJson(edit): ApiJson<ConditionalRecordEnableEdit>| {
+                managed_record_enable(
+                    conditional_record_store, conditional_record_worker, keys, edit.enable,
+                    Some(edit.expected),
+                )
             },
         )
         .route(
@@ -718,6 +731,14 @@ struct ManagedRecordEnableEdit {
     #[serde(default, deserialize_with = "metadata_value")]
     #[schemars(with = "ManagedRecord")]
     expected: Option<ManagedRecord>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ConditionalRecordEnableEdit {
+    enable: bool,
+    /// The record metadata returned by the saved records endpoint.
+    expected: ManagedRecord,
 }
 
 #[derive(Deserialize)]
@@ -1282,6 +1303,24 @@ fn stage_task_enable(
         entry.insert("enable".to_owned(), Value::from(enable));
         Ok(())
     })
+}
+
+async fn managed_record_enable(
+    store: Arc<ConfigStore>,
+    worker: Arc<Semaphore>,
+    (key, record): (String, String),
+    enable: bool,
+    expected: Option<ManagedRecord>,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    if !valid_key(&key) || !valid_key(&record) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+    }
+    with_managed_config(store, worker, move |store, raw, config| {
+        let changed =
+            stage_record_enable(store, raw, config, &key, &record, enable, expected.as_ref())?;
+        Ok((json!({"ok": true}), changed))
+    })
+    .await
 }
 
 fn stage_record_enable(
