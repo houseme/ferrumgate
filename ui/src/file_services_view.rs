@@ -3,6 +3,8 @@ use serde::{Deserialize, Deserializer, de::IgnoredAny};
 
 use crate::api::{self, Error};
 
+mod smb_encryption;
+
 #[derive(Clone, Copy)]
 enum Service {
     Ftp,
@@ -245,20 +247,20 @@ fn saved_policy_notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn FileServicesView() -> impl IntoView {
+pub fn FileServicesView(administrator: bool) -> impl IntoView {
     view! {
         <section class="system-page" aria-labelledby="file-services-heading">
             <h1 id="file-services-heading">"文件服务"</h1>
             <ServiceCard service=Service::Ftp/>
             <ServiceCard service=Service::Webdav/>
-            <ServiceCard service=Service::Smb/>
+            <ServiceCard service=Service::Smb administrator/>
             <crate::shared_users_view::SharedUsersView/>
         </section>
     }
 }
 
 #[component]
-fn ServiceCard(service: Service) -> impl IntoView {
+fn ServiceCard(service: Service, #[prop(default = false)] administrator: bool) -> impl IntoView {
     let (name, heading, policy_heading) = service.card();
     let button_label = format!("读取 {name} 状态");
     let status = Action::new_local(move |_: &()| async move { service.read().await });
@@ -287,6 +289,9 @@ fn ServiceCard(service: Service) -> impl IntoView {
                 }}
             </div>
             <SavedPolicyPanel service name heading=policy_heading/>
+            {matches!(service, Service::Smb).then(|| view! {
+                <smb_encryption::EncryptionPanel administrator/>
+            })}
         </section>
     }
 }
