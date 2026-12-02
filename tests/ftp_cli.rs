@@ -140,6 +140,8 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let store = ConfigStore::open(&directory)?;
     let reserved = TcpListener::bind("127.0.0.1:0").await?;
     let address = reserved.local_addr()?;
+    let passive_reservation = TcpListener::bind("127.0.0.1:0").await?;
+    let passive_port = passive_reservation.local_addr()?.port();
     let password = "Fixture-FTPS-credential";
     store.save(
         "ftp",
@@ -195,7 +197,11 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
         reply(&mut control, "220").await?;
         Ok(control)
     };
-    let update = json!({"tlsMode":1,"expectedTlsMode":0});
+    let update = json!({
+        "tlsMode":1,"expectedTlsMode":0,
+        "passiveStart":passive_port,"passiveEnd":passive_port,
+        "expectedPassiveStart":0,"expectedPassiveEnd":0
+    });
     let before = store.load_raw("ftp")?.context("initial FTP config")?;
     assert_eq!(
         http(admin, Method::PUT, SETTINGS, Some(&read), Some(&update))
@@ -215,6 +221,30 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
                 json!({"tlsMode":null,"expectedTlsMode":0}),
                 StatusCode::BAD_REQUEST,
             ),
+            (
+                json!({"passiveStart":passive_port,"passiveEnd":passive_port,"expectedPassiveStart":0}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"passiveStart":passive_port,"passiveEnd":passive_port,"expectedPassiveStart":null,"expectedPassiveEnd":0}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"expectedPassiveStart":0,"expectedPassiveEnd":0}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"passiveStart":passive_port,"passiveEnd":passive_port,"expectedPassiveStart":31000,"expectedPassiveEnd":31000}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!({"passiveStart":1024,"passiveEnd":1536}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"passiveStart":address.port(),"passiveEnd":address.port()}),
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
             assert_eq!(
                 http(admin, method.clone(), path, Some(&write), Some(&invalid))
@@ -225,10 +255,26 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
             );
         }
     }
+    let largest_pool = json!({"passiveStart":1024,"passiveEnd":1535});
+    assert_eq!(
+        http(
+            admin,
+            Method::POST,
+            PREVIEW,
+            Some(&write),
+            Some(&largest_pool)
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
     let (status, _, preview) =
         http(admin, Method::POST, PREVIEW, Some(&write), Some(&update)).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(serde_json::from_slice::<Value>(&preview)?["tlsMode"], 1);
+    let preview: Value = serde_json::from_slice(&preview)?;
+    assert_eq!(preview["tlsMode"], 1);
+    assert_eq!(preview["passiveStart"], passive_port);
+    assert_eq!(preview["passiveEnd"], passive_port);
     assert_eq!(store.load_raw("ftp")?.as_deref(), Some(before.as_slice()));
     assert!(store.versions("ftp")?.is_empty());
     let (status, headers, staged) =
@@ -241,7 +287,32 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let raw = store.load_raw("ftp")?.context("staged FTP config")?;
     let mut expected: fg_ftp::Settings = serde_json::from_slice(&before)?;
     expected.tls_mode = fg_ftp::TlsMode::MandatoryExplicit;
+    expected.passive_start = passive_port;
+    expected.passive_end = passive_port;
     assert_eq!(serde_json::from_slice::<fg_ftp::Settings>(&raw)?, expected);
+    let stale = json!({
+        "passiveStart":passive_port,"passiveEnd":passive_port,
+        "expectedPassiveStart":0,"expectedPassiveEnd":0
+    });
+    assert_eq!(
+        http(admin, Method::PUT, SETTINGS, Some(&write), Some(&stale))
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    let control_overlap = json!({"port":passive_port});
+    assert_eq!(
+        http(
+            admin,
+            Method::PUT,
+            SETTINGS,
+            Some(&write),
+            Some(&control_overlap)
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(
         http(
             admin,
@@ -260,9 +331,20 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     assert_eq!(store.read_version("ftp", &versions[0].id)?, before);
     let mut plain = open_control().await?;
     send(&mut plain, "USER fixture\r\n", "331 ").await?;
+    send(&mut plain, &format!("PASS {password}\r\n"), "230 ").await?;
+    let old_passive = send(&mut plain, "EPSV\r\n", "229 ").await?;
+    assert_ne!(
+        old_passive
+            .split('|')
+            .nth(3)
+            .context("old EPSV port")?
+            .parse::<u16>()?,
+        passive_port
+    );
     drop(plain);
     server.kill().await?;
     let (mut server, _admin, _stderr) = start(&directory).await?;
+    drop(passive_reservation);
 
     let mut roots = RootCertStore::empty();
     roots.add(certificate.der().clone())?;
@@ -319,6 +401,7 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
             .next()
             .context("EPSV port value")?
             .parse()?;
+        assert_eq!(port, passive_port);
         Ok(SocketAddr::new(address.ip(), port))
     };
 

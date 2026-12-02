@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 const SETTINGS_PATH: &str = "/api/ftp/settings";
+const MAX_STAGED_PASSIVE_PORTS: u32 = 512;
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -84,18 +85,22 @@ struct SettingsUpdate {
     port: Option<u16>,
     passive_start: Option<u16>,
     passive_end: Option<u16>,
+    #[serde(default, deserialize_with = "provided")]
+    expected_passive_start: Option<u16>,
+    #[serde(default, deserialize_with = "provided")]
+    expected_passive_end: Option<u16>,
     idle_timeout: Option<u32>,
     connection_timeout: Option<u32>,
-    #[serde(default, deserialize_with = "provided_tls_mode")]
+    #[serde(default, deserialize_with = "provided")]
     tls_mode: Option<TlsMode>,
-    #[serde(default, deserialize_with = "provided_tls_mode")]
+    #[serde(default, deserialize_with = "provided")]
     expected_tls_mode: Option<TlsMode>,
 }
 
-fn provided_tls_mode<'de, D: serde::Deserializer<'de>>(
+fn provided<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     value: D,
-) -> Result<Option<TlsMode>, D::Error> {
-    TlsMode::deserialize(value).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
 }
 
 enum SettingsOperation {
@@ -271,8 +276,47 @@ fn apply_settings_update(
     };
     let enable = update.enable.unwrap_or(config.enable);
     let port = update.port.unwrap_or(config.port);
+    match (update.expected_passive_start, update.expected_passive_end) {
+        (None, None) => {}
+        (Some(start), Some(end))
+            if update.passive_start.is_some() || update.passive_end.is_some() =>
+        {
+            if (start, end) != (config.passive_start, config.passive_end) {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "FTP passive port range has changed; read it and retry",
+                ));
+            }
+        }
+        _ => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "expectedPassiveStart and expectedPassiveEnd require both prior values and a passive range update",
+            ));
+        }
+    }
     let passive_start = update.passive_start.unwrap_or(config.passive_start);
     let passive_end = update.passive_end.unwrap_or(config.passive_end);
+    let passive_changed =
+        (passive_start, passive_end) != (config.passive_start, config.passive_end);
+    if passive_start != 0 && passive_start <= passive_end {
+        // Keep older saved pools readable and editable outside their port fields.
+        if passive_changed
+            && u32::from(passive_end) - u32::from(passive_start) + 1 > MAX_STAGED_PASSIVE_PORTS
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "FTP passive port range must contain at most 512 ports",
+            ));
+        }
+        if (passive_changed || port != config.port) && (passive_start..=passive_end).contains(&port)
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "FTP control port must be outside the passive port range",
+            ));
+        }
+    }
     let idle_timeout = update.idle_timeout.unwrap_or(config.idle_timeout);
     let connection_timeout = update
         .connection_timeout
@@ -341,7 +385,9 @@ mod tests {
         };
         store.save(CONFIG_NAME, &newer)?;
         let latest = store.load_raw(CONFIG_NAME)?;
-        let update = serde_json::from_str(r#"{"port":2123}"#)?;
+        let update = serde_json::from_str(
+            r#"{"passiveStart":32000,"passiveEnd":32001,"expectedPassiveStart":0,"expectedPassiveEnd":0}"#,
+        )?;
 
         assert_eq!(
             stage_settings(&module.routes_state(), &raw, config, update)
