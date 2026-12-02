@@ -248,6 +248,8 @@ pub(crate) struct Proxy {
     list_registry: Arc<fg_net::ip_list::Registry>,
     oidc: Option<Arc<OidcProvider>>,
     oidc_tls_port: bool,
+    #[cfg(feature = "waf")]
+    pub waf: Option<Arc<crate::WafRuntime>>,
 }
 
 impl Proxy {
@@ -283,6 +285,8 @@ impl Proxy {
             list_registry: Arc::new(fg_net::ip_list::Registry::new()),
             oidc: None,
             oidc_tls_port: false,
+            #[cfg(feature = "waf")]
+            waf: None,
             clients,
             response_header_timeout: milliseconds(settings.response_header_timeout_ms),
         }
@@ -967,6 +971,41 @@ impl Proxy {
                 gzip_request,
             )
         };
+        let body_needs_framing =
+            !request.body().is_end_stream() && request.body().size_hint().exact().is_none();
+        #[cfg(feature = "waf")]
+        let inspected = if let Some(waf) = &self.waf
+            && !route.options.waf.is_empty()
+        {
+            use fg_waf::Verdict;
+            match waf
+                .inspect(&route.options.waf, &mut request, &host, peer.ip())
+                .await
+            {
+                Ok((verdict @ Verdict::Block { .. }, _)) => {
+                    let content_type = verdict.content_type();
+                    let Verdict::Block { status, body, .. } = verdict else {
+                        unreachable!()
+                    };
+                    let mut response = Response::new(Either::Right(Either::Left(Full::new(body))));
+                    *response.status_mut() =
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+                    response
+                        .headers_mut()
+                        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    response.headers_mut().insert(
+                        hyper::header::CACHE_CONTROL,
+                        HeaderValue::from_static("no-store"),
+                    );
+                    return response;
+                }
+                Ok((_, body)) => body,
+                Err(StatusCode::REQUEST_TIMEOUT) => return upload_timeout_reply(downstream_h2),
+                Err(status) => return reply(status),
+            }
+        } else {
+            None
+        };
         let grpc = is_grpc(request.headers());
         if grpc && !downstream_h2 {
             return reply(StatusCode::HTTP_VERSION_NOT_SUPPORTED);
@@ -1061,8 +1100,6 @@ impl Proxy {
         if upstream_trailers {
             headers.insert(TE, HeaderValue::from_static("trailers"));
         }
-        let body_needs_framing =
-            !request.body().is_end_stream() && request.body().size_hint().exact().is_none();
         if !upstream_h2_required && (chunked || body_needs_framing) {
             request
                 .headers_mut()
@@ -1092,6 +1129,10 @@ impl Proxy {
         // Streaming bodies cannot be resent, so they cap the plan at one
         // attempt; bodyless requests need no replay and small exact-sized
         // bodies are buffered for it.
+        #[cfg(feature = "waf")]
+        if inspected.is_some() {
+            attempts.truncate(1);
+        }
         let mut body_plan = if attempts.len() > 1 {
             if body.is_end_stream() {
                 BodyPlan::Empty
@@ -1109,11 +1150,15 @@ impl Proxy {
                 }
             } else {
                 attempts.truncate(1);
-                BodyPlan::Stream(Some(body))
+                BodyPlan::Stream(Some(DataBody::new(body, upstream_trailers)))
             }
         } else {
-            BodyPlan::Stream(Some(body))
+            BodyPlan::Stream(Some(DataBody::new(body, upstream_trailers)))
         };
+        #[cfg(feature = "waf")]
+        if let BodyPlan::Stream(Some(body)) = &mut body_plan {
+            body.inspected = inspected;
+        }
         let deadline = route
             .options
             .response_header_timeout
@@ -1150,8 +1195,7 @@ impl Proxy {
                 .path_and_query(upstream_path)
                 .build()
                 .expect("validated authority and origin-form target");
-            let (body, idle_alarm) =
-                body_plan.take_body(upstream_trailers, route.options.client_read_idle);
+            let (body, idle_alarm) = body_plan.take_body(route.options.client_read_idle);
             let request = Request::from_parts(parts, body);
             let pending = if handshake.is_some() {
                 clients.upgrade_client.request(request)
@@ -1901,7 +1945,7 @@ enum AttemptOutcome {
 /// single-shot (callers cap the plan at one attempt), an empty body needs
 /// nothing, and a small buffered body is replayed per backend.
 enum BodyPlan {
-    Stream(Option<Incoming>),
+    Stream(Option<DataBody>),
     Replay(Bytes),
     Empty,
 }
@@ -1911,15 +1955,11 @@ impl BodyPlan {
     /// once — streaming requests never retry.
     fn take_body(
         &mut self,
-        trailers: bool,
         read_idle: Option<Duration>,
     ) -> (RequestBody, Option<oneshot::Receiver<()>>) {
         let body = match self {
             Self::Stream(slot) => {
-                let body = DataBody::new(
-                    slot.take().expect("streaming bodies are single-shot"),
-                    trailers,
-                );
+                let body = slot.take().expect("streaming bodies are single-shot");
                 if let Some(idle) = read_idle.filter(|_| !body.is_end_stream()) {
                     let (signal, alarm) = oneshot::channel();
                     return (
@@ -1947,11 +1987,18 @@ impl BodyPlan {
 pub(crate) struct DataBody {
     inner: Incoming,
     trailers: bool,
+    #[cfg(feature = "waf")]
+    inspected: Option<crate::waf::InspectedBody>,
 }
 
 impl DataBody {
     fn new(inner: Incoming, trailers: bool) -> Self {
-        Self { inner, trailers }
+        Self {
+            inner,
+            trailers,
+            #[cfg(feature = "waf")]
+            inspected: None,
+        }
     }
 }
 
@@ -1964,7 +2011,20 @@ impl Body for DataBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         loop {
-            match std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx)) {
+            #[cfg(feature = "waf")]
+            let buffered = self
+                .inspected
+                .as_mut()
+                .and_then(|prefix| prefix.frames.pop_front())
+                .map(Ok);
+            #[cfg(not(feature = "waf"))]
+            let buffered = None;
+            let frame = if let Some(frame) = buffered {
+                Some(frame)
+            } else {
+                std::task::ready!(Pin::new(&mut self.inner).poll_frame(cx))
+            };
+            match frame {
                 Some(Ok(frame)) if frame.is_trailers() => {
                     if self.trailers {
                         let mut fields = frame.into_trailers().expect("trailer frame");
@@ -1998,11 +2058,35 @@ impl Body for DataBody {
     }
 
     fn is_end_stream(&self) -> bool {
+        #[cfg(feature = "waf")]
+        if self
+            .inspected
+            .as_ref()
+            .is_some_and(|prefix| !prefix.frames.is_empty())
+        {
+            return false;
+        }
         self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let hint = self.inner.size_hint();
+        #[cfg(feature = "waf")]
+        if let Some(prefix) = &self.inspected {
+            let queued: u64 = prefix
+                .frames
+                .iter()
+                .filter_map(Frame::data_ref)
+                .map(|data| data.len() as u64)
+                .sum();
+            let mut combined = SizeHint::new();
+            combined.set_lower(hint.lower().saturating_add(queued));
+            if let Some(upper) = hint.upper().and_then(|upper| upper.checked_add(queued)) {
+                combined.set_upper(upper);
+            }
+            return combined;
+        }
+        hint
     }
 }
 

@@ -117,11 +117,15 @@ impl Module {
     /// Loads `knock.json`, normalizes it (problems are logged, not fatal)
     /// and prepares the engine plus route state.
     pub fn new(store: Arc<ConfigStore>, deps: Deps) -> Result<Self> {
-        let mut config = match store.load::<FileConfig>(CONFIG_NAME)? {
+        let config = match store.load::<FileConfig>(CONFIG_NAME)? {
             Loaded::Found(config) => normalize(config),
             Loaded::Missing => FileConfig::default(),
         };
-        config = normalize(config);
+        Self::from_config(store, config, deps)
+    }
+
+    pub fn from_config(store: Arc<ConfigStore>, config: FileConfig, deps: Deps) -> Result<Self> {
+        let config = normalize(config);
         for problem in validate(&config) {
             tracing::warn!(
                 field = %problem.field,
@@ -129,23 +133,13 @@ impl Module {
                 "knock.json has a problem; fix it in the management UI"
             );
         }
-        let clock = deps.clock.clone().unwrap_or_else(engine::system_clock);
-        let started = (clock)();
         let hooks = Hooks {
             open_window: deps.open_window,
             close_window: deps.close_window,
             events: deps.events,
             bans: deps.bans,
         };
-        let grants = Arc::new(Grants::new());
-        let engine = Engine::new(
-            Arc::clone(&grants),
-            ReplayCache::new(started),
-            RateLimiter::new(),
-            hooks,
-            clock,
-        );
-        engine.apply_config(None, &config);
+        let engine = Engine::from_config(&config, hooks, deps.clock);
         let persist_store = Arc::clone(&store);
         let persist: PersistFn = Arc::new(move |config: &FileConfig| {
             persist_store

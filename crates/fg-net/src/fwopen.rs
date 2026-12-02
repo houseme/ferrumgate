@@ -1024,12 +1024,12 @@ impl Group {
 fn group_worker(shared: Arc<GroupShared>) {
     loop {
         let key = {
-            let st = lock(&shared.state);
-            st.pending.first().cloned()
-        };
-        let Some(key) = key else {
-            lock(&shared.state).running = false;
-            return;
+            let mut state = lock(&shared.state);
+            let Some(key) = state.pending.first().cloned() else {
+                state.running = false;
+                return;
+            };
+            key
         };
         let _op = lock(&shared.op);
         {

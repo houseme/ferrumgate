@@ -188,3 +188,138 @@ async fn knock_inventory_is_opt_in_scoped_and_read_only() -> Result<()> {
     child.kill().await?;
     Ok(())
 }
+
+#[cfg(feature = "mod-protoroute")]
+#[tokio::test]
+async fn directory_receiver_admits_only_the_requested_port_until_expiry() -> Result<()> {
+    use fg_knock::{Access, HmacType, Proto, client::generate_key, spa};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, UdpSocket},
+    };
+
+    const STATUS: &str = "/api/knock/status";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    AccountManager::open(store.clone(), Some("Fixture-knock$321"))?;
+    let tokens = TokenManager::open(store.clone(), ["knock".into()], std::time::Instant::now())?;
+    let read = token(&tokens, "knock-reader", "knock:read")?;
+    drop(tokens);
+    let upstream = TcpListener::bind("127.0.0.1:0").await?;
+    let first = TcpListener::bind("127.0.0.1:0").await?;
+    let second = TcpListener::bind("127.0.0.1:0").await?;
+    let receiver = TcpListener::bind("127.0.0.1:0").await?;
+    let a = first.local_addr()?;
+    let b = second.local_addr()?;
+    let spa_address = receiver.local_addr()?;
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let address = udp.local_addr()?;
+    let enc = generate_key(32);
+    let mac = generate_key(64);
+    let credential = spa::Key::from_base64(&enc, &mac, HmacType::Sha256)
+        .map_err(|error| anyhow::anyhow!("fixture key: {error:?}"))?;
+    store.save("knock", &json!({
+        "settings":{"runtimeEnable":true,"autoFirewall":false,"port":address.port()},
+        "rules":[{"enable":true,"key":"admit","name":"Fixture grants","user":"fixture","requireAddr":true,
+            "timeout":2,"ports":[format!("tcp/{}",a.port()),format!("tcp/{}",b.port())],"encKey":enc,"hmacKey":mac}]
+    }))?;
+    store.save("protoroute", &json!({"rules":[{
+        "key":"relay","name":"Fixture relay","enable":true,"knock":"admit",
+        "listenAddress":"127.0.0.1","protocols":["tcp4"],"listenPorts":format!("{},{}",a.port(),b.port()),
+        "targetAddresses":["127.0.0.1"],"targetPorts":upstream.local_addr()?.port().to_string(),
+        "routes":[{"name":"fixture HTTP","protocol":"http","targetAddresses":["127.0.0.1"],"targetPort":upstream.local_addr()?.port()}]
+    },{
+        "key":"spa","name":"Fixture SPA receiver","enable":true,
+        "listenAddress":"127.0.0.1","protocols":["tcp4"],"listenPorts":spa_address.port().to_string(),
+        "routes":[{"name":"fixture SPA","protocol":"spa"}]
+    }]}))?;
+    drop((first, second, receiver, udp));
+    let (mut child, admin) = start(&store).await?;
+    timeout(DEADLINE, async {
+        loop {
+            let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+            if status["udpListening"] == true {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    let closed = |addr| async move {
+        let mut stream = TcpStream::connect(addr).await?;
+        let read = timeout(DEADLINE, stream.read(&mut [0])).await?;
+        assert_eq!(read?, 0);
+        Ok::<_, anyhow::Error>(())
+    };
+    closed(a).await?;
+    // Managed receivers exclude the launch second from their replay window.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let sender = UdpSocket::bind("127.0.0.1:0").await?;
+    let mut message = spa::Message {
+        rand: "0123456789012345".into(),
+        user: "unrecognized".into(),
+        timestamp: OffsetDateTime::now_utc().unix_timestamp(),
+        version: "3.0.0".into(),
+        msg_type: spa::MsgType::Access,
+        addr: Some(a.ip()),
+        access: vec![Access::new(Proto::Tcp, a.port())],
+        nat: None,
+        server_auth: None,
+        client_timeout: None,
+        digest: String::new(),
+    };
+    let encode = |message: &spa::Message| {
+        spa::encode_random(message, &credential)
+            .map_err(|error| anyhow::anyhow!("fixture packet: {error:?}"))
+    };
+    sender.send_to(&encode(&message)?, address).await?;
+    assert_eq!(
+        request(admin, Method::GET, STATUS, Some(&read)).await?.1["grants"],
+        0
+    );
+    message.user = "fixture".into();
+    message.rand = "0123456789012346".into();
+    let packet = encode(&message)?;
+    sender.send_to(&packet, address).await?;
+    timeout(DEADLINE, async {
+        loop {
+            if request(admin, Method::GET, STATUS, Some(&read)).await?.1["grants"] == 1 {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    closed(b).await?;
+    let mut client = TcpStream::connect(a).await?;
+    let frame = b"GET / HTTP/1.1\r\nHost: fixture.test\r\n\r\n";
+    client.write_all(frame).await?;
+    let (mut backend, _) = timeout(DEADLINE, upstream.accept()).await??;
+    let mut forwarded = vec![0; frame.len()];
+    timeout(DEADLINE, backend.read_exact(&mut forwarded)).await??;
+    assert_eq!(forwarded, frame);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    sender.send_to(&packet, address).await?;
+    closed(a).await?;
+    message.timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    message.rand = "0123456789012347".into();
+    let mut tcp_packet = encode(&message)?;
+    let mut spa_client = TcpStream::connect(spa_address).await?;
+    tcp_packet.push(b'\n');
+    spa_client.write_all(&tcp_packet).await?;
+    assert_eq!(timeout(DEADLINE, spa_client.read(&mut [0])).await??, 0);
+    assert_eq!(
+        request(admin, Method::GET, STATUS, Some(&read)).await?.1["grants"],
+        1
+    );
+    child.kill().await?;
+    let (mut restarted, admin) = start(&store).await?;
+    sender.send_to(&packet, address).await?;
+    assert_eq!(
+        request(admin, Method::GET, STATUS, Some(&read)).await?.1["grants"],
+        0
+    );
+    closed(a).await?;
+    restarted.kill().await?;
+    Ok(())
+}

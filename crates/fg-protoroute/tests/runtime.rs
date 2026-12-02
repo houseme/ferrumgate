@@ -207,14 +207,24 @@ struct MockKnock {
 }
 
 impl KnockProvider for MockKnock {
-    fn is_open(&self, rule_key: &str, peer: IpAddr) -> bool {
+    fn has_rule(&self, _rule_key: &str) -> bool {
+        true
+    }
+
+    fn is_open(&self, rule_key: &str, peer: IpAddr, _listen_port: u16) -> bool {
         self.grants
             .lock()
             .unwrap()
             .contains(&(rule_key.to_owned(), peer.to_canonical()))
     }
 
-    fn handle_spa(&self, peer: IpAddr, listen_port: u16, packet: &[u8]) {
+    fn handle_spa<'a>(
+        &'a self,
+        peer: SocketAddr,
+        listen_port: u16,
+        packet: &'a [u8],
+    ) -> fg_core::check::BoxFut<'a, ()> {
+        let peer = peer.ip();
         self.spa_received
             .lock()
             .unwrap()
@@ -225,6 +235,7 @@ impl KnockProvider for MockKnock {
                 .unwrap()
                 .insert((key, peer.to_canonical()));
         }
+        Box::pin(std::future::ready(()))
     }
 }
 

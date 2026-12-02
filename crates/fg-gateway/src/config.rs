@@ -133,6 +133,8 @@ pub(crate) struct ProxyLocation {
 
 /// The WP-23 per-site reverse-proxy options, compiled once per site.
 pub(crate) struct SiteProxyOptions {
+    #[cfg(feature = "waf")]
+    pub waf: String,
     /// Send the target address as `Host` (legacy behavior) instead of
     /// keeping the client's `Host`.
     pub use_target_host: bool,
@@ -197,6 +199,8 @@ pub(crate) struct SiteProxyOptions {
 impl Default for SiteProxyOptions {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "waf")]
+            waf: String::new(),
             use_target_host: true,
             forwarded_headers: true,
             connect_timeout: None,

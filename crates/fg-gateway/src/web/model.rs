@@ -292,6 +292,9 @@ pub struct Site {
     /// Record selected response metadata for this site in the Web log.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub access_log: bool,
+    /// Optional WAF instance key for this proxy site.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub waf: String,
     /// Empty allow list = CORS disabled.
     pub cors: CorsSite,
     /// At most 16 entries.
@@ -425,6 +428,7 @@ impl Default for Site {
             compression: None,
             rate_limit: None,
             access_log: false,
+            waf: String::new(),
             cors: Default::default(),
             identity_headers: Vec::new(),
             user_routes: Vec::new(),
