@@ -210,19 +210,25 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         spec["paths"]["/api/status"]["get"]["x-required-scope"],
         "status:read"
     );
-    let start = "/api/docker/security/container-start/{id}";
-    assert_eq!(spec["paths"][start]["post"]["x-required-scope"], "!denied");
-    assert_eq!(spec["paths"][start]["post"]["x-token-allowed"], false);
-    assert!(markdown.contains(start));
+    for path in [
+        "/api/docker/security/container-start/{id}",
+        "/api/docker/security/container-stop/{id}",
+    ] {
+        assert_eq!(spec["paths"][path]["post"]["x-required-scope"], "!denied");
+        assert_eq!(spec["paths"][path]["post"]["x-token-allowed"], false);
+        assert!(markdown.contains(path));
+    }
     let native_mutations_supported = cfg!(any(
         target_os = "linux",
         target_os = "android",
         target_vendor = "apple"
     ));
-    for path in [
+    const NATIVE_STORAGE_MUTATIONS: [&str; 3] = [
         "/api/storage/files/{key}/rename",
+        "/api/storage/files/{key}/copy",
         "/api/storage/files/{key}/upload",
-    ] {
+    ];
+    for path in NATIVE_STORAGE_MUTATIONS {
         assert_eq!(markdown.contains(path), native_mutations_supported);
         if native_mutations_supported {
             assert_eq!(
@@ -275,32 +281,39 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             .iter()
             .any(|prefix| path.starts_with(prefix))
     });
-    let mut optional_paths = serde_json::Value::Object(std::mem::take(paths));
-    optional_paths.sort_all_objects();
-    let fingerprint =
-        HEXLOWER.encode(digest(&SHA256, &serde_json::to_vec(&optional_paths)?).as_ref());
-    let (file, expected) = if native_mutations_supported {
-        (
+    let check_snapshot = |file: &str, expected: &str, paths: &serde_json::Map<String, Value>| {
+        let mut optional_paths = Value::Object(paths.clone());
+        optional_paths.sort_all_objects();
+        let fingerprint =
+            HEXLOWER.encode(digest(&SHA256, &serde_json::to_vec(&optional_paths)?).as_ref());
+        if std::env::var_os("FERRUMGATE_UPDATE_API_SNAPSHOT").is_some_and(|value| value == "1") {
+            let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+            std::fs::write(fixtures.join(file), format!("{fingerprint}\n"))?;
+        } else {
+            assert_eq!(
+                fingerprint,
+                expected.trim_end(),
+                "Optional OpenAPI fingerprint mismatch for {file}"
+            );
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    if native_mutations_supported {
+        check_snapshot(
             "admin-api.optional.openapi.sha256",
             include_str!("fixtures/admin-api.optional.openapi.sha256"),
-        )
-    } else {
-        (
-            "admin-api.optional-portable.openapi.sha256",
-            include_str!("fixtures/admin-api.optional-portable.openapi.sha256"),
-        )
-    };
-    if std::env::var_os("FERRUMGATE_UPDATE_API_SNAPSHOT").is_some_and(|value| value == "1") {
-        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-        std::fs::write(fixtures.join(file), format!("{fingerprint}\n"))?;
-    } else {
-        assert_eq!(
-            fingerprint,
-            expected.trim_end(),
-            "Optional OpenAPI fingerprint mismatch"
-        );
+            paths,
+        )?;
+        // Portable Unix mounts the same catalog without native storage mutations.
+        for path in NATIVE_STORAGE_MUTATIONS {
+            paths.remove(path);
+        }
     }
-    Ok(())
+    check_snapshot(
+        "admin-api.optional-portable.openapi.sha256",
+        include_str!("fixtures/admin-api.optional-portable.openapi.sha256"),
+        paths,
+    )
 }
 
 #[cfg(all(feature = "mod-frp", feature = "mod-cloudflared"))]
@@ -414,6 +427,12 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
         for (module, path, method, scope) in [
             ("cron", "/api/cron/tasks", "get", "cron:read"),
             ("cron", "/api/cron/tasks/{key}/remark", "put", "cron:write"),
+            (
+                "cron",
+                "/api/cron/tasks/{key}/schedule",
+                "put",
+                "cron:write",
+            ),
             ("perf", "/api/perf/overview", "get", "perf:read"),
             ("perf", "/api/perf/rules/{key}", "put", "perf:write"),
         ] {
@@ -470,7 +489,7 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                 .filter(|route| route.starts_with(&prefix))
                 .collect();
             if selected.contains(&provider) {
-                let pause = usize::from(provider == "tailscale");
+                let pause = usize::from(matches!(provider, "tailscale" | "netbird"));
                 assert_eq!(routes.len(), expected_routes.len() + pause);
                 for route in &expected_routes {
                     assert!(markdown.contains(route.as_str()));
@@ -480,11 +499,14 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                     );
                     assert_eq!(paths[route]["get"]["x-token-allowed"], true);
                 }
-                if provider == "tailscale" {
-                    let route = "/api/tailscale/instance/pause";
-                    assert!(markdown.contains(route));
-                    assert_eq!(paths[route]["put"]["x-required-scope"], "tailscale:write");
-                    assert_eq!(paths[route]["put"]["x-token-allowed"], true);
+                if pause != 0 {
+                    let route = format!("{prefix}instance/pause");
+                    assert!(markdown.contains(&route));
+                    assert_eq!(
+                        paths[&route]["put"]["x-required-scope"],
+                        format!("{provider}:write")
+                    );
+                    assert_eq!(paths[&route]["put"]["x-token-allowed"], true);
                 }
             } else {
                 assert!(routes.is_empty(), "unexpected routes for {provider}");
@@ -542,6 +564,7 @@ fn api_docs_exports_selected_nettools_and_wol_routes_without_loading_deployment(
             ("wol", "/api/wol/devices", "get", "wol:read"),
             ("wol", "/api/wol/devices/{key}/readiness", "get", "wol:read"),
             ("wol", "/api/wol/devices/{key}/wake", "post", "wol:write"),
+            ("wol", "/api/wol/devices/{key}/status", "post", "wol:write"),
             ("wol", "/api/wol/devices-group", "put", "wol:write"),
             ("wol", "/api/wol/settings", "get", "wol:read"),
         ] {
@@ -559,6 +582,11 @@ fn api_docs_exports_selected_nettools_and_wol_routes_without_loading_deployment(
             } else {
                 assert!(spec["paths"][path].is_null(), "unexpected {path}");
             }
+        }
+        if modules.contains(&"wol") {
+            let status = &spec["paths"]["/api/wol/devices/{key}/status"]["post"];
+            assert_eq!(status["x-upload-max-bytes"], 1);
+            assert!(status["requestBody"].is_null());
         }
         assert!(spec["paths"]["/api/frp/status"].is_null());
         assert!(!markdown.contains("127.0.0.1:9"));
@@ -709,6 +737,7 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
 
         let download = &spec["paths"]["/api/system/backup"]["get"];
         let preflight = &spec["paths"]["/api/system/restore/preflight"]["post"];
+        let upload_recheck = &spec["paths"]["/api/system/restore/preflight/recheck"]["post"];
         let recheck = &spec["paths"]["/api/backup/local/{name}/preflight/recheck"]["post"];
         if cfg!(unix) && modules.contains(&"backup") {
             assert_eq!(download["x-token-allowed"], false);
@@ -719,19 +748,32 @@ fn api_docs_exports_selected_backup_and_notification_routes() -> Result<()> {
                 fg_backup::limits::MAX_UPLOAD_BYTES as u64
             );
             assert!(markdown.contains("/api/system/restore/preflight"));
+            assert!(markdown.contains("/api/system/restore/preflight/recheck"));
+            assert_eq!(upload_recheck["x-token-allowed"], false);
+            assert_eq!(
+                upload_recheck["x-upload-max-bytes"],
+                fg_backup::limits::MAX_UPLOAD_BYTES as u64
+            );
             assert_eq!(recheck["x-token-allowed"], false);
             assert_eq!(recheck["x-upload-max-bytes"], 4 * 1024);
         } else {
             assert!(download.is_null());
             assert!(preflight.is_null());
+            assert!(upload_recheck.is_null());
             assert!(recheck.is_null());
         }
-        let bearer = &spec["paths"]["/api/notify/channels/{key}/webhook-bearer"];
-        if modules.contains(&"notify") {
-            assert_eq!(bearer["get"]["x-required-scope"], "notify:read");
-            assert_eq!(bearer["put"]["x-token-allowed"], false);
-        } else {
-            assert!(bearer.is_null());
+        for path in [
+            "/api/notify/channels/{key}/webhook-bearer",
+            "/api/notify/channels/{key}/webhook-timeout",
+        ] {
+            let route = &spec["paths"][path];
+            if modules.contains(&"notify") {
+                assert_eq!(route["get"]["x-required-scope"], "notify:read");
+                assert_eq!(route["put"]["x-token-allowed"], false);
+                assert!(markdown.contains(path));
+            } else {
+                assert!(route.is_null(), "unexpected {path}");
+            }
         }
         assert!(spec["paths"]["/api/storage/mounts"].is_null());
         assert!(spec["paths"]["/api/backup/secrets"].is_null());
@@ -794,9 +836,23 @@ fn api_docs_exports_selected_file_service_routes() -> Result<()> {
         for (module, path, method, scope) in [
             ("webdav", "/api/webdav/settings", "get", "webdav:read"),
             ("webdav", "/api/webdav/settings", "put", "webdav:write"),
+            (
+                "webdav",
+                "/api/webdav/shared-user-access/{name}",
+                "get",
+                "webdav:read",
+            ),
+            (
+                "webdav",
+                "/api/webdav/shared-user-access/{name}",
+                "put",
+                "webdav:write",
+            ),
             ("ftp", "/api/ftp/settings", "get", "ftp:read"),
             ("ftp", "/api/ftp/settings/preview", "post", "ftp:write"),
             ("smb", "/api/smb/status", "get", "smb:read"),
+            ("smb", "/api/smb/settings/encryption", "get", "smb:read"),
+            ("smb", "/api/smb/settings/encryption", "put", "smb:write"),
             ("smb", "/api/smb/users/{name}/remark", "put", "smb:write"),
         ] {
             let present = selected.contains(&module);
