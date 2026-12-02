@@ -9,7 +9,9 @@ use axum::{
 use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
-use fg_ftp::{CONFIG_NAME, Module, RoutesState, RuntimeStatus, Settings, routes, validate};
+use fg_ftp::{
+    CONFIG_NAME, Module, RoutesState, RuntimeStatus, Settings, TlsMode, routes, validate,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
@@ -84,6 +86,16 @@ struct SettingsUpdate {
     passive_end: Option<u16>,
     idle_timeout: Option<u32>,
     connection_timeout: Option<u32>,
+    #[serde(default, deserialize_with = "provided_tls_mode")]
+    tls_mode: Option<TlsMode>,
+    #[serde(default, deserialize_with = "provided_tls_mode")]
+    expected_tls_mode: Option<TlsMode>,
+}
+
+fn provided_tls_mode<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<TlsMode>, D::Error> {
+    TlsMode::deserialize(value).map(Some)
 }
 
 enum SettingsOperation {
@@ -102,6 +114,7 @@ struct ListenerPreview {
     passive_end: u16,
     idle_timeout: u32,
     connection_timeout: u32,
+    tls_mode: TlsMode,
 }
 
 #[derive(Serialize)]
@@ -151,6 +164,7 @@ async fn settings_view(
                     passive_end: candidate.passive_end,
                     idle_timeout: candidate.idle_timeout,
                     connection_timeout: candidate.connection_timeout,
+                    tls_mode: candidate.tls_mode,
                 })
                 .into_response());
             }
@@ -225,6 +239,36 @@ fn apply_settings_update(
     mut config: Settings,
     update: SettingsUpdate,
 ) -> Result<(Settings, bool), ApiError> {
+    let tls_mode = match (update.tls_mode, update.expected_tls_mode) {
+        (None, None) => config.tls_mode,
+        (None, Some(_)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "expectedTlsMode requires tlsMode",
+            ));
+        }
+        (Some(_), None) => {
+            return Err(ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "changing tlsMode requires expectedTlsMode",
+            ));
+        }
+        (Some(_), Some(expected)) if expected != config.tls_mode => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "FTP TLS mode has changed; read it and retry",
+            ));
+        }
+        (Some(requested), Some(_))
+            if config.tls_mode.requires_tls() && !requested.requires_tls() =>
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "FTP settings cannot make mandatory TLS optional",
+            ));
+        }
+        (Some(requested), Some(_)) => requested,
+    };
     let enable = update.enable.unwrap_or(config.enable);
     let port = update.port.unwrap_or(config.port);
     let passive_start = update.passive_start.unwrap_or(config.passive_start);
@@ -263,6 +307,7 @@ fn apply_settings_update(
         && passive_end == config.passive_end
         && idle_timeout == config.idle_timeout
         && connection_timeout == config.connection_timeout
+        && tls_mode == config.tls_mode
     {
         return Ok((config, false));
     }
@@ -273,6 +318,7 @@ fn apply_settings_update(
     config.passive_end = passive_end;
     config.idle_timeout = idle_timeout;
     config.connection_timeout = connection_timeout;
+    config.tls_mode = tls_mode;
     Ok((config, true))
 }
 

@@ -129,6 +129,8 @@ async fn send(
 async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certificates() -> Result<()>
 {
     const NAME: &str = "ftp.fixture.test";
+    const SETTINGS: &str = "/api/ftp/settings";
+    const PREVIEW: &str = "/api/ftp/settings/preview";
     let temporary = tempfile::tempdir()?;
     let directory = temporary.path().join("private");
     let shared = temporary.path().join("share");
@@ -141,7 +143,7 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
     let password = "Fixture-FTPS-credential";
     store.save(
         "ftp",
-        &json!({"enable": true, "tlsMode": 1, "port": address.port(), "users": [{
+        &json!({"enable": true, "tlsMode": 0, "port": address.port(), "users": [{
             "name": "fixture", "password": bcrypt::hash(password, 4)?, "root": shared
         }]}),
     )?;
@@ -161,17 +163,24 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
         Ok(())
     };
     save_certificate(&certificate, &key)?;
+    let tokens = TokenManager::open(store.clone(), ["ftp".into()], Instant::now())?;
+    let token = |level| {
+        tokens.create(
+            TokenInput {
+                name: format!("ftp-ftps-{level}"),
+                scopes: vec![format!("ftp:{level}")],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            OffsetDateTime::now_utc(),
+        )
+    };
+    let (_, read) = token("read")?;
+    let (_, write) = token("write")?;
+    drop(tokens);
     drop(reserved);
-    let (mut server, _admin, _stderr) = start(&directory).await?;
-
-    let mut roots = RootCertStore::empty();
-    roots.add(certificate.der().clone())?;
-    roots.add(replacement.der().clone())?;
-    let client = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let connector = TlsConnector::from(Arc::new(client));
+    let (mut server, admin, _stderr) = start(&directory).await?;
     let open_control = async || -> Result<_> {
         let stream = timeout(DEADLINE, async {
             loop {
@@ -186,6 +195,83 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
         reply(&mut control, "220").await?;
         Ok(control)
     };
+    let update = json!({"tlsMode":1,"expectedTlsMode":0});
+    let before = store.load_raw("ftp")?.context("initial FTP config")?;
+    assert_eq!(
+        http(admin, Method::PUT, SETTINGS, Some(&read), Some(&update))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    for (method, path) in [(Method::POST, PREVIEW), (Method::PUT, SETTINGS)] {
+        for (invalid, expected) in [
+            (json!({"tlsMode":1}), StatusCode::PRECONDITION_REQUIRED),
+            (json!({"expectedTlsMode":0}), StatusCode::BAD_REQUEST),
+            (
+                json!({"tlsMode":1,"expectedTlsMode":2}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!({"tlsMode":null,"expectedTlsMode":0}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            assert_eq!(
+                http(admin, method.clone(), path, Some(&write), Some(&invalid))
+                    .await?
+                    .0,
+                expected,
+                "{path}: {invalid}"
+            );
+        }
+    }
+    let (status, _, preview) =
+        http(admin, Method::POST, PREVIEW, Some(&write), Some(&update)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&preview)?["tlsMode"], 1);
+    assert_eq!(store.load_raw("ftp")?.as_deref(), Some(before.as_slice()));
+    assert!(store.versions("ftp")?.is_empty());
+    let (status, headers, staged) =
+        http(admin, Method::PUT, SETTINGS, Some(&write), Some(&update)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    let staged: Value = serde_json::from_slice(&staged)?;
+    assert_eq!(staged["tlsMode"], 1);
+    assert_eq!(staged["status"]["tlsMode"], 0);
+    let raw = store.load_raw("ftp")?.context("staged FTP config")?;
+    let mut expected: fg_ftp::Settings = serde_json::from_slice(&before)?;
+    expected.tls_mode = fg_ftp::TlsMode::MandatoryExplicit;
+    assert_eq!(serde_json::from_slice::<fg_ftp::Settings>(&raw)?, expected);
+    assert_eq!(
+        http(
+            admin,
+            Method::PUT,
+            SETTINGS,
+            Some(&write),
+            Some(&json!({"tlsMode":0,"expectedTlsMode":1}))
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(store.load_raw("ftp")?.as_deref(), Some(raw.as_slice()));
+    let versions = store.versions("ftp")?;
+    assert_eq!(versions.len(), 1);
+    assert_eq!(store.read_version("ftp", &versions[0].id)?, before);
+    let mut plain = open_control().await?;
+    send(&mut plain, "USER fixture\r\n", "331 ").await?;
+    drop(plain);
+    server.kill().await?;
+    let (mut server, _admin, _stderr) = start(&directory).await?;
+
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate.der().clone())?;
+    roots.add(replacement.der().clone())?;
+    let client = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client));
     let secure = async |mut control: BufReader<TcpStream>, name: &'static str| -> Result<_> {
         send(&mut control, "AUTH TLS\r\n", "234").await?;
         Ok(timeout(
@@ -195,6 +281,9 @@ async fn directory_ftps_requires_private_passive_transfers_and_uses_live_certifi
         .await??)
     };
 
+    let mut plain = open_control().await?;
+    send(&mut plain, "USER fixture\r\n", "530 ").await?;
+    drop(plain);
     assert!(secure(open_control().await?, "127.0.0.1").await.is_err());
     assert!(
         secure(open_control().await?, "unknown.fixture.test")
@@ -533,7 +622,7 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
         json!({"listenIp":"192.0.2.1"}),
         json!({"passiveStart":2200}),
         json!({"passiveStart":2201,"passiveEnd":2200}),
-        json!({"tlsMode":1}),
+        json!({"tlsMode":1,"expectedTlsMode":0,"enable":true}),
         json!({"users":[]}),
     ] {
         assert_eq!(
@@ -595,6 +684,7 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
     assert!(!headers.contains_key("x-ferrumgate-activation"));
     preview["idleTimeout"] = json!(900);
     preview["connectionTimeout"] = json!(30);
+    preview["tlsMode"] = json!(0);
     assert_eq!(serde_json::from_slice::<Value>(&bytes)?, preview);
     assert_eq!(store.load_raw("ftp")?.as_deref(), Some(original.as_slice()));
     assert_eq!(store.versions("ftp")?.len(), before_preview);
