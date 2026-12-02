@@ -157,7 +157,7 @@ fn push_query_value(path: &mut String, value: &str) {
     }
 }
 
-fn valid_date(date: &str) -> bool {
+pub(super) fn valid_date(date: &str) -> bool {
     if date.is_empty() {
         return true;
     }

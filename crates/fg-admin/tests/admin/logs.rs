@@ -124,6 +124,75 @@ async fn exact_log_level_selects_the_retained_source_before_the_limit() -> Resul
 }
 
 #[tokio::test]
+async fn utc_log_day_keeps_the_same_bounds_for_older_pages_and_export() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let record = |seq, time, source, level| {
+        json!({"seq":seq,"time":time,"source":source,"level":level,"message":"fixture"}).to_string()
+            + "\n"
+    };
+    fs::write(
+        directory.path().join("gately.log.1"),
+        [
+            record(1, "2026-12-01T23:59:59.999999999Z", "fgate", "warn"),
+            record(2, "2026-12-02T00:00:00Z", "fgate", "warn"),
+            record(3, "2026-12-02T00:00:00Z", "server", "warn"),
+        ]
+        .concat(),
+    )?;
+    fs::write(
+        directory.path().join("gately.log"),
+        [
+            record(4, "2026-12-02T23:59:59.999999999Z", "fgate", "warn"),
+            record(5, "2026-12-02T23:59:59.999999999Z", "fgate", "info"),
+            record(6, "2026-12-03T00:00:00Z", "fgate", "warn"),
+        ]
+        .concat(),
+    )?;
+    let logs = Logs::start(
+        Options {
+            directory: Some(directory.path().to_owned()),
+            ..Options::default()
+        },
+        std::io::sink(),
+    )?;
+    let router = ApiRouter::new(log_principal)
+        .with_logs(logs.handle())
+        .finish();
+    let server = Server::start(router.router).await?;
+    let filter =
+        "source=fgate&exactLevel=warn&from=2026-12-02T00:00:00Z&to=2026-12-02T23:59:59.999999999Z";
+    let query = format!("/api/logs?limit=1&{filter}");
+    for (cursor, seq) in [("", 4), ("&before=4", 2)] {
+        let page = format!("{query}{cursor}");
+        let (status, _, rows) = server.call("GET", &page, &ROOT, Body::empty()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["seq"], seq);
+    }
+    let (status, _, rows) = server
+        .call("GET", &format!("{query}&before=2"), &ROOT, Body::empty())
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rows, json!([]));
+    let (status, _, exported) = server
+        .call_raw(
+            "GET",
+            &format!("/api/logs/export?{filter}&format=jsonl"),
+            &ROOT,
+            Body::empty(),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let seq = serde_json::Deserializer::from_slice(&exported)
+        .into_iter::<Value>()
+        .map(|entry| Ok(entry?["seq"].as_u64().unwrap()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(seq, [2, 4]);
+    logs.shutdown(Duration::from_secs(3))?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn log_queries_exports_and_clear_enforce_the_same_scope() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let record = |seq, source, message, fields| {
