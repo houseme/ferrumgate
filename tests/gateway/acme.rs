@@ -691,6 +691,68 @@ async fn pebble_directory_http01_registers_with_eab_and_renews_without_it() -> R
     directory_http01_lifecycle(true).await
 }
 
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_http01_resumes_an_unfinished_order() -> Result<()> {
+    let gate = Arc::new(DnsValidationGate::default());
+    let ca = pebble_with_dns_gate(false, Some(gate.clone())).await?;
+    let directory = tempfile::tempdir()?;
+    let state = directory.path().join("issuer");
+    std::fs::create_dir(&state)?;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "listeners":[{"key":"edge","enable":true,"listenIp":"127.0.0.1","port":0,"tls":true,
+                "sites":[{"key":"app","enable":true,"domains":["acme.example.test"],
+                          "siteType":"text","textBody":"secured"}]}]
+        }))?,
+    )?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "certs":[{"key":"issuer","remark":"issuer","enable":true,"source":"acme",
+                "acme":{"domains":["acme.example.test"],"challenge":"http","acceptTerms":true,
+                    "email":"ops@example.test","stateDir":"issuer","network":"tcp4","httpPort":ca.challenge.port(),
+                    "ca":"custom","directoryUrl":format!("https://localhost:{}/dir",ca.api.port()),
+                    "caFile":ca.files.path().join("ca.pem")}}]
+        }))?,
+    )?;
+
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    timeout(DEADLINE, gate.observed.notified())
+        .await
+        .context("Pebble did not start HTTP-01 validation")?;
+    let journal = state.join("http-order.json");
+    let saved = std::fs::read(&journal)?;
+    let order: Value = serde_json::from_slice(&saved)?;
+    assert!(order["url"].as_str().unwrap().contains("/my-order/"));
+    assert_eq!(order["domains"], json!(["acme.example.test"]));
+    assert_eq!(
+        std::fs::metadata(&journal)?.permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!state.join("identity.pem").exists());
+    gateway.signal("-TERM").await?;
+    gateway.wait_exit().await?;
+
+    let mut restarted = Gateway::spawn_directory(gateway.dir).await?;
+    restarted.wait_log("ACME HTTP-01 order resumed").await?;
+    assert_eq!(std::fs::read(&journal)?, saved);
+    gate.release.notify_one();
+    restarted.wait_log("ACME certificate installed").await?;
+    wait_for_directory_certificate(restarted.addr, ca.root.clone()).await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&journal)?)?,
+        Value::Null
+    );
+    restarted.signal("-TERM").await?;
+    restarted.wait_exit().await?;
+    Ok(())
+}
+
 async fn directory_http01_lifecycle(require_eab: bool) -> Result<()> {
     let ca = pebble(require_eab).await?;
     let directory = tempfile::tempdir()?;
@@ -996,7 +1058,17 @@ struct Pebble {
     _dns_server: tokio::process::Child,
 }
 
+#[derive(Default)]
+struct DnsValidationGate {
+    observed: Notify,
+    release: Notify,
+}
+
 async fn pebble(eab: bool) -> Result<Pebble> {
+    pebble_with_dns_gate(eab, None).await
+}
+
+async fn pebble_with_dns_gate(eab: bool, gate: Option<Arc<DnsValidationGate>>) -> Result<Pebble> {
     let files = tempfile::tempdir()?;
     let api = free_tcp()?;
     let management = free_tcp()?;
@@ -1050,11 +1122,15 @@ async fn pebble(eab: bool) -> Result<Pebble> {
             challenge.port()
         ),
     )?;
+    let validation_dns = match gate {
+        Some(gate) => gate_dns(dns, gate).await?,
+        None => dns,
+    };
     let mut pebble = Command::new(std::env::var_os("FGATE_PEBBLE").unwrap_or("pebble".into()))
         .arg("-config")
         .arg(&pebble_file)
         .arg("-dnsserver")
-        .arg(dns.to_string())
+        .arg(validation_dns.to_string())
         .env("PEBBLE_VA_NOSLEEP", "1")
         .env("PEBBLE_WFE_NONCEREJECT", "0")
         .env("PEBBLE_AUTHZREUSE", "0")
@@ -1085,6 +1161,28 @@ async fn pebble(eab: bool) -> Result<Pebble> {
         _pebble: pebble,
         _dns_server: dns_server,
     })
+}
+
+async fn gate_dns(resolver: SocketAddr, gate: Arc<DnsValidationGate>) -> Result<SocketAddr> {
+    // Pebble uses TCP for its explicitly configured validation resolver.
+    let incoming = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = incoming.local_addr()?;
+    tokio::spawn(async move {
+        let mut paused = true;
+        while let Ok((mut stream, _)) = incoming.accept().await {
+            if paused {
+                gate.observed.notify_one();
+                gate.release.notified().await;
+                paused = false;
+            }
+            tokio::spawn(async move {
+                if let Ok(mut upstream) = TcpStream::connect(resolver).await {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                }
+            });
+        }
+    });
+    Ok(address)
 }
 
 fn free_tcp() -> Result<SocketAddr> {

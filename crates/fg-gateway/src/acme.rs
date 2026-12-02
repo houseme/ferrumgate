@@ -25,8 +25,9 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use instant_acme::{
-    Account, AccountCredentials, AuthorizationStatus, ChallengeType, ExternalAccountKey,
-    Identifier, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    Account, AccountCredentials, AuthorizationStatus, AuthorizedIdentifier, ChallengeStatus,
+    ChallengeType, ExternalAccountKey, Identifier, NewAccount, NewOrder, Order, OrderStatus,
+    RetryPolicy,
 };
 use rustls::{
     crypto::aws_lc_rs,
@@ -52,6 +53,7 @@ use crate::{
 const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 const STAGING_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 const ACCOUNT_FILE: &str = "account.json";
+const HTTP_ORDER_FILE: &str = "http-order.json";
 pub(crate) const MAX_DEPLOY_TARGETS: usize = 16;
 const IDENTITY_FILE: &str = "identity.pem";
 const PROFILE_MARKER: &str = "# ferrumgate-acme-profile=";
@@ -334,6 +336,16 @@ struct StoredAccount {
     directory: String,
     email: String,
     credentials: AccountCredentials,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredHttpOrder {
+    directory: String,
+    account: String,
+    key_thumbprint: String,
+    domains: Vec<String>,
+    profile: Option<String>,
+    url: String,
 }
 
 struct OrderChallenges<'a>(&'a Managed);
@@ -919,6 +931,64 @@ impl AcmeConfig {
         Ok(account)
     }
 
+    async fn resume_http_order(&self, account: &Account) -> Result<Option<Order>> {
+        let Some(bytes) = read_saved(&self.state_dir.join(HTTP_ORDER_FILE)).await? else {
+            return Ok(None);
+        };
+        let saved: Option<StoredHttpOrder> = match serde_json::from_slice(&bytes) {
+            Ok(saved) => saved,
+            Err(_) => {
+                tracing::warn!("stored ACME HTTP-01 order could not be decoded");
+                return Ok(None);
+            }
+        };
+        let Some(saved) = saved else { return Ok(None) };
+        if saved.directory != self.directory
+            || saved.account != account.id()
+            || saved.key_thumbprint != account.key_thumbprint()
+            || saved.domains != self.domains
+            || saved.profile != self.profile
+            || !same_order_origin(&self.directory, &saved.url)
+        {
+            return Ok(None);
+        }
+        let mut order = match account.order(saved.url).await {
+            Ok(order) => order,
+            Err(instant_acme::Error::Api(instant_acme::Problem {
+                status: Some(404 | 410),
+                ..
+            })) => return Ok(None),
+            Err(_) => anyhow::bail!("could not load saved ACME HTTP-01 order"),
+        };
+        let state = order.state();
+        // A submitted finalization may already have produced a certificate for
+        // a key that was lost on shutdown. Only recover unsubmitted orders.
+        if state.error.is_some()
+            || !matches!(state.status, OrderStatus::Pending | OrderStatus::Ready)
+        {
+            return Ok(None);
+        }
+        ensure!(
+            state.authorizations.len() == self.domains.len(),
+            "saved ACME order identifiers do not match the configuration"
+        );
+        let mut expected: std::collections::HashSet<_> =
+            self.domains.iter().map(String::as_str).collect();
+        let mut identifiers = order.identifiers();
+        while let Some(identifier) = identifiers.next().await {
+            let name = order_identifier(&identifier?)?;
+            ensure!(
+                expected.remove(name.as_str()),
+                "saved ACME order identifiers do not match the configuration"
+            );
+        }
+        ensure!(
+            expected.is_empty(),
+            "saved ACME order identifiers do not match the configuration"
+        );
+        Ok(Some(order))
+    }
+
     async fn issue(&self, managed: &Managed, lock: &Arc<std::fs::File>) -> Result<i64> {
         let account = self.account(lock).await?;
         ensure!(
@@ -943,12 +1013,45 @@ impl AcmeConfig {
         } else {
             request
         };
-        let mut order = account.new_order(&request).await?;
+        let durable_http = self.directory_entry.is_some() && dns.is_none();
+        let saved = if durable_http {
+            self.resume_http_order(&account).await?
+        } else {
+            None
+        };
+        let resumed = saved.is_some();
+        let mut order = match saved {
+            Some(order) => order,
+            None => account.new_order(&request).await?,
+        };
         if let Some(profile) = &self.profile {
             ensure!(
                 order.state().profile.as_deref() == Some(profile.as_str()),
                 "ACME order did not confirm the configured profile"
             );
+        }
+        if durable_http
+            && !resumed
+            && matches!(
+                order.state().status,
+                OrderStatus::Pending | OrderStatus::Ready
+            )
+            && same_order_origin(&self.directory, order.url())
+        {
+            persist_private(
+                &self.state_dir,
+                HTTP_ORDER_FILE,
+                lock,
+                serde_json::to_vec(&StoredHttpOrder {
+                    directory: self.directory.clone(),
+                    account: account.id().to_owned(),
+                    key_thumbprint: account.key_thumbprint().to_owned(),
+                    domains: self.domains.clone(),
+                    profile: self.profile.clone(),
+                    url: order.url().to_owned(),
+                })?,
+            )
+            .await?;
         }
         let challenges = OrderChallenges(managed);
         let mut authorizations = order.authorizations();
@@ -966,15 +1069,7 @@ impl AcmeConfig {
                     ChallengeType::Http01
                 })
                 .context("ACME server did not offer the configured challenge type")?;
-            let identifier = challenge.identifier();
-            let authorized = match identifier.identifier {
-                Identifier::Ip(ip) if !identifier.wildcard => match ip {
-                    IpAddr::V4(ip) => ip.to_string(),
-                    IpAddr::V6(ip) => format!("[{ip}]"),
-                },
-                Identifier::Dns(name) if tls::ip_literal(name).is_none() => identifier.to_string(),
-                _ => anyhow::bail!("unexpected ACME identifier type"),
-            };
+            let authorized = order_identifier(challenge.identifier())?;
             ensure!(
                 self.domains.contains(&authorized) && valid_token(&challenge.token),
                 "unexpected ACME challenge host or token"
@@ -998,7 +1093,12 @@ impl AcmeConfig {
                         ),
                     );
             }
-            challenge.set_ready().await?;
+            if !resumed || challenge.status == ChallengeStatus::Pending {
+                challenge.set_ready().await?;
+            }
+        }
+        if resumed {
+            tracing::info!("ACME HTTP-01 order resumed");
         }
         let policy = RetryPolicy::new().timeout(Duration::from_secs(120));
         ensure!(
@@ -1020,6 +1120,13 @@ impl AcmeConfig {
         }
         #[cfg(unix)]
         managed.deployment_changed.notify_one();
+        if durable_http
+            && persist_private(&self.state_dir, HTTP_ORDER_FILE, lock, b"null".to_vec())
+                .await
+                .is_err()
+        {
+            tracing::warn!("could not clear the completed ACME HTTP-01 order");
+        }
         Ok(renew_at)
     }
 
@@ -1056,6 +1163,34 @@ impl AcmeConfig {
             certificate.expires - lead.min((certificate.expires - certificate.starts) / 3);
         Ok((certificate, renew_at))
     }
+}
+
+fn order_identifier(identifier: &AuthorizedIdentifier<'_>) -> Result<String> {
+    Ok(match identifier.identifier {
+        Identifier::Ip(ip) if !identifier.wildcard => match ip {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        },
+        Identifier::Dns(name) if tls::ip_literal(name).is_none() => identifier.to_string(),
+        _ => anyhow::bail!("unexpected ACME identifier type"),
+    })
+}
+
+fn same_order_origin(directory: &str, url: &str) -> bool {
+    if url.contains('#') {
+        return false;
+    }
+    let (Ok(directory), Ok(order)) = (directory.parse::<Uri>(), url.parse::<Uri>()) else {
+        return false;
+    };
+    order.scheme() == Some(&Scheme::HTTPS)
+        && order.authority().is_some_and(|authority| {
+            valid_authority(authority)
+                && directory.authority().is_some_and(|ca| {
+                    ca.host().eq_ignore_ascii_case(authority.host())
+                        && ca.port_u16().unwrap_or(443) == authority.port_u16().unwrap_or(443)
+                })
+        })
 }
 
 fn validate_identity(bytes: &[u8], domains: &[String]) -> Result<ManagedCertificate> {
@@ -1254,6 +1389,25 @@ fn challenge_response<B>(managed: &Managed, request: &Request<B>) -> Response<Fu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_http_order_must_use_the_ca_https_origin() {
+        let directory = "https://ca.example.test/directory";
+        assert!(same_order_origin(
+            directory,
+            "https://CA.example.test:443/orders/1"
+        ));
+        for invalid in [
+            "http://ca.example.test/orders/1",
+            "https://ca.example.test:8443/orders/1",
+            "https://different.example.test/orders/1",
+            "https://other@ca.example.test/orders/1",
+            "https://ca.example.test/orders/1#fragment",
+            "/orders/1",
+        ] {
+            assert!(!same_order_origin(directory, invalid), "{invalid}");
+        }
+    }
 
     #[test]
     fn challenge_matches_the_exact_host_and_token_and_is_removed() {
