@@ -128,7 +128,7 @@ fn normalize_access(access: &mut ClientAccess) {
 
 /// The login-source mode accepts several upstream spellings; the stored
 /// form is `off`, `white` or `black`.
-fn normalize_ip_mode(mode: &str) -> String {
+pub(crate) fn normalize_ip_mode(mode: &str) -> String {
     match mode.trim().to_ascii_lowercase().as_str() {
         "white" | "allow" | "allowlist" | "whitelist" => "white".to_owned(),
         "black" | "deny" | "denylist" | "blacklist" => "black".to_owned(),

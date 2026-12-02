@@ -173,6 +173,7 @@ pub struct Runtime {
     loops: Mutex<BTreeMap<String, (u64, CancellationToken)>>,
     handles: Mutex<BTreeMap<String, Arc<EntryHandle>>>,
     connections: Mutex<BTreeMap<String, u64>>,
+    pub(crate) udp_sessions: Arc<tokio::sync::Semaphore>,
     reload_tx: watch::Sender<u64>,
     reload_rx: watch::Receiver<u64>,
     next_loop_id: AtomicU64,
@@ -205,6 +206,7 @@ impl Runtime {
             loops: Mutex::new(BTreeMap::new()),
             handles: Mutex::new(BTreeMap::new()),
             connections: Mutex::new(BTreeMap::new()),
+            udp_sessions: Arc::new(tokio::sync::Semaphore::new(crate::forward::TOTAL_SESSIONS)),
             reload_tx,
             reload_rx,
             next_loop_id: AtomicU64::new(1),
@@ -999,7 +1001,47 @@ async fn entry_loop(
             let local = socket.local_addr().ok().unwrap_or(bind);
             runtime.set_local_addr(&key, local);
             runtime.open_firewall(&rule, local);
-            let channel = udp_channel(&runtime, servers, &socket, &token, &handle, &timing);
+            let socket = Arc::new(socket);
+            let channel = async {
+                let mut input = client::UdpInput {
+                    socket: &socket,
+                    control: None,
+                };
+                if let Some(forward) = crate::forward::Forward::from_rule(&rule, local) {
+                    let (tx, rx) = tokio::sync::mpsc::channel(16);
+                    input.control = Some(rx);
+                    let forward_stop = token.child_token();
+                    tokio::join!(
+                        async {
+                            udp_channel(
+                                &runtime,
+                                &servers,
+                                &mut input,
+                                &forward_stop,
+                                &handle,
+                                &timing,
+                            )
+                            .await;
+                            forward_stop.cancel();
+                        },
+                        async {
+                            forward
+                                .run(
+                                    socket.clone(),
+                                    &servers,
+                                    runtime.clone(),
+                                    &key,
+                                    tx,
+                                    &forward_stop,
+                                )
+                                .await;
+                            forward_stop.cancel();
+                        },
+                    );
+                } else {
+                    udp_channel(&runtime, &servers, &mut input, &token, &handle, &timing).await;
+                }
+            };
             if rule.natpmp || rule.upnp {
                 let mapping_token = token.child_token();
                 tokio::join!(
@@ -1007,7 +1049,12 @@ async fn entry_loop(
                         channel.await;
                         mapping_token.cancel();
                     },
-                    port_mapping_loop(Arc::clone(&runtime), rule, local, mapping_token.clone()),
+                    port_mapping_loop(
+                        Arc::clone(&runtime),
+                        rule.clone(),
+                        local,
+                        mapping_token.clone()
+                    ),
                 );
             } else {
                 channel.await;
@@ -1136,8 +1183,8 @@ where
 /// socket future inbound traffic uses), reachability probes from it too.
 async fn udp_channel(
     runtime: &Arc<Runtime>,
-    servers: Vec<SocketAddr>,
-    socket: &UdpSocket,
+    servers: &[SocketAddr],
+    input: &mut client::UdpInput<'_>,
     token: &CancellationToken,
     handle: &Arc<EntryHandle>,
     timing: &Timings,
@@ -1155,9 +1202,13 @@ async fn udp_channel(
                 Action::SendBinding => {
                     channel.mark_attempt(SystemTime::now());
                     runtime.inflight_ops.fetch_add(1, Ordering::SeqCst);
-                    let result =
-                        client::query_servers_udp_on(socket, &servers, timing.stun_timeout, token)
-                            .await;
+                    let result = client::query_servers_udp_on_input(
+                        input,
+                        servers,
+                        timing.stun_timeout,
+                        token,
+                    )
+                    .await;
                     runtime.inflight_ops.fetch_sub(1, Ordering::SeqCst);
                     if token.is_cancelled() {
                         return;
@@ -1177,8 +1228,8 @@ async fn udp_channel(
                             probe_consistency(
                                 runtime,
                                 handle,
-                                &servers,
-                                socket,
+                                servers,
+                                input,
                                 timing,
                                 token,
                                 &transition,
@@ -1205,9 +1256,10 @@ async fn udp_channel(
                     runtime.sync_state(key, &channel);
                     runtime.publish();
                     runtime.inflight_ops.fetch_add(1, Ordering::SeqCst);
-                    let ok = client::probe_udp(socket, public, timing.stun_timeout, token)
-                        .await
-                        .is_ok();
+                    let ok =
+                        client::binding_udp_once_input(input, public, timing.stun_timeout, token)
+                            .await
+                            .is_ok();
                     runtime.inflight_ops.fetch_sub(1, Ordering::SeqCst);
                     if token.is_cancelled() {
                         return;
@@ -1383,7 +1435,7 @@ async fn probe_consistency(
     runtime: &Arc<Runtime>,
     handle: &Arc<EntryHandle>,
     servers: &[SocketAddr],
-    socket: &UdpSocket,
+    input: &mut client::UdpInput<'_>,
     timing: &Timings,
     token: &CancellationToken,
     transition: &Transition,
@@ -1395,7 +1447,7 @@ async fn probe_consistency(
         return;
     }
     let report: ConsistencyReport = if servers.len() > 1 {
-        client::check_consistency(socket, servers, timing.stun_timeout, token).await
+        client::check_consistency_input(input, servers, timing.stun_timeout, token).await
     } else {
         ConsistencyReport {
             pairs: Vec::new(),

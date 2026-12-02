@@ -91,8 +91,8 @@ pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig
             "STUN rules[{index}] requires UDP with an explicit IP bind",
         );
         ensure!(
-            rule.disable_forward && rule.disable_check,
-            "STUN rules[{index}] requires disableForward and disableCheck",
+            rule.disable_check,
+            "STUN rules[{index}] requires disableCheck",
         );
         let webhook = if rule.use_global_webhook {
             &config.settings.webhook
@@ -100,12 +100,42 @@ pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig
             &rule.webhook
         };
         ensure!(
-            !rule.upnp
-                && !rule.auto_firewall
-                && !rule.script_enable
-                && webhook.url.trim().is_empty(),
-            "STUN rules[{index}] uses unsupported UPnP, firewall or notification settings",
+            !rule.auto_firewall && !rule.script_enable && webhook.url.trim().is_empty(),
+            "STUN rules[{index}] uses unsupported firewall or notification settings",
         );
+        if rule.upnp {
+            let gateway = rule.upnp_gateway.trim().parse::<std::net::Ipv4Addr>().ok();
+            let control = reqwest::Url::parse(rule.upnp_control_url.trim()).ok();
+            let local = rule.bind.ip.trim().parse::<std::net::Ipv4Addr>().ok();
+            ensure!(
+                !rule.natpmp
+                    && gateway.is_some_and(|ip| ip.is_private()
+                        || ip.is_link_local()
+                        || ip.is_loopback())
+                    && control.is_some_and(|url| {
+                        url.scheme() == "http"
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.fragment().is_none()
+                            && url.query().is_none()
+                            && url.port_or_known_default().is_some_and(|port| port != 0)
+                            && url
+                                .host_str()
+                                .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok())
+                                == gateway
+                    })
+                    && local.is_some_and(|ip| ip.is_private()
+                        || ip.is_link_local()
+                        || ip.is_loopback())
+                    && rule.upnp_local_host.trim().is_empty()
+                    && rule.upnp_internal_port == 0
+                    && peers.iter().all(|peer| peer
+                        .trim()
+                        .parse::<SocketAddr>()
+                        .is_ok_and(|addr| addr.is_ipv4())),
+                "STUN rules[{index}] UPnP requires a matching explicit local IPv4 control URL and maps the channel's own address",
+            );
+        }
         if rule.natpmp {
             let gateway = crate::runtime::parse_natpmp_gateway(&rule.natpmp_gateway);
             let local = rule.bind.ip.trim().parse::<std::net::Ipv4Addr>();
@@ -127,6 +157,34 @@ pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig
     if let Some(problem) = validate(&config).first() {
         // Validation details can contain raw notification and address settings.
         anyhow::bail!("invalid managed STUN configuration at {}", problem.field);
+    }
+    for (index, rule) in config
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| config.settings.enable && rule.enable && !rule.disable_forward)
+    {
+        let local = crate::runtime::resolve_bind(rule)
+            .map_err(|_| anyhow::anyhow!("invalid STUN rules[{index}].bind"))?;
+        ensure!(
+            crate::forward::Forward::from_rule(rule, local).is_some()
+                && rule.target_addresses.iter().all(|value| {
+                    crate::forward::target(value, rule.target_port).is_some_and(|target| {
+                        !config
+                            .rules
+                            .iter()
+                            .filter(|other| other.enable)
+                            .any(|other| {
+                                crate::runtime::resolve_bind(other).is_ok_and(|bind| {
+                                    bind.port() == target.port()
+                                        && (bind.ip().is_unspecified()
+                                            || bind.ip().to_canonical() == target.ip())
+                                })
+                            })
+                    })
+                }),
+            "STUN rules[{index}] UDP forwarding requires numeric unicast targets outside the configured STUN listeners",
+        );
     }
     if !global_servers {
         config.settings.stun_servers.clear();

@@ -1735,6 +1735,78 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(record["value"], "192.0.2.1");
     assert_eq!(store.versions("ddns")?.len(), 19);
 
+    let timing_path = "/api/ddns/tasks/012345abcdef/timing";
+    let timing = r#"{"expected":{"interval":0,"forceInterval":0,"httpTimeout":0},"timing":{"interval":120,"forceInterval":600,"httpTimeout":15}}"#;
+    let (status, _, _) = request_with_body(
+        address,
+        Method::PUT,
+        timing_path,
+        Some(&token),
+        Some(timing),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let saved: Value =
+        serde_json::from_slice(&store.load_raw("ddns")?.context("staged timing baseline")?)?;
+    let current = saved["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["key"] == "012345abcdef")
+        .context("timing baseline task")?;
+    let (status, summary) = request(address, Method::GET, saved_task_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_slice(&summary)?;
+    let field = |name: &str| summary[name].as_u64().expect("saved timing option");
+    let timing = json!({
+        "expected":{"interval":field("interval"),"forceInterval":field("forceInterval"),"httpTimeout":field("httpTimeout")},
+        "timing":{"interval":120,"forceInterval":600,"httpTimeout":15}
+    });
+    let body = timing.to_string();
+    let (status, headers, bytes) = request_with_body(
+        address,
+        Method::PUT,
+        timing_path,
+        Some(&writer),
+        Some(&body),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    let (status, headers, _) = request_with_body(
+        address,
+        Method::PUT,
+        timing_path,
+        Some(&writer),
+        Some(&body),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    let mut stale = timing;
+    stale["timing"]["interval"] = json!(160);
+    let (status, _, _) = request_with_body(
+        address,
+        Method::PUT,
+        timing_path,
+        Some(&writer),
+        Some(&stale.to_string()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let latest: Value =
+        serde_json::from_slice(&store.load_raw("ddns")?.context("staged timing edit")?)?;
+    let edited = latest["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["key"] == "012345abcdef")
+        .context("timing result task")?;
+    assert_eq!(edited["interval"], 120);
+    assert_eq!(edited["forceInterval"], 600);
+    assert_eq!(edited["httpTimeout"], 15);
+    assert_eq!(edited["credentials"], current["credentials"]);
+    assert_eq!(edited["records"], current["records"]);
     child.kill().await?;
     Ok(())
 }

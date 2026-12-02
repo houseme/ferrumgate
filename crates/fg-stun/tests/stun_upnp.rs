@@ -978,3 +978,99 @@ async fn configured_natpmp_releases_the_lease_before_resuming_outbound() -> anyh
     gateway.stop();
     Ok(())
 }
+
+#[tokio::test]
+async fn configured_upnp_maps_the_bound_channel_and_releases_it_on_pause() -> anyhow::Result<()> {
+    let gateway = FakeGateway::spawn(false, "127.0.0.1").await;
+    let stun = FakeStun::udp().await;
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    let (policy, subscription) = watch::channel(Arc::new(fg_core::settings::Settings::default()));
+    let (drain, stopping) = watch::channel(false);
+    let mut rule = channel_rule(true, false);
+    rule.name = "local <&> service".into();
+    rule.disable_forward = true;
+    rule.upnp_control_url = gateway.control_url();
+    rule.upnp_gateway = "127.0.0.1".into();
+    rule.stun_servers = vec![stun.udp_server()];
+    store.save(
+        fg_stun::CONFIG_NAME,
+        &FileConfig {
+            settings: Settings {
+                enable: true,
+                ..Default::default()
+            },
+            rules: vec![rule],
+        },
+    )?;
+    let module =
+        fg_stun::Module::configured(store, fg_core::events::EventBus::default(), subscription)?
+            .expect("explicit configuration");
+    let runtime = module.runtime();
+    let task = tokio::spawn(fg_core::module::Module::run(module, stopping));
+    assert!(wait_until(|| !gateway.mappings().is_empty()).await);
+    let port = runtime
+        .mapped_endpoint("ch1")
+        .expect("mapped channel")
+        .port();
+    assert_eq!(
+        gateway.mappings(),
+        vec![((port, "UDP".into()), ("127.0.0.1".into(), port))]
+    );
+    assert!(
+        gateway
+            .requests()
+            .iter()
+            .any(|req| req.contains("local &lt;&amp;&gt; service"))
+    );
+    policy.send_modify(|settings| Arc::make_mut(settings).restrict_outbound = true);
+    assert!(
+        wait_until(|| gateway.mappings().is_empty() && runtime.mapped_endpoint("ch1").is_none())
+            .await
+    );
+    drain.send(true)?;
+    tokio::time::timeout(Duration::from_secs(10), task).await???;
+    stun.stop();
+    gateway.stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn upnp_keeps_an_external_port_owned_by_another_service() {
+    let gateway = FakeGateway::spawn(false, "127.0.0.1").await;
+    let existing = ((43210, "UDP".into()), ("127.0.0.2".into(), 33333));
+    gateway
+        .state
+        .lock()
+        .unwrap()
+        .mappings
+        .insert(existing.0.clone(), existing.1.clone());
+    let mapping = upnp::MappingTarget {
+        upnp_gateway: Some("127.0.0.1".parse().unwrap()),
+        upnp_control_url: Some(gateway.control_url()),
+        natpmp_gateway: None,
+        protocol: Proto::Udp,
+        internal_ip: "127.0.0.1".parse().unwrap(),
+        internal_host: None,
+        channel_port: 12345,
+        upnp_internal_port: 0,
+        description: "local service".into(),
+    };
+    let result = upnp::setup_mapping(
+        &mapping,
+        Some("127.0.0.1:43210".parse().unwrap()),
+        true,
+        Duration::from_secs(2),
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(result, Err(UpnpError::Soap(718, _))));
+    assert_eq!(gateway.mappings(), vec![existing]);
+    assert!(
+        !gateway
+            .requests()
+            .iter()
+            .any(|request| request.contains("AddPortMapping"))
+    );
+    gateway.stop();
+}

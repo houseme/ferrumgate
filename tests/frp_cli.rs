@@ -457,7 +457,7 @@ async fn upstream_frpc_frps_forward_loopback_and_drain() -> Result<()> {
             "serverPort":control_port,"token":"loopback-frp-test"}],
         "servers":[{"key":"local-server","name":"server","enable":true,"bindAddr":"127.0.0.1",
             "proxyBindAddr":"127.0.0.1","bindPort":control_port,"allowPorts":remote_addr.port().to_string(),
-            "autoFirewall":false,"token":"loopback-frp-test"}],
+            "autoFirewall":false,"token":"loopback-frp-test","ipMode":"white","ipList":["127.0.0.1/32"]}],
         "proxies":[{"key":"local-proxy","client":"local-client","name":"echo","enable":true,
             "type":"tcp","localIp":"127.0.0.1","localPort":service_port,"remotePort":remote_addr.port()}],
     }))?;
@@ -489,5 +489,34 @@ async fn upstream_frpc_frps_forward_loopback_and_drain() -> Result<()> {
     );
     assert!(timeout(DEADLINE, child.wait()).await??.success());
     assert!(TcpStream::connect(remote_addr).await.is_err());
+    let fg_config::Loaded::Found(mut config) = store.load::<Value>("frp")? else {
+        anyhow::bail!("fixture FRP configuration disappeared");
+    };
+    config["servers"][0]["ipDenyList"] = json!(["127.0.0.1/32"]);
+    store.save("frp", &config)?;
+    let (mut denied, admin) = start(&store).await?;
+    timeout(DEADLINE, async {
+        loop {
+            let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+            if status["runningServers"] == 1
+                && status["clients"][0]["restarts"]
+                    .as_u64()
+                    .is_some_and(|n| n >= 2)
+            {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    assert!(TcpStream::connect(remote_addr).await.is_err());
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &denied.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(timeout(DEADLINE, denied.wait()).await??.success());
     Ok(())
 }

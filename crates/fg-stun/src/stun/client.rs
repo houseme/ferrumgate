@@ -73,12 +73,49 @@ pub async fn resolve_servers(entries: &[String]) -> Vec<SocketAddr> {
     out
 }
 
+/// The control side of the UDP channel. A forwarding rule has one reader
+/// for the real socket and hands only STUN packets to this receiver.
+pub(crate) struct UdpInput<'a> {
+    pub(crate) socket: &'a UdpSocket,
+    pub(crate) control: Option<tokio::sync::mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+}
+
+impl UdpInput<'_> {
+    async fn recv_from(&mut self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        let Some(control) = &mut self.control else {
+            return self.socket.recv_from(buffer).await;
+        };
+        let (packet, source) = control.recv().await.ok_or(std::io::ErrorKind::BrokenPipe)?;
+        let size = packet.len().min(buffer.len());
+        buffer[..size].copy_from_slice(&packet[..size]);
+        Ok((size, source))
+    }
+}
+
 /// One UDP binding transaction on an existing socket: sends the request,
 /// retransmits once at half the window and answers with the mapped
 /// endpoint from the matching transaction. Non-STUN datagrams (business
 /// traffic sharing the channel socket) are skipped.
 pub async fn binding_udp_once(
     socket: &UdpSocket,
+    server: SocketAddr,
+    timeout: Duration,
+    token: &CancellationToken,
+) -> Result<SocketAddr, ClientError> {
+    binding_udp_once_input(
+        &mut UdpInput {
+            socket,
+            control: None,
+        },
+        server,
+        timeout,
+        token,
+    )
+    .await
+}
+
+pub(crate) async fn binding_udp_once_input(
+    input: &mut UdpInput<'_>,
     server: SocketAddr,
     timeout: Duration,
     token: &CancellationToken,
@@ -93,7 +130,7 @@ pub async fn binding_udp_once(
         tokio::select! {
             biased;
             _ = token.cancelled() => return Err(ClientError::Cancelled),
-            sent = socket.send_to(&request, server) => { sent.map_err(ClientError::Io)?; }
+            sent = input.socket.send_to(&request, server) => { sent.map_err(ClientError::Io)?; }
         }
         let phase_end = if attempt < limits::TRANSMIT_ATTEMPTS.max(1) {
             retransmit_at.min(deadline)
@@ -109,7 +146,7 @@ pub async fn binding_udp_once(
             let received = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(ClientError::Cancelled),
-                result = tokio::time::timeout(wait, socket.recv_from(&mut buf)) => match result {
+                result = tokio::time::timeout(wait, input.recv_from(&mut buf)) => match result {
                     Err(_elapsed) => None,
                     Ok(Err(error)) => return Err(ClientError::Io(error)),
                     Ok(Ok((size, from))) if from == server => Some(size),
@@ -200,9 +237,27 @@ pub async fn query_servers_udp_on(
     timeout: Duration,
     token: &CancellationToken,
 ) -> Result<QueryOutcome, Vec<ClientError>> {
+    query_servers_udp_on_input(
+        &mut UdpInput {
+            socket,
+            control: None,
+        },
+        servers,
+        timeout,
+        token,
+    )
+    .await
+}
+
+pub(crate) async fn query_servers_udp_on_input(
+    input: &mut UdpInput<'_>,
+    servers: &[SocketAddr],
+    timeout: Duration,
+    token: &CancellationToken,
+) -> Result<QueryOutcome, Vec<ClientError>> {
     let mut errors = Vec::new();
     for server in servers {
-        match binding_udp_once(socket, *server, timeout, token).await {
+        match binding_udp_once_input(input, *server, timeout, token).await {
             Ok(mapped) => {
                 return Ok(QueryOutcome {
                     server: *server,
@@ -327,6 +382,24 @@ pub async fn check_consistency(
     timeout: Duration,
     token: &CancellationToken,
 ) -> ConsistencyReport {
+    check_consistency_input(
+        &mut UdpInput {
+            socket,
+            control: None,
+        },
+        servers,
+        timeout,
+        token,
+    )
+    .await
+}
+
+pub(crate) async fn check_consistency_input(
+    input: &mut UdpInput<'_>,
+    servers: &[SocketAddr],
+    timeout: Duration,
+    token: &CancellationToken,
+) -> ConsistencyReport {
     let transactions: Vec<(SocketAddr, TxId)> = servers
         .iter()
         .map(|server| (*server, TxId::random()))
@@ -337,7 +410,7 @@ pub async fn check_consistency(
         tokio::select! {
             biased;
             _ = token.cancelled() => break,
-            _ = socket.send_to(&request, *server) => {}
+            _ = input.socket.send_to(&request, *server) => {}
         }
     }
     let mut answers: Vec<Option<SocketAddr>> = vec![None; transactions.len()];
@@ -352,7 +425,7 @@ pub async fn check_consistency(
         let received = tokio::select! {
             biased;
             _ = token.cancelled() => break,
-            result = tokio::time::timeout(wait, socket.recv_from(&mut buf)) => match result {
+            result = tokio::time::timeout(wait, input.recv_from(&mut buf)) => match result {
                 Err(_elapsed) => break,
                 Ok(Err(_error)) => break,
                 Ok(Ok(received)) => received,

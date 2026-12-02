@@ -204,10 +204,20 @@ async fn setup_upnp(
         description: target.description.clone(),
         lease_secs: UPNP_LEASE_SECS,
     };
-    let permanent = gateway.add_port_mapping(&request, timeout, token).await?;
-    if token.is_cancelled() {
-        return Err(UpnpError::Cancelled);
+    if gateway
+        .specific_mapping(external_port, target.protocol, timeout, token)
+        .await?
+        .is_some_and(|stored| {
+            stored.internal_port != request.internal_port
+                || stored.internal_client != request.internal_client
+        })
+    {
+        return Err(UpnpError::Soap(
+            718,
+            "external port already maps another service".into(),
+        ));
     }
+    let permanent = gateway.add_port_mapping(&request, timeout, token).await?;
     tracing::info!(
         module = "stun",
         rule = %target.description,
@@ -248,16 +258,16 @@ async fn teardown_upnp(
     // point at this rule's internal host and port.
     let owned = match gateway
         .specific_mapping(applied.external_port, target.protocol, timeout, token)
-        .await
+        .await?
     {
-        Ok(Some(stored)) => {
+        Some(stored) => {
             let host = target
                 .internal_host
                 .clone()
                 .unwrap_or_else(|| target.internal_ip.to_string());
             stored.internal_port == internal_port && stored.internal_client == host
         }
-        _ => true,
+        None => false,
     };
     if owned {
         gateway
