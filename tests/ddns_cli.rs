@@ -935,7 +935,7 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
 
     let record_path = "/api/ddns/tasks/012345abcdef/records/112345abcdef/enable";
     let record_enable = Some(r#"{"enable":true}"#);
-    let oversized_body = " ".repeat(1025);
+    let oversized_body = " ".repeat(4097);
     for (path, credential, payload, expected_status) in [
         (record_path, None, record_enable, StatusCode::UNAUTHORIZED),
         (
@@ -948,6 +948,12 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
             record_path,
             Some(writer.as_str()),
             Some(r#"{"enable":true,"value":"new"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            record_path,
+            Some(writer.as_str()),
+            Some(r#"{"enable":true,"expected":null}"#),
             StatusCode::BAD_REQUEST,
         ),
         (
@@ -1885,6 +1891,103 @@ async fn directory_ddns_redacts_tasks_and_applies_only_authorized_edits() -> Res
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("x-ferrumgate-activation"));
     assert_eq!(store.load_raw("ddns")?.as_deref(), Some(after.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
+
+    let enable_path = format!("{record_path}/enable");
+    let (status, inventory) =
+        request(address, Method::GET, saved_records_path, Some(&token)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let inventory: Vec<Value> = serde_json::from_slice(&inventory)?;
+    let observed = inventory
+        .into_iter()
+        .find(|record| record["key"] == "312345abcdef")
+        .context("saved record for conditional activation")?;
+    assert_eq!(observed["enable"], false);
+    let activation = json!({"expected":observed,"enable":true}).to_string();
+    let mut stale = observed.clone();
+    stale["group"] = json!("stale group");
+    let stale = json!({"expected":stale,"enable":true}).to_string();
+    let versions_before = store.versions("ddns")?.len();
+    for (credential, body, status) in [
+        (None, &activation, StatusCode::UNAUTHORIZED),
+        (Some(token.as_str()), &activation, StatusCode::FORBIDDEN),
+        (Some(writer.as_str()), &stale, StatusCode::CONFLICT),
+    ] {
+        let (actual, headers, response) =
+            request_with_body(address, Method::PUT, &enable_path, credential, Some(body)).await?;
+        assert_eq!(actual, status);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert!(!std::str::from_utf8(&response)?.contains("fixture-ddns-"));
+    }
+    assert_eq!(store.load_raw("ddns")?.as_deref(), Some(after.as_slice()));
+    assert_eq!(store.versions("ddns")?.len(), versions_before);
+
+    let (status, headers, response) = request_with_body(
+        address,
+        Method::PUT,
+        &enable_path,
+        Some(&writer),
+        Some(&activation),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{response:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response)?,
+        json!({"ok":true})
+    );
+    expected_document["tasks"]
+        .as_array_mut()
+        .context("saved tasks")?
+        .iter_mut()
+        .find(|task| task["key"] == "012345abcdef")
+        .context("saved task")?["records"]
+        .as_array_mut()
+        .context("saved records")?
+        .iter_mut()
+        .find(|record| record["key"] == "312345abcdef")
+        .context("saved record")?["enable"] = json!(true);
+    let after_enable = store.load_raw("ddns")?.context("conditional activation")?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&after_enable)?,
+        expected_document
+    );
+    assert_eq!(
+        request(address, Method::GET, records_path, Some(&token))
+            .await?
+            .1,
+        active_before
+    );
+    assert_eq!(
+        request_with_body(
+            address,
+            Method::PUT,
+            &enable_path,
+            Some(&writer),
+            Some(&activation)
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT,
+        "stale metadata is rejected even when the requested state is already saved"
+    );
+    let mut observed = observed;
+    observed["enable"] = json!(true);
+    let activation = json!({"expected":observed,"enable":true}).to_string();
+    let (status, headers, _) = request_with_body(
+        address,
+        Method::PUT,
+        &enable_path,
+        Some(&writer),
+        Some(&activation),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        store.load_raw("ddns")?.as_deref(),
+        Some(after_enable.as_slice())
+    );
     assert_eq!(store.versions("ddns")?.len(), versions_before + 1);
 
     child.kill().await?;

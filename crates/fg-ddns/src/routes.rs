@@ -34,7 +34,7 @@
 //! | PUT | `/api/ddns/tasks/{key}/records-layout` | `{"keys":[…]}` full record order, optional `{"groups":{recKey:group}}` | `{"ok":true}` |
 //! | GET | `/api/ddns/tasks/{key}/records` | — | redacted record inventory from the managed runtime snapshot |
 //! | POST | `/api/ddns/tasks/{key}/records` | record draft | `{"key":"…"}` — managed staging of a disabled record for the next restart |
-//! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable` | `{"enable":bool}` | `{"ok":true}` — managed staging for the next restart |
+//! | PUT | `/api/ddns/tasks/{key}/records/{record}/enable` | `{"enable":bool,"expected"?: saved record metadata}` | `{"ok":true}` — stage activation for the next restart, or `409` on metadata drift |
 //! | PUT | `/api/ddns/tasks/{key}/records/{record}/ttl` | `{"expected": saved record metadata, "ttl": integer}` | `{"ok":true}` — stage just the TTL, or `409` on metadata drift |
 //! | POST | `/api/ddns/tasks/{key}/sync` | — | `{"ok":true,"changed":N,"results":[…]}` or `{"ok":true,"skipped":true}` while a round runs, or `500 {"error":…}` |
 //! | GET | `/api/ddns/tasks/{key}/secrets` | — | `{"credentials.id":…, "credentials.secret":…, "credentials.extra.<k>":…}` |
@@ -572,18 +572,26 @@ pub(crate) fn mount_admin(
                 .await
             },
         )
-        .upload_route(
+        .modeled_upload_route(
             Method::PUT,
             "/api/ddns/tasks/{key}/records/{record}/enable",
             "Save DDNS record activation for the next restart",
-            1024,
+            4096,
+            RouteModels::default()
+                .request::<ManagedRecordEnableEdit>()
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "The observed record metadata or saved DDNS configuration has changed",
+                ),
             move |Path((key, record)): Path<(String, String)>,
-                  ApiJson(Enable { enable }): ApiJson<Enable>| async move {
+                  ApiJson(edit): ApiJson<ManagedRecordEnableEdit>| async move {
                 if !valid_key(&key) || !valid_key(&record) {
                     return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
                 }
                 with_managed_config(record_store, record_worker, move |store, raw, config| {
-                    let changed = stage_record_enable(store, raw, config, &key, &record, enable)?;
+                    let changed = stage_record_enable(
+                        store, raw, config, &key, &record, edit.enable, edit.expected.as_ref(),
+                    )?;
                     Ok((json!({"ok": true}), changed))
                 })
                 .await
@@ -700,6 +708,16 @@ struct ManagedRecordTtlEdit {
     expected: ManagedRecord,
     /// TTL in seconds. Zero retains the provider default.
     ttl: u32,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ManagedRecordEnableEdit {
+    enable: bool,
+    /// The record metadata returned by the saved records endpoint.
+    #[serde(default, deserialize_with = "metadata_value")]
+    #[schemars(with = "ManagedRecord")]
+    expected: Option<ManagedRecord>,
 }
 
 #[derive(Deserialize)]
@@ -1273,10 +1291,14 @@ fn stage_record_enable(
     key: &str,
     record_key: &str,
     enable: bool,
+    expected: Option<&ManagedRecord>,
 ) -> Result<bool, ApiError> {
     let (task_index, mut task) = unique_managed_task(config.tasks, key)?;
     let record_index = unique_managed_record_index(&task.records, record_key)?;
     let record = &mut task.records[record_index];
+    if let Some(expected) = expected {
+        check_saved_record_metadata(record, expected)?;
+    }
     if record.enable == enable {
         return Ok(false);
     }
@@ -1308,13 +1330,7 @@ fn stage_record_ttl(
     let (task_index, task) = unique_managed_task(config.tasks, task_key)?;
     let record_index = unique_managed_record_index(&task.records, record_key)?;
     let record = &task.records[record_index];
-    let current = redacted_record_inventory(std::slice::from_ref(record), true)?;
-    if current.first() != Some(&edit.expected) {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "DDNS record metadata changed; read the saved record again",
-        ));
-    }
+    check_saved_record_metadata(record, &edit.expected)?;
     if record.ttl == edit.ttl {
         return Ok(false);
     }
@@ -1329,6 +1345,18 @@ fn stage_record_ttl(
         entry.insert("ttl".to_owned(), Value::from(edit.ttl));
         Ok(())
     })
+}
+
+fn check_saved_record_metadata(record: &Record, expected: &ManagedRecord) -> Result<(), ApiError> {
+    let current = redacted_record_inventory(std::slice::from_ref(record), true)?;
+    if current.first() == Some(expected) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "DDNS record metadata changed; read the saved record again",
+        ))
+    }
 }
 
 fn stage_record_delete(
@@ -3549,9 +3577,12 @@ mod tests {
         }]});
         store.save(crate::CONFIG_NAME, &original)?;
         let raw = store.load_raw(crate::CONFIG_NAME)?.expect("configuration");
-        let config = serde_json::from_slice(&raw)?;
+        let config: FileConfig = serde_json::from_slice(&raw)?;
+        let observed = redacted_record_inventory(&config.tasks[0].records, true)
+            .expect("saved record metadata")
+            .remove(0);
         assert!(
-            stage_record_enable(&store, &raw, config, "home", "addr", true)
+            stage_record_enable(&store, &raw, config, "home", "addr", true, Some(&observed))
                 .expect("stage selected record")
         );
 
@@ -3568,6 +3599,7 @@ mod tests {
             "home",
             "addr",
             true,
+            Some(&observed),
         )
         .expect_err("stale activation must not overwrite a newer version");
         assert_eq!(error.status, StatusCode::CONFLICT);
@@ -3583,7 +3615,8 @@ mod tests {
                 serde_json::from_slice(&saved)?,
                 "home",
                 "addr",
-                false
+                false,
+                None,
             )
             .expect("stage record disable")
         );
@@ -3623,6 +3656,7 @@ mod tests {
                 "home",
                 "addr",
                 true,
+                None,
             )
             .expect_err("invalid candidate must not be staged");
             assert_eq!(error.status, expected);
