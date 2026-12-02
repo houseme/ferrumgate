@@ -47,6 +47,8 @@ pub struct Grant {
     pub rule: String,
     pub until: SystemTime,
     pub source: GrantSource,
+    /// Transport ports authorized by the packet.
+    pub ports: Vec<crate::Access>,
     /// The identity credential used; `None` for the rule's shared key.
     pub identity: Option<String>,
     /// Username carried by the packet, when the rule pins one.
@@ -89,7 +91,7 @@ pub struct Grants {
 
 #[derive(Default)]
 struct Snapshot {
-    by_addr: HashMap<IpAddr, Vec<(String, SystemTime)>>,
+    by_addr: HashMap<IpAddr, Vec<Grant>>,
 }
 
 impl Grants {
@@ -131,8 +133,26 @@ impl Grants {
         snapshot.by_addr.get(&addr).is_some_and(|entries| {
             entries
                 .iter()
-                .any(|(name, until)| name == rule && *until > now)
+                .any(|grant| grant.rule == rule && grant.active(now))
         })
+    }
+
+    pub fn admitted_port(
+        &self,
+        addr: IpAddr,
+        rule: &str,
+        port: crate::Access,
+        now: SystemTime,
+    ) -> bool {
+        self.snapshot
+            .load()
+            .by_addr
+            .get(&addr.to_canonical())
+            .is_some_and(|entries| {
+                entries.iter().any(|grant| {
+                    grant.rule == rule && grant.active(now) && grant.ports.contains(&port)
+                })
+            })
     }
 
     /// Inserts or extends a knock grant. `single_addr` revokes the
@@ -140,6 +160,7 @@ impl Grants {
     /// connections are not stored here, hence untouched). Returns `None`
     /// when the table is over its limit even after pruning.
     pub fn grant(&self, mut grant: Grant, single_addr: bool, now: SystemTime) -> Option<Grant> {
+        grant.addr = grant.addr.to_canonical();
         let key: GrantKey = (grant.addr, grant.rule.clone());
         {
             let mut entries = self.entries.lock().expect("grant entries");
@@ -162,7 +183,10 @@ impl Grants {
             }
             // Repeat knocks extend the validity; the newest credential
             // (identity, user, fingerprint) wins.
-            if let Some(existing) = entries.get(&key) {
+            if let Some(existing) = entries.get(&key)
+                && existing.ports == grant.ports
+                && existing.cred == grant.cred
+            {
                 grant.until = grant.until.max(existing.until);
             }
             // Over the limit: prune expired, then refuse.
@@ -308,14 +332,10 @@ impl Grants {
 
     fn publish(&self) {
         let entries = self.entries.lock().expect("grant entries");
-        let mut by_addr: HashMap<IpAddr, Vec<(String, SystemTime)>> = HashMap::new();
+        let mut by_addr: HashMap<IpAddr, Vec<Grant>> = HashMap::new();
         for grant in entries.values() {
-            by_addr
-                .entry(grant.addr)
-                .or_default()
-                .push((grant.rule.clone(), grant.until));
+            by_addr.entry(grant.addr).or_default().push(grant.clone());
         }
-        drop(entries);
         self.snapshot.store(Arc::new(Snapshot { by_addr }));
     }
 }
@@ -341,6 +361,7 @@ mod tests {
             rule: rule.to_owned(),
             until: at(until),
             source: GrantSource::Knock,
+            ports: Vec::new(),
             identity: identity.map(str::to_owned),
             user: None,
             cred: cred.to_owned(),

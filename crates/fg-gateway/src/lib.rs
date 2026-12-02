@@ -24,8 +24,12 @@ mod static_files;
 mod tcp_forward;
 mod tls;
 mod udp_forward;
+#[cfg(feature = "waf")]
+mod waf;
 pub mod web;
 mod websocket;
+#[cfg(feature = "waf")]
+pub use waf::WafRuntime;
 
 use std::path::Path;
 
