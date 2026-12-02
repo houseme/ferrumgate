@@ -42,6 +42,48 @@ fn write_registration(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) fn registration_status(path: &Path, expected: &[u8]) -> Result<&'static str> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+
+    const MAX_REGISTRATION_BYTES: u64 = 64 * 1024;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok("missing"),
+        Err(error) => return Err(error).context("inspect service registration file"),
+    };
+    ensure!(
+        metadata.is_file(),
+        "service registration must be a regular file"
+    );
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok("missing"),
+        Err(error) => return Err(error).context("open service registration file"),
+    };
+    ensure!(
+        file.metadata()?.is_file(),
+        "service registration must be a regular file"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_REGISTRATION_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context("read service registration file")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_REGISTRATION_BYTES,
+        "service registration exceeds 64 KiB"
+    );
+    Ok(if bytes == expected {
+        "current"
+    } else {
+        "drifted"
+    })
+}
+
 fn remove_registration(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),

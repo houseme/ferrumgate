@@ -30,6 +30,18 @@ enum ServiceAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Compare a Linux or macOS registration file with the install plan.
+    CheckRegistration {
+        /// Configuration directory (defaults to the platform location).
+        #[arg(short = 'c', long)]
+        config_dir: Option<PathBuf>,
+        /// Override the loopback management listener.
+        #[arg(long = "listen", value_parser = fg_core::settings::management_bind_address)]
+        listen: Option<SocketAddr>,
+        /// Check a specified descriptor instead of the default install destination.
+        #[arg(long)]
+        registration: Option<PathBuf>,
+    },
     /// Stop and unregister the service, keeping the configuration directory.
     Uninstall,
     /// Start a registered service.
@@ -67,6 +79,19 @@ pub(crate) fn run(args: ServiceArgs) -> Result<()> {
             listen,
             no_start,
         },
+        ServiceAction::CheckRegistration {
+            config_dir,
+            listen,
+            registration,
+        } => {
+            return fg_service::check_registration(
+                config_dir,
+                listen,
+                args.user,
+                registration,
+                &mut io::stdout().lock(),
+            );
+        }
         ServiceAction::Uninstall => Action::Uninstall,
         ServiceAction::Start => Action::Start,
         ServiceAction::Stop => Action::Stop,

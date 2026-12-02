@@ -9,7 +9,15 @@ fn service_cli_help_and_invalid_usage_are_available_without_side_effects() {
         .unwrap();
     assert!(help.status.success(), "{help:?}");
     let text = String::from_utf8_lossy(&help.stdout);
-    for command in ["install", "uninstall", "start", "stop", "restart", "status"] {
+    for command in [
+        "install",
+        "check-registration",
+        "uninstall",
+        "start",
+        "stop",
+        "restart",
+        "status",
+    ] {
         assert!(text.contains(command), "missing {command} in {text}");
     }
     for invalid in [
@@ -97,6 +105,76 @@ fn service_cli_previews_registration_without_creating_files() -> anyhow::Result<
         assert!(String::from_utf8_lossy(&result.stderr).contains(error));
     }
     assert!(working.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn service_cli_checks_registration_drift_without_service_changes() -> anyhow::Result<()> {
+    use std::{fs, os::unix::fs::symlink};
+
+    let executable = env!("CARGO_BIN_EXE_fgate");
+    let fixture = tempfile::tempdir()?;
+    let config = fixture.path().join("configuration");
+    let registration = fixture.path().join("registration");
+    let check = |listen: &str| {
+        Command::new(executable)
+            .args(["service", "check-registration", "--listen", listen, "-c"])
+            .arg(&config)
+            .arg("--registration")
+            .arg(&registration)
+            .output()
+    };
+    let missing = check(":16680")?;
+    if fg_service::unit::Platform::detect() == fg_service::unit::Platform::OpenWrt {
+        assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("unavailable on openwrt"));
+        return Ok(());
+    }
+    assert!(missing.status.success(), "{missing:?}");
+    assert_eq!(missing.stdout, b"missing\n");
+    assert!(!registration.exists());
+
+    let preview = Command::new(executable)
+        .args([
+            "service",
+            "install",
+            "--dry-run",
+            "--listen",
+            ":16680",
+            "-c",
+        ])
+        .arg(&config)
+        .output()?;
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(!preview.stdout.is_empty());
+    fs::write(&registration, &preview.stdout)?;
+    for (listen, status) in [(":16680", "current\n"), (":16681", "drifted\n")] {
+        let result = check(listen)?;
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, status.as_bytes());
+        assert!(result.stderr.is_empty(), "{result:?}");
+        assert_eq!(fs::read(&registration)?, preview.stdout);
+    }
+
+    let oversized = vec![b'a'; 64 * 1024 + 1];
+    fs::write(&registration, &oversized)?;
+    let result = check(":16680")?;
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("exceeds 64 KiB"));
+    assert_eq!(fs::read(&registration)?, oversized);
+
+    let target = fixture.path().join("target");
+    fs::rename(&registration, &target)?;
+    symlink(&target, &registration)?;
+    let result = check(":16680")?;
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must be a regular file"));
+    assert_eq!(fs::read_link(&registration)?, target);
+    assert_eq!(fs::read(target)?, oversized);
+    assert!(!config.exists());
     Ok(())
 }
 

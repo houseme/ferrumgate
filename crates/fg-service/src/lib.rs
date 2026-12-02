@@ -236,6 +236,63 @@ pub fn preview_install(
         "service install preview is unavailable on {}",
         platform.as_str()
     );
+    let spec = resolve_preview_spec(platform, config_dir, listen, user)?;
+    if platform == Platform::Windows {
+        return manage::windows::preview_spec(&spec, out);
+    }
+    let descriptor = unix_descriptor(platform, &spec);
+    out.write_all(descriptor.as_bytes())?;
+    Ok(())
+}
+
+/// Compare a Linux or macOS service descriptor with the current install plan.
+/// Writes a status of `current`, `drifted` or `missing` without exposing file contents.
+pub fn check_registration(
+    config_dir: Option<PathBuf>,
+    listen: Option<SocketAddr>,
+    user: bool,
+    registration: Option<PathBuf>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let platform = Platform::detect();
+    #[cfg(unix)]
+    if matches!(platform, Platform::Linux | Platform::Darwin) {
+        let spec = resolve_preview_spec(platform, config_dir, listen, user)?;
+        let path = match (registration, platform, user) {
+            (Some(path), _, _) => path,
+            (None, Platform::Linux, _) => PathBuf::from(unit::SYSTEMD_UNIT_PATH),
+            (None, Platform::Darwin, true) => manage::launchd::user_plist()
+                .context("an absolute HOME is required for the user launch agent")?,
+            (None, Platform::Darwin, false) => PathBuf::from(manage::launchd::SYSTEM_PLIST),
+            _ => unreachable!("platform checked above"),
+        };
+        let descriptor = unix_descriptor(platform, &spec);
+        let status = manage::registration_status(&path, descriptor.as_bytes())?;
+        writeln!(out, "{status}")?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    let _ = (config_dir, listen, user, registration, out);
+    anyhow::bail!(
+        "service registration check is unavailable on {}",
+        platform.as_str()
+    )
+}
+
+fn unix_descriptor(platform: Platform, spec: &Spec) -> String {
+    match platform {
+        Platform::Linux => unit::systemd_unit(spec),
+        Platform::Darwin => unit::launchd_plist(spec, &spec.config_dir.join("launchd.log")),
+        _ => unreachable!("expected a Unix registration descriptor"),
+    }
+}
+
+fn resolve_preview_spec(
+    platform: Platform,
+    config_dir: Option<PathBuf>,
+    listen: Option<SocketAddr>,
+    user: bool,
+) -> Result<Spec> {
     ensure!(
         !user || platform == Platform::Darwin,
         "--user requires macOS"
@@ -247,15 +304,7 @@ pub fn preview_install(
             "an absolute HOME is required for the user launch agent"
         );
     }
-    let spec = resolve_spec(config_dir, listen, false, user)?;
-    let descriptor = match platform {
-        Platform::Linux => unit::systemd_unit(&spec),
-        Platform::Darwin => unit::launchd_plist(&spec, &spec.config_dir.join("launchd.log")),
-        Platform::Windows => return manage::windows::preview_spec(&spec, out),
-        _ => unreachable!("platform checked above"),
-    };
-    out.write_all(descriptor.as_bytes())?;
-    Ok(())
+    resolve_spec(config_dir, listen, false, user)
 }
 
 fn validate_listen(listen: Option<SocketAddr>) -> Result<()> {

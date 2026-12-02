@@ -1,4 +1,8 @@
-use std::{io::Write, path::Path, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 
@@ -13,8 +17,17 @@ use super::{checked, remove_registration, report_install, write_registration};
 
 /// `launchctl` binary path on macOS.
 pub const LAUNCHCTL: &str = "/bin/launchctl";
+pub(crate) const SYSTEM_PLIST: &str = "/Library/LaunchDaemons/cn.ferrumgate.ferrumgate.plist";
+const USER_PLIST: &str = "Library/LaunchAgents/cn.ferrumgate.ferrumgate.plist";
 const NO_DOMAIN: i32 = 112;
 const NO_SERVICE: i32 = 113;
+
+pub(crate) fn user_plist() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(USER_PLIST))
+}
 
 /// Execute a macOS `launchd` service operation using standard system/user plist locations.
 #[cfg(target_os = "macos")]
@@ -24,16 +37,8 @@ pub fn run(
     user: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
-    use std::path::PathBuf;
-
-    const SYSTEM_PLIST: &str = "/Library/LaunchDaemons/cn.ferrumgate.ferrumgate.plist";
-    const USER_PLIST: &str = "Library/LaunchAgents/cn.ferrumgate.ferrumgate.plist";
     let system_plist = Path::new(SYSTEM_PLIST);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let user_plist = home
-        .as_deref()
-        .filter(|home| home.is_absolute())
-        .map(|home| home.join(USER_PLIST));
+    let user_plist = user_plist();
     let user = user
         || (!matches!(action, Action::Install { .. })
             && !system_plist.try_exists()?
