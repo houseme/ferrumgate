@@ -834,7 +834,7 @@ fn mount_api_docs_modules(
         )?;
         let inventory = fg_cloudflared::CloudflaredInventory::configured(store)?
             .context("prepare Cloudflare Tunnel documentation fixture")?;
-        cloudflared::mount(router, &inventory, None)
+        cloudflared::mount(router, &inventory, None, None)
     } else {
         router
     };

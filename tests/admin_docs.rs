@@ -284,7 +284,11 @@ fn api_docs_exports_selected_tunnel_inventory_routes_without_loading_deployment(
                     "clients", "servers", "proxies", "settings", "status", "import",
                 ][..],
             ),
-            (expected[1], "cloudflared", &["status", "tunnels"][..]),
+            (
+                expected[1],
+                "cloudflared",
+                &["status", "tunnels", "tunnels/{key}/ingress-summary"][..],
+            ),
         ] {
             for name in paths {
                 let path = format!("/api/{domain}/{name}");

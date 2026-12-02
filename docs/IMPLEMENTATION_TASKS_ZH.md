@@ -102,6 +102,8 @@
 
 本轮已接 DDNS 凭据及记录条件暂存、IPv4 NAT-PMP、Unix 进程组回收、显式回环 frps、NetBird 用户态前台托管与 Cloudflare Quick Tunnel。下表保留各工作包的完整退出条件。配置及回环验收见 [网络自动化执行记录](EXECUTION.md#wp-40-至-wp-46-网络自动化与隧道增量)。
 
+后续增量接入 DDNS 调度参数条件写入、STUN UDP 转发与显式 UPnP、frps 登录来源检查及 Cloudflare Ingress 摘要。见 [转发与管理入口验收](EXECUTION.md#wp-40-至-wp-46-网络转发与管理入口)。
+
 | 模块 | 实现任务与退出条件 |
 |---|---|
 | ddns 与 DNS 提供商 | WP-40、WP-41。补任务、记录、凭据的权限写入和统一出站限制。保持任务期限、去重及 STUN 忙时合并。按适配器能力分批验收真实请求、失败分类、幂等重试和清理，先支持 ACME 所需 DNS-01 子集。 |

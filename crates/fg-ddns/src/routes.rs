@@ -169,6 +169,8 @@ pub(crate) fn mount_admin(
     let task_delete_store = store.clone();
     let task_delete_worker = worker.clone();
     let task_delete_config = tasks.config.clone();
+    let timing_store = store.clone();
+    let timing_worker = worker.clone();
     let metadata_store = store.clone();
     let metadata_worker = worker.clone();
     let layout_store = store.clone();
@@ -492,6 +494,22 @@ pub(crate) fn mount_admin(
                 }
                 with_managed_config(store, worker, move |store, raw, config| {
                     let changed = stage_task_enable(store, raw, config, &key, enable)?;
+                    Ok((json!({"ok": true}), changed))
+                })
+                .await
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/ddns/tasks/{key}/timing",
+            "Stage DDNS task timing for the next restart",
+            1024,
+            move |Path(key): Path<String>, ApiJson(edit): ApiJson<TaskTimingEdit>| async move {
+                if !valid_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                with_managed_config(timing_store, timing_worker, move |store, raw, config| {
+                    let changed = stage_task_timing(store, raw, config, &key, edit)?;
                     Ok((json!({"ok": true}), changed))
                 })
                 .await
@@ -1497,6 +1515,67 @@ fn stage_record_draft(
         Ok(())
     })?;
     Ok((key, changed))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TaskTiming {
+    interval: u32,
+    force_interval: u32,
+    http_timeout: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskTimingEdit {
+    expected: TaskTiming,
+    timing: TaskTiming,
+}
+
+fn stage_task_timing(
+    store: &ConfigStore,
+    raw: &[u8],
+    config: FileConfig,
+    key: &str,
+    edit: TaskTimingEdit,
+) -> Result<bool, ApiError> {
+    let timing = edit.timing;
+    if timing.interval != 0 && timing.interval < limits::INTERVAL_MIN
+        || timing.force_interval != 0 && timing.force_interval < limits::INTERVAL_MIN
+        || timing.http_timeout > limits::HTTP_TIMEOUT_MAX
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid DDNS task timing",
+        ));
+    }
+    let (index, task) = unique_managed_task(config.tasks, key)?;
+    let current = TaskTiming {
+        interval: task.interval,
+        force_interval: task.force_interval,
+        http_timeout: task.http_timeout,
+    };
+    if timing == current {
+        return Ok(false);
+    }
+    if edit.expected != current {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "DDNS task timing changed; read the saved task again",
+        ));
+    }
+    let Value::Object(timing) = serde_json::to_value(timing).map_err(|_| config_error())? else {
+        return Err(config_error());
+    };
+    update_managed_document(store, raw, |document| {
+        let entry = document
+            .get_mut("tasks")
+            .and_then(|tasks| tasks.get_mut(index))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(config_error)?;
+        entry.extend(timing);
+        Ok(())
+    })
 }
 
 fn stage_task_metadata(

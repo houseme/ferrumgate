@@ -279,6 +279,21 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     assert_eq!(code, StatusCode::OK);
     assert_eq!(blocked["runtimeActive"], false);
     assert!(blocked["connector"]["pid"].is_null());
+    let ingress = "/api/cloudflared/tunnels/012345abcdef/ingress-summary";
+    assert_eq!(
+        request(admin, Method::GET, ingress, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (code, response) = request(admin, Method::GET, ingress, Some(&read)).await?;
+    assert_eq!(
+        code,
+        if quick {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    );
+    assert!(!response.to_string().contains("fixture-api-token"));
     let (code, body) = request_with_credentials(
         admin,
         Method::PUT,

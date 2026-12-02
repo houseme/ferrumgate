@@ -17,6 +17,7 @@ use super::UpnpError;
 /// The XML namespace suffix of the WAN connection service: SOAP actions
 /// are `<service type>#<Action>` and the request bodies address the action
 /// in that namespace.
+const MAX_SOAP_RESPONSE: usize = 128 * 1024;
 const SERVICE_NAMESPACE_SUFFIX: &str = "urn:schemas-upnp-org:service:";
 
 /// UPnP error code 725: `OnlyPermanentLeasesSupported`. The gateway
@@ -180,7 +181,7 @@ impl Gateway {
         );
         // Deleting an absent mapping is fine: the end state is what counts.
         match self.post(&body, timeout, token).await {
-            Ok(_) | Err(UpnpError::Soap(_, _)) => Ok(()),
+            Ok(_) | Err(UpnpError::Soap(714, _)) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -196,7 +197,16 @@ impl Gateway {
                 .unwrap_or(&self.service_type),
         );
         for (name, value) in args {
-            body.push_str(&format!("<{name}>{value}</{name}>"));
+            body.push_str(&format!("<{name}>"));
+            for ch in value.chars() {
+                match ch {
+                    '&' => body.push_str("&amp;"),
+                    '<' => body.push_str("&lt;"),
+                    '>' => body.push_str("&gt;"),
+                    ch => body.push(ch),
+                }
+            }
+            body.push_str(&format!("</{name}>"));
         }
         body.push_str(&format!("</u:{action}>"));
         format!(
@@ -221,6 +231,7 @@ impl Gateway {
             // Gateways live on the LAN: the SOAP traffic must never be
             // routed through an outbound proxy.
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| UpnpError::Http(error.to_string()))?;
         let action = self.action_header(envelope_action(envelope));
@@ -231,17 +242,28 @@ impl Gateway {
             .header("SOAPACTION", action)
             .header("CONTENT-TYPE", "text/xml; charset=\"utf-8\"")
             .body(envelope.to_owned());
-        let response = tokio::select! {
+        let mut response = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(UpnpError::Cancelled),
-            result = request.send() => result.map_err(|error| UpnpError::Http(error.to_string()))?,
+            result = request.send() => result.map_err(|error| UpnpError::Http(error.without_url().to_string()))?,
         };
         let status = response.status();
-        let text = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(UpnpError::Cancelled),
-            result = response.text() => result.map_err(|error| UpnpError::Http(error.to_string()))?,
-        };
+        let mut text = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(UpnpError::Cancelled),
+                result = response.chunk() => result.map_err(|error| UpnpError::Http(error.without_url().to_string()))?,
+            };
+            let Some(chunk) = chunk else { break };
+            if chunk.len() > MAX_SOAP_RESPONSE - text.len() {
+                return Err(UpnpError::Http(
+                    "UPnP response exceeded the configured limit".into(),
+                ));
+            }
+            text.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&text).into_owned();
         if let Some(fault) = soap_fault_code(&text) {
             return Err(UpnpError::Soap(fault.0, fault.1));
         }

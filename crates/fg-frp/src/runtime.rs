@@ -181,6 +181,26 @@ pub struct ManagedClients {
 
 impl ManagedClients {
     pub(crate) fn new(store: &ConfigStore, config: FileConfig) -> Result<Self> {
+        if config.manage_servers {
+            ensure!(
+                config
+                    .servers
+                    .iter()
+                    .filter(|server| server.enable)
+                    .all(|server| {
+                        let mode = server.ip_mode.trim();
+                        let active = !validate::normalize_ip_mode(mode).is_empty();
+                        (active || mode.is_empty() || mode.eq_ignore_ascii_case("off"))
+                            && (active || server.ip_list.is_empty())
+                            && server
+                                .ip_list
+                                .iter()
+                                .chain(&server.ip_deny_list)
+                                .all(|entry| validate::parse_ip_entry(entry.trim()).is_some())
+                    }),
+                "invalid configured frps login source list",
+            );
+        }
         let mut config = validate::normalize(config);
         config
             .clients
@@ -225,13 +245,10 @@ impl ManagedClients {
                     && server.kcp_bind_port == 0
                     && server.quic_bind_port == 0
                     && server.dashboard_port == 0
-                    && server.ip_mode.is_empty()
-                    && server.ip_list.is_empty()
                     && server.ip_sets.is_empty()
-                    && server.ip_deny_list.is_empty()
                     && server.ip_deny_sets.is_empty()
             }),
-            "managed frps requires loopback addresses, token and allowed ports, with ancillary listeners and access lists disabled",
+            "managed frps requires loopback addresses, token and allowed ports, with ancillary listeners and subscribed IP sets disabled",
         );
         ensure!(
             config
@@ -320,6 +337,45 @@ impl ManagedClients {
         mut outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
         mut drain: watch::Receiver<bool>,
     ) -> Result<()> {
+        let config = self.runtime.config.read().await;
+        let login_rules = config
+            .servers
+            .iter()
+            .filter(|server| !server.ip_mode.is_empty() || !server.ip_deny_list.is_empty())
+            .map(|server| {
+                let mut rule = server.clone();
+                // frps verifies its native token proof after the Login hook.
+                // The local plugin only evaluates the source address.
+                rule.token.clear();
+                (server.key.clone(), rule)
+            })
+            .collect::<HashMap<_, _>>();
+        let mut servers = self.servers.clone();
+        let gate = if login_rules.is_empty() {
+            None
+        } else {
+            let gate = LoginGate::start(
+                Arc::new(RwLock::new(login_rules)),
+                crate::login_check::no_sets(),
+                Arc::new(|_, _, _| {}),
+            )
+            .await
+            .context("start managed frps login check")?;
+            for server in &config.servers {
+                if server.ip_mode.is_empty() && server.ip_deny_list.is_empty() {
+                    continue;
+                }
+                let mut endpoint = gate.endpoint(&server.key);
+                endpoint.ops = &["Login"];
+                let (_, rendered) = servers
+                    .get_mut(&server.key)
+                    .expect("prepared managed server");
+                *rendered = validate::render_server_toml(server, Some(&endpoint))
+                    .map_err(|_| anyhow::anyhow!("cannot render managed FRP login check"))?;
+            }
+            Some(gate)
+        };
+        drop(config);
         while drain.has_changed().is_ok()
             && !*drain.borrow_and_update()
             && outbound.has_changed().is_ok()
@@ -339,7 +395,7 @@ impl ManagedClients {
                 _ = outbound.wait_for(|settings| settings.restrict_outbound) => {}
                 () = async {
                     let config = self.runtime.config.read().await;
-                    self.runtime.apply_set("frps", &self.servers, &config).await;
+                    self.runtime.apply_set("frps", &servers, &config).await;
                     self.runtime.apply_set("frpc", &self.clients, &config).await;
                     drop(config);
                     std::future::pending().await
@@ -349,6 +405,7 @@ impl ManagedClients {
                 .await
                 .context("managed FRP instances did not drain before the deadline")?;
         }
+        drop(gate);
         Ok(())
     }
 }

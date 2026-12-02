@@ -24,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 pub mod channel;
+mod forward;
 pub mod model;
 pub mod notify;
 pub mod routes;
@@ -84,7 +85,7 @@ impl Module {
         Ok(Self::from_config(store, deps, config, None))
     }
 
-    /// Prepares explicit UDP probes and optional NAT-PMP leases controlled by the live outbound policy.
+    /// Prepares explicit UDP channels controlled by the live outbound policy.
     pub fn configured(
         store: Arc<ConfigStore>,
         events: EventBus,

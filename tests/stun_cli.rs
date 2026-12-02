@@ -178,6 +178,15 @@ async fn assert_stun_selfcheck(admin: SocketAddr, cookie: &str, count: &str) -> 
 #[tokio::test]
 async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     let peer = UdpSocket::bind("127.0.0.1:0").await?;
+    let target = UdpSocket::bind("127.0.0.1:0").await?;
+    let target_port = target.local_addr()?.port();
+    let target_task = tokio::spawn(async move {
+        let mut buffer = vec![0; 65_535];
+        while let Ok((received, source)) = target.recv_from(&mut buffer).await {
+            target.send_to(&buffer[..received], source).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    });
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save("ferrumgate", &json!({ "restrictOutbound": true }))?;
@@ -189,7 +198,9 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
                 "key": "012345abcdef", "name": "loopback fixture", "enable": true,
                 "protocol": "udp", "bind": {"mode": "ip", "ip": "127.0.0.1"},
                 "useGlobalServers": true, "heartbeatInterval": 500,
-                "disableCheck": true, "disableForward": true,
+                "disableCheck": true, "disableForward": false,
+                "targetAddresses": ["127.0.0.1"], "targetPort": target_port, "maxConnections": 1,
+                "udpSessionTimeout": 1, "access": {"enable": true, "whitelist": ["127.0.0.1"]},
             }],
         }),
     )?;
@@ -276,15 +287,54 @@ async fn explicit_stun_peers_follow_live_outbound_policy() -> Result<()> {
     )
     .await?;
     await_mapping(admin, &bearer, Some(mapping)).await?;
+    let first = UdpSocket::bind("127.0.0.1:0").await?;
+    let second = UdpSocket::bind("127.0.0.1:0").await?;
+    let payload = vec![0x42; 4096];
+    let mut app_reply = [0; 4096];
+    first.send_to(&payload, source).await?;
+    let (size, return_peer) = timeout(DEADLINE, first.recv_from(&mut app_reply)).await??;
+    assert_eq!(return_peer, source);
+    assert_eq!(&app_reply[..size], &payload);
+    second.send_to(&payload, source).await?;
+    assert!(
+        timeout(Duration::from_millis(100), second.recv_from(&mut app_reply))
+            .await
+            .is_err()
+    );
+
+    // Forwarding and the next STUN transaction share the exposed socket.
+    let (length, next_source) = timeout(DEADLINE, peer.recv_from(&mut packet)).await??;
+    let tx = message::message_tx_id(&packet[..length]).context("expected STUN heartbeat")?;
+    assert_eq!(next_source, source);
+    peer.send_to(
+        &message::encode_binding_response(tx, mapping.parse()?),
+        source,
+    )
+    .await?;
+    let (size, return_peer) = timeout(DEADLINE, async {
+        loop {
+            second.send_to(&payload, source).await?;
+            if let Ok(reply) =
+                timeout(Duration::from_millis(100), second.recv_from(&mut app_reply)).await
+            {
+                return reply;
+            }
+        }
+    })
+    .await??;
+    assert_eq!(return_peer, source);
+    assert_eq!(&app_reply[..size], &payload);
     let live_metrics = scrape(admin, &metrics_bearer).await?;
     assert!(live_metrics.contains("ferrumgate_stun_up{rule=\"012345abcdef\"} 1\n"));
-    assert!(live_metrics.contains("ferrumgate_stun_connections_total{rule=\"012345abcdef\"} 0\n"));
+    assert!(live_metrics.contains("ferrumgate_stun_connections_total{rule=\"012345abcdef\"} 2\n"));
     assert!(!live_metrics.contains(mapping));
     assert!(!live_metrics.contains("loopback fixture"));
     assert_stun_selfcheck(admin, &cookie, "1").await?;
 
     update_policy(admin, &cookie, true).await?;
     await_mapping(admin, &bearer, None).await?;
+    UdpSocket::bind(source).await?;
+    target_task.abort();
     assert!(
         !scrape(admin, &metrics_bearer)
             .await?

@@ -19,6 +19,25 @@ pub struct ManagedConnector {
     process: ManagedProcess,
     _config: tempfile::NamedTempFile,
     observation: Arc<Mutex<Observation>>,
+    ingress: Option<IngressTarget>,
+}
+
+struct IngressTarget {
+    key: String,
+    account: String,
+    tunnel: String,
+    api_token: String,
+}
+
+/// Remote configuration metadata without origin URLs or credentials.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngressSummary {
+    version: u64,
+    source: &'static str,
+    rule_count: usize,
+    catch_all_status: Option<u16>,
+    has_origin_request: bool,
 }
 
 #[derive(Default)]
@@ -83,6 +102,7 @@ impl ManagedConnector {
             "127.0.0.1:0".into(),
         ];
         let quick = tunnel.kind == TunnelKind::Quick;
+        let mut ingress = None;
         match tunnel.kind {
             TunnelKind::Token => {
                 ensure!(
@@ -92,6 +112,21 @@ impl ManagedConnector {
                 );
                 let token =
                     connector_token(&tunnel.token).context("invalid managed cloudflared token")?;
+                if let Some(api_token) = tunnel.api_token.filter(|value| {
+                    !value.is_empty()
+                        && value.len() <= 4096
+                        && value != limits::SECRET_MASK
+                        && value.bytes().all(|byte| byte.is_ascii_graphic())
+                }) {
+                    let identity =
+                        crate::token::parse_token(&token).context("invalid tunnel identity")?;
+                    ingress = Some(IngressTarget {
+                        key: tunnel.key,
+                        account: identity.account_tag,
+                        tunnel: identity.tunnel_id,
+                        api_token,
+                    });
+                }
                 spec.args.push("run".into());
                 spec.env = vec![(OsString::from(limits::TOKEN_ENV), token.into())];
             }
@@ -145,6 +180,7 @@ impl ManagedConnector {
             process: ManagedProcess::with_observer(spec, logs),
             _config: empty_config,
             observation,
+            ingress,
         })
     }
 
@@ -159,12 +195,108 @@ impl ManagedConnector {
         }
     }
 
+    pub fn has_ingress(&self, key: &str) -> bool {
+        self.ingress
+            .as_ref()
+            .is_some_and(|target| target.key == key)
+    }
+
+    pub async fn ingress_summary(
+        &self,
+        key: &str,
+        http: crate::FetchFn,
+    ) -> Result<Option<IngressSummary>, crate::CfError> {
+        let Some(target) = self.ingress.as_ref().filter(|target| target.key == key) else {
+            return Ok(None);
+        };
+        let client = crate::CfClient::new(limits::CF_ENDPOINT, &target.api_token, http);
+        let remote = client.get_config(&target.account, &target.tunnel).await?;
+        let (rules, catch_all) = crate::ingress::split_ingress(&remote.config)
+            .map_err(|_| crate::CfError::Network("invalid remote ingress metadata".into()))?;
+        Ok(Some(IngressSummary {
+            version: remote.version,
+            source: match remote.source.as_str() {
+                "cloudflare" => "cloudflare",
+                "local" => "local",
+                _ => "unknown",
+            },
+            rule_count: rules.len(),
+            catch_all_status: catch_all.service.status(),
+            has_origin_request: remote
+                .config
+                .get("originRequest")
+                .is_some_and(|value| !value.is_null())
+                || catch_all.origin_request.is_some()
+                || rules.iter().any(|rule| rule.origin_request.is_some()),
+        }))
+    }
+
     pub async fn run(
         &self,
         outbound: watch::Receiver<Arc<Settings>>,
         drain: watch::Receiver<bool>,
     ) -> Result<()> {
         self.process.run(outbound, drain).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn ingress_summary_filters_remote_identifiers_credentials_and_origins() -> Result<()> {
+        let connector = ManagedConnector {
+            process: ManagedProcess::new(Spec::new(Owner::new(MODULE_ID, "fixture"), "unused")),
+            _config: tempfile::NamedTempFile::new()?,
+            observation: Arc::new(Mutex::new(Observation::default())),
+            ingress: Some(IngressTarget {
+                key: "fixture".into(),
+                account: "fixture-private-account".into(),
+                tunnel: "fixture-private-tunnel".into(),
+                api_token: "fixture-private-api-token".into(),
+            }),
+        };
+        let fetch: crate::FetchFn = Arc::new(|request| {
+            Box::pin(async move {
+                assert_eq!(request.method, "GET");
+                assert_eq!(request.auth, "Bearer fixture-private-api-token");
+                assert_eq!(
+                    request.url.path(),
+                    "/client/v4/accounts/fixture-private-account/cfd_tunnel/fixture-private-tunnel/configurations"
+                );
+                Ok(crate::cf_api::FetchResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&json!({
+                        "success": true,
+                        "result": {
+                            "tunnelId": "fixture-private-tunnel",
+                            "version": 4,
+                            "source": "cloudflare",
+                            "config": {"ingress": [
+                                {"hostname": "fixture-private-origin.test", "service": "http://fixture-private-backend.test:8080",
+                                    "originRequest": {"httpHostHeader": "fixture-private-origin.test"}},
+                                {"service": "http_status:404"}
+                            ]}
+                        }
+                    }))?,
+                })
+            })
+        });
+        let summary = connector
+            .ingress_summary("fixture", fetch.clone())
+            .await?
+            .expect("configured ingress");
+        assert_eq!(
+            serde_json::to_value(summary)?,
+            json!({
+                "version": 4, "source": "cloudflare", "ruleCount": 1,
+                "catchAllStatus": 404, "hasOriginRequest": true
+            })
+        );
+        assert!(connector.ingress_summary("another", fetch).await?.is_none());
         Ok(())
     }
 }

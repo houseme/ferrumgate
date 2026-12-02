@@ -222,6 +222,12 @@ impl LoginGate {
     }
 }
 
+impl Drop for LoginGate {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[derive(Clone)]
 struct GateState {
     servers: Arc<RwLock<HashMap<String, Server>>>,
@@ -234,7 +240,17 @@ async fn handle(
     Path(key): Path<String>,
     Json(request): Json<PluginRequest>,
 ) -> Response {
-    let addr = request.content.client_address.trim().parse::<IpAddr>().ok();
+    let source = request.content.client_address.trim();
+    let addr = source
+        .parse::<IpAddr>()
+        .ok()
+        .or_else(|| {
+            source
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .map(|address| address.ip())
+        })
+        .map(|address| address.to_canonical());
     let decision = {
         let servers = state.servers.read().await;
         match servers.get(key.as_str()) {

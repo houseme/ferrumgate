@@ -5534,3 +5534,37 @@ Cloudflare Ingress 管理仍在相应工作包范围内。
 Unix 上可在同一个条目的 `deploys` 配置最多 16 个启用的本机目标。使用 `type: "local"`、安全的绝对 `dir`，可成对设置 `certName` 和 `keyName`。默认名称为 `fullchain.pem` 和 `privkey.pem`。目标使用独立所有权和代际配对发布。目标发生冲突时，现有部署配对继续可读，SNI 可使用已验证的新证书。迁移保留旧 HTTP-01 的 CA 信任路径，账户与订单由源实例保留，目录模式签发需显式授权。
 
 Pebble 回归覆盖真实 HTTP-01 验证、HTTPS 请求、账户复用、重启恢复、续期换证、受阻部署和暂停续签后恢复。本地夹具与真实 CA、通用 DNS-01、外部账户绑定、未完成订单恢复和 SSH/Docker 部署分别验收。网关监听热切换、HTTP/3、PROXY 协议以及真实生产性能仍按工作包验收。
+
+## WP-40 至 WP-46 网络转发与管理入口
+
+- **DDNS 调度设置。** `PUT /api/ddns/tasks/{key}/timing` 需要 `ddns:write`。
+  请求携带 `expected` 和 `timing`，两者均含 `interval`、`forceInterval`
+  和 `httpTimeout`，单位为秒。检查周期及强制同步周期非零时至少为 30 秒，
+  HTTP 期限最多 600 秒。零值沿用既有默认或停用语义。写入比较已保存值，
+  保留凭据与记录，并在重启后生效。重复提交相同设置不增加历史版本。
+- **STUN UDP 转发。** 显式启用 UDP 通道并将 `disableForward` 设为
+  `false`，使用 `targetAddresses` 加 `targetPort` 指定数字单播目标。
+  映射就绪后，业务报文与 STUN 响应通过同一套接字分流。来源规则先于目标发送
+  生效，拒绝条目优先。默认每规则 32 会话，每规则最多 128、模块最多 256，
+  每会话队列 2 个数据报。达到上限丢弃新会话或队列溢出的报文。
+  `udpSessionTimeout` 默认 300 秒，最大 3600 秒。目标按配置顺序处理
+  本机建连或首包发送错误。暂停出站或关闭进程会释放监听和会话。
+- **STUN UPnP。** `upnp: true` 的目录规则须同时指定本地 IPv4
+  `upnpGateway` 和同地址的数字 IPv4 HTTP `upnpControlUrl`，使用
+  WANIPConnection:1。只映射通道自己绑定的地址和端口。SOAP 禁止跳转，
+  单响应限 128 KiB。遇到其他服务的映射时保留原映射，删除前再次核对目标。
+  Rust 回环网关验证建租约、出站暂停释放和保留其他服务的映射。
+- **frps 登录来源。** 回环托管可用 `ipMode`、`ipList` 和
+  `ipDenyList` 配置 IP 或 CIDR。优先拒绝名单由回环 Login 插件检查，
+  frps 执行自身令牌认证。订阅 IP 集仍需生产接线。官方 frp v0.72.0
+  回环验收覆盖允许来源转发、优先拒绝和进程退出回收。
+- **Cloudflare Ingress 摘要。** 显式托管的 Token Connector 配置
+  `apiToken` 后，`GET /api/cloudflared/tunnels/{key}/ingress-summary`
+  需要 `cloudflared:read`，经固定 Cloudflare HTTPS API 查询版本、
+  管理来源、规则数和默认状态码。查询期限 30 秒、响应上限 8 MiB、最多
+  四个并发。出站受限时返回 503，运行中切换为受限会取消待完成查询。
+  摘要省略账号、隧道 ID、源站地址、凭据和远端原始错误。
+
+完整退出条件仍包含 TCP STUN 转发、自动发现的生产配置、FRP 配置热应用、
+隧道可信在线安装及升级、组网身份更新、Cloudflare Ingress 写入，以及
+真实 DNS 供应商、物理 NAT、组网节点和 Cloudflare Edge 的验收证据。
