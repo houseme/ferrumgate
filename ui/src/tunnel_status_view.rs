@@ -4,6 +4,7 @@ use serde::Deserialize;
 use crate::api::{self, Error};
 
 mod cloudflare_activation;
+mod frp_activation;
 
 type Labels = [&'static str; 3];
 
@@ -144,6 +145,7 @@ pub fn TunnelStatusView(administrator: bool) -> impl IntoView {
                     }.into_any()
                 }}
             </section>
+            <frp_activation::ClientActivationPanel administrator/>
             <cloudflare_activation::ActivationPanel administrator/>
         </section>
     }
