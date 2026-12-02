@@ -298,6 +298,41 @@ pub(crate) async fn recheck_restore_candidate(
     Ok(())
 }
 
+pub(crate) async fn apply_restore_candidate_retention(
+    data: &impl Serialize,
+    password: Option<BackupPassword>,
+) -> Result<bool, Error> {
+    #[derive(Deserialize)]
+    struct Receipt {
+        changed: bool,
+    }
+
+    let json_body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
+    let response = checked(
+        "POST",
+        "api/system/restore/candidate/apply-backup-retention",
+        Some(RequestBody::Json(
+            json_body,
+            None,
+            password.map(RequestHeader::BackupPassword),
+        )),
+        None,
+    )
+    .await?;
+    if response.status() != 200 {
+        return Err(Error::BadResponse);
+    }
+    let Receipt { changed } = json(&response).await?;
+    let activation = response
+        .headers()
+        .get("x-ferrumgate-activation")
+        .map_err(|_| Error::BadResponse)?;
+    if activation.as_deref() != changed.then_some("restart") {
+        return Err(Error::BadResponse);
+    }
+    Ok(changed)
+}
+
 pub(crate) async fn discard_restore_candidate(path: &str) -> Result<(), Error> {
     if checked("DELETE", path, None, None).await?.status() != 204 {
         return Err(Error::BadResponse);

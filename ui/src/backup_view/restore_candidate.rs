@@ -1,4 +1,7 @@
-use super::{RestorePreflight, UploadComparison, clear_password, preflight_details, take_password};
+use super::{
+    RestorePreflight, RetentionPolicy, SETTINGS_PATH, SavedBackupSettings, UploadComparison,
+    clear_password, preflight_details, retention_value, take_password,
+};
 use crate::api::{self, Error};
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
@@ -24,7 +27,7 @@ pub(super) struct Receipt {
 }
 
 struct Candidate {
-    id: String,
+    binding: RetentionBinding,
     preview: RestorePreflight,
     expires_at: f64,
     requires_password: bool,
@@ -32,22 +35,41 @@ struct Candidate {
 
 impl Receipt {
     fn validate(self, expected: Option<&str>, requested_at: f64) -> Result<Candidate, Error> {
-        let binding = self.comparison.identity_query().ok_or(Error::BadResponse)?;
+        let (archive, revision) = self.comparison.identities().ok_or(Error::BadResponse)?;
         if !requested_at.is_finite()
             || !(1..=MAX_LEASE_SECONDS).contains(&self.expires_in_seconds)
             || !valid_id(&self.candidate_id)
-            || expected.is_some_and(|expected| !binding.eq_ignore_ascii_case(expected))
+            || expected.is_some_and(|expected| {
+                self.comparison
+                    .identity_query()
+                    .is_none_or(|query| !query.eq_ignore_ascii_case(expected))
+            })
         {
             return Err(Error::BadResponse);
         }
         Ok(Candidate {
-            id: self.candidate_id,
+            binding: RetentionBinding {
+                candidate_id: self.candidate_id,
+                archive_sha256: archive.to_ascii_lowercase(),
+                configuration_revision: revision.to_ascii_lowercase(),
+            },
             preview: self.comparison.preview.validate()?,
             // The server rounds remaining seconds up. Start at request dispatch
             // and use the lower end of the reported interval.
             expires_at: requested_at + self.expires_in_seconds.saturating_sub(1) as f64 * 1_000.0,
             requires_password: false,
         })
+    }
+}
+
+impl Candidate {
+    fn has_existing_backup_config(&self) -> bool {
+        self.preview
+            .changes
+            .replaced
+            .iter()
+            .chain(&self.preview.changes.unchanged)
+            .any(|name| name == "backup.json")
     }
 }
 
@@ -74,11 +96,33 @@ struct Selection<'a> {
     candidate_id: &'a str,
 }
 
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RetentionBinding {
+    candidate_id: String,
+    archive_sha256: String,
+    configuration_revision: String,
+}
+
+enum RetentionApply {
+    Idle,
+    Review(RetentionBinding, RetentionPolicy),
+    Readback(RetentionPolicy),
+}
+
+async fn saved_retention() -> Result<RetentionPolicy, Error> {
+    api::get::<SavedBackupSettings>(SETTINGS_PATH)
+        .await?
+        .local_retention_policy()
+        .ok_or(Error::BadResponse)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct CandidateState {
     candidate: RwSignal<Option<Candidate>>,
     notice: RwSignal<Option<&'static str>>,
     timer: StoredValue<Option<TimeoutHandle>>,
+    retention: RwSignal<RetentionApply>,
 }
 
 impl CandidateState {
@@ -87,6 +131,7 @@ impl CandidateState {
             candidate: RwSignal::new(None),
             notice: RwSignal::new(None),
             timer: StoredValue::new(None),
+            retention: RwSignal::new(RetentionApply::Idle),
         }
     }
 
@@ -97,6 +142,7 @@ impl CandidateState {
         batch(|| {
             let _ = self.candidate.try_set(None);
             let _ = self.notice.try_set(notice);
+            let _ = self.retention.try_set(RetentionApply::Idle);
         });
     }
 
@@ -109,9 +155,26 @@ impl CandidateState {
             .try_with_untracked(|state| {
                 let candidate = state.as_ref()?;
                 remaining(candidate.expires_at, monotonic_now())?;
-                Some(candidate.id.clone())
+                Some(candidate.binding.candidate_id.clone())
             })
             .flatten()
+    }
+
+    fn retention_selection(self) -> Option<(RetentionBinding, bool)> {
+        self.candidate
+            .try_with_untracked(|state| {
+                let candidate = state.as_ref()?;
+                remaining(candidate.expires_at, monotonic_now())?;
+                candidate
+                    .has_existing_backup_config()
+                    .then(|| (candidate.binding.clone(), candidate.requires_password))
+            })
+            .flatten()
+    }
+
+    fn matches_retention(self, binding: &RetentionBinding) -> bool {
+        self.retention_selection()
+            .is_some_and(|(current, _)| &current == binding)
     }
 
     pub(super) fn show(
@@ -127,7 +190,8 @@ impl CandidateState {
                 .candidate
                 .try_with_untracked(|current| {
                     current.as_ref().is_some_and(|candidate| {
-                        candidate.id == receipt.candidate_id && candidate.requires_password
+                        candidate.binding.candidate_id == receipt.candidate_id
+                            && candidate.requires_password
                     })
                 })
                 .unwrap_or_default();
@@ -187,8 +251,32 @@ fn candidate_notice(error: &Error, operation: Operation) -> &'static str {
     }
 }
 
+fn retention_result(
+    outcome: Result<bool, Error>,
+    previous: RetentionPolicy,
+    actual: Option<RetentionPolicy>,
+) -> &'static str {
+    match outcome {
+        Ok(true) if actual.is_some_and(|policy| policy != previous) => {
+            "备份保留设置已恢复并回读。重启后生效，可从配置历史回滚。"
+        }
+        Ok(false) if actual == Some(previous) => "归档保留设置与已保存值一致，候选已消费。",
+        Ok(_) => "服务已返回恢复回执，请重新读取备份设置核对实际保存值。",
+        Err(Error::Http(404 | 405)) => "恢复接口不可用，或候选已过期。请重新读取候选。",
+        Err(Error::Http(409 | 412)) => "候选、配置或事务状态已变化。请重新读取并复验候选。",
+        Err(Error::Connection | Error::BadResponse) => {
+            "无法确认恢复结果。请核对已保存设置及当前候选。"
+        }
+        Err(error) => error.notice(),
+    }
+}
+
 #[component]
-pub(super) fn CandidatePanel(state: CandidateState, busy: RwSignal<bool>) -> impl IntoView {
+pub(super) fn CandidatePanel(
+    state: CandidateState,
+    busy: RwSignal<bool>,
+    generation: RwSignal<u64>,
+) -> impl IntoView {
     let password_input = NodeRef::<html::Input>::new();
     Effect::new(move |_| {
         state.candidate.track();
@@ -233,6 +321,7 @@ pub(super) fn CandidatePanel(state: CandidateState, busy: RwSignal<bool>) -> imp
         let provided_password = password.is_some();
         busy.set(true);
         state.notice.set(None);
+        state.retention.set(RetentionApply::Idle);
         spawn_local(async move {
             match selected {
                 None => match api::get(PATH).await {
@@ -291,6 +380,120 @@ pub(super) fn CandidatePanel(state: CandidateState, busy: RwSignal<bool>) -> imp
             let _ = busy.try_set(false);
         });
     };
+    let prepare_retention = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some((binding, _)) = state.retention_selection() else {
+            return;
+        };
+        let current_generation = generation.get_untracked();
+        clear_password(password_input);
+        busy.set(true);
+        state.notice.set(None);
+        spawn_local(async move {
+            let policy = saved_retention().await;
+            if generation.try_get_untracked() == Some(current_generation)
+                && state.matches_retention(&binding)
+            {
+                match policy {
+                    Ok(policy) => {
+                        let _ = state
+                            .retention
+                            .try_set(RetentionApply::Review(binding, policy));
+                    }
+                    Err(_) => {
+                        let _ = state
+                            .notice
+                            .try_set(Some("无法读取已保存的本地备份保留设置。"));
+                    }
+                }
+            }
+            let _ = busy.try_set(false);
+        });
+    };
+    let apply_retention = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some((binding, required)) = state.retention_selection() else {
+            state.clear(Some(EXPIRED));
+            return;
+        };
+        let Some(previous) = state.retention.with_untracked(|retention| match retention {
+            RetentionApply::Review(reviewed, policy) if reviewed == &binding => Some(*policy),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Some(requested_at) = monotonic_now() else {
+            state.clear(Some(EXPIRED));
+            return;
+        };
+        let password = match take_password(password_input, required) {
+            Ok(password) => password,
+            Err(error) => {
+                state.notice.set(Some(error));
+                return;
+            }
+        };
+        let provided_password = password.is_some();
+        let current_generation = generation.get_untracked();
+        busy.set(true);
+        state.retention.set(RetentionApply::Idle);
+        state.notice.set(None);
+        spawn_local(async move {
+            let current = api::get::<Receipt>(PATH)
+                .await
+                .and_then(|receipt| receipt.validate(None, requested_at));
+            let verified = current.is_ok_and(|candidate| {
+                candidate.binding == binding
+                    && candidate.has_existing_backup_config()
+                    && remaining(candidate.expires_at, monotonic_now()).is_some()
+            });
+            if generation.try_get_untracked() != Some(current_generation)
+                || !state.matches_retention(&binding)
+            {
+                let _ = busy.try_set(false);
+                return;
+            }
+            if !verified {
+                state.clear(Some("无法核对当前候选。请重新读取并确认。"));
+                let _ = busy.try_set(false);
+                return;
+            }
+            let outcome = api::apply_restore_candidate_retention(&binding, password).await;
+            let actual = saved_retention().await.ok();
+            if generation.try_get_untracked() == Some(current_generation) {
+                match &outcome {
+                    Err(Error::Http(422)) if state.matches_retention(&binding) => {
+                        let _ = state.candidate.try_update(|candidate| {
+                            if let Some(candidate) = candidate {
+                                candidate.requires_password = true;
+                            }
+                        });
+                        let _ = state
+                            .notice
+                            .try_set(Some("此恢复候选需要解密。请重新确认恢复并输入口令。"));
+                    }
+                    Err(Error::Http(400))
+                        if provided_password && state.matches_retention(&binding) =>
+                    {
+                        let _ = state.notice.try_set(Some(
+                            "无法核对加密归档或备份设置。请检查口令和候选后重新确认。",
+                        ));
+                    }
+                    _ => {
+                        state.clear(Some(retention_result(outcome, previous, actual)));
+                        if let Some(policy) = actual {
+                            let _ = state.retention.try_set(RetentionApply::Readback(policy));
+                        }
+                    }
+                }
+            }
+            let _ = busy.try_set(false);
+        });
+    };
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="backup-candidate-heading">
             <h2 id="backup-candidate-heading">"内存恢复候选"</h2>
@@ -312,8 +515,34 @@ pub(super) fn CandidatePanel(state: CandidateState, busy: RwSignal<bool>) -> imp
                         on:click=move |_| start(Operation::Recheck)>"复验恢复候选"</button>
                     <button type="button" class="quiet" disabled=move || busy.get()
                         on:click=move |_| start(Operation::Discard)>"丢弃恢复候选"</button>
+                    {candidate.has_existing_backup_config().then(|| view! {
+                        <button type="button" class="quiet"
+                            disabled=move || busy.get() || state.retention.with(|value| matches!(value, RetentionApply::Review(..)))
+                            on:click=prepare_retention>"准备恢复备份保留设置"</button>
+                    })}
                 </div>
             }))}
+            {move || state.retention.with(|retention| match retention {
+                RetentionApply::Idle => None,
+                RetentionApply::Review(_, policy) => Some(view! {
+                    <div class="configuration-panel" role="group" aria-label="确认恢复备份保留设置">
+                        <p>"当前已保存的保留设置为 "{retention_value(policy.keep_count, "份")}"、"{retention_value(policy.keep_days, "天")}"。"</p>
+                        <p>"确认后将从所选候选恢复保留数量和天数，可能改变重启后的备份清理范围。可以从配置历史回滚。"</p>
+                        <button type="button" disabled=move || busy.get()
+                            on:click=apply_retention>"确认恢复备份保留设置"</button>
+                        <button type="button" class="quiet" disabled=move || busy.get()
+                            on:click=move |_| {
+                                if !busy.get_untracked() {
+                                    clear_password(password_input);
+                                    state.retention.set(RetentionApply::Idle);
+                                }
+                            }>"取消恢复确认"</button>
+                    </div>
+                }.into_any()),
+                RetentionApply::Readback(policy) => Some(view! {
+                    <p>"回读的已保存保留设置为 "{retention_value(policy.keep_count, "份")}"、"{retention_value(policy.keep_days, "天")}"。"</p>
+                }.into_any()),
+            })}
         </section>
     }
 }
@@ -369,5 +598,55 @@ mod tests {
         assert!(!eligible_size(0.0));
         assert!(!eligible_size(f64::NAN));
         assert!(!eligible_size(1.5));
+    }
+
+    #[test]
+    fn retention_request_binds_existing_backup_config_and_full_identities() {
+        let value = json!({
+            "candidateId": "a".repeat(32), "expiresInSeconds": 300,
+            "archiveSha256": "B".repeat(64), "configurationRevision": "C".repeat(64),
+            "keepAccount": true, "entryCount": 1, "hasAccount": false,
+            "changes": {"added": [], "replaced": ["backup.json"], "unchanged": [], "preserved": []},
+        });
+        let parse = |value| {
+            serde_json::from_value::<Receipt>(value)
+                .unwrap()
+                .validate(None, 0.0)
+                .unwrap()
+        };
+        let candidate = parse(value.clone());
+        assert!(candidate.has_existing_backup_config());
+        assert_eq!(
+            serde_json::to_value(&candidate.binding).unwrap(),
+            json!({
+                "candidateId": "a".repeat(32),
+                "archiveSha256": "b".repeat(64),
+                "configurationRevision": "c".repeat(64),
+            })
+        );
+        let mut new_file = value.clone();
+        new_file["changes"]["added"] = json!(["backup.json"]);
+        new_file["changes"]["replaced"] = json!([]);
+        assert!(!parse(new_file).has_existing_backup_config());
+        let mut new_revision = value;
+        new_revision["configurationRevision"] = json!("d".repeat(64));
+        assert!(parse(new_revision).binding != candidate.binding);
+    }
+
+    #[test]
+    fn retention_result_requires_readback_consistent_with_the_receipt() {
+        let old = RetentionPolicy {
+            keep_count: 2,
+            keep_days: 10,
+        };
+        let new = RetentionPolicy {
+            keep_count: 4,
+            ..old
+        };
+        assert!(retention_result(Ok(true), old, Some(new)).contains("已恢复并回读"));
+        assert!(retention_result(Ok(false), old, Some(old)).contains("候选已消费"));
+        assert!(!retention_result(Ok(true), old, None).contains("已恢复并回读"));
+        assert!(!retention_result(Ok(false), old, Some(new)).contains("一致"));
+        assert!(retention_result(Err(Error::Http(409)), old, Some(new)).contains("重新读取"));
     }
 }

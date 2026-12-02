@@ -23,6 +23,7 @@ const MAX_PREFLIGHT_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const RECHECK_NOTICE_LIFETIME: Duration = Duration::from_secs(30);
 const LOCAL_ARCHIVE_PATH: &str = "api/backup/local/";
 const MANUAL_BACKUP_PATH: &str = "api/backup/run";
+const SETTINGS_PATH: &str = "api/backup/settings";
 const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview?details=true";
 const MAX_RETENTION_CANDIDATES: usize = 4096;
 const MAX_RETENTION_COUNT: u32 = 365;
@@ -63,7 +64,7 @@ enum BackupTarget {
     Other,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RetentionPolicy {
     keep_count: u32,
@@ -416,7 +417,7 @@ struct UploadComparison {
 }
 
 impl UploadComparison {
-    fn identity_query(&self) -> Option<String> {
+    fn identities(&self) -> Option<(&str, &str)> {
         let archive = self
             .archive_sha256
             .as_deref()
@@ -425,7 +426,11 @@ impl UploadComparison {
             .configuration_revision
             .as_deref()
             .filter(|value| valid_sha256(value))?;
-        (self.keep_account == Some(true)).then(|| {
+        (self.keep_account == Some(true)).then_some((archive, revision))
+    }
+
+    fn identity_query(&self) -> Option<String> {
+        self.identities().map(|(archive, revision)| {
             format!("archiveSha256={archive}&configurationRevision={revision}&keepAccount=true")
         })
     }
@@ -1009,8 +1014,7 @@ fn BackupPolicies(
     active_plan: Memo<Option<(bool, Option<String>)>>,
     administrator: bool,
 ) -> impl IntoView {
-    let settings =
-        Action::new_local(|_: &()| api::get::<SavedBackupSettings>("api/backup/settings"));
+    let settings = Action::new_local(|_: &()| api::get::<SavedBackupSettings>(SETTINGS_PATH));
     let preview = Action::new_local(|_: &()| async {
         api::get::<RetentionPreview>(RETENTION_PREVIEW_PATH)
             .await?
@@ -1941,7 +1945,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
                 })
             }}
         </section>
-        <CandidatePanel state=candidate busy=busy/>
+        <CandidatePanel state=candidate busy=busy generation=generation/>
     }
 }
 
