@@ -77,6 +77,11 @@ impl FrpInventory {
         Ok(Some((inventory, managed)))
     }
 
+    /// Decodes saved configuration with the same limits used at startup.
+    pub fn decode_config(bytes: &[u8]) -> Result<FileConfig> {
+        decode_config(bytes)
+    }
+
     fn from_config(config: &FileConfig) -> Self {
         let FileConfig {
             settings,
@@ -124,11 +129,15 @@ fn load_config(store: &ConfigStore) -> Result<Option<FileConfig>> {
     let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
         return Ok(None);
     };
+    decode_config(&bytes).map(Some)
+}
+
+fn decode_config(bytes: &[u8]) -> Result<FileConfig> {
     ensure!(
         bytes.len() <= MAX_CONFIG_BYTES,
         "frp.json exceeds the 1 MiB inventory limit"
     );
-    let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
+    let config: FileConfig = serde_json::from_slice(bytes).map_err(|error| {
         anyhow!(
             "invalid frp.json at line {}, column {}",
             error.line(),
@@ -142,7 +151,7 @@ fn load_config(store: &ConfigStore) -> Result<Option<FileConfig>> {
         "frp.json exceeds the 500-entry per-collection inventory limit"
     );
 
-    Ok(Some(config))
+    Ok(config)
 }
 
 impl InstanceEntry {

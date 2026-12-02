@@ -24,6 +24,8 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const CLIENTS: &str = "/api/frp/clients";
 const IMPORT: &str = "/api/frp/import";
 #[cfg(unix)]
+const SAVED_ENABLE: &str = "/api/frp/clients/012345abcdef/enabled";
+#[cfg(unix)]
 const STATUS: &str = "/api/frp/status";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
@@ -344,6 +346,7 @@ async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> R
     let cookie = format!("gately_token={}", session.token);
     let tokens = TokenManager::open(store.clone(), ["frp".into()], std::time::Instant::now())?;
     let read = token(&tokens, "frp-reader", "frp:read")?;
+    let write = token(&tokens, "frp-writer", "frp:write")?;
     drop(tokens);
     store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
     store.save(
@@ -354,7 +357,7 @@ async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> R
             "clients": [{
                 "key": "012345abcdef", "name": "fixture", "enable": true,
                 "serverAddr": "127.0.0.1", "serverPort": 7000, "token": "fixture-frpc-secret"
-            }],
+            }, {"key": "inactive", "enable": false}],
             "servers": [{
                 "key": "abcdef012345", "name": "inventory-only server", "enable": true
             }]
@@ -402,6 +405,89 @@ async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> R
     assert_eq!(stopped["runningClients"], 0);
     update_policy(false).await?;
     let resumed_pid = managed_pid(admin, &read).await?;
+    let (_, document) = request(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
+    let path = &document["paths"]["/api/frp/clients/{key}/enabled"];
+    assert_eq!(path["get"]["x-required-scope"], "frp:read");
+    assert_eq!(path["put"]["x-required-scope"], "frp:write");
+    assert_eq!(
+        request(admin, Method::GET, SAVED_ENABLE, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (code, view) = request(admin, Method::GET, SAVED_ENABLE, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(view["enable"], true);
+    assert!(!view.to_string().contains("fixture-frpc-secret"));
+    let request_body = json!({"enable": false, "revision": view["revision"]});
+    assert_eq!(
+        request_json(
+            admin,
+            Method::PUT,
+            SAVED_ENABLE,
+            Some(&read),
+            Some(request_body.clone())
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Editing even unrelated saved fields invalidates an inspected revision.
+    let raw = store.load_raw("frp")?.context("fixture configuration")?;
+    let mut externally_edited: Value = serde_json::from_slice(&raw)?;
+    externally_edited["clients"][1]["remark"] = json!("Keep this external edit");
+    store.save("frp", &externally_edited)?;
+    let after_external = store.load_raw("frp")?;
+    assert_eq!(
+        request_json(
+            admin,
+            Method::PUT,
+            SAVED_ENABLE,
+            Some(&write),
+            Some(request_body)
+        )
+        .await?
+        .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let inactive = "/api/frp/clients/inactive/enabled";
+    let (code, view) = request(admin, Method::GET, inactive, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    assert_eq!(
+        request_json(
+            admin,
+            Method::PUT,
+            inactive,
+            Some(&write),
+            Some(json!({"enable":true, "revision":view["revision"]})),
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST,
+        "an invalid startup candidate must not be saved"
+    );
+    assert_eq!(store.load_raw("frp")?, after_external);
+
+    let (code, view) = request(admin, Method::GET, SAVED_ENABLE, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK, "{view}");
+    let (code, response) = request_json(
+        admin,
+        Method::PUT,
+        SAVED_ENABLE,
+        Some(&write),
+        Some(json!({"enable":false, "revision":view["revision"]})),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::OK, "{response}");
+    assert_eq!(response, json!({"enable":false}));
+    externally_edited["clients"][0]["enable"] = json!(false);
+    let persisted: Value =
+        serde_json::from_slice(&store.load_raw("frp")?.context("saved FRP candidate")?)?;
+    assert_eq!(persisted, externally_edited);
+    assert_eq!(
+        managed_pid(admin, &read).await?,
+        resumed_pid,
+        "staging must preserve the original running process"
+    );
     assert!(
         Command::new("kill")
             .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
@@ -411,6 +497,14 @@ async fn managed_frpc_uses_trusted_executable_and_follows_outbound_policy() -> R
     );
     assert!(timeout(DEADLINE, child.wait()).await??.success());
     wait_for_exit(resumed_pid).await?;
+    let (mut restarted, admin) = start(&store).await?;
+    let (code, blocked) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK, "{blocked}");
+    assert_eq!(blocked["runtimeAvailable"], true);
+    assert_eq!(blocked["runningClients"], 0);
+    assert_eq!(blocked["clients"], json!([]));
+    restarted.kill().await?;
+    restarted.wait().await?;
     Ok(())
 }
 

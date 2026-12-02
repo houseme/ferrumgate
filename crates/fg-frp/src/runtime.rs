@@ -179,8 +179,45 @@ pub struct ManagedClients {
     servers: HashMap<String, (PathBuf, String)>,
 }
 
+struct PreparedStartup {
+    config: FileConfig,
+    clients: HashMap<String, (PathBuf, String)>,
+    servers: HashMap<String, (PathBuf, String)>,
+}
+
 impl ManagedClients {
     pub(crate) fn new(store: &ConfigStore, config: FileConfig) -> Result<Self> {
+        let PreparedStartup {
+            config,
+            clients,
+            servers,
+        } = Self::prepare_startup(store, config)?;
+        let secrets = secrets_of(&config);
+        let runtime = Runtime::open(
+            Arc::new(RwLock::new(config)),
+            Deps {
+                proc: Proc::open(store, None)?,
+                fw_open: None,
+                open_ports: None,
+                ip_sets: None,
+            },
+            store,
+        )?;
+        *runtime.secrets.0.lock().expect("secrets lock") = secrets;
+        Ok(Self {
+            runtime,
+            clients,
+            servers,
+        })
+    }
+
+    /// Checks the managed startup contract before staging a saved change.
+    /// Performs only configuration checks and local executable/path metadata reads.
+    pub fn validate_startup(store: &ConfigStore, config: FileConfig) -> Result<()> {
+        Self::prepare_startup(store, config).map(|_| ())
+    }
+
+    fn prepare_startup(store: &ConfigStore, config: FileConfig) -> Result<PreparedStartup> {
         if config.manage_servers {
             ensure!(
                 config
@@ -307,20 +344,8 @@ impl ManagedClients {
                 Err(error) => return Err(error).context("check managed FRP data directory"),
             }
         }
-        let secrets = secrets_of(&config);
-        let runtime = Runtime::open(
-            Arc::new(RwLock::new(config)),
-            Deps {
-                proc: Proc::open(store, None)?,
-                fw_open: None,
-                open_ports: None,
-                ip_sets: None,
-            },
-            store,
-        )?;
-        *runtime.secrets.0.lock().expect("secrets lock") = secrets;
-        Ok(Self {
-            runtime,
+        Ok(PreparedStartup {
+            config,
             clients,
             servers,
         })
