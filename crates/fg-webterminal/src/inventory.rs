@@ -15,7 +15,7 @@ use tokio::sync::{Semaphore, watch};
 use crate::{
     CONFIG_NAME,
     model::{AuthKind, ConnKind, Connection, FileConfig, HostKey, Preset, Settings, limits},
-    ssh::{verify_host_key, verify_sftp},
+    ssh::{configured_sftp, verify_host_key},
     validate::{
         is_secret_placeholder, normalize_settings, valid_fingerprint, valid_sftp_directory,
     },
@@ -74,7 +74,7 @@ pub enum HostKeyCheckError {
     HandshakeFailed,
 }
 
-/// Redacted outcomes for one configured SFTP protocol check.
+/// Redacted outcomes for a request to a configured SFTP target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SftpCheckError {
     HostKey(HostKeyCheckError),
@@ -84,12 +84,37 @@ pub enum SftpCheckError {
     SubsystemFailed,
     DirectoryNotConfigured,
     DirectoryUnverified,
+    DirectoryListingFailed,
+    DirectoryListingLimit,
 }
 
 impl From<HostKeyCheckError> for SftpCheckError {
     fn from(error: HostKeyCheckError) -> Self {
         Self::HostKey(error)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SftpOperation {
+    Initialize,
+    CheckDirectory,
+    ListDirectory,
+}
+
+/// The basename and kind of one immediate member of the configured directory.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SftpDirectoryEntry {
+    pub name: String,
+    pub kind: SftpDirectoryEntryKind,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SftpDirectoryEntryKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
 }
 
 /// The first unmet offline prerequisite for the configured SSH target.
@@ -194,20 +219,32 @@ impl WebTerminalInventory {
     /// Authenticates a configured password target and initializes SFTP once.
     /// The check shares the handshake limit and cannot retain a remote session.
     pub async fn check_sftp(&self, key: &str) -> Result<(), SftpCheckError> {
-        self.check_sftp_target(key, false).await
+        self.run_sftp(key, SftpOperation::Initialize)
+            .await
+            .map(drop)
     }
 
     /// Checks the current SFTP metadata for the one configured directory path.
     /// Its result describes only the metadata observed during this request.
     pub async fn check_sftp_directory(&self, key: &str) -> Result<(), SftpCheckError> {
-        self.check_sftp_target(key, true).await
+        self.run_sftp(key, SftpOperation::CheckDirectory)
+            .await
+            .map(drop)
     }
 
-    async fn check_sftp_target(
+    /// Lists the bounded immediate members of the single configured directory.
+    pub async fn list_sftp_directory(
         &self,
         key: &str,
-        directory_check: bool,
-    ) -> Result<(), SftpCheckError> {
+    ) -> Result<Vec<SftpDirectoryEntry>, SftpCheckError> {
+        self.run_sftp(key, SftpOperation::ListDirectory).await
+    }
+
+    async fn run_sftp(
+        &self,
+        key: &str,
+        operation: SftpOperation,
+    ) -> Result<Vec<SftpDirectoryEntry>, SftpCheckError> {
         let target = self.host_key_target(key)?;
         let mut policy = self.outbound.clone().ok_or(HostKeyCheckError::Restricted)?;
         let permit = Arc::clone(&self.host_key_checks)
@@ -221,17 +258,23 @@ impl WebTerminalInventory {
             // finishes, even if the request times out or is cancelled.
             let (_permit, (username, password, directory)) =
                 tokio::task::spawn_blocking(move || {
-                    let config = sftp_config(&store, &digest, &key, directory_check)?;
+                    let config = sftp_config(
+                        &store,
+                        &digest,
+                        &key,
+                        operation != SftpOperation::Initialize,
+                    )?;
                     Ok::<_, SftpCheckError>((permit, config))
                 })
                 .await
                 .map_err(|_| SftpCheckError::ConfigurationChanged)??;
-            verify_sftp(
+            configured_sftp(
                 target.address,
                 &target.host_key,
                 &username,
                 &password,
                 directory.as_deref(),
+                operation,
             )
             .await
         };

@@ -8,7 +8,7 @@ use fg_auth::{
     token::{TokenInput, TokenManager},
 };
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
@@ -25,6 +25,7 @@ const CONNECTIONS: &str = "/api/webterminal/connections";
 const HOST_KEY_CHECK: &str = "/api/webterminal/security/host-key-check/012345abcdef";
 const SFTP_CHECK: &str = "/api/webterminal/security/sftp-check/012345abcdef";
 const SFTP_DIRECTORY_CHECK: &str = "/api/webterminal/security/sftp-directory-check/012345abcdef";
+const SFTP_DIRECTORY_LIST: &str = "/api/webterminal/security/sftp-directory-list/012345abcdef";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -79,6 +80,16 @@ async fn request_with_auth(
     path: &str,
     auth: Option<(header::HeaderName, String)>,
 ) -> Result<(StatusCode, Value)> {
+    request_with_body(admin, method, path, auth, Bytes::new()).await
+}
+
+async fn request_with_body(
+    admin: SocketAddr,
+    method: Method,
+    path: &str,
+    auth: Option<(header::HeaderName, String)>,
+    body: Bytes,
+) -> Result<(StatusCode, Value)> {
     timeout(DEADLINE, async move {
         let stream = TcpStream::connect(admin).await?;
         let (mut sender, connection) =
@@ -92,9 +103,7 @@ async fn request_with_auth(
         if let Some((name, value)) = auth {
             builder = builder.header(name, value);
         }
-        let response = sender
-            .send_request(builder.body(Empty::<Bytes>::new())?)
-            .await?;
+        let response = sender.send_request(builder.body(Full::new(body))?).await?;
         let status = response.status();
         let bytes = response.into_body().collect().await?.to_bytes();
         let json = if bytes.is_empty() {
@@ -161,7 +170,12 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
     )?;
     let original = store.load_raw("webterminal")?;
     let (mut child, addr) = start(&store).await?;
-    for path in [HOST_KEY_CHECK, SFTP_CHECK, SFTP_DIRECTORY_CHECK] {
+    for path in [
+        HOST_KEY_CHECK,
+        SFTP_CHECK,
+        SFTP_DIRECTORY_CHECK,
+        SFTP_DIRECTORY_LIST,
+    ] {
         assert_eq!(
             request(addr, Method::POST, path, None).await?.0,
             StatusCode::UNAUTHORIZED
@@ -198,12 +212,46 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
             StatusCode::NOT_FOUND
         );
     }
+    let unexpected_query = format!("{SFTP_DIRECTORY_LIST}?path=%2Fignored");
+    assert_eq!(
+        request_with_auth(
+            addr,
+            Method::POST,
+            &unexpected_query,
+            Some((header::COOKIE, admin_cookie.clone())),
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    for (body, status) in [
+        ("0", StatusCode::BAD_REQUEST),
+        ("{}", StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        assert_eq!(
+            request_with_body(
+                addr,
+                Method::POST,
+                SFTP_DIRECTORY_LIST,
+                Some((header::COOKIE, admin_cookie.clone())),
+                Bytes::from_static(body.as_bytes()),
+            )
+            .await?
+            .0,
+            status
+        );
+    }
     assert!(
         timeout(Duration::from_millis(50), target.accept())
             .await
             .is_err()
     );
-    for path in [HOST_KEY_CHECK, SFTP_CHECK, SFTP_DIRECTORY_CHECK] {
+    for path in [
+        HOST_KEY_CHECK,
+        SFTP_CHECK,
+        SFTP_DIRECTORY_CHECK,
+        SFTP_DIRECTORY_LIST,
+    ] {
         let incoming = async {
             let (connection, _) = timeout(DEADLINE, target.accept()).await??;
             drop(connection);
@@ -228,7 +276,12 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
 
     store.save("ferrumgate", &json!({ "restrictOutbound": true }))?;
     let (mut child, addr) = start(&store).await?;
-    for path in [HOST_KEY_CHECK, SFTP_CHECK, SFTP_DIRECTORY_CHECK] {
+    for path in [
+        HOST_KEY_CHECK,
+        SFTP_CHECK,
+        SFTP_DIRECTORY_CHECK,
+        SFTP_DIRECTORY_LIST,
+    ] {
         assert_eq!(
             request_with_auth(
                 addr,

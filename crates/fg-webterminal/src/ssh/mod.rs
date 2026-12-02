@@ -14,6 +14,7 @@ pub mod hostkey;
 pub mod proxy;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::{Shutdown, SocketAddr};
@@ -25,11 +26,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use russh::keys::PublicKeyOrCertificate;
 use russh::{ChannelMsg, Disconnect};
+use russh_sftp::{
+    client::{Config as SftpConfig, RawSftpSession, error::Error as SftpError},
+    protocol::{FileType, SftpHandle, StatusCode as SftpStatus},
+};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use crate::inventory::{SftpDirectoryEntry, SftpDirectoryEntryKind, SftpOperation};
 use crate::model::{AuthKind, ConnKind, Connection, HostKey, Preset, Proxy, limits};
 use crate::session::{Backend, BackendError, ExitReason, OutputSink};
 use crate::validate::host_key_label;
@@ -306,14 +312,20 @@ pub(crate) async fn verify_host_key(
     connect_pinned(address, host_key).await.map(|_| ())
 }
 
-/// Initializes SFTP and optionally observes the metadata of a configured path.
-pub(crate) async fn verify_sftp(
+const MAX_DIRECTORY_PACKET_BYTES: u32 = 64 * 1024;
+const MAX_DIRECTORY_READS: usize = 16;
+const MAX_DIRECTORY_ENTRIES: usize = 128;
+const MAX_DIRECTORY_NAME_BYTES: usize = 255;
+
+/// Performs one configured operation over an authenticated SFTP v3 session.
+pub(crate) async fn configured_sftp(
     address: SocketAddr,
     host_key: &HostKey,
     username: &str,
     password: &str,
     directory: Option<&str>,
-) -> Result<(), SftpCheckError> {
+    operation: SftpOperation,
+) -> Result<Vec<SftpDirectoryEntry>, SftpCheckError> {
     let (mut handle, _shutdown) = connect_pinned(address, host_key).await?;
     let auth = handle
         .authenticate_password(username, password)
@@ -331,7 +343,18 @@ pub(crate) async fn verify_sftp(
         .await
         .map_err(|_| SftpCheckError::SubsystemFailed)?;
     // Initialize without requesting server-specific extensions.
-    let session = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+    let stream = channel.into_stream();
+    let session = if operation == SftpOperation::ListDirectory {
+        RawSftpSession::new_with_config(
+            stream,
+            SftpConfig {
+                max_packet_len: MAX_DIRECTORY_PACKET_BYTES,
+                ..SftpConfig::default()
+            },
+        )
+    } else {
+        RawSftpSession::new(stream)
+    };
     let version = session
         .init()
         .await
@@ -339,24 +362,100 @@ pub(crate) async fn verify_sftp(
     if version.version != 3 {
         return Err(SftpCheckError::SubsystemFailed);
     }
-    if let Some(path) = directory {
-        let canonical = session
-            .realpath(path)
-            .await
-            .map_err(|_| SftpCheckError::DirectoryUnverified)?;
-        if !matches!(canonical.files.as_slice(), [entry] if entry.filename.as_bytes() == path.as_bytes())
-        {
-            return Err(SftpCheckError::DirectoryUnverified);
-        }
-        let metadata = session
-            .lstat(path)
-            .await
-            .map_err(|_| SftpCheckError::DirectoryUnverified)?;
-        if !metadata.attrs.file_type().is_dir() {
-            return Err(SftpCheckError::DirectoryUnverified);
-        }
+    if operation == SftpOperation::Initialize {
+        return Ok(Vec::new());
+    }
+    let path = directory.ok_or(SftpCheckError::DirectoryNotConfigured)?;
+    verify_sftp_directory(&session, path).await?;
+    if operation == SftpOperation::CheckDirectory {
+        return Ok(Vec::new());
+    }
+
+    let handle = session
+        .opendir(path)
+        .await
+        .map_err(|_| SftpCheckError::DirectoryListingFailed)?
+        .handle;
+    let entries = async {
+        // SFTP v3 opens a path rather than a verified directory descriptor.
+        // Recheck after opening before reading any of its entries.
+        verify_sftp_directory(&session, path).await?;
+        read_sftp_directory(&session, &handle).await
+    }
+    .await;
+    let closed = session
+        .close(handle)
+        .await
+        .map_err(|_| SftpCheckError::DirectoryListingFailed);
+    let entries = entries?;
+    closed?;
+    Ok(entries)
+}
+
+async fn verify_sftp_directory(session: &RawSftpSession, path: &str) -> Result<(), SftpCheckError> {
+    let canonical = session
+        .realpath(path)
+        .await
+        .map_err(|_| SftpCheckError::DirectoryUnverified)?;
+    if !matches!(canonical.files.as_slice(), [entry] if entry.filename.as_bytes() == path.as_bytes())
+    {
+        return Err(SftpCheckError::DirectoryUnverified);
+    }
+    let metadata = session
+        .lstat(path)
+        .await
+        .map_err(|_| SftpCheckError::DirectoryUnverified)?;
+    if !metadata.attrs.file_type().is_dir() {
+        return Err(SftpCheckError::DirectoryUnverified);
     }
     Ok(())
+}
+
+async fn read_sftp_directory(
+    session: &RawSftpSession,
+    handle: &SftpHandle,
+) -> Result<Vec<SftpDirectoryEntry>, SftpCheckError> {
+    let mut entries = BTreeMap::new();
+    for _ in 0..MAX_DIRECTORY_READS {
+        let page = match session.readdir(handle.clone()).await {
+            Ok(page) => page,
+            Err(SftpError::Status(status)) if status.status_code == SftpStatus::Eof => {
+                return Ok(entries
+                    .into_iter()
+                    .map(|(name, kind)| SftpDirectoryEntry { name, kind })
+                    .collect());
+            }
+            Err(_) => return Err(SftpCheckError::DirectoryListingFailed),
+        };
+        for file in page.files {
+            let name = std::str::from_utf8(file.filename.as_bytes())
+                .map_err(|_| SftpCheckError::DirectoryListingFailed)?;
+            if matches!(name, "." | "..") {
+                continue;
+            }
+            if name.is_empty()
+                || name.len() > MAX_DIRECTORY_NAME_BYTES
+                || name
+                    .chars()
+                    .any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
+            {
+                return Err(SftpCheckError::DirectoryListingFailed);
+            }
+            if entries.len() == MAX_DIRECTORY_ENTRIES {
+                return Err(SftpCheckError::DirectoryListingLimit);
+            }
+            let kind = match file.attrs.file_type() {
+                FileType::Dir => SftpDirectoryEntryKind::Directory,
+                FileType::File => SftpDirectoryEntryKind::File,
+                FileType::Symlink => SftpDirectoryEntryKind::Symlink,
+                FileType::Other => SftpDirectoryEntryKind::Other,
+            };
+            if entries.insert(name.to_owned(), kind).is_some() {
+                return Err(SftpCheckError::DirectoryListingFailed);
+            }
+        }
+    }
+    Err(SftpCheckError::DirectoryListingLimit)
 }
 
 async fn connect_pinned(

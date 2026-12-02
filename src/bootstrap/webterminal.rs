@@ -3,7 +3,8 @@ use std::sync::Arc;
 use anyhow::Result;
 use axum::{
     Json,
-    extract::Path,
+    body::Bytes,
+    extract::{Path, RawQuery},
     http::{Method, StatusCode},
     response::IntoResponse as _,
 };
@@ -37,6 +38,7 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
     let probes = connections.clone();
     let sftp = connections.clone();
     let sftp_directory = connections.clone();
+    let sftp_listing = connections.clone();
     router
         .route(
             Method::GET,
@@ -98,6 +100,25 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
                 Ok::<_, ApiError>(Json(json!({ "verified": true })))
             },
         )
+        .upload_route(
+            Method::POST,
+            "/api/webterminal/security/sftp-directory-list/{key}",
+            "List immediate entries of the configured pinned SFTP directory",
+            1,
+            move |Path(key): Path<String>, RawQuery(query): RawQuery, body: Bytes| async move {
+                if query.is_some() || !body.is_empty() {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "SFTP directory listing accepts only a connection key",
+                    ));
+                }
+                let entries = sftp_listing
+                    .list_sftp_directory(&key)
+                    .await
+                    .map_err(sftp_check_error)?;
+                Ok::<_, ApiError>(Json(json!({ "entries": entries })))
+            },
+        )
 }
 
 fn host_key_error(error: HostKeyCheckError) -> ApiError {
@@ -157,6 +178,14 @@ fn sftp_check_error(error: SftpCheckError) -> ApiError {
         SftpCheckError::DirectoryUnverified => (
             StatusCode::BAD_GATEWAY,
             "SFTP server did not confirm the configured directory metadata",
+        ),
+        SftpCheckError::DirectoryListingFailed => (
+            StatusCode::BAD_GATEWAY,
+            "SFTP server did not provide a valid directory listing",
+        ),
+        SftpCheckError::DirectoryListingLimit => (
+            StatusCode::BAD_GATEWAY,
+            "SFTP directory listing exceeds the supported limits",
         ),
     };
     ApiError::new(status, message)

@@ -330,7 +330,9 @@ impl SftpServerHandler for FsSftpServer {
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         self.files.remove(&handle);
-        self.dirs.remove(&handle);
+        if self.dirs.remove(&handle).is_some() {
+            self.record("close", &SftpString::default());
+        }
         Ok(ok_status(id))
     }
 
@@ -801,15 +803,26 @@ async fn sftp_directory_check_observes_only_the_configured_canonical_path() {
 
 #[tokio::test]
 async fn host_key_probe_closes_pending_kex_when_outbound_policy_changes() {
-    assert_pending_kex_cancelled(false).await;
+    assert_pending_kex_cancelled(Probe::HostKey).await;
 }
 
 #[tokio::test]
 async fn sftp_directory_check_closes_pending_kex_when_outbound_policy_changes() {
-    assert_pending_kex_cancelled(true).await;
+    assert_pending_kex_cancelled(Probe::DirectoryCheck).await;
 }
 
-async fn assert_pending_kex_cancelled(directory_check: bool) {
+#[tokio::test]
+async fn sftp_directory_listing_closes_pending_kex_when_outbound_policy_changes() {
+    assert_pending_kex_cancelled(Probe::DirectoryList).await;
+}
+
+enum Probe {
+    HostKey,
+    DirectoryCheck,
+    DirectoryList,
+}
+
+async fn assert_pending_kex_cancelled(probe: Probe) {
     use tokio::io::AsyncBufReadExt;
     use tokio::time::timeout;
 
@@ -824,13 +837,16 @@ async fn assert_pending_kex_cancelled(directory_check: bool) {
     let store = ConfigStore::open(dir.path()).unwrap();
     let (inventory, policy) = host_key_probe_inventory(&store, vec![pinned]);
     let in_flight = tokio::spawn(async move {
-        if directory_check {
-            inventory.check_sftp_directory("aabbccddeeff").await
-        } else {
-            inventory
+        match probe {
+            Probe::HostKey => inventory
                 .check_host_key("aabbccddeeff")
                 .await
-                .map_err(SftpCheckError::from)
+                .map_err(SftpCheckError::from),
+            Probe::DirectoryCheck => inventory.check_sftp_directory("aabbccddeeff").await,
+            Probe::DirectoryList => inventory
+                .list_sftp_directory("aabbccddeeff")
+                .await
+                .map(drop),
         }
     });
     let wait = Duration::from_secs(2);
@@ -860,6 +876,95 @@ async fn assert_pending_kex_cancelled(directory_check: bool) {
         closed.is_ok()
             || closed.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionReset)
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn listing_only_returns_bounded_immediate_entries_and_closes_the_handle() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let server = start_ssh_server(vec![ed25519_key_from_seed(4)], "alice", "secret", None).await;
+    let reports = server.sftp_root.join("reports");
+    fs::create_dir_all(reports.join("daily")).unwrap();
+    fs::write(reports.join("daily").join("private"), "fixture").unwrap();
+    fs::write(reports.join("file"), "fixture").unwrap();
+    symlink(reports.join("daily"), reports.join("link")).unwrap();
+    symlink(&reports, server.sftp_root.join("alias")).unwrap();
+    let oversized = server.sftp_root.join("oversized");
+    fs::create_dir(&oversized).unwrap();
+    for index in 0..128 {
+        fs::write(oversized.join(format!("entry-{index}")), "").unwrap();
+    }
+
+    let mut pinned = make_ssh_conn(server.port, "secret");
+    pinned.host_key = Some(HostKey {
+        key_type: Some(HostKeyType::Ed25519),
+        fingerprint: server.host_key_fp.clone(),
+    });
+    let connections = ["/reports", "/alias", "/oversized"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| Connection {
+            key: format!("{index:012x}"),
+            sftp_directory: Some(path.into()),
+            ..pinned.clone()
+        })
+        .collect();
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    let (inventory, _policy) = host_key_probe_inventory(&store, connections);
+
+    let entries = inventory.list_sftp_directory("000000000000").await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&entries).unwrap(),
+        json!([
+            {"name":"daily","kind":"directory"},
+            {"name":"file","kind":"file"},
+            {"name":"link","kind":"symlink"}
+        ])
+    );
+    let (operations, paths): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut *server.sftp_log.lock().unwrap())
+            .into_iter()
+            .unzip();
+    assert_eq!(
+        operations,
+        [
+            "realpath", "lstat", "opendir", "realpath", "lstat", "readdir", "readdir", "close"
+        ]
+    );
+    assert!(paths[..5].iter().all(|path| path.as_bytes() == b"/reports"));
+    assert_eq!(
+        inventory.list_sftp_directory("000000000001").await,
+        Err(SftpCheckError::DirectoryUnverified)
+    );
+    assert_eq!(
+        *server.sftp_log.lock().unwrap(),
+        [("realpath", SftpString::from("/alias"))]
+    );
+    assert_eq!(
+        inventory
+            .list_sftp_directory("000000000002")
+            .await
+            .unwrap()
+            .len(),
+        128
+    );
+    fs::write(oversized.join("one-more"), "").unwrap();
+    assert_eq!(
+        inventory.list_sftp_directory("000000000002").await,
+        Err(SftpCheckError::DirectoryListingLimit)
+    );
+    assert_eq!(
+        server
+            .sftp_log
+            .lock()
+            .unwrap()
+            .last()
+            .map(|(operation, _)| *operation),
+        Some("close")
+    );
+    assert!(server.exec_log.lock().unwrap().is_empty());
 }
 
 // =========================================================================

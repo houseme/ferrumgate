@@ -36,7 +36,10 @@ use crate::sftp::SftpPool;
 use crate::ssh::{PushFile, SshTarget};
 use crate::validate::normalize;
 
-pub use inventory::{HostKeyCheckError, SftpCheckError, WebTerminalInventory};
+pub use inventory::{
+    HostKeyCheckError, SftpCheckError, SftpDirectoryEntry, SftpDirectoryEntryKind,
+    WebTerminalInventory,
+};
 
 /// Config name in `fg-config` (`webterminal.json`).
 pub const CONFIG_NAME: &str = "webterminal";
