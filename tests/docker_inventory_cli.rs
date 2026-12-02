@@ -33,6 +33,8 @@ const STATS: &str = "/api/docker/containers/0123456789ab/stats";
 const PROCESSES: &str = "/api/docker/containers/0123456789ab/processes";
 const PROCESS_ROUTE: &str = "/api/docker/containers/{id}/processes";
 const COMPOSE_PROJECTS: &str = "/api/docker/compose/projects";
+const COMPOSE_SERVICES: &str = "/api/docker/compose/projects/alpha/services";
+const COMPOSE_SERVICES_ROUTE: &str = "/api/docker/compose/projects/{name}/services";
 const IMAGES: &str = "/api/docker/images";
 const IMAGE_DETAIL_ROUTE: &str = "/api/docker/images/{id}";
 const IMAGE_HISTORY_ROUTE: &str = "/api/docker/images/{id}/history";
@@ -41,6 +43,66 @@ const IMAGE_DISK_USAGE: &str = "/api/docker/disk-usage/images";
 const VOLUMES: &str = "/api/docker/volumes";
 const NETWORKS: &str = "/api/docker/networks";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const SECOND_CONTAINER_ID: &str =
+    "123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0";
+const THIRD_CONTAINER_ID: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+fn compose_services_fixture(mode: usize) -> (StatusCode, Bytes) {
+    let running = json!({
+        "Id":CONTAINER_ID,"State":"running","Command":"engine-private-command",
+        "Env":["engine-private-env"],"Mounts":[{"Source":"/engine-private-host"}],
+        "Labels":{
+            "com.docker.compose.project":"alpha","com.docker.compose.service":"web",
+            "com.docker.compose.project.config_files":"/engine-private-compose.yaml",
+        },
+    });
+    let rows = match mode {
+        1 => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Bytes::from_static(br#"{"message":"engine-private-error"}"#),
+            );
+        }
+        2 => {
+            return (StatusCode::OK, Bytes::from(vec![b' '; 4 * 1024 * 1024 + 1]));
+        }
+        3 => (0..1001)
+            .map(|id| {
+                json!({"Id":format!("{id:064x}"),"State":"running","Labels":{
+                    "com.docker.compose.project":"alpha","com.docker.compose.service":"web",
+                }})
+            })
+            .collect(),
+        4 => vec![
+            json!({"Id":"engine-private-bad-id","State":"running","Labels":{
+                "com.docker.compose.project":"alpha","com.docker.compose.service":"web",
+            }}),
+        ],
+        5 => vec![json!({"Id":CONTAINER_ID,"State":"running","Labels":{
+            "com.docker.compose.project":"alpha-shadow","com.docker.compose.service":"web",
+        }})],
+        6 => vec![running.clone(), running],
+        7 => vec![json!({"Id":CONTAINER_ID,"State":"paused","Labels":{
+            "com.docker.compose.project":"alpha","com.docker.compose.service":"/engine-private-service",
+        }})],
+        _ => vec![
+            json!({"Id":SECOND_CONTAINER_ID,"State":"paused","Labels":{
+                "com.docker.compose.project":"alpha","com.docker.compose.service":"web",
+            }}),
+            running,
+            json!({"Id":THIRD_CONTAINER_ID,"State":"unexpected-engine-private-state","Labels":{
+                "com.docker.compose.project":"alpha","com.docker.compose.service":"db",
+            }}),
+            json!({"Id":CONTAINER_ID,"State":"running","Labels":{
+                "com.docker.compose.project":"alpha-shadow","com.docker.compose.service":"engine-private-service",
+            }}),
+        ],
+    };
+    (
+        StatusCode::OK,
+        Bytes::from(serde_json::to_vec(&rows).unwrap()),
+    )
+}
 
 fn stats_fixture() -> Value {
     json!({
@@ -116,6 +178,9 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
                         let (status, body) = match req.uri().path() {
                             "/info" => (StatusCode::OK, Bytes::from_static(br#"{"ID":"daemon-id-fixture","Name":"daemon-name-fixture","Containers":2}"#)),
                             "/version" => (StatusCode::OK, Bytes::from_static(br#"{"Version":"29.0.0","ApiVersion":"1.52"}"#)),
+                            "/containers/json" if req.uri().query() == Some(
+                                "all=1&filters=%7B%22label%22%3A%5B%22com.docker.compose.project%3Dalpha%22%5D%7D"
+                            ) => compose_services_fixture(container_mode.load(Ordering::Relaxed)),
                             "/containers/json" if req.uri().query() != Some("all=1") => {
                                 assert_eq!(req.uri().query(), Some(
                                     "all=1&filters=%7B%22label%22%3A%5B%22com.docker.compose.project%22%5D%7D"
@@ -486,6 +551,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     for path in [
         PROCESSES,
         COMPOSE_PROJECTS,
+        COMPOSE_SERVICES,
         IMAGES,
         VOLUMES,
         NETWORKS,
@@ -523,6 +589,13 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
             );
         }
     }
+    for name in ["Alpha", "alpha%2Fshadow", "alpha%3Dshadow", "_alpha"] {
+        let path = format!("{COMPOSE_PROJECTS}/{name}/services");
+        assert_eq!(
+            call(address, Method::GET, &path, Some(&reader)).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
     assert!(
         call(address, Method::DELETE, &image_detail, Some(&writer))
             .await?
@@ -549,6 +622,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     for path in [
         PROCESS_ROUTE,
         COMPOSE_PROJECTS,
+        COMPOSE_SERVICES_ROUTE,
         IMAGES,
         IMAGE_DETAIL_ROUTE,
         IMAGE_HISTORY_ROUTE,
@@ -601,6 +675,44 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     let (status, body) = call(address, Method::GET, COMPOSE_PROJECTS, Some(&reader)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
+    container_mode.store(0, Ordering::Relaxed);
+
+    let services = format!("{COMPOSE_SERVICES}?filters=ignored");
+    for credential in [&reader, &writer] {
+        let (status, body) = call(address, Method::GET, &services, Some(credential)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!([
+                {
+                    "name":"db","status":"stopped","containerCount":1,"runningContainers":0,
+                    "containers":[{"id":THIRD_CONTAINER_ID,"state":"unknown"}],
+                },
+                {
+                    "name":"web","status":"partial","containerCount":2,"runningContainers":1,
+                    "containers":[{"id":CONTAINER_ID,"state":"running"},{"id":SECOND_CONTAINER_ID,"state":"paused"}],
+                },
+            ]),
+        );
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private"));
+    }
+    for (mode, expected) in [
+        (1, StatusCode::BAD_GATEWAY),
+        (2, StatusCode::BAD_GATEWAY),
+        (3, StatusCode::BAD_GATEWAY),
+        (4, StatusCode::BAD_GATEWAY),
+        (5, StatusCode::NOT_FOUND),
+        (6, StatusCode::BAD_GATEWAY),
+        (7, StatusCode::OK),
+    ] {
+        container_mode.store(mode, Ordering::Relaxed);
+        let (status, body) = call(address, Method::GET, COMPOSE_SERVICES, Some(&reader)).await?;
+        assert_eq!(status, expected, "Compose service fixture mode {mode}");
+        assert!(!String::from_utf8_lossy(&body).contains("engine-private"));
+        if status == StatusCode::OK {
+            assert_eq!(serde_json::from_slice::<Value>(&body)?, json!([]));
+        }
+    }
     container_mode.store(0, Ordering::Relaxed);
 
     let (status, info) = call(address, Method::GET, "/api/docker/info", Some(&reader)).await?;

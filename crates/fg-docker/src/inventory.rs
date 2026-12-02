@@ -17,7 +17,7 @@ use tokio::{sync::Semaphore, time::timeout};
 use crate::{
     CONFIG_NAME,
     client::{DockerClient, DockerError, compute_container_stats},
-    compose::compose_status_from_counts,
+    compose::{COMPOSE_PROJECT_LABEL, compose_status_from_counts},
     model::{
         ComposeStatus, ContainerFilter, ContainerStats, ContainerSummary, DockerVersion,
         ImageSummary, Settings, SystemInfo,
@@ -114,6 +114,29 @@ struct ComposeLabels {
     project: Option<String>,
     #[serde(rename = "com.docker.compose.service")]
     service: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ComposeServiceContainer {
+    id: String,
+    state: InspectionStatus,
+    labels: Option<ComposeLabels>,
+}
+
+#[derive(Serialize)]
+struct InventoryComposeContainer {
+    id: String,
+    state: InspectionStatus,
+}
+
+#[derive(Default, Serialize)]
+struct InventoryComposeService {
+    name: String,
+    status: ComposeStatus,
+    #[serde(flatten)]
+    counts: ComposeCounts,
+    containers: Vec<InventoryComposeContainer>,
 }
 
 #[derive(Default, Serialize)]
@@ -293,6 +316,10 @@ fn valid_container_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
+fn valid_compose_service_name(name: &str) -> bool {
+    !name.starts_with('/') && valid_container_name(name)
+}
+
 fn normalize_container_id(id: &str) -> Result<String, ApiError> {
     if !valid_container_id(id) {
         return Err(ApiError::new(
@@ -345,6 +372,7 @@ impl Inventory {
         let stats = self.clone();
         let processes = self.clone();
         let compose = self.clone();
+        let compose_services = self.clone();
         let images = self.clone();
         let image = self.clone();
         let image_history = self.clone();
@@ -391,6 +419,14 @@ impl Inventory {
                 "/api/docker/compose/projects",
                 "List bounded Compose project and service counts from the local Engine",
                 move || async move { compose.compose_projects().await.map(Json) },
+            )
+            .route(
+                Method::GET,
+                "/api/docker/compose/projects/{name}/services",
+                "Read bounded service and container states for one local Compose project",
+                move |Path(name): Path<String>| async move {
+                    compose_services.compose_services(&name).await.map(Json)
+                },
             )
             .route(
                 Method::GET,
@@ -565,7 +601,7 @@ impl Inventory {
                 project.counts.add_container(running);
                 if let Some(service) = labels
                     .service
-                    .filter(|name| !name.starts_with('/') && valid_container_name(name))
+                    .filter(|name| valid_compose_service_name(name))
                 {
                     project
                         .services
@@ -587,6 +623,86 @@ impl Inventory {
                 .collect())
         })
         .await
+    }
+
+    async fn compose_services(&self, name: &str) -> Result<Vec<InventoryComposeService>, ApiError> {
+        validate_compose_project_name(name)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "Invalid Compose project name"))?;
+        let filters =
+            serde_json::json!({ "label": [format!("{COMPOSE_PROJECT_LABEL}={name}")] }).to_string();
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("all", "1")
+            .append_pair("filters", &filters)
+            .finish();
+        let path = format!("/containers/json?{query}");
+        self.read(async {
+            let containers: Vec<ComposeServiceContainer> = self
+                .client
+                .inventory_json(&path, MAX_RESOURCE_LIST_BYTES)
+                .await?;
+            if containers.len() > MAX_RESOURCE_LIST_ITEMS {
+                return Err(DockerError::Protocol("Too many Compose containers".into()));
+            }
+
+            let mut project_found = false;
+            let mut members = BTreeMap::new();
+            for container in containers {
+                let Some(labels) = container.labels else {
+                    continue;
+                };
+                // Recheck membership even when the Engine claims to filter it.
+                if labels.project.as_deref() != Some(name) {
+                    continue;
+                }
+                project_found = true;
+                let Some(service) = labels
+                    .service
+                    .filter(|name| valid_compose_service_name(name))
+                else {
+                    continue;
+                };
+                let id = container.id;
+                if id.len() != 64
+                    || !valid_container_id(&id)
+                    || members
+                        .insert(id.to_ascii_lowercase(), (service, container.state))
+                        .is_some()
+                {
+                    return Err(DockerError::Protocol(
+                        "Invalid or duplicate Compose container identity".into(),
+                    ));
+                }
+            }
+            if !project_found {
+                return Ok(None);
+            }
+
+            let mut services: BTreeMap<String, InventoryComposeService> = BTreeMap::new();
+            for (id, (service, state)) in members {
+                let summary = services.entry(service).or_default();
+                summary
+                    .counts
+                    .add_container(matches!(state, InspectionStatus::Running));
+                summary
+                    .containers
+                    .push(InventoryComposeContainer { id, state });
+            }
+            Ok(Some(
+                services
+                    .into_iter()
+                    .map(|(name, mut service)| {
+                        service.name = name;
+                        service.status = compose_status_from_counts(
+                            service.counts.running_containers,
+                            service.counts.container_count,
+                        );
+                        service
+                    })
+                    .collect(),
+            ))
+        })
+        .await?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "Compose project not found"))
     }
 
     async fn images(&self) -> Result<Vec<ImageSummary>, ApiError> {
