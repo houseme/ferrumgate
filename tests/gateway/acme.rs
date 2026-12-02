@@ -1189,6 +1189,7 @@ struct Pebble {
 struct DnsValidationGate {
     observed: Notify,
     release: Notify,
+    validated: Notify,
 }
 
 async fn pebble(eab: bool) -> Result<Pebble> {
@@ -1235,8 +1236,8 @@ async fn pebble_with_dns_gate(eab: bool, gate: Option<Arc<DnsValidationGate>>) -
             challenge.port()
         ),
     )?;
-    let validation_dns = match gate {
-        Some(gate) => gate_dns(dns, gate).await?,
+    let validation_dns = match &gate {
+        Some(gate) => gate_dns(dns, gate.clone()).await?,
         None => dns,
     };
     let mut pebble = Command::new(std::env::var_os("FGATE_PEBBLE").unwrap_or("pebble".into()))
@@ -1248,8 +1249,25 @@ async fn pebble_with_dns_gate(eab: bool, gate: Option<Arc<DnsValidationGate>>) -
         .env("PEBBLE_WFE_NONCEREJECT", "0")
         .env("PEBBLE_AUTHZREUSE", "0")
         .env_remove("PEBBLE_VA_ALWAYS_VALID")
+        .stdout(if gate.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::inherit()
+        })
         .kill_on_drop(true)
         .spawn()?;
+    if let Some(gate) = gate {
+        let stdout = pebble.stdout.take().context("Pebble stdout")?;
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains("set VALID by completed challenge") {
+                    gate.validated.notify_one();
+                }
+                eprintln!("{line}");
+            }
+        });
+    }
     wait_listener(management).await?;
     ensure!(
         pebble.try_wait()?.is_none() && dns_server.try_wait()?.is_none(),
@@ -1808,6 +1826,18 @@ async fn pebble_directory_dns01_resumes_before_submitting_the_challenge() -> Res
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_dns01_resumes_a_ready_order_before_submitting_the_csr() -> Result<()> {
+    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Ready), false).await
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_dns01_replaces_a_notified_order_still_validating() -> Result<()> {
+    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Validating), false).await
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_directory_dns01_orders_again_after_configuration_drift() -> Result<()> {
     pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Drift), false).await
 }
@@ -1820,6 +1850,8 @@ async fn pebble_directory_dns01_tencentcloud_resumes_and_cleans_only_owned_txt()
 
 enum DnsRestart {
     Resume,
+    Ready,
+    Validating,
     Drift,
 }
 
@@ -2084,6 +2116,21 @@ propagation_timeout_secs = 10
         assert_eq!(cleanup["records"][0]["record_id"], Value::Null);
         assert_eq!(std::fs::read(&identity)?, previous_identity);
 
+        let gate = validation_gate.context("missing CA validation gate")?;
+        let ready = matches!(restart, DnsRestart::Ready);
+        let validating = matches!(restart, DnsRestart::Validating);
+        let saved_before_pause = if ready || validating {
+            first.release.notify_one();
+            timeout(DEADLINE, gate.observed.notified()).await?;
+            let saved = std::fs::read(&order_journal)?;
+            let submitted: Value = serde_json::from_slice(&saved)?;
+            assert_eq!(submitted["url"], order["url"]);
+            assert_eq!(submitted["dns_validation_started"], true);
+            saved
+        } else {
+            saved.clone()
+        };
+
         let policy = gateway.dir.path().join("ferrumgate.json");
         let restricted = tempfile::NamedTempFile::new_in(gateway.dir.path())?;
         std::fs::write(restricted.path(), r#"{"restrictOutbound":true}"#)?;
@@ -2091,12 +2138,19 @@ propagation_timeout_secs = 10
         gateway
             .wait_log("ACME DNS-01 issuance paused by configuration")
             .await?;
-        assert_eq!(std::fs::read(&order_journal)?, saved);
+        assert_eq!(std::fs::read(&order_journal)?, saved_before_pause);
         assert_eq!(std::fs::read(&identity)?, previous_identity);
         assert_eq!(provider.publishes.load(Relaxed), 1);
         gateway.signal("-TERM").await?;
         gateway.wait_exit().await?;
-        first.release.notify_one();
+        if ready {
+            gate.release.notify_one();
+            timeout(DEADLINE, gate.validated.notified())
+                .await
+                .context("Pebble did not complete the authorization after gateway shutdown")?;
+        } else if !validating {
+            first.release.notify_one();
+        }
 
         std::fs::remove_file(&policy)?;
         if matches!(restart, DnsRestart::Drift) {
@@ -2106,6 +2160,24 @@ propagation_timeout_secs = 10
             std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
         }
         gateway = Gateway::spawn_directory(gateway.dir).await?;
+        if ready {
+            gateway.wait_log("ACME DNS-01 ready order resumed").await?;
+            gateway.wait_log("ACME certificate installed").await?;
+            wait_for_directory_certificate(gateway.addr, pebble.root.clone()).await?;
+            assert_ne!(std::fs::read(&identity)?, previous_identity);
+            assert_eq!(provider.publishes.load(Relaxed), 1);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&std::fs::read(&order_journal)?)?,
+                Value::Null
+            );
+            let records = provider.records.lock().await;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["id"], foreign_record);
+            drop(records);
+            gateway.signal("-TERM").await?;
+            gateway.wait_exit().await?;
+            return Ok(());
+        }
         if matches!(restart, DnsRestart::Resume) {
             gateway.wait_log("ACME DNS-01 order resumed").await?;
         }
@@ -2132,21 +2204,47 @@ propagation_timeout_secs = 10
                 assert_ne!(fresh["dns_configuration"], order["dns_configuration"]);
                 assert_eq!(fresh["account"], order["account"]);
             }
+            DnsRestart::Validating => {
+                let fresh: Value = serde_json::from_slice(&std::fs::read(&order_journal)?)?;
+                assert_ne!(fresh["url"], order["url"]);
+                assert_eq!(fresh["dns_configuration"], order["dns_configuration"]);
+                assert_eq!(fresh["account"], order["account"]);
+                assert!(fresh.get("dns_validation_started").is_none());
+            }
+            DnsRestart::Ready => unreachable!(),
         }
         assert_ne!(proof["comment"], cleanup["records"][0]["comment"]);
         drop(records);
         provider.refuse_delete.store(true, Relaxed);
         second.release.notify_one();
-        let gate = validation_gate.context("missing CA validation gate")?;
-        timeout(DEADLINE, gate.observed.notified()).await?;
-        assert_eq!(
-            serde_json::from_slice::<Value>(&std::fs::read(&order_journal)?)?,
-            Value::Null,
-        );
+        if !validating {
+            timeout(DEADLINE, gate.observed.notified()).await?;
+        }
+        let submitted = timeout(DEADLINE, async {
+            loop {
+                let state: Value = serde_json::from_slice(&std::fs::read(&order_journal)?)?;
+                if state["dns_validation_started"] == true {
+                    break Ok::<_, anyhow::Error>(state);
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        if matches!(restart, DnsRestart::Resume) {
+            assert_eq!(submitted["url"], order["url"]);
+        } else {
+            assert_ne!(submitted["url"], order["url"]);
+        }
         assert_eq!(std::fs::read(&identity)?, previous_identity);
         gate.release.notify_one();
     }
     gateway.wait_log("ACME certificate installed").await?;
+    if directory_mode {
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&order_journal)?)?,
+            Value::Null
+        );
+    }
     let issued = wait_for_directory_certificate(gateway.addr, pebble.root.clone()).await?;
     gateway.wait_log("ACME DNS cleanup will retry").await?;
     assert!(

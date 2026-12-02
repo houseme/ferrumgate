@@ -358,6 +358,8 @@ struct StoredOrder {
     url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dns_configuration: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dns_validation_started: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -999,7 +1001,7 @@ impl AcmeConfig {
         account: &Account,
         file: &'static str,
         dns_configuration: Option<&str>,
-    ) -> Result<Option<Order>> {
+    ) -> Result<Option<(Order, StoredOrder)>> {
         let Some(bytes) = read_saved(&self.state_dir.join(file)).await? else {
             return Ok(None);
         };
@@ -1022,7 +1024,7 @@ impl AcmeConfig {
         {
             return Ok(None);
         }
-        let mut order = match account.order(saved.url).await {
+        let mut order = match account.order(saved.url.clone()).await {
             Ok(order) => order,
             Err(instant_acme::Error::Api(instant_acme::Problem {
                 status: Some(404 | 410),
@@ -1031,10 +1033,20 @@ impl AcmeConfig {
             Err(_) => anyhow::bail!("could not load saved ACME order"),
         };
         let state = order.state();
-        // A submitted finalization may already have produced a certificate for
-        // a key that was lost on shutdown. Only recover unsubmitted orders.
         if state.error.is_some()
             || !matches!(state.status, OrderStatus::Pending | OrderStatus::Ready)
+        {
+            return Ok(None);
+        }
+        let dns_ready = dns_configuration.is_some() && state.status == OrderStatus::Ready;
+        if dns_configuration.is_some()
+            && ((!dns_ready && saved.dns_validation_started)
+                || state.certificate.is_some()
+                || !same_order_origin(&self.directory, &state.finalize)
+                || state
+                    .authorizations
+                    .iter()
+                    .any(|authorization| !same_order_origin(&self.directory, &authorization.url)))
         {
             return Ok(None);
         }
@@ -1045,7 +1057,7 @@ impl AcmeConfig {
         let mut expected: std::collections::HashSet<_> =
             self.domains.iter().map(String::as_str).collect();
         let mut authorizations = order.authorizations();
-        let mut unsubmitted = true;
+        let mut reusable = true;
         while let Some(authorization) = authorizations.next().await {
             let authorization = authorization?;
             let name = order_identifier(&authorization.identifier())?;
@@ -1054,7 +1066,8 @@ impl AcmeConfig {
                 "saved ACME order identifiers do not match the configuration"
             );
             if dns_configuration.is_some() && authorization.status != AuthorizationStatus::Valid {
-                unsubmitted &= authorization.status == AuthorizationStatus::Pending
+                reusable &= !dns_ready
+                    && authorization.status == AuthorizationStatus::Pending
                     && authorization.challenges.iter().any(|challenge| {
                         challenge.r#type == ChallengeType::Dns01
                             && challenge.status == ChallengeStatus::Pending
@@ -1065,7 +1078,7 @@ impl AcmeConfig {
             expected.is_empty(),
             "saved ACME order identifiers do not match the configuration"
         );
-        Ok(unsubmitted.then_some(order))
+        Ok(reusable.then_some((order, saved)))
     }
 
     async fn issue(&self, managed: &Managed, lock: &Arc<std::fs::File>) -> Result<i64> {
@@ -1109,9 +1122,9 @@ impl AcmeConfig {
             None => None,
         };
         let resumed = saved.is_some();
-        let mut order = match saved {
-            Some(order) => order,
-            None => account.new_order(&request).await?,
+        let (mut order, mut stored) = match saved {
+            Some((order, stored)) => (order, Some(stored)),
+            None => (account.new_order(&request).await?, None),
         };
         if let Some(profile) = &self.profile {
             ensure!(
@@ -1127,26 +1140,28 @@ impl AcmeConfig {
             )
             && same_order_origin(&self.directory, order.url())
         {
-            persist_private(
-                &self.state_dir,
-                file,
-                lock,
-                serde_json::to_vec(&StoredOrder {
-                    directory: self.directory.clone(),
-                    account: account.id().to_owned(),
-                    key_thumbprint: account.key_thumbprint().to_owned(),
-                    domains: self.domains.clone(),
-                    profile: self.profile.clone(),
-                    leaf_key: self.leaf_key,
-                    url: order.url().to_owned(),
-                    dns_configuration,
-                })?,
-            )
-            .await?;
+            let state = StoredOrder {
+                directory: self.directory.clone(),
+                account: account.id().to_owned(),
+                key_thumbprint: account.key_thumbprint().to_owned(),
+                domains: self.domains.clone(),
+                profile: self.profile.clone(),
+                leaf_key: self.leaf_key,
+                url: order.url().to_owned(),
+                dns_configuration,
+                dns_validation_started: false,
+            };
+            persist_private(&self.state_dir, file, lock, serde_json::to_vec(&state)?).await?;
+            stored = Some(state);
         }
-        let mut unsubmitted_dns = checkpoint == Some(DNS_ORDER_FILE);
-        if resumed && unsubmitted_dns {
-            tracing::info!("ACME DNS-01 order resumed");
+        let resumed_dns = resumed && checkpoint == Some(DNS_ORDER_FILE);
+        let resumed_dns_ready = resumed_dns && order.state().status == OrderStatus::Ready;
+        if resumed_dns {
+            if resumed_dns_ready {
+                tracing::info!("ACME DNS-01 ready order resumed");
+            } else {
+                tracing::info!("ACME DNS-01 order resumed");
+            }
         }
         let challenges = OrderChallenges(managed);
         let mut authorizations = order.authorizations();
@@ -1180,12 +1195,23 @@ impl AcmeConfig {
                     self.issuance_enabled().await,
                     "ACME configuration changed before submitting DNS-01 validation"
                 );
-                // Once told to validate, the CA might act while restart cleanup
-                // removes our TXT. This order can no longer be recovered here.
-                if unsubmitted_dns {
-                    persist_private(&self.state_dir, DNS_ORDER_FILE, lock, b"null".to_vec())
-                        .await?;
-                    unsubmitted_dns = false;
+                // Restart cleanup may remove the TXT while the CA is still validating.
+                // After notification, only an order with completed authorization is reusable.
+                if let Some(saved) = &mut stored
+                    && !saved.dns_validation_started
+                {
+                    saved.dns_validation_started = true;
+                    persist_private(
+                        &self.state_dir,
+                        DNS_ORDER_FILE,
+                        lock,
+                        serde_json::to_vec(saved)?,
+                    )
+                    .await?;
+                    ensure!(
+                        self.issuance_enabled().await,
+                        "ACME configuration changed before submitting DNS-01 validation"
+                    );
                 }
             } else {
                 challenges
@@ -1211,19 +1237,26 @@ impl AcmeConfig {
             tracing::info!("ACME HTTP-01 order resumed");
         }
         let policy = RetryPolicy::new().timeout(Duration::from_secs(120));
-        ensure!(
-            order.poll_ready(&policy).await? == OrderStatus::Ready,
-            "ACME order could not become ready"
-        );
-        drop(challenges);
-        if unsubmitted_dns {
-            // An immediately ready order had no new challenge to submit.
-            persist_private(&self.state_dir, DNS_ORDER_FILE, lock, b"null".to_vec()).await?;
+        if !resumed_dns_ready {
+            ensure!(
+                order.poll_ready(&policy).await? == OrderStatus::Ready,
+                "ACME order could not become ready"
+            );
         }
+        drop(challenges);
         ensure!(
             self.issuance_enabled().await,
             "ACME configuration changed before finalization"
         );
+        if let Some(file) = checkpoint {
+            // A CSR submission can reach the CA even if its reply is lost.
+            // Consume the checkpoint before sending a request with a new key.
+            persist_private(&self.state_dir, file, lock, b"null".to_vec()).await?;
+            ensure!(
+                self.issuance_enabled().await,
+                "ACME configuration changed before finalization"
+            );
+        }
         let key = match self.leaf_key {
             LeafKey::P256 => order.finalize().await?,
             LeafKey::P384 => {
@@ -1259,13 +1292,6 @@ impl AcmeConfig {
         }
         #[cfg(unix)]
         managed.deployment_changed.notify_one();
-        if checkpoint == Some(HTTP_ORDER_FILE)
-            && persist_private(&self.state_dir, HTTP_ORDER_FILE, lock, b"null".to_vec())
-                .await
-                .is_err()
-        {
-            tracing::warn!("could not clear the completed ACME HTTP-01 order");
-        }
         Ok(renew_at)
     }
 
