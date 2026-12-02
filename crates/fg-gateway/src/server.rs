@@ -299,6 +299,15 @@ impl WebObservations {
         }
     }
 
+    /// Renders the anonymous topology of the currently serving generation.
+    pub fn topology(&self) -> axum::response::Response {
+        let current = self.0.load();
+        match current.observations() {
+            Some(hub) => crate::web::obs::routes::handle_passive_topology(hub),
+            None => axum::response::IntoResponse::into_response(axum::http::StatusCode::NOT_FOUND),
+        }
+    }
+
     /// Renders Prometheus counters populated by the directory proxy.
     pub fn metrics(&self) -> axum::response::Response {
         let current = self.0.load();

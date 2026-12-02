@@ -1204,12 +1204,19 @@ impl ManagementService {
         let router = match ready.web_observations {
             Some(observations) => {
                 let metrics = observations.clone();
+                let topology = observations.clone();
                 router
                     .route(
                         Method::GET,
                         "/api/webservice/stats",
                         "Read site traffic statistics",
                         move |uri: axum::http::Uri| async move { observations.stats(uri) },
+                    )
+                    .route(
+                        Method::GET,
+                        "/api/webservice/topology",
+                        "Read anonymous Web listener and site topology",
+                        move || async move { topology.topology() },
                     )
                     .modeled_route(
                         Method::GET,

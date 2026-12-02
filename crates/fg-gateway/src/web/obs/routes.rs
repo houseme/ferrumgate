@@ -433,6 +433,10 @@ fn handle_topology(hub: Arc<ObsHub>, uri: Uri) -> Response {
     json_ok(&snap)
 }
 
+pub(crate) fn handle_passive_topology(hub: &ObsHub) -> Response {
+    json_ok(&super::passive::topology(hub))
+}
+
 fn handle_replay_overview(hub: Arc<ObsHub>, uri: Uri) -> Response {
     let q = parse_query(&uri);
     let from = q.get("from").and_then(|v| v.parse::<i64>().ok());

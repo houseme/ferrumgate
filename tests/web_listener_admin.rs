@@ -40,6 +40,7 @@ const SITES: &str = "/api/webservice/listeners/edge/sites";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const WEB_PREVIEW: &str = "x-ferrumgate-web-listener-preview";
 const STATS: &str = "/api/webservice/stats";
+const TOPOLOGY: &str = "/api/webservice/topology";
 
 fn token(tokens: &TokenManager, level: &str) -> Result<String> {
     let (_, token) = tokens.create(
@@ -1263,6 +1264,7 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
     assert!(spec["paths"].is_object());
     assert!(spec["paths"].get(STATS).is_none());
     assert!(spec["paths"].get(METRICS).is_none());
+    assert!(spec["paths"].get(TOPOLOGY).is_none());
     drop(admin);
     child.kill().await?;
 
@@ -1287,6 +1289,10 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
         spec["paths"][METRICS]["get"]["x-required-scope"],
         "webservice:read"
     );
+    assert_eq!(
+        spec["paths"][TOPOLOGY]["get"]["x-required-scope"],
+        "webservice:read"
+    );
     let scrape = |token: Option<&str>| -> Result<_> {
         let mut req = request(Method::GET, METRICS, "localhost", full(""));
         if let Some(token) = token {
@@ -1309,6 +1315,12 @@ async fn site_statistics_are_opt_in_and_count_anonymous_responses() -> Result<()
         let denied = send(&mut admin, scrape(token)?).await?;
         assert_eq!(denied.status(), expected);
         denied.into_body().collect().await?;
+        assert_eq!(
+            api(&mut admin, Method::GET, TOPOLOGY, token, Value::Null)
+                .await?
+                .0,
+            expected
+        );
     }
     assert_eq!(
         api(&mut admin, Method::GET, STATS, Some(&read), Value::Null)
@@ -1401,6 +1413,7 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
         atomic::{AtomicBool, Ordering},
     };
     use std::time::Duration;
+    use tokio::sync::Notify;
 
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
@@ -1408,13 +1421,26 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
     let read = token(&tokens, "read")?;
     drop(tokens);
     let signal = Arc::new(AtomicBool::new(false));
+    let request_started = Arc::new(Notify::new());
+    let release_request = Arc::new(Notify::new());
     let primary = common::Origin::spawn({
         let signal = signal.clone();
+        let request_started = request_started.clone();
+        let release_request = release_request.clone();
         move |stream| {
             let signal = signal.clone();
-            common::serve_http(stream, move |_| {
+            let request_started = request_started.clone();
+            let release_request = release_request.clone();
+            common::serve_http(stream, move |request| {
                 let healthy = signal.load(Ordering::Relaxed);
+                let held = request.uri().path() == "/private-request-fixture";
+                let request_started = request_started.clone();
+                let release_request = release_request.clone();
                 async move {
+                    if held {
+                        request_started.notify_one();
+                        release_request.notified().await;
+                    }
                     hyper::Response::builder()
                         .status(if healthy { 200 } else { 503 })
                         .body(full("fixture"))
@@ -1516,5 +1542,51 @@ async fn protected_site_stats_reports_live_health_without_backend_details() -> R
             assert!(!body.contains(&hidden));
         }
     }
+
+    let mut primary_client = http_client(connect(([127, 0, 0, 1], ports[0]).into()).await?).await?;
+    let live_request = tokio::spawn(async move {
+        get(&mut primary_client, "one.test", "/private-request-fixture").await
+    });
+    timeout(DEADLINE, request_started.notified()).await?;
+    let topology = api_response(
+        &mut admin,
+        Method::GET,
+        TOPOLOGY,
+        Some(&read),
+        Value::Null,
+        None,
+    )
+    .await?;
+    assert_eq!(topology.status(), StatusCode::OK);
+    assert_eq!(topology.headers()[header::CACHE_CONTROL], "no-store");
+    let body = topology.into_body().collect().await?.to_bytes();
+    let active: Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        active,
+        json!({"activeRequests": 1, "listeners": [
+            {"key": "edge", "activeRequests": 1, "sites": [
+                {"key": "site", "siteType": "proxy", "activeRequests": 1, "requests": 0}
+            ]},
+            {"key": "second", "activeRequests": 0, "sites": [
+                {"key": "site", "siteType": "text", "activeRequests": 0, "requests": 1}
+            ]}
+        ]})
+    );
+    release_request.notify_one();
+    assert_eq!(timeout(DEADLINE, live_request).await???.0, 200);
+    let finished = timeout(DEADLINE, async {
+        loop {
+            let (status, _, view) =
+                api(&mut admin, Method::GET, TOPOLOGY, Some(&read), Value::Null).await?;
+            assert_eq!(status, StatusCode::OK);
+            if view["activeRequests"] == 0 {
+                return Ok::<_, anyhow::Error>(view);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    assert_eq!(finished["listeners"][0]["sites"][0]["requests"], 1);
+    assert_eq!(finished["listeners"][1], active["listeners"][1]);
     Ok(())
 }

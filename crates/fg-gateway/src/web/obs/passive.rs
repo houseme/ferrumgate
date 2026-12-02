@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use serde::Serialize;
 
 use super::{
     ObsHub, SiteMeta, SiteObs,
@@ -91,6 +92,78 @@ fn attach_listener(hub: &ObsHub, listener: &Listener, previous: Option<&ObsHub>)
         .site_order
         .write()
         .unwrap_or_else(|err| err.into_inner()) = order;
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Topology {
+    active_requests: u64,
+    listeners: Vec<ListenerTopology>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListenerTopology {
+    key: String,
+    active_requests: u64,
+    sites: Vec<SiteTopology>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SiteTopology {
+    key: String,
+    site_type: String,
+    active_requests: u32,
+    requests: u64,
+}
+
+/// Projects the bounded directory snapshot without endpoint addresses, domains,
+/// paths, or visitor details. Each total sums the same samples as its rows.
+pub(super) fn topology(hub: &ObsHub) -> impl Serialize {
+    let order = hub
+        .listener_order
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let mut view = Topology::default();
+    for key in order {
+        let Some(listener) = hub.listener(&key) else {
+            continue;
+        };
+        let site_order = listener
+            .site_order
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let mut sites = Vec::with_capacity(site_order.len());
+        let mut active_requests = 0;
+        for site_key in site_order {
+            let Some(site) = listener.site(&site_key) else {
+                continue;
+            };
+            let site_active = site.topo.active.load(Ordering::Relaxed);
+            active_requests += u64::from(site_active);
+            sites.push(SiteTopology {
+                key: site_key,
+                site_type: site
+                    .meta
+                    .read()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .site_type
+                    .clone(),
+                active_requests: site_active,
+                requests: site.topo.cum_requests.load(Ordering::Relaxed),
+            });
+        }
+        view.active_requests += active_requests;
+        view.listeners.push(ListenerTopology {
+            key,
+            active_requests,
+            sites,
+        });
+    }
+    view
 }
 
 pub(crate) fn record(site: &SiteObs, status: u16, elapsed: Duration) -> i64 {
