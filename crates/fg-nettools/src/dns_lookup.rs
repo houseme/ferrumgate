@@ -179,7 +179,7 @@ pub fn reverse_name(ip: IpAddr) -> String {
 }
 
 /// Query name for a request: PTR takes an IP and queries the reverse name;
-/// other kinds require a hostname.
+/// other kinds also accept DNS service names with ASCII labels.
 pub(crate) fn query_name(name_text: &str, kind: RecordKind) -> Result<Name, String> {
     let name_text = name_text.trim();
     if kind == RecordKind::Ptr {
@@ -189,10 +189,16 @@ pub(crate) fn query_name(name_text: &str, kind: RecordKind) -> Result<Name, Stri
         return Name::from_utf8(reverse_name(ip))
             .map_err(|error| format!("构造反向名称失败：{error}"));
     }
-    if !validate::valid_target(name_text) {
+    let name = if validate::valid_target(name_text) {
+        Name::from_utf8(name_text)
+    } else if validate::valid_dns_service_name(name_text) {
+        // Only pass validated ASCII labels to the parser, so DNS escapes
+        // cannot change the queried name relative to the deny-list input.
+        Name::from_ascii(name_text)
+    } else {
         return Err(format!("无效的查询名称 {name_text}"));
-    }
-    Name::from_utf8(name_text).map_err(|error| format!("无效的查询名称 {name_text}：{error}"))
+    };
+    name.map_err(|error| format!("无效的查询名称 {name_text}：{error}"))
 }
 
 /// Renders one record's rdata for the output lines.
@@ -521,7 +527,53 @@ mod tests {
     fn dns_query_name_requires_ip_for_ptr() {
         assert!(query_name("8.8.8.8", RecordKind::Ptr).is_ok());
         assert!(query_name("not an ip", RecordKind::Ptr).is_err());
+        assert!(query_name("_dmarc.example", RecordKind::Ptr).is_err());
         assert!(query_name("example.com", RecordKind::A).is_ok());
         assert!(query_name("bad name", RecordKind::A).is_err());
+    }
+
+    #[test]
+    fn dns_query_accepts_service_labels_within_ascii_name_limits() {
+        for (input, expected) in [
+            ("_dmarc.example", "_dmarc.example"),
+            (
+                "selector._domainkey.example.",
+                "selector._domainkey.example.",
+            ),
+            ("_sip._tcp.example.", "_sip._tcp.example."),
+        ] {
+            assert_eq!(
+                query_name(input, RecordKind::Txt).unwrap().to_utf8(),
+                expected
+            );
+            assert!(!validate::valid_target(input), "{input}");
+        }
+        for invalid in [
+            "_",
+            "_dmarc",
+            "example._test",
+            "_.example",
+            "_a..example",
+            "-_a.example",
+            "_a-.example",
+            "*._service.example",
+            "_a\\046b.example",
+            "_a.example..",
+            "12._service.456",
+        ] {
+            assert!(query_name(invalid, RecordKind::Txt).is_err(), "{invalid}");
+        }
+        let long_label = format!("_{}.example", "a".repeat(63));
+        assert!(query_name(&long_label, RecordKind::Txt).is_err());
+        let full_name = format!(
+            "_{}.{}.{}.{}",
+            "a".repeat(62),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(full_name.len(), limits::TARGET_MAX_CHARS);
+        assert!(query_name(&full_name, RecordKind::Txt).is_ok());
+        assert!(query_name(&format!("{full_name}."), RecordKind::Txt).is_err());
     }
 }

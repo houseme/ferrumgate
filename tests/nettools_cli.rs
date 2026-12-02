@@ -125,7 +125,10 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
     let udp = UdpSocket::bind("127.0.0.1:0").await?;
     store.save(
         "nettools",
-        &json!({"settings": {"dnsServer": udp.local_addr()?.to_string()}}),
+        &json!({"settings": {
+            "dnsServer": udp.local_addr()?.to_string(),
+            "denyList": ["_blocked.example.test."],
+        }}),
     )?;
     let tokens = TokenManager::open(store.clone(), ["nettools".into()], Instant::now())?;
     let (_, writer) = tokens.create(
@@ -166,6 +169,8 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
     for rejected in [
         json!({"tool": "ping", "name": "fixture.example.test"}),
         json!({"tool": "dns", "name": "fixture.example.test", "server": "127.0.0.1"}),
+        json!({"tool": "dns", "name": "_dmarc\\046example.test", "record": "TXT"}),
+        json!({"tool": "dns", "name": "_dmarc.example.test", "record": "PTR"}),
     ] {
         assert_eq!(
             request(admin, Some(&writer), Method::POST, START, rejected)
@@ -174,6 +179,18 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
             StatusCode::BAD_REQUEST
         );
     }
+    assert_eq!(
+        request(
+            admin,
+            Some(&writer),
+            Method::POST,
+            START,
+            json!({"tool": "dns", "name": "_BLOCKED.Example.Test", "record": "TXT"}),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
     assert!(
         timeout(Duration::from_millis(75), udp.recv_from(&mut [0; 512]))
             .await
@@ -216,10 +233,10 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
             "AAAA ::1",
         ),
         (
-            "fixture.example.test",
+            "selector._domainkey.example.test",
             RecordType::CNAME,
-            RData::CNAME(CNAME(Name::from_ascii("alias.example.test.")?)),
-            "CNAME alias.example.test.",
+            RData::CNAME(CNAME(Name::from_ascii("alias._domainkey.example.test.")?)),
+            "CNAME alias._domainkey.example.test.",
         ),
         (
             "fixture.example.test",
@@ -228,7 +245,7 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
             "MX 10 mail.example.test.",
         ),
         (
-            "fixture.example.test",
+            "_dmarc.example.test",
             RecordType::TXT,
             RData::TXT(TXT::try_new(std::iter::once(b"fixture text".as_slice()))?),
             "TXT fixture text",
@@ -268,7 +285,7 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
             assert!(queried_name.starts_with("6.3."), "{queried_name}");
             assert!(queried_name.ends_with(".ip6.arpa."), "{queried_name}");
         } else {
-            assert_eq!(queried_name, "fixture.example.test.");
+            assert_eq!(queried_name, format!("{name}."));
         }
         let mut reply = Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
         reply.add_query(question.clone());

@@ -58,7 +58,7 @@ pub fn validate(config: &crate::model::FileConfig) -> Vec<Problem> {
         if parse_deny_entry(entry).is_none() {
             problems.push(Problem {
                 field: "denyList".into(),
-                reason: format!("无法识别的条目 {entry}（应为 IP、CIDR 或主机名）"),
+                reason: format!("无法识别的条目 {entry}（应为 IP、CIDR 或 DNS 名称）"),
             });
         }
     }
@@ -102,15 +102,32 @@ pub fn valid_target(text: &str) -> bool {
 /// dot marks an FQDN).
 pub fn valid_hostname(text: &str) -> bool {
     let name = text.strip_suffix('.').unwrap_or(text);
-    !name.is_empty() && name.split('.').all(valid_label)
+    !name.is_empty() && name.split('.').all(|label| valid_label(label, false))
 }
 
-fn valid_label(label: &str) -> bool {
+/// DNS owners with service labels. Keep the suffix a hostname label and
+/// require an alphanumeric character in each label that uses underscores.
+pub(crate) fn valid_dns_service_name(text: &str) -> bool {
+    if text.len() > limits::TARGET_MAX_CHARS || !text.contains('_') {
+        return false;
+    }
+    let name = text.strip_suffix('.').unwrap_or(text);
+    let Some((prefix, suffix)) = name.rsplit_once('.') else {
+        return false;
+    };
+    valid_label(suffix, false)
+        && suffix.bytes().any(|byte| byte.is_ascii_alphabetic())
+        && prefix.split('.').all(|label| {
+            valid_label(label, true) && label.bytes().any(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+fn valid_label(label: &str, allow_underscore: bool) -> bool {
     !label.is_empty()
         && label.len() <= 63
-        && label
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && label.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || allow_underscore && byte == b'_'
+        })
         && !label.starts_with('-')
         && !label.ends_with('-')
 }
@@ -294,7 +311,7 @@ pub fn parse_server(text: &str) -> Result<ServerSpec, String> {
     Err(format!("DNS 服务器应为 IP、IP:端口 或 DoH 地址 {text}"))
 }
 
-/// One settings `denyList` entry: a single IP, a CIDR or a hostname.
+/// One settings `denyList` entry: a single IP, a CIDR or an exact DNS name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DenyEntry {
     Ip(IpAddr),
@@ -314,7 +331,7 @@ pub fn parse_deny_entry(text: &str) -> Option<DenyEntry> {
     if let Ok(net) = text.parse::<IpNet>() {
         return Some(DenyEntry::Net(net));
     }
-    if valid_hostname(&text) {
+    if valid_hostname(&text) || valid_dns_service_name(&text) {
         return Some(DenyEntry::Host(
             text.strip_suffix('.').unwrap_or(&text).to_owned(),
         ));
@@ -333,7 +350,7 @@ pub fn parse_deny_list(entries: &[String]) -> Vec<DenyEntry> {
 }
 
 /// Whether a run may proceed. `target` is the raw user input (matched
-/// against hostname entries), `resolved` the addresses the target resolved
+/// against exact DNS name entries), `resolved` the addresses the target resolved
 /// to (matched against IP and CIDR entries). Returns the refusal reason.
 pub fn deny_reason(target: &str, resolved: &[IpAddr], entries: &[DenyEntry]) -> Option<String> {
     let target = target.trim().to_lowercase();
@@ -486,6 +503,7 @@ mod tests {
             "192.168.1.10".into(),
             "10.0.0.0/8".into(),
             "forbidden.example".into(),
+            "_dmArc.denied.example.".into(),
         ]);
         assert!(
             deny_reason("192.168.1.10", &["192.168.1.10".parse().unwrap()], &entries).is_some()
@@ -493,6 +511,9 @@ mod tests {
         assert!(deny_reason("10.9.9.9", &["10.9.9.9".parse().unwrap()], &entries).is_some());
         assert!(deny_reason("FORBIDDEN.example", &[], &entries).is_some());
         assert!(deny_reason("forbidden.example.", &[], &entries).is_some());
+        assert!(deny_reason(" _DMARC.denied.example ", &[], &entries).is_some());
+        assert!(deny_reason("_dmarc.denied.example.", &[], &entries).is_some());
+        assert!(deny_reason("nested._dmarc.denied.example.", &[], &entries).is_none());
         assert!(deny_reason("other.example", &["8.8.8.8".parse().unwrap()], &entries).is_none());
         assert!(deny_reason("11.0.0.1", &["11.0.0.1".parse().unwrap()], &entries).is_none());
         // A hostname that resolves into a denied CIDR is refused too.

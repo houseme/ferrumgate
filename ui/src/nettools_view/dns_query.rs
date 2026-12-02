@@ -105,7 +105,10 @@ fn query_name(input: &str) -> Option<&str> {
     let name = input.trim_ascii();
     let bare = name.strip_suffix('.').unwrap_or(name);
     let (_, suffix) = bare.rsplit_once('.')?;
-    if !suffix.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+    if name.len() > 253
+        || suffix.contains('_')
+        || !suffix.bytes().any(|byte| byte.is_ascii_alphabetic())
+    {
         return None;
     }
     valid_dns_labels(bare).then_some(name)
@@ -117,9 +120,10 @@ fn valid_dns_labels(name: &str) -> bool {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')
+                && label.bytes().any(|byte| byte.is_ascii_alphanumeric())
                 && label
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         })
 }
 
@@ -520,12 +524,35 @@ mod tests {
             "-bad.example.test",
             "bad-.test",
             "名字.test",
-            "a_b.test",
+            "_",
+            "_dmarc",
+            "example._test",
+            "_.test",
+            "-_foo.test",
+            "_foo-.test",
+            "*._foo.test",
+            "_foo\\046bar.test",
         ] {
             assert_eq!(query_name(invalid), None, "{invalid}");
         }
         assert!(query_name(&format!("{}.test", "a".repeat(64))).is_none());
         assert_eq!(query_name(" example.test. "), Some("example.test."));
+        assert_eq!(query_name("_dmarc.test"), Some("_dmarc.test"));
+        assert_eq!(
+            query_name(" selector._domainkey.test. "),
+            Some("selector._domainkey.test.")
+        );
+        assert_eq!(query_name("_sip._tcp.test"), Some("_sip._tcp.test"));
+        let full_name = format!(
+            "_{}.{}.{}.{}",
+            "a".repeat(62),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        );
+        assert_eq!(full_name.len(), 253);
+        assert_eq!(query_name(&full_name), Some(full_name.as_str()));
+        assert!(query_name(&format!("{full_name}.")).is_none());
         assert_eq!(
             RecordKind::Ptr.query_target(" 2001:db8::36 "),
             Some("2001:db8::36")
@@ -535,6 +562,7 @@ mod tests {
             Some("192.0.2.36")
         );
         assert_eq!(RecordKind::Ptr.query_target("example.test"), None);
+        assert_eq!(RecordKind::Ptr.query_target("_dmarc.test"), None);
         assert_eq!(RecordKind::Ptr.query_target("[::1]:53"), None);
         for (kind, expected) in RecordKind::ALL
             .into_iter()
@@ -593,8 +621,8 @@ mod tests {
         for (kind, line, expected) in [
             (
                 RecordKind::Cname,
-                "example.test. 60 CNAME alias.example.test.",
-                "alias.example.test.",
+                "selector._domainkey.test. 60 CNAME alias._domainkey.test.",
+                "alias._domainkey.test.",
             ),
             (
                 RecordKind::Mx,
@@ -604,7 +632,7 @@ mod tests {
             (RecordKind::Mx, "example.test. 60 MX 0 .", "0 ."),
             (
                 RecordKind::Txt,
-                "example.test. 60 TXT 资料 <b>fixture</b>",
+                "_dmarc.test. 60 TXT 资料 <b>fixture</b>",
                 "资料 <b>fixture</b>",
             ),
             (
