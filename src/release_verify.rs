@@ -7,11 +7,16 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 use fg_admin::update::{MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY};
+use fg_release_sig::ChecksumEntry;
 
 #[derive(Args)]
 pub(super) struct VerifyReleaseArgs {
     /// The local release artifact to verify.
-    artifact: PathBuf,
+    #[arg(required_unless_present = "directory", conflicts_with = "directory")]
+    artifact: Option<PathBuf>,
+    /// Verify every artifact listed in the signed checksums in this local directory.
+    #[arg(long, value_name = "DIR")]
+    directory: Option<PathBuf>,
     /// Signed checksums.txt file.
     #[arg(long)]
     checksums: PathBuf,
@@ -24,12 +29,18 @@ pub(super) struct VerifyReleaseArgs {
 }
 
 pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
-    let name = args
+    let artifact = args
         .artifact
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("release artifact filename must be UTF-8")?;
-    fg_release_sig::artifact_name_key(name)?;
+        .as_ref()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .context("release artifact filename must be UTF-8")?;
+            fg_release_sig::artifact_name_key(name)?;
+            Ok::<_, anyhow::Error>((path, name))
+        })
+        .transpose()?;
     let checksums = read_metadata(&args.checksums, MAX_CHECKSUMS_BODY)?;
     let signature = read_metadata(&args.signature, MAX_SIGNATURE_BODY)?;
     let explicit_key = args
@@ -45,32 +56,183 @@ pub(super) fn run(args: VerifyReleaseArgs) -> Result<()> {
         None => fg_release_sig::trusted_keys(),
     };
     let (key_id, entries) = fg_release_sig::verify_manifest(&keys, &checksums, &signature)?;
-    let entry = entries
-        .into_iter()
-        .find(|entry| entry.filename == name)
-        .with_context(|| format!("artifact {name:?} is missing from the signed checksums"))?;
-    let digest = read_regular(&args.artifact, |file, size| {
-        let limit = size
-            .checked_add(1)
-            .context("release artifact size is out of range")?;
-        let mut bounded = file.take(limit);
-        let digest = fg_release_sig::sha256_reader(&mut bounded)?;
-        ensure!(
-            bounded.limit() == 1,
-            "release artifact length changed while reading"
+    if let Some((path, name)) = artifact {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.filename == name)
+            .with_context(|| format!("artifact {name:?} is missing from the signed checksums"))?;
+        read_regular(path, |file, metadata| {
+            verify_digest(file, metadata.len(), entry)
+        })?;
+        let digest = &entry.sha256;
+        println!("Verified {name:?} (minisign key {key_id}, SHA-256 {digest})");
+    } else {
+        // Remove trailing separators and `.` so no-follow checks apply to the
+        // selected directory itself even if the input used those suffixes.
+        let directory: PathBuf = args
+            .directory
+            .context("release directory is required")?
+            .components()
+            .collect();
+        verify_directory(&directory, &entries)?;
+        println!(
+            "Verified {} release artifacts (minisign key {key_id})",
+            entries.len()
         );
-        Ok(digest)
-    })?;
+    }
+    Ok(())
+}
+
+fn verify_digest(file: &mut File, size: u64, entry: &ChecksumEntry) -> Result<()> {
+    let limit = size
+        .checked_add(1)
+        .context("release artifact size is out of range")?;
+    let mut bounded = file.take(limit);
+    let digest = fg_release_sig::sha256_reader(&mut bounded)?;
+    ensure!(
+        bounded.limit() == 1,
+        "release artifact length changed while reading"
+    );
     ensure!(
         digest == entry.sha256,
-        "SHA-256 mismatch for artifact {name:?}"
+        "SHA-256 mismatch for artifact {:?}",
+        entry.filename
     );
-    println!("Verified {name:?} (minisign key {key_id}, SHA-256 {digest})");
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_directory(directory: &Path, entries: &[ChecksumEntry]) -> Result<()> {
+    use rustix::fs::{self, AtFlags, FileType, Mode, OFlags, Stat};
+
+    fn same_file(before: &Stat, after: &Stat) -> bool {
+        FileType::from_raw_mode(after.st_mode) == FileType::RegularFile
+            && (before.st_dev, before.st_ino, before.st_size)
+                == (after.st_dev, after.st_ino, after.st_size)
+            && (
+                before.st_mtime,
+                before.st_mtime_nsec,
+                before.st_ctime,
+                before.st_ctime_nsec,
+            ) == (
+                after.st_mtime,
+                after.st_mtime_nsec,
+                after.st_ctime,
+                after.st_ctime_nsec,
+            )
+    }
+
+    let initial =
+        fs::lstat(directory).with_context(|| format!("inspect {}", directory.display()))?;
+    let same_directory = |current: &Stat| {
+        FileType::from_raw_mode(current.st_mode) == FileType::Directory
+            && (initial.st_dev, initial.st_ino) == (current.st_dev, current.st_ino)
+    };
+    ensure!(
+        same_directory(&initial),
+        "{} is not a directory",
+        directory.display()
+    );
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let dir = fs::open(directory, flags | OFlags::DIRECTORY, Mode::empty())
+        .with_context(|| format!("open {}", directory.display()))?;
+    ensure!(
+        same_directory(&fs::fstat(&dir)?),
+        "{} changed while opening",
+        directory.display()
+    );
+    let inspect = |name: &str| {
+        fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)
+            .with_context(|| format!("inspect release artifact {name:?}"))
+    };
+    let mut verified = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let name = entry.filename.as_str();
+        let before = inspect(name)?;
+        ensure!(
+            FileType::from_raw_mode(before.st_mode) == FileType::RegularFile,
+            "release artifact {name:?} is not a regular file"
+        );
+        let mut file = File::from(
+            fs::openat(&dir, name, flags | OFlags::NOCTTY, Mode::empty())
+                .with_context(|| format!("open release artifact {name:?}"))?,
+        );
+        ensure!(
+            same_file(&before, &fs::fstat(&file)?),
+            "release artifact {name:?} changed while opening"
+        );
+        let size =
+            u64::try_from(before.st_size).context("release artifact size is out of range")?;
+        verify_digest(&mut file, size, entry)
+            .with_context(|| format!("read release artifact {name:?}"))?;
+        ensure!(
+            same_file(&before, &fs::fstat(&file)?),
+            "release artifact {name:?} changed while reading"
+        );
+        verified.push((name, before));
+    }
+    for (name, before) in verified {
+        ensure!(
+            same_file(&before, &inspect(name)?),
+            "release artifact {name:?} changed during verification"
+        );
+    }
+    ensure!(
+        same_directory(
+            &fs::lstat(directory).with_context(|| format!("inspect {}", directory.display()))?
+        ),
+        "{} changed during verification",
+        directory.display()
+    );
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn verify_directory(directory: &Path, entries: &[ChecksumEntry]) -> Result<()> {
+    let before = directory
+        .symlink_metadata()
+        .with_context(|| format!("inspect {}", directory.display()))?;
+    ensure!(
+        before.is_dir(),
+        "{} is not a directory",
+        directory.display()
+    );
+
+    let mut verified = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let path = directory.join(&entry.filename);
+        let initial = read_regular(&path, |file, metadata| {
+            verify_digest(file, metadata.len(), entry)?;
+            Ok(metadata.clone())
+        })?;
+        verified.push((path, initial));
+    }
+    for (path, initial) in verified {
+        ensure!(
+            same_revision(
+                &initial,
+                &path
+                    .symlink_metadata()
+                    .with_context(|| format!("inspect {}", path.display()))?
+            ),
+            "{} changed during verification",
+            path.display()
+        );
+    }
+    let current = directory
+        .symlink_metadata()
+        .with_context(|| format!("inspect {}", directory.display()))?;
+    ensure!(
+        current.is_dir() && before.modified()? == current.modified()?,
+        "{} changed during verification",
+        directory.display()
+    );
     Ok(())
 }
 
 fn read_metadata(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    read_regular(path, |file, size| {
+    read_regular(path, |file, metadata| {
+        let size = metadata.len();
         ensure!(size <= limit, "release metadata exceeds {limit} bytes");
         let mut bytes = Vec::with_capacity(size as usize);
         file.take(limit + 1).read_to_end(&mut bytes)?;
@@ -82,7 +244,7 @@ fn read_metadata(path: &Path, limit: u64) -> Result<Vec<u8>> {
     })
 }
 
-fn read_regular<T>(path: &Path, read: impl FnOnce(&mut File, u64) -> Result<T>) -> Result<T> {
+fn read_regular<T>(path: &Path, read: impl FnOnce(&mut File, &Metadata) -> Result<T>) -> Result<T> {
     let initial = path
         .symlink_metadata()
         .with_context(|| format!("inspect {}", path.display()))?;
@@ -114,8 +276,7 @@ fn read_regular<T>(path: &Path, read: impl FnOnce(&mut File, u64) -> Result<T>) 
         "{} changed while opening",
         path.display()
     );
-    let result =
-        read(&mut file, initial.len()).with_context(|| format!("read {}", path.display()))?;
+    let result = read(&mut file, &initial).with_context(|| format!("read {}", path.display()))?;
     ensure!(
         same_revision(&initial, &file.metadata()?)
             && same_revision(&initial, &path.symlink_metadata()?),
