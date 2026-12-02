@@ -22,8 +22,12 @@ use fg_core::{
 use fg_storage::{FsError, StorageManager};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore, watch};
+#[cfg(unix)]
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use crate::candidate::{CandidateSlot, RestoreCandidate};
 use crate::{
     archive,
     crypto::{self, KdfParams},
@@ -116,6 +120,8 @@ pub struct BackupManager {
     export_slot: Arc<Semaphore>,
     #[cfg(unix)]
     upload_preflight_slot: Arc<Semaphore>,
+    #[cfg(unix)]
+    candidate: CandidateSlot,
     settings: Arc<ArcSwap<Settings>>,
     storage: Option<Arc<StorageManager>>,
     events: Option<EventBus>,
@@ -216,6 +222,8 @@ impl BackupManager {
             export_slot: Arc::new(Semaphore::new(1)),
             #[cfg(unix)]
             upload_preflight_slot: Arc::new(Semaphore::new(1)),
+            #[cfg(unix)]
+            candidate: CandidateSlot::default(),
             store,
             settings: Arc::new(ArcSwap::from_pointee(settings)),
             storage: deps.storage,
@@ -882,10 +890,7 @@ impl BackupManager {
         let preview = self
             .check_uploaded_restore(body, options, UploadPreflightMode::Recheck)
             .await?;
-        Ok(preview.archive_sha256.eq_ignore_ascii_case(archive_sha256)
-            && preview
-                .configuration_revision
-                .is_some_and(|observed| observed.eq_ignore_ascii_case(configuration_revision)))
+        Ok(preview.matches(archive_sha256, configuration_revision))
     }
 
     #[cfg(unix)]
@@ -898,30 +903,150 @@ impl BackupManager {
         if let Some(password) = &options.password {
             check_preflight_password(password)?;
         }
-        let permit = self
-            .upload_preflight_slot
+        let permit = self.restore_upload_permit()?;
+        let bytes = self
+            .read_restore_upload(body, limits::MAX_UPLOAD_BYTES)
+            .await?;
+        self.check_restore_bytes(bytes, options, mode, permit, self.cancel.child_token())
+            .await
+    }
+
+    /// Holds one validated original archive in memory for up to five minutes.
+    #[cfg(unix)]
+    pub async fn stage_uploaded_restore(
+        &self,
+        body: axum::body::Body,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> Result<RestoreCandidate, ManagerError> {
+        if let Some(password) = &password {
+            check_preflight_password(password)?;
+        }
+        let permit = self.restore_upload_permit()?;
+        if self.candidate.receipt().is_some() {
+            return Err(ManagerError::Conflict(
+                "a restore candidate is already staged".into(),
+            ));
+        }
+        let bytes = self
+            .read_restore_upload(body, limits::MAX_RESTORE_CANDIDATE_BYTES)
+            .await?;
+        let preview = self
+            .check_restore_bytes(
+                bytes.clone(),
+                RestoreOptions {
+                    password,
+                    keep_account: true,
+                },
+                UploadPreflightMode::Recheck,
+                permit,
+                self.cancel.child_token(),
+            )
+            .await?;
+        if !preview.matches(archive_sha256, configuration_revision) {
+            return Err(ManagerError::Conflict("restore preview has changed".into()));
+        }
+        let compared = preview
+            .into_comparison()
+            .ok_or_else(|| ManagerError::Io("restore candidate comparison unavailable".into()))?;
+        self.candidate.retain(
+            bytes,
+            compared,
+            Instant::now() + Duration::from_secs(300),
+            self.cancel.child_token(),
+        )
+    }
+
+    /// Returns redacted metadata for the active volatile restore candidate.
+    #[cfg(unix)]
+    pub fn restore_candidate(&self) -> Result<RestoreCandidate, ManagerError> {
+        self.candidate.receipt().ok_or_else(candidate_unavailable)
+    }
+
+    /// Drops the candidate selected by its opaque identity, if it is still active.
+    #[cfg(unix)]
+    pub fn discard_restore_candidate(&self, candidate_id: &str) -> Result<(), ManagerError> {
+        if !self.candidate.discard(candidate_id) {
+            return Err(candidate_unavailable());
+        }
+        Ok(())
+    }
+
+    /// Rechecks the retained original archive against the current restore targets.
+    #[cfg(unix)]
+    pub async fn recheck_restore_candidate(
+        &self,
+        candidate_id: &str,
+        password: Option<String>,
+    ) -> Result<bool, ManagerError> {
+        if let Some(password) = &password {
+            check_preflight_password(password)?;
+        }
+        let permit = self.restore_upload_permit()?;
+        let (bytes, preview, cancel) = self
+            .candidate
+            .archive(candidate_id)
+            .ok_or_else(candidate_unavailable)?;
+        let compared = self
+            .check_restore_bytes(
+                bytes,
+                RestoreOptions {
+                    password,
+                    keep_account: true,
+                },
+                UploadPreflightMode::Recheck,
+                permit,
+                cancel.child_token(),
+            )
+            .await?;
+        if !self.candidate.contains(candidate_id) {
+            return Err(candidate_unavailable());
+        }
+        Ok(compared.matches(&preview.archive_sha256, &preview.configuration_revision))
+    }
+
+    #[cfg(unix)]
+    fn restore_upload_permit(&self) -> Result<OwnedSemaphorePermit, ManagerError> {
+        self.upload_preflight_slot
             .clone()
             .try_acquire_owned()
-            .map_err(|_| {
-                ManagerError::Conflict("a backup preflight upload is in progress".into())
-            })?;
-        let bytes = tokio::select! {
+            .map_err(|_| ManagerError::Conflict("a backup preflight upload is in progress".into()))
+    }
+
+    #[cfg(unix)]
+    async fn read_restore_upload(
+        &self,
+        body: axum::body::Body,
+        max_bytes: usize,
+    ) -> Result<axum::body::Bytes, ManagerError> {
+        tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
-                return Err(ManagerError::Conflict("backup runtime is draining".into()));
+                Err(ManagerError::Conflict("backup runtime is draining".into()))
             }
             result = tokio::time::timeout(
                 Duration::from_secs(120),
-                axum::body::to_bytes(body, limits::MAX_UPLOAD_BYTES),
+                axum::body::to_bytes(body, max_bytes),
             ) => result.map_err(|_| ManagerError::UploadTimedOut)?
-                .map_err(|_| ManagerError::BadRequest("could not read backup upload".into()))?,
-        };
+                .map_err(|_| ManagerError::BadRequest("could not read backup upload".into())),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn check_restore_bytes(
+        &self,
+        bytes: axum::body::Bytes,
+        options: RestoreOptions,
+        mode: UploadPreflightMode,
+        permit: OwnedSemaphorePermit,
+        cancel: CancellationToken,
+    ) -> std::result::Result<restore::UploadedRestorePreflight, ManagerError> {
         let lock = self
             .run_lock
             .clone()
             .try_lock_owned()
             .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
-        let cancel = self.cancel.child_token();
         let _cancel = cancel.clone().drop_guard();
         let downloads =
             (!matches!(mode, UploadPreflightMode::Check)).then(|| self.downloads.clone());
@@ -1359,6 +1484,11 @@ pub(crate) fn format_rfc3339(dt: OffsetDateTime) -> String {
     dt.to_offset(time::UtcOffset::UTC)
         .format(&Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
+}
+
+#[cfg(unix)]
+fn candidate_unavailable() -> ManagerError {
+    ManagerError::NotFound("restore candidate is unavailable".into())
 }
 
 #[cfg(unix)]

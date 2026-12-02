@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod archive;
+#[cfg(unix)]
+mod candidate;
 pub mod crypto;
 #[cfg(unix)]
 mod download;
@@ -31,6 +33,8 @@ pub use archive::{
     collect_config_entries, format_backup_filename, is_own_backup_name, pack_config_dir,
     pack_entries, sha256_hex, unpack_and_validate,
 };
+#[cfg(unix)]
+pub use candidate::RestoreCandidate;
 pub use crypto::{
     CryptoError, KdfParams, LEGACY_GATELY_MAGIC, MAGIC, decrypt, derive_key, encrypt,
     encrypt_with_params, is_encrypted,

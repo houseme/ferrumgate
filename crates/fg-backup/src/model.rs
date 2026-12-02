@@ -22,6 +22,8 @@ pub mod limits {
     pub const MAX_ARCHIVE_ENTRIES: usize = 256;
     /// Maximum size of an uploaded backup file for restore (64 MiB).
     pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+    /// Maximum original archive retained by the single volatile restore candidate.
+    pub const MAX_RESTORE_CANDIDATE_BYTES: usize = 16 * 1024 * 1024;
     /// Default number of recent backups to retain.
     pub const DEFAULT_KEEP_COUNT: u32 = 7;
     /// Minimum allowed retention count.

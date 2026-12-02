@@ -25,6 +25,8 @@ const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 const EXPORT_PATH: &str = "/api/system/backup";
 const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 const UPLOAD_RECHECK_PATH: &str = "/api/system/restore/preflight/recheck";
+const CANDIDATE_PATH: &str = "/api/system/restore/candidate";
+const CANDIDATE_RECHECK_PATH: &str = "/api/system/restore/candidate/recheck";
 const SETTINGS_PATH: &str = "/api/backup/settings";
 const RETENTION_PATH: &str = "/api/backup/retention-preview";
 const PREFLIGHT_PASSWORD: &str = "fixture-encrypted-归档-password";
@@ -1401,15 +1403,144 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             )
             .await?;
         }
+        let encrypted_stage = encrypted_recheck.replacen(UPLOAD_RECHECK_PATH, CANDIDATE_PATH, 1);
+        let candidate = async |method: Method,
+                               path: &str,
+                               identity: Option<(&str, &str)>,
+                               bytes: Bytes,
+                               password: Option<&str>,
+                               expected: StatusCode| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, address.to_string())
+                .header(header::CONTENT_TYPE, "application/json");
+            if let Some((name, value)) = identity {
+                request = request.header(name, value);
+            }
+            if let Some(password) = password {
+                request = request.header("x-backup-password", password.as_bytes());
+            }
+            let (parts, body) = send_once(address, request.body(Full::new(bytes))?).await?;
+            assert_eq!(parts.status, expected, "{path}");
+            assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
+            assert!(!std::str::from_utf8(&body)?.contains("fixture-archive-secret"));
+            assert!(!std::str::from_utf8(&body)?.contains(PREFLIGHT_PASSWORD));
+            Ok::<_, anyhow::Error>(body)
+        };
+        for (identity, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (
+                Some(("authorization", writer.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some(("cookie", viewer_cookie.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+            (admin, StatusCode::NOT_FOUND),
+        ] {
+            candidate(
+                Method::GET,
+                CANDIDATE_PATH,
+                identity,
+                Bytes::new(),
+                None,
+                expected,
+            )
+            .await?;
+        }
+        let do_stage = |path, expected| {
+            candidate(
+                Method::POST,
+                path,
+                admin,
+                encoded.clone(),
+                Some(PREFLIGHT_PASSWORD),
+                expected,
+            )
+        };
+        let wrong_stage = encrypted_stage.replace(&encrypted_digest, &"0".repeat(64));
+        let replace_stage = encrypted_stage.replace("keepAccount=true", "keepAccount=false");
+        do_stage(&wrong_stage, StatusCode::CONFLICT).await?;
+        do_stage(&replace_stage, StatusCode::BAD_REQUEST).await?;
         {
             let _transaction = fg_config::confirm::lock_for_restore(store.dir())?;
             check_recheck(&preserve, admin, plain.clone(), None, StatusCode::CONFLICT).await?;
+            do_stage(&encrypted_stage, StatusCode::CONFLICT).await?;
         }
+        let staged = do_stage(&encrypted_stage, StatusCode::CREATED).await?;
+        let staged: Value = serde_json::from_slice(&staged)?;
+        let id = staged["candidateId"]
+            .as_str()
+            .context("candidate identity")?;
+        assert_eq!(id.len(), 32);
+        assert!((1..=300).contains(&staged["expiresInSeconds"].as_u64().context("lifetime")?));
+        assert_eq!(staged["archiveSha256"], encrypted_digest);
+        assert_eq!(staged["configurationRevision"], saved_revision);
+        assert_eq!(staged["changes"], saved_changes);
+        assert_eq!(staged["keepAccount"], true);
+        let body = candidate(
+            Method::GET,
+            CANDIDATE_PATH,
+            admin,
+            Bytes::new(),
+            None,
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(serde_json::from_slice::<Value>(&body)?["candidateId"], id);
+        do_stage(&encrypted_stage, StatusCode::CONFLICT).await?;
+
+        let selected = Bytes::from(json!({"candidateId": id}).to_string());
+        let candidate_recheck = |password, expected| {
+            candidate(
+                Method::POST,
+                CANDIDATE_RECHECK_PATH,
+                admin,
+                selected.clone(),
+                password,
+                expected,
+            )
+        };
+        candidate_recheck(None, StatusCode::UNPROCESSABLE_ENTITY).await?;
+        candidate_recheck(Some(PREFLIGHT_PASSWORD), StatusCode::NO_CONTENT).await?;
         std::fs::write(
             dir.path().join("fixture.json"),
             br#"{"fixture":"concurrent-config"}"#,
         )?;
         check_recheck(&preserve, admin, plain, None, StatusCode::CONFLICT).await?;
+        candidate_recheck(Some(PREFLIGHT_PASSWORD), StatusCode::CONFLICT).await?;
+        let wrong_id = format!("{CANDIDATE_PATH}?candidateId={}", "0".repeat(32));
+        candidate(
+            Method::DELETE,
+            &wrong_id,
+            admin,
+            Bytes::new(),
+            None,
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
+        let selected_path = format!("{CANDIDATE_PATH}?candidateId={id}");
+        candidate(
+            Method::DELETE,
+            &selected_path,
+            admin,
+            Bytes::new(),
+            None,
+            StatusCode::NO_CONTENT,
+        )
+        .await?;
+        candidate_recheck(Some(PREFLIGHT_PASSWORD), StatusCode::NOT_FOUND).await?;
+        candidate(
+            Method::GET,
+            CANDIDATE_PATH,
+            admin,
+            Bytes::new(),
+            None,
+            StatusCode::NOT_FOUND,
+        )
+        .await?;
         std::fs::write(
             dir.path().join("fixture.json"),
             fixture_before.as_deref().context("saved fixture")?,

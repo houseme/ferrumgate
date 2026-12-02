@@ -32,6 +32,12 @@ const UPLOAD_PREFLIGHT_PATH: &str = "/api/system/restore/preflight";
 const UPLOAD_PREFLIGHT_RECHECK_PATH: &str = "/api/system/restore/preflight/recheck";
 
 #[cfg(unix)]
+const RESTORE_CANDIDATE_PATH: &str = "/api/system/restore/candidate";
+
+#[cfg(unix)]
+const RESTORE_CANDIDATE_RECHECK_PATH: &str = "/api/system/restore/candidate/recheck";
+
+#[cfg(unix)]
 const UPLOAD_PREFLIGHT_PASSWORD: &str = "x-backup-password";
 
 #[cfg(unix)]
@@ -105,6 +111,13 @@ struct UploadPreflightRecheckQuery {
     configuration_revision: String,
     /// Account preservation policy selected for the comparison.
     keep_account: bool,
+}
+
+#[cfg(unix)]
+#[derive(schemars::JsonSchema, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestoreCandidateQuery {
+    candidate_id: String,
 }
 
 #[cfg(unix)]
@@ -356,7 +369,7 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                     recheck_status(matches)
                 },
             );
-        router.stream_route(
+        mount_restore_candidates(router, &manager).stream_route(
             Method::GET,
             "/api/backup/local/{name}",
             "Download a local configuration archive",
@@ -448,6 +461,126 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
             "Create a local configuration backup",
             move || async move { run.run_backup_now().await.map(Json).map_err(api_error) },
         )
+}
+
+#[cfg(unix)]
+fn mount_restore_candidates(
+    router: ApiRouter,
+    manager: &Arc<fg_backup::BackupManager>,
+) -> ApiRouter {
+    let stage = manager.clone();
+    let inspect = manager.clone();
+    let discard = manager.clone();
+    let recheck = manager.clone();
+    router
+        .modeled_upload_route(
+            Method::POST,
+            RESTORE_CANDIDATE_PATH,
+            "Stage a validated restore archive in memory for up to five minutes",
+            fg_backup::model::limits::MAX_RESTORE_CANDIDATE_BYTES as u64,
+            RouteModels::default()
+                .query::<UploadPreflightRecheckQuery>()
+                .binary_request()
+                .response_status(StatusCode::CREATED),
+            move |query: Result<Query<UploadPreflightRecheckQuery>, QueryRejection>,
+                  headers: HeaderMap,
+                  body: axum::body::Body| async move {
+                let Query(query) = query.map_err(|_| invalid_preflight_query())?;
+                if !query.keep_account {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_REQUEST,
+                        "restore candidates must preserve current accounts",
+                    ));
+                }
+                validate_preview_identities(&query.archive_sha256, &query.configuration_revision)?;
+                let password = upload_preflight_password(&headers)?;
+                let candidate = stage
+                    .stage_uploaded_restore(
+                        body,
+                        password,
+                        &query.archive_sha256,
+                        &query.configuration_revision,
+                    )
+                    .await
+                    .map_err(candidate_error)?;
+                Ok((StatusCode::CREATED, Json(candidate)))
+            },
+        )
+        .route(
+            Method::GET,
+            RESTORE_CANDIDATE_PATH,
+            "Read metadata for the active in-memory restore candidate",
+            move || async move {
+                inspect
+                    .restore_candidate()
+                    .map(Json)
+                    .map_err(candidate_error)
+            },
+        )
+        .modeled_route(
+            Method::DELETE,
+            RESTORE_CANDIDATE_PATH,
+            "Discard the identified in-memory restore candidate",
+            RouteModels::default()
+                .query::<RestoreCandidateQuery>()
+                .response_status(StatusCode::NO_CONTENT),
+            move |query: Result<Query<RestoreCandidateQuery>, QueryRejection>| async move {
+                let Query(request) = query.map_err(|_| invalid_preflight_query())?;
+                validate_candidate_id(&request.candidate_id)?;
+                discard
+                    .discard_restore_candidate(&request.candidate_id)
+                    .map_err(candidate_error)?;
+                Ok::<_, ApiError>(StatusCode::NO_CONTENT)
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            RESTORE_CANDIDATE_RECHECK_PATH,
+            "Check the staged restore archive against the current configuration",
+            1024,
+            RouteModels::default()
+                .request::<RestoreCandidateQuery>()
+                .response_status(StatusCode::NO_CONTENT),
+            move |headers: HeaderMap, ApiJson(request): ApiJson<RestoreCandidateQuery>| async move {
+                validate_candidate_id(&request.candidate_id)?;
+                let password = upload_preflight_password(&headers)?;
+                let matches = recheck
+                    .recheck_restore_candidate(&request.candidate_id, password)
+                    .await
+                    .map_err(candidate_error)?;
+                recheck_status(matches)
+            },
+        )
+}
+
+#[cfg(unix)]
+fn validate_candidate_id(id: &str) -> Result<(), ApiError> {
+    if id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid restore candidate identity",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn candidate_error(error: ManagerError) -> ApiError {
+    match error {
+        ManagerError::NotFound(_) => {
+            ApiError::new(StatusCode::NOT_FOUND, "restore candidate is unavailable")
+        }
+        ManagerError::Conflict(_) => ApiError::new(
+            StatusCode::CONFLICT,
+            "restore candidate is busy or its preview has changed",
+        ),
+        other => preflight_error(other),
+    }
 }
 
 #[cfg(unix)]

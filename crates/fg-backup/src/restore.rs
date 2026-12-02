@@ -84,7 +84,7 @@ pub type DiscardPendingFn = dyn Fn() + Send + Sync;
 
 /// The result of validating the backup's archive and JSON without applying it.
 #[cfg(unix)]
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RestorePreflight {
     pub entry_count: usize,
@@ -100,7 +100,7 @@ pub struct RestorePreflight {
 
 /// Observed file changes under the chosen account preservation policy.
 #[cfg(unix)]
-#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RestoreChanges {
     pub added: Vec<String>,
     pub replaced: Vec<String>,
@@ -124,6 +124,28 @@ pub struct UploadedRestorePreflight {
     /// Present when the archive was compared with the current configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub configuration_revision: Option<String>,
+}
+
+#[cfg(unix)]
+impl UploadedRestorePreflight {
+    pub(crate) fn matches(&self, digest: &str, revision: &str) -> bool {
+        self.archive_sha256.eq_ignore_ascii_case(digest)
+            && self
+                .configuration_revision
+                .as_deref()
+                .is_some_and(|observed| observed.eq_ignore_ascii_case(revision))
+    }
+
+    pub(crate) fn into_comparison(self) -> Option<RestorePreflight> {
+        Some(RestorePreflight {
+            entry_count: self.entry_count,
+            has_account: self.has_account,
+            keep_account: self.keep_account,
+            changes: self.changes?,
+            archive_sha256: self.archive_sha256,
+            configuration_revision: self.configuration_revision?,
+        })
+    }
 }
 
 #[cfg(unix)]
