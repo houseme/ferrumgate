@@ -7,6 +7,7 @@
 //! - `PUT /api/storage/mounts/{key}/enable`
 //! - `GET /api/storage/mounts/{key}/secrets`
 //! - `POST /api/storage/mounts/{key}/test`
+//! - `POST /api/storage/mounts/{key}/webdav-check` (fixed HTTPS collection check)
 //! - `POST /api/storage/mounts/test`
 //! - `POST /api/storage/mounts-delete`
 //! - `PUT /api/storage/mounts-enable`
@@ -48,13 +49,14 @@ use axum::{
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 use fg_admin::RouteModels;
 use fg_admin::{ApiRouter, StreamPolicy};
+use fg_core::settings::Settings;
 use hyper::body::{Body as HttpBody, Frame};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
 };
 
 use crate::{
@@ -64,12 +66,27 @@ use crate::{
     validate,
 };
 
-/// The production surface is limited to inventory and supported local file operations.
-pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> ApiRouter {
+/// The production surface includes confined local operations and a fixed WebDAV root check.
+pub(crate) fn mount_admin(
+    router: ApiRouter,
+    manager: Arc<StorageManager>,
+    outbound: Option<watch::Receiver<Arc<Settings>>>,
+) -> ApiRouter {
     let budget = Arc::new(Semaphore::new(limits::MAX_MANAGED_READS));
     let inventory = manager.clone();
     let listing = manager.clone();
     let list_budget = budget.clone();
+    let remote = manager.clone();
+    let remote_budget = budget.clone();
+    let router = router.upload_route(
+        Method::POST,
+        "/api/storage/mounts/{key}/webdav-check",
+        "Check an enabled read-only mount's configured HTTPS WebDAV collection",
+        1,
+        move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| {
+            managed_webdav_check(remote, remote_budget, outbound, path, uri, body)
+        },
+    );
     #[cfg(unix)]
     let router = {
         use fg_admin::ApiJson;
@@ -548,6 +565,59 @@ async fn managed_test_mount(
         Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
         _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage test failed")
             .into_response(),
+    }
+}
+
+async fn managed_webdav_check(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    outbound: Option<watch::Receiver<Arc<Settings>>>,
+    path: Result<Path<String>, PathRejection>,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    use std::time::Duration;
+
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if uri.query().is_some() || !body.is_empty() {
+        return bad_request("WebDAV check accepts only the configured mount key");
+    }
+    let mount = match manager.managed_webdav_mount(&key) {
+        Ok(mount) => mount,
+        Err(error) => return fs_error_response(error),
+    };
+    let restricted = || {
+        fg_admin::ApiError::new(StatusCode::FORBIDDEN, "outbound WebDAV check is restricted")
+            .into_response()
+    };
+    let Some(mut policy) = outbound else {
+        return fg_admin::ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "outbound policy is unavailable",
+        )
+        .into_response();
+    };
+    if policy.has_changed().is_err() || policy.borrow_and_update().restrict_outbound {
+        return restricted();
+    }
+    let Ok(_permit) = budget.try_acquire_owned() else {
+        return managed_busy();
+    };
+    tokio::select! {
+        biased;
+        _ = policy.wait_for(|settings| settings.restrict_outbound) => restricted(),
+        result = tokio::time::timeout(
+            Duration::from_secs(5),
+            crate::fs::webdav::check_managed_root(&mount),
+        ) => match result {
+            Ok(Ok(())) => Json(json!({"ok": true, "kind": "webdav", "readOnly": true})).into_response(),
+            Ok(Err(error)) => fs_error_response(error),
+            Err(_) => fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, "WebDAV root check timed out")
+                .into_response(),
+        },
     }
 }
 

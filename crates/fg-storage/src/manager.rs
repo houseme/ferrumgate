@@ -178,6 +178,17 @@ impl StorageManager {
         self.config.load_full()
     }
 
+    pub(crate) fn managed_webdav_mount(&self, key: &str) -> Result<Mount, FsError> {
+        let config = self.snapshot();
+        let mount = enabled_mount(&config, key)?;
+        if mount.kind != MountKind::Webdav || !mount.read_only || mount.skip_verify {
+            return Err(FsError::Unsupported(
+                "WebDAV check requires an enabled read-only mount with TLS verification".into(),
+            ));
+        }
+        Ok(mount.clone())
+    }
+
     /// Returns a copy of a mount by `key`, if present.
     pub fn get_mount(&self, key: &str) -> Option<Mount> {
         self.snapshot()

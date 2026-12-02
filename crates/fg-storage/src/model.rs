@@ -112,6 +112,9 @@ pub struct Mount {
     pub password: String,
     /// Skip TLS certificate verification (`webdav` over HTTPS with self-signed certificates).
     pub skip_verify: bool,
+    /// Explicit trusted CA that opts this mount into the managed HTTPS root check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webdav_check_ca_pem: Option<String>,
     /// Windows domain or workgroup (`smb`, optional).
     pub domain: String,
     /// Explicit SMB share name (`smb`, optional when encoded in `url` path).

@@ -3,11 +3,18 @@
 use std::{
     net::SocketAddr,
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
-use fg_auth::token::{TokenInput, TokenManager};
+use fg_auth::{
+    AccountManager,
+    token::{TokenInput, TokenManager},
+};
 use fg_config::ConfigStore;
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, header};
@@ -26,6 +33,10 @@ const LOCAL_FILES: &str = "/api/storage/files/local";
 const MOUNTS: &str = "/api/storage/mounts";
 const MKDIR: &str = "/api/storage/files/writable/mkdir";
 
+#[allow(dead_code)]
+#[path = "gateway/common.rs"]
+mod gateway_fixture;
+
 async fn get(
     address: SocketAddr,
     path: &str,
@@ -43,6 +54,26 @@ async fn request(
     range: Option<&str>,
     json: Option<&str>,
 ) -> Result<(StatusCode, HeaderMap, Bytes)> {
+    let auth = token.map(|token| format!("Bearer {token}"));
+    request_with_credentials(
+        address,
+        method,
+        path,
+        auth.as_deref().map(|value| (header::AUTHORIZATION, value)),
+        range,
+        json,
+    )
+    .await
+}
+
+async fn request_with_credentials(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    credentials: Option<(header::HeaderName, &str)>,
+    range: Option<&str>,
+    json: Option<&str>,
+) -> Result<(StatusCode, HeaderMap, Bytes)> {
     let operation = format!("{method} {path}");
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
@@ -54,8 +85,8 @@ async fn request(
             .uri(path)
             .header(header::HOST, address.to_string())
             .header(header::CONNECTION, "close");
-        if let Some(token) = token {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some((name, value)) = credentials {
+            request = request.header(name, value);
         }
         if let Some(range) = range {
             request = request.header(header::RANGE, range);
@@ -90,6 +121,249 @@ fn token(manager: &TokenManager, level: &str) -> Result<String> {
             OffsetDateTime::now_utc(),
         )?
         .1)
+}
+
+#[tokio::test]
+async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancels() -> Result<()> {
+    use std::convert::Infallible;
+
+    use hyper::{Response, server::conn::http1, service::service_fn};
+    use tokio::{net::TcpListener, sync::mpsc};
+
+    const READY: u8 = 0;
+    const HOLD: u8 = 1;
+    const REDIRECT: u8 = 2;
+    const FOREIGN: u8 = 3;
+    const LARGE: u8 = 4;
+    const CHECK: &str = "/api/storage/mounts/dav/webdav-check";
+    const ROOT_XML: &str = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+    let fixture = tempfile::tempdir()?;
+    let store = ConfigStore::open(fixture.path())?;
+    store.save(
+        "ferrumgate",
+        &json!({"restrictOutbound": true, "disableUpdateCheck": true}),
+    )?;
+    let ca = gateway_fixture::Ca::new()?;
+    ca.write(fixture.path())?;
+    let tls = ca.identity("127.0.0.1")?.acceptor(b"http/1.1")?;
+    let pem = std::fs::read_to_string(fixture.path().join("ca.pem"))?;
+    let peer = TcpListener::bind("127.0.0.1:0").await?;
+    let peer_addr = peer.local_addr()?;
+    let (seen, mut traffic) = mpsc::unbounded_channel();
+    let mode = Arc::new(AtomicU8::new(READY));
+    let peer_mode = mode.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((stream, _)) = peer.accept().await {
+            let tls = tls.clone();
+            let mode = peer_mode.clone();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let Ok(stream) = tls.accept(stream).await else {
+                    return;
+                };
+                let _ = http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |request: Request<hyper::body::Incoming>| {
+                            let mode = mode.load(Ordering::Relaxed);
+                            let valid = request.method().as_str() == "PROPFIND"
+                                && request
+                                    .uri()
+                                    .path_and_query()
+                                    .is_some_and(|path| path == "/dav/")
+                                && request
+                                    .headers()
+                                    .get("depth")
+                                    .is_some_and(|value| value == "0")
+                                && request
+                                    .headers()
+                                    .get(header::AUTHORIZATION)
+                                    .is_some_and(|value| value == "Basic dXNlcjpwYXNz");
+                            let _ = seen.send((mode, valid));
+                            async move {
+                                if mode == HOLD {
+                                    std::future::pending::<()>().await;
+                                }
+                                let mut answer =
+                                    Response::builder().status(StatusCode::MULTI_STATUS);
+                                let body = match mode {
+                                    REDIRECT => {
+                                        answer = answer
+                                            .status(StatusCode::FOUND)
+                                            .header(header::LOCATION, "/other/");
+                                        String::new()
+                                    }
+                                    FOREIGN => ROOT_XML.replace(
+                                        "<D:href>/dav/",
+                                        "<D:href>https://other.example.test/dav/",
+                                    ),
+                                    LARGE => "a".repeat(64 * 1024 + 1),
+                                    _ => ROOT_XML.to_owned(),
+                                };
+                                Ok::<_, Infallible>(
+                                    answer.body(Full::new(Bytes::from(body))).unwrap(),
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    let mount = |key: &str, url: String, read_only: bool, skip_verify: bool| {
+        json!({
+            "key":key, "name":key, "kind":"webdav", "enable":true, "readOnly":read_only,
+            "skipVerify":skip_verify, "url":url, "username":"user", "password":"pass",
+            "webdavCheckCaPem":pem,
+        })
+    };
+    let target = format!("https://{peer_addr}/dav");
+    store.save(
+        "storage",
+        &json!({"mounts":[
+            mount("dav", target.clone(), true, false),
+            mount("plain", format!("http://{peer_addr}/dav"), true, false),
+            mount("skipped", target.clone(), true, true),
+            mount("writable", target.clone(), false, false),
+            {"key":"no-ca", "name":"no-ca", "kind":"webdav", "enable":true,
+             "readOnly":true, "url":target, "username":"user", "password":"pass"},
+            mount("wrong", format!("https://localhost:{}/dav", peer_addr.port()), true, false),
+        ]}),
+    )?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Storage-admin-fixture$123"))?;
+    accounts.change_credentials(
+        "Storage-admin-fixture$123",
+        "operator",
+        "Storage-WebDAV$123",
+    )?;
+    let session = accounts
+        .login("operator", "Storage-WebDAV$123")?
+        .context("fixture admin session")?;
+    let cookie = format!("gately_token={}", session.token);
+    drop(accounts);
+    let manager = TokenManager::open(store, ["storage".into()], Instant::now())?;
+    let reader = token(&manager, "read")?;
+    let writer = token(&manager, "write")?;
+    drop(manager);
+
+    let mut fgate = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(fixture.path())
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_DEMO")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stderr = BufReader::new(fgate.stderr.take().context("fgate stderr")?).lines();
+    let admin = timeout(DEADLINE, async {
+        while let Some(line) = stderr.next_line().await? {
+            if line.contains("management ready") {
+                return line
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("listen="))
+                    .context("management address")?
+                    .parse::<SocketAddr>()
+                    .map_err(anyhow::Error::from);
+            }
+        }
+        anyhow::bail!("fgate did not start management")
+    })
+    .await??;
+    let check = |path, auth| request(admin, Method::POST, path, auth, None, None);
+    assert_eq!(check(CHECK, None).await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(check(CHECK, Some(&reader)).await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(check(CHECK, Some(&writer)).await?.0, StatusCode::FORBIDDEN);
+    assert!(traffic.try_recv().is_err());
+
+    let set_restricted = |restricted| {
+        let data = json!({"restrictOutbound": restricted}).to_string();
+        let cookie = cookie.as_str();
+        async move {
+            let (status, _, _) = request_with_credentials(
+                admin,
+                Method::PUT,
+                "/api/system/settings",
+                Some((header::COOKIE, cookie)),
+                None,
+                Some(&data),
+            )
+            .await?;
+            anyhow::ensure!(status == StatusCode::OK, "settings update failed");
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+    set_restricted(false).await?;
+    let (status, _, data) = get(admin, MOUNTS, Some(&reader), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let inventory = String::from_utf8(data.to_vec())?;
+    assert!(!inventory.contains("BEGIN CERTIFICATE"));
+    assert!(!inventory.contains(&peer_addr.to_string()));
+    assert!(!inventory.contains("\"user\""));
+
+    assert_eq!(
+        check(
+            "/api/storage/mounts/dav/webdav-check?path=other",
+            Some(&writer)
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST,
+    );
+    for key in ["plain", "skipped", "writable", "no-ca"] {
+        let path = format!("/api/storage/mounts/{key}/webdav-check");
+        assert_eq!(
+            request(admin, Method::POST, &path, Some(&writer), None, None)
+                .await?
+                .0,
+            StatusCode::NOT_IMPLEMENTED,
+        );
+    }
+    assert_eq!(
+        check("/api/storage/mounts/wrong/webdav-check", Some(&writer))
+            .await?
+            .0,
+        StatusCode::BAD_GATEWAY,
+    );
+    assert!(traffic.try_recv().is_err());
+
+    let (status, _, body) = check(CHECK, Some(&writer)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"ok":true,"kind":"webdav","readOnly":true})
+    );
+    assert_eq!(traffic.try_recv()?, (READY, true));
+    for rejected in [REDIRECT, FOREIGN, LARGE] {
+        mode.store(rejected, Ordering::Relaxed);
+        let (status, _, body) = check(CHECK, Some(&writer)).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!String::from_utf8(body.to_vec())?.contains(&peer_addr.to_string()));
+        assert_eq!(traffic.try_recv()?, (rejected, true));
+        assert!(traffic.try_recv().is_err());
+    }
+    mode.store(HOLD, Ordering::Relaxed);
+    let check_inflight = async {
+        let result = request(admin, Method::POST, CHECK, Some(&writer), None, None).await?;
+        anyhow::ensure!(
+            result.0 == StatusCode::FORBIDDEN,
+            "in-flight request was not canceled"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let restrict_after_request = async {
+        assert_eq!(timeout(DEADLINE, traffic.recv()).await?, Some((HOLD, true)));
+        set_restricted(true).await
+    };
+    tokio::try_join!(check_inflight, restrict_after_request)?;
+    assert_eq!(check(CHECK, Some(&writer)).await?.0, StatusCode::FORBIDDEN);
+    assert!(traffic.try_recv().is_err());
+
+    fgate.kill().await?;
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]

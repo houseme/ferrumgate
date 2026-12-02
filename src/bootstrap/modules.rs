@@ -214,7 +214,9 @@ impl ManagementModules {
         let storage = if demo || disabled("storage") {
             None
         } else {
-            fg_storage::Module::configured(store.clone()).context("prepare storage mounts")?
+            fg_storage::Module::configured(store.clone())
+                .context("prepare storage mounts")?
+                .map(|module| module.with_outbound_policy(settings.subscribe()))
         };
         #[cfg(all(feature = "mod-backup", feature = "mod-storage"))]
         let backup = if storage.is_some() {

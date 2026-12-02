@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use fg_config::ConfigStore;
+use fg_core::settings::Settings;
 use tokio::sync::watch;
 
 pub use fs::{
@@ -38,6 +39,7 @@ pub struct Deps {
 /// The storage mounts module (`ID = "storage"`).
 pub struct Module {
     manager: Arc<StorageManager>,
+    outbound: Option<watch::Receiver<Arc<Settings>>>,
 }
 
 impl Module {
@@ -49,6 +51,7 @@ impl Module {
         }
         Ok(Self {
             manager: Arc::new(manager),
+            outbound: None,
         })
     }
 
@@ -57,13 +60,20 @@ impl Module {
         Ok(
             StorageManager::configured_local(store)?.map(|manager| Self {
                 manager: Arc::new(manager),
+                outbound: None,
             }),
         )
     }
 
+    /// Supplies live outbound policy for the fixed WebDAV root check.
+    pub fn with_outbound_policy(mut self, outbound: watch::Receiver<Arc<Settings>>) -> Self {
+        self.outbound = Some(outbound);
+        self
+    }
+
     /// Registers the authenticated inventory and supported local file operations.
     pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
-        routes::mount_admin(router, self.manager())
+        routes::mount_admin(router, self.manager(), self.outbound.clone())
     }
 
     /// Mounts all `/api/storage/*` management and online file manager routes onto `router`.

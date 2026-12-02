@@ -60,6 +60,108 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
   </D:prop>
 </D:propfind>"#;
 
+const CHECK_BODY_LIMIT: usize = 64 * 1024;
+const CHECK_CA_LIMIT: usize = 16 * 1024;
+
+/// Checks the one configured HTTPS collection without opening a general remote filesystem.
+pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
+    let mut target = validate::validate_webdav_url(&mount.url).map_err(|_| invalid_check_url())?;
+    if target.scheme() != "https"
+        || !target.username().is_empty()
+        || target.password().is_some()
+        || target.query().is_some()
+    {
+        return Err(invalid_check_url());
+    }
+    if !target.path().ends_with('/') {
+        target.set_path(&format!("{}/", target.path()));
+    }
+    let pem = mount.webdav_check_ca_pem.as_ref().ok_or_else(|| {
+        FsError::Unsupported("WebDAV check requires an explicitly trusted CA".into())
+    })?;
+    if pem.len() > CHECK_CA_LIMIT {
+        return Err(check_failed());
+    }
+    let certificates =
+        reqwest::Certificate::from_pem_bundle(pem.as_bytes()).map_err(|_| check_failed())?;
+    if certificates.len() != 1 {
+        return Err(check_failed());
+    }
+    // Use only the configured root. Some platform verifiers may fetch certificate information
+    // independently of the HTTP client's origin and redirect policy.
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .tls_certs_only(certificates)
+        .build()
+        .map_err(|_| check_failed())?;
+    let method = Method::from_bytes(b"PROPFIND").map_err(|_| check_failed())?;
+    let mut request = client
+        .request(method, target.clone())
+        .header("Depth", "0")
+        .header(CONTENT_TYPE, "application/xml; charset=utf-8")
+        .body(PROPFIND_BODY);
+    if !mount.username.is_empty() || !mount.password.is_empty() {
+        request = request.basic_auth(&mount.username, Some(&mount.password));
+    }
+    let mut response = request.send().await.map_err(|_| check_failed())?;
+    if response.status() != StatusCode::MULTI_STATUS
+        || response
+            .content_length()
+            .is_some_and(|size| size > CHECK_BODY_LIMIT as u64)
+    {
+        return Err(check_failed());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| check_failed())? {
+        if chunk.len() > CHECK_BODY_LIMIT - bytes.len() {
+            return Err(check_failed());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let xml = std::str::from_utf8(&bytes).map_err(|_| check_failed())?;
+    let collection = extract_first_element(xml, "multistatus").is_some_and(|multistatus| {
+        extract_all_elements(&multistatus, "response")
+            .iter()
+            .any(|entry| confirms_collection(entry, &target))
+    });
+    collection.then_some(()).ok_or_else(check_failed)
+}
+
+fn confirms_collection(entry: &str, target: &Url) -> bool {
+    let Some(href) = extract_first_element(entry, "href") else {
+        return false;
+    };
+    let Ok(href) = target.join(&unescape_xml(href.trim())) else {
+        return false;
+    };
+    if href.origin() != target.origin()
+        || !href.username().is_empty()
+        || href.password().is_some()
+        || href.query().is_some()
+        || href.fragment().is_some()
+        || (href.path() != target.path() && target.path().strip_suffix('/') != Some(href.path()))
+    {
+        return false;
+    }
+    extract_all_elements(entry, "propstat").iter().any(|part| {
+        extract_first_element(part, "status")
+            .is_some_and(|status| status.split_ascii_whitespace().nth(1) == Some("200"))
+            && extract_first_element(part, "resourcetype")
+                .is_some_and(|resource_type| has_element(&resource_type, "collection"))
+    })
+}
+
+fn invalid_check_url() -> FsError {
+    FsError::Unsupported("WebDAV check requires an HTTPS URL without userinfo or query".into())
+}
+
+fn check_failed() -> FsError {
+    FsError::Backend("WebDAV root check failed".into())
+}
+
 /// WebDAV remote client backend.
 #[derive(Clone, Debug)]
 pub struct WebDavFs {

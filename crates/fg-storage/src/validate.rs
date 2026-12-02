@@ -71,6 +71,7 @@ pub fn normalize_config(cfg: &mut FileConfig) {
 /// Returns a copy of `mount` with any non-empty password replaced by `********`.
 pub fn mask_mount(mount: &Mount) -> Mount {
     let mut masked = mount.clone();
+    masked.webdav_check_ca_pem = None;
     if !masked.password.is_empty() {
         masked.password = limits::SECRET_MASK.to_string();
     }
