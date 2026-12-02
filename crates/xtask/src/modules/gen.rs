@@ -155,8 +155,14 @@ fn render_features_section(manifest: &Manifest, implemented: &[String]) -> Vec<S
         ));
     }
     for id in implemented {
+        // The WAF module and gateway request filter share the root opt-in.
+        let gateway = if id == "waf" {
+            ", \"fg-gateway/waf\""
+        } else {
+            ""
+        };
         lines.push(format!(
-            "mod-{id} = [\"dep:fg-{id}\", \"fg-core/mod-{id}\"]"
+            "mod-{id} = [\"dep:fg-{id}\", \"fg-core/mod-{id}\"{gateway}]"
         ));
     }
     lines
