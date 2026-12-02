@@ -47,6 +47,7 @@ pub(crate) struct Generation {
     /// Live ssl.json certificate state (the renewal scheduler updates
     /// whichever generation is current).
     pub certs: Arc<crate::certs::SslState>,
+    pub(crate) oidc: Option<Arc<crate::web::oidc::OidcProvider>>,
 }
 
 pub(crate) struct WebGeneration {
@@ -64,7 +65,8 @@ impl Generation {
             .into_iter()
             .map(|listener| {
                 let mut proxy = Proxy::new(listener.routes, &config.settings, listener.tls.client)
-                    .with_ban_table(guard.web_bans.clone());
+                    .with_ban_table(guard.web_bans.clone())
+                    .with_oidc(config.oidc.clone(), listener.startup.binding.address.port());
                 #[cfg(feature = "waf")]
                 {
                     proxy.waf = guard.waf.clone();
@@ -84,6 +86,7 @@ impl Generation {
         Self {
             web,
             certs: config.certs,
+            oidc: config.oidc,
             forward_sources: config
                 .tcp_forward
                 .into_iter()

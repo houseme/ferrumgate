@@ -13,10 +13,43 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use aws_lc_rs::hmac;
+
 use super::shared::AuthUser;
+use crate::web::model::AuthUserSite;
 
 /// bcrypt cost for self-service changes: the upstream default cost.
 pub const DEFAULT_COST: u32 = bcrypt::DEFAULT_COST;
+
+pub fn valid_reset_password(password: &str) -> bool {
+    password.len() <= 72 && password.chars().count() >= 8
+}
+
+pub fn hash_reset_password(password: &str) -> Result<String, bcrypt::BcryptError> {
+    bcrypt::non_truncating_hash(password, DEFAULT_COST)
+}
+
+pub fn reset_revision(key: &[u8], user: &AuthUserSite) -> [u8; 32] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&key, &revision_fields(user))
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 tag has 32 bytes")
+}
+
+pub fn matches_reset_revision(key: &[u8], user: &AuthUserSite, revision: &[u8]) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::verify(&key, &revision_fields(user), revision).is_ok()
+}
+
+fn revision_fields(user: &AuthUserSite) -> Vec<u8> {
+    let mut input = b"ferrumgate/web-password-reset/v1".to_vec();
+    for field in [&user.id, &user.name, &user.password, &user.totp_secret] {
+        input.extend_from_slice(&(field.len() as u64).to_be_bytes());
+        input.extend_from_slice(field.as_bytes());
+    }
+    input
+}
 
 /// Same-account cooldown between two changes (upstream: 1 minute).
 const COOLDOWN: Duration = Duration::from_secs(60);

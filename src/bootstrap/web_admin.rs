@@ -31,6 +31,7 @@ use sha2::Sha256;
 use tokio::sync::Semaphore;
 
 mod panel_admin;
+mod shared_auth;
 
 const CONFIG: &str = "webservice";
 const ACTIVATION: &str = "x-ferrumgate-activation";
@@ -158,6 +159,7 @@ pub(super) fn mount(
         guarded,
     });
     let router = panel_admin::mount(router, state.clone());
+    let router = shared_auth::mount(router, state.clone());
     router
         .upload_route(
             Method::POST,
@@ -557,6 +559,7 @@ struct SettingsUpdate {
     auth_users: Option<Vec<AuthUserSite>>,
     sso_domains: Option<Vec<String>>,
     auto_ban_seconds: Option<u32>,
+    oidc: Option<fg_gateway::web::oidc::model::OidcSettings>,
 }
 
 fn update_settings(
@@ -579,6 +582,7 @@ fn update_settings(
         || update
             .auto_ban_seconds
             .is_some_and(|value| value != view.auto_ban_seconds)
+        || update.oidc.is_some_and(|value| Some(value) != view.oidc)
     {
         return Err(routes::Failure::Api(
             StatusCode::BAD_REQUEST,
@@ -601,6 +605,7 @@ fn update_settings(
 }
 
 fn settings_view(mut settings: Settings) -> Settings {
+    settings.redact_oidc();
     let mask = |secret: &mut String| {
         if !secret.is_empty() {
             *secret = SECRET_MASK.to_owned();
@@ -701,6 +706,7 @@ enum ConfigChange {
     Unchanged,
     Metadata,
     Runtime,
+    Restart,
 }
 
 async fn edit_config<T>(
@@ -761,11 +767,12 @@ where
         };
         let previous = restart_settings(&config);
         let (value, changed) = apply(&mut config, raw.as_deref())?;
-        let activation = if restart_settings(&config) == previous {
-            "reload-or-restart"
-        } else {
-            "restart"
-        };
+        let activation =
+            if changed != ConfigChange::Restart && restart_settings(&config) == previous {
+                "reload-or-restart"
+            } else {
+                "restart"
+            };
         Ok::<_, routes::Failure>((raw, config, value, changed, activation, permit))
     })
     .await;
@@ -777,7 +784,7 @@ where
     if changed == ConfigChange::Unchanged {
         return value.into_response();
     }
-    if changed == ConfigChange::Runtime
+    if matches!(changed, ConfigChange::Runtime | ConfigChange::Restart)
         && let Err(error) = routes::check_candidate(&config).await
     {
         return candidate_error(error);
@@ -797,7 +804,7 @@ where
     match saved {
         Ok(Ok(Some(saved))) => {
             let mut response = value.into_response();
-            if changed == ConfigChange::Runtime && saved.changed {
+            if matches!(changed, ConfigChange::Runtime | ConfigChange::Restart) && saved.changed {
                 response
                     .headers_mut()
                     .insert(ACTIVATION, HeaderValue::from_static(activation));

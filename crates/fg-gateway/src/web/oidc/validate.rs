@@ -141,6 +141,29 @@ pub fn parse_issuer(raw: &str) -> Result<ParsedIssuer, ValidationError> {
     })
 }
 
+pub(crate) fn issuer_for_listeners(
+    settings: &crate::web::model::Settings,
+    listeners: &[crate::web::model::Listener],
+) -> anyhow::Result<Option<ParsedIssuer>> {
+    let Some(oidc) = settings
+        .oidc
+        .as_ref()
+        .filter(|oidc| settings.enable && oidc.enable)
+    else {
+        return Ok(None);
+    };
+    let issuer =
+        parse_issuer(&oidc.issuer).map_err(|_| anyhow::anyhow!("invalid OIDC issuer authority"))?;
+    anyhow::ensure!(
+        issuer.is_https()
+            && listeners.iter().any(|listener| {
+                listener.enable && listener.tls && listener.port == issuer.effective_port()
+            }),
+        "OIDC requires an active TLS listener on the HTTPS issuer port"
+    );
+    Ok(Some(issuer))
+}
+
 /// Validates an OIDC `client_id`: non-empty, <= 128 chars, `[A-Za-z0-9._~-]`.
 pub fn validate_client_id(id: &str) -> Result<(), ValidationError> {
     if id.is_empty()

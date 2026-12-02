@@ -42,6 +42,7 @@ pub(crate) struct Config {
     pub disabled_modules: Vec<String>,
     pub settings: Settings,
     pub web: Vec<WebConfig>,
+    pub oidc: Option<Arc<crate::web::oidc::OidcProvider>>,
     pub acme: Option<AcmeConfig>,
     pub tcp_forward: Vec<TcpForward>,
     pub udp_forward: Vec<UdpForward>,
@@ -588,6 +589,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
     .await?;
     Ok(Config {
         disabled_modules,
+        oidc: None,
         acme,
         tcp_forward,
         udp_forward,

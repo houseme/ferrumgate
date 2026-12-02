@@ -42,6 +42,8 @@ pub struct Settings {
     /// WP-24: automatic ban seconds after repeated auth failures
     /// (0 = rate-limit only).
     pub auto_ban_seconds: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<super::oidc::model::OidcSettings>,
 }
 
 impl Default for Settings {
@@ -54,6 +56,15 @@ impl Default for Settings {
             auth_users: Vec::new(),
             sso_domains: Vec::new(),
             auto_ban_seconds: 0,
+            oidc: None,
+        }
+    }
+}
+
+impl Settings {
+    pub fn redact_oidc(&mut self) {
+        if let Some(oidc) = &mut self.oidc {
+            *oidc = oidc.redacted();
         }
     }
 }
@@ -780,6 +791,7 @@ mod tests {
                 auth_users: Vec::new(),
                 sso_domains: Vec::new(),
                 auto_ban_seconds: 0,
+                oidc: None,
             },
             listeners: vec![
                 Listener {

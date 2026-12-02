@@ -16,6 +16,8 @@ use crate::web::auth::shared::{AuthUser, cred_fingerprint};
 use super::jwt::Claims;
 use super::model::{CODE_TTL_SECS, OidcClient, REFRESH_TOKEN_TTL_SECS, random_token};
 
+const MAX_LIVE_ENTRIES: usize = 4096;
+
 /// Stored authorization code (single-use, 2-minute TTL).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthCode {
@@ -103,6 +105,7 @@ struct RevokeMark {
 #[derive(Default)]
 struct RevocationInner {
     next_seq: u64,
+    last_capacity_sweep: Option<i64>,
     codes: HashMap<String, AuthCode>,
     refresh_tokens: HashMap<String, RefreshToken>,
     access_tokens: HashMap<String, AccessTokenRecord>,
@@ -113,6 +116,20 @@ struct RevocationInner {
 }
 
 impl RevocationInner {
+    fn sweep(&mut self, now: i64) {
+        self.codes.retain(|_, entry| entry.expires_at > now);
+        self.refresh_tokens
+            .retain(|_, entry| entry.expires_at > now);
+        self.access_tokens.retain(|_, entry| entry.expires_at > now);
+    }
+
+    fn sweep_at_capacity(&mut self, now: i64) {
+        if self.last_capacity_sweep != Some(now) {
+            self.sweep(now);
+            self.last_capacity_sweep = Some(now);
+        }
+    }
+
     fn bump_seq(&mut self) -> u64 {
         self.next_seq = self.next_seq.saturating_add(1);
         self.next_seq
@@ -204,8 +221,14 @@ impl Revocation {
     }
 
     /// Issues a single-use authorization code valid for [`CODE_TTL_SECS`] (2 minutes).
-    pub fn issue_code(&self, params: NewAuthCode, now_secs: i64) -> AuthCode {
+    pub fn issue_code(&self, params: NewAuthCode, now_secs: i64) -> Option<AuthCode> {
         let mut guard = self.lock();
+        if guard.codes.len() >= MAX_LIVE_ENTRIES {
+            guard.sweep_at_capacity(now_secs);
+            if guard.codes.len() >= MAX_LIVE_ENTRIES {
+                return None;
+            }
+        }
         let seq = guard.bump_seq();
         let code = random_token();
         let record = AuthCode {
@@ -226,7 +249,7 @@ impl Revocation {
             seq,
         };
         guard.codes.insert(code, record.clone());
-        record
+        Some(record)
     }
 
     /// Atomically consumes an authorization code (single-use).
@@ -250,8 +273,18 @@ impl Revocation {
 
     /// Issues a non-rotating refresh token with a fixed [`REFRESH_TOKEN_TTL_SECS`] (30-day)
     /// lifetime from issuance.
-    pub fn issue_refresh_token(&self, params: NewRefreshToken, now_secs: i64) -> RefreshToken {
+    pub fn issue_refresh_token(
+        &self,
+        params: NewRefreshToken,
+        now_secs: i64,
+    ) -> Option<RefreshToken> {
         let mut guard = self.lock();
+        if guard.refresh_tokens.len() >= MAX_LIVE_ENTRIES {
+            guard.sweep_at_capacity(now_secs);
+            if guard.refresh_tokens.len() >= MAX_LIVE_ENTRIES {
+                return None;
+            }
+        }
         let seq = guard.bump_seq();
         let token = random_token();
         let record = RefreshToken {
@@ -268,7 +301,11 @@ impl Revocation {
             seq,
         };
         guard.refresh_tokens.insert(token, record.clone());
-        record
+        Some(record)
+    }
+
+    pub(crate) fn discard_refresh_token(&self, token: &str) {
+        self.lock().refresh_tokens.remove(token);
     }
 
     /// Looks up a refresh token without rotating it or sliding its expiry.
@@ -301,8 +338,14 @@ impl Revocation {
         groups: Vec<String>,
         issued_at: i64,
         expires_at: i64,
-    ) -> String {
+    ) -> Option<String> {
         let mut guard = self.lock();
+        if guard.access_tokens.len() >= MAX_LIVE_ENTRIES {
+            guard.sweep_at_capacity(issued_at);
+            if guard.access_tokens.len() >= MAX_LIVE_ENTRIES {
+                return None;
+            }
+        }
         let seq = guard.bump_seq();
         let jti = random_token();
         let record = AccessTokenRecord {
@@ -317,7 +360,7 @@ impl Revocation {
             seq,
         };
         guard.access_tokens.insert(jti.clone(), record);
-        jti
+        Some(jti)
     }
 
     /// Looks up a tracked access token record by `jti`.
@@ -504,10 +547,7 @@ impl Revocation {
 
     /// Sweeps expired codes, refresh tokens, and access token records.
     pub fn gc(&self, now_secs: i64) {
-        let mut guard = self.lock();
-        guard.codes.retain(|_, c| c.expires_at > now_secs);
-        guard.refresh_tokens.retain(|_, r| r.expires_at > now_secs);
-        guard.access_tokens.retain(|_, a| a.expires_at > now_secs);
+        self.lock().sweep(now_secs);
     }
 
     fn lock(&self) -> MutexGuard<'_, RevocationInner> {
@@ -529,25 +569,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn access_admission_is_bounded_and_reclaims_expiry() {
+        let rev = Revocation::new();
+        let register =
+            |at| rev.register_access_token("app", "user", "alice", "fp", vec![], at, at + 1);
+        for _ in 0..MAX_LIVE_ENTRIES {
+            assert!(register(100).is_some());
+        }
+        assert!(register(100).is_none());
+        assert!(register(101).is_some());
+    }
+
+    #[test]
     fn code_single_use_and_ttl() {
         let rev = Revocation::new();
         let now = 1_700_000_000;
-        let code = rev.issue_code(
-            NewAuthCode {
-                client_id: "app".to_owned(),
-                redirect_uri: "https://app.example.com/cb".to_owned(),
-                user_id: "u1".to_owned(),
-                username: "alice".to_owned(),
-                cred_fingerprint: "fp1".to_owned(),
-                groups: vec!["devs".to_owned()],
-                scopes: vec!["openid".to_owned()],
-                nonce: None,
-                code_challenge: None,
-                code_challenge_method: None,
-                auth_time: now,
-            },
-            now,
-        );
+        let code = rev
+            .issue_code(
+                NewAuthCode {
+                    client_id: "app".to_owned(),
+                    redirect_uri: "https://app.example.com/cb".to_owned(),
+                    user_id: "u1".to_owned(),
+                    username: "alice".to_owned(),
+                    cred_fingerprint: "fp1".to_owned(),
+                    groups: vec!["devs".to_owned()],
+                    scopes: vec!["openid".to_owned()],
+                    nonce: None,
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    auth_time: now,
+                },
+                now,
+            )
+            .unwrap();
 
         // Consumed once successfully.
         assert!(rev.consume_code(&code.code, now + 60).is_some());
@@ -555,22 +609,24 @@ mod tests {
         assert!(rev.consume_code(&code.code, now + 61).is_none());
 
         // Expiry at 2 minutes (120s).
-        let code2 = rev.issue_code(
-            NewAuthCode {
-                client_id: "app".to_owned(),
-                redirect_uri: "https://app.example.com/cb".to_owned(),
-                user_id: "u1".to_owned(),
-                username: "alice".to_owned(),
-                cred_fingerprint: "fp1".to_owned(),
-                groups: vec![],
-                scopes: vec!["openid".to_owned()],
-                nonce: None,
-                code_challenge: None,
-                code_challenge_method: None,
-                auth_time: now,
-            },
-            now,
-        );
+        let code2 = rev
+            .issue_code(
+                NewAuthCode {
+                    client_id: "app".to_owned(),
+                    redirect_uri: "https://app.example.com/cb".to_owned(),
+                    user_id: "u1".to_owned(),
+                    username: "alice".to_owned(),
+                    cred_fingerprint: "fp1".to_owned(),
+                    groups: vec![],
+                    scopes: vec!["openid".to_owned()],
+                    nonce: None,
+                    code_challenge: None,
+                    code_challenge_method: None,
+                    auth_time: now,
+                },
+                now,
+            )
+            .unwrap();
         assert!(
             rev.consume_code(&code2.code, now + CODE_TTL_SECS as i64)
                 .is_none()
@@ -582,15 +638,17 @@ mod tests {
         let rev = Revocation::new();
         let now = 1_700_000_000;
 
-        let jti1 = rev.register_access_token(
-            "app",
-            "u1",
-            "alice",
-            "fp1",
-            vec!["devs".to_owned()],
-            now,
-            now + 3600,
-        );
+        let jti1 = rev
+            .register_access_token(
+                "app",
+                "u1",
+                "alice",
+                "fp1",
+                vec!["devs".to_owned()],
+                now,
+                now + 3600,
+            )
+            .unwrap();
         let c1 = Claims {
             sub: "u1".to_owned(),
             aud: "app".to_owned(),
@@ -607,15 +665,17 @@ mod tests {
         assert!(!rev.is_access_token_valid(&c1));
 
         // Re-issuing in the same second yields a higher sequence number -> valid.
-        let jti2 = rev.register_access_token(
-            "app",
-            "u1",
-            "alice",
-            "fp2",
-            vec!["devs".to_owned()],
-            now,
-            now + 3600,
-        );
+        let jti2 = rev
+            .register_access_token(
+                "app",
+                "u1",
+                "alice",
+                "fp2",
+                vec!["devs".to_owned()],
+                now,
+                now + 3600,
+            )
+            .unwrap();
         let c2 = Claims {
             sub: "u1".to_owned(),
             aud: "app".to_owned(),
@@ -632,15 +692,17 @@ mod tests {
     fn group_and_client_revocation() {
         let rev = Revocation::new();
         let now = 1_700_000_000;
-        let jti = rev.register_access_token(
-            "app1",
-            "u1",
-            "alice",
-            "fp",
-            vec!["ops".to_owned()],
-            now,
-            now + 3600,
-        );
+        let jti = rev
+            .register_access_token(
+                "app1",
+                "u1",
+                "alice",
+                "fp",
+                vec!["ops".to_owned()],
+                now,
+                now + 3600,
+            )
+            .unwrap();
         let claims = Claims {
             sub: "u1".to_owned(),
             aud: "app1".to_owned(),

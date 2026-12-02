@@ -58,6 +58,8 @@
 | GET | `/api/webservice/panels/{key}/appearance` | Read navigation panel appearance | webservice:read |
 | PUT | `/api/webservice/panels/{key}/appearance` | Stage the appearance of a disabled navigation panel | webservice:write |
 | PUT | `/api/webservice/panels/{key}/enable` | Enable or disable a navigation panel | webservice:write |
+| GET | `/api/webservice/auth-users/{id}/password` | Read shared Web password reset eligibility | !denied |
+| PUT | `/api/webservice/auth-users/{id}/password` | Stage a shared Web user password reset | !denied |
 | POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
 | GET | `/api/webservice/listeners` | List configured Web listeners | webservice:read |
 | POST | `/api/webservice/listeners` | Create a Web listener | webservice:write |

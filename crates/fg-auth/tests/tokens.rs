@@ -31,6 +31,52 @@ fn domains() -> [String; 2] {
 }
 
 #[test]
+fn conditional_update_preserves_usage_and_prevents_restoring_stale_grants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = ConfigStore::open(dir.path())?;
+    let tokens = TokenManager::open(store.clone(), domains(), Instant::now())?;
+    let expires_at = NOW + time::Duration::hours(1);
+    let original = || TokenInput {
+        expires_at: Some(expires_at),
+        ..input()
+    };
+    let (view, raw) = tokens.create(original(), NOW)?;
+    let revision = view.update_revision.as_deref().context("update revision")?;
+    tokens.authenticate(&raw, NOW, Some("192.0.2.5".parse()?))?;
+    assert_eq!(
+        tokens.list(NOW)[0].update_revision.as_deref(),
+        Some(revision)
+    );
+
+    let reduced = TokenInput {
+        scopes: vec!["logs:read".into()],
+        ..original()
+    };
+    let updated = tokens.update_if_revision(&view.id, reduced, revision, NOW)?;
+    assert_ne!(updated.update_revision, view.update_revision);
+    assert_eq!(updated.last_used_at, Some(NOW));
+    let saved = store.load_raw("tokens")?;
+    let stale = tokens
+        .update_if_revision(&view.id, original(), revision, NOW)
+        .err()
+        .context("stale update should fail")?;
+    assert!(matches!(
+        stale.downcast_ref::<TokenChangeError>(),
+        Some(TokenChangeError::UpdatePrecondition)
+    ));
+    assert_eq!(store.load_raw("tokens")?, saved);
+    assert_eq!(
+        tokens.authenticate(&raw, NOW, None)?.scopes(),
+        ["logs:read"]
+    );
+    assert!(matches!(
+        tokens.authenticate(&raw, expires_at, None),
+        Err(TokenError::Expired)
+    ));
+    Ok(())
+}
+
+#[test]
 fn token_signing_keeps_plaintext_one_time_and_rotation_invalidates_old_value() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = ConfigStore::open(dir.path())?;

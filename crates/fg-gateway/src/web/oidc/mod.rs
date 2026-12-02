@@ -45,7 +45,7 @@ const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 use serde_json::{Value, json};
 
 use crate::web::access::DenyReason;
-use crate::web::auth::login_page::{LoginPage, origin_host, safe_next};
+use crate::web::auth::login_page::{LoginPage, safe_next};
 use crate::web::auth::reserve::Reserve;
 use crate::web::auth::session::{self, OneTimeTokens, Scope};
 use crate::web::auth::shared::{AuthUser, check_password, cred_fingerprint, sso_for};
@@ -334,6 +334,23 @@ impl OidcProvider {
         self.read_state().settings.redacted()
     }
 
+    pub(crate) fn matches_configuration(
+        &self,
+        settings: &OidcSettings,
+        auth_secret: &[u8],
+        users: &[AuthUser],
+    ) -> bool {
+        let state = self.read_state();
+        &state.settings == settings && state.auth_secret == auth_secret && state.auth_users == users
+    }
+
+    pub(crate) fn accepts_tls_port(&self, port: u16) -> bool {
+        self.read_state()
+            .parsed_issuer
+            .as_ref()
+            .is_some_and(|issuer| issuer.effective_port() == port)
+    }
+
     /// Returns whether this request targets an OIDC protocol path on the
     /// configured `issuer` host while OIDC is enabled.
     pub fn matches_request(&self, host: &str, path: &str) -> bool {
@@ -535,10 +552,13 @@ impl OidcProvider {
             return OidcResponse::html(413, "请求体过大".to_owned());
         }
 
-        // Same-origin CSRF check (Origin or Referer must match issuer host).
-        let same_host = origin_host(req.origin_or_referer())
-            .is_some_and(|h| h.eq_ignore_ascii_case(&issuer.host));
-        if !same_host {
+        let same_origin = req
+            .origin_or_referer()
+            .and_then(model::uri_origin)
+            .is_some_and(|(scheme, host, port)| {
+                scheme == issuer.scheme && host == issuer.host && port == issuer.effective_port()
+            });
+        if !same_origin {
             let html = render_oidc_login_page(
                 &state.login_page,
                 "",
@@ -587,7 +607,10 @@ impl OidcProvider {
         if !code.is_empty()
             && let Some(token) = totp_token
         {
-            let verified = if self.totp_tokens.consume(token, username, &issuer.host) {
+            let verified = if self
+                .totp_tokens
+                .consume(token, username, &issuer.host, req.now)
+            {
                 state
                     .auth_users
                     .iter()
@@ -680,7 +703,7 @@ impl OidcProvider {
                 return self
                     .issue_login_success(state, issuer, user, next, client_id, reauth, req.now);
             }
-            let one_time = self.totp_tokens.issue(&user.name, &issuer.host);
+            let one_time = self.totp_tokens.issue(&user.name, &issuer.host, req.now);
             let secure = if issuer.is_https() { "; Secure" } else { "" };
             let html = render_oidc_login_page(
                 &state.login_page,

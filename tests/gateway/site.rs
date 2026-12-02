@@ -12,6 +12,56 @@ use super::common::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_proxy_applies_direct_source_rules_before_authentication() -> Result<()> {
+    use serde_json::json;
+
+    let origin =
+        Origin::spawn(|stream| serve_http(stream, |_| async { response("origin reached") }))
+            .await?;
+    let directory = tempfile::tempdir()?;
+    let upstream = format!("http://{}", origin.addr);
+    let config = json!({
+        "settings": {"enable": true},
+        "listeners": [{
+            "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": 0,
+            "sites": [
+                {"domains": ["unrestricted.test"], "siteType": "proxy", "targets": [upstream]},
+                {"domains": ["allowed.test"], "siteType": "proxy", "targets": [upstream],
+                 "accessAllow": ["127.0.0.0/8"]},
+                {"domains": ["blocked.test"], "siteType": "proxy", "targets": [upstream],
+                 "accessAllow": ["127.0.0.0/8"], "accessDeny": ["127.0.0.1"],
+                 "basicAuth": true, "users": ["fixture:local-password"]},
+                {"domains": ["outside.test"], "siteType": "proxy", "targets": [upstream],
+                 "accessAllow": ["192.0.2.0/24"]},
+                {"domains": ["protected.test"], "siteType": "proxy", "targets": [upstream],
+                 "accessAllow": ["127.0.0.0/8"],
+                 "basicAuth": true, "users": ["fixture:local-password"]}
+            ]
+        }]
+    });
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut client = http_client(connect(gateway.addr).await?).await?;
+    for host in ["unrestricted.test", "allowed.test"] {
+        let (status, body) = get(&mut client, host, "/").await?;
+        assert_eq!(status, 200);
+        assert_eq!(body, "origin reached");
+    }
+    for (host, expected) in [
+        ("blocked.test", 403),
+        ("outside.test", 403),
+        ("protected.test", 401),
+    ] {
+        assert_eq!(get(&mut client, host, "/").await?.0, expected, "{host}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn close_site_aborts_http1_without_sending_a_response() -> Result<()> {
     use serde_json::json;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};

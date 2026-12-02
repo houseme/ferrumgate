@@ -10,9 +10,9 @@ use anyhow::{Context, Result, ensure};
 use axum::Router;
 use axum::{
     extract::{ConnectInfo, Request, State},
-    http::{HeaderName, Method, StatusCode, header},
+    http::{HeaderName, Method, StatusCode},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use clap::Args;
 use fg_admin::{
@@ -62,6 +62,7 @@ mod guard;
 #[cfg(feature = "mod-knock")]
 mod knock;
 mod listener_preflight;
+mod management_tls;
 mod modules;
 #[cfg(feature = "mod-netbird")]
 mod netbird;
@@ -1049,6 +1050,24 @@ impl ManagementService {
             process_start,
         } = self;
         let started = settings.snapshot();
+        let origin = options.admin_origin.as_ref();
+        let https = if started.https_listen.is_empty() {
+            None
+        } else {
+            let certificates = ready
+                .directory_certificates
+                .clone()
+                .filter(|_| shared_config_dir);
+            match management_tls::ManagementTls::bind(&started.https_listen, origin, certificates)
+                .await
+            {
+                Ok(listener) => Some(listener),
+                Err(error) => {
+                    tracing::warn!(%error, "management HTTPS is unavailable");
+                    None
+                }
+            }
+        };
         #[cfg(any(feature = "mod-webdav", feature = "mod-ftp"))]
         if shared_config_dir && let Some(certificates) = ready.directory_certificates.clone() {
             modules.attach_directory_tls(certificates);
@@ -1093,7 +1112,6 @@ impl ManagementService {
             Some(assets) => router.with_assets(assets),
             None => router,
         };
-        let origin = options.admin_origin.as_ref();
         let router = if let Some(origin) = origin {
             router.with_passkey_accounts(accounts.clone(), &options.admin_prefix, origin)?
         } else {
@@ -1320,6 +1338,7 @@ impl ManagementService {
             deny_mode = ?access_config.deny_mode,
             proxy_headers = trust.enabled,
             force_https = started.force_https && !started.https_listen.is_empty(),
+            https_ready = https.is_some(),
             "management access posture"
         );
         // Layering, outermost first on the request path: force-HTTPS (when
@@ -1336,11 +1355,17 @@ impl ManagementService {
                 fg_admin::access::guard,
             ))
             .layer(middleware::from_fn_with_state(trust, client_addr_layer));
+        let https_serving = https.as_ref().map(|tls| {
+            serving.clone().layer(middleware::from_fn_with_state(
+                tls.identity.clone(),
+                management_tls::enforce_identity,
+            ))
+        });
         if started.force_https && !started.https_listen.is_empty() {
-            // TODO(WP-32): matching the redirect target against the
-            // configured certificate domain arrives with WP-32's certificate
-            // selection.
-            serving = serving.layer(middleware::from_fn(force_https_layer));
+            serving = serving.layer(middleware::from_fn_with_state(
+                https.as_ref().map(|tls| tls.identity.clone()),
+                management_tls::force_https,
+            ));
         }
         // fnOS unified-gateway socket (optional): the same router behind the
         // gateway middlewares instead of the access gate. Gateway access
@@ -1396,6 +1421,9 @@ impl ManagementService {
             }
             None => None,
         };
+        if let Some(tls) = &https {
+            tracing::info!(listen = %tls.listener.local_addr()?, "management HTTPS ready");
+        }
         tracing::info!(listen = %listener.local_addr()?, "management ready");
         let drain = ready.drain;
         let run_modules = modules.run(drain.clone());
@@ -1421,15 +1449,27 @@ impl ManagementService {
         // Accept-time access filtering happens in the custom loop below:
         // Close/Drop deny modes never let a hostile connection reach the
         // HTTP stack.
-        let server = crate::listen::serve_tcp(
-            listener,
-            serving,
-            crate::listen::ServeOptions {
-                lan_only: started.lan_only,
-                deny_mode,
-            },
-            drain,
-        );
+        let serve_options = crate::listen::ServeOptions {
+            lan_only: started.lan_only,
+            deny_mode,
+        };
+        let server = async {
+            let plain = crate::listen::serve_tcp(listener, serving, serve_options, drain.clone());
+            let tls = async {
+                if let Some((tls, router)) = https.zip(https_serving) {
+                    crate::listen::serve_tls(
+                        tls.listener,
+                        router,
+                        serve_options,
+                        drain,
+                        tls.acceptor,
+                    )
+                    .await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            tokio::try_join!(plain, tls).map(|((), ())| ())
+        };
         let serve = async {
             tokio::pin!(server);
             tokio::select! {
@@ -1614,35 +1654,6 @@ async fn client_addr_layer(
     request.extensions_mut().insert(peer);
     request.extensions_mut().insert(resolved);
     next.run(request).await
-}
-
-/// Redirects cleartext page traffic to the same URL over HTTPS; methods
-/// with bodies are refused instead of redirected so they are never
-/// replayed in the clear.
-async fn force_https_layer(request: Request, next: Next) -> Response {
-    if !matches!(request.method(), &Method::GET | &Method::HEAD) {
-        return StatusCode::MISDIRECTED_REQUEST.into_response();
-    }
-    let Some(host) = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .filter(|host| !host.is_empty())
-    else {
-        // Without a usable Host header the redirect target would be broken;
-        // serve the request instead.
-        return next.run(request).await;
-    };
-    let target = request
-        .uri()
-        .path_and_query()
-        .map(|path_and_query| path_and_query.as_str().to_owned())
-        .unwrap_or_else(|| request.uri().path().to_owned());
-    (
-        StatusCode::FOUND,
-        [(header::LOCATION, format!("https://{host}{target}"))],
-    )
-        .into_response()
 }
 
 #[cfg(test)]

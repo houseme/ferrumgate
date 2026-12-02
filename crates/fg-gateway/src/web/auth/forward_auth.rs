@@ -258,30 +258,32 @@ pub async fn sub_request(
     source: IpAddr,
 ) -> SubRequestOutcome {
     let (method, full_url, uri) = original;
+    let Ok(original_url) = full_url.parse::<hyper::Uri>() else {
+        return SubRequestOutcome::Unreachable;
+    };
+    let (Some(scheme), Some(authority)) = (original_url.scheme_str(), original_url.authority())
+    else {
+        return SubRequestOutcome::Unreachable;
+    };
     let mut request = Request::builder()
         .method(Method::GET)
         .uri(&auth.url)
         .body(Empty::<Bytes>::new())
         .expect("static body");
     let headers = request.headers_mut();
+    let source = source.to_string();
     for name in auth.auth_request_headers() {
         let value = match name.as_str() {
-            "x-original-method" | "x-forwarded-method" => Some(method.to_owned()),
-            "x-original-url" => Some(full_url.to_owned()),
-            "x-original-uri" | "x-forwarded-uri" => Some(uri.to_owned()),
-            "x-forwarded-for" | "x-real-ip" => Some(source.to_string()),
-            _ => None,
+            "x-original-method" | "x-forwarded-method" => method,
+            "x-original-url" => full_url,
+            "x-original-uri" | "x-forwarded-uri" => uri,
+            "x-forwarded-proto" => scheme,
+            "x-forwarded-host" => authority.as_str(),
+            "x-forwarded-for" | "x-real-ip" => &source,
+            _ => continue,
         };
-        if let Some(value) = value
-            && let Ok(value) = HeaderValue::from_str(&value)
-        {
+        if let Ok(value) = HeaderValue::from_str(value) {
             headers.insert(name, value);
-        }
-    }
-    // Forward proto/host from the visitor's own headers when present.
-    for name in ["x-forwarded-proto", "x-forwarded-host"] {
-        if let Some(value) = visitor_headers.get(name) {
-            headers.insert(HeaderName::from_static(name), value.clone());
         }
     }
     // The credentials the auth service judges: cookies and the

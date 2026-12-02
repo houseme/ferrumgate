@@ -200,6 +200,12 @@ fn validate_candidate(config: &FileConfig) -> Result<(), Failure> {
             "enabled Web service requires an enabled listener",
         ));
     }
+    if super::oidc::validate::issuer_for_listeners(&config.settings, &config.listeners).is_err() {
+        return Err(Failure::Api(
+            StatusCode::BAD_REQUEST,
+            "OIDC issuer requires an active TLS listener on its HTTPS port",
+        ));
+    }
     Ok(())
 }
 
@@ -466,18 +472,29 @@ async fn listeners_order(state: Arc<ListenerRoutesState>, body: Bytes) -> Respon
 
 async fn settings_view(state: Arc<ListenerRoutesState>) -> Response {
     let guard = state.config.read().await;
-    Json(normalize(guard.clone()).settings).into_response()
+    let mut settings = normalize(guard.clone()).settings;
+    settings.redact_oidc();
+    Json(settings).into_response()
 }
 
 async fn settings_save(state: Arc<ListenerRoutesState>, body: Bytes) -> Response {
-    let Ok(settings) = serde_json::from_slice::<Settings>(&body) else {
+    let Ok(mut settings) = serde_json::from_slice::<Settings>(&body) else {
         return decode_error();
     };
     match mutate(&state, move |config| {
         let previous = config.settings.clone();
+        let visible_oidc = previous.oidc.as_ref().map(|oidc| oidc.redacted());
+        if settings.oidc.is_some() && settings.oidc != visible_oidc {
+            return Err(Failure::Api(
+                StatusCode::BAD_REQUEST,
+                "OIDC settings must be managed separately",
+            ));
+        }
+        settings.oidc.clone_from(&previous.oidc);
         config.settings = settings;
         settle(config)?;
-        let view = config.settings.clone();
+        let mut view = config.settings.clone();
+        view.redact_oidc();
         Ok((Json(view), config.settings != previous))
     })
     .await
@@ -794,6 +811,26 @@ mod tests {
     use http_body_util::BodyExt;
     use hyper::header::CONTENT_TYPE;
     use hyper_util::rt::TokioIo;
+
+    #[test]
+    fn oidc_candidate_requires_issuer_port_before_persisting() {
+        let mut config: FileConfig = serde_json::from_value(json!({
+            "settings":{"enable":true,"oidc":{"enable":true,"issuer":"https://issuer.test:8443"}},
+            "listeners":[
+                {"key":"https","enable":true,"listenIp":"127.0.0.1","port":8443,"tls":true},
+                {"key":"http","enable":true,"listenIp":"127.0.0.1","port":8080}
+            ]
+        }))
+        .unwrap();
+        assert!(validate_candidate(&config).is_ok());
+        config.listeners[0].enable = false;
+        assert!(matches!(
+            validate_candidate(&config),
+            Err(Failure::Api(StatusCode::BAD_REQUEST, _))
+        ));
+        config.settings.oidc.as_mut().unwrap().enable = false;
+        assert!(validate_candidate(&config).is_ok());
+    }
 
     /// A mounted router over a temp file, counting persist/on_change calls.
     /// `config` is exposed so tests can seed unnormalized state directly.

@@ -43,6 +43,7 @@ use crate::{
         error_pages::{self, ErrorPageOptions, RequestMeta},
         identity::{self, Visitor},
         obs::{ObsHub, SiteObs, passive},
+        oidc::{OidcProvider, OidcRequest, is_oidc_protocol_path, model as oidc_paths},
         panel::{PanelServeRequest, serve_panel_body},
         proxy::{
             cors, headers,
@@ -245,6 +246,8 @@ pub(crate) struct Proxy {
     /// The process-wide table is attached only for opted-in directory Web service.
     ban_table: Option<Arc<fg_net::banlist::BanTable>>,
     list_registry: Arc<fg_net::ip_list::Registry>,
+    oidc: Option<Arc<OidcProvider>>,
+    oidc_tls_port: bool,
     #[cfg(feature = "waf")]
     pub waf: Option<Arc<crate::WafRuntime>>,
 }
@@ -280,6 +283,8 @@ impl Proxy {
             authenticator: Arc::new(Authenticator::new(&[], Vec::new())),
             ban_table: None,
             list_registry: Arc::new(fg_net::ip_list::Registry::new()),
+            oidc: None,
+            oidc_tls_port: false,
             #[cfg(feature = "waf")]
             waf: None,
             clients,
@@ -292,6 +297,26 @@ impl Proxy {
     pub(crate) fn with_authenticator(mut self, authenticator: Arc<Authenticator>) -> Self {
         self.authenticator = authenticator;
         self
+    }
+
+    pub(crate) fn with_oidc(mut self, provider: Option<Arc<OidcProvider>>, port: u16) -> Self {
+        self.oidc_tls_port = provider
+            .as_ref()
+            .is_some_and(|provider| provider.accepts_tls_port(port));
+        self.oidc = provider;
+        self
+    }
+
+    fn banned_peer(&self, peer: IpAddr) -> Option<Reply> {
+        self.ban_table
+            .as_ref()
+            .filter(|table| table.is_banned(peer, table.now()))?;
+        let mut response = reply(StatusCode::FORBIDDEN);
+        response.headers_mut().insert(
+            hyper::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        Some(response)
     }
 
     pub(crate) fn with_ban_table(
@@ -486,6 +511,13 @@ impl Proxy {
             return reply(StatusCode::BAD_REQUEST);
         }
         let host = config::canonical_host(authority.host()).expect("validated authority");
+        let oidc = self.oidc.as_ref().filter(|provider| {
+            is_oidc_protocol_path(target.path())
+                && provider.matches_request(authority.as_str(), target.path())
+        });
+        if oidc.is_some() && tls_identity.is_some() && !self.oidc_tls_port {
+            return reply(StatusCode::MISDIRECTED_REQUEST);
+        }
         let (route, pool, location_headers, mut attempts, error_page, gzip_enabled, gzip_request) = {
             if tls_identity.is_some_and(|identity| !identity.matches(&host)) {
                 return reply(StatusCode::MISDIRECTED_REQUEST);
@@ -493,6 +525,20 @@ impl Proxy {
             let Some((route, wildcard_capture)) =
                 self.routes.find_with_capture(&host, target.path())
             else {
+                if let Some(provider) = oidc {
+                    if let Some(response) = self.banned_peer(peer.ip()) {
+                        return response;
+                    }
+                    return serve_oidc(
+                        provider.clone(),
+                        request,
+                        authority,
+                        target,
+                        peer.ip(),
+                        tls_identity.is_some(),
+                    )
+                    .await;
+                }
                 return site_error(
                     self.routes.default_error_page.as_deref(),
                     &request,
@@ -511,16 +557,7 @@ impl Proxy {
             }
             // This listener uses the socket peer. Forwarded identity headers
             // are application input and do not change the guard decision.
-            if self
-                .ban_table
-                .as_ref()
-                .is_some_and(|table| table.is_banned(peer.ip(), table.now()))
-            {
-                let mut response = reply(StatusCode::FORBIDDEN);
-                response.headers_mut().insert(
-                    hyper::header::CACHE_CONTROL,
-                    HeaderValue::from_static("no-store"),
-                );
+            if let Some(response) = self.banned_peer(peer.ip()) {
                 return response;
             }
             if matches!(route.action, RouteAction::Close) {
@@ -531,7 +568,9 @@ impl Proxy {
                 response.extensions_mut().insert(Disconnect);
                 return response;
             }
-            if let Some(redirect) = request.extensions().get::<RedirectPlainHttp>() {
+            if let Some(redirect) = request.extensions().get::<RedirectPlainHttp>()
+                && oidc.is_none()
+            {
                 let location = match redirect.https_port {
                     None => format!("https://{authority}{target}"),
                     Some(443) => format!("https://{}{target}", authority.host()),
@@ -572,6 +611,17 @@ impl Proxy {
                     &panel.options
                 }
                 RouteAction::Response(site) => {
+                    if let Some(provider) = oidc {
+                        return serve_oidc(
+                            provider.clone(),
+                            request,
+                            authority,
+                            target,
+                            peer.ip(),
+                            tls_identity.is_some(),
+                        )
+                        .await;
+                    }
                     if request.headers().contains_key(UPGRADE) {
                         return reply(StatusCode::NOT_IMPLEMENTED);
                     }
@@ -649,6 +699,17 @@ impl Proxy {
                     };
                 }
             }
+            if let Some(provider) = oidc {
+                return serve_oidc(
+                    provider.clone(),
+                    request,
+                    authority,
+                    target,
+                    peer.ip(),
+                    tls_identity.is_some(),
+                )
+                .await;
+            }
             // WP-25: forward authentication runs first and exclusively
             // (§3.3 — it cannot combine with basic/web auth, which the
             // bridge validates): the sub-request decides allow/redirect/
@@ -659,7 +720,7 @@ impl Proxy {
                 } else {
                     "http"
                 };
-                let full_url = format!("{scheme}://{host}{}", target.as_str());
+                let full_url = format!("{scheme}://{authority}{}", target.as_str());
                 let outcome = auth::forward_auth::sub_request(
                     forward,
                     request.headers(),
@@ -1396,6 +1457,95 @@ impl Proxy {
         } else {
             reply(StatusCode::UNAUTHORIZED)
         })
+    }
+}
+
+async fn serve_oidc(
+    provider: Arc<OidcProvider>,
+    request: Request<Incoming>,
+    authority: Authority,
+    target: PathAndQuery,
+    peer: IpAddr,
+    is_tls: bool,
+) -> Reply {
+    if target.as_str().len() > 8192 {
+        return reply(StatusCode::URI_TOO_LONG);
+    }
+    if is_tls && !provider.accepts_tls_port(authority.port_u16().unwrap_or(443)) {
+        return reply(StatusCode::MISDIRECTED_REQUEST);
+    }
+    let (parts, body) = request.into_parts();
+    if ["authorization", "origin", "referer"]
+        .into_iter()
+        .any(|name| parts.headers.get_all(name).iter().nth(1).is_some())
+    {
+        return reply(StatusCode::BAD_REQUEST);
+    }
+    let body = if is_tls
+        && parts.method == Method::POST
+        && matches!(
+            target.path(),
+            oidc_paths::LOGIN_PATH
+                | oidc_paths::TOKEN_PATH
+                | oidc_paths::USERINFO_PATH
+                | oidc_paths::LOGOUT_PATH
+        ) {
+        match timeout(
+            Duration::from_secs(10),
+            http_body_util::Limited::new(body, oidc_paths::MAX_FORM_BYTES).collect(),
+        )
+        .await
+        {
+            Ok(Ok(body)) => body.to_bytes(),
+            Ok(Err(error)) if error.is::<http_body_util::LengthLimitError>() => {
+                return reply(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            Ok(Err(_)) => return reply(StatusCode::BAD_REQUEST),
+            Err(_) => return reply(StatusCode::REQUEST_TIMEOUT),
+        }
+    } else {
+        Bytes::new()
+    };
+    let public_document = matches!(
+        target.path(),
+        oidc_paths::DISCOVERY_PATH | oidc_paths::JWKS_PATH
+    );
+    let work = move || {
+        // This listener accepts transport security only from the socket.
+        let headers = parts
+            .headers
+            .iter()
+            .filter_map(|(name, value)| match name.as_str() {
+                "authorization" | "cookie" | "origin" | "referer" => {
+                    Some((name.as_str(), value.to_str().ok()?))
+                }
+                _ => None,
+            })
+            .collect();
+        provider.handle(&OidcRequest {
+            method: parts.method.as_str(),
+            host: authority.as_str(),
+            path: target.path(),
+            query: target.query().unwrap_or(""),
+            headers,
+            body: &body,
+            is_tls,
+            peer_ip: peer,
+            from_trusted_proxy: false,
+            now: SystemTime::now(),
+        })
+    };
+    let result = if public_document || !is_tls {
+        Ok(work())
+    } else {
+        password_job(work).await
+    };
+    match result {
+        Ok(Some(response)) => response
+            .into_hyper_response()
+            .map(|body| Either::Right(Either::Left(body))),
+        Ok(None) => reply(StatusCode::NOT_FOUND),
+        Err(status) => reply(status),
     }
 }
 

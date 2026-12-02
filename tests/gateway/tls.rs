@@ -5,6 +5,211 @@ use super::common::*;
 
 #[cfg(unix)]
 #[tokio::test]
+async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Result<()> {
+    use anyhow::Context as _;
+    use fg_gateway::web::oidc::{keys::KeyPair, model::*, token::compute_pkce_s256};
+    use http_body_util::BodyExt as _;
+    use hyper::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE};
+    use serde_json::{Value, json};
+
+    const HOST: &str = "identity.test";
+    const REDIRECT: &str = "https://application.test/callback";
+    const ENCODED_REDIRECT: &str = "https%3A%2F%2Fapplication.test%2Fcallback";
+    const VERIFIER: &str = "verifier-identifier-oidc-fixture-0123456789-ABCDEFG";
+    let directory = tempfile::tempdir()?;
+    let ca = Ca::new()?;
+    let identity = ca.identity(HOST)?;
+    let signing = KeyPair::generate()?;
+    let ports = free_tcp_ports(3)?;
+    let authority = format!("{HOST}:{}", ports[1]);
+    let issuer = format!("https://{authority}");
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "remark":"fixture", "enable":true, "source":"upload",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    let mut config = json!({
+        "settings":{
+            "enable":true,
+            "authSecret":"local fixture session key 0123456789",
+            "authUsers":[{"id":"u1","name":"alice","password":bcrypt::hash("fixture-password-oidc", 4)?}],
+            "oidc":{"enable":true,"issuer":issuer,"signingKey":signing.to_pem(),
+                "clients":[{"id":"local-app","name":"Fixture app","public":true,
+                    "redirectUris":[REDIRECT]}]}
+        },
+        "listeners":[
+            {"key":"plain","enable":true,"listenIp":"127.0.0.1","port":ports[0]},
+            {"key":"secure","enable":true,"listenIp":"127.0.0.1","port":ports[1],"tls":true,
+                "sites":[{"key":"ordinary","domains":[HOST],"siteType":"text","textBody":"site"}]},
+            {"key":"other-tls","enable":true,"listenIp":"127.0.0.1","port":ports[2],"tls":true}
+        ]
+    });
+    let write = |dir: &std::path::Path, value: &Value| -> Result<()> {
+        let next = dir.join("next-webservice.json");
+        std::fs::write(&next, serde_json::to_vec(value)?)?;
+        std::fs::rename(next, dir.join("webservice.json"))?;
+        Ok(())
+    };
+    write(directory.path(), &config)?;
+    let mut gateway = Gateway::spawn_directory(directory).await?;
+    let mut plain = http_client(connect(gateway.addr).await?).await?;
+    let redirected = send(
+        &mut plain,
+        request(Method::GET, DISCOVERY_PATH, HOST, full("")),
+    )
+    .await?;
+    assert_eq!(redirected.status(), 302);
+    assert_eq!(
+        redirected.headers()[LOCATION].to_str()?,
+        format!("{issuer}{DISCOVERY_PATH}")
+    );
+    assert_eq!(
+        send(
+            &mut plain,
+            request(Method::POST, TOKEN_PATH, HOST, full(""))
+        )
+        .await?
+        .status(),
+        403
+    );
+    assert_eq!(
+        get(&mut plain, "elsewhere.test", DISCOVERY_PATH).await?.0,
+        404
+    );
+
+    let mut secure = http_client(
+        ca.connect(([127, 0, 0, 1], ports[1]).into(), HOST, b"http/1.1")
+            .await?,
+    )
+    .await?;
+    let (status, body) = get(&mut secure, &authority, DISCOVERY_PATH).await?;
+    assert_eq!(status, 200);
+    let discovery: Value = serde_json::from_slice(&body)?;
+    assert_eq!(discovery["issuer"], issuer);
+    assert_eq!(get(&mut secure, &authority, "/").await?.1, "site");
+    assert_eq!(get(&mut secure, HOST, DISCOVERY_PATH).await?.0, 421);
+    let mut other = http_client(
+        ca.connect(([127, 0, 0, 1], ports[2]).into(), HOST, b"http/1.1")
+            .await?,
+    )
+    .await?;
+    assert_eq!(get(&mut other, &authority, DISCOVERY_PATH).await?.0, 421);
+    let jwks: Value = serde_json::from_slice(&get(&mut secure, &authority, JWKS_PATH).await?.1)?;
+    assert_eq!(jwks["keys"][0]["kid"], signing.kid());
+    assert!(jwks["keys"][0].get("d").is_none());
+
+    let login = |origin: &str| {
+        let mut request = request(
+            Method::POST,
+            LOGIN_PATH,
+            &authority,
+            full("username=alice&password=fixture-password-oidc"),
+        );
+        request
+            .headers_mut()
+            .insert(ORIGIN, origin.parse().unwrap());
+        request.headers_mut().insert(
+            CONTENT_TYPE,
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        request
+    };
+    assert_eq!(
+        send(&mut secure, login("https://identity.test"))
+            .await?
+            .status(),
+        403
+    );
+    let logged_in = send(&mut secure, login(&issuer)).await?;
+    assert_eq!(logged_in.status(), 302);
+    let session = logged_in
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find(|value| value.starts_with("gately_oidc="))
+        .context("issuer session cookie")?;
+    assert!(session.contains("Secure") && session.contains("HttpOnly"));
+    let session = session.split(';').next().context("session cookie value")?;
+    let auth_path = format!(
+        "{AUTHORIZE_PATH}?client_id=local-app&redirect_uri={ENCODED_REDIRECT}&response_type=code&scope=openid&code_challenge={}&code_challenge_method=S256",
+        compute_pkce_s256(VERIFIER)
+    );
+    let mut authorization = request(Method::GET, &auth_path, &authority, full(""));
+    authorization.headers_mut().insert(COOKIE, session.parse()?);
+    let authorized = send(&mut secure, authorization).await?;
+    assert_eq!(authorized.status(), 302);
+    let location = authorized.headers()[LOCATION].to_str()?;
+    let code = location
+        .strip_prefix(REDIRECT)
+        .and_then(|query| query.strip_prefix("?code="))
+        .context("client callback code")?;
+    let exchange = || {
+        let mut request = request(
+            Method::POST,
+            TOKEN_PATH,
+            &authority,
+            full(format!(
+                "grant_type=authorization_code&client_id=local-app&redirect_uri={ENCODED_REDIRECT}&code={code}&code_verifier={VERIFIER}"
+            )),
+        );
+        request.headers_mut().insert(
+            CONTENT_TYPE,
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        request
+    };
+    let exchanged = send(&mut secure, exchange()).await?;
+    assert_eq!(exchanged.status(), 200);
+    let tokens: Value = serde_json::from_slice(&exchanged.into_body().collect().await?.to_bytes())?;
+    let access = tokens["access_token"].as_str().context("access token")?;
+    assert!(tokens.get("refresh_token").is_none());
+    assert_eq!(send(&mut secure, exchange()).await?.status(), 400);
+    let userinfo = || {
+        let mut request = request(Method::GET, USERINFO_PATH, &authority, full(""));
+        request
+            .headers_mut()
+            .insert(AUTHORIZATION, format!("Bearer {access}").parse().unwrap());
+        request
+    };
+    assert_eq!(send(&mut secure, userinfo()).await?.status(), 200);
+
+    config["listeners"][1]["sites"][0]["textBody"] = json!("updated site");
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    assert_eq!(send(&mut secure, userinfo()).await?.status(), 200);
+    let rotated = KeyPair::generate()?;
+    config["settings"]["oidc"]["signingKey"] = json!(rotated.to_pem());
+    write(gateway.dir.path(), &config)?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    let jwks: Value = serde_json::from_slice(&get(&mut secure, &authority, JWKS_PATH).await?.1)?;
+    assert_eq!(jwks["keys"][0]["kid"], rotated.kid());
+    assert_eq!(send(&mut secure, userinfo()).await?.status(), 401);
+    let logout = send(
+        &mut secure,
+        request(
+            Method::POST,
+            LOGOUT_PATH,
+            &authority,
+            full(format!(
+                "client_id=local-app&post_logout_redirect_uri={ENCODED_REDIRECT}"
+            )),
+        ),
+    )
+    .await?;
+    assert_eq!(logout.status(), 302);
+    assert_eq!(logout.headers()[LOCATION], REDIRECT);
+    assert!(logout.headers()[SET_COOKIE].to_str()?.contains("Max-Age=0"));
+    gateway.signal("-INT").await?;
+    gateway.wait_exit().await
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn directory_extra_http_port_redirects_to_tls_and_reloads_serve_mode() -> Result<()> {
     use http_body_util::BodyExt as _;
     use hyper::header::LOCATION;

@@ -3,13 +3,14 @@
 //! to its listener/site pair; one-time tokens gate the TOTP step.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::{digest, hmac};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-use super::SESSION_TTL;
+use super::{SESSION_TTL, TOTP_COOKIE_TTL};
 
 /// Which sessions a cookie authenticates: this site only, or the whole
 /// single-sign-on domain (written to the parent-domain `gately_sso`
@@ -162,7 +163,16 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// once, consumed once — replay is rejected.
 #[derive(Default)]
 pub struct OneTimeTokens {
-    inner: Mutex<Vec<(String, String)>>,
+    inner: Mutex<VecDeque<PendingTotp>>,
+}
+
+const MAX_PENDING_TOTP_STEPS: usize = 1024;
+
+struct PendingTotp {
+    token: String,
+    user: String,
+    host: String,
+    issued_at: SystemTime,
 }
 
 impl OneTimeTokens {
@@ -171,31 +181,38 @@ impl OneTimeTokens {
     }
 
     /// Issues a token for the (user, host) pair.
-    pub fn issue(&self, user: &str, host: &str) -> String {
+    pub fn issue(&self, user: &str, host: &str, now: SystemTime) -> String {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes).expect("OS randomness unavailable");
         let token = to_hex(&bytes);
-        self.lock().push((token.clone(), format!("{user}:{host}")));
+        let mut pending = self.lock();
+        if pending.len() == MAX_PENDING_TOTP_STEPS {
+            pending.pop_front();
+        }
+        pending.push_back(PendingTotp {
+            token: token.clone(),
+            user: user.into(),
+            host: host.into(),
+            issued_at: now,
+        });
         token
     }
 
     /// Consumes a token; a second use (or an unknown token) fails.
-    pub fn consume(&self, token: &str, user: &str, host: &str) -> bool {
-        let bound = format!("{user}:{host}");
+    pub fn consume(&self, token: &str, user: &str, host: &str, now: SystemTime) -> bool {
         let mut tokens = self.lock();
-        match tokens
-            .iter()
-            .position(|(known, binding)| known.as_str() == token && binding.as_str() == bound)
-        {
-            Some(index) => {
-                tokens.remove(index);
-                true
-            }
-            None => false,
-        }
+        let index = tokens.iter().position(|pending| {
+            pending.token == token && pending.user == user && pending.host == host
+        });
+        index
+            .and_then(|index| tokens.remove(index))
+            .is_some_and(|pending| {
+                now.duration_since(pending.issued_at)
+                    .is_ok_and(|age| age < Duration::from_secs(TOTP_COOKIE_TTL))
+            })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Vec<(String, String)>> {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<PendingTotp>> {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -372,26 +389,47 @@ mod tests {
         let tokens = OneTimeTokens::new();
 
         // Issue-consume works once; replay is rejected.
-        let first = tokens.issue("alice", HOST);
+        let first = tokens.issue("alice", HOST, now());
         assert_eq!(first.len(), 32);
         assert!(
             first
                 .bytes()
                 .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         );
-        assert!(tokens.consume(&first, "alice", HOST));
-        assert!(!tokens.consume(&first, "alice", HOST));
+        assert!(tokens.consume(&first, "alice", HOST, now()));
+        assert!(!tokens.consume(&first, "alice", HOST, now()));
 
         // Tokens are bound to their (user, host) pair.
-        let second = tokens.issue("alice", HOST);
-        assert!(!tokens.consume(&second, "alice", "other.com"));
-        assert!(!tokens.consume(&second, "bob", HOST));
+        let second = tokens.issue("alice", HOST, now());
+        assert!(!tokens.consume(&second, "alice", "other.com", now()));
+        assert!(!tokens.consume(&second, "bob", HOST, now()));
         // The failed attempts did not consume it.
-        assert!(tokens.consume(&second, "alice", HOST));
-        assert!(!tokens.consume(&second, "alice", HOST));
+        assert!(tokens.consume(&second, "alice", HOST, now()));
+        assert!(!tokens.consume(&second, "alice", HOST, now()));
 
         // Unknown tokens are rejected.
-        assert!(!tokens.consume("deadbeef", "alice", HOST));
+        assert!(!tokens.consume("deadbeef", "alice", HOST, now()));
+    }
+
+    #[test]
+    fn totp_steps_expire_and_retention_is_bounded() {
+        let tokens = OneTimeTokens::new();
+        let issued = now();
+        let expires = issued + Duration::from_secs(TOTP_COOKIE_TTL);
+        let fresh = tokens.issue("alice", HOST, issued);
+        assert!(tokens.consume(&fresh, "alice", HOST, expires - Duration::from_nanos(1)));
+        let expired = tokens.issue("alice", HOST, issued);
+        assert!(!tokens.consume(&expired, "alice", HOST, expires));
+        assert!(!tokens.consume(&expired, "alice", HOST, issued));
+
+        let oldest = tokens.issue("alice", HOST, issued);
+        let mut latest = String::new();
+        for _ in 0..MAX_PENDING_TOTP_STEPS {
+            latest = tokens.issue("alice", HOST, issued);
+        }
+        assert_eq!(tokens.lock().len(), MAX_PENDING_TOTP_STEPS);
+        assert!(!tokens.consume(&oldest, "alice", HOST, issued));
+        assert!(tokens.consume(&latest, "alice", HOST, issued));
     }
 
     #[test]

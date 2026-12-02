@@ -125,6 +125,7 @@ const FORBIDDEN: &[&str] = &[
     "/api/system/onboarding",
     "/api/system/probe",
     "/api/webterminal/security",
+    "/api/webservice/auth-users",
     "/api/backup/local",
     "/api/login",
     "/api/logout",

@@ -66,6 +66,9 @@ pub struct TokenView {
     /// Opaque revision for conditional rotation of an eligible short-lived read token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation_revision: Option<String>,
+    /// Opaque revision for conditional updates of a generated token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_revision: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +91,7 @@ pub enum TokenChangeError {
     Invalid(&'static str),
     NotFound,
     RotationPrecondition,
+    UpdatePrecondition,
 }
 
 impl fmt::Display for TokenChangeError {
@@ -96,6 +100,7 @@ impl fmt::Display for TokenChangeError {
             Self::Invalid(message) => message,
             Self::NotFound => "API token was not found",
             Self::RotationPrecondition => "API token rotation candidate no longer matches",
+            Self::UpdatePrecondition => "API token update candidate no longer matches",
         })
     }
 }
@@ -167,17 +172,11 @@ impl Record {
         // The internal hash is high-entropy for non-legacy tokens. Bind the
         // opaque revision to this secret generation and its metadata, but not
         // to activity that can be updated by an ordinary authenticated read.
-        let mut digest = digest::Context::new(&digest::SHA256);
-        digest.update(b"ferrumgate:token-rotation-revision:v1\0");
-        digest.update(&self.hash);
-        for text in [&self.id, &self.name, &self.group, &self.hint, scope] {
-            digest.update(&(text.len() as u64).to_be_bytes());
-            digest.update(text.as_bytes());
-        }
+        let mut digest = self.revision_digest(b"ferrumgate:token-rotation-revision:v1\0");
+        digest_text(&mut digest, scope);
         digest.update(&[u8::from(self.legacy), u8::from(self.disabled)]);
         for timestamp in [self.created_at, expires] {
-            digest.update(&timestamp.unix_timestamp_nanos().to_be_bytes());
-            digest.update(&timestamp.offset().whole_seconds().to_be_bytes());
+            digest_timestamp(&mut digest, timestamp);
         }
         Some(
             digest
@@ -187,6 +186,43 @@ impl Record {
                 .expect("SHA-256 digest length"),
         )
     }
+
+    fn update_revision(&self) -> Option<String> {
+        if self.legacy {
+            return None;
+        }
+        let mut digest = self.revision_digest(b"ferrumgate:token-update-revision:v1\0");
+        digest.update(&(self.scopes.len() as u64).to_be_bytes());
+        for scope in &self.scopes {
+            digest_text(&mut digest, scope);
+        }
+        digest.update(&[u8::from(self.disabled), u8::from(self.expires_at.is_some())]);
+        digest_timestamp(&mut digest, self.created_at);
+        if let Some(expires_at) = self.expires_at {
+            digest_timestamp(&mut digest, expires_at);
+        }
+        Some(HEXLOWER.encode(digest.finish().as_ref()))
+    }
+
+    fn revision_digest(&self, domain: &[u8]) -> digest::Context {
+        let mut digest = digest::Context::new(&digest::SHA256);
+        digest.update(domain);
+        digest.update(&self.hash);
+        for text in [&self.id, &self.name, &self.group, &self.hint] {
+            digest_text(&mut digest, text);
+        }
+        digest
+    }
+}
+
+fn digest_text(digest: &mut digest::Context, text: &str) {
+    digest.update(&(text.len() as u64).to_be_bytes());
+    digest.update(text.as_bytes());
+}
+
+fn digest_timestamp(digest: &mut digest::Context, timestamp: OffsetDateTime) {
+    digest.update(&timestamp.unix_timestamp_nanos().to_be_bytes());
+    digest.update(&timestamp.offset().whole_seconds().to_be_bytes());
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -248,6 +284,7 @@ impl Entry {
             rotation_revision: record
                 .rotation_revision(now)
                 .map(|revision| HEXLOWER.encode(&revision)),
+            update_revision: record.update_revision(),
         }
     }
 }
@@ -468,10 +505,43 @@ impl TokenManager {
     }
 
     pub fn update(&self, id: &str, input: TokenInput, now: OffsetDateTime) -> Result<TokenView> {
+        self.update_inner(id, input, None, now)
+    }
+
+    pub fn update_if_revision(
+        &self,
+        id: &str,
+        input: TokenInput,
+        revision: &str,
+        now: OffsetDateTime,
+    ) -> Result<TokenView> {
+        self.update_inner(id, input, Some(revision), now)
+    }
+
+    fn update_inner(
+        &self,
+        id: &str,
+        input: TokenInput,
+        revision: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<TokenView> {
         let mut writer = self.writer.lock().expect("token writer poisoned");
-        let mut next = (**self.snapshot.load()).clone();
-        let index = next.index(id)?;
-        let old = &next.entries[index];
+        let current = self.snapshot.load();
+        let index = match current.index(id) {
+            Err(_) if revision.is_some() => {
+                return Err(TokenChangeError::UpdatePrecondition.into());
+            }
+            index => index?,
+        };
+        let old = &current.entries[index];
+        if let Some(expected) = revision {
+            ensure!(
+                old.record.update_revision().is_some_and(|actual| {
+                    bool::from(expected.as_bytes().ct_eq(actual.as_bytes()))
+                }),
+                TokenChangeError::UpdatePrecondition
+            );
+        }
         let input = normalize(input, &writer.domains, now, Some(&old.record))?;
         let record = Record {
             name: input.name,
@@ -486,6 +556,7 @@ impl TokenManager {
             activity: old.activity.clone(),
         });
         let view = entry.view(now);
+        let mut next = (**current).clone();
         next.entries[index] = entry;
         self.save(next, &mut writer)?;
         Ok(view)

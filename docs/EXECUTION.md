@@ -5555,6 +5555,33 @@ Unix 实例从同一配置目录启动 Web 与管理服务，使用已配置的�
 
 Web 监听批量启停在在线与离线 OpenAPI 同步声明 `x-ferrumgate-activation` 响应头和 409、428、503 的管理 JSON 错误结构。配置库 76 项、API 契约 15 项、回退 17 项和 Web 管理 23 项回归通过。最新主线合并后复跑真实 Web 守护事务通过，覆盖重启前撤销、绑定冲突恢复和新连接确认。Windows 最小目标通过交叉编译和严格 Clippy，进程交接仍待本机验收。
 
+## 2026-12-02 身份与访问策略生产接线
+
+以下切片来自 [模块实现任务与验收计划](IMPLEMENTATION_TASKS_ZH.md#身份与访问策略)。调整仅涉及对应的生产入口、权限边界及配置契约。
+
+| 工作包 | 接线与生产边界 |
+|---|---|
+| WP-12、WP-14 | `httpsListen` 从当前证书世代为显式 HTTPS DNS 管理来源选证。握手受独立并发和时限约束。HTTPS 沿用已有权限和会话撤销。强制 HTTPS 的明文连接仅转发 GET 或 HEAD 至固定来源，证书或 TLS 入口未就绪时返回 503，明文写请求返回 421。[管理 TLS](../src/listen.rs) |
+| WP-13 | `PUT /api/tokens/{id}` 支持单个强 `If-Match`。版本随令牌轮换、权限或其他可编辑元数据变更失效，不随最近使用记录改变。在同一写锁内核对版本，过期视图或已撤销目标返回 412，旧客户端可省略条件头。[令牌管理](../crates/fg-admin/src/token_routes.rs) |
+| WP-24 | `GET /api/webservice/auth-users/{id}/password` 供管理员取得现有共享 Web 用户的改密资格和不透明版本。对应 PUT 比对版本并暂存 bcrypt 新摘要，成功返回重启激活状态。保存仅更新选中账号的对应凭据，进程重启后读取新值。[站点管理](../src/bootstrap/web_admin.rs) |
+| WP-25 | ForwardAuth 子请求的协议、主机及端口来自网关验过的原始请求目标。保留既有请求超时、凭据转交范围和鉴权响应处理。[ForwardAuth](../crates/fg-gateway/src/web/auth/forward_auth.rs) |
+| WP-26 | 目录代理预编译站点的 `accessAllow` 和 `accessDeny` 为 IP 或 CIDR 规则，用直接套接字来源进行判断。共享封禁先执行，站点拒绝名单先于允许名单。[站点配置编译](../crates/fg-gateway/src/web/bridge.rs) |
+| WP-56 | 目录模式的显式 HTTPS 签发者接入业务监听。配置候选和进程启动共用签发者端口检查。使用真实套接字 TLS、配置 authority 与实际监听端口，沿用既有发现、JWKS、PKCE 与令牌实现。已保存密钥和用户目录保持一致时重读复用原提供方，轮换密钥重建签发状态，旧访问令牌失效。协议请求和签发状态有上限，密码及令牌操作交给现有有界工作池。[配置装配](../crates/fg-gateway/src/dir_config.rs) · [OIDC](../crates/fg-gateway/src/web/oidc/mod.rs) |
+
+### 身份与访问定向回环
+
+身份回归覆盖条件令牌更新、管理 HTTPS 上的登录和会话撤销、共享 Web 用户改密的保存及重启生效，以及目录代理的来源策略。内置 OIDC 通过了真实 TLS 回环，覆盖发现、JWKS、登录、公共客户端 PKCE、UserInfo、注销和签名密钥轮换。机密客户端刷新与撤销已有组件证据。
+
+合入目录证书与防火墙镜像的最终候选在 arm64 macOS 和 Rust stable 1.100.1 上通过了 63 项身份、共享用户和令牌定向测试、15 项 OpenAPI 测试、3 项生产入口回环、工作区严格 Clippy 和格式检查。
+
+目录证书合流候选 `995e35f` 的完整离线工作区测试共 3,261 项通过，24 项按既有条件忽略。后续守护监听合流重新通过工作区严格 Clippy、64 项身份相关定向测试、15 项 OpenAPI 测试及三项真实回环。
+
+### 部署和关闭条件
+
+本轮目录内置 OIDC 使用现有磁盘 RSA 签名密钥和共享 Web bcrypt 用户，直接从配置文件启用。需在签发者 DNS 名称覆盖范围内配置证书和对应业务 TLS 端口。生产签发者的浏览器登录校验完整 HTTPS 来源，管理界面首次配置密钥、可信 TLS 反向代理接入和跨站 SSO 仍待交付。
+
+站点自助改密需将凭据发布延伸到全部监听和运行代际。站点 OAuth 回调兑换、Passkey、订阅名单与 GeoIP、分享链接及临时准入均有后续的生产闭环。管理第三方登录、物理 Passkey、真实依赖方和生产性能各自记录验收。
+
 ## WP-40 至 WP-46 网络转发与管理入口
 
 - **DDNS 调度设置。** `PUT /api/ddns/tasks/{key}/timing` 需要 `ddns:write`。
