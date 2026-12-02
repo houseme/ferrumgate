@@ -105,10 +105,14 @@ pub(super) fn mount(
             "Get guard state",
             move || async move {
                 let counts = engine.service().counts();
+                let firewall = engine.service().firewall().map(|sync| sync.status());
+                let firewall_active = firewall.as_ref().is_some_and(|sync| sync.rules_present && sync.last_error.is_none());
                 Json(json!({
                     "enable": true,
-                    "firewall": false,
-                    "trafficEnforcement": portforward_bans_active || web_bans_active || protoroute_bans_active,
+                    "firewall": firewall_active,
+                    "firewallConfigured": configured.settings.firewall,
+                    "firewallSync": firewall,
+                    "trafficEnforcement": firewall_active || portforward_bans_active || web_bans_active || protoroute_bans_active,
                     "portForwardEnforcement": portforward_bans_active,
                     "webEnforcement": web_bans_active,
                     "protorouteEnforcement": protoroute_bans_active,

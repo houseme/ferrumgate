@@ -5534,3 +5534,14 @@ Cloudflare Ingress 管理仍在相应工作包范围内。
 Unix 上可在同一个条目的 `deploys` 配置最多 16 个启用的本机目标。使用 `type: "local"`、安全的绝对 `dir`，可成对设置 `certName` 和 `keyName`。默认名称为 `fullchain.pem` 和 `privkey.pem`。目标使用独立所有权和代际配对发布。目标发生冲突时，现有部署配对继续可读，SNI 可使用已验证的新证书。迁移保留旧 HTTP-01 的 CA 信任路径，账户与订单由源实例保留，目录模式签发需显式授权。
 
 Pebble 回归覆盖真实 HTTP-01 验证、HTTPS 请求、账户复用、重启恢复、续期换证、受阻部署和暂停续签后恢复。本地夹具与真实 CA、通用 DNS-01、外部账户绑定、未完成订单恢复和 SSH/Docker 部署分别验收。网关监听热切换、HTTP/3、PROXY 协议以及真实生产性能仍按工作包验收。
+## 目录模式 nftables 封禁镜像与 journal 来源
+
+在 Linux 的目录配置中，`guard.json` 的 `settings.enable` 和 `settings.firewall` 都设为 `true` 时，Guard 将共享封禁表镜像到独立的 `inet fg_guard_<实例摘要>` 表。摘要取自规范化的配置目录，目录锁协调同实例进程。退出、重建和解封仅操作带有 FerrumGate 所有权链标记的表。所有权校验失败时，状态会报告错误，现有系统规则继续由其所有者管理。
+
+每次写入使用一份完整封禁快照。变更通过单个 nftables 事务发布，删除使用已验证的内核表句柄，新表使用排他创建。可信管理代理网段的放行位于封禁规则之前，覆盖与历史封禁 CIDR 相交的情况。内核条目最多保留 40 秒，活跃实例每 20 秒续期，短期封禁沿用更短的期限。异常退出后旧表可能仍在，内核封禁条目会自行到期。正常退出会尝试在排空窗口内回收整张实例表。
+
+`GET /api/guard/status` 区分 `firewallConfigured`、`firewall` 和 `firewallSync`。缺少 nftables 或权限时应用层继续按已配置的防护入口执行，内核同步状态会给出原因。目录模式的 iptables/ipset 所有权迁移、自动开端口、诱饵/扫描生产接线及 IPv6 严格模式仍分别验收。
+
+Linux 的 `journal` 规则支持最多四个经过验证的 systemd unit，每条日志最多 64 KiB。只读取连接后的日志，使用独立参数调用 `journalctl`，命令退出后按 5 至 60 秒退避重试，排空时终止读取进程。组件测试通过真实读入逻辑运行替代夹具，线上 journald 权限和日志量仍需在目标部署验证。
+
+隔离 Linux 验收通过 `cargo test -p fg-guard managed_firewall_kernel_lifecycle -- --ignored` 运行，要求安装 nftables 并提供隔离网络命名空间内的 `CAP_NET_ADMIN`。检查同名异主表和其他实例表保护、同目录排他锁、可信代理例外顺序、定时 CIDR 封禁、删除后自动重建、解封与正常退出回收。

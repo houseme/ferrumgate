@@ -118,6 +118,15 @@ impl GuardService {
     /// `settings.firewall` is on the sync (and its worker thread) starts
     /// here — every firewall failure stays non-fatal.
     pub fn open(store: &ConfigStore, settings: &Settings, events: EventBus) -> Result<Arc<Self>> {
+        Self::open_with_runtime(store, settings, events, true)
+    }
+
+    pub(crate) fn open_with_runtime(
+        store: &ConfigStore,
+        settings: &Settings,
+        events: EventBus,
+        start_firewall: bool,
+    ) -> Result<Arc<Self>> {
         let path = store.data_dir(DATA_DIR)?.join(BANS_FILE);
         let firewall: FirewallSlot = Arc::new(Mutex::new(None));
         let events_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -146,7 +155,7 @@ impl GuardService {
             system_clock(),
         )
         .with_context(|| format!("opening the bans file at {}", path.display()))?;
-        if settings.firewall {
+        if start_firewall && settings.firewall {
             *firewall.lock().expect("guard firewall slot") =
                 Some(FirewallSync::start(Arc::clone(&table), system_clock()));
         }
@@ -323,7 +332,13 @@ impl GuardService {
     /// Unban by IP or CIDR; returns how many entries went away.
     pub fn unban(&self, target: &str) -> Result<usize, GuardBanError> {
         let cidr = parse_target(target).ok_or(GuardBanError::InvalidTarget)?;
-        Ok(self.table.unban(&cidr, SystemTime::now()))
+        let removed = self.table.unban(&cidr, SystemTime::now());
+        if removed != 0
+            && let Some(sync) = self.firewall()
+        {
+            sync.nudge();
+        }
+        Ok(removed)
     }
 
     /// Filtered, paged listing for the admin API.
