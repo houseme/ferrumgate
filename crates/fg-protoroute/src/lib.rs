@@ -65,6 +65,7 @@ pub struct Module {
     store: Arc<ConfigStore>,
     manager: Arc<Manager>,
     shutdown_grace: std::time::Duration,
+    guarded_start: Option<tokio_util::sync::DropGuard>,
 }
 
 impl Module {
@@ -79,6 +80,7 @@ impl Module {
             store,
             manager: Arc::new(Manager::new(config, deps)),
             shutdown_grace: model::limits::SHUTDOWN_DEADLINE,
+            guarded_start: None,
         })
     }
 
@@ -96,12 +98,21 @@ impl Module {
             store,
             manager: Arc::new(Manager::new(config, deps)),
             shutdown_grace: model::limits::MANAGED_SHUTDOWN_GRACE,
+            guarded_start: None,
         }))
     }
 
     /// Handle to the runtime manager for status, hot-reloads, and tests.
     pub fn manager(&self) -> Arc<Manager> {
         Arc::clone(&self.manager)
+    }
+
+    /// Binds the guarded generation before management accepts confirmations.
+    pub async fn start_guarded(&mut self) -> Result<()> {
+        let cancel = self.manager.cancel_on_drop();
+        self.manager.start_guarded(self.shutdown_grace).await?;
+        self.guarded_start = Some(cancel);
+        Ok(())
     }
 
     /// The desired configuration store for staged directory-mode changes.
@@ -133,12 +144,21 @@ impl Module {
 impl fg_core::module::Module for Module {
     const ID: &'static str = "protoroute";
 
-    async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
-        let _cancel = self.manager.cancel_on_drop();
+    async fn run(mut self, mut drain: watch::Receiver<bool>) -> Result<()> {
+        let guarded = self.guarded_start.is_some();
+        let _cancel = self
+            .guarded_start
+            .take()
+            .unwrap_or_else(|| self.manager.cancel_on_drop());
         if *drain.borrow_and_update() {
+            if guarded {
+                self.manager.shutdown_with_grace(self.shutdown_grace).await;
+            }
             return Ok(());
         }
-        self.manager.start().await?;
+        if !guarded {
+            self.manager.start().await?;
+        }
         if !*drain.borrow() {
             let _ = drain.wait_for(|&draining| draining).await;
         }

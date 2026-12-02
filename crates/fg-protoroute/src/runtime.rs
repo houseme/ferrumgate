@@ -388,7 +388,24 @@ impl Manager {
         let mut st = self.state.lock().await;
         st.running = true;
         let cfg = st.config.clone();
-        self.reconcile_locked(&mut st, &cfg).await
+        self.reconcile_locked(&mut st, &cfg, false).await
+    }
+
+    /// Starts a guarded generation and cleans up partial startup on failure.
+    pub(crate) async fn start_guarded(&self, grace: Duration) -> Result<()> {
+        let mut st = self.state.lock().await;
+        anyhow::ensure!(
+            !st.running && st.config.settings.enable,
+            "guarded protocol routing is unavailable"
+        );
+        st.running = true;
+        let cfg = st.config.clone();
+        let started = self.reconcile_locked(&mut st, &cfg, true).await;
+        drop(st);
+        if started.is_err() {
+            self.shutdown_with_grace(grace).await;
+        }
+        started
     }
 
     /// Replaces the configuration, hot-updating eligible rules in place and
@@ -398,7 +415,7 @@ impl Manager {
         let mut st = self.state.lock().await;
         st.config = config.clone();
         if st.running {
-            self.reconcile_locked(&mut st, &config).await?;
+            self.reconcile_locked(&mut st, &config, false).await?;
         }
         Ok(())
     }
@@ -552,7 +569,7 @@ impl Manager {
         }
     }
 
-    async fn reconcile_locked(&self, st: &mut State, cfg: &FileConfig) -> Result<()> {
+    async fn reconcile_locked(&self, st: &mut State, cfg: &FileConfig, strict: bool) -> Result<()> {
         let mut desired: BTreeMap<String, &Rule> = BTreeMap::new();
         if cfg.settings.enable {
             for rule in &cfg.rules {
@@ -598,9 +615,14 @@ impl Manager {
             }
             match self.start_rule(rule, &cfg.settings).await {
                 Ok(active) => {
+                    if strict && active.listeners.iter().any(|listener| !listener.listening) {
+                        stop_active_rule(active).await;
+                        anyhow::bail!("guarded protocol routing listener did not bind");
+                    }
                     self.sync_rule_fw(&key, &active);
                     st.active.insert(key, active);
                 }
+                Err(err) if strict => return Err(err),
                 Err(err) => {
                     tracing::warn!(
                         target: "fg_protoroute::runtime",

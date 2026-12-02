@@ -1,0 +1,214 @@
+use super::*;
+use futures_util::{SinkExt, StreamExt};
+use tokio::io::{AsyncBufRead, Lines};
+use tokio_tungstenite::{
+    client_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+const PREVIEW: &str = "/api/protoroute/rules/012345abcdef/enable/preview";
+const RECEIPT: &str = "x-ferrumgate-protoroute-preview";
+
+#[tokio::test]
+async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let admin_reservation = TcpListener::bind("127.0.0.1:0").await?;
+    let first_reservation = TcpListener::bind("127.0.0.1:0").await?;
+    let second_reservation = TcpListener::bind("127.0.0.1:0").await?;
+    let admin = admin_reservation.local_addr()?;
+    let mut addresses = [
+        first_reservation.local_addr()?,
+        second_reservation.local_addr()?,
+    ];
+    addresses.sort_unstable();
+    let [first, second] = addresses;
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    store.save("ferrumgate", &json!({"listen": admin.to_string()}))?;
+    let rules = json!({"rules":[{
+        "key":"012345abcdef", "name":"guarded fixture", "enable":false, "protocols":["tcp4"], "listenAddress":"127.0.0.1",
+        "listenPorts":format!("{},{}", first.port(), second.port()),
+        "routes":[{
+            "name":"HTTP fixture", "protocol":"http", "domains":["fixture.test"], "targetAddresses":["127.0.0.1"],
+            "targetPort":backend.local_addr()?.port()
+        }]
+    }]});
+    store.save("protoroute", &rules)?;
+    let original = store
+        .load_raw("protoroute")?
+        .context("original protocol routing configuration")?;
+    let password = "Fixture-guarded-routing$123";
+    store.save(
+        "account",
+        &json!({
+            "username":"operator", "passwordHash":bcrypt::hash(password, 4)?,
+            "sessionSecret":"fixture-session-secret-for-guarded-routing"
+        }),
+    )?;
+    let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let session = accounts
+        .login("operator", password)?
+        .context("administrator session")?;
+    let cookie = header::HeaderValue::from_str(&format!("gately_token={}", session.token))?;
+    let origin = header::HeaderValue::from_str(&format!("http://{admin}"))?;
+    drop((
+        accounts,
+        admin_reservation,
+        first_reservation,
+        second_reservation,
+    ));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(directory.path())
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
+        .env("FERRUMGATE_LOG_LEVEL", "info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id();
+    let mut logs = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
+    assert!(!management_ready(&mut logs).await?);
+    let request = |method, path: &str, value: &Value| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, admin.to_string())
+            .header(header::CONNECTION, "close")
+            .header(header::ORIGIN, &origin)
+            .header(header::COOKIE, &cookie)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from(value.to_string())))
+    };
+    let enabled = json!({"enable":true});
+    let preview = || request(Method::POST, PREVIEW, &enabled);
+    let stage = |body: &Value, receipt: Option<&header::HeaderValue>| {
+        let mut request = request(Method::PUT, RULE_ENABLE, body)?;
+        request
+            .headers_mut()
+            .insert("x-gately-confirm", "1".parse()?);
+        if let Some(receipt) = receipt {
+            request.headers_mut().insert(RECEIPT, receipt.clone());
+        }
+        Ok::<_, anyhow::Error>(request)
+    };
+    let restart = || request(Method::POST, "/api/system/restart", &Value::Null);
+    assert_eq!(
+        exchange(admin, stage(&enabled, None)?).await?.0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    let reserved = TcpListener::bind(second).await?;
+    let (status, headers, findings) = exchange(admin, preview()?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(findings[0]["module"], "protoroute");
+    assert!(!headers.contains_key(RECEIPT));
+    drop(reserved);
+    let (status, headers, findings) = exchange(admin, preview()?).await?;
+    assert_eq!((status, findings), (StatusCode::OK, json!([])));
+    let receipt = headers.get(RECEIPT).context("preview receipt")?;
+    assert_eq!(
+        exchange(admin, stage(&json!({"enable":false}), Some(receipt))?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    let mut drifted = original.clone();
+    drifted.push(b'\n');
+    store.write_raw("protoroute", &drifted)?;
+    assert_eq!(
+        exchange(admin, stage(&enabled, Some(receipt))?).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("protoroute")?, Some(drifted));
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    store.write_raw("protoroute", &original)?;
+    let (status, headers, body) = exchange(admin, stage(&enabled, Some(receipt))?).await?;
+    assert_eq!((status, body), (StatusCode::OK, json!({"ok":true})));
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert!(TcpStream::connect(first).await.is_err());
+
+    let occupied = TcpListener::bind(second).await?;
+    assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
+    assert!(management_ready(&mut logs).await?);
+    assert_eq!(child.id(), pid);
+    assert_eq!(
+        store.load_raw("protoroute")?.as_deref(),
+        Some(original.as_slice())
+    );
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    drop(TcpListener::bind(first).await?);
+    drop(occupied);
+    assert_eq!(
+        exchange(admin, stage(&enabled, Some(receipt))?).await?.0,
+        StatusCode::CONFLICT
+    );
+
+    let (_, headers, _) = exchange(admin, preview()?).await?;
+    let fresh = headers.get(RECEIPT).context("fresh preview receipt")?;
+    assert_eq!(
+        exchange(admin, stage(&enabled, Some(fresh))?).await?.0,
+        StatusCode::OK
+    );
+    assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
+    assert!(!management_ready(&mut logs).await?);
+    assert_eq!(child.id(), pid);
+    for address in addresses {
+        timeout(DEADLINE, async {
+            let mut client = TcpStream::connect(address).await?;
+            const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: fixture.test\r\n\r\n";
+            client.write_all(REQUEST).await?;
+            let (mut peer, _) = backend.accept().await?;
+            let mut received = [0u8; REQUEST.len()];
+            peer.read_exact(&mut received).await?;
+            assert_eq!(&received, REQUEST);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    }
+    let (status, _, offer) = exchange(
+        admin,
+        request(Method::GET, "/api/system/confirm/offer", &Value::Null)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(offer["modules"], json!(["protoroute"]));
+    let proof = offer["confirmationProof"]
+        .as_str()
+        .context("confirmation proof")?;
+    timeout(DEADLINE, async {
+        let mut upgrade =
+            format!("ws://{admin}/api/system/confirm/connect-versioned").into_client_request()?;
+        upgrade.headers_mut().insert(header::ORIGIN, origin.clone());
+        upgrade.headers_mut().insert(header::COOKIE, cookie.clone());
+        let (mut socket, _) = client_async(upgrade, TcpStream::connect(admin).await?).await?;
+        socket
+            .send(Message::text(format!("confirm:{proof}")))
+            .await?;
+        let result = socket.next().await.context("confirmation response")??;
+        assert_eq!(
+            serde_json::from_str::<Value>(result.to_text()?)?,
+            json!({"result":"confirmed"})
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    Ok(())
+}
+
+async fn management_ready(logs: &mut Lines<impl AsyncBufRead + Unpin>) -> Result<bool> {
+    timeout(DEADLINE, async {
+        let mut rolled_back = false;
+        while let Some(line) = logs.next_line().await? {
+            anyhow::ensure!(!line.starts_with("Error:"), "{line}");
+            rolled_back |= line.contains("reason=\"listenerBind\"");
+            if line.contains("management ready") {
+                return Ok(rolled_back);
+            }
+        }
+        anyhow::bail!("management stopped before publishing readiness");
+    })
+    .await?
+}

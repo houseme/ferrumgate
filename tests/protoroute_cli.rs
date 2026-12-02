@@ -28,6 +28,9 @@ const RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdef/enable";
 const RULE_ROUTES: &str = "/api/protoroute/rules/012345abcdef/routes";
 const FIREWALL_RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdee/enable";
 
+#[path = "protoroute_cli/guarded.rs"]
+mod guarded;
+
 async fn read_rules(address: SocketAddr, token: Option<&str>) -> Result<(StatusCode, Value)> {
     let (status, _, body) = api_request(address, Method::GET, RULES, token, "").await?;
     Ok((status, body))
@@ -56,26 +59,35 @@ async fn api_request_with_revision(
     body: &str,
     revision: Option<&header::HeaderValue>,
 ) -> Result<(StatusCode, header::HeaderMap, Value)> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, address.to_string())
+        .header(header::CONNECTION, "close")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(revision) = revision {
+        request = request.header(header::IF_MATCH, revision);
+    }
+    exchange(
+        address,
+        request.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))?,
+    )
+    .await
+}
+
+async fn exchange(
+    address: SocketAddr,
+    request: Request<Full<Bytes>>,
+) -> Result<(StatusCode, header::HeaderMap, Value)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection);
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, address.to_string())
-            .header(header::CONNECTION, "close")
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(token) = token {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-        }
-        if let Some(revision) = revision {
-            request = request.header(header::IF_MATCH, revision);
-        }
-        let response = sender
-            .send_request(request.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))?)
-            .await?;
+        let response = sender.send_request(request).await?;
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response.into_body().collect().await?.to_bytes();

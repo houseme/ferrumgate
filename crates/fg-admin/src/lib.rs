@@ -35,6 +35,7 @@ pub use changeset::{
     ListenerBatchCheck, ListenerBatchChecks, PORTFORWARD_LISTENER_PREVIEW, WEB_LISTENER_PREVIEW,
 };
 
+pub use changeset::RiskView;
 pub use changeset::{PortforwardListenerCandidate, PortforwardListenerCheck};
 pub use collection::{Collection, CollectionPaths, ItemChange, SECRET_MASK, keep_secret};
 pub use fnos::mount_fnos_login;

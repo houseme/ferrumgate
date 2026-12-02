@@ -447,6 +447,8 @@ impl ManagementModules {
         _portforward_bans_active: bool,
         _web_bans_active: bool,
         _trusted_proxies: &[String],
+        _preview_key: [u8; 32],
+        _guarded: Option<(Arc<SettingsState>, Arc<fg_auth::AccountManager>)>,
     ) -> ApiRouter {
         #[cfg(feature = "mod-cron")]
         let router = match &self.cron {
@@ -477,7 +479,7 @@ impl ManagementModules {
         };
         #[cfg(feature = "mod-protoroute")]
         let router = match &self.protoroute {
-            Some(module) => protoroute::mount(router, module),
+            Some(module) => protoroute::mount(router, module, Some(_preview_key), _guarded),
             None => router,
         };
         #[cfg(feature = "mod-ftp")]
@@ -586,6 +588,19 @@ impl ManagementModules {
             None => router,
         };
         router
+    }
+
+    pub(super) async fn start_guarded_protoroute(&mut self) -> Result<()> {
+        #[cfg(feature = "mod-protoroute")]
+        {
+            self.protoroute
+                .as_mut()
+                .context("protocol routing is unavailable")?
+                .start_guarded()
+                .await
+        }
+        #[cfg(not(feature = "mod-protoroute"))]
+        anyhow::bail!("protocol routing is unavailable");
     }
 
     pub(super) async fn run(self, drain: watch::Receiver<bool>) -> Result<()> {

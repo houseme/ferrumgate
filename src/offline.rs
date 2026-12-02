@@ -221,6 +221,7 @@ fn list_guarded_candidate(store: &ConfigStore) {
                 fg_config::confirm::GuardedConfig::Settings => "守护设置候选",
                 fg_config::confirm::GuardedConfig::Webservice => "守护 Web 监听候选",
                 fg_config::confirm::GuardedConfig::Portforward => "守护端口转发候选",
+                fg_config::confirm::GuardedConfig::Protoroute => "守护协议分流候选",
             };
             println!("{subject}：{phase}");
             println!("下次启动回滚：{scheduled}");

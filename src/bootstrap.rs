@@ -388,9 +388,11 @@ pub async fn serve(
         let guarded_listener = listener_deadline.as_ref().and_then(|deadline| match deadline.config {
             GuardedConfig::Webservice => Some(fg_gateway::GuardedListener::Web),
             GuardedConfig::Portforward => Some(fg_gateway::GuardedListener::Portforward),
-            GuardedConfig::Settings => None,
+            GuardedConfig::Settings | GuardedConfig::Protoroute => None,
         });
         let listener_rollback_store = store.clone();
+        let protoroute_deadline = listener_deadline.as_ref()
+            .filter(|deadline| deadline.config == GuardedConfig::Protoroute).cloned();
         let gateway = async move {
             fg_gateway::serve_managed_with_confirmation(
                 (!demo).then_some(config),
@@ -417,6 +419,19 @@ pub async fn serve(
             let Ok(ready) = waiting.await else {
                 return Ok(Outcome::Exit);
             };
+            let mut modules = modules;
+            if let Some(deadline) = protoroute_deadline
+                && let Err(error) = modules.start_guarded_protoroute().await
+            {
+                let rollback_store = store.clone();
+                if retry_startup_rollback(move || {
+                    rollback_store.schedule_guarded_data_plane_rollback(&deadline)
+                }).await.context("record guarded protocol routing rollback")? {
+                    tracing::warn!(%error, "guarded protocol routing could not activate; restarting to restore configuration");
+                    return Ok(Outcome::Restart);
+                }
+                return Err(error);
+            }
             ManagementService {
                 listener,
                 assets,
@@ -463,6 +478,9 @@ pub async fn serve(
                         .and_then(std::convert::identity);
                 }
                 result = &mut management => {
+                    if matches!(result, Ok(Outcome::Restart)) {
+                        return result;
+                    }
                     if restarting || result.is_ok() {
                         gateway.await?;
                     }
@@ -990,7 +1008,7 @@ fn mount_api_docs_modules(
             fg_protoroute::Deps::default(),
         )?
         .context("prepare protocol routing documentation fixture")?;
-        protoroute::mount(router, &module)
+        protoroute::mount(router, &module, None, None)
     } else {
         router
     };
@@ -1178,6 +1196,8 @@ impl ManagementService {
             ready.portforward_bans_active,
             ready.web_bans_active,
             &started.trusted_proxies,
+            key,
+            guarded_data_plane.then(|| (settings.clone(), accounts.clone())),
         );
         let (router, update_scheduler) =
             update::mount(router, update_cache, &store, &settings, ready.drain.clone());

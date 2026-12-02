@@ -1,24 +1,40 @@
-use std::sync::Arc;
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Result;
 use axum::{
-    Json,
+    Extension, Json,
     extract::Path,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
-use fg_config::ConfigStore;
+use fg_admin::{
+    ApiError, ApiJson, ApiRouter, RiskView, RouteModels, SettingsState,
+    access::listener::TcpAcceptedAt,
+    confirm::{CONFIRM_HEADER, confirmation_requested},
+};
+use fg_auth::AccountManager;
+use fg_config::{ConfigStore, confirm::GuardedConfig};
 use fg_protoroute::{
     KnockProvider, Module,
-    model::{FileConfig, Route},
+    model::{FileConfig, Net, Route, Rule},
     routes::{CONFIG_NAME, EnableBody, rule_views},
     validate::normalize_managed_with_knock,
 };
+use hmac::Mac;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 const REVISION_HEADER: &str = "x-ferrumgate-config-revision";
+const ENABLE_PATH: &str = "/api/protoroute/rules/{key}/enable";
+const PREVIEW_HEADER: &str = "x-ferrumgate-protoroute-preview";
+const ACTIVATION: &str = "x-ferrumgate-activation";
+const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:protoroute-enable:v1\0";
+
+use super::listener_preflight::{preview_header, preview_mac, probe, receipt};
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -38,7 +54,12 @@ pub(super) fn prepare(
     Module::configured_with(store, deps)
 }
 
-pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
+pub(super) fn mount(
+    router: ApiRouter,
+    module: &Module,
+    preview_key: Option<[u8; 32]>,
+    guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
+) -> ApiRouter {
     let rules = module.manager();
     let settings = module.manager();
     let apply = module.manager();
@@ -48,6 +69,9 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
     let write_store = store.clone();
     let writers = Arc::new(Semaphore::new(1));
     let route_writers = writers.clone();
+    let previews = writers.clone();
+    let preview_store = store.clone();
+    let preview_knock = enable_knock.clone();
     router
         .route(
             Method::GET,
@@ -156,12 +180,64 @@ pub(super) fn mount(router: ApiRouter, module: &Module) -> ApiRouter {
                 .await
             },
         )
-        .route(
+        .modeled_route(
+            Method::POST,
+            "/api/protoroute/rules/{key}/enable/preview",
+            "Preflight protocol routing rule activation",
+            RouteModels::default()
+                .response::<Vec<RiskView>>()
+                .response_header(PREVIEW_HEADER, "Guarded save receipt when all new protocol routing listeners can bind")
+                .error_response(StatusCode::CONFLICT, "The saved protocol routing configuration changed during preflight")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "The protocol routing configuration worker is busy"),
+            move |Path(key): Path<String>, ApiJson(update): ApiJson<EnableBody>| async move {
+                let signing_key = preview_key.ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "protocol routing preflight unavailable"))?;
+                let permit = previews.try_acquire_owned().map_err(|_| busy())?;
+                join_writer(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    check_rule_enable(&preview_store, &key, update.enable, preview_knock.as_deref(), &signing_key)
+                })).await
+            },
+        )
+        .modeled_route(
             Method::PUT,
-            "/api/protoroute/rules/{key}/enable",
+            ENABLE_PATH,
             "Stage protocol routing rule activation",
-            move |Path(key): Path<String>, ApiJson(update): ApiJson<EnableBody>| {
-                set_rule_enable(store, writers, key, update.enable, enable_knock)
+            RouteModels::default()
+                .optional_header(PREVIEW_HEADER, "Exact protocol routing rule activation receipt")
+                .optional_header(CONFIRM_HEADER, "Send 1 with a preflight receipt to stage a guarded restart from a direct administrator session")
+                .response_header(ACTIVATION, "A changed listener requires restart")
+                .error_response(StatusCode::CONFLICT, "The candidate or configuration changed, another confirmation is pending, or protocol routing is disabled")
+                .error_response(StatusCode::PRECONDITION_REQUIRED, "A guarded save requires the protocol routing preflight receipt")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "The protocol routing configuration worker is busy"),
+            move |accepted: Option<Extension<TcpAcceptedAt>>,
+                  source: Option<Extension<fg_net::ClientAddr>>,
+                  uri: Uri,
+                  headers: HeaderMap,
+                  Path(key): Path<String>,
+                  ApiJson(update): ApiJson<EnableBody>| async move {
+                let tag = preview_header(&headers, PREVIEW_HEADER, "invalid protocol routing preview receipt")?;
+                let timeout = if confirmation_requested(&headers)? {
+                    let Some((settings, accounts)) = guarded else {
+                        return Err(ApiError::new(StatusCode::BAD_REQUEST, "guarded protocol routing staging is unavailable for this launch"));
+                    };
+                    if !settings.direct_confirmation_session(accepted, source, &uri, &headers, &accounts) {
+                        return Err(ApiError::new(StatusCode::FORBIDDEN, "direct administrator session required for save confirmation"));
+                    }
+                    if tag.is_none() {
+                        return Err(ApiError::new(StatusCode::PRECONDITION_REQUIRED, "guarded protocol routing save requires a preflight receipt"));
+                    }
+                    let settings = settings.snapshot();
+                    if settings.disabled_modules.iter().any(|module| module == CONFIG_NAME) {
+                        return Err(ApiError::new(StatusCode::CONFLICT, "protocol routing is disabled in saved settings"));
+                    }
+                    Some(settings.confirm_timeout().ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled"))?)
+                } else {
+                    None
+                };
+                let receipt = tag.map(|tag| {
+                    preview_key.map(|key| (key, tag)).ok_or_else(stale_receipt)
+                }).transpose()?;
+                set_rule_enable(store, writers, key, update.enable, enable_knock, receipt, timeout).await
             },
         )
 }
@@ -171,10 +247,7 @@ fn revision(raw: &[u8]) -> HeaderValue {
 }
 
 fn load_routes(store: &ConfigStore, key: &str) -> Result<(Vec<u8>, Value, usize), ApiError> {
-    let raw = store
-        .load_raw(CONFIG_NAME)
-        .map_err(|_| internal("could not read routing configuration"))?
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "routing configuration is missing"))?;
+    let raw = load_routing_bytes(store)?;
     let config: FileConfig = serde_json::from_slice(&raw).map_err(|_| invalid())?;
     let mut matches = config
         .rules
@@ -191,6 +264,13 @@ fn load_routes(store: &ConfigStore, key: &str) -> Result<(Vec<u8>, Value, usize)
     Ok((raw, document, index))
 }
 
+fn load_routing_bytes(store: &ConfigStore) -> Result<Vec<u8>, ApiError> {
+    store
+        .load_raw(CONFIG_NAME)
+        .map_err(|_| internal("could not read routing configuration"))?
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "routing configuration is missing"))
+}
+
 async fn join_writer<T>(task: tokio::task::JoinHandle<Result<T, ApiError>>) -> Result<T, ApiError> {
     task.await
         .map_err(|_| internal("routing configuration worker failed"))?
@@ -204,33 +284,128 @@ fn invalid() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid routing configuration")
 }
 
+fn busy() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "protocol routing configuration writer is busy",
+    )
+}
+
+fn stale_receipt() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "protocol routing preview no longer matches; run preflight again",
+    )
+}
+
+fn check_rule_enable(
+    store: &ConfigStore,
+    key: &str,
+    enable: bool,
+    knock: Option<&dyn KnockProvider>,
+    signing_key: &[u8],
+) -> Result<(HeaderMap, Json<Vec<RiskView>>), ApiError> {
+    let raw = load_routing_bytes(store)?;
+    let candidate = candidate_rule_enable(&raw, key, enable, knock, true)?;
+    let findings = if let Some((_, rule)) = candidate.filter(|_| enable) {
+        probe(
+            CONFIG_NAME,
+            &["listenAddress", "listenPorts"],
+            preview_endpoints(&rule)?,
+            Vec::new(),
+        )
+    } else {
+        Vec::new()
+    };
+    if !store
+        .raw_matches(CONFIG_NAME, Some(&raw))
+        .map_err(|_| internal("could not recheck protocol routing configuration"))?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "protocol routing configuration changed during preflight",
+        ));
+    }
+    let mut headers = HeaderMap::new();
+    if findings.is_empty() {
+        headers.insert(
+            PREVIEW_HEADER,
+            receipt(preview_mac(
+                PREVIEW_DOMAIN,
+                signing_key,
+                Some(&raw),
+                enable,
+                &[key.to_owned()],
+            )),
+        );
+    }
+    Ok((headers, Json(findings.iter().map(RiskView::from).collect())))
+}
+
+fn preview_endpoints(rule: &Rule) -> Result<Vec<SocketAddr>, ApiError> {
+    let address = if rule.listen_address.is_empty() {
+        None
+    } else {
+        Some(
+            rule.listen_address
+                .parse::<IpAddr>()
+                .map_err(|_| invalid())?,
+        )
+    };
+    let ports =
+        fg_protoroute::validate::parse_listen_ports(&rule.listen_ports).map_err(|_| invalid())?;
+    let mut endpoints = Vec::new();
+    for net in &rule.protocols {
+        let ip = match (net, address) {
+            (Net::Tcp4, Some(IpAddr::V6(_))) | (Net::Tcp6, Some(IpAddr::V4(_))) => {
+                return Err(invalid());
+            }
+            (_, Some(ip)) => ip,
+            (Net::Tcp4, None) => Ipv4Addr::UNSPECIFIED.into(),
+            (Net::Tcp6, None) => Ipv6Addr::UNSPECIFIED.into(),
+            (Net::Tcp, None) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "TCP fallback preflight requires an explicit listenAddress",
+                ));
+            }
+        };
+        endpoints.extend(
+            ports.iter().flat_map(|&(first, last)| {
+                (first..=last).map(move |port| SocketAddr::new(ip, port))
+            }),
+        );
+    }
+    Ok(endpoints)
+}
+
 async fn set_rule_enable(
     store: Arc<ConfigStore>,
     writers: Arc<Semaphore>,
     key: String,
     enable: bool,
     knock: Option<Arc<dyn KnockProvider>>,
+    receipt: Option<([u8; 32], [u8; 32])>,
+    timeout: Option<Duration>,
 ) -> Result<(HeaderMap, Json<Value>), ApiError> {
-    let permit = writers.try_acquire_owned().map_err(|_| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "protocol routing configuration writer is busy",
-        )
-    })?;
+    let permit = writers.try_acquire_owned().map_err(|_| busy())?;
     let changed = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let raw = store
-            .load_raw(CONFIG_NAME)
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "could not read routing configuration",
-                )
-            })?
-            .ok_or_else(|| {
-                ApiError::new(StatusCode::NOT_FOUND, "routing configuration is missing")
-            })?;
-        stage_rule_enable(&store, &raw, &key, enable, knock.as_deref())
+        let raw = load_routing_bytes(&store)?;
+        if let Some((signing_key, tag)) = receipt
+            && preview_mac(
+                PREVIEW_DOMAIN,
+                &signing_key,
+                Some(&raw),
+                enable,
+                std::slice::from_ref(&key),
+            )
+            .verify_slice(&tag)
+            .is_err()
+        {
+            return Err(stale_receipt());
+        }
+        stage_rule_enable(&store, &raw, &key, enable, knock.as_deref(), timeout)
     })
     .await
     .map_err(|_| {
@@ -241,10 +416,7 @@ async fn set_rule_enable(
     })??;
     let mut headers = HeaderMap::new();
     if changed {
-        headers.insert(
-            "x-ferrumgate-activation",
-            HeaderValue::from_static("restart"),
-        );
+        headers.insert(ACTIVATION, HeaderValue::from_static("restart"));
     }
     Ok((headers, Json(json!({"ok": true}))))
 }
@@ -255,8 +427,50 @@ fn stage_rule_enable(
     key: &str,
     enable: bool,
     knock: Option<&dyn KnockProvider>,
+    timeout: Option<Duration>,
 ) -> Result<bool, ApiError> {
+    let Some((document, _)) = candidate_rule_enable(raw, key, enable, knock, timeout.is_some())?
+    else {
+        return Ok(false);
+    };
+    let saved = match timeout {
+        Some(timeout) => store.save_listener_wait_restart(
+            GuardedConfig::Protoroute,
+            Some(raw),
+            &document,
+            timeout,
+        ),
+        None => store.save_if_unchanged(CONFIG_NAME, Some(raw), &document),
+    };
+    let saved = saved
+        .map_err(|_| internal("could not save routing configuration"))?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                if timeout.is_some() {
+                    "routing configuration changed or confirmation is already pending"
+                } else {
+                    "routing configuration changed; read it and retry"
+                },
+            )
+        })?;
+    Ok(saved.changed)
+}
+
+fn candidate_rule_enable(
+    raw: &[u8],
+    key: &str,
+    enable: bool,
+    knock: Option<&dyn KnockProvider>,
+    guarded: bool,
+) -> Result<Option<(Value, Rule)>, ApiError> {
     let mut config: FileConfig = serde_json::from_slice(raw).map_err(|_| invalid())?;
+    if guarded && !config.settings.enable {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "protocol routing is disabled in saved configuration",
+        ));
+    }
     let mut matching = config
         .rules
         .iter_mut()
@@ -269,30 +483,21 @@ fn stage_rule_enable(
         return Err(invalid());
     }
     if rule.enable == enable {
-        return Ok(false);
+        return Ok(None);
     }
     rule.enable = enable;
-    normalize_managed_with_knock(config, knock).map_err(|_| invalid())?;
+    let normalized = normalize_managed_with_knock(config, knock).map_err(|_| invalid())?;
+    let rule = normalized
+        .rules
+        .into_iter()
+        .find(|rule| rule.key == key)
+        .ok_or_else(invalid)?;
 
     // Save the requested flag alone so omitted fields and legacy spellings
     // on unrelated rules keep their original meaning.
     let mut document: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
     document["rules"][index]["enable"] = Value::Bool(enable);
-    let saved = store
-        .save_if_unchanged(CONFIG_NAME, Some(raw), &document)
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "could not save routing configuration",
-            )
-        })?
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::CONFLICT,
-                "routing configuration changed; read it and retry",
-            )
-        })?;
-    Ok(saved.changed)
+    Ok(Some((document, rule)))
 }
 
 #[cfg(test)]
@@ -317,8 +522,8 @@ mod tests {
         let latest = store.load_raw(CONFIG_NAME)?;
         store.enable_history(30, &[]);
 
-        let error =
-            stage_rule_enable(&store, &raw, "rule", true, None).expect_err("stale activation");
+        let error = stage_rule_enable(&store, &raw, "rule", true, None, None)
+            .expect_err("stale activation");
         assert_eq!(error.status, StatusCode::CONFLICT);
         assert_eq!(store.load_raw(CONFIG_NAME)?, latest);
         assert!(store.versions(CONFIG_NAME)?.is_empty());

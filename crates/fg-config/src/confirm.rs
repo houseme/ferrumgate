@@ -46,6 +46,7 @@ pub enum GuardedConfig {
     Settings,
     Webservice,
     Portforward,
+    Protoroute,
 }
 
 impl GuardedConfig {
@@ -55,6 +56,7 @@ impl GuardedConfig {
             Self::Settings => SETTINGS,
             Self::Webservice => WEB,
             Self::Portforward => "portforward",
+            Self::Protoroute => "protoroute",
         }
     }
 
@@ -279,6 +281,7 @@ fn matches_guarded(dir: &Path, config: GuardedConfig, expected: Option<&[u8]>) -
         GuardedConfig::Settings => "ferrumgate.json",
         GuardedConfig::Webservice => "webservice.json",
         GuardedConfig::Portforward => "portforward.json",
+        GuardedConfig::Protoroute => "protoroute.json",
     };
     match (open_config(&dir.join(filename))?, expected) {
         (Some(mut current), Some(bytes)) => {

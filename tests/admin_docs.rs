@@ -887,6 +887,12 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
                 "put",
                 "protoroute:write",
             ),
+            (
+                "protoroute",
+                "/api/protoroute/rules/{key}/enable/preview",
+                "post",
+                "protoroute:write",
+            ),
             ("stun", "/api/stun/rules", "get", "stun:read"),
             ("guard", "/api/guard/status", "get", "guard:read"),
             ("knock", "/api/knock/rules", "get", "knock:read"),
@@ -899,6 +905,34 @@ fn api_docs_exports_selected_routing_and_policy_routes() -> Result<()> {
                 assert_eq!(operation["x-token-allowed"], true, "{path}");
             } else {
                 assert!(spec["paths"][path].is_null(), "unexpected {path}");
+            }
+        }
+        if selected.contains(&"protoroute") {
+            let path = "/api/protoroute/rules/{key}/enable";
+            let header = "x-ferrumgate-protoroute-preview";
+            assert_eq!(
+                spec["paths"][format!("{path}/preview")]["post"]["responses"]["200"]["headers"]
+                    [header]["schema"]["type"],
+                "string"
+            );
+            let save = &spec["paths"][path]["put"];
+            for name in [header, "x-gately-confirm"] {
+                assert!(
+                    save["parameters"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|parameter| {
+                            parameter["name"] == name && parameter["in"] == "header"
+                        })
+                );
+            }
+            for status in ["409", "428", "503"] {
+                assert_eq!(
+                    save["responses"][status]["content"]["application/json"]["schema"]["properties"]
+                        ["error"]["type"],
+                    "string"
+                );
             }
         }
     }
