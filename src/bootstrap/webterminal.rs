@@ -9,11 +9,11 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiRouter, SettingsState};
 use fg_config::ConfigStore;
-use fg_webterminal::{HostKeyCheckError, WebTerminalInventory};
+use fg_webterminal::{HostKeyCheckError, SftpCheckError, WebTerminalInventory};
 use serde_json::json;
 
 pub(super) fn prepare(
-    store: &ConfigStore,
+    store: &Arc<ConfigStore>,
     settings: &SettingsState,
     demo: bool,
 ) -> Result<Option<WebTerminalInventory>> {
@@ -35,6 +35,7 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
     let credentials = connections.clone();
     let settings = connections.clone();
     let probes = connections.clone();
+    let sftp = connections.clone();
     router
         .route(
             Method::GET,
@@ -75,6 +76,15 @@ pub(super) fn mount(router: ApiRouter, inventory: &WebTerminalInventory) -> ApiR
                 Ok::<_, ApiError>(Json(json!({ "verified": true })))
             },
         )
+        .route(
+            Method::POST,
+            "/api/webterminal/security/sftp-check/{key}",
+            "Check SFTP initialization for a configured pinned SSH target",
+            move |Path(key): Path<String>| async move {
+                sftp.check_sftp(&key).await.map_err(sftp_check_error)?;
+                Ok::<_, ApiError>(Json(json!({ "ready": true })))
+            },
+        )
 }
 
 fn host_key_error(error: HostKeyCheckError) -> ApiError {
@@ -100,6 +110,33 @@ fn host_key_error(error: HostKeyCheckError) -> ApiError {
         HostKeyCheckError::HandshakeFailed => {
             (StatusCode::BAD_GATEWAY, "SSH host key handshake failed")
         }
+    };
+    ApiError::new(status, message)
+}
+
+fn sftp_check_error(error: SftpCheckError) -> ApiError {
+    let (status, message) = match error {
+        SftpCheckError::HostKey(HostKeyCheckError::NotConfigured) => (
+            StatusCode::NOT_FOUND,
+            "direct numeric SSH target with a pinned host key and password is not configured",
+        ),
+        SftpCheckError::HostKey(error) => return host_key_error(error),
+        SftpCheckError::ConfigurationChanged => (
+            StatusCode::CONFLICT,
+            "Web Terminal configuration has changed or is unavailable",
+        ),
+        SftpCheckError::ModuleTwoFaRequired => (
+            StatusCode::FORBIDDEN,
+            "SFTP checks are unavailable when Web Terminal two-factor verification is required",
+        ),
+        SftpCheckError::AuthenticationFailed => (
+            StatusCode::BAD_GATEWAY,
+            "SSH server rejected the configured authentication",
+        ),
+        SftpCheckError::SubsystemFailed => (
+            StatusCode::BAD_GATEWAY,
+            "SSH server did not initialize SFTP",
+        ),
     };
     ApiError::new(status, message)
 }

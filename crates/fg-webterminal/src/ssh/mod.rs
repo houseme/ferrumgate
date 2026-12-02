@@ -30,10 +30,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
-use crate::HostKeyCheckError;
 use crate::model::{AuthKind, ConnKind, Connection, HostKey, Preset, Proxy, limits};
 use crate::session::{Backend, BackendError, ExitReason, OutputSink};
 use crate::validate::host_key_label;
+use crate::{HostKeyCheckError, SftpCheckError};
 
 use self::auth::{AuthError, ResolvedAuth};
 use self::hostkey::{HostKeyObservation, algorithms_of, attempts};
@@ -303,6 +303,49 @@ pub(crate) async fn verify_host_key(
     address: SocketAddr,
     host_key: &HostKey,
 ) -> Result<(), HostKeyCheckError> {
+    connect_pinned(address, host_key).await.map(|_| ())
+}
+
+/// Initializes only the SFTP protocol, then drops the transport.
+pub(crate) async fn verify_sftp(
+    address: SocketAddr,
+    host_key: &HostKey,
+    username: &str,
+    password: &str,
+) -> Result<(), SftpCheckError> {
+    let (mut handle, _shutdown) = connect_pinned(address, host_key).await?;
+    let auth = handle
+        .authenticate_password(username, password)
+        .await
+        .map_err(|_| SftpCheckError::AuthenticationFailed)?;
+    if !matches!(auth, russh::client::AuthResult::Success) {
+        return Err(SftpCheckError::AuthenticationFailed);
+    }
+    let channel = handle
+        .channel_open_session()
+        .await
+        .map_err(|_| SftpCheckError::SubsystemFailed)?;
+    channel
+        .request_subsystem(true, "sftp")
+        .await
+        .map_err(|_| SftpCheckError::SubsystemFailed)?;
+    // Issue only SSH_FXP_INIT. The higher-level SftpSession may also
+    // request server-specific extensions during initialization.
+    let session = russh_sftp::client::RawSftpSession::new(channel.into_stream());
+    let version = session
+        .init()
+        .await
+        .map_err(|_| SftpCheckError::SubsystemFailed)?;
+    if version.version != 3 {
+        return Err(SftpCheckError::SubsystemFailed);
+    }
+    Ok(())
+}
+
+async fn connect_pinned(
+    address: SocketAddr,
+    host_key: &HostKey,
+) -> Result<(russh::client::Handle<SshClientHandler>, ShutdownSocket), HostKeyCheckError> {
     let failed = |_| HostKeyCheckError::HandshakeFailed;
     let mut config = russh::client::Config::default();
     if let Some(family) = host_key.key_type {
@@ -317,7 +360,7 @@ pub(crate) async fn verify_host_key(
         .map_err(failed)?
         .into_std()
         .map_err(failed)?;
-    let _shutdown = ShutdownSocket(stream.try_clone().map_err(failed)?);
+    let shutdown = ShutdownSocket(stream.try_clone().map_err(failed)?);
     let stream = TcpStream::from_std(stream).map_err(failed)?;
     let state = Arc::new(Mutex::new(VerifyState::default()));
     let handler = SshClientHandler {
@@ -326,12 +369,10 @@ pub(crate) async fn verify_host_key(
     };
     let result = russh::client::connect_stream(Arc::new(config), stream, handler).await;
     let observed = state.lock().expect("verify state");
-    if result.is_ok() && observed.observed.is_some() {
-        Ok(())
-    } else if observed.rejected_mismatch {
-        Err(HostKeyCheckError::Mismatch)
-    } else {
-        Err(HostKeyCheckError::HandshakeFailed)
+    match result {
+        Ok(handle) if observed.observed.is_some() => Ok((handle, shutdown)),
+        _ if observed.rejected_mismatch => Err(HostKeyCheckError::Mismatch),
+        _ => Err(HostKeyCheckError::HandshakeFailed),
     }
 }
 

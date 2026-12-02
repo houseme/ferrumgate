@@ -23,6 +23,7 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 const CONNECTIONS: &str = "/api/webterminal/connections";
 const HOST_KEY_CHECK: &str = "/api/webterminal/security/host-key-check/012345abcdef";
+const SFTP_CHECK: &str = "/api/webterminal/security/sftp-check/012345abcdef";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -138,6 +139,8 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
                 "kind": "ssh",
                 "host": "127.0.0.1",
                 "port": target.local_addr()?.port(),
+                "username": "fixture-user",
+                "auth": {"kind":"password", "password":"fixture-sftp-password"},
                 "hostKey": {"keyType":"ed25519", "fingerprint": fingerprint}
             }, {
                 "key": "012345abcde0",
@@ -156,27 +159,29 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
     )?;
     let original = store.load_raw("webterminal")?;
     let (mut child, addr) = start(&store).await?;
-    assert_eq!(
-        request(addr, Method::POST, HOST_KEY_CHECK, None).await?.0,
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        request(addr, Method::POST, HOST_KEY_CHECK, Some(&scoped_writer))
+    for path in [HOST_KEY_CHECK, SFTP_CHECK] {
+        assert_eq!(
+            request(addr, Method::POST, path, None).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            request(addr, Method::POST, path, Some(&scoped_writer))
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            request_with_auth(
+                addr,
+                Method::POST,
+                path,
+                Some((header::COOKIE, viewer_cookie.clone())),
+            )
             .await?
             .0,
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        request_with_auth(
-            addr,
-            Method::POST,
-            HOST_KEY_CHECK,
-            Some((header::COOKIE, viewer_cookie)),
-        )
-        .await?
-        .0,
-        StatusCode::FORBIDDEN
-    );
+            StatusCode::FORBIDDEN
+        );
+    }
     for key in ["012345abcde0", "012345abcde1", "012345abcde2"] {
         let path = format!("/api/webterminal/security/host-key-check/{key}");
         assert_eq!(
@@ -196,38 +201,43 @@ async fn ssh_host_key_check_requires_admin_session_and_live_outbound_permission(
             .await
             .is_err()
     );
-    let incoming = async {
-        let (connection, _) = timeout(DEADLINE, target.accept()).await??;
-        drop(connection);
-        Ok::<_, anyhow::Error>(())
-    };
-    let ((), (status, error)) = tokio::try_join!(
-        incoming,
-        request_with_auth(
-            addr,
-            Method::POST,
-            HOST_KEY_CHECK,
-            Some((header::COOKIE, admin_cookie.clone()))
-        )
-    )?;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert!(!error.to_string().contains(&fingerprint));
+    for path in [HOST_KEY_CHECK, SFTP_CHECK] {
+        let incoming = async {
+            let (connection, _) = timeout(DEADLINE, target.accept()).await??;
+            drop(connection);
+            Ok::<_, anyhow::Error>(())
+        };
+        let ((), (status, error)) = tokio::try_join!(
+            incoming,
+            request_with_auth(
+                addr,
+                Method::POST,
+                path,
+                Some((header::COOKIE, admin_cookie.clone()))
+            )
+        )?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(!error.to_string().contains(&fingerprint));
+        assert!(!error.to_string().contains("fixture-sftp-password"));
+    }
     assert_eq!(store.load_raw("webterminal")?, original);
     child.kill().await?;
 
     store.save("ferrumgate", &json!({ "restrictOutbound": true }))?;
     let (mut child, addr) = start(&store).await?;
-    assert_eq!(
-        request_with_auth(
-            addr,
-            Method::POST,
-            HOST_KEY_CHECK,
-            Some((header::COOKIE, admin_cookie)),
-        )
-        .await?
-        .0,
-        StatusCode::FORBIDDEN
-    );
+    for path in [HOST_KEY_CHECK, SFTP_CHECK] {
+        assert_eq!(
+            request_with_auth(
+                addr,
+                Method::POST,
+                path,
+                Some((header::COOKIE, admin_cookie.clone())),
+            )
+            .await?
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
     assert!(
         timeout(Duration::from_millis(50), target.accept())
             .await

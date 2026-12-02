@@ -17,7 +17,9 @@ use fg_webterminal::model::{
 };
 use fg_webterminal::ssh::hostkey::HostKeyObservation;
 use fg_webterminal::ssh::{self, HostKeyOutcome, PushFile, SshConnectError, SshTarget};
-use fg_webterminal::{HostKeyCheckError, SshPushRequest, WebTerminalHandle, WebTerminalInventory};
+use fg_webterminal::{
+    HostKeyCheckError, SftpCheckError, SshPushRequest, WebTerminalHandle, WebTerminalInventory,
+};
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
@@ -588,6 +590,69 @@ async fn host_key_probe_verifies_pinned_identity_without_authentication() {
     );
     assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
     assert!(server.exec_log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn sftp_check_requires_a_pin_and_the_startup_configuration() {
+    let server = start_ssh_server(vec![ed25519_key_from_seed(3)], "alice", "secret", None).await;
+    let mut pinned = make_ssh_conn(server.port, "secret");
+    pinned.host_key = Some(HostKey {
+        key_type: Some(HostKeyType::Ed25519),
+        fingerprint: server.host_key_fp.clone(),
+    });
+    let mut mismatched = pinned.clone();
+    mismatched.key = "aabbccddeefe".into();
+    mismatched.host_key.as_mut().unwrap().fingerprint = format!("SHA256:{}", "A".repeat(43));
+    let mut rejected = pinned.clone();
+    rejected.key = "aabbccddeefd".into();
+    rejected.auth.password = "incorrect-fixture".into();
+    let mut missing = pinned.clone();
+    missing.key = "aabbccddeefc".into();
+    missing.auth.password = fg_webterminal::model::limits::SECRET_MASK.into();
+    let directory = tempfile::tempdir().unwrap();
+    let store = ConfigStore::open(directory.path()).unwrap();
+    let mut config = fg_webterminal::model::FileConfig {
+        connections: vec![pinned, mismatched, rejected, missing],
+        ..Default::default()
+    };
+    store.save("webterminal", &config).unwrap();
+    let (_settings, policy) = tokio::sync::watch::channel(Arc::default());
+    let configured = || {
+        WebTerminalInventory::configured(&store)
+            .unwrap()
+            .unwrap()
+            .with_outbound_policy(policy.clone())
+    };
+    let inventory = configured();
+    assert_eq!(
+        inventory.check_sftp("aabbccddeefe").await,
+        Err(SftpCheckError::HostKey(HostKeyCheckError::Mismatch))
+    );
+    assert_eq!(
+        inventory.check_sftp("aabbccddeefc").await,
+        Err(SftpCheckError::HostKey(HostKeyCheckError::NotConfigured))
+    );
+    assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        inventory.check_sftp("aabbccddeefd").await,
+        Err(SftpCheckError::AuthenticationFailed)
+    );
+    assert_eq!(inventory.check_sftp("aabbccddeeff").await, Ok(()));
+    assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 2);
+    assert!(server.exec_log.lock().unwrap().is_empty());
+    assert!(server.sftp_root.read_dir().unwrap().next().is_none());
+
+    config.security.two_fa_enabled = true;
+    store.save("webterminal", &config).unwrap();
+    assert_eq!(
+        inventory.check_sftp("aabbccddeeff").await,
+        Err(SftpCheckError::ConfigurationChanged)
+    );
+    assert_eq!(
+        configured().check_sftp("aabbccddeeff").await,
+        Err(SftpCheckError::ModuleTwoFaRequired)
+    );
+    assert_eq!(server.auth_attempts.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

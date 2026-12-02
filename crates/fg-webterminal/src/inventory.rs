@@ -9,12 +9,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use fg_config::ConfigStore;
 use fg_core::settings::Settings as GlobalSettings;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, watch};
 
 use crate::{
     CONFIG_NAME,
     model::{AuthKind, ConnKind, Connection, FileConfig, HostKey, Preset, Settings, limits},
-    ssh::verify_host_key,
+    ssh::{verify_host_key, verify_sftp},
     validate::{is_secret_placeholder, normalize_settings, valid_fingerprint},
 };
 
@@ -24,7 +25,7 @@ const MAX_HOST_KEY_CHECKS: usize = 4;
 const HOST_KEY_CHECK_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Static Web Terminal configuration projections and pinned SSH probe targets.
-/// This type does not retain credentials or open sessions.
+/// Credentials for explicit SFTP checks are loaded on demand.
 #[derive(Clone)]
 pub struct WebTerminalInventory {
     pub connections: Vec<ConnectionEntry>,
@@ -32,6 +33,8 @@ pub struct WebTerminalInventory {
     pub settings: Settings,
     outbound: Option<watch::Receiver<Arc<GlobalSettings>>>,
     host_key_checks: Arc<Semaphore>,
+    store: Arc<ConfigStore>,
+    startup_digest: [u8; 32],
 }
 
 #[derive(Clone, Serialize)]
@@ -69,6 +72,22 @@ pub enum HostKeyCheckError {
     HandshakeFailed,
 }
 
+/// Redacted outcomes for one configured SFTP protocol check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SftpCheckError {
+    HostKey(HostKeyCheckError),
+    ConfigurationChanged,
+    ModuleTwoFaRequired,
+    AuthenticationFailed,
+    SubsystemFailed,
+}
+
+impl From<HostKeyCheckError> for SftpCheckError {
+    fn from(error: HostKeyCheckError) -> Self {
+        Self::HostKey(error)
+    }
+}
+
 /// The first unmet offline prerequisite for the configured SSH target.
 /// Configured means only that the required settings are present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -97,7 +116,7 @@ pub struct CredentialEntry {
 impl WebTerminalInventory {
     /// Loads an explicit startup inventory and rejects configurations larger
     /// than 1 MiB or collections above 500 entries.
-    pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
+    pub fn configured(store: &Arc<ConfigStore>) -> Result<Option<Self>> {
         let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
             return Ok(None);
         };
@@ -140,6 +159,8 @@ impl WebTerminalInventory {
             settings,
             outbound: None,
             host_key_checks: Arc::new(Semaphore::new(MAX_HOST_KEY_CHECKS)),
+            store: Arc::clone(store),
+            startup_digest: Sha256::digest(&bytes).into(),
         }))
     }
 
@@ -151,6 +172,53 @@ impl WebTerminalInventory {
 
     /// Checks the pinned host identity of one configured direct numeric SSH target.
     pub async fn check_host_key(&self, key: &str) -> Result<(), HostKeyCheckError> {
+        let target = self.host_key_target(key)?;
+        let mut policy = self.outbound.clone().ok_or(HostKeyCheckError::Restricted)?;
+        let _permit = self
+            .host_key_checks
+            .try_acquire()
+            .map_err(|_| HostKeyCheckError::Busy)?;
+        tokio::select! {
+            biased;
+            _ = policy.wait_for(outbound_restricted) => Err(HostKeyCheckError::Restricted),
+            result = tokio::time::timeout(target.timeout, verify_host_key(target.address, &target.host_key)) => {
+                result.map_err(|_| HostKeyCheckError::TimedOut)?
+            }
+        }
+    }
+
+    /// Authenticates a configured password target and initializes SFTP once.
+    /// The check shares the handshake limit and cannot retain a remote session.
+    pub async fn check_sftp(&self, key: &str) -> Result<(), SftpCheckError> {
+        let target = self.host_key_target(key)?;
+        let mut policy = self.outbound.clone().ok_or(HostKeyCheckError::Restricted)?;
+        let permit = Arc::clone(&self.host_key_checks)
+            .try_acquire_owned()
+            .map_err(|_| HostKeyCheckError::Busy)?;
+        let store = Arc::clone(&self.store);
+        let digest = self.startup_digest;
+        let key = key.to_owned();
+        let check = async move {
+            // Keep the permit in the worker until any blocking config read
+            // finishes, even if the request times out or is cancelled.
+            let (_permit, username, password) = tokio::task::spawn_blocking(move || {
+                let (username, password) = sftp_credentials(&store, &digest, &key)?;
+                Ok::<_, SftpCheckError>((permit, username, password))
+            })
+            .await
+            .map_err(|_| SftpCheckError::ConfigurationChanged)??;
+            verify_sftp(target.address, &target.host_key, &username, &password).await
+        };
+        tokio::select! {
+            biased;
+            _ = policy.wait_for(outbound_restricted) => Err(HostKeyCheckError::Restricted.into()),
+            result = tokio::time::timeout(target.timeout, check) => {
+                result.map_err(|_| HostKeyCheckError::TimedOut)?
+            }
+        }
+    }
+
+    fn host_key_target(&self, key: &str) -> Result<&HostKeyTarget, HostKeyCheckError> {
         let mut matching = self.connections.iter().filter(|entry| entry.key == key);
         let target = matching
             .next()
@@ -159,21 +227,55 @@ impl WebTerminalInventory {
         if matching.next().is_some() {
             return Err(HostKeyCheckError::NotConfigured);
         }
-        let mut policy = self.outbound.clone().ok_or(HostKeyCheckError::Restricted)?;
-        let _permit = self
-            .host_key_checks
-            .try_acquire()
-            .map_err(|_| HostKeyCheckError::Busy)?;
-        tokio::select! {
-            biased;
-            _ = policy.wait_for(|settings| {
-                settings.restrict_outbound || settings.disabled_modules.iter().any(|id| id == "webterminal")
-            }) => Err(HostKeyCheckError::Restricted),
-            result = tokio::time::timeout(target.timeout, verify_host_key(target.address, &target.host_key)) => {
-                result.map_err(|_| HostKeyCheckError::TimedOut)?
-            }
-        }
+        Ok(target)
     }
+}
+
+fn outbound_restricted(settings: &Arc<GlobalSettings>) -> bool {
+    settings.restrict_outbound
+        || settings
+            .disabled_modules
+            .iter()
+            .any(|id| id == "webterminal")
+}
+
+fn sftp_credentials(
+    store: &ConfigStore,
+    digest: &[u8; 32],
+    key: &str,
+) -> Result<(String, String), SftpCheckError> {
+    let bytes = store
+        .load_raw(CONFIG_NAME)
+        .map_err(|_| SftpCheckError::ConfigurationChanged)?
+        .filter(|bytes| bytes.len() <= MAX_INVENTORY_CONFIG_BYTES)
+        .ok_or(SftpCheckError::ConfigurationChanged)?;
+    if &<[u8; 32]>::from(Sha256::digest(&bytes)) != digest {
+        return Err(SftpCheckError::ConfigurationChanged);
+    }
+    let config: FileConfig =
+        serde_json::from_slice(&bytes).map_err(|_| SftpCheckError::ConfigurationChanged)?;
+    if config.security.two_fa_enabled {
+        return Err(SftpCheckError::ModuleTwoFaRequired);
+    }
+    let connection = config
+        .connections
+        .into_iter()
+        .find(|connection| connection.key == key)
+        .ok_or(HostKeyCheckError::NotConfigured)?;
+    let username = connection.username.trim();
+    if connection.auth.kind != AuthKind::Password
+        || username.is_empty()
+        || username
+            .chars()
+            .take(limits::USERNAME_MAX_CHARS + 1)
+            .count()
+            > limits::USERNAME_MAX_CHARS
+        || username.chars().any(char::is_control)
+        || is_secret_placeholder(connection.auth.password.trim())
+    {
+        return Err(HostKeyCheckError::NotConfigured.into());
+    }
+    Ok((username.to_owned(), connection.auth.password))
 }
 
 impl ConnectionEntry {
