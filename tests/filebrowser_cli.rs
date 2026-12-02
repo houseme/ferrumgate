@@ -78,6 +78,102 @@ async fn request(
     timeout(DEADLINE, request).await?
 }
 
+async fn assert_staged_runtime_policy(
+    address: SocketAddr,
+    store: &ConfigStore,
+    reader: &str,
+    writer: &str,
+) -> Result<()> {
+    let path = "/api/filebrowser/instances/localfiles/runtime-policy";
+    let initial = json!({"disableWebDav":false, "tokenHours":2});
+    let desired = json!({"disableWebDav":true, "tokenHours":6});
+    let payload = json!({"expected":initial, "policy":desired});
+    let before = store.load_raw("filebrowser")?.context("saved config")?;
+    let history = store.versions("filebrowser")?.len();
+    assert_eq!(read(address, path, None).await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        read(address, path, Some(reader)).await?,
+        (StatusCode::OK, json!({"saved":initial, "loaded":initial}))
+    );
+    for (token, body, expected) in [
+        (None, payload.clone(), StatusCode::UNAUTHORIZED),
+        (Some(reader), payload.clone(), StatusCode::FORBIDDEN),
+        (
+            Some(writer),
+            json!({"policy":desired}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer),
+            json!({"expected":initial, "policy":{
+                "disableWebDav":true, "tokenHours":6, "listenIp":"0.0.0.0"
+            }}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer),
+            json!({"expected":desired, "policy":desired}),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        assert_eq!(
+            request(address, Method::PUT, path, token, Some(body))
+                .await?
+                .0,
+            expected
+        );
+    }
+    assert_eq!(store.load_raw("filebrowser")?.as_deref(), Some(&before[..]));
+    assert_eq!(store.versions("filebrowser")?.len(), history);
+
+    let (status, restart, body) = request(
+        address,
+        Method::PUT,
+        path,
+        Some(writer),
+        Some(payload.clone()),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(restart);
+    assert_eq!(body, json!({"ok":true, "policy":desired}));
+    assert_eq!(
+        read(address, path, Some(reader)).await?,
+        (StatusCode::OK, json!({"saved":desired, "loaded":initial}))
+    );
+    assert_eq!(
+        request(address, Method::PUT, path, Some(writer), Some(payload))
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    let staged = store.load_raw("filebrowser")?.context("staged policy")?;
+    let mut expected: Value = serde_json::from_slice(&before)?;
+    let local = expected["instances"]
+        .as_array_mut()
+        .and_then(|rows| rows.iter_mut().find(|row| row["key"] == "localfiles"))
+        .context("local instance")?;
+    local["disableWebDav"] = json!(true);
+    local["tokenHours"] = json!(6);
+    assert_eq!(serde_json::from_slice::<Value>(&staged)?, expected);
+    let versions = store.versions("filebrowser")?;
+    assert_eq!(versions.len(), history + 1);
+    assert_eq!(store.read_version("filebrowser", &versions[0].id)?, before);
+    let (status, restart, _) = request(
+        address,
+        Method::PUT,
+        path,
+        Some(writer),
+        Some(json!({"expected":desired, "policy":desired})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!restart);
+    assert_eq!(store.load_raw("filebrowser")?.as_deref(), Some(&staged[..]));
+    assert_eq!(store.versions("filebrowser")?.len(), history + 1);
+    Ok(())
+}
+
 async fn assert_staged_order(
     address: SocketAddr,
     store: &ConfigStore,
@@ -394,6 +490,8 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
             assert_eq!(live["instances"][0]["key"], "archive");
             assert_eq!(live["instances"][0]["group"], "Operations");
             assert_eq!(live["instances"][1]["key"], "localfiles");
+            assert_eq!(live["instances"][1]["disableWebDav"], true);
+            assert_eq!(live["instances"][1]["tokenHours"], 6);
         }
         let (status, settings) =
             read(address, "/api/filebrowser/settings", Some(&credential)).await?;
@@ -619,6 +717,8 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
                 assert!(TcpStream::connect(listener).await.is_ok());
                 assert_staged_name(address, &store, &credential, &writer).await?;
                 assert_staged_order(address, &store, &credential, &writer).await?;
+                assert_staged_runtime_policy(address, &store, &credential, &writer).await?;
+                assert!(TcpStream::connect(listener).await.is_ok());
             } else {
                 let (status, restart, _) = request(
                     address,

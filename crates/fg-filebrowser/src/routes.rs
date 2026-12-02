@@ -23,7 +23,7 @@ use axum::{
 };
 use fg_admin::{ApiError, ApiJson, ApiRouter};
 use fg_config::ConfigStore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, Semaphore};
 
@@ -33,6 +33,7 @@ use crate::{
 };
 
 const BATCH_KEYS_ERROR: &str = "expected between 1 and 500 valid keys";
+const RUNTIME_POLICY_PATH: &str = "/api/filebrowser/instances/{key}/runtime-policy";
 
 /// Writes the whole [`FileConfig`] to `filebrowser.json`.
 pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
@@ -264,6 +265,7 @@ pub(crate) fn mount_admin(
     store: Option<Arc<ConfigStore>>,
 ) -> ApiRouter {
     let instances = state.clone();
+    let loaded = state.clone();
     let router = router
         .route(
             Method::GET,
@@ -291,7 +293,51 @@ pub(crate) fn mount_admin(
     let (name_store, name_worker) = (store.clone(), worker.clone());
     let (group_store, group_worker) = (store.clone(), worker.clone());
     let (order_store, order_worker) = (store.clone(), worker.clone());
+    let (policy_store, policy_worker) = (store.clone(), worker.clone());
+    let (policy_save_store, policy_save_worker) = (store.clone(), worker.clone());
     router
+        .route(
+            Method::GET,
+            RUNTIME_POLICY_PATH,
+            "Read the saved and loaded File Browser instance runtime policy",
+            move |Path(key): Path<String>| async move {
+                if !validate::safe_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                let loaded = loaded
+                    .config
+                    .read()
+                    .await
+                    .instances
+                    .iter()
+                    .find(|instance| instance.key == key)
+                    .map(RuntimePolicy::from);
+                managed_config_operation(policy_store, policy_worker, move |store| {
+                    let raw = load_managed_config(store)?;
+                    let config: FileConfig =
+                        serde_json::from_slice(&raw).map_err(|_| config_error())?;
+                    let index = managed_instance_index(&config, &key)?;
+                    let saved = RuntimePolicy::from(&config.instances[index]);
+                    Ok((json!({ "saved": saved, "loaded": loaded }), false))
+                })
+                .await
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            RUNTIME_POLICY_PATH,
+            "Conditionally save the File Browser instance runtime policy for the next restart",
+            4 * 1024,
+            move |Path(key): Path<String>, ApiJson(update): ApiJson<RuntimePolicyUpdate>| async move {
+                if !validate::safe_key(&key) {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
+                }
+                managed_config_operation(policy_save_store, policy_save_worker, move |store| {
+                    stage_runtime_policy(store, &key, update)
+                })
+                .await
+            },
+        )
         .route(
             Method::PUT,
             "/api/filebrowser/instances/{key}/enable",
@@ -370,7 +416,7 @@ pub(crate) fn mount_admin(
                     ));
                 }
                 let group = group.to_owned();
-                save_staged_change(group_store, group_worker, move |store| {
+                managed_config_operation(group_store, group_worker, move |store| {
                     stage_instance_groups(store, keys, group)
                 })
                 .await
@@ -389,7 +435,7 @@ pub(crate) fn mount_admin(
                         "invalid instance keys",
                     ));
                 }
-                save_staged_change(order_store, order_worker, move |store| {
+                managed_config_operation(order_store, order_worker, move |store| {
                     stage_instance_order(store, &keys)
                 })
                 .await
@@ -403,6 +449,29 @@ enum InstanceChange {
     Remark(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RuntimePolicy {
+    disable_web_dav: bool,
+    token_hours: u32,
+}
+
+impl From<&Instance> for RuntimePolicy {
+    fn from(instance: &Instance) -> Self {
+        Self {
+            disable_web_dav: instance.disable_web_dav,
+            token_hours: instance.effective_token_hours(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimePolicyUpdate {
+    expected: RuntimePolicy,
+    policy: RuntimePolicy,
+}
+
 async fn save_instance_change(
     store: Arc<ConfigStore>,
     worker: Arc<Semaphore>,
@@ -412,13 +481,13 @@ async fn save_instance_change(
     if !validate::safe_key(&key) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid item key"));
     }
-    save_staged_change(store, worker, move |store| {
+    managed_config_operation(store, worker, move |store| {
         stage_instance_change(store, &key, change)
     })
     .await
 }
 
-async fn save_staged_change(
+async fn managed_config_operation(
     store: Arc<ConfigStore>,
     worker: Arc<Semaphore>,
     change: impl FnOnce(&ConfigStore) -> Result<(Value, bool), ApiError> + Send + 'static,
@@ -452,11 +521,7 @@ fn stage_instance_change(
 ) -> Result<(Value, bool), ApiError> {
     let raw = load_managed_config(store)?;
     let mut candidate: FileConfig = serde_json::from_slice(&raw).map_err(|_| config_error())?;
-    let index = candidate
-        .instances
-        .iter()
-        .position(|instance| instance.key == key)
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))?;
+    let index = managed_instance_index(&candidate, key)?;
     if let InstanceChange::Name(name) = &change
         && candidate.instances[index].name != *name
         && candidate
@@ -511,6 +576,49 @@ fn stage_instance_change(
     disk_instance(&mut disk, index)?.insert(field.into(), value);
     let changed = save_managed_config(store, &raw, &disk)?;
     Ok((payload, changed))
+}
+
+fn stage_runtime_policy(
+    store: &ConfigStore,
+    key: &str,
+    update: RuntimePolicyUpdate,
+) -> Result<(Value, bool), ApiError> {
+    let raw = load_managed_config(store)?;
+    let mut candidate: FileConfig = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    let index = managed_instance_index(&candidate, key)?;
+    let instance = &mut candidate.instances[index];
+    let previous = RuntimePolicy::from(&*instance);
+    if previous != update.expected {
+        return Err(config_conflict());
+    }
+
+    instance.disable_web_dav = update.policy.disable_web_dav;
+    instance.token_hours = update.policy.token_hours;
+    let policy = RuntimePolicy::from(&*instance);
+    let payload = json!({ "ok": true, "policy": policy });
+    if policy == previous {
+        return Ok((payload, false));
+    }
+
+    validate_staged_config(store, &mut candidate)?;
+    let mut disk: Value = serde_json::from_slice(&raw).map_err(|_| config_error())?;
+    let row = disk_instance(&mut disk, index)?;
+    if policy.disable_web_dav != previous.disable_web_dav {
+        row.insert("disableWebDav".into(), json!(policy.disable_web_dav));
+    }
+    if policy.token_hours != previous.token_hours {
+        row.insert("tokenHours".into(), json!(update.policy.token_hours));
+    }
+    let changed = save_managed_config(store, &raw, &disk)?;
+    Ok((payload, changed))
+}
+
+fn managed_instance_index(config: &FileConfig, key: &str) -> Result<usize, ApiError> {
+    config
+        .instances
+        .iter()
+        .position(|instance| instance.key == key)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "item not found"))
 }
 
 fn stage_instance_groups(
