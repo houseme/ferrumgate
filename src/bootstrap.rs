@@ -6,8 +6,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
+use axum::Router;
 use axum::{
-    Router,
     extract::{ConnectInfo, Request, State},
     http::{HeaderName, Method, StatusCode, header},
     middleware::{self, Next},
@@ -195,6 +196,11 @@ pub async fn serve(
             .admin_listen
             .is_none_or(|address| address.ip().is_loopback()),
         "management listener must bind to loopback"
+    );
+    #[cfg(not(unix))]
+    ensure!(
+        options.gateway_socket.is_none(),
+        "--gateway-socket requires a Unix platform"
     );
     let events = EventBus::default();
     let _auth_log = events.subscribe(|event| {
@@ -1292,6 +1298,7 @@ impl ManagementService {
         // inside it and `rewrite_response` rewrites exits (Location,
         // Set-Cookie paths, the index page). Confirmed origins are loaded
         // from the configuration store and shared with the guard.
+        #[cfg(unix)]
         let gateway_serving = match options.gateway_socket.as_ref() {
             Some(path) => {
                 let normalized = gateway_prefix
@@ -1341,6 +1348,7 @@ impl ManagementService {
         // The gateway socket needs no accept-time filtering: it is a
         // root-group-only Unix socket behind an already-authenticated
         // gateway. It drains with the same signal as the TCP loop.
+        #[cfg(unix)]
         let gateway_task = gateway_serving.map(|(socket, service)| {
             let mut gateway_drain = drain.clone();
             tokio::spawn(async move {
@@ -1382,6 +1390,7 @@ impl ManagementService {
             Ok(())
         };
         let served = tokio::try_join!(serve, run_modules, run_updates).map(|((), (), ())| ());
+        #[cfg(unix)]
         if let Some(task) = gateway_task {
             task.abort();
         }
