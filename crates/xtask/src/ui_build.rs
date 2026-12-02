@@ -26,6 +26,10 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
         }
         _ => bail!("usage: ui-build [--offline]"),
     };
+    build(root, offline).map(drop)
+}
+
+pub(super) fn build(root: &Path, offline: bool) -> Result<PathBuf> {
     verify_version("trunk", TRUNK_VERSION)?;
     verify_version("wasm-bindgen", BINDGEN_VERSION)?;
 
@@ -110,7 +114,7 @@ pub(super) fn run(root: &Path, args: &[String]) -> Result<()> {
         return Err(error).context("publish admin UI directory");
     }
     println!("Admin UI directory: {}", release.display());
-    Ok(())
+    Ok(release)
 }
 
 fn verify_version(binary: &str, expected: &str) -> Result<()> {

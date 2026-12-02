@@ -202,12 +202,15 @@ jobs:
       - name: Prepare locked UI dependencies
         run: |
           cargo build --locked -p xtask
+          # The browser fixture also builds the core fgate binary offline.
+          cargo fetch --locked
           # Trunk calls unfiltered cargo metadata even for a Wasm build.
           cargo fetch --locked --manifest-path ui/Cargo.toml
-      - name: Test, lint and build the management UI offline
+      - name: Test, lint, build and smoke-test the management UI offline
         env:
           CARGO_NET_OFFLINE: 'true'
-        run: cargo run --locked -p xtask -- ci ui
+          FGATE_CHROME: google-chrome
+        run: cargo run --locked -p xtask -- ci ui --browser
 
   # Check that the manifest, generated files, and module crates still agree.
   modules:

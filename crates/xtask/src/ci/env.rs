@@ -137,6 +137,27 @@ fn executable_path(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok()
 }
 
+pub(super) fn chrome_binary() -> anyhow::Result<PathBuf> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        cfg!(unix),
+        "the management UI browser smoke test requires Unix"
+    );
+    let executable = std::env::var_os("FGATE_CHROME")
+        .context("set FGATE_CHROME to an installed Chrome or Chromium executable")?;
+    let path = Path::new(&executable);
+    executable_path(path)
+        .or_else(|| {
+            if path.components().count() != 1 {
+                return None;
+            }
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths).find_map(|dir| executable_path(&dir.join(path)))
+            })
+        })
+        .context("FGATE_CHROME must name an executable Chrome or Chromium binary")
+}
+
 /// PATH lookup without shelling out (works the same in CI and locally).
 pub fn has_binary(name: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {

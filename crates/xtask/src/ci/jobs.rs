@@ -238,21 +238,7 @@ impl Job {
                 run_command(&mut doc, "cargo doc")?;
             }
             Job::ApiDocs => cargo(root, API_DOCS_ARGS)?,
-            Job::Ui => {
-                cargo(
-                    root,
-                    &["fmt", "--manifest-path", "ui/Cargo.toml", "--check"],
-                )?;
-                run_command(
-                    &mut ui_cargo_command(root, "test"),
-                    "cargo test (management UI)",
-                )?;
-                run_command(
-                    &mut ui_clippy_command(root),
-                    "cargo clippy (management UI Wasm)",
-                )?;
-                crate::ui_build::run(root, &["--offline".to_string()])?;
-            }
+            Job::Ui => run_ui_job(root, None)?,
             Job::SupplyChain => {
                 // WP-91 §3.3: licenses + advisories + sources through
                 // cargo-deny, the RustSec audit, and an informational
@@ -287,6 +273,42 @@ impl Job {
         }
         Ok(())
     }
+}
+
+pub(super) fn run_ui_job(root: &Path, chrome: Option<&Path>) -> Result<()> {
+    cargo(
+        root,
+        &["fmt", "--manifest-path", "ui/Cargo.toml", "--check"],
+    )?;
+    run_command(
+        &mut ui_cargo_command(root, "test"),
+        "cargo test (management UI)",
+    )?;
+    run_command(
+        &mut ui_clippy_command(root),
+        "cargo clippy (management UI Wasm)",
+    )?;
+    let Some(chrome) = chrome else {
+        return crate::ui_build::run(root, &["--offline".to_string()]);
+    };
+    let assets = crate::ui_build::build(root, true)?;
+    let mut browser = cargo_command(
+        root,
+        &[
+            "test",
+            "--locked",
+            "--offline",
+            "--no-default-features",
+            "--test",
+            "admin_ui_browser",
+            "--",
+            "--ignored",
+        ],
+    );
+    browser
+        .env("FGATE_CHROME", chrome)
+        .env("FGATE_BROWSER_UI_ASSETS", assets);
+    run_command(&mut browser, "cargo test (management UI browser smoke)")
 }
 
 fn ui_cargo_command(root: &Path, subcommand: &str) -> Command {

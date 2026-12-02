@@ -32,6 +32,19 @@ pub fn run(root: &Path, args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("matrix") => run_matrix(root, &args[1..]),
+        Some("ui") if args.len() > 1 => {
+            let [_, flag] = args else {
+                bail!("usage: cargo xtask ci ui [--browser]")
+            };
+            if flag != "--browser" {
+                bail!("usage: cargo xtask ci ui [--browser]");
+            }
+            let chrome = env::chrome_binary()?;
+            env::detect()
+                .ready_for(Job::Ui)
+                .map_err(anyhow::Error::msg)?;
+            jobs::run_ui_job(root, Some(&chrome)).context("ci job `ui --browser` failed")
+        }
         Some(name) => {
             let Some(job) = Job::from_name(name) else {
                 let known = Job::all()
@@ -111,6 +124,7 @@ fn print_help() {
     println!("  api-docs        check the core offline API catalogue via fgate");
     println!("  pebble          run the offline ACME fixtures using local Pebble binaries");
     println!("  ui              check, test and build the standalone UI offline after Cargo fetch");
+    println!("  ui --browser    also smoke-test the built Wasm in Chrome using FGATE_CHROME");
     println!();
     println!("jobs:");
     for job in Job::all() {
@@ -237,7 +251,7 @@ mod tests {
             "api-docs",
             "docs",
             "pebble",
-            "ui",
+            "ui --browser",
             "modules-check",
             "supply-chain",
             "matrix --json",
