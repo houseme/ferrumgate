@@ -2,6 +2,7 @@ use std::{
     cmp::{Ordering, Reverse},
     collections::HashSet,
     sync::Arc,
+    time::Duration,
 };
 
 use leptos::{html, prelude::*};
@@ -16,6 +17,7 @@ use crate::{
 
 const MAX_PREFLIGHT_ENTRIES: usize = 256;
 const MAX_PREFLIGHT_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const RECHECK_NOTICE_LIFETIME: Duration = Duration::from_secs(30);
 const LOCAL_ARCHIVE_PATH: &str = "api/backup/local/";
 const MANUAL_BACKUP_PATH: &str = "api/backup/run";
 const RETENTION_PREVIEW_PATH: &str = "api/backup/retention-preview?details=true";
@@ -400,6 +402,38 @@ struct RestorePreflight {
     changes: RestoreChanges,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadComparison {
+    #[serde(flatten)]
+    preview: RestorePreflight,
+    archive_sha256: Option<String>,
+    configuration_revision: Option<String>,
+    keep_account: Option<bool>,
+}
+
+impl UploadComparison {
+    fn recheck_path(&self) -> Option<String> {
+        let archive = self
+            .archive_sha256
+            .as_deref()
+            .filter(|value| valid_sha256(value))?;
+        let revision = self
+            .configuration_revision
+            .as_deref()
+            .filter(|value| valid_sha256(value))?;
+        (self.keep_account == Some(true)).then(|| format!(
+            "api/system/restore/preflight/recheck?archiveSha256={archive}&configurationRevision={revision}&keepAccount=true"
+        ))
+    }
+}
+
+struct UploadPreview {
+    name: String,
+    comparison: RestorePreflight,
+    recheck_path: Option<String>,
+}
+
 #[derive(Clone, Deserialize)]
 struct RestoreChanges {
     added: Vec<String>,
@@ -696,6 +730,8 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
     });
     let selection = RwSignal::new(None);
     let preflight_running = RwSignal::new(false);
+    let upload_busy = RwSignal::new(false);
+    let upload_generation = RwSignal::new(0_u64);
     let verification = VerificationState {
         archive: RwSignal::new(None),
         running: RwSignal::new(false),
@@ -733,13 +769,15 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             <div class="overview-heading">
                 <h1 id="backup-heading">"备份"</h1>
                 <button type="button" class="quiet"
-                    disabled=move || status.pending().get() || archives.pending().get() || manual_running()
+                    disabled=move || status.pending().get() || archives.pending().get() || manual_running() || upload_busy.get()
                     on:click=move |_| {
                         if !status.pending().get_untracked() && !archives.pending().get_untracked()
+                            && !upload_busy.get_untracked()
                             && !manual.with_untracked(|state| matches!(state, ManualBackup::Running))
                         {
                             selection.set(None);
                             verification.archive.set(None);
+                            upload_generation.update(|generation| *generation = generation.wrapping_add(1));
                             status.dispatch(());
                             archives.dispatch(());
                             if manual.with_untracked(|state| matches!(state, ManualBackup::Review | ManualBackup::Finished(Err(_)))) {
@@ -819,7 +857,7 @@ pub fn BackupView(administrator: bool) -> impl IntoView {
             })}
 
             <BackupPolicies active_plan administrator/>
-            {administrator.then(|| view! { <UploadedPreflight/> })}
+            {administrator.then(|| view! { <UploadedPreflight busy=upload_busy generation=upload_generation/> })}
             <section class="module-panel configuration-panel" aria-labelledby="backup-archive-heading"
                 aria-busy=move || if archives.pending().get() { "true" } else { "false" }>
                 <h2 id="backup-archive-heading">"本地归档"</h2>
@@ -1456,14 +1494,37 @@ fn upload_notice(error: &Error) -> &'static str {
     }
 }
 
+fn upload_recheck_notice(error: &Error) -> &'static str {
+    match error {
+        Error::Http(404 | 405) => "此实例未提供上传归档复验。",
+        Error::Http(409) => "归档或当前配置已变化，或备份服务繁忙。请重新预检。",
+        Error::Connection => "未收到复验结果。请重新预检。",
+        other => upload_notice(other),
+    }
+}
+
 #[component]
-fn UploadedPreflight() -> impl IntoView {
+fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl IntoView {
     let input = NodeRef::<html::Input>::new();
     let selected = RwSignal::new_local(None::<File>);
     let active = StoredValue::new_local(None::<AbortController>);
-    let busy = RwSignal::new(false);
-    let result = RwSignal::new(None::<Result<(String, RestorePreflight), &'static str>>);
+    let result = RwSignal::new(None::<Result<UploadPreview, &'static str>>);
+    let rechecking = RwSignal::new(false);
+    let confirmed = RwSignal::new(false);
+    let expiry = StoredValue::new(None::<TimeoutHandle>);
+    let clear_confirmation = move || {
+        if let Some(timer) = expiry.try_update_value(Option::take).flatten() {
+            timer.clear();
+        }
+        let _ = confirmed.try_set(false);
+    };
+    Effect::new(move |_| {
+        generation.track();
+        clear_confirmation();
+        result.set(None);
+    });
     on_cleanup(move || {
+        clear_confirmation();
         if let Some(Some(controller)) = active.try_update_value(Option::take) {
             controller.abort();
         }
@@ -1481,6 +1542,7 @@ fn UploadedPreflight() -> impl IntoView {
             .filter(|files| files.length() == 1)
             .and_then(|files| files.get(0));
         batch(|| {
+            clear_confirmation();
             result.set(None);
             if file
                 .as_ref()
@@ -1498,12 +1560,10 @@ fn UploadedPreflight() -> impl IntoView {
         if busy.get_untracked() {
             return;
         }
-        let Some(file) = selected.try_update(Option::take).flatten() else {
+        let Some(file) = selected.get_untracked() else {
             return;
         };
-        if let Some(input) = input.get_untracked() {
-            input.set_value("");
-        }
+        clear_confirmation();
         let Ok(controller) = AbortController::new() else {
             result.set(Some(Err("此浏览器无法开始归档预检。")));
             return;
@@ -1516,19 +1576,77 @@ fn UploadedPreflight() -> impl IntoView {
         });
         spawn_local(async move {
             let name = file.name();
-            let outcome = api::upload_backup_preflight::<RestorePreflight>(file, signal.clone())
+            let outcome = api::upload_backup_preflight::<UploadComparison>(file, signal.clone())
                 .await
-                .and_then(RestorePreflight::validate);
+                .and_then(|upload| {
+                    let recheck_path = upload.recheck_path();
+                    Ok(UploadPreview {
+                        name,
+                        comparison: upload.preview.validate()?,
+                        recheck_path,
+                    })
+                });
             let outcome = if signal.aborted() {
                 Err("已取消本次预检。")
             } else {
-                outcome
-                    .map(|preview| (name, preview))
-                    .map_err(|error| upload_notice(&error))
+                outcome.map_err(|error| upload_notice(&error))
             };
             let _ = active.try_update_value(Option::take);
             batch(|| {
                 let _ = result.try_set(Some(outcome));
+                let _ = busy.try_set(false);
+            });
+        });
+    };
+
+    let recheck = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        let Some(path) =
+            result.with_untracked(|state| state.as_ref()?.as_ref().ok()?.recheck_path.clone())
+        else {
+            return;
+        };
+        let Some(file) = selected.get_untracked() else {
+            return;
+        };
+        let Ok(controller) = AbortController::new() else {
+            result.set(Some(Err("此浏览器无法开始归档复验。")));
+            return;
+        };
+        let signal = controller.signal();
+        active.set_value(Some(controller));
+        batch(|| {
+            busy.set(true);
+            rechecking.set(true);
+        });
+        spawn_local(async move {
+            let outcome = api::recheck_uploaded_backup(&path, file, signal.clone()).await;
+            let _ = active.try_update_value(Option::take);
+            batch(|| {
+                if signal.aborted() {
+                    let _ = result.try_set(Some(Err("已取消本次复验。请重新预检。")));
+                } else if let Err(error) = outcome {
+                    let _ = result.try_set(Some(Err(upload_recheck_notice(&error))));
+                } else if result
+                    .try_update(|state| {
+                        if let Some(Ok(preview)) = state {
+                            preview.recheck_path = None;
+                        }
+                    })
+                    .is_some()
+                    && let Ok(timer) = set_timeout_with_handle(
+                        move || {
+                            let _ = confirmed.try_set(false);
+                        },
+                        RECHECK_NOTICE_LIFETIME,
+                    )
+                {
+                    expiry.set_value(Some(timer));
+                    let _ = confirmed.try_set(true);
+                }
+                let _ = rechecking.try_set(false);
                 let _ = busy.try_set(false);
             });
         });
@@ -1553,18 +1671,26 @@ fn UploadedPreflight() -> impl IntoView {
                         active.with_value(|controller| {
                             if let Some(controller) = controller { controller.abort(); }
                         });
-                    }>"取消预检"</button>
+                    }>{if rechecking.get() { "取消复验" } else { "取消预检" }}</button>
                 })}
             </div>
             {move || {
                 if busy.get() {
-                    return view! { <p class="help" role="status">"正在上传并预检归档…"</p> }.into_any();
+                    let message = if rechecking.get() { "正在上传并复验归档…" } else { "正在上传并预检归档…" };
+                    return view! { <p class="help" role="status">{message}</p> }.into_any();
                 }
                 result.with(|result| match result {
                     None => ().into_any(),
-                    Some(Ok((name, preview))) => view! {
-                        <h3>"预检结果 · "{name.clone()}</h3>
-                        {preflight_details(preview, "backup-upload-preflight-category")}
+                    Some(Ok(preview)) => view! {
+                        <h3>"预检结果 · "{preview.name.clone()}</h3>
+                        {preflight_details(&preview.comparison, "backup-upload-preflight-category")}
+                        {preview.recheck_path.is_some().then(|| view! {
+                            <p class="help">"复验将再次上传同一归档，核对预检时的归档内容和配置，并保留当前账号及令牌。"</p>
+                            <button class="quiet" type="button" on:click=recheck>"确认重新上传并复验"</button>
+                        })}
+                        {move || confirmed.get().then(|| view! {
+                            <p class="help" role="status">"本次复验通过，归档和配置在复验时一致。"</p>
+                        })}
                     }.into_any(),
                     Some(Err(notice)) => view! { <p class="help" role="status">{*notice}</p> }.into_any(),
                 })
@@ -2291,6 +2417,40 @@ mod tests {
         ] {
             assert!(matches!(parse(&body).validate(), Err(Error::BadResponse)));
         }
+    }
+
+    #[test]
+    fn uploaded_recheck_requires_both_preflight_identities_and_the_preserve_policy() {
+        let archive = "a".repeat(64);
+        let revision = "F".repeat(64);
+        let mut response = serde_json::json!({
+            "entryCount": 1,
+            "hasAccount": true,
+            "changes": {"added": [], "replaced": [], "unchanged": [], "preserved": ["account.json"]},
+            "archiveSha256": archive,
+            "configurationRevision": revision,
+            "keepAccount": true,
+        });
+        let path = |response: &serde_json::Value| {
+            let comparison: UploadComparison = serde_json::from_value(response.clone()).unwrap();
+            comparison.recheck_path()
+        };
+        assert_eq!(
+            path(&response).unwrap(),
+            format!(
+                "api/system/restore/preflight/recheck?archiveSha256={archive}&configurationRevision={revision}&keepAccount=true"
+            )
+        );
+
+        response["configurationRevision"] =
+            serde_json::json!(format!("{revision}&keepAccount=false"));
+        assert!(path(&response).is_none());
+        response["configurationRevision"] = serde_json::json!(revision);
+        response["keepAccount"] = serde_json::json!(false);
+        assert!(path(&response).is_none());
+        response["keepAccount"] = serde_json::json!(true);
+        response.as_object_mut().unwrap().remove("archiveSha256");
+        assert!(path(&response).is_none());
     }
 
     #[test]

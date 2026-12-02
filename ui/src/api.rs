@@ -229,6 +229,24 @@ pub(crate) async fn upload_backup_preflight<T: DeserializeOwned>(
     json(&response).await
 }
 
+pub(crate) async fn recheck_uploaded_backup(
+    path: &str,
+    file: web_sys::File,
+    signal: web_sys::AbortSignal,
+) -> Result<(), Error> {
+    let response = checked(
+        "POST",
+        path,
+        Some(RequestBody::File(file, signal, "application/zip")),
+        None,
+    )
+    .await?;
+    if response.status() != 204 {
+        return Err(Error::BadResponse);
+    }
+    Ok(())
+}
+
 pub(crate) async fn upload_storage_file<T: DeserializeOwned>(
     key: &str,
     file: web_sys::File,
