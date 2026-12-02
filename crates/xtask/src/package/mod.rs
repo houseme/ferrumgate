@@ -10,6 +10,7 @@
 mod admin_ui;
 pub mod build;
 pub mod docker;
+mod elf;
 pub mod fpk;
 pub mod luci;
 pub mod openwrt;

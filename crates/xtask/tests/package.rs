@@ -586,7 +586,7 @@ fn fpk_manifest_matches_version_and_platform() {
     // Verify project staging and fnpack argument array.
     let temp = TempDir::new().expect("tempdir");
     let bin = temp.path().join("fgate");
-    std::fs::write(&bin, b"elf").unwrap();
+    std::fs::write(&bin, fnos_elf_executable(183)).unwrap();
     let stage = temp.path().join("stage-arm");
     stage_fpk_project(
         Some(&repo_root().join("deploy/fnos")),
@@ -610,6 +610,12 @@ fn fpk_manifest_matches_version_and_platform() {
     assert_eq!(args[2], stage.as_os_str());
 }
 
+fn fnos_elf_executable(machine: u16) -> Vec<u8> {
+    let mut header = openwrt_elf_header(2, 1, machine);
+    header[24] = 1;
+    header
+}
+
 #[cfg(unix)]
 #[test]
 fn fpk_cli_verifies_the_tool_and_publishes_the_expected_archive() -> anyhow::Result<()> {
@@ -617,7 +623,8 @@ fn fpk_cli_verifies_the_tool_and_publishes_the_expected_archive() -> anyhow::Res
 
     let temp = TempDir::new()?;
     let binary = temp.path().join("fgate-bin");
-    fs::write(&binary, b"fixture executable")?;
+    let payload = fnos_elf_executable(183);
+    fs::write(&binary, &payload)?;
     let template = temp.path().join("template");
     fs::create_dir_all(template.join("cmd"))?;
     fs::write(template.join("cmd/main"), b"fixture launcher")?;
@@ -657,19 +664,43 @@ cat "$3/app/server/fgate" "$3/app/server/admin-ui/index.html" > ferrumgate.fpk
 
     let result = run(&digest)?;
     assert!(result.status.success(), "{result:?}");
-    assert_eq!(fs::read(&archive)?, b"fixture executableindex.html");
-    let staged = out.join("stage-fnos-arm/app/server/admin-ui");
+    let expected_archive = [payload.as_slice(), b"index.html"].concat();
+    assert_eq!(fs::read(&archive)?, expected_archive);
+    let stage = out.join("stage-fnos-arm");
+    let staged = stage.join("app/server/admin-ui");
     for asset in ADMIN_UI_FILES {
         assert_eq!(fs::read(staged.join(asset))?, asset.as_bytes());
     }
 
+    fs::write(
+        template.join("cmd/main"),
+        b"must not replace previous staging",
+    )?;
+    let mut shared_object = openwrt_elf_header(2, 1, 183);
+    shared_object[16..18].copy_from_slice(&3_u16.to_le_bytes());
+    for (invalid, message) in [
+        (fnos_elf_executable(62), "ELF machine does not match"),
+        (shared_object, "must have an entry point"),
+        (vec![0; 64], "requires an ELF binary"),
+    ] {
+        fs::write(&binary, invalid)?;
+        let rejected = run(&digest)?;
+        assert!(!rejected.status.success());
+        let stderr = String::from_utf8_lossy(&rejected.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        assert_eq!(fs::read(stage.join("cmd/main"))?, b"fixture launcher");
+        assert_eq!(fs::read(stage.join("app/server/fgate"))?, payload);
+        assert_eq!(fs::read(&archive)?, expected_archive);
+    }
+
+    fs::write(&binary, &payload)?;
     fs::remove_file(template.join("cmd/main"))?;
     let missing = run(&digest)?;
     assert!(!missing.status.success());
     assert!(
         String::from_utf8_lossy(&missing.stderr).contains("fnpack did not produce ferrumgate.fpk")
     );
-    assert_eq!(fs::read(&archive)?, b"fixture executableindex.html");
+    assert_eq!(fs::read(&archive)?, expected_archive);
     Ok(())
 }
 

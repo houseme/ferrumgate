@@ -10,6 +10,7 @@ use serde::Serialize;
 
 #[cfg(unix)]
 use super::admin_ui::stage_admin_ui;
+use super::elf::linux_elf_has_entry;
 use super::tools::{FNPACK_TOOL, verify_and_stage_tool, verify_file_sha256};
 
 /// Supported fnOS hardware platforms and their backing Linux musl targets.
@@ -174,6 +175,12 @@ pub fn stage_fpk_project(
             bin_dest.display()
         )
     })?;
+    let target_id = platform.target_id();
+    ensure!(
+        linux_elf_has_entry(&bin_dest, platform.triple())
+            .with_context(|| format!("validate staged fnOS target {target_id}"))?,
+        "ELF executable for fnOS target {target_id} must have an entry point"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
