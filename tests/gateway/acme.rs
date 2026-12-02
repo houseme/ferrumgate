@@ -352,6 +352,30 @@ async fn directory_http01_preflight_rejects_invalid_prerequisites_without_secret
         assert!(!stderr.contains("fixture-secret"));
     }
 
+    let state = directory.path().join("issuer");
+    std::fs::create_dir(&state)?;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    let mut active = valid.clone();
+    active["acceptTerms"] = true.into();
+    active["email"] = "operator@example.test".into();
+    active["stateDir"] = "issuer".into();
+    active["eabKid"] = "fixture-secret-kid".into();
+    ssl["certs"][0]["acme"] = active.clone();
+    let output = check(&ssl).await?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success());
+    assert!(stderr.contains("eabKid requires eabHmac"), "{stderr}");
+    assert!(!stderr.contains("fixture-secret-kid"));
+
+    active["eabHmac"] = EAB_KEY.into();
+    ssl["certs"][0]["acme"] = active;
+    let output = check(&ssl).await?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("directory ACME issuance is unavailable"));
+    assert!(!stderr.contains("fixture-secret-kid") && !stderr.contains(EAB_KEY));
+    assert!(std::fs::read_dir(&state)?.next().is_none());
+
     ssl["certs"][0]["acme"] = valid.clone();
     let mut plain = web;
     plain["listeners"][0]["tls"] = json!(false);
@@ -658,7 +682,17 @@ challenge_listen = "127.0.0.1:0"
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_directory_http01_issues_restores_and_renews() -> Result<()> {
-    let ca = pebble(false).await?;
+    directory_http01_lifecycle(false).await
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_http01_registers_with_eab_and_renews_without_it() -> Result<()> {
+    directory_http01_lifecycle(true).await
+}
+
+async fn directory_http01_lifecycle(require_eab: bool) -> Result<()> {
+    let ca = pebble(require_eab).await?;
     let directory = tempfile::tempdir()?;
     let deployment = tempfile::tempdir()?;
     let state = directory.path().join("issuer");
@@ -674,7 +708,7 @@ async fn pebble_directory_http01_issues_restores_and_renews() -> Result<()> {
         directory.path().join("webservice.json"),
         serde_json::to_vec(&web)?,
     )?;
-    let ssl = json!({
+    let mut ssl = json!({
         "settings":{"enable":true},
         "certs":[{"key":"issuer","remark":"issuer","enable":true,"source":"acme",
           "deploys":[{"key":"local","enable":true,"type":"local","dir":deployment.path()}],
@@ -683,6 +717,10 @@ async fn pebble_directory_http01_issues_restores_and_renews() -> Result<()> {
             "ca":"custom","directoryUrl":format!("https://localhost:{}/dir",ca.api.port()),
             "caFile":ca.files.path().join("ca.pem")}}]
     });
+    if require_eab {
+        ssl["certs"][0]["acme"]["eabKid"] = "fixture".into();
+        ssl["certs"][0]["acme"]["eabHmac"] = EAB_KEY.into();
+    }
     std::fs::write(directory.path().join("ssl.json"), serde_json::to_vec(&ssl)?)?;
     let output = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["check", "--dir"])
@@ -695,6 +733,30 @@ async fn pebble_directory_http01_issues_restores_and_renews() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(std::fs::read_dir(&state)?.next().is_none());
+
+    let directory = if require_eab {
+        let mut rejected_config = ssl.clone();
+        rejected_config["certs"][0]["acme"]["eabKid"] = "fixture-unknown-kid".into();
+        std::fs::write(
+            directory.path().join("ssl.json"),
+            serde_json::to_vec(&rejected_config)?,
+        )?;
+        let mut rejected = Gateway::spawn_directory(directory).await?;
+        let line = rejected
+            .wait_log("ACME external account registration failed")
+            .await?;
+        assert!(!line.contains("fixture-unknown-kid") && !line.contains(EAB_KEY));
+        assert!(!state.join("account.json").exists());
+        rejected.signal("-TERM").await?;
+        rejected.wait_exit().await?;
+        std::fs::write(
+            rejected.dir.path().join("ssl.json"),
+            serde_json::to_vec(&ssl)?,
+        )?;
+        rejected.dir
+    } else {
+        directory
+    };
 
     let mut gateway = Gateway::spawn_directory(directory).await?;
     gateway.wait_log("ACME certificate installed").await?;
@@ -720,9 +782,19 @@ async fn pebble_directory_http01_issues_restores_and_renews() -> Result<()> {
         0o600
     );
     let account = std::fs::read(state.join("account.json"))?;
+    assert!(!String::from_utf8_lossy(&account).contains(EAB_KEY));
     gateway.signal("-TERM").await?;
     gateway.wait_exit().await?;
 
+    if require_eab {
+        let params = ssl["certs"][0]["acme"].as_object_mut().unwrap();
+        params.remove("eabKid");
+        params.remove("eabHmac");
+        std::fs::write(
+            gateway.dir.path().join("ssl.json"),
+            serde_json::to_vec(&ssl)?,
+        )?;
+    }
     let mut restored = Gateway::spawn_directory(gateway.dir).await?;
     assert_eq!(
         presented_certificate(restored.addr, ca.root.clone()).await?,

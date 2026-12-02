@@ -419,6 +419,25 @@ pub(crate) fn valid_eab_key_id(key_id: &str) -> bool {
     (1..=256).contains(&key_id.len()) && key_id.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
+fn directory_eab(
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<ExternalAccountKey>> {
+    use crate::certs::validate::optional_string;
+
+    let key_id = optional_string(params, "eabKid")?;
+    let encoded = optional_string(params, "eabHmac")?;
+    if key_id.is_empty() && encoded.is_empty() {
+        return Ok(None);
+    }
+    ensure!(valid_eab_key_id(key_id), "invalid ACME eabKid");
+    ensure!(
+        !encoded.is_empty(),
+        "eabKid requires eabHmac for directory issuance"
+    );
+    let key = decode_eab_key(encoded.trim()).context("invalid ACME eabHmac")?;
+    Ok(Some(ExternalAccountKey::new(key_id.to_owned(), &key)))
+}
+
 impl AcmeConfig {
     /// Only an explicit terms acknowledgment activates a directory issuer.
     pub async fn from_directory(
@@ -454,10 +473,7 @@ impl AcmeConfig {
             (None, "" | "letsencrypt-staging") => None,
             _ => anyhow::bail!("directory ACME issuer requires directoryUrl"),
         };
-        ensure!(
-            string("eabKid").is_none() && string("eabHmac").is_none(),
-            "directory ACME external account binding is unavailable"
-        );
+        directory_eab(&cert.acme)?;
         let domains = serde_json::from_value(
             cert.acme
                 .get("domains")
@@ -866,11 +882,13 @@ impl AcmeConfig {
         }
         let external = if let Some(eab) = &self.eab {
             Some(eab.key().await?)
+        } else if let Some(entry) = &self.directory_entry {
+            directory_eab(&entry.params)?
         } else {
             None
         };
         let contact = format!("mailto:{}", self.email);
-        let (account, credentials) = builder
+        let created = builder
             .create(
                 &NewAccount {
                     contact: &[&contact],
@@ -880,7 +898,13 @@ impl AcmeConfig {
                 self.directory.clone(),
                 external.as_ref(),
             )
-            .await?;
+            .await;
+        let (account, credentials) = if external.is_some() {
+            // CA error details can repeat the submitted key identifier.
+            created.map_err(|_| anyhow::anyhow!("ACME external account registration failed"))?
+        } else {
+            created?
+        };
         persist_private(
             &self.state_dir,
             ACCOUNT_FILE,
