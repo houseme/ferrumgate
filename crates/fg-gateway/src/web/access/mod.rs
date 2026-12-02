@@ -10,6 +10,8 @@ pub mod share_link;
 
 use std::net::IpAddr;
 
+use fg_net::source_rule::SourceRule;
+
 /// Why the access chain refused this source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DenyReason {
@@ -33,6 +35,8 @@ pub enum DenyMode {
 #[derive(Clone, Debug, Default)]
 pub struct AccessDecision {
     pub deny_mode: DenyMode,
+    /// Literal IP/CIDR limits for the direct socket source.
+    pub source_rule: Option<SourceRule>,
     /// `ipDenyList` — hit means rejected before anything else (bans
     /// excepted).
     pub deny_entries: Vec<String>,
@@ -86,11 +90,21 @@ pub fn decide(
     {
         return Err(DenyReason::DenyList);
     }
+    if decision
+        .source_rule
+        .as_ref()
+        .is_some_and(|rule| !rule.permits(source))
+    {
+        return Err(DenyReason::IpList);
+    }
     // 2b. The path rule's lists override the site's.
-    let normalized = path_rules::normalize(path);
-    let rule_lists = path_rules::select(rules, &normalized)
-        .map(|rule| &rule.ip_list)
-        .filter(|lists| !lists.is_empty());
+    let rule_lists = if rules.is_empty() {
+        None
+    } else {
+        path_rules::select(rules, &path_rules::normalize(path))
+            .map(|rule| &rule.ip_list)
+            .filter(|lists| !lists.is_empty())
+    };
     let lists = rule_lists.unwrap_or(&decision.list_entries);
     let in_list = lists.iter().any(|key| contains_entry(key, source));
     // An empty configured list never rejects anything (an empty
@@ -150,6 +164,7 @@ mod tests {
     fn decision(list_entries: Vec<&str>, whitelist: bool) -> AccessDecision {
         AccessDecision {
             deny_mode: DenyMode::Forbid403,
+            source_rule: None,
             deny_entries: Vec::new(),
             whitelist,
             list_entries: list_entries.into_iter().map(str::to_owned).collect(),

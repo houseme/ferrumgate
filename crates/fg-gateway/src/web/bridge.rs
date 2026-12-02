@@ -14,6 +14,8 @@ use serde_json::{Map, Value, json};
 
 use std::time::Duration;
 
+use fg_net::source_rule::{RawSourceRule, SourceRule};
+
 use crate::{
     backend::{BackendPool, RawBackend},
     config::{PanelRoute, ProxyLocation, ProxyRoute, Route, RouteAction, Routes},
@@ -573,9 +575,20 @@ fn compile_proxy_site(site: &Site, label: &str) -> Result<CompiledSiteHandler, V
     if !errors.is_empty() {
         return Err(errors);
     }
-    let options = compile_wp23_options(site, label, &mut errors);
+    let mut options = compile_wp23_options(site, label, &mut errors);
     if !errors.is_empty() {
         return Err(errors);
+    }
+    if !site.access_allow.is_empty() || !site.access_deny.is_empty() {
+        let source_rule = SourceRule::compile(RawSourceRule {
+            allow: (!site.access_allow.is_empty()).then(|| site.access_allow.clone()),
+            deny: site.access_deny.clone(),
+        })
+        .map_err(|error| vec![format!("site {label}: accessAllow/accessDeny: {error}")])?;
+        options.access = Some(super::access::AccessDecision {
+            source_rule: Some(source_rule),
+            ..Default::default()
+        });
     }
     let locations =
         compile_locations(site).map_err(|error| vec![format!("site {label}: {error}")])?;
