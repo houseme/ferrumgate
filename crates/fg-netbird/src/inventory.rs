@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, ensure};
 use fg_config::ConfigStore;
 use serde::Serialize;
 
-use crate::{CONFIG_NAME, FileConfig, Instance, model::limits};
+use crate::{CONFIG_NAME, FileConfig, Instance, ManagedInstance, model::limits};
 
 const CONFIG_BYTES: usize = 1024 * 1024;
 
@@ -46,7 +46,7 @@ impl NetBirdInventory {
         Ok(Self::load(store)?.as_ref().map(Self::from_config))
     }
 
-    pub fn prepare(store: &ConfigStore) -> Result<Option<(Self, Option<fg_proc::ManagedProcess>)>> {
+    pub fn prepare(store: &ConfigStore) -> Result<Option<(Self, Option<ManagedInstance>)>> {
         let Some(config) = Self::load(store)? else {
             return Ok(None);
         };

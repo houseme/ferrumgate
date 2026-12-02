@@ -1,12 +1,84 @@
-use std::{net::SocketAddr, path::Path};
+use std::{net::SocketAddr, path::Path, sync::Arc};
 
 use anyhow::{Context as _, Result, ensure};
 use fg_config::ConfigStore;
-use fg_proc::{ManagedProcess, Owner, Spec, resolve::trusted_executable};
+use fg_core::settings::Settings;
+use fg_proc::{ManagedProcess, Owner, ProcessStatus, Spec, resolve::trusted_executable};
+use tokio::sync::watch;
 
 use crate::{FileConfig, MODULE_ID, args, model::limits};
 
-pub(crate) fn prepare(store: &ConfigStore, config: FileConfig) -> Result<ManagedProcess> {
+/// The startup-configured userspace peer and its process-local pause intent.
+pub struct ManagedInstance {
+    process: ManagedProcess,
+    paused: watch::Sender<bool>,
+}
+
+impl ManagedInstance {
+    /// Current supervisor state, including the actual child PID when running.
+    pub fn status(&self) -> ProcessStatus {
+        self.process.status()
+    }
+
+    /// Requested pause state for this FerrumGate process.
+    pub fn paused(&self) -> bool {
+        *self.paused.borrow()
+    }
+
+    /// Set pause intent without overriding the live outbound restriction.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.send_if_modified(|current| {
+            if *current == paused {
+                return false;
+            }
+            *current = paused;
+            true
+        });
+    }
+
+    /// Run the existing supervisor while combining pause intent and outbound policy.
+    pub async fn run(
+        &self,
+        mut outbound: watch::Receiver<Arc<Settings>>,
+        drain: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if outbound.has_changed().is_err() {
+            return Ok(());
+        }
+        let mut paused = self.paused.subscribe();
+        let initial = effective_outbound(
+            outbound.borrow_and_update().clone(),
+            *paused.borrow_and_update(),
+        );
+        let (effective, process_outbound) = watch::channel(initial);
+        let process = self.process.run(process_outbound, drain);
+        tokio::pin!(process);
+        loop {
+            let changed = tokio::select! {
+                result = &mut process => return result.map_err(Into::into),
+                changed = outbound.changed() => changed,
+                changed = paused.changed() => changed,
+            };
+            if changed.is_err() {
+                // Close the supervisor's policy channel so it stops fail-closed.
+                drop(effective);
+                return process.await.map_err(Into::into);
+            }
+            let settings = outbound.borrow_and_update().clone();
+            let paused = *paused.borrow_and_update();
+            effective.send_replace(effective_outbound(settings, paused));
+        }
+    }
+}
+
+fn effective_outbound(mut settings: Arc<Settings>, paused: bool) -> Arc<Settings> {
+    if paused && !settings.restrict_outbound {
+        Arc::make_mut(&mut settings).restrict_outbound = true;
+    }
+    settings
+}
+
+pub(crate) fn prepare(store: &ConfigStore, config: FileConfig) -> Result<ManagedInstance> {
     let mut enabled = config
         .instances
         .into_iter()
@@ -122,5 +194,8 @@ pub(crate) fn prepare(store: &ConfigStore, config: FileConfig) -> Result<Managed
         spec.env
             .push(("NB_NETSTACK_SKIP_PROXY".into(), "true".into()));
     }
-    Ok(ManagedProcess::new(spec))
+    Ok(ManagedInstance {
+        process: ManagedProcess::new(spec),
+        paused: watch::channel(false).0,
+    })
 }

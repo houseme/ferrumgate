@@ -11,6 +11,8 @@ use mesh_inventory::{request, start, token};
 use serde_json::json;
 
 const INSTANCES: &str = "/api/netbird/instances";
+const PAUSE: &str = "/api/netbird/instance/pause";
+const STATUS: &str = "/api/netbird/status";
 
 #[tokio::test]
 async fn netbird_inventory_is_opt_in_scoped_and_excludes_runtime_configuration() -> Result<()> {
@@ -31,6 +33,7 @@ async fn netbird_inventory_is_opt_in_scoped_and_excludes_runtime_configuration()
     let (status, openapi) = request(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert!(openapi["paths"][INSTANCES].is_null());
+    assert!(openapi["paths"][PAUSE].is_null());
     child.kill().await?;
 
     store.save(
@@ -66,7 +69,7 @@ async fn netbird_inventory_is_opt_in_scoped_and_excludes_runtime_configuration()
             json!([{"key":"012345abcdef","name":"Fixture","group":"Demo","enable":true,"managed":true,"userspace":true}])
         );
     }
-    let (status, module) = request(admin, Method::GET, "/api/netbird/status", Some(&read)).await?;
+    let (status, module) = request(admin, Method::GET, STATUS, Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         module,
@@ -76,6 +79,22 @@ async fn netbird_inventory_is_opt_in_scoped_and_excludes_runtime_configuration()
     assert!(openapi["paths"][INSTANCES]["get"].is_object());
     assert!(openapi["paths"][INSTANCES]["post"].is_null());
     assert!(openapi["paths"]["/api/netbird/settings"].is_null());
+    assert_eq!(
+        openapi["paths"][PAUSE]["put"]["x-required-scope"],
+        "netbird:write"
+    );
+    assert_eq!(
+        mesh_inventory::request_with_credentials(
+            admin,
+            Method::PUT,
+            PAUSE,
+            Some((hyper::header::AUTHORIZATION, format!("Bearer {write}"))),
+            Some(json!({"paused": true})),
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(store.load_raw("netbird")?, original);
     assert!(!store.dir().join("netbird").exists());
     child.kill().await?;
@@ -89,7 +108,7 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     use hyper::header;
     use std::{process::Stdio, time::Duration};
     use tokio::{process::Command, time::timeout};
-    const STATUS: &str = "/api/netbird/status";
+    const DEADLINE: Duration = Duration::from_secs(10);
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     let binary = store.dir().join("trusted-netbird");
@@ -114,6 +133,7 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
     drop(accounts);
     let tokens = TokenManager::open(store.clone(), ["netbird".into()], std::time::Instant::now())?;
     let read = token(&tokens, "managed-netbird-reader", "netbird:read")?;
+    let write = token(&tokens, "managed-netbird-writer", "netbird:write")?;
     drop(tokens);
     store.save("ferrumgate", &json!({"restrictOutbound":true}))?;
     store.save("netbird", &json!({
@@ -121,12 +141,40 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
         "settings":{"programPath":binary},
         "instances":[{"key":"012345abcdef","enable":true,"setupKey":"fixture-netbird-setup-key"}],
     }))?;
+    let original = store.load_raw("netbird")?;
     let ready = store.dir().join("netbird/012345abcdef/fixture-ready");
     let (mut child, admin) = start(&store).await?;
-    let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
     assert_eq!(status["runtimeAvailable"], true);
+    assert_eq!(status["readOnly"], true);
     assert_eq!(status["instance"]["running"], false);
+    assert_eq!(status["instance"]["paused"], false);
     assert!(!ready.exists());
+
+    let pause = |credentials, body| {
+        mesh_inventory::request_with_credentials(admin, Method::PUT, PAUSE, credentials, Some(body))
+    };
+    let writer = || Some((header::AUTHORIZATION, format!("Bearer {write}")));
+    assert_eq!(
+        pause(None, json!({"paused": true})).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        pause(
+            Some((header::AUTHORIZATION, format!("Bearer {read}"))),
+            json!({"paused": true}),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        pause(writer(), json!({"paused": true, "key": "unconfigured"}))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
 
     let policy = |restricted| {
         let cookie = cookie.clone();
@@ -143,22 +191,22 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
             Ok::<_, anyhow::Error>(())
         }
     };
-    policy(false).await?;
-    let pid = timeout(Duration::from_secs(10), async {
+    let running_pid = || async {
         loop {
-            let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+            let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+            assert_eq!(code, StatusCode::OK);
             assert!(!status.to_string().contains("fixture-netbird-setup-key"));
             if let Some(pid) = status["instance"]["pid"].as_u64()
                 && ready.exists()
             {
+                assert_eq!(status["instance"]["running"], true);
+                assert_eq!(status["instance"]["paused"], false);
                 return Ok::<_, anyhow::Error>(pid.to_string());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    })
-    .await??;
-    policy(true).await?;
-    timeout(Duration::from_secs(10), async {
+    };
+    let wait_stopped = |pid: String| async move {
         while Command::new("kill")
             .args(["-0", &pid])
             .stderr(Stdio::null())
@@ -169,8 +217,49 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    };
+
+    policy(false).await?;
+    let pid = timeout(DEADLINE, running_pid()).await??;
+    for _ in 0..2 {
+        assert_eq!(
+            pause(writer(), json!({"paused": true})).await?,
+            (StatusCode::OK, json!({"paused": true}))
+        );
+    }
+    timeout(DEADLINE, wait_stopped(pid.clone())).await??;
+    std::fs::remove_file(&ready)?;
+    let assert_stopped = async |paused| {
+        let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(status["instance"]["paused"], paused);
+        assert_eq!(status["instance"]["running"], false);
+        assert!(status["instance"]["pid"].is_null());
+        assert!(!ready.exists());
+        Ok::<_, anyhow::Error>(())
+    };
+    assert_stopped(true).await?;
+    policy(true).await?;
+    policy(false).await?;
+    assert_stopped(true).await?;
+    policy(true).await?;
+    assert_eq!(
+        pause(writer(), json!({"paused": false})).await?,
+        (StatusCode::OK, json!({"paused": false}))
+    );
+    assert_stopped(false).await?;
+    assert!(
+        timeout(Duration::from_millis(200), running_pid())
+            .await
+            .is_err()
+    );
+
+    policy(false).await?;
+    let resumed = timeout(DEADLINE, running_pid()).await??;
+    assert_ne!(pid, resumed);
+    assert_eq!(store.load_raw("netbird")?, original);
+    policy(true).await?;
+    timeout(DEADLINE, wait_stopped(resumed)).await??;
     assert!(ready.exists());
     assert!(
         Command::new("kill")
@@ -179,10 +268,6 @@ async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
             .await?
             .success()
     );
-    assert!(
-        timeout(Duration::from_secs(10), child.wait())
-            .await??
-            .success()
-    );
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
     Ok(())
 }

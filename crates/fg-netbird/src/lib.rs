@@ -40,6 +40,7 @@ use tokio::sync::{RwLock, watch};
 
 pub use fg_proc::ManagedProcess;
 pub use inventory::{InstanceMetadata, InventoryStatus, NetBirdInventory};
+pub use managed::ManagedInstance;
 pub use model::{ExtraEnv, FileConfig, Instance, ProgramSettings};
 pub use routes::{PersistFn, RoutesState, mount};
 pub use runtime::{Deps, InstanceSnapshot, LoginState, Runtime};
