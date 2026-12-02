@@ -1,9 +1,16 @@
 #![cfg(all(unix, feature = "mod-notify"))]
 
-use std::{net::SocketAddr, process::Stdio, time::Duration};
+use std::{
+    net::SocketAddr,
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
-use fg_auth::AccountManager;
+use fg_auth::{
+    AccountManager,
+    token::{TokenInput, TokenManager},
+};
 use fg_config::ConfigStore;
 use http_body_util::BodyExt;
 use hyper::{Method, StatusCode, header};
@@ -35,13 +42,26 @@ async fn directory_webhook_draft_edits_audit_the_admin_without_recording_secrets
             {"key":"active","name":"Active","kind":"webhook","enable":true,"config":{"url":URL}}
         ]}),
     )?;
-    let (accounts, _) = AccountManager::open(store, Some("Fixture-notify$123"))?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-notify$123"))?;
     accounts.change_credentials("Fixture-notify$123", "operator", "Local-notify$Fixture123")?;
     let admin = accounts
         .login("operator", "Local-notify$Fixture123")?
         .context("fixture administrator session")?;
     let cookie = format!("gately_token={}", admin.token);
     drop(accounts);
+    let tokens = TokenManager::open(store, ["notify".into()], Instant::now())?;
+    let (_, token) = tokens.create(
+        TokenInput {
+            name: "notify-writer".into(),
+            scopes: vec!["notify:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
+    let bearer = format!("Bearer {token}");
+    drop(tokens);
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
         .args(["run", "-c"])
@@ -133,6 +153,16 @@ async fn directory_webhook_draft_edits_audit_the_admin_without_recording_secrets
     .await?;
     assert_eq!(response.status(), StatusCode::CONFLICT);
     response.into_body().collect().await?;
+    let mut token_update = put(TIMEOUT_PATH, update.clone())?;
+    token_update.headers_mut().remove(header::COOKIE);
+    token_update
+        .headers_mut()
+        .insert(header::AUTHORIZATION, bearer.parse()?);
+    // Authorization rejects the request before consuming its body.
+    let mut token_client = http_client(connect(addr).await?).await?;
+    let response = send(&mut token_client, token_update).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    response.into_body().collect().await?;
     let response = send(&mut client, put(TIMEOUT_PATH, update.clone())?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await?.to_bytes();
@@ -191,6 +221,7 @@ async fn directory_webhook_draft_edits_audit_the_admin_without_recording_secrets
     })
     .await??;
     assert!(!audit.contains(TOKEN));
+    assert!(!audit.contains(&token));
     assert!(!audit.contains(URL));
     child.kill().await?;
     Ok(())

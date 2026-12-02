@@ -274,7 +274,9 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
         && tail
             .strip_prefix("channels/")
             .and_then(|item| item.split_once('/'))
-            .is_some_and(|(key, action)| !key.is_empty() && action == "webhook-bearer")
+            .is_some_and(|(key, action)| {
+                !key.is_empty() && matches!(action, "webhook-bearer" | "webhook-timeout")
+            })
     {
         return Access::SessionOnly;
     }
