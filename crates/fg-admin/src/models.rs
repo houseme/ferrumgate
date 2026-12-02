@@ -9,11 +9,32 @@ pub struct RouteModels {
     pub(crate) parameters: Vec<Value>,
     pub(crate) request: Option<Value>,
     pub(crate) response: Option<Value>,
+    pub(crate) response_headers: serde_json::Map<String, Value>,
     pub(crate) success_status: Option<StatusCode>,
     pub(crate) stream: Option<StreamPolicy>,
 }
 
 impl RouteModels {
+    /// Documents an optional request header carrying a string value.
+    pub fn optional_header(mut self, name: &'static str, description: &'static str) -> Self {
+        self.parameters.push(json!({
+            "name": name, "in": "header", "required": false,
+            "description": description, "schema": {"type": "string"}
+        }));
+        self
+    }
+
+    /// Documents an optional header on the success response.
+    pub fn response_header(mut self, name: &'static str, description: &'static str) -> Self {
+        self.response_headers.insert(
+            name.to_owned(),
+            json!({
+                "description": description, "schema": {"type": "string"}
+            }),
+        );
+        self
+    }
+
     /// Documents the form-encoded fields of a query extractor.
     pub fn query<T: JsonSchema>(mut self) -> Self {
         let schema = schema::<T>(false);
@@ -21,13 +42,13 @@ impl RouteModels {
             .as_object()
             .expect("an API query model must have named fields");
         let required = schema["required"].as_array();
-        self.parameters = properties
-            .iter()
-            .map(|(name, field)| {
+        self.parameters
+            .retain(|parameter| parameter["in"] != "query");
+        self.parameters
+            .extend(properties.iter().map(|(name, field)| {
                 let required = required.is_some_and(|keys| keys.iter().any(|key| key == name));
                 json!({"name":name, "in":"query", "required":required, "schema":field})
-            })
-            .collect();
+            }));
         self
     }
 
