@@ -9,12 +9,15 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod schedule_editor;
+
 const TASKS_PATH: &str = "api/cron/tasks";
 const RUN_LOG_SOURCE: &str = "fg_core::cron";
 const RUN_LOG_LIMIT: usize = 20;
 const REMARK_MAX_CHARS: usize = 512;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 const TASK_HISTORY_LIMIT: usize = 20;
+const SPEC_MAX_BYTES: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -199,7 +202,7 @@ struct Remark<'a> {
 }
 
 #[derive(Deserialize)]
-struct RemarkAck {
+struct TaskAck {
     ok: bool,
 }
 
@@ -248,16 +251,53 @@ struct SchedulePreviewSnapshot {
     schedule: SchedulePreviewResult,
 }
 
+async fn fetch_preview(
+    spec: &str,
+    after: String,
+    time_zone: Option<&str>,
+) -> Result<SchedulePreviewSnapshot, Error> {
+    let request = SchedulePreviewRequest {
+        spec,
+        after: &after,
+        count: PREVIEW_MAX_OCCURRENCES,
+        time_zone,
+    };
+    let schedule = api::post::<SchedulePreviewResult>("api/cron/parse", &request)
+        .await?
+        .validate(&request)?;
+    Ok(SchedulePreviewSnapshot {
+        after,
+        time_zone: time_zone.map(str::to_owned),
+        schedule,
+    })
+}
+
 type TaskList = RwSignal<Option<Result<Vec<Task>, Error>>>;
 
-fn remark_path(key: &str) -> Option<String> {
+#[derive(Clone)]
+enum TaskEdit {
+    Remark(usize),
+    Schedule(String),
+}
+
+fn task_path(key: &str, action: &str) -> Option<String> {
     (!key.is_empty()
         && key != "batch-delete"
         && key.len() <= 64
         && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-    .then(|| format!("{TASKS_PATH}/{key}/remark"))
+    .then(|| format!("{TASKS_PATH}/{key}/{action}"))
+}
+
+fn remark_path(key: &str) -> Option<String> {
+    task_path(key, "remark")
+}
+
+fn task_by_key<'a>(tasks: &'a [Task], key: &str) -> Option<&'a Task> {
+    let mut matched = tasks.iter().filter(|task| task.key == key);
+    let task = matched.next()?;
+    matched.next().is_none().then_some(task)
 }
 
 fn read_notice(error: &Error) -> &'static str {
@@ -282,8 +322,8 @@ pub fn CronView(administrator: bool) -> impl IntoView {
     let tasks = TaskList::new(None);
     let query = RwSignal::new(String::new());
     let requested = RwSignal::new(1_usize);
-    let expanded = RwSignal::new(None::<usize>);
-    let editing = RwSignal::new(None::<usize>);
+    let expanded = RwSignal::new(None::<String>);
+    let editing = RwSignal::new(None::<TaskEdit>);
     let saving = RwSignal::new(false);
     let notice = RwSignal::new(None::<&'static str>);
     let matching = Memo::new(move |_| {
@@ -373,14 +413,23 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                     }
                 }))}
             </section>
-            {move || expanded.get().and_then(|index| tasks.with(|value| {
-                let task = value.as_ref()?.as_ref().ok()?.get(index)?;
+            {move || expanded.get().and_then(|key| tasks.with(|value| {
+                let task = task_by_key(value.as_ref()?.as_ref().ok()?, &key)?;
                 Some(history_view(task))
             }))}
-            {move || editing.get().and_then(|index| tasks.with_untracked(|value| {
-                let task = value.as_ref()?.as_ref().ok()?.get(index)?;
-                let path = remark_path(&task.key)?;
-                Some(remark_editor(task, path, index, tasks, editing, saving, notice))
+            {move || editing.get().and_then(|edit| tasks.with_untracked(|value| {
+                let rows = value.as_ref()?.as_ref().ok()?;
+                match edit {
+                    TaskEdit::Remark(index) => {
+                        let task = rows.get(index)?;
+                        let path = remark_path(&task.key)?;
+                        Some(remark_editor(task, path, index, tasks, editing, saving, notice).into_any())
+                    }
+                    TaskEdit::Schedule(key) => {
+                        let task = task_by_key(rows, &key)?;
+                        schedule_editor::editor(task, tasks, editing, saving, notice)
+                    }
+                }
             }))}
             {administrator.then(|| view! { <SchedulePreview/> })}
             <RunLogView/>
@@ -461,8 +510,8 @@ fn run_log_table(entries: &[RunLogEntry]) -> AnyView {
 fn task_row(
     task: &Task,
     index: usize,
-    expanded: RwSignal<Option<usize>>,
-    editing: RwSignal<Option<usize>>,
+    expanded: RwSignal<Option<String>>,
+    editing: RwSignal<Option<TaskEdit>>,
     saving: RwSignal<bool>,
     notice: RwSignal<Option<&'static str>>,
     administrator: bool,
@@ -478,6 +527,8 @@ fn task_row(
         "module-status"
     };
     let history_label = format!("执行记录 · {name}");
+    let key = task.key.clone();
+    let selected_key = key.clone();
     let edit = (administrator && remark_path(&task.key).is_some()).then(|| {
         let label = format!("编辑备注 · {name}");
         view! {
@@ -485,11 +536,12 @@ fn task_row(
                 on:click=move |_| {
                     if !saving.get_untracked() {
                         notice.set(None);
-                        editing.set(Some(index));
+                        editing.set(Some(TaskEdit::Remark(index)));
                     }
                 }>"编辑备注"</button>
         }
     });
+    let schedule = administrator.then(|| schedule_editor::button(task, editing, saving, notice));
     view! {
         <tr>
             <th scope="row">{name}</th><td>{remark}</td><td>{spec}</td>
@@ -497,13 +549,14 @@ fn task_row(
             <td>{next_run}</td>
             <td>
                 <button type="button" class="quiet" aria-label=history_label
-                    aria-expanded=move || if expanded.get() == Some(index) { "true" } else { "false" }
+                    aria-expanded=move || if expanded.with(|value| value.as_ref() == Some(&selected_key)) { "true" } else { "false" }
                     on:click=move |_| {
                         expanded.update(|current| {
-                            *current = (*current != Some(index)).then_some(index);
+                            *current = (current.as_ref() != Some(&key)).then(|| key.clone());
                         });
                     }>"执行记录"</button>
                 {edit}
+                {schedule}
             </td>
         </tr>
     }
@@ -562,7 +615,7 @@ fn remark_editor(
     path: String,
     index: usize,
     tasks: TaskList,
-    editing: RwSignal<Option<usize>>,
+    editing: RwSignal<Option<TaskEdit>>,
     saving: RwSignal<bool>,
     notice: RwSignal<Option<&'static str>>,
 ) -> impl IntoView + use<> {
@@ -571,7 +624,11 @@ fn remark_editor(
     let initial = task.remark.clone();
     let submit = move |event: leptos::ev::SubmitEvent| {
         event.prevent_default();
-        if saving.get_untracked() || editing.get_untracked() != Some(index) {
+        if saving.get_untracked()
+            || !editing.with_untracked(
+                |edit| matches!(edit, Some(TaskEdit::Remark(current)) if *current == index),
+            )
+        {
             return;
         }
         let Some(field) = input.get_untracked() else {
@@ -588,7 +645,7 @@ fn remark_editor(
         let path = path.clone();
         let remark = remark.to_owned();
         spawn_local(async move {
-            let message = match api::put::<RemarkAck>(&path, &Remark { remark: &remark }).await {
+            let message = match api::put::<TaskAck>(&path, &Remark { remark: &remark }).await {
                 Ok(ack) if ack.ok => {
                     let _ = editing.try_set(None);
                     let _ = tasks.try_update(move |value| {
@@ -656,20 +713,7 @@ fn SchedulePreview() -> impl IntoView {
         spawn_local(async move {
             let selected_zone = time_zone.trim();
             let selected_zone = (!selected_zone.is_empty()).then_some(selected_zone);
-            let request = SchedulePreviewRequest {
-                spec: spec.trim(),
-                after: &after,
-                count: PREVIEW_MAX_OCCURRENCES,
-                time_zone: selected_zone,
-            };
-            let outcome = api::post::<SchedulePreviewResult>("api/cron/parse", &request)
-                .await
-                .and_then(|outcome| outcome.validate(&request))
-                .map(|schedule| SchedulePreviewSnapshot {
-                    after,
-                    time_zone: selected_zone.map(str::to_owned),
-                    schedule,
-                });
+            let outcome = fetch_preview(spec.trim(), after, selected_zone).await;
             let _ = result.try_set(Some(outcome));
             let _ = pending.try_set(false);
         });
