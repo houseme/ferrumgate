@@ -228,8 +228,9 @@ const PROTOCOL_LISTENER_PREVIEW: &str = "x-ferrumgate-protoroute-preview";
 pub(crate) async fn preview_protocol_listener(
     path: &str,
     port: u16,
+    live: bool,
 ) -> Result<Option<String>, Error> {
-    let body = encode(&serde_json::json!({"port": port}))?;
+    let body = encode(&protocol_listener_body(port, live))?;
     let response = checked("POST", path, Some(body), None).await?;
     let findings = json::<Vec<serde::de::IgnoredAny>>(&response).await?;
     if !findings.is_empty() {
@@ -252,6 +253,7 @@ pub(crate) async fn preview_protocol_listener(
 pub(crate) async fn stage_protocol_listener(
     path: &str,
     port: u16,
+    live: bool,
     receipt: String,
 ) -> Result<(), Error> {
     #[derive(Deserialize)]
@@ -260,7 +262,7 @@ pub(crate) async fn stage_protocol_listener(
     }
 
     let body = RequestBody::Json(
-        serde_json::json!({"port": port}).to_string(),
+        protocol_listener_body(port, live).to_string(),
         None,
         Some(RequestHeader::ProtocolListenerPreview(receipt)),
     );
@@ -269,10 +271,33 @@ pub(crate) async fn stage_protocol_listener(
         .headers()
         .get("x-ferrumgate-activation")
         .map_err(|_| Error::BadResponse)?;
-    if !json::<Saved>(&response).await?.ok || activation.as_deref() != Some("restart") {
+    if !json::<Saved>(&response).await?.ok
+        || activation.as_deref() != Some(if live { "live" } else { "restart" })
+    {
         return Err(Error::BadResponse);
     }
     Ok(())
+}
+
+fn protocol_listener_body(port: u16, live: bool) -> serde_json::Value {
+    if live {
+        serde_json::json!({"port": port, "live": true})
+    } else {
+        serde_json::json!({"port": port})
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn protocol_listener_body_preserves_the_legacy_restart_shape() {
+    assert_eq!(
+        protocol_listener_body(1234, false),
+        serde_json::json!({"port": 1234})
+    );
+    assert_eq!(
+        protocol_listener_body(1234, true),
+        serde_json::json!({"port": 1234, "live": true})
+    );
 }
 
 pub(crate) async fn upload_backup_preflight<T: DeserializeOwned>(

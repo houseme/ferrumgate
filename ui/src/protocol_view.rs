@@ -12,6 +12,9 @@ mod listener_append;
 
 use listener_append::{Editor, ListenerAppend};
 
+const RULES_PATH: &str = "api/protoroute/rules";
+type RuleSnapshot = RwSignal<Option<Result<Vec<Rule>, Error>>>;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Rule {
@@ -24,9 +27,17 @@ struct Rule {
     listen_ports: String,
     listening: Option<bool>,
     auto_firewall: Option<bool>,
+    listeners: Option<Vec<Listener>>,
 }
 
 #[derive(Deserialize)]
+struct Listener {
+    protocol: Network,
+    port: u16,
+    listening: bool,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Network {
     Tcp,
@@ -81,13 +92,16 @@ fn notice(error: &Error) -> &'static str {
 
 #[component]
 pub fn ProtocolView(administrator: bool) -> impl IntoView {
-    let rules =
-        Action::new_local(|_: &()| async { api::get::<Vec<Rule>>("api/protoroute/rules").await });
+    let snapshot = RuleSnapshot::new(None);
+    let rules = Action::new_local(move |_: &()| async move {
+        let result = api::get::<Vec<Rule>>(RULES_PATH).await;
+        let _ = snapshot.try_set(Some(result));
+    });
     let query = RwSignal::new(String::new());
     let pager = Pager::new("gately.pageSize.protoroute");
-    let editor = administrator.then(Editor::new);
+    let editor = administrator.then(|| Editor::new(snapshot));
     Effect::new(move |_| {
-        rules.value().with(|snapshot| {
+        snapshot.with(|snapshot| {
             if let Some(Ok(rules)) = snapshot {
                 pager.clamp(|| query.with_untracked(|query| filter_rules(rules, query).len()));
             }
@@ -130,7 +144,7 @@ pub fn ProtocolView(administrator: bool) -> impl IntoView {
                             });
                         }/>
                 </div>
-                {move || rules.value().with(|snapshot| match snapshot.as_ref() {
+                {move || snapshot.with(|snapshot| match snapshot.as_ref() {
                     None => status("正在读取分流规则…").into_any(),
                     Some(Err(error)) => status(notice(error)).into_any(),
                     Some(Ok(rules)) if rules.is_empty() => status("暂无分流规则。").into_any(),
