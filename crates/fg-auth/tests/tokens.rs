@@ -36,11 +36,11 @@ fn conditional_update_preserves_usage_and_prevents_restoring_stale_grants() -> R
     let store = ConfigStore::open(dir.path())?;
     let tokens = TokenManager::open(store.clone(), domains(), Instant::now())?;
     let expires_at = Some(NOW + time::Duration::hours(1));
-    let original = TokenInput {
+    let original = || TokenInput {
         expires_at,
         ..input()
     };
-    let (view, raw) = tokens.create(original.clone(), NOW)?;
+    let (view, raw) = tokens.create(original(), NOW)?;
     let revision = view.update_revision.as_deref().context("update revision")?;
     tokens.authenticate(&raw, NOW, Some("192.0.2.5".parse()?))?;
     assert_eq!(
@@ -50,19 +50,20 @@ fn conditional_update_preserves_usage_and_prevents_restoring_stale_grants() -> R
 
     let reduced = TokenInput {
         scopes: vec!["logs:read".into()],
-        ..original.clone()
+        ..original()
     };
     let updated = tokens.update_if_revision(&view.id, reduced, revision, NOW)?;
     assert_ne!(updated.update_revision, view.update_revision);
     assert_eq!(updated.last_used_at, Some(NOW));
     let saved = store.load_raw("tokens")?;
     let stale = tokens
-        .update_if_revision(&view.id, original, revision, NOW)
-        .unwrap_err();
-    assert_eq!(
+        .update_if_revision(&view.id, original(), revision, NOW)
+        .err()
+        .context("stale update should fail")?;
+    assert!(matches!(
         stale.downcast_ref::<TokenChangeError>(),
-        Some(&TokenChangeError::UpdatePrecondition)
-    );
+        Some(TokenChangeError::UpdatePrecondition)
+    ));
     assert_eq!(store.load_raw("tokens")?, saved);
     assert_eq!(
         tokens.authenticate(&raw, NOW, None)?.scopes(),
