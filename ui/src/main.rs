@@ -639,7 +639,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Protocol => view! { <protocol_view::ProtocolView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),
             Route::Docker => view! { <docker_view::DockerView administrator/> }.into_any(),
-            Route::FileBrowser => view! { <filebrowser_view::FileBrowserView/> }.into_any(),
+            Route::FileBrowser => view! { <filebrowser_view::FileBrowserView administrator/> }.into_any(),
             Route::FileServices => view! { <file_services_view::FileServicesView/> }.into_any(),
             Route::Mounts => view! { <mounts_view::MountsView administrator/> }.into_any(),
             Route::Cron => view! { <cron_view::CronView administrator/> }.into_any(),

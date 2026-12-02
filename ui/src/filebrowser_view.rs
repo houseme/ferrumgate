@@ -6,6 +6,9 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, paginate},
 };
 
+mod runtime_policy;
+use runtime_policy::PolicyEditor;
+
 const INSTANCES_PATH: &str = "api/filebrowser/instances";
 const MAX_NAME_CHARS: usize = 128;
 
@@ -136,20 +139,23 @@ fn notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn FileBrowserView() -> impl IntoView {
+pub fn FileBrowserView(administrator: bool) -> impl IntoView {
     let instances =
         Action::new_local(|_: &()| async { api::get::<InstanceList>(INSTANCES_PATH).await });
     let page = RwSignal::new(1_usize);
     let selected = RwSignal::new(None::<SelectedInstance>);
+    let editor = PolicyEditor::new();
+    let busy = Memo::new(move |_| instances.pending().get() || editor.busy());
     instances.dispatch(());
 
     view! {
         <section class="overview configuration-view" aria-labelledby="filebrowser-heading">
             <div class="overview-heading">
                 <h1 id="filebrowser-heading">"File Browser"</h1>
-                <button type="button" class="quiet" disabled=move || instances.pending().get()
+                <button type="button" class="quiet" disabled=move || busy.get()
                     on:click=move |_| {
-                        if !instances.pending().get_untracked() {
+                        if !busy.get_untracked() {
+                            editor.reset();
                             selected.set(None);
                             instances.dispatch(());
                         }
@@ -169,7 +175,7 @@ pub fn FileBrowserView() -> impl IntoView {
                         Some(Ok(list)) if list.instances.is_empty() => view! {
                             <p class="list-empty" role="status">"暂无 File Browser 实例。"</p>
                         }.into_any(),
-                        Some(Ok(list)) => instance_table(&list.instances, page, selected, instances.pending()).into_any(),
+                        Some(Ok(list)) => instance_table(&list.instances, page, selected, busy, editor).into_any(),
                     })
                 }}
             </section>
@@ -180,7 +186,7 @@ pub fn FileBrowserView() -> impl IntoView {
                 instances.value().with(|value| {
                     let list = value.as_ref()?.as_ref().ok()?;
                     selected.with(|selection| selected_instance(&list.instances, page.get(), selection.as_ref()?)
-                        .map(instance_details))
+                        .map(|instance| instance_details(instance, editor, administrator)))
                 })
             }}
         </section>
@@ -191,7 +197,8 @@ fn instance_table(
     instances: &[Instance],
     page: RwSignal<usize>,
     selected: RwSignal<Option<SelectedInstance>>,
-    pending: Memo<bool>,
+    busy: Memo<bool>,
+    editor: PolicyEditor,
 ) -> impl IntoView + use<> {
     let window = paginate(instances, page.get(), DEFAULT_PAGE_SIZE);
     let current = window.number;
@@ -212,9 +219,10 @@ fn instance_table(
                 let label = format!("查看运行与访问策略 · {name}");
                 view! {
                     <button type="button" class="quiet" aria-label=label
-                        disabled=move || pending.get()
+                        disabled=move || busy.get()
                         on:click=move |_| {
-                            if !pending.get_untracked() {
+                            if !busy.get_untracked() {
+                                editor.reset();
                                 selected.set(Some(SelectedInstance { index, key: key.clone() }));
                             }
                         }>"查看详情"</button>
@@ -243,21 +251,31 @@ fn instance_table(
         </div>
         <div class="list-pagination" aria-label="File Browser 实例分页">
             <span role="status">{summary}</span>
-            <button type="button" class="quiet" disabled={current <= 1}
+            <button type="button" class="quiet" disabled=move || current <= 1 || busy.get()
                 on:click=move |_| {
-                    selected.set(None);
-                    page.set(current.saturating_sub(1));
+                    if !busy.get_untracked() {
+                        editor.reset();
+                        selected.set(None);
+                        page.set(current.saturating_sub(1));
+                    }
                 }>"上一页"</button>
-            <button type="button" class="quiet" disabled={current >= count}
+            <button type="button" class="quiet" disabled=move || current >= count || busy.get()
                 on:click=move |_| {
-                    selected.set(None);
-                    page.set(current.saturating_add(1));
+                    if !busy.get_untracked() {
+                        editor.reset();
+                        selected.set(None);
+                        page.set(current.saturating_add(1));
+                    }
                 }>"下一页"</button>
         </div>
     }
 }
 
-fn instance_details(instance: &Instance) -> impl IntoView + use<> {
+fn instance_details(
+    instance: &Instance,
+    editor: PolicyEditor,
+    administrator: bool,
+) -> impl IntoView + use<> {
     let title = format!("运行与访问策略 · {}", instance.display_name());
     let configured = instance.configuration_label();
     let runtime = instance.runtime_label();
@@ -277,8 +295,9 @@ fn instance_details(instance: &Instance) -> impl IntoView + use<> {
                 <div><dt>"运行状态"</dt><dd>{runtime}</dd></div>
                 {restarts.map(|count| view! { <div><dt>"进程重启次数"</dt><dd>{count}</dd></div> })}
                 {auth.map(|mode| view! { <div><dt>"配置的认证方式"</dt><dd>{mode}</dd></div> })}
-                {web_dav.map(|status| view! { <div><dt>"配置的 WebDAV"</dt><dd>{status}</dd></div> })}
+                {web_dav.map(|status| view! { <div><dt>"加载的 WebDAV"</dt><dd>{status}</dd></div> })}
             </dl>
+            {editor.view(&instance.key, administrator)}
         </section>
     }
 }
