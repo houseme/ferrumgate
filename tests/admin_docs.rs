@@ -140,6 +140,28 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
             serde_json::json!(["error"])
         );
     }
+    let replacement = &spec["paths"]["/api/portforward/rules/{key}"]["put"];
+    let parameters = replacement["parameters"]
+        .as_array()
+        .context("forwarding replacement parameters")?;
+    for name in [forward_header, "x-gately-confirm"] {
+        assert!(parameters.iter().any(|parameter| {
+            parameter["name"] == name
+                && parameter["in"] == "header"
+                && parameter["required"] == false
+        }));
+    }
+    assert_eq!(replacement["x-required-scope"], "portforward:write");
+    assert_eq!(
+        replacement["responses"]["200"]["headers"]["x-ferrumgate-activation"]["schema"]["type"],
+        "string"
+    );
+    for status in ["409", "428"] {
+        assert_eq!(
+            replacement["responses"][status]["content"]["application/json"]["schema"]["required"],
+            serde_json::json!(["error"])
+        );
+    }
     check_snapshots(spec, &markdown)?;
     Ok(())
 }
@@ -384,6 +406,17 @@ fn api_docs_exports_selected_tunnel_inventory_routes_without_loading_deployment(
         } else {
             assert!(spec["paths"][preflight].is_null());
         }
+        let activation = "/api/cloudflared/settings/activation";
+        assert_eq!(markdown.contains(activation), expected[1]);
+        if expected[1] {
+            let operations = &spec["paths"][activation];
+            assert_eq!(operations["get"]["x-required-scope"], "cloudflared:read");
+            assert_eq!(operations["get"]["x-token-allowed"], true);
+            assert_eq!(operations["put"]["x-required-scope"], "!denied");
+            assert_eq!(operations["put"]["x-token-allowed"], false);
+        } else {
+            assert!(spec["paths"][activation].is_null());
+        }
         let enabled = "/api/frp/clients/{key}/enabled";
         assert_eq!(markdown.contains(enabled), expected[0]);
         if expected[0] {
@@ -489,8 +522,7 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                 .filter(|route| route.starts_with(&prefix))
                 .collect();
             if selected.contains(&provider) {
-                let pause = usize::from(matches!(provider, "tailscale" | "netbird"));
-                assert_eq!(routes.len(), expected_routes.len() + pause);
+                assert_eq!(routes.len(), expected_routes.len() + 1);
                 for route in &expected_routes {
                     assert!(markdown.contains(route.as_str()));
                     assert_eq!(
@@ -499,15 +531,13 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                     );
                     assert_eq!(paths[route]["get"]["x-token-allowed"], true);
                 }
-                if pause != 0 {
-                    let route = format!("{prefix}instance/pause");
-                    assert!(markdown.contains(&route));
-                    assert_eq!(
-                        paths[&route]["put"]["x-required-scope"],
-                        format!("{provider}:write")
-                    );
-                    assert_eq!(paths[&route]["put"]["x-token-allowed"], true);
-                }
+                let route = format!("{prefix}instance/pause");
+                assert!(markdown.contains(&route));
+                assert_eq!(
+                    paths[&route]["put"]["x-required-scope"],
+                    format!("{provider}:write")
+                );
+                assert_eq!(paths[&route]["put"]["x-token-allowed"], true);
             } else {
                 assert!(routes.is_empty(), "unexpected routes for {provider}");
             }
@@ -896,6 +926,7 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
         "/api/webterminal/security/host-key-check/{key}",
         "/api/webterminal/security/sftp-check/{key}",
         "/api/webterminal/security/sftp-directory-check/{key}",
+        "/api/webterminal/security/sftp-directory-list/{key}",
     ];
 
     for modules in [
@@ -958,6 +989,10 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                 assert_eq!(operations["post"]["x-required-scope"], "!denied");
                 assert_eq!(operations["post"]["x-token-allowed"], false);
             }
+        }
+        if modules.contains(&"webterminal") {
+            let listing = &paths["/api/webterminal/security/sftp-directory-list/{key}"]["post"];
+            assert_eq!(listing["x-upload-max-bytes"], 1);
         }
         assert!(spec["paths"]["/api/filebrowser/settings"].is_null());
     }
