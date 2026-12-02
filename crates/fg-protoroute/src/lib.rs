@@ -13,7 +13,7 @@ pub mod runtime;
 pub mod sniff;
 pub mod validate;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -31,11 +31,18 @@ use crate::runtime::Manager;
 
 /// External capability supplied by the optional port-knock module (WP-54).
 pub trait KnockProvider: Send + Sync {
+    /// Returns whether a configuration reference names an enabled rule.
+    fn has_rule(&self, rule_key: &str) -> bool;
     /// Returns whether `peer` currently holds a live knock grant for `rule_key`.
-    fn is_open(&self, rule_key: &str, peer: IpAddr) -> bool;
+    fn is_open(&self, rule_key: &str, peer: IpAddr, listen_port: u16) -> bool;
 
     /// Hands a captured SPA knock packet received over TCP to the knock module.
-    fn handle_spa(&self, peer: IpAddr, listen_port: u16, packet: &[u8]);
+    fn handle_spa<'a>(
+        &'a self,
+        peer: SocketAddr,
+        listen_port: u16,
+        packet: &'a [u8],
+    ) -> fg_core::check::BoxFut<'a, ()>;
 }
 
 /// External capabilities injected by the host binary (conventions §3.4).
@@ -75,16 +82,19 @@ impl Module {
         })
     }
 
-    /// Prepares the explicit directory-mode configuration without external
-    /// firewall or knock capabilities.
+    /// Prepares the explicit directory-mode configuration.
     pub fn configured(store: Arc<ConfigStore>) -> Result<Option<Self>> {
+        Self::configured_with(store, Deps::default())
+    }
+
+    pub fn configured_with(store: Arc<ConfigStore>, deps: Deps) -> Result<Option<Self>> {
         let Loaded::Found(config) = store.load::<FileConfig>(CONFIG_NAME)? else {
             return Ok(None);
         };
-        let config = validate::normalize_managed(config)?;
+        let config = validate::normalize_managed_with_knock(config, deps.knock.as_deref())?;
         Ok(Some(Self {
             store,
-            manager: Arc::new(Manager::new(config, Deps::default())),
+            manager: Arc::new(Manager::new(config, deps)),
             shutdown_grace: model::limits::MANAGED_SHUTDOWN_GRACE,
         }))
     }

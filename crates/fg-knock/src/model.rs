@@ -59,8 +59,8 @@ pub mod limits {
     /// Bound for the per-source limiter table (FerrumGate protection;
     /// full-token sources are evicted idlest-first).
     pub const RATE_SOURCES_MAX: usize = 65_536;
-    /// In-memory replay cache bound (FerrumGate protection; the cache is
-    /// cleared wholesale when full — knocks remain valid while unexpired).
+    /// In-memory replay cache bound. Admission stops at capacity until
+    /// expired records can be removed.
     pub const REPLAY_CACHE_MAX: usize = 65_536;
     /// Invalid-authentication log summary cadence.
     pub const FAILED_SUMMARY_INTERVAL: Duration = Duration::from_secs(60);
@@ -97,6 +97,9 @@ pub struct FileConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct Settings {
+    /// Start the explicitly configured directory-mode authorization receiver.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub runtime_enable: bool,
     /// UDP knock port; `0` disables the UDP listener.
     pub port: u16,
     /// Sync firewall blocks for rules with `firewall` enabled (WP-51).
@@ -113,6 +116,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            runtime_enable: false,
             port: limits::UDP_PORT_DEFAULT,
             auto_firewall: true,
             allow_lan: limits::ALLOW_LAN_DEFAULT,

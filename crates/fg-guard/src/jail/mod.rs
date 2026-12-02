@@ -578,7 +578,7 @@ impl JailEngine {
             &compiled.jail,
             &compiled.counter,
             ip,
-            line_reason(line),
+            line_reason(&compiled.jail.name),
             &snapshot.ignore,
         );
     }

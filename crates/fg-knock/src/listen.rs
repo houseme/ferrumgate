@@ -24,6 +24,15 @@ pub async fn run_udp(
     token: CancellationToken,
 ) -> anyhow::Result<()> {
     let socket = bind(port).await?;
+    serve_udp(engine, socket, token).await
+}
+
+pub async fn serve_udp(
+    engine: Arc<Engine>,
+    socket: UdpSocket,
+    token: CancellationToken,
+) -> anyhow::Result<()> {
+    let port = socket.local_addr()?.port();
     tracing::info!(target: "fg_knock", port, "敲门监听已启动");
     let mut summary = tokio::time::interval(Duration::from_secs(30));
     summary.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -55,8 +64,23 @@ pub async fn run_udp(
     Ok(())
 }
 
+pub async fn serve_until_drain(
+    engine: Arc<Engine>,
+    socket: UdpSocket,
+    mut drain: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    if *drain.borrow() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = drain.wait_for(|stop| *stop) => Ok(()),
+        result = serve_udp(engine, socket, CancellationToken::new()) => result,
+    }
+}
+
 /// Binds the knock port dual-stack when possible, IPv4 otherwise.
-async fn bind(port: u16) -> anyhow::Result<UdpSocket> {
+pub async fn bind(port: u16) -> anyhow::Result<UdpSocket> {
     match UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, port)).await {
         Ok(socket) => Ok(socket),
         Err(v6_error) => UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port))

@@ -5,7 +5,7 @@
 //! restart invalidates all earlier traffic and the cache cannot be
 //! circumvented by restarting the server.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -39,8 +39,8 @@ pub struct ReplayCache {
 
 #[derive(Default)]
 struct Seen {
-    set: HashSet<ReplayKey>,
-    order: VecDeque<ReplayKey>,
+    keys: HashSet<ReplayKey>,
+    pruned_before: Option<i64>,
 }
 
 impl ReplayCache {
@@ -71,30 +71,31 @@ impl ReplayCache {
     }
 
     /// Records a key; returns false when it was already present (a
-    /// replay). The cache is bounded: when full it is cleared wholesale
-    /// (documented in `limits::REPLAY_CACHE_MAX`).
+    /// replay) or when the bounded cache cannot admit another key.
     pub fn record(&self, key: ReplayKey) -> bool {
+        self.record_since(key, i64::MIN)
+    }
+
+    pub fn record_since(&self, key: ReplayKey, oldest_timestamp: i64) -> bool {
         let mut seen = self.seen.lock().expect("replay cache");
-        if seen.set.contains(&key) {
-            return false;
+        if seen.keys.len() >= limits::REPLAY_CACHE_MAX
+            && seen.pruned_before != Some(oldest_timestamp)
+        {
+            seen.keys
+                .retain(|entry| entry.timestamp >= oldest_timestamp);
+            seen.pruned_before = Some(oldest_timestamp);
         }
-        if seen.set.len() >= limits::REPLAY_CACHE_MAX {
-            seen.set.clear();
-            seen.order.clear();
-        }
-        seen.set.insert(key.clone());
-        seen.order.push_back(key);
-        true
+        seen.keys.len() < limits::REPLAY_CACHE_MAX && seen.keys.insert(key)
     }
 
     /// Whether the key was already used.
     pub fn contains(&self, key: &ReplayKey) -> bool {
-        self.seen.lock().expect("replay cache").set.contains(key)
+        self.seen.lock().expect("replay cache").keys.contains(key)
     }
 
     /// Entries currently cached (observability).
     pub fn len(&self) -> usize {
-        self.seen.lock().expect("replay cache").set.len()
+        self.seen.lock().expect("replay cache").keys.len()
     }
 
     pub fn is_empty(&self) -> bool {

@@ -8,14 +8,14 @@ use fg_auth::{
     token::{TokenInput, TokenManager},
 };
 use fg_config::ConfigStore;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Full, StreamBody};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     process::{Child, Command},
     time::timeout,
 };
@@ -53,6 +53,97 @@ async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     })
     .await??;
     Ok((child, address))
+}
+
+#[tokio::test]
+async fn directory_waf_blocks_before_upstream_and_preserves_partial_uploads() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    AccountManager::open(store.clone(), Some("Fixture-waf$321"))?;
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let target = format!("http://{}", backend.local_addr()?);
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let gateway = reserved.local_addr()?;
+    store.save("webservice", &json!({
+        "settings":{"enable":true},
+        "listeners":[{
+            "key":"edge", "enable":true, "listenIp":"127.0.0.1", "port":gateway.port(),
+            "sites":[
+                {"key":"block", "domains":["block.test"], "siteType":"proxy", "targets":[target], "waf":"deny"},
+                {"key":"partial", "domains":["partial.test"], "siteType":"proxy", "targets":[target], "waf":"partial"}
+            ]
+        }]
+    }))?;
+    store.save("waf", &json!({"instances":[{
+        "key":"deny", "name":"Fixture reject", "enable":true, "bodyLimitMb":1,
+        "ruleSets":[
+            {"enable":true,"kind":"crs","param":"*"},
+            {"enable":true,"kind":"custom","param":
+                "SecRule REQUEST_HEADERS:X-Ferrumgate-Fixture \"@streq deny\" \"id:10001,phase:1,deny,status:403\""}
+        ]
+    },{
+        "key":"partial", "name":"Fixture partial", "enable":true, "bodyLimitMb":1,
+        "bodyLimitAction":"partial",
+        "ruleSets":[{"enable":true,"kind":"crs","param":"*"}]
+    }]}))?;
+    drop(reserved);
+    let (mut child, _) = start(&store).await?;
+    let upstream = tokio::spawn(async move {
+        let (stream, _) = backend.accept().await?;
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(
+                TokioIo::new(stream),
+                hyper::service::service_fn(|request: Request<hyper::body::Incoming>| async move {
+                    let bytes = request.into_body().collect().await?.to_bytes();
+                    Ok::<_, hyper::Error>(hyper::Response::new(Full::new(bytes)))
+                }),
+            )
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let send = |host: &'static str, marker: &'static str, payload: Vec<Bytes>| async move {
+        timeout(DEADLINE, async move {
+            let stream = TcpStream::connect(gateway).await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            let frames =
+                futures_util::stream::iter(payload.into_iter().map(|bytes| {
+                    Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(bytes))
+                }));
+            let response = sender
+                .send_request(
+                    Request::post("/upload")
+                        .header(header::HOST, host)
+                        .header(header::CONNECTION, "close")
+                        .header("x-ferrumgate-fixture", marker)
+                        .body(StreamBody::new(frames))?,
+                )
+                .await?;
+            Ok::<_, anyhow::Error>((
+                response.status(),
+                response.into_body().collect().await?.to_bytes(),
+            ))
+        })
+        .await?
+    };
+    let (blocked, _) = send("block.test", "deny", vec![Bytes::from_static(b"fixture")]).await?;
+    assert_eq!(blocked, StatusCode::FORBIDDEN);
+    let payload = Bytes::from(vec![b'a'; 1024 * 1024 + 128]);
+    let (oversize, _) = send("block.test", "allow", vec![payload.clone()]).await?;
+    assert_eq!(oversize, StatusCode::PAYLOAD_TOO_LARGE);
+    let (passed, body) = send(
+        "partial.test",
+        "allow",
+        vec![payload.clone(), Bytes::from_static(b"end")],
+    )
+    .await?;
+    assert_eq!(passed, StatusCode::OK);
+    assert_eq!(&body[..payload.len()], payload.as_ref());
+    assert_eq!(&body[payload.len()..], b"end");
+    child.kill().await?;
+    timeout(DEADLINE, upstream).await???;
+    Ok(())
 }
 
 async fn request(

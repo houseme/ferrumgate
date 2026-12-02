@@ -27,29 +27,44 @@ pub fn spawn_with(
 ) -> AbortHandle {
     let jail_key = jail_key.to_owned();
     let path = path.to_owned();
-    tokio::spawn(async move {
-        let mut tail = super::tail::Tail::new(&path);
-        loop {
-            match tail.poll() {
-                Ok(lines) => {
-                    for line in lines {
-                        engine.on_line(&jail_key, &line);
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        module = "guard",
-                        jail = %jail_key,
-                        path = %path,
-                        %error,
-                        "reading the jail log file failed"
-                    );
+    tokio::spawn(run(engine, jail_key, path, interval)).abort_handle()
+}
+
+pub(crate) async fn run(
+    engine: Arc<JailEngine>,
+    jail_key: String,
+    path: String,
+    interval: Duration,
+) {
+    let mut tail = super::tail::Tail::new(&path);
+    loop {
+        let Ok((next, result)) = tokio::task::spawn_blocking(move || {
+            let result = tail.poll();
+            (tail, result)
+        })
+        .await
+        else {
+            return;
+        };
+        tail = next;
+        match result {
+            Ok(lines) => {
+                for line in lines {
+                    engine.on_line(&jail_key, &line);
                 }
             }
-            tokio::time::sleep(interval).await;
+            Err(error) => {
+                tracing::warn!(
+                    module = "guard",
+                    jail = %jail_key,
+                    path = %path,
+                    %error,
+                    "reading the jail log file failed"
+                );
+            }
         }
-    })
-    .abort_handle()
+        tokio::time::sleep(interval).await;
+    }
 }
 
 #[cfg(test)]

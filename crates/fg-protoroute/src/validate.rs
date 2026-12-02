@@ -49,6 +49,13 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
 /// broaden, then validate the resulting TCP configuration with no firewall
 /// or knock capabilities.
 pub fn normalize_managed(config: FileConfig) -> Result<FileConfig> {
+    normalize_managed_with_knock(config, None)
+}
+
+pub fn normalize_managed_with_knock(
+    config: FileConfig,
+    knock: Option<&dyn crate::KnockProvider>,
+) -> Result<FileConfig> {
     ensure!(
         config.rules.len() <= limits::RULES_MAX,
         "too many protocol routing rules"
@@ -108,7 +115,7 @@ pub fn normalize_managed(config: FileConfig) -> Result<FileConfig> {
         );
     }
     let config = normalize(config);
-    let problems = validate_with_caps(&config, false);
+    let problems = validate_with_caps(&config, knock.is_some());
     // Validation of legacy fields can carry arbitrary operator-entered text.
     // Report the count here rather than logging untrusted field values.
     ensure!(
@@ -124,6 +131,22 @@ pub fn normalize_managed(config: FileConfig) -> Result<FileConfig> {
                 .any(|rule| rule.enable && rule.auto_firewall),
         "protocol routing autoFirewall requires the firewall runtime"
     );
+    if let Some(knock) = knock {
+        for rule in config.rules.iter().filter(|rule| rule.enable) {
+            ensure!(
+                rule.knock
+                    .iter()
+                    .chain(
+                        rule.routes
+                            .iter()
+                            .filter(|route| !route.disabled)
+                            .filter_map(|route| route.knock.as_ref())
+                    )
+                    .all(|key| knock.has_rule(key)),
+                "protocol routing references an unavailable knock rule"
+            );
+        }
+    }
     Ok(config)
 }
 

@@ -82,11 +82,38 @@ impl fmt::Display for Proto {
 }
 
 /// One requested port (`proto/port` inside the message body).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct Access {
     pub proto: Proto,
     pub port: u16,
+}
+
+impl<'de> Deserialize<'de> for Access {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            proto: Proto,
+            port: u16,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum AccessValue {
+            Fields(Fields),
+            Text(String),
+        }
+
+        match AccessValue::deserialize(deserializer)? {
+            AccessValue::Fields(Fields { proto, port }) => Ok(Self::new(proto, port)),
+            AccessValue::Text(text) => text
+                .trim()
+                .split_once('/')
+                .and_then(|(proto, port)| Some(Self::new(Proto::parse(proto)?, port.parse().ok()?)))
+                .filter(|access| access.port != 0)
+                .ok_or_else(|| serde::de::Error::custom("expected tcp/port or udp/port")),
+        }
+    }
 }
 
 impl Access {
