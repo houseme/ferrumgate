@@ -33,6 +33,7 @@ use super::listener_preflight::{preview_header, preview_mac, receipt};
 mod panel_admin;
 mod primary_port;
 mod shared_auth;
+mod upstream_ca;
 
 const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:web-listeners-enable:v1\0";
 const CONFIG: &str = "webservice";
@@ -131,6 +132,7 @@ pub(super) fn mount(
     let router = panel_admin::mount(router, state.clone());
     let router = shared_auth::mount(router, state.clone());
     let router = primary_port::mount(router, state.clone());
+    let router = upstream_ca::mount(router, state.clone());
     router
         .upload_route(
             Method::POST,

@@ -9,6 +9,7 @@ use crate::{
 
 mod site_stats;
 mod topology;
+mod upstream_ca;
 mod waf_policy;
 
 const LISTENERS_PATH: &str = "api/webservice/listeners";
@@ -280,6 +281,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
     let sites = RwSignal::new(Load::<Vec<Site>>::Pending);
     let selected = RwSignal::new(None::<(String, String, bool)>);
     let statistics_site = RwSignal::new(None::<(String, String)>);
+    let ca_site = RwSignal::new(None::<(String, String)>);
     let listener_query = RwSignal::new(String::new());
     let site_query = RwSignal::new(String::new());
     let listener_page = RwSignal::new(1_usize);
@@ -319,6 +321,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
             }
             if next != previous {
                 statistics_site.set(None);
+                ca_site.set(None);
                 if next.is_none() {
                     sites.set(Load::Pending);
                     site_query.set(String::new());
@@ -350,6 +353,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                     on:click=move |_| {
                         if !busy.get_untracked() {
                             statistics_site.set(None);
+                            ca_site.set(None);
                             load(listeners, busy, LISTENERS_PATH.to_owned());
                         }
                     }>"刷新监听器"</button>
@@ -399,6 +403,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                                 if !busy.get_untracked() && let Some(path) = &path {
                                                     batch(|| {
                                                         statistics_site.set(None);
+                                                        ca_site.set(None);
                                                         if !selected.with_untracked(|current| {
                                                             current.as_ref().is_some_and(|(current_key, _, _)| current_key == &key)
                                                         }) {
@@ -440,6 +445,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                     let path = sites_path(key);
                     let name = name.clone();
                     let listener = key.clone();
+                    let ca_listener = listener.clone();
                     let enabled = *enabled;
                     view! {
                         <div class="configuration-toolbar">
@@ -448,6 +454,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                 on:click=move |_| {
                                     if !busy.get_untracked() && let Some(path) = &path {
                                         statistics_site.set(None);
+                                        ca_site.set(None);
                                         load(sites, busy, path.clone());
                                     }
                                 }>"刷新站点"</button>
@@ -462,10 +469,13 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                                 }/>
                         </div>
                         {move || sites.with(|result| {
-                            sites_table(result, &site_query.get(), site_page, enabled, statistics_site)
+                            sites_table(result, &site_query.get(), site_page, enabled, statistics_site, ca_site)
                         })}
                         {move || statistics_site.get().map(|(site, name)| {
                             view! { <site_stats::SiteStats listener=listener.clone() site name/> }
+                        })}
+                        {move || ca_site.get().map(|(site, name)| {
+                            view! { <upstream_ca::UpstreamCa listener=ca_listener.clone() site name administrator/> }
                         })}
                     }.into_any()
                 })}
@@ -1639,6 +1649,7 @@ fn sites_table(
     requested: RwSignal<usize>,
     listener_enabled: bool,
     statistics_site: RwSignal<Option<(String, String)>>,
+    ca_site: RwSignal<Option<(String, String)>>,
 ) -> AnyView {
     let rows = match result {
         Load::Pending => return status("正在读取站点…").into_any(),
@@ -1677,13 +1688,33 @@ fn sites_table(
                             }>"查看统计"</button>
                     }
                 });
+            let trust = (listener_enabled
+                && site.enable
+                && kind.trim() == "proxy"
+                && site_stats::valid_key(&site.key))
+            .then(|| {
+                let key = site.key.clone();
+                let site_name = name.clone();
+                let pressed_key = key.clone();
+                view! {
+                    <button class="quiet" type="button"
+                        aria-pressed=move || ca_site.with(|current| current.as_ref()
+                            .is_some_and(|(key, _)| key == &pressed_key)).to_string()
+                        on:click=move |_| {
+                            if !ca_site.with_untracked(|current| current.as_ref()
+                                .is_some_and(|(selected_key, _)| selected_key == &key)) {
+                                ca_site.set(Some((key.clone(), site_name.clone())));
+                            }
+                        }>"上游 CA"</button>
+                }
+            });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
                     <td class="site-domains">{domains}</td>
                     <td>{kind}</td>
                     <td>{enabled_badge(site.enable)}</td>
-                    <td>{statistics}</td>
+                    <td>{statistics}{trust}</td>
                 </tr>
             }
         })
@@ -1692,7 +1723,7 @@ fn sites_table(
         <div class="configuration-table">
             <table>
                 <thead><tr><th scope="col">"名称"</th><th scope="col">"域名"</th>
-                        <th scope="col">"类型"</th><th scope="col">"状态"</th><th scope="col">"统计"</th></tr></thead>
+                        <th scope="col">"类型"</th><th scope="col">"状态"</th><th scope="col">"操作"</th></tr></thead>
                 <tbody>{rendered}</tbody>
             </table>
         </div>

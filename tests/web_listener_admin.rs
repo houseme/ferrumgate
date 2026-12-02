@@ -33,6 +33,8 @@ mod panel;
 mod static_options;
 #[path = "web_listener_admin/timeout_options.rs"]
 mod timeout_options;
+#[path = "web_listener_admin/upstream_ca.rs"]
+mod upstream_ca;
 
 use common::{DEADLINE, TestBody, connect, free_tcp_ports, full, get, http_client, request, send};
 
