@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     process::{Child, Command},
     time::timeout,
 };
@@ -126,6 +126,8 @@ async fn terminal_inventory_is_opt_in_scoped_and_never_exposes_credentials_or_se
     assert!(openapi["paths"][CONNECTIONS].is_null());
     child.kill().await?;
 
+    let target = TcpListener::bind("127.0.0.1:0").await?;
+    let fingerprint = format!("SHA256:{}", "A".repeat(43));
     store.save(
         "webterminal",
         &json!({
@@ -140,8 +142,42 @@ async fn terminal_inventory_is_opt_in_scoped_and_never_exposes_credentials_or_se
                 "proxy":{"kind":"http","host":"local.example.test","password":"fixture-secret-proxy"},
                 "env":[["TOKEN","fixture-secret-env"]],
                 "shortcuts":[{"name":"test","command":"fixture-secret-command"}]
+            }, {
+                "key": "012345abcde0",
+                "kind": "ssh",
+                "host": "127.0.0.1",
+                "port": target.local_addr()?.port(),
+                "username": "fixture-secret-user",
+                "hostKey":{"keyType":"ed25519", "fingerprint": fingerprint},
+                "auth":{"kind":"key", "keyFile":"fixture-secret-file-that-does-not-exist"}
+            }, {
+                "key": "012345abcde1",
+                "kind": "ssh",
+                "host": "127.0.0.1",
+                "hostKey":{"fingerprint": fingerprint},
+                "auth":{"kind":"preset", "preset":"fixture-secret-missing-preset"}
+            }, {
+                "key": "012345abcde2",
+                "kind": "ssh",
+                "host": "127.0.0.1",
+                "hostKey":{"fingerprint": fingerprint},
+                "auth":{"kind":"preset", "preset":"fedcba543210"}
+            }, {
+                "key": "012345abcde3",
+                "kind": "ssh",
+                "host": "127.0.0.1",
+                "hostKey":{"fingerprint": format!("{fingerprint}=")}
+            }, {
+                "key": "012345abcde4",
+                "kind": "telnet",
+                "host": "127.0.0.1"
+            }, {
+                "key": "012345abcde5",
+                "kind": "ssh",
+                "enable": false,
+                "host": "127.0.0.1"
             }],
-            "credentials": [{"key":"fedcba543210","name":"Fixture preset","password":"fixture-secret-password"}],
+            "credentials": [{"key":"fedcba543210","name":"Fixture preset","username":"fixture-secret-preset-user","password":"fixture-secret-password"}],
             "security":{"twoFaSecret":"fixture-secret-totp"}
         }),
     )?;
@@ -162,7 +198,15 @@ async fn terminal_inventory_is_opt_in_scoped_and_never_exposes_credentials_or_se
         assert_eq!(status, StatusCode::OK);
         assert_eq!(connections[0]["host"], "terminal.example.test");
         assert_eq!(connections[0]["port"], 22);
+        assert_eq!(connections[0]["sshPrerequisites"], "missingHostKey");
+        assert_eq!(connections[1]["sshPrerequisites"], "configured");
+        assert_eq!(connections[2]["sshPrerequisites"], "invalidPreset");
+        assert_eq!(connections[3]["sshPrerequisites"], "configured");
+        assert_eq!(connections[4]["sshPrerequisites"], "invalidHostKey");
+        assert_eq!(connections[5]["sshPrerequisites"], "unsupportedProtocol");
+        assert_eq!(connections[6]["sshPrerequisites"], "disabled");
         assert!(!connections.to_string().contains("fixture-secret"));
+        assert!(!connections.to_string().contains(&fingerprint));
         let (status, presets) = request(
             admin,
             Method::GET,
@@ -182,6 +226,12 @@ async fn terminal_inventory_is_opt_in_scoped_and_never_exposes_credentials_or_se
         request(admin, Method::GET, "/api/webterminal/status", Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(support["sessionsAvailable"], false);
+    assert!(
+        timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err(),
+        "checking stored SSH prerequisites opened a target connection"
+    );
     let (_, openapi) = request(admin, Method::GET, "/api/openapi.json", Some(&write)).await?;
     assert!(openapi["paths"][CONNECTIONS]["get"].is_object());
     assert!(openapi["paths"][CONNECTIONS]["post"].is_null());
