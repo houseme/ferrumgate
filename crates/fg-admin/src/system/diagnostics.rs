@@ -3,6 +3,7 @@
 use std::{
     io::{Cursor, Write},
     sync::Arc,
+    time::SystemTime,
 };
 
 use axum::{
@@ -11,6 +12,7 @@ use axum::{
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use fg_config::{ConfigStore, confirm::GuardedRollbackPhase};
 use fg_core::{
     features::LOCALES,
     sysstat::{Procfs, Sysstat},
@@ -31,6 +33,7 @@ const MAX_ARCHIVE_BYTES: usize = 32 * 1024;
 const README: &str = "FerrumGate diagnostics\n\n\
     summary.json describes the build, process start time, current process counters, and module totals.\n\
     When available, configFilesystem reports the configuration volume's total and available bytes.\n\
+    guardedChange reports the phase of a guarded write without its revision or contents.\n\
     modules.json lists individual module states.\n\
     The bundle is generated locally from selected runtime facts.\n";
 
@@ -63,7 +66,12 @@ impl DiagnosticsFile {
 }
 
 /// Both formats share the route's administrator session and audit policy.
-pub(super) fn mount(router: ApiRouter, source: Arc<SummarySource>, uptime: Uptime) -> ApiRouter {
+pub(super) fn mount(
+    router: ApiRouter,
+    source: Arc<SummarySource>,
+    store: Arc<ConfigStore>,
+    uptime: Uptime,
+) -> ApiRouter {
     let workers = Arc::new(Semaphore::new(MAX_INFLIGHT));
     let mut models = RouteModels::default()
         .query::<DiagnosticsQuery>()
@@ -81,7 +89,7 @@ pub(super) fn mount(router: ApiRouter, source: Arc<SummarySource>, uptime: Uptim
             run_blocking(
                 &workers,
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "diagnostics busy"),
-                move || respond(&source, preview, uptime.seconds()),
+                move || respond(&source, &store, preview, uptime.seconds()),
             )
             .await?
         },
@@ -103,10 +111,11 @@ impl DiagnosticsQuery {
 
 fn respond(
     source: &SummarySource,
+    store: &ConfigStore,
     preview: bool,
     uptime_seconds: u64,
 ) -> Result<Response, ApiError> {
-    let bundle = collect(source, uptime_seconds)?;
+    let bundle = collect(source, store, uptime_seconds)?;
     if preview {
         return Ok(Json(bundle).into_response());
     }
@@ -125,7 +134,11 @@ fn respond(
         .into_response())
 }
 
-fn collect(source: &SummarySource, uptime_seconds: u64) -> Result<DiagnosticsPreview, ApiError> {
+fn collect(
+    source: &SummarySource,
+    store: &ConfigStore,
+    uptime_seconds: u64,
+) -> Result<DiagnosticsPreview, ApiError> {
     let modules = source.module_states();
     let count = |status| {
         modules
@@ -134,7 +147,7 @@ fn collect(source: &SummarySource, uptime_seconds: u64) -> Result<DiagnosticsPre
             .count()
     };
     // Read aggregate counters only. No process paths, descriptor names,
-    // configuration, or log contents are serialized.
+    // configuration contents, or log contents are serialized.
     let process = Procfs.proc();
     let mut summary = json!({
         "generatedAt": OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default(),
@@ -157,6 +170,23 @@ fn collect(source: &SummarySource, uptime_seconds: u64) -> Result<DiagnosticsPre
     }
     if let Some(open_fds) = process.open_fds {
         summary["procOpenFds"] = json!(open_fds);
+    }
+    match store.guarded_rollback_summary(SystemTime::now()) {
+        Ok(Some(change)) => {
+            let phase = match change.phase {
+                GuardedRollbackPhase::AwaitingRestart => "awaitingRestart",
+                GuardedRollbackPhase::AwaitingConfirmation => "awaitingConfirmation",
+                GuardedRollbackPhase::Expired => "expired",
+            };
+            summary["guardedChange"] = json!({
+                "config": change.config.name(),
+                "phase": phase,
+                "rollbackScheduled": change.scheduled,
+                "restartRequested": change.restart_requested,
+            });
+        }
+        Ok(None) => {}
+        Err(_) => summary["guardedChange"] = json!({"phase": "unavailable"}),
     }
     #[cfg(unix)]
     if let Some(filesystem) = super::storage::filesystem_usage(&source.config_dir) {

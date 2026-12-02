@@ -49,7 +49,8 @@ pub enum GuardedConfig {
 }
 
 impl GuardedConfig {
-    fn name(self) -> &'static str {
+    /// The guarded configuration name without its file extension.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Settings => SETTINGS,
             Self::Webservice => WEB,

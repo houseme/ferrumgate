@@ -655,6 +655,88 @@ async fn diagnostics_preview_and_zip_include_only_selected_facts() -> Result<()>
     Ok(())
 }
 
+#[tokio::test]
+async fn diagnostics_show_only_current_guarded_change_metadata() -> Result<()> {
+    use fg_config::{
+        ConfigStore,
+        confirm::{GuardedConfig, recover},
+    };
+    use serde_json::json;
+
+    const ROUTE: &str = "/api/system/diagnostics";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let mut routes = system_routes(directory.path().into(), Settings::default());
+    routes.onboarding_store = store.clone();
+    let admin = routes
+        .register(ApiRouter::new(|_| {
+            Some(Principal::Session { read_only: false })
+        }))
+        .finish();
+
+    async fn summary(admin: &Admin) -> Result<serde_json::Value> {
+        let (status, preview) = get(admin, ROUTE).await?;
+        assert_eq!(status, StatusCode::OK);
+        let files = preview["files"].as_array().unwrap();
+        let content = files
+            .iter()
+            .find(|file| file["name"] == "summary.json")
+            .and_then(|file| file["content"].as_str())
+            .expect("summary contents");
+        assert!(!content.contains("fixture-guarded-private"));
+        Ok(serde_json::from_str(content)?)
+    }
+
+    assert!(summary(&admin).await?.get("guardedChange").is_none());
+    let original = br#"{"key":"fixture-guarded-private-original"}"#;
+    store.write_raw("portforward", original)?;
+    assert!(
+        store
+            .save_listener_wait_restart(
+                GuardedConfig::Portforward,
+                Some(original),
+                &json!({"key":"fixture-guarded-private-candidate"}),
+                std::time::Duration::from_secs(60),
+            )?
+            .is_some()
+    );
+    let state = store.confirmation_status()?.unwrap();
+    let revision = state.guarded_restart_id().unwrap();
+    let metadata = json!({
+        "config":"portforward",
+        "phase":"awaitingRestart",
+        "rollbackScheduled":false,
+        "restartRequested":false,
+    });
+    let preview = summary(&admin).await?;
+    assert_eq!(preview["guardedChange"], metadata);
+    assert!(!preview.to_string().contains(revision));
+    let (status, _, archive) = get_raw(&admin, "/api/system/diagnostics?preview=0").await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut archive = zip::ZipArchive::new(Cursor::new(archive))?;
+    let exported: serde_json::Value = serde_json::from_reader(archive.by_name("summary.json")?)?;
+    assert_eq!(exported["guardedChange"], metadata);
+    assert!(!exported.to_string().contains(revision));
+    assert!(!exported.to_string().contains("fixture-guarded-private"));
+
+    recover(store.dir(), std::time::SystemTime::now())?;
+    assert_eq!(
+        summary(&admin).await?["guardedChange"]["phase"],
+        "awaitingConfirmation"
+    );
+    store.write_raw("portforward", original)?;
+    assert!(summary(&admin).await?.get("guardedChange").is_none());
+    std::fs::write(
+        store.dir().join("pending-confirm.state"),
+        b"fixture-guarded-private-invalid",
+    )?;
+    assert_eq!(
+        summary(&admin).await?["guardedChange"],
+        json!({"phase":"unavailable"})
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn diagnostics_omit_unavailable_configuration_filesystem() -> Result<()> {
