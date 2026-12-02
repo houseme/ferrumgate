@@ -43,11 +43,22 @@ impl WafInventory {
         let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
             return Ok(None);
         };
+        let config = Self::decode_config(&bytes)?;
+        let instances = config
+            .instances
+            .iter()
+            .map(|instance| InstanceEntry::new(instance, instance.key.trim()))
+            .collect();
+        Ok(Some((Self { instances }, config)))
+    }
+
+    /// Checks the bounded saved document and its inventory identities.
+    pub fn decode_config(bytes: &[u8]) -> Result<FileConfig> {
         ensure!(
             bytes.len() <= MAX_CONFIG_BYTES,
             "waf.json exceeds the 1 MiB inventory limit"
         );
-        let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        let config: FileConfig = serde_json::from_slice(bytes).map_err(|error| {
             anyhow!(
                 "invalid waf.json at line {}, column {}",
                 error.line(),
@@ -61,7 +72,6 @@ impl WafInventory {
         );
 
         let mut seen = HashSet::with_capacity(instances.len());
-        let mut entries = Vec::with_capacity(instances.len());
         for (index, instance) in instances.iter().enumerate() {
             let key = instance.key.trim();
             ensure!(
@@ -72,9 +82,8 @@ impl WafInventory {
                 seen.insert(key),
                 "duplicate waf.json instance key at index {index}"
             );
-            entries.push(InstanceEntry::new(instance, key));
         }
-        Ok(Some((Self { instances: entries }, config)))
+        Ok(config)
     }
 }
 

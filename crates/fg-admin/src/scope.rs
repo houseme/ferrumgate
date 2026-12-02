@@ -292,6 +292,15 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     {
         return Access::SessionOnly;
     }
+    if *method == Method::PUT
+        && module == "waf"
+        && tail
+            .strip_prefix("instances/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(key, action)| !key.is_empty() && action == "enforcement")
+    {
+        return Access::SessionOnly;
+    }
     if module == "wol" {
         if *method == Method::GET && tail == "ssh-targets" {
             return Access::All(WOL_READ);
