@@ -5,13 +5,15 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{AbortController, AbortSignal, File, SubmitEvent, js_sys::Uint8Array};
 
-use crate::api::{self, Error};
+use crate::api::{self, Error, ReleaseUpload};
 
 const MAX_MANIFEST_BYTES: u32 = 1 << 20;
 const MAX_SIGNATURE_BYTES: u32 = 64 << 10;
 const MAX_ARTIFACT_BYTES: u32 = 128 << 20;
 const PROOF_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const STAGING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const EXPIRED: &str = "核对凭据已过期，请重新核对签名。";
+const STAGING_EXPIRED: &str = "暂存制品可能已到期，请重新读取。";
 
 #[derive(Serialize)]
 struct Candidate<'a> {
@@ -30,13 +32,7 @@ struct SignedDigest {
 
 impl SignedDigest {
     fn validate(&self, filename: &str) -> Result<(), Error> {
-        if self.artifact == filename
-            && self.sha256.len() == 64
-            && self
-                .sha256
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if self.artifact == filename && valid_hex(&self.sha256, 64) {
             return Ok(());
         }
         Err(Error::BadResponse)
@@ -51,12 +47,33 @@ struct Receipt {
 }
 
 impl Receipt {
-    fn validate(self, signed: &SignedDigest, bytes: u32) -> Result<Self, Error> {
+    fn validate(&self, signed: &SignedDigest, bytes: u32) -> Result<(), Error> {
         self.digest.validate(&signed.artifact)?;
         if self.digest.sha256 == signed.sha256 && self.bytes == bytes {
-            return Ok(self);
+            return Ok(());
         }
         Err(Error::BadResponse)
+    }
+}
+
+#[derive(Deserialize)]
+struct StagedReceipt {
+    id: String,
+    #[serde(flatten)]
+    artifact: Receipt,
+}
+
+impl StagedReceipt {
+    fn validate(&self) -> Result<(), Error> {
+        let name = &self.artifact.digest.artifact;
+        if !valid_hex(&self.id, 32)
+            || !artifact_name(name)
+            || !valid_hex(&self.artifact.digest.sha256, 64)
+            || !(1..=MAX_ARTIFACT_BYTES).contains(&self.artifact.bytes)
+        {
+            return Err(Error::BadResponse);
+        }
+        Ok(())
     }
 }
 
@@ -72,14 +89,23 @@ enum Stage {
     Idle,
     Preparing,
     Prepared(Prepared),
-    Uploading,
+    Uploading(ReleaseUpload),
     Verified(Receipt),
-    Failed(&'static str),
+    Reading,
+    Staged {
+        receipt: StagedReceipt,
+        confirm_discard: bool,
+    },
+    Discarding,
+    Notice(&'static str),
 }
 
 impl Stage {
     fn busy(&self) -> bool {
-        matches!(self, Self::Preparing | Self::Uploading)
+        matches!(
+            self,
+            Self::Preparing | Self::Uploading(_) | Self::Reading | Self::Discarding
+        )
     }
 }
 
@@ -95,6 +121,13 @@ fn artifact_name(filename: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
         && !filename.ends_with('.')
         && !filename.contains("..")
+}
+
+fn valid_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn selected_file(input: NodeRef<html::Input>) -> Option<File> {
@@ -145,6 +178,18 @@ fn failure(error: &Error, upload: bool) -> &'static str {
     }
 }
 
+fn staging_failure(error: &Error, upload: bool) -> &'static str {
+    match error {
+        Error::Http(403) => "当前会话无权管理暂存制品。",
+        Error::Http(404 | 405) if upload => "此实例未提供制品暂存。",
+        Error::Http(404 | 405) => "没有可用的暂存制品，或此实例未提供制品暂存。",
+        Error::Http(409) => "已有暂存制品，或制品摘要不匹配。请读取暂存回执核对。",
+        Error::Http(503) => "暂存暂不可用或正在处理。请确认平台支持暂存且服务已配置发布签名信任。",
+        Error::BadResponse | Error::Connection => "无法确认暂存结果，请重新读取暂存回执。",
+        other => failure(other, upload),
+    }
+}
+
 #[component]
 pub(super) fn VerifyReleaseView() -> impl IntoView {
     let manifest = NodeRef::<html::Input>::new();
@@ -158,6 +203,26 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
             timer.clear();
         }
     };
+    let show_until = move |value: Stage, lifetime: Duration, expired| match set_timeout_with_handle(
+        move || {
+            let _ = step.try_set(Stage::Notice(expired));
+        },
+        lifetime,
+    ) {
+        Ok(timer) => {
+            if expires
+                .try_update_value(|expiry| *expiry = Some(timer))
+                .is_some()
+            {
+                let _ = step.try_set(value);
+            } else {
+                timer.clear();
+            }
+        }
+        Err(_) => {
+            let _ = step.try_set(Stage::Notice("此浏览器无法跟踪当前凭据或回执的期限。"));
+        }
+    };
     on_cleanup(move || {
         clear_expiry();
         if let Some(controller) = active.try_update_value(Option::take).flatten() {
@@ -165,8 +230,10 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
         }
     });
     let choose = move |_| {
-        clear_expiry();
-        step.set(Stage::Idle);
+        if !step.with_untracked(Stage::busy) {
+            clear_expiry();
+            step.set(Stage::Idle);
+        }
     };
     let prepare = move |event: SubmitEvent| {
         event.prevent_default();
@@ -179,7 +246,7 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
             selected_file(signature),
             selected_file(artifact),
         ) else {
-            step.set(Stage::Failed("请选择签名清单、签名和发布制品。"));
+            step.set(Stage::Notice("请选择签名清单、签名和发布制品。"));
             return;
         };
         let name = file.name();
@@ -188,13 +255,13 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
             file_size(sig.size(), MAX_SIGNATURE_BYTES),
             file_size(file.size(), MAX_ARTIFACT_BYTES).filter(|_| artifact_name(&name)),
         ) else {
-            step.set(Stage::Failed(
+            step.set(Stage::Notice(
                 "请选择大小有效的非空文件，并保留制品原始文件名。",
             ));
             return;
         };
         let Ok(controller) = AbortController::new() else {
-            step.set(Stage::Failed("此浏览器无法启动可取消的核验请求。"));
+            step.set(Stage::Notice("此浏览器无法启动可取消的核验请求。"));
             return;
         };
         let signal = controller.signal();
@@ -223,31 +290,18 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                 return;
             }
             if signal.aborted() {
-                let _ = step.try_set(Stage::Failed("已取消签名核对。"));
+                let _ = step.try_set(Stage::Notice("已取消签名核对。"));
                 return;
             }
             match result {
-                Ok(prepared) => match set_timeout_with_handle(
-                    move || {
-                        let _ = step.try_set(Stage::Failed(EXPIRED));
-                    },
-                    PROOF_LIFETIME,
-                ) {
-                    Ok(timer) => {
-                        expires.set_value(Some(timer));
-                        let _ = step.try_set(Stage::Prepared(prepared));
-                    }
-                    Err(_) => {
-                        let _ = step.try_set(Stage::Failed("此浏览器无法跟踪核对凭据的期限。"));
-                    }
-                },
+                Ok(prepared) => show_until(Stage::Prepared(prepared), PROOF_LIFETIME, EXPIRED),
                 Err(error) => {
-                    let _ = step.try_set(Stage::Failed(failure(&error, false)));
+                    let _ = step.try_set(Stage::Notice(failure(&error, false)));
                 }
             }
         });
     };
-    let upload = move |_| {
+    let upload = move |operation: ReleaseUpload| {
         let Some(prepared) = step.with_untracked(|step| match step {
             Stage::Prepared(prepared) => Some(prepared.clone()),
             _ => None,
@@ -256,29 +310,130 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
         };
         clear_expiry();
         let Ok(controller) = AbortController::new() else {
-            step.set(Stage::Failed("此浏览器无法启动可取消的核验请求。"));
+            step.set(Stage::Notice("此浏览器无法启动可取消的核验请求。"));
             return;
         };
         let signal = controller.signal();
         active.set_value(Some(controller));
-        step.set(Stage::Uploading);
+        step.set(Stage::Uploading(operation));
         spawn_local(async move {
-            let result = api::verify_release_artifact::<Receipt>(
-                prepared.file,
-                signal.clone(),
-                prepared.proof,
-            )
-            .await
-            .and_then(|receipt| receipt.validate(&prepared.signed, prepared.bytes));
-            let _ = active.try_update_value(Option::take);
-            let _ = step.try_set(if signal.aborted() {
-                Stage::Failed("已取消制品核验，请重新核对签名。")
-            } else {
-                match result {
-                    Ok(receipt) => Stage::Verified(receipt),
-                    Err(error) => Stage::Failed(failure(&error, true)),
+            let result = async {
+                match operation {
+                    ReleaseUpload::Verify => {
+                        let receipt = api::upload_release_artifact::<Receipt>(
+                            operation,
+                            prepared.file,
+                            signal.clone(),
+                            prepared.proof,
+                        )
+                        .await?;
+                        receipt.validate(&prepared.signed, prepared.bytes)?;
+                        Ok(Stage::Verified(receipt))
+                    }
+                    ReleaseUpload::Stage => {
+                        let receipt = api::upload_release_artifact::<StagedReceipt>(
+                            operation,
+                            prepared.file,
+                            signal.clone(),
+                            prepared.proof,
+                        )
+                        .await?;
+                        receipt.validate()?;
+                        receipt
+                            .artifact
+                            .validate(&prepared.signed, prepared.bytes)?;
+                        Ok(Stage::Staged {
+                            receipt,
+                            confirm_discard: false,
+                        })
+                    }
                 }
-            });
+            }
+            .await;
+            if active.try_update_value(Option::take).is_none() {
+                return;
+            }
+            if signal.aborted() {
+                let _ = step.try_set(Stage::Notice(match operation {
+                    ReleaseUpload::Verify => "已取消制品核验，请重新核对签名。",
+                    ReleaseUpload::Stage => "已取消上传，请读取暂存回执核对结果。",
+                }));
+                return;
+            }
+            match result {
+                Ok(value @ Stage::Staged { .. }) => {
+                    show_until(value, STAGING_LIFETIME, STAGING_EXPIRED)
+                }
+                Ok(value) => {
+                    let _ = step.try_set(value);
+                }
+                Err(error) => {
+                    let message = match operation {
+                        ReleaseUpload::Verify => failure(&error, true),
+                        ReleaseUpload::Stage => staging_failure(&error, true),
+                    };
+                    let _ = step.try_set(Stage::Notice(message));
+                }
+            }
+        });
+    };
+    let read_staging = move |_| {
+        if step.with_untracked(Stage::busy) {
+            return;
+        }
+        clear_expiry();
+        step.set(Stage::Reading);
+        spawn_local(async move {
+            let result = api::get::<StagedReceipt>(api::RELEASE_ARTIFACT_STAGE)
+                .await
+                .and_then(|receipt| {
+                    receipt.validate()?;
+                    Ok(receipt)
+                });
+            match result {
+                Ok(receipt) => show_until(
+                    Stage::Staged {
+                        receipt,
+                        confirm_discard: false,
+                    },
+                    STAGING_LIFETIME,
+                    STAGING_EXPIRED,
+                ),
+                Err(error) => {
+                    let _ = step.try_set(Stage::Notice(staging_failure(&error, false)));
+                }
+            }
+        });
+    };
+    let confirm_discard = move |confirm| {
+        step.update(|value| {
+            if let Stage::Staged {
+                confirm_discard, ..
+            } = value
+            {
+                *confirm_discard = confirm;
+            }
+        });
+    };
+    let discard = move |_| {
+        let Some(id) = step.with_untracked(|value| match value {
+            Stage::Staged {
+                receipt,
+                confirm_discard: true,
+            } => Some(receipt.id.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        clear_expiry();
+        step.set(Stage::Discarding);
+        spawn_local(async move {
+            let message = match api::discard_staged_release_artifact(&id).await {
+                Ok(()) => "已丢弃暂存制品。",
+                Err(Error::Http(404)) => "该回执已过期或不再对应当前制品，请重新读取。",
+                Err(error) => staging_failure(&error, false),
+            };
+            let _ = step.try_set(Stage::Notice(message));
         });
     };
 
@@ -298,27 +453,51 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                     <button type="submit">"核对签名清单"</button>
                 </fieldset>
             </form>
+            <button class="quiet" type="button" disabled=move || step.with(Stage::busy)
+                on:click=read_staging>"读取暂存回执"</button>
             {move || step.with(|step| match step {
                 Stage::Idle => ().into_any(),
-                Stage::Preparing | Stage::Uploading => view! {
+                Stage::Preparing | Stage::Uploading(_) => view! {
                     <p class="help" role="status">
-                        {if matches!(step, Stage::Uploading) { "正在上传并核验制品…" } else { "正在核对签名清单…" }}
+                        {match step {
+                            Stage::Uploading(ReleaseUpload::Verify) => "正在上传并核验制品…",
+                            Stage::Uploading(ReleaseUpload::Stage) => "正在上传并暂存制品…",
+                            _ => "正在核对签名清单…",
+                        }}
                     </p>
                     <button class="quiet" type="button" on:click=move |_| {
                         if let Some(controller) = active.get_value() {
                             controller.abort();
                         }
-                    }>"取消核验"</button>
+                    }>"取消当前操作"</button>
                 }.into_any(),
-                Stage::Failed(message) => view! { <p class="help" role="status">{*message}</p> }.into_any(),
+                Stage::Notice(message) => view! { <p class="help" role="status">{*message}</p> }.into_any(),
                 Stage::Prepared(prepared) => view! {
-                    <p class="help" role="status">"签名清单已通过。请核对后确认上传所选制品。"</p>
+                    <p class="help" role="status">"签名清单已通过。请核对所选制品后选择上传核验或暂存。暂存最多五分钟。"</p>
                     {summary(&prepared.signed, prepared.bytes)}
-                    <button type="button" on:click=upload>"确认上传并核验"</button>
+                    <button type="button" on:click=move |_| upload(ReleaseUpload::Verify)>"确认上传并核验"</button>
+                    <button type="button" on:click=move |_| upload(ReleaseUpload::Stage)>"确认上传并暂存"</button>
                 }.into_any(),
                 Stage::Verified(receipt) => view! {
                     <p class="help" role="status">"制品已通过核验。"</p>
                     {summary(&receipt.digest, receipt.bytes)}
+                }.into_any(),
+                Stage::Reading => view! { <p class="help" role="status">"正在读取暂存回执…"</p> }.into_any(),
+                Stage::Discarding => view! { <p class="help" role="status">"正在丢弃暂存制品…"</p> }.into_any(),
+                Stage::Staged { receipt, confirm_discard: reviewing } => view! {
+                    <p class="help" role="status">"已核对暂存回执。服务端暂存最多五分钟。"</p>
+                    {summary(&receipt.artifact.digest, receipt.artifact.bytes)}
+                    <dl><dt>"暂存标识"</dt><dd><code>{receipt.id.clone()}</code></dd></dl>
+                    {if *reviewing {
+                        view! {
+                            <button type="button" on:click=discard>"确认丢弃暂存制品"</button>
+                            <button class="quiet" type="button" on:click=move |_| confirm_discard(false)>"取消丢弃"</button>
+                        }.into_any()
+                    } else {
+                        view! {
+                            <button class="quiet" type="button" on:click=move |_| confirm_discard(true)>"丢弃暂存制品"</button>
+                        }.into_any()
+                    }}
                 }.into_any(),
             })}
         </section>
@@ -398,5 +577,57 @@ mod tests {
             .unwrap();
             assert_eq!(receipt.validate(&digest, 1).is_ok(), accepted);
         }
+    }
+
+    #[test]
+    fn staged_receipt_must_have_valid_identity_and_bounded_artifact() {
+        for (id, name, hash, bytes, valid) in [
+            ("0".repeat(32), "fgate.tar.gz", "a".repeat(64), 1, true),
+            (
+                "0".repeat(32),
+                "fgate.tar.gz",
+                "a".repeat(64),
+                MAX_ARTIFACT_BYTES,
+                true,
+            ),
+            ("A".repeat(32), "fgate.tar.gz", "a".repeat(64), 1, false),
+            ("0".repeat(31), "fgate.tar.gz", "a".repeat(64), 1, false),
+            ("0".repeat(32), "../fgate.tar.gz", "a".repeat(64), 1, false),
+            ("0".repeat(32), "fgate.tar.gz", "z".repeat(64), 1, false),
+            ("0".repeat(32), "fgate.tar.gz", "a".repeat(64), 0, false),
+            (
+                "0".repeat(32),
+                "fgate.tar.gz",
+                "a".repeat(64),
+                MAX_ARTIFACT_BYTES + 1,
+                false,
+            ),
+        ] {
+            let staged: StagedReceipt = serde_json::from_value(
+                json!({"id": id, "artifact": name, "sha256": hash, "bytes": bytes}),
+            )
+            .unwrap();
+            assert_eq!(staged.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn staged_upload_checks_the_observed_signed_artifact_as_well_as_the_id() {
+        let staged: StagedReceipt = serde_json::from_value(json!({
+            "id": "9".repeat(32),
+            "artifact": "fgate.tar.gz",
+            "sha256": "a".repeat(64),
+            "bytes": 23,
+        }))
+        .unwrap();
+        let mut signed = SignedDigest {
+            artifact: "fgate.tar.gz".into(),
+            sha256: "a".repeat(64),
+        };
+        assert!(staged.validate().is_ok());
+        assert!(staged.artifact.validate(&signed, 23).is_ok());
+        assert!(staged.artifact.validate(&signed, 24).is_err());
+        signed.sha256 = "b".repeat(64);
+        assert!(staged.artifact.validate(&signed, 23).is_err());
     }
 }

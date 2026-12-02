@@ -346,6 +346,13 @@ fn backup_body(
 
 const ARTIFACT_PROOF: &str = "x-ferrumgate-artifact-proof";
 const BACKUP_PASSWORD: &str = "x-backup-password";
+pub(crate) const RELEASE_ARTIFACT_STAGE: &str = "api/system/upgrade/artifact/stage";
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReleaseUpload {
+    Verify,
+    Stage,
+}
 
 pub(crate) async fn prepare_release_artifact<T: DeserializeOwned>(
     data: &impl Serialize,
@@ -375,14 +382,19 @@ pub(crate) async fn prepare_release_artifact<T: DeserializeOwned>(
     Ok((json(&response).await?, proof))
 }
 
-pub(crate) async fn verify_release_artifact<T: DeserializeOwned>(
+pub(crate) async fn upload_release_artifact<T: DeserializeOwned>(
+    operation: ReleaseUpload,
     file: web_sys::File,
     signal: web_sys::AbortSignal,
     proof: String,
 ) -> Result<T, Error> {
+    let (path, status) = match operation {
+        ReleaseUpload::Verify => ("api/system/upgrade/artifact/verify", 200),
+        ReleaseUpload::Stage => (RELEASE_ARTIFACT_STAGE, 201),
+    };
     let response = checked(
         "POST",
-        "api/system/upgrade/artifact/verify",
+        path,
         Some(RequestBody::File(
             file,
             signal,
@@ -392,10 +404,18 @@ pub(crate) async fn verify_release_artifact<T: DeserializeOwned>(
         None,
     )
     .await?;
-    if response.status() != 200 {
+    if response.status() != status {
         return Err(Error::BadResponse);
     }
     json(&response).await
+}
+
+pub(crate) async fn discard_staged_release_artifact(id: &str) -> Result<(), Error> {
+    let path = format!("{RELEASE_ARTIFACT_STAGE}?id={id}");
+    if checked("DELETE", &path, None, None).await?.status() != 204 {
+        return Err(Error::BadResponse);
+    }
+    Ok(())
 }
 
 pub(crate) async fn upload_storage_file<T: DeserializeOwned>(
