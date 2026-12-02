@@ -13,11 +13,12 @@ fg-admin.workspace = true
 fg-config.workspace = true
 fg-core.workspace = true
 fg-logging.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 hickory-resolver = { workspace = true, features = ["https-aws-lc-rs", "webpki-roots"] }
 jiff = "1"
 jiff-tzdb.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

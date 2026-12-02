@@ -2,6 +2,7 @@
 //! result into a run-record summary.
 
 pub mod command;
+mod doh_ipv6;
 pub mod http;
 
 use std::time::{Duration, Instant};

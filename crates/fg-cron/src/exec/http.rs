@@ -15,14 +15,14 @@ use std::{
 
 use fg_core::settings::Settings;
 use hickory_resolver::{
-    ResolverBuilder, TokioResolver,
+    Resolver, ResolverBuilder,
     config::{NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts},
-    net::runtime::TokioRuntimeProvider,
 };
 use reqwest::dns::{Name, Resolve, Resolving};
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
+use super::doh_ipv6::DnsProvider;
 use super::{Outcome, truncate_output};
 use crate::model::{HttpTask, limits};
 use crate::validate::parse_header;
@@ -108,7 +108,7 @@ pub fn configured(settings: watch::Receiver<Arc<Settings>>) -> HttpExecutor {
 #[derive(Clone)]
 struct CustomDns {
     servers: Arc<[String]>,
-    resolver: Arc<OnceCell<TokioResolver>>,
+    resolver: Arc<OnceCell<Resolver<DnsProvider>>>,
 }
 
 impl Resolve for CustomDns {
@@ -133,7 +133,7 @@ impl Resolve for CustomDns {
     }
 }
 
-async fn resolver_builder(servers: &[String]) -> io::Result<ResolverBuilder<TokioRuntimeProvider>> {
+async fn resolver_builder(servers: &[String]) -> io::Result<ResolverBuilder<DnsProvider>> {
     let mut nameservers = Vec::new();
     for server in servers {
         if let Some(address) = dns_address(server) {
@@ -151,9 +151,9 @@ async fn resolver_builder(servers: &[String]) -> io::Result<ResolverBuilder<Toki
     }
     let mut options = ResolverOpts::default();
     options.use_hosts_file = ResolveHosts::Never;
-    Ok(TokioResolver::builder_with_config(
+    Ok(Resolver::builder_with_config(
         ResolverConfig::from_name_servers(nameservers),
-        TokioRuntimeProvider::default(),
+        DnsProvider::default(),
     )
     .with_options(options))
 }
@@ -180,11 +180,6 @@ async fn doh_nameservers(server: &str) -> io::Result<Vec<NameServerConfig>> {
         return Err(invalid());
     }
     let host = url.host_str().ok_or_else(invalid)?;
-    // Hickory couples TLS names with the HTTP authority, whose IPv6 literal
-    // syntax is incompatible with the TLS IP form on this transport.
-    if host.starts_with('[') {
-        return Err(io::Error::other("use a hostname for an IPv6 DoH endpoint"));
-    }
     let port = url.port().unwrap_or(443);
     let mut path = if shorthand && url.path() == "/" {
         "/dns-query".to_owned()
@@ -197,6 +192,12 @@ async fn doh_nameservers(server: &str) -> io::Result<Vec<NameServerConfig>> {
     }
     let path = Arc::<str>::from(path);
     let server_name = Arc::<str>::from(host);
+    if host.starts_with('[') {
+        let address = dns_address(host).ok_or_else(invalid)?;
+        let mut server = NameServerConfig::https(address.ip(), server_name, Some(path));
+        server.connections[0].port = port;
+        return Ok(vec![server]);
+    }
     let addresses = tokio::time::timeout(
         limits::DOH_BOOTSTRAP_TIMEOUT,
         tokio::net::lookup_host((host, port)),
@@ -363,6 +364,16 @@ mod tests {
 
     #[tokio::test]
     async fn configured_doh_verifies_tls_and_caches_answers() -> anyhow::Result<()> {
+        verify_doh("127.0.0.1".parse()?, "127.0.0.1".parse()?).await
+    }
+
+    #[tokio::test]
+    async fn ipv6_doh_verifies_ip_san_and_preserves_bracketed_authority() -> anyhow::Result<()> {
+        verify_doh("::1".parse()?, "::1".parse()?).await?;
+        verify_doh("::1".parse()?, "127.0.0.1".parse()?).await
+    }
+
+    async fn verify_doh(address: IpAddr, certificate_ip: IpAddr) -> anyhow::Result<()> {
         use std::net::Ipv4Addr;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -384,7 +395,7 @@ mod tests {
         use tokio::{net::TcpListener, time::timeout};
         use tokio_rustls::TlsAcceptor;
 
-        let fixture = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+        let fixture = rcgen::generate_simple_self_signed(vec![certificate_ip.to_string()])?;
         let mut server_tls = rustls::ServerConfig::builder_with_provider(
             rustls::crypto::aws_lc_rs::default_provider().into(),
         )
@@ -403,12 +414,10 @@ mod tests {
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let dns = TcpListener::bind("127.0.0.1:0").await?;
-        let endpoints: Arc<[String]> = vec![format!(
-            "https://{}/custom-dns?zone=fixture",
-            dns.local_addr()?
-        )]
-        .into();
+        let dns = TcpListener::bind(SocketAddr::new(address, 0)).await?;
+        let dns_address = dns.local_addr()?;
+        let endpoints: Arc<[String]> =
+            vec![format!("https://{dns_address}/custom-dns?zone=fixture")].into();
         let acceptor = TlsAcceptor::from(Arc::new(server_tls));
         let queries = Arc::new(AtomicUsize::new(0));
         let server = tokio::spawn({
@@ -433,10 +442,30 @@ mod tests {
                                     request.headers()[header::CONTENT_TYPE],
                                     "application/dns-message"
                                 );
+                                if address.is_ipv6() {
+                                    assert_eq!(
+                                        request.uri().authority().unwrap().as_str(),
+                                        dns_address.to_string()
+                                    );
+                                }
                                 let bytes = request.into_body().collect().await?.to_bytes();
                                 let input = Message::from_vec(&bytes)?;
                                 let question = input.queries.first().expect("fixture DNS query");
-                                assert_eq!(question.name.to_utf8(), "cron-doh.fixture.test.");
+                                let hostname = question.name.to_utf8();
+                                assert_eq!(input.metadata.id, 0);
+                                if hostname == "oversized-doh.fixture.test." {
+                                    return Ok::<_, anyhow::Error>(
+                                        Response::builder()
+                                            .header(header::CONTENT_TYPE, "application/dns-message")
+                                            .body(Full::new(Bytes::from(vec![0; 65_536])))?,
+                                    );
+                                }
+                                assert!(matches!(
+                                    hostname.as_str(),
+                                    "cron-doh.fixture.test."
+                                        | "wrong-id-doh.fixture.test."
+                                        | "wrong-question-doh.fixture.test."
+                                ));
                                 let answer = match question.query_type {
                                     RecordType::A => RData::A(A(Ipv4Addr::LOCALHOST)),
                                     RecordType::AAAA => {
@@ -445,12 +474,16 @@ mod tests {
                                     _ => anyhow::bail!("unexpected DNS question type"),
                                 };
                                 let mut message = Message::new(
-                                    input.metadata.id,
+                                    u16::from(hostname == "wrong-id-doh.fixture.test."),
                                     MessageType::Response,
                                     OpCode::Query,
                                 );
                                 message.metadata.recursion_available = true;
-                                message.add_query(question.clone());
+                                let mut echoed = question.clone();
+                                if hostname == "wrong-question-doh.fixture.test." {
+                                    echoed.name = "other.fixture.test.".parse()?;
+                                }
+                                message.add_query(echoed);
                                 message.answers.push(Record::from_rdata(
                                     question.name.clone(),
                                     120,
@@ -491,6 +524,16 @@ mod tests {
             servers: endpoints,
             resolver: Arc::new(OnceCell::new_with(Some(resolver))),
         };
+        if address != certificate_ip {
+            assert!(
+                timeout(Duration::from_secs(5), trusted.resolve(name()))
+                    .await?
+                    .is_err()
+            );
+            assert_eq!(queries.load(Ordering::Relaxed), 0);
+            server.abort();
+            return Ok(());
+        }
         for _ in 0..2 {
             let addresses = timeout(Duration::from_secs(5), trusted.resolve(name()))
                 .await?
@@ -499,6 +542,20 @@ mod tests {
             assert!(addresses.contains(&"127.0.0.1:0".parse()?));
         }
         assert_eq!(queries.load(Ordering::Relaxed), 2);
+        if address.is_ipv6() {
+            for invalid in [
+                "wrong-id-doh.fixture.test",
+                "wrong-question-doh.fixture.test",
+                "oversized-doh.fixture.test",
+            ] {
+                assert!(
+                    timeout(Duration::from_secs(5), trusted.resolve(invalid.parse()?))
+                        .await?
+                        .is_err(),
+                    "{invalid} was accepted"
+                );
+            }
+        }
         server.abort();
         Ok(())
     }
@@ -516,12 +573,23 @@ mod tests {
         };
         assert_eq!(server_name.as_ref(), "127.0.0.1");
         assert_eq!(path.as_ref(), "/dns-query");
+        let endpoints = doh_nameservers("dOh@[::1]:8443").await?;
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].ip, "::1".parse::<IpAddr>()?);
+        assert_eq!(endpoints[0].connections[0].port, 8443);
+        let ProtocolConfig::Https { server_name, path } = &endpoints[0].connections[0].protocol
+        else {
+            anyhow::bail!("expected HTTP/2 protocol");
+        };
+        assert_eq!(server_name.as_ref(), "[::1]");
+        assert_eq!(path.as_ref(), "/dns-query");
         for invalid in [
             "http://127.0.0.1/dns-query",
             "https://user:secret@127.0.0.1/dns-query",
             "https://127.0.0.1/dns-query#fragment",
             "https://127.0.0.1:0/dns-query",
-            "https://[::1]/dns-query",
+            "https://[::1]:0/dns-query",
+            "https://[fe80::1%25lo0]/dns-query",
         ] {
             assert!(doh_nameservers(invalid).await.is_err());
         }
