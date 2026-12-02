@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer, de::IgnoredAny};
 use crate::api::{self, Error};
 
 mod ftp_connection_limit;
+mod ftp_timeouts;
 mod smb_encryption;
 
 #[derive(Clone, Copy)]
@@ -292,6 +293,7 @@ fn ServiceCard(service: Service, #[prop(default = false)] administrator: bool) -
             <SavedPolicyPanel service name heading=policy_heading/>
             {matches!(service, Service::Ftp).then(|| view! {
                 <ftp_connection_limit::ConnectionLimitPanel administrator/>
+                <ftp_timeouts::TimeoutPanel administrator/>
             })}
             {matches!(service, Service::Smb).then(|| view! {
                 <smb_encryption::EncryptionPanel administrator/>
