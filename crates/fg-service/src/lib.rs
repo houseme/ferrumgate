@@ -179,7 +179,7 @@ pub fn run_as_windows_service(run_fn: impl FnOnce(CancellationToken)) -> i32 {
 
 /// Execute the requested operation against the current platform's service manager.
 pub fn run(action: Action, user: bool, out: &mut dyn Write) -> Result<()> {
-    run_for_platform(Platform::current(), action, user, out)
+    run_for_platform(Platform::detect(), action, user, out)
 }
 
 /// Execute the requested operation for an explicit [`Platform`].
@@ -201,6 +201,7 @@ pub fn run_for_platform(
     }
 
     match platform {
+        Platform::OpenWrt => manage::openwrt::run(&runner::SystemRunner, action, out),
         #[cfg(target_os = "linux")]
         Platform::Linux => manage::systemd::run(
             &runner::SystemRunner,
@@ -226,7 +227,7 @@ pub fn preview_install(
     user: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let platform = Platform::current();
+    let platform = Platform::detect();
     ensure!(
         matches!(
             platform,

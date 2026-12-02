@@ -31,6 +31,7 @@ pub const SYSTEMD_UNIT_PATH: &str = "/etc/systemd/system/ferrumgate.service";
 #[serde(rename_all = "lowercase")]
 pub enum Platform {
     Linux,
+    OpenWrt,
     Darwin,
     Windows,
     Other,
@@ -58,16 +59,53 @@ impl Platform {
         }
     }
 
+    /// Detect the service platform. OpenWrt uses procd on the Linux target.
+    #[must_use]
+    pub fn detect() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            linux_service_platform(Path::new("/"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::current()
+        }
+    }
+
     /// Short display name for diagnostics.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Linux => "linux",
+            Self::OpenWrt => "openwrt",
             Self::Darwin => "macos",
             Self::Windows => "windows",
             Self::Other => "other",
         }
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_service_platform(root: &Path) -> Platform {
+    if root.join("etc/openwrt_release").is_file() {
+        Platform::OpenWrt
+    } else {
+        Platform::Linux
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recognizes_openwrt_release_file_without_consulting_the_host() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    assert_eq!(linux_service_platform(root.path()), Platform::Linux);
+    let release = root.path().join("etc/openwrt_release");
+    std::fs::create_dir_all(&release)?;
+    assert_eq!(linux_service_platform(root.path()), Platform::Linux);
+    std::fs::remove_dir(&release)?;
+    std::fs::write(release, "DISTRIB_ID='OpenWrt'\n")?;
+    assert_eq!(linux_service_platform(root.path()), Platform::OpenWrt);
+    Ok(())
 }
 
 /// Specification describing how FerrumGate should be registered as a system service.
@@ -351,7 +389,7 @@ pub fn launchd_plist(sp: &Spec, log_path: &Path) -> String {
 
 /// Compute the default configuration directory for an explicit platform and environment.
 ///
-/// - Linux / Other: `/etc/ferrumgate`
+/// - Linux / OpenWrt / Other: `/etc/ferrumgate`
 /// - macOS system: `/usr/local/etc/ferrumgate`
 /// - macOS user (`user = true`): `<home>/Library/Application Support/FerrumGate`
 /// - Windows: `<program_data>\FerrumGate` (fallback `C:\ProgramData\FerrumGate`)
@@ -363,7 +401,7 @@ pub fn default_config_dir_for(
     program_data: Option<&str>,
 ) -> PathBuf {
     match platform {
-        Platform::Linux | Platform::Other => PathBuf::from("/etc/ferrumgate"),
+        Platform::Linux | Platform::OpenWrt | Platform::Other => PathBuf::from("/etc/ferrumgate"),
         Platform::Darwin => {
             if user {
                 match home.filter(|p| !p.as_os_str().is_empty()) {

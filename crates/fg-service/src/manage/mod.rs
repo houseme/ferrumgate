@@ -1,5 +1,4 @@
-//! Platform-specific service manager drivers (`systemd`, `launchd`, Windows `sc.exe`,
-//! and manual fallback guidance for unsupported platforms).
+//! Platform-specific service manager drivers and manual fallback guidance.
 
 use std::{fs, io, io::Write, path::Path};
 
@@ -9,6 +8,7 @@ use crate::{runner::CommandRunner, unit::Spec};
 
 #[cfg(unix)]
 pub mod launchd;
+pub(crate) mod openwrt;
 pub mod other;
 pub mod systemd;
 pub mod windows;

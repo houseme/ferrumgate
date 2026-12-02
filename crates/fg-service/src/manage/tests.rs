@@ -15,7 +15,7 @@ use crate::{
     unit::LABEL,
 };
 
-use super::{launchd, systemd};
+use super::{launchd, openwrt, systemd};
 
 struct Runner {
     command: &'static str,
@@ -127,6 +127,85 @@ fn systemd_status_reports_inactivity_without_privileges() -> Result<()> {
     assert_eq!(out, b"inactive\n");
     assert!(systemd::run(&runner, unit, Action::Start, &mut out).is_err());
     Ok(())
+}
+
+#[test]
+fn openwrt_reads_only_the_packaged_instance_status_without_privileges() -> Result<()> {
+    let cases = [
+        (
+            r#"{"ferrumgate":{"instances":{"ferrumgate":{"running":true,"env":{"TOKEN":"fixture-private"}}}}}"#,
+            "running\n",
+        ),
+        (
+            r#"{"ferrumgate":{"instances":{"ferrumgate":{"running":false}}}}"#,
+            "stopped\n",
+        ),
+        (r#"{"ferrumgate":{}}"#, "inactive\n"),
+        (
+            r#"{"ferrumgate":{"instances":{"other":{"running":true}}}}"#,
+            "inactive\n",
+        ),
+        ("{}", "inactive\n"),
+    ];
+    let mut runner = Runner::new(
+        openwrt::UBUS,
+        cases.map(|(reply, _)| CommandOutput::ok(reply)),
+    );
+    runner.root = false;
+    for (_, expected) in cases {
+        let mut out = Vec::new();
+        openwrt::run(&runner, Action::Status, &mut out)?;
+        assert_eq!(out, expected.as_bytes());
+    }
+    let calls = runner.calls.into_inner();
+    assert_eq!(calls.len(), cases.len());
+    assert!(calls.iter().all(|args| {
+        args == &[
+            "-t",
+            "3",
+            "call",
+            "service",
+            "list",
+            r#"{"name":"ferrumgate"}"#,
+        ]
+    }));
+    Ok(())
+}
+
+#[test]
+fn openwrt_reports_rpc_errors_and_rejects_writes_without_running_commands() {
+    let runner = Runner::new(
+        openwrt::UBUS,
+        [
+            CommandOutput::err(7, "fixture-private diagnostic"),
+            CommandOutput::ok(
+                r#"{"ferrumgate":{"instances":{"ferrumgate":{"running":"fixture-private"}}}}"#,
+            ),
+        ],
+    );
+    let mut out = Vec::new();
+    for action in [
+        Action::Start,
+        Action::Stop,
+        Action::Restart,
+        Action::Uninstall,
+    ] {
+        let error = openwrt::run(&runner, action, &mut out).unwrap_err();
+        assert!(error.to_string().contains("/etc/init.d/ferrumgate"));
+    }
+    assert!(runner.calls.borrow().is_empty());
+    for expected in ["exit status 7", "invalid OpenWrt procd status response"] {
+        let error = openwrt::run(&runner, Action::Status, &mut out).unwrap_err();
+        assert!(error.to_string().contains(expected));
+        assert!(!format!("{error:#}").contains("fixture-private"));
+    }
+    assert!(out.is_empty());
+    assert_eq!(runner.calls.into_inner().len(), 2);
+
+    let missing = Runner::new("unavailable", []);
+    let error = openwrt::run(&missing, Action::Status, &mut out).unwrap_err();
+    assert!(error.to_string().contains("/bin/ubus"));
+    assert!(missing.calls.into_inner().is_empty());
 }
 
 #[test]

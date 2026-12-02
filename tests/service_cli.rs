@@ -61,6 +61,15 @@ fn service_cli_previews_registration_without_creating_files() -> anyhow::Result<
             .output()
     };
     let result = command(config, ":16680")?;
+    if Platform::detect() == Platform::OpenWrt {
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("preview is unavailable on openwrt")
+        );
+        assert!(working.read_dir()?.next().is_none());
+        return Ok(());
+    }
     assert!(result.status.success(), "{result:?}");
     let spec = Spec {
         exe: executable.clone(),
