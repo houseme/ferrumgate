@@ -226,11 +226,12 @@ pub(crate) async fn post<T: DeserializeOwned>(
 pub(crate) async fn upload_backup_preflight<T: DeserializeOwned>(
     file: web_sys::File,
     signal: web_sys::AbortSignal,
+    password: Option<BackupPassword>,
 ) -> Result<T, Error> {
     let response = checked(
         "POST",
         "api/system/restore/preflight?compare=true",
-        Some(RequestBody::File(file, signal, "application/zip", None)),
+        Some(backup_body(file, signal, password)),
         None,
     )
     .await?;
@@ -241,11 +242,12 @@ pub(crate) async fn recheck_uploaded_backup(
     path: &str,
     file: web_sys::File,
     signal: web_sys::AbortSignal,
+    password: Option<BackupPassword>,
 ) -> Result<(), Error> {
     let response = checked(
         "POST",
         path,
-        Some(RequestBody::File(file, signal, "application/zip", None)),
+        Some(backup_body(file, signal, password)),
         None,
     )
     .await?;
@@ -259,11 +261,12 @@ pub(crate) async fn stage_uploaded_backup<T: DeserializeOwned>(
     path: &str,
     file: web_sys::File,
     signal: web_sys::AbortSignal,
+    password: Option<BackupPassword>,
 ) -> Result<T, Error> {
     let response = checked(
         "POST",
         path,
-        Some(RequestBody::File(file, signal, "application/zip", None)),
+        Some(backup_body(file, signal, password)),
         None,
     )
     .await?;
@@ -273,11 +276,19 @@ pub(crate) async fn stage_uploaded_backup<T: DeserializeOwned>(
     json(&response).await
 }
 
-pub(crate) async fn recheck_restore_candidate(data: &impl Serialize) -> Result<(), Error> {
+pub(crate) async fn recheck_restore_candidate(
+    data: &impl Serialize,
+    password: Option<BackupPassword>,
+) -> Result<(), Error> {
+    let json_body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
     let response = checked(
         "POST",
         "api/system/restore/candidate/recheck",
-        Some(encode(data)?),
+        Some(RequestBody::Json(
+            json_body,
+            None,
+            password.map(RequestHeader::BackupPassword),
+        )),
         None,
     )
     .await?;
@@ -294,7 +305,47 @@ pub(crate) async fn discard_restore_candidate(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub(crate) struct BackupPassword(String);
+
+impl BackupPassword {
+    pub(crate) fn from_input(password: &str) -> Option<Self> {
+        let bytes = password.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 512
+            || bytes.first().is_some_and(u8::is_ascii_whitespace)
+            || bytes.last().is_some_and(u8::is_ascii_whitespace)
+            || bytes
+                .iter()
+                .any(|byte| byte.is_ascii_control() && *byte != b'\t')
+        {
+            return None;
+        }
+        // Fetch Headers uses a ByteString. Preserve the UTF-8 bytes expected
+        // by the server when JavaScript converts each code point to one byte.
+        Some(Self(bytes.iter().copied().map(char::from).collect()))
+    }
+}
+
+fn backup_body(
+    file: web_sys::File,
+    signal: web_sys::AbortSignal,
+    password: Option<BackupPassword>,
+) -> RequestBody {
+    let content_type = if password.is_some() {
+        "application/octet-stream"
+    } else {
+        "application/zip"
+    };
+    RequestBody::File(
+        file,
+        signal,
+        content_type,
+        password.map(RequestHeader::BackupPassword),
+    )
+}
+
 const ARTIFACT_PROOF: &str = "x-ferrumgate-artifact-proof";
+const BACKUP_PASSWORD: &str = "x-backup-password";
 
 pub(crate) async fn prepare_release_artifact<T: DeserializeOwned>(
     data: &impl Serialize,
@@ -304,7 +355,7 @@ pub(crate) async fn prepare_release_artifact<T: DeserializeOwned>(
     let response = checked(
         "POST",
         "api/system/upgrade/checksums/preflight",
-        Some(RequestBody::Json(json_body, Some(signal))),
+        Some(RequestBody::Json(json_body, Some(signal), None)),
         None,
     )
     .await?;
@@ -336,7 +387,7 @@ pub(crate) async fn verify_release_artifact<T: DeserializeOwned>(
             file,
             signal,
             "application/octet-stream",
-            Some(proof),
+            Some(RequestHeader::ArtifactProof(proof)),
         )),
         None,
     )
@@ -451,18 +502,23 @@ async fn acknowledgement(response: Response) -> Result<(), Error> {
 }
 
 enum RequestBody {
-    Json(String, Option<web_sys::AbortSignal>),
+    Json(String, Option<web_sys::AbortSignal>, Option<RequestHeader>),
     File(
         web_sys::File,
         web_sys::AbortSignal,
         &'static str,
-        Option<String>,
+        Option<RequestHeader>,
     ),
+}
+
+enum RequestHeader {
+    ArtifactProof(String),
+    BackupPassword(BackupPassword),
 }
 
 fn encode(value: &impl Serialize) -> Result<RequestBody, Error> {
     serde_json::to_string(value)
-        .map(|value| RequestBody::Json(value, None))
+        .map(|value| RequestBody::Json(value, None, None))
         .map_err(|_| Error::BadResponse)
 }
 
@@ -504,20 +560,18 @@ async fn fetch(
     options.set_mode(RequestMode::SameOrigin);
     options.set_credentials(RequestCredentials::SameOrigin);
     options.set_redirect(RequestRedirect::Error);
-    let mut proof = None;
-    let content_type = match body {
-        Some(RequestBody::Json(value, signal)) => {
+    let (content_type, header) = match body {
+        Some(RequestBody::Json(value, signal, header)) => {
             options.set_body(&JsValue::from(value));
             options.set_signal(signal.as_ref());
-            Some("application/json")
+            (Some("application/json"), header)
         }
-        Some(RequestBody::File(file, signal, content_type, artifact_proof)) => {
+        Some(RequestBody::File(file, signal, content_type, header)) => {
             options.set_body(&JsValue::from(file));
             options.set_signal(Some(&signal));
-            proof = artifact_proof;
-            Some(content_type)
+            (Some(content_type), header)
         }
-        None => None,
+        None => (None, None),
     };
     let request =
         Request::new_with_str_and_init(&url.href(), &options).map_err(|_| Error::BadResponse)?;
@@ -538,10 +592,12 @@ async fn fetch(
             .set("If-Match", &format!("\"{id}\""))
             .map_err(|_| Error::BadResponse)?;
     }
-    if let Some(proof) = proof {
-        headers
-            .set(ARTIFACT_PROOF, &proof)
-            .map_err(|_| Error::BadResponse)?;
+    if let Some(header) = header {
+        let (name, value) = match header {
+            RequestHeader::ArtifactProof(value) => (ARTIFACT_PROOF, value),
+            RequestHeader::BackupPassword(BackupPassword(value)) => (BACKUP_PASSWORD, value),
+        };
+        headers.set(name, &value).map_err(|_| Error::BadResponse)?;
     }
     JsFuture::from(window.fetch_with_request(&request))
         .await
@@ -565,4 +621,22 @@ async fn json<T: DeserializeOwned>(response: &Response) -> Result<T, Error> {
         .as_string()
         .ok_or(Error::BadResponse)?;
     serde_json::from_str(&body).map_err(|_| Error::BadResponse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BackupPassword;
+
+    #[test]
+    fn backup_password_preserves_utf8_header_bytes_without_trimming() {
+        let fixture = "合成口令 with\tspaces";
+        let value = BackupPassword::from_input(fixture).unwrap();
+        let wire: Vec<u8> = value.0.chars().map(|character| character as u8).collect();
+        assert_eq!(wire, fixture.as_bytes());
+        assert!(BackupPassword::from_input(&"a".repeat(512)).is_some());
+        for value in ["", " leading", "trailing\t", "new\nline", "null\0byte"] {
+            assert!(BackupPassword::from_input(value).is_none());
+        }
+        assert!(BackupPassword::from_input(&"界".repeat(171)).is_none());
+    }
 }

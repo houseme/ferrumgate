@@ -7,7 +7,7 @@ use std::{
 
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{AbortController, File, SubmitEvent};
 
 use crate::{
@@ -1481,11 +1481,74 @@ fn VerificationPanel(archive: ArchiveToVerify, verifying: RwSignal<bool>) -> imp
     }
 }
 
-fn eligible_upload(name: &str, size: f64) -> bool {
-    name.rsplit_once('.')
-        .is_some_and(|(stem, extension)| !stem.is_empty() && extension.eq_ignore_ascii_case("zip"))
-        && (1.0..=MAX_PREFLIGHT_UPLOAD_BYTES as f64).contains(&size)
-        && size.fract() == 0.0
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadFormat {
+    Zip,
+    Encrypted,
+}
+
+fn upload_format(name: &str, size: f64) -> Option<UploadFormat> {
+    if !(1.0..=MAX_PREFLIGHT_UPLOAD_BYTES as f64).contains(&size) || size.fract() != 0.0 {
+        return None;
+    }
+    let (stem, extension) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    if extension.eq_ignore_ascii_case("zip") {
+        return Some(UploadFormat::Zip);
+    }
+    if extension.eq_ignore_ascii_case("enc")
+        && stem.rsplit_once('.').is_some_and(|(stem, extension)| {
+            !stem.is_empty() && extension.eq_ignore_ascii_case("zip")
+        })
+    {
+        return Some(UploadFormat::Encrypted);
+    }
+    None
+}
+
+fn encrypted_backup_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"FGBK\x01") || bytes.starts_with(b"GATELYBK1")
+}
+
+async fn check_encrypted_header(file: &File) -> Result<(), &'static str> {
+    let prefix = file
+        .slice_with_f64_and_f64(0.0, 9.0)
+        .map_err(|_| "无法读取归档。请重新选择文件。")?;
+    let buffer = JsFuture::from(prefix.array_buffer())
+        .await
+        .map_err(|_| "无法读取归档。请重新选择文件。")?;
+    encrypted_backup_header(&web_sys::js_sys::Uint8Array::new(&buffer).to_vec())
+        .then_some(())
+        .ok_or("请选择 FerrumGate 或 Gately 支持的加密备份。")
+}
+
+fn clear_password(input: NodeRef<html::Input>) {
+    if let Some(input) = input.try_get_untracked().flatten() {
+        input.set_value("");
+    }
+}
+
+fn take_password(
+    input: NodeRef<html::Input>,
+    required: bool,
+) -> Result<Option<api::BackupPassword>, &'static str> {
+    if !required {
+        return Ok(None);
+    }
+    let input = input
+        .try_get_untracked()
+        .flatten()
+        .ok_or("请输入本次操作的归档解密口令。")?;
+    let value = input.value();
+    input.set_value("");
+    if value.is_empty() {
+        return Err("请输入本次操作的归档解密口令。");
+    }
+    api::BackupPassword::from_input(&value)
+        .map(Some)
+        .ok_or("解密口令超过 512 字节，或含请求头无法保留的空白或控制字符。")
 }
 
 fn upload_notice(error: &Error) -> &'static str {
@@ -1493,7 +1556,7 @@ fn upload_notice(error: &Error) -> &'static str {
         Error::Connection => "未收到预检结果。重新选择文件后可再次确认上传。",
         Error::Http(404) => "此实例未提供上传归档预检。",
         Error::Http(408) => "接收归档超时。请重新选择文件后重试。",
-        Error::Http(422) => "上传预检只接受明文 ZIP。",
+        Error::Http(422) => "此归档需要口令。请以 .zip.enc 文件重新选择。",
         other => preflight_notice(other),
     }
 }
@@ -1535,6 +1598,8 @@ impl UploadOperation {
 #[component]
 fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl IntoView {
     let input = NodeRef::<html::Input>::new();
+    let password_input = NodeRef::<html::Input>::new();
+    let password_notice = RwSignal::new(None::<&'static str>);
     let selected = RwSignal::new_local(None::<File>);
     let active = StoredValue::new_local(None::<AbortController>);
     let result = RwSignal::new(None::<Result<UploadPreview, &'static str>>);
@@ -1551,11 +1616,14 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
     };
     Effect::new(move |_| {
         generation.track();
+        clear_password(password_input);
+        password_notice.set(None);
         clear_confirmation();
         candidate.clear(None);
         result.set(None);
     });
     on_cleanup(move || {
+        clear_password(password_input);
         clear_confirmation();
         candidate.clear(None);
         if let Some(Some(controller)) = active.try_update_value(Option::take) {
@@ -1575,26 +1643,43 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             .filter(|files| files.length() == 1)
             .and_then(|files| files.get(0));
         batch(|| {
+            clear_password(password_input);
+            password_notice.set(None);
             clear_confirmation();
             candidate.clear(None);
             result.set(None);
             if file
                 .as_ref()
-                .is_some_and(|file| !eligible_upload(&file.name(), file.size()))
+                .is_some_and(|file| upload_format(&file.name(), file.size()).is_none())
             {
                 selected.set(None);
                 input.set_value("");
-                result.set(Some(Err("请选择非空的明文 ZIP，最大 64 MiB。")));
+                result.set(Some(Err("请选择非空的 ZIP 或加密 ZIP.ENC，最大 64 MiB。")));
             } else {
                 selected.set(file);
             }
         });
     };
+    let get_password = move |encrypted: bool| match take_password(password_input, encrypted) {
+        Ok(password) => {
+            password_notice.set(None);
+            Ok(password)
+        }
+        Err(error) => {
+            password_notice.set(Some(error));
+            Err(())
+        }
+    };
+
     let submit = move |_| {
         if busy.get_untracked() {
             return;
         }
         let Some(file) = selected.get_untracked() else {
+            return;
+        };
+        let encrypted = upload_format(&file.name(), file.size()) == Some(UploadFormat::Encrypted);
+        let Ok(password) = get_password(encrypted) else {
             return;
         };
         clear_confirmation();
@@ -1611,22 +1696,40 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             result.set(None);
         });
         spawn_local(async move {
-            let name = file.name();
-            let outcome = api::upload_backup_preflight::<UploadComparison>(file, signal.clone())
+            let outcome = async {
+                if encrypted {
+                    check_encrypted_header(&file).await?;
+                    if signal.aborted() {
+                        return Err("已取消本次预检。");
+                    }
+                }
+                let name = file.name();
+                let upload = api::upload_backup_preflight::<UploadComparison>(
+                    file,
+                    signal.clone(),
+                    password,
+                )
                 .await
-                .and_then(|upload| {
-                    let identity_query = upload.identity_query();
-                    Ok(UploadPreview {
-                        name,
-                        comparison: upload.preview.validate()?,
-                        recheck_available: identity_query.is_some(),
-                        identity_query,
-                    })
-                });
+                .map_err(|error| match error {
+                    Error::Http(400) if encrypted => "无法解密或验证此备份。请检查文件与口令。",
+                    other => upload_notice(&other),
+                })?;
+                let identity_query = upload.identity_query();
+                Ok(UploadPreview {
+                    name,
+                    comparison: upload
+                        .preview
+                        .validate()
+                        .map_err(|error| upload_notice(&error))?,
+                    recheck_available: identity_query.is_some(),
+                    identity_query,
+                })
+            }
+            .await;
             let outcome = if signal.aborted() {
                 Err("已取消本次预检。")
             } else {
-                outcome.map_err(|error| upload_notice(&error))
+                outcome
             };
             let _ = active.try_update_value(Option::take);
             batch(|| {
@@ -1651,6 +1754,10 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
         let Some(file) = selected.get_untracked() else {
             return;
         };
+        let encrypted = upload_format(&file.name(), file.size()) == Some(UploadFormat::Encrypted);
+        let Ok(password) = get_password(encrypted) else {
+            return;
+        };
         let Ok(controller) = AbortController::new() else {
             result.set(Some(Err("此浏览器无法开始归档复验。")));
             return;
@@ -1663,13 +1770,18 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             uploading.set(Some(UploadOperation::Recheck));
         });
         spawn_local(async move {
-            let outcome = api::recheck_uploaded_backup(&path, file, signal.clone()).await;
+            let outcome = api::recheck_uploaded_backup(&path, file, signal.clone(), password).await;
             let _ = active.try_update_value(Option::take);
             batch(|| {
                 if signal.aborted() {
                     let _ = result.try_set(Some(Err("已取消本次复验。请重新预检。")));
                 } else if let Err(error) = outcome {
-                    let _ = result.try_set(Some(Err(upload_recheck_notice(&error))));
+                    if encrypted && matches!(error, Error::Http(400 | 422)) {
+                        let _ =
+                            password_notice.try_set(Some("无法复验加密备份。请重新输入正确口令。"));
+                    } else {
+                        let _ = result.try_set(Some(Err(upload_recheck_notice(&error))));
+                    }
                 } else if result
                     .try_update(|state| {
                         if let Some(Ok(preview)) = state {
@@ -1708,6 +1820,10 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
         else {
             return;
         };
+        let encrypted = upload_format(&file.name(), file.size()) == Some(UploadFormat::Encrypted);
+        let Ok(password) = get_password(encrypted) else {
+            return;
+        };
         let (Some(requested_at), Ok(controller)) =
             (restore_candidate::monotonic_now(), AbortController::new())
         else {
@@ -1724,7 +1840,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             uploading.set(Some(UploadOperation::Stage));
         });
         spawn_local(async move {
-            let outcome = api::stage_uploaded_backup(&path, file, signal.clone()).await;
+            let outcome = api::stage_uploaded_backup(&path, file, signal.clone(), password).await;
             let _ = active.try_update_value(Option::take);
             batch(|| {
                 if signal.aborted() {
@@ -1733,8 +1849,18 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
                 } else {
                     match outcome {
                         Ok(receipt) => {
-                            candidate.show(receipt, Some(&query), requested_at, "已暂存恢复候选。");
+                            candidate.show(
+                                receipt,
+                                Some(&query),
+                                requested_at,
+                                encrypted,
+                                "已暂存恢复候选。",
+                            );
                             let _ = result.try_set(None);
+                        }
+                        Err(Error::Http(400 | 422)) if encrypted => {
+                            let _ = password_notice
+                                .try_set(Some("无法暂存加密备份。请重新输入正确口令。"));
                         }
                         Err(error) => {
                             candidate.clear(Some(restore_candidate::stage_notice(&error)));
@@ -1757,23 +1883,35 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
             aria-busy=move || busy.get().to_string()>
             <h2 id="backup-upload-preflight-heading">"上传归档预检"</h2>
             <p class="help" id="backup-upload-preflight-help">
-                "确认后将明文 ZIP（最大 64 MiB）发送至当前管理服务，查看归档与当前配置的差异。此操作仅执行预检。"
+                "确认后将 ZIP 或加密 ZIP.ENC（最大 64 MiB）发送至当前管理服务，查看归档与当前配置的差异。"
             </p>
             <div class="configuration-toolbar">
-                <label for="backup-preflight-file">"备份 ZIP"</label>
-                <input id="backup-preflight-file" type="file" accept=".zip,application/zip"
+                <label for="backup-preflight-file">"备份 ZIP 或 ZIP.ENC"</label>
+                <input id="backup-preflight-file" type="file" accept=".zip,.enc,application/zip"
                     aria-describedby="backup-upload-preflight-help"
                     node_ref=input disabled=move || busy.get() on:change=select_file/>
                 <button class="quiet" type="button" disabled=move || busy.get() || selected.with(Option::is_none)
                     on:click=submit>"确认上传并预检"</button>
                 {move || uploading.get().map(|operation| view! {
                     <button class="quiet" type="button" on:click=move |_| {
+                        clear_password(password_input);
                         active.with_value(|controller| {
                             if let Some(controller) = controller { controller.abort(); }
                         });
                     }>{operation.cancel()}</button>
                 })}
             </div>
+            {move || selected.with(|selection| selection.as_ref().is_some_and(|file| {
+                upload_format(&file.name(), file.size()) == Some(UploadFormat::Encrypted)
+            })).then(|| view! {
+                <div class="configuration-toolbar">
+                    <label for="backup-upload-password">"归档解密口令"</label>
+                    <input id="backup-upload-password" type="password" autocomplete="off"
+                        node_ref=password_input disabled=move || busy.get()/>
+                    <p class="help">"预检、复验和暂存均需重新输入口令。"</p>
+                </div>
+            })}
+            {move || password_notice.get().map(|notice| view! { <p class="help" role="status">{notice}</p> })}
             {move || {
                 if let Some(operation) = uploading.get() {
                     return view! { <p class="help" role="status">{operation.progress()}</p> }.into_any();
@@ -1791,7 +1929,7 @@ fn UploadedPreflight(busy: RwSignal<bool>, generation: RwSignal<u64>) -> impl In
                         {(preview.identity_query.is_some()
                             && staging_supported.get()
                             && selected.with(|file| file.as_ref().is_some_and(|file| restore_candidate::eligible_size(file.size())))).then(|| view! {
-                            <p class="help">"可再次上传同一 ZIP，并暂存为内存恢复候选。暂存上限为 16 MiB。"</p>
+                            <p class="help">"可再次上传同一归档，并暂存为内存恢复候选。暂存上限为 16 MiB。"</p>
                             <button class="quiet" type="button" disabled=move || busy.get() || candidate.has_candidate()
                                 on:click=stage>"确认暂存恢复候选"</button>
                         })}
@@ -1952,20 +2090,32 @@ mod tests {
     }
 
     #[test]
-    fn upload_selection_accepts_only_bounded_zip_files() {
-        assert!(eligible_upload("backup.zip", 1.0));
-        assert!(eligible_upload(
-            "备份.ZIP",
-            MAX_PREFLIGHT_UPLOAD_BYTES as f64
-        ));
-        assert!(!eligible_upload("empty.zip", 0.0));
-        assert!(!eligible_upload("backup.zip.enc", 1024.0));
-        assert!(!eligible_upload(".zip", 1024.0));
-        assert!(!eligible_upload(
-            "backup.zip",
-            MAX_PREFLIGHT_UPLOAD_BYTES as f64 + 1.0
-        ));
-        assert!(!eligible_upload("backup.zip", f64::NAN));
+    fn upload_selection_accepts_only_bounded_plain_and_encrypted_names() {
+        assert_eq!(upload_format("backup.zip", 1.0), Some(UploadFormat::Zip));
+        assert_eq!(
+            upload_format("备份.ZIP.EnC", MAX_PREFLIGHT_UPLOAD_BYTES as f64),
+            Some(UploadFormat::Encrypted)
+        );
+        assert_eq!(upload_format("empty.zip", 0.0), None);
+        assert_eq!(upload_format("backup.zip.enc.exe", 1024.0), None);
+        assert_eq!(upload_format("backup.enc", 1024.0), None);
+        assert_eq!(upload_format(".zip", 1024.0), None);
+        assert_eq!(upload_format(".zip.enc", 1024.0), None);
+        assert_eq!(upload_format("backup.zip", 1.5), None);
+        assert_eq!(
+            upload_format("backup.zip.enc", MAX_PREFLIGHT_UPLOAD_BYTES as f64 + 1.0),
+            None
+        );
+        assert_eq!(upload_format("backup.zip", f64::NAN), None);
+    }
+
+    #[test]
+    fn encrypted_upload_requires_a_supported_envelope_before_sending_the_password() {
+        assert!(encrypted_backup_header(b"FGBK\x01\xff\0\0\0"));
+        assert!(encrypted_backup_header(b"GATELYBK1"));
+        assert!(!encrypted_backup_header(b"FGBK\x02"));
+        assert!(!encrypted_backup_header(b"GATELYBK"));
+        assert!(!encrypted_backup_header(b"PK\x03\x04"));
     }
 
     #[test]

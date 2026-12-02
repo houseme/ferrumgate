@@ -1,6 +1,6 @@
-use super::{RestorePreflight, UploadComparison, preflight_details};
+use super::{RestorePreflight, UploadComparison, clear_password, preflight_details, take_password};
 use crate::api::{self, Error};
-use leptos::prelude::*;
+use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use wasm_bindgen_futures::spawn_local;
@@ -27,6 +27,7 @@ struct Candidate {
     id: String,
     preview: RestorePreflight,
     expires_at: f64,
+    requires_password: bool,
 }
 
 impl Receipt {
@@ -45,6 +46,7 @@ impl Receipt {
             // The server rounds remaining seconds up. Start at request dispatch
             // and use the lower end of the reported interval.
             expires_at: requested_at + self.expires_in_seconds.saturating_sub(1) as f64 * 1_000.0,
+            requires_password: false,
         })
     }
 }
@@ -117,15 +119,26 @@ impl CandidateState {
         receipt: Receipt,
         expected: Option<&str>,
         requested_at: f64,
+        requires_password: bool,
         notice: &'static str,
     ) {
+        let requires_password = requires_password
+            || self
+                .candidate
+                .try_with_untracked(|current| {
+                    current.as_ref().is_some_and(|candidate| {
+                        candidate.id == receipt.candidate_id && candidate.requires_password
+                    })
+                })
+                .unwrap_or_default();
         self.clear(None);
-        let Ok(candidate) = receipt.validate(expected, requested_at) else {
+        let Ok(mut candidate) = receipt.validate(expected, requested_at) else {
             let _ = self
                 .notice
                 .try_set(Some("无法核对恢复候选回执。请重新读取。"));
             return;
         };
+        candidate.requires_password = requires_password;
         let Some(delay) = remaining(candidate.expires_at, monotonic_now()) else {
             let _ = self.notice.try_set(Some(EXPIRED));
             return;
@@ -176,6 +189,12 @@ fn candidate_notice(error: &Error, operation: Operation) -> &'static str {
 
 #[component]
 pub(super) fn CandidatePanel(state: CandidateState, busy: RwSignal<bool>) -> impl IntoView {
+    let password_input = NodeRef::<html::Input>::new();
+    Effect::new(move |_| {
+        state.candidate.track();
+        clear_password(password_input);
+    });
+    on_cleanup(move || clear_password(password_input));
     let start = move |operation| {
         if busy.get_untracked() {
             return;
@@ -194,18 +213,42 @@ pub(super) fn CandidatePanel(state: CandidateState, busy: RwSignal<bool>) -> imp
                 }
             },
         };
+        let password = if matches!(operation, Operation::Recheck) {
+            let required = state.candidate.with_untracked(|candidate| {
+                candidate
+                    .as_ref()
+                    .is_some_and(|candidate| candidate.requires_password)
+            });
+            match take_password(password_input, required) {
+                Ok(password) => password,
+                Err(error) => {
+                    state.notice.set(Some(error));
+                    return;
+                }
+            }
+        } else {
+            clear_password(password_input);
+            None
+        };
+        let provided_password = password.is_some();
         busy.set(true);
         state.notice.set(None);
         spawn_local(async move {
             match selected {
                 None => match api::get(PATH).await {
-                    Ok(receipt) => state.show(receipt, None, requested_at, "已读取当前恢复候选。"),
+                    Ok(receipt) => {
+                        state.show(receipt, None, requested_at, false, "已读取当前恢复候选。");
+                    }
                     Err(error) => state.clear(Some(candidate_notice(&error, operation))),
                 },
                 Some(id) => {
                     let outcome = match operation {
                         Operation::Recheck => {
-                            api::recheck_restore_candidate(&Selection { candidate_id: &id }).await
+                            api::recheck_restore_candidate(
+                                &Selection { candidate_id: &id },
+                                password,
+                            )
+                            .await
                         }
                         Operation::Discard => {
                             api::discard_restore_candidate(&format!("{PATH}?candidateId={id}"))
@@ -224,9 +267,19 @@ pub(super) fn CandidatePanel(state: CandidateState, busy: RwSignal<bool>) -> imp
                                     .try_set(Some("本次复验通过，归档和配置在复验时一致。"));
                             }
                             (Err(Error::Http(422)), Operation::Recheck) => {
+                                let _ = state.candidate.try_update(|current| {
+                                    if let Some(candidate) = current {
+                                        candidate.requires_password = true;
+                                    }
+                                });
                                 let _ = state
                                     .notice
-                                    .try_set(Some("此页面仅支持明文 ZIP 候选复验。"));
+                                    .try_set(Some("此恢复候选需要解密。请重新输入口令并复验。"));
+                            }
+                            (Err(Error::Http(400)), Operation::Recheck) if provided_password => {
+                                let _ = state
+                                    .notice
+                                    .try_set(Some("无法复验加密备份。请重新输入正确口令。"));
                             }
                             (Err(error), _) => {
                                 state.clear(Some(candidate_notice(&error, operation)))
@@ -247,6 +300,13 @@ pub(super) fn CandidatePanel(state: CandidateState, busy: RwSignal<bool>) -> imp
             {move || state.candidate.with(|candidate| candidate.as_ref().map(|candidate| view! {
                 {preflight_details(&candidate.preview, "backup-candidate-category")}
                 <p class="help">"候选仅保留在进程内，最多五分钟，保留当前账号和令牌。"</p>
+                {candidate.requires_password.then(|| view! {
+                    <div class="configuration-toolbar">
+                        <label for="backup-candidate-password">"候选解密口令"</label>
+                        <input id="backup-candidate-password" type="password" autocomplete="off"
+                            node_ref=password_input disabled=move || busy.get()/>
+                    </div>
+                })}
                 <div class="configuration-toolbar">
                     <button type="button" class="quiet" disabled=move || busy.get()
                         on:click=move |_| start(Operation::Recheck)>"复验恢复候选"</button>
