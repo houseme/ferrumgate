@@ -98,8 +98,25 @@ impl LogHandle {
         before: u64,
         limit: usize,
         filter: &Filter,
-        mut project: impl for<'entry> FnMut(&'entry Entry) -> Cow<'entry, Entry>,
+        project: impl for<'entry> FnMut(&'entry Entry) -> Cow<'entry, Entry>,
     ) -> io::Result<Page> {
+        self.query_projected_cancellable(module, (after, before), limit, filter, project, || false)
+    }
+
+    /// Projects records as in `query_projected`, stopping with BrokenPipe when cancelled.
+    /// The cursor pair is `(after, before)`, with the same exclusive bounds.
+    pub fn query_projected_cancellable(
+        &self,
+        module: Module,
+        (after, before): (u64, u64),
+        limit: usize,
+        filter: &Filter,
+        mut project: impl for<'entry> FnMut(&'entry Entry) -> Cow<'entry, Entry>,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Page> {
+        if cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         if limit > MAX_LINES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -133,6 +150,9 @@ impl LogHandle {
         if !unfiltered {
             entries.retain(|entry| matches(entry));
         }
+        if cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let complete_in_memory = limit > 0
             && entries.len() > limit
             && imported_through.is_none_or(|cutoff| entries[entries.len() - limit].seq > cutoff);
@@ -151,7 +171,7 @@ impl LogHandle {
         let mut has_more = false;
         let mut bytes = 0usize;
         self.snapshot(module, after, before)?
-            .visit::<true>(filter, &|| false, |row| {
+            .visit::<true>(filter, &cancelled, |row| {
                 let entry = row.entry();
                 if entry.seq <= after {
                     return Ok(false);
@@ -167,6 +187,9 @@ impl LogHandle {
                 }
                 Ok(true)
             })?;
+        if cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         entries.reverse();
         Ok(Page {
             oldest_seq: entries.first().map_or(0, |entry| entry.seq),
@@ -318,7 +341,8 @@ impl<R: Read, F: Fn() -> bool> Read for CancellableReader<R, F> {
         if (self.cancelled)() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        self.reader.read(buffer)
+        let limit = buffer.len().min(BLOCK);
+        self.reader.read(&mut buffer[..limit])
     }
 }
 
@@ -352,7 +376,11 @@ impl LogFile {
             }
             if REVERSE {
                 let mut contents = Vec::new();
-                decoder.take(MAX_RAW + 1).read_to_end(&mut contents)?;
+                CancellableReader {
+                    reader: decoder.take(MAX_RAW + 1),
+                    cancelled,
+                }
+                .read_to_end(&mut contents)?;
                 let size = contents.len() as u64;
                 if size > MAX_RAW {
                     return Err(io::Error::new(
@@ -360,7 +388,7 @@ impl LogFile {
                         "Web log archive exceeds uncompressed limit",
                     ));
                 }
-                scan_reverse(Cursor::new(contents), size, visit)
+                scan_reverse(Cursor::new(contents), size, cancelled, visit)
             } else {
                 scan_lines(
                     BufReader::with_capacity(
@@ -374,7 +402,7 @@ impl LogFile {
                 )
             }
         } else if REVERSE {
-            scan_reverse(self.file, self.size, visit)
+            scan_reverse(self.file, self.size, cancelled, visit)
         } else {
             scan_forward_lines(self.file, self.size, cancelled, |line| decode(line, visit))
         }
@@ -522,6 +550,7 @@ fn scan_lines(
 fn scan_reverse(
     mut file: impl Read + Seek,
     size: u64,
+    cancelled: &impl Fn() -> bool,
     visit: &mut impl FnMut(Entry) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let mut block = vec![0; BLOCK];
@@ -531,6 +560,9 @@ fn scan_reverse(
     let mut end = size;
     let start = end.saturating_sub(MAX_FILE_BYTES);
     while end > start {
+        if cancelled() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let size = (end - start).min(BLOCK as u64) as usize;
         end -= size as u64;
         file.seek(SeekFrom::Start(end))?;
@@ -688,17 +720,62 @@ mod tests {
             flate2::write::GzEncoder::new(File::create(&path)?, flate2::Compression::fast());
         encoder.write_all(&vec![b'x'; BLOCK * 4])?;
         encoder.finish()?;
-        let file = LogFile::open(&path, true)?.expect("archive exists");
+        for reverse in [false, true] {
+            let file = LogFile::open(&path, true)?.expect("archive exists");
+            let checks = Cell::new(0);
+            let cancelled = || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 3
+            };
+            let mut visit = |_| panic!("the archive contains no decodable log records");
+            let result = if reverse {
+                file.visit::<true>(None, &cancelled, &mut visit)
+            } else {
+                file.visit::<false>(None, &cancelled, &mut visit)
+            };
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(checks.get(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_query_stops_between_reverse_blocks() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("gately.log");
+        let mut file = File::create(path)?;
+        writeln!(
+            file,
+            r#"{{"seq":1,"level":"info","time":"2026-11-26T00:00:00Z","message":"test"}}"#
+        )?;
+        file.write_all(&vec![b'x'; BLOCK * 4])?;
+        drop(file);
+        let logs = Logs::start(
+            crate::Options {
+                directory: Some(root.path().to_owned()),
+                ..crate::Options::default()
+            },
+            io::sink(),
+        )?;
+        let filter = Filter::default();
         let checks = Cell::new(0);
-        let cancelled = || {
-            checks.set(checks.get() + 1);
-            checks.get() >= 3
-        };
-        let result = file.visit::<false>(None, &cancelled, &mut |_| {
-            panic!("the archive contains no decodable log records")
-        });
+        let result = logs.handle().query_projected_cancellable(
+            Module::System,
+            (0, 0),
+            2,
+            &filter,
+            |entry| Cow::Borrowed(entry),
+            || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 5
+            },
+        );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
-        assert_eq!(checks.get(), 3);
+        assert_eq!(checks.get(), 5);
+        let page = logs.query(Module::System, 0, 0, 2, &filter)?;
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].seq, 1);
+        logs.shutdown(Duration::from_secs(3))?;
         Ok(())
     }
 
