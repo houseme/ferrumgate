@@ -646,7 +646,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Notify => view! { <notify_view::NotifyView administrator/> }.into_any(),
             Route::Wol => view! { <wol_view::WolView/> }.into_any(),
             Route::Stun => view! { <stun_view::StunView/> }.into_any(),
-            Route::Mesh => view! { <mesh_view::MeshView/> }.into_any(),
+            Route::Mesh => view! { <mesh_view::MeshView administrator/> }.into_any(),
             Route::Tunnels => view! { <tunnel_status_view::TunnelStatusView/> }.into_any(),
             Route::System => view! { <system_view::SystemView administrator on_factor_changed nettools_enabled/> }.into_any(),
             Route::Backup => view! { <backup_view::BackupView administrator/> }.into_any(),
