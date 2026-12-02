@@ -129,10 +129,13 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         assert_eq!(error["required"], serde_json::json!(["error"]));
     }
     let forward_header = "x-ferrumgate-portforward-preview";
-    assert_eq!(
-        spec["paths"]["/api/system/access-path/check"]["post"]["responses"]["200"]["headers"]
-            [forward_header]["schema"]["type"],
-        "string"
+    let forward_preview = &spec["paths"]["/api/system/access-path/check"]["post"]["responses"]["200"]
+        ["headers"][forward_header];
+    assert_eq!(forward_preview["schema"]["type"], "string");
+    assert!(
+        forward_preview["description"]
+            .as_str()
+            .is_some_and(|description| description.contains("TCP or UDP listener append"))
     );
     let forward = &spec["paths"]["/api/portforward/rules-enable"]["put"];
     let parameters = forward["parameters"]
