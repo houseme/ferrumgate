@@ -42,7 +42,12 @@ impl fmt::Display for GuardedWebStartupError {
 }
 
 pub(crate) struct Generation {
-    pub web: Box<[WebGeneration]>,
+    pub(crate) web: Box<[WebGeneration]>,
+    web_slots: Vec<Option<usize>>,
+    #[cfg(unix)]
+    next_web_lease: u64,
+    #[cfg(unix)]
+    has_site_auth: bool,
     pub forward_sources: Vec<SourcePolicy>,
     /// Live ssl.json certificate state (the renewal scheduler updates
     /// whichever generation is current).
@@ -52,6 +57,7 @@ pub(crate) struct Generation {
 
 pub(crate) struct WebGeneration {
     startup: WebStartup,
+    lease: u64,
     pub proxy: Proxy,
     pub tls: Option<ServerTls>,
     pub plain_http: crate::web::model::PlainHttpMode,
@@ -60,10 +66,16 @@ pub(crate) struct WebGeneration {
 
 impl Generation {
     fn new(config: Config, guard: &GuardOptions) -> Self {
-        let web = config
+        #[cfg(unix)]
+        let has_site_auth = config
+            .web
+            .iter()
+            .any(|listener| listener.authenticator.is_some());
+        let web: Box<[_]> = config
             .web
             .into_iter()
-            .map(|listener| {
+            .enumerate()
+            .map(|(index, listener)| {
                 let mut proxy = Proxy::new(listener.routes, &config.settings, listener.tls.client)
                     .with_ban_table(guard.web_bans.clone())
                     .with_oidc(config.oidc.clone(), listener.startup.binding.address.port());
@@ -76,6 +88,7 @@ impl Generation {
                 }
                 WebGeneration {
                     startup: listener.startup,
+                    lease: index as u64,
                     proxy,
                     tls: listener.tls.server,
                     plain_http: listener.plain_http,
@@ -84,7 +97,12 @@ impl Generation {
             })
             .collect();
         Self {
+            web_slots: (0..web.len()).map(Some).collect(),
+            #[cfg(unix)]
+            next_web_lease: web.len() as u64,
             web,
+            #[cfg(unix)]
+            has_site_auth,
             certs: config.certs,
             oidc: config.oidc,
             forward_sources: config
@@ -94,6 +112,59 @@ impl Generation {
                 .chain(config.udp_forward.into_iter().map(|rule| rule.source))
                 .collect(),
         }
+    }
+
+    pub(crate) fn web_listener(&self, slot: usize, lease: u64) -> Option<&WebGeneration> {
+        self.web_listener_index(slot, lease)
+            .map(|index| &self.web[index])
+    }
+
+    pub(crate) fn web_listener_index(&self, slot: usize, lease: u64) -> Option<usize> {
+        let index = (*self.web_slots.get(slot)?)?;
+        (self.web[index].lease == lease).then_some(index)
+    }
+
+    // Preserve slots for sockets we can keep accepting on. A fresh lease
+    // distinguishes a reused slot from connections draining on its old socket.
+    #[cfg(unix)]
+    fn retain_web_slots(&mut self, previous: &Self) -> Vec<usize> {
+        self.web_slots = vec![None; self.web.len().max(previous.web_slots.len())];
+        let mut retained = vec![false; self.web.len()];
+        for (slot, old) in previous.web_slots.iter().enumerate() {
+            let Some(old) = old.map(|index| &previous.web[index]) else {
+                continue;
+            };
+            if let Some((index, listener)) = self
+                .web
+                .iter_mut()
+                .enumerate()
+                .find(|(_, next)| next.startup == old.startup)
+            {
+                listener.lease = old.lease;
+                self.web_slots[slot] = Some(index);
+                retained[index] = true;
+            }
+        }
+        self.next_web_lease = previous.next_web_lease;
+        let mut new_slots = Vec::new();
+        let mut free = self
+            .web_slots
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, index)| index.is_none());
+        for (index, retained) in retained.into_iter().enumerate() {
+            if !retained {
+                let (slot, entry) = free.next().expect("a free slot for every new listener");
+                self.web[index].lease = self.next_web_lease;
+                self.next_web_lease = self
+                    .next_web_lease
+                    .checked_add(1)
+                    .expect("Web listener lease exhausted");
+                *entry = Some(index);
+                new_slots.push(slot);
+            }
+        }
+        new_slots
     }
 
     pub(crate) fn observations(&self) -> Option<&crate::web::obs::ObsHub> {
@@ -575,11 +646,13 @@ async fn serve_gateway(
         start(certificates, drain_rx.clone(), &mut modules);
     }
     let events = events.unwrap_or_default();
-    let shared_connections =
-        (http.len() > 1).then(|| Arc::new(Semaphore::new(settings.max_connections)));
-    for (slot, (listener, extra)) in http.into_iter().zip(extra_http).enumerate() {
+    let shared_connections = (directory_config && cfg!(unix) || http.len() > 1)
+        .then(|| Arc::new(Semaphore::new(settings.max_connections)));
+    let start_web = |slot, lease, listener, extra, modules: &mut JoinSet<()>| {
+        let (sender, receiver) = watch::channel(false);
         let web = Web {
             slot,
+            lease,
             listener,
             extra,
             settings: settings.clone(),
@@ -588,8 +661,23 @@ async fn serve_gateway(
             events: events.clone(),
             shared_connections: shared_connections.clone(),
         };
-        start(web, drain_rx.clone(), &mut modules);
-    }
+        start(web, receiver, modules);
+        Some(sender)
+    };
+    let mut web_workers: Vec<_> = http
+        .into_iter()
+        .zip(extra_http)
+        .enumerate()
+        .map(|(slot, (listener, extra))| {
+            start_web(
+                slot,
+                state.load().web[slot].lease,
+                listener,
+                extra,
+                &mut modules,
+            )
+        })
+        .collect();
     if let Some(l4) = l4 {
         start(l4, drain_rx, &mut modules);
     }
@@ -608,89 +696,153 @@ async fn serve_gateway(
         });
     }
 
-    let reload = async {
-        #[cfg(unix)]
-        while hangup.recv().await.is_some() {
-            let candidate = async {
-                let previous = state.load_full();
-                let next = if path.is_dir() {
-                    crate::dir_config::load(
-                        &path,
-                        managed.clone(),
-                        Some(&previous),
-                        web_auth_events.as_ref(),
-                    )
-                    .await?
-                } else {
-                    config::load(&path, managed.clone()).await?
-                };
-                anyhow::ensure!(
-                    next.web
-                        .first()
-                        .and_then(|web| web.routes.observations.as_ref())
-                        .is_some()
-                        == previous.observations().is_some(),
-                    "enabling or disabling Web statistics requires restart"
-                );
-                anyhow::ensure!(
-                    next.web
+    // A second topology change can wait for the previous retirement wave.
+    // At most one generation of retired workers shares the live budget.
+    let mut retired = Vec::<watch::Sender<bool>>::new();
+    let shutdown_result: std::io::Result<()> = 'serving: loop {
+        let reload = async {
+            #[cfg(unix)]
+            while hangup.recv().await.is_some() {
+                let candidate = async {
+                    let previous = state.load_full();
+                    let next = if path.is_dir() {
+                        crate::dir_config::load(
+                            &path,
+                            managed.clone(),
+                            Some(&previous),
+                            web_auth_events.as_ref(),
+                        )
+                        .await?
+                    } else {
+                        config::load(&path, managed.clone()).await?
+                    };
+                    anyhow::ensure!(
+                        next.web
+                            .first()
+                            .and_then(|web| web.routes.observations.as_ref())
+                            .is_some()
+                            == previous.observations().is_some(),
+                        "enabling or disabling Web statistics requires restart"
+                    );
+                    let topology_changed = !next
+                        .web
                         .iter()
                         .map(|web| &web.startup)
-                        .eq(previous.web.iter().map(|web| &web.startup)),
-                    "changing active Web listener topology requires restart"
-                );
-                anyhow::ensure!(
-                    next.settings == settings
-                        && next.disabled_modules == disabled_modules
-                        && next.tcp_forward.len() == tcp_rules.len()
-                        && next
-                            .tcp_forward
-                            .iter()
-                            .zip(&tcp_rules)
-                            .all(|(next, current)| next.same_startup(current))
-                        && next.udp_forward.len() == udp_rules.len()
-                        && next
-                            .udp_forward
-                            .iter()
-                            .zip(&udp_rules)
-                            .all(|(next, current)| next.same_startup(current))
-                        && next.acme == acme_config,
-                    "server, forwarding, ACME, and module settings require restart"
-                );
-                let next = Arc::new(Generation::new(next, &guard));
-                state.store(next.clone());
-                next.certs.refresh_acme();
-                publications.send_replace(next);
-                Ok::<_, anyhow::Error>(())
-            };
-            match candidate.await {
-                Ok(()) => tracing::info!("configuration reloaded"),
-                Err(error) => tracing::warn!(%error, "configuration reload rejected"),
+                        .eq(previous.web.iter().map(|web| &web.startup));
+                    if topology_changed {
+                        anyhow::ensure!(
+                            directory_config
+                                && web_enabled
+                                && next.web.first().map(|web| &web.startup)
+                                    == previous.web.first().map(|web| &web.startup),
+                            "changing the primary or inactive Web listener topology requires restart"
+                        );
+                        anyhow::ensure!(
+                            (next.web.len() > 1) == (previous.web.len() > 1)
+                                || (!previous.has_site_auth
+                                    && !next.web.iter().any(|web| web.authenticator.is_some())),
+                            "changing Web site authentication namespaces requires restart"
+                        );
+                        anyhow::ensure!(
+                            retired.iter().all(watch::Sender::is_closed),
+                            "previous Web listeners are still draining"
+                        );
+                    }
+                    anyhow::ensure!(
+                        next.settings == settings
+                            && next.disabled_modules == disabled_modules
+                            && next.tcp_forward.len() == tcp_rules.len()
+                            && next
+                                .tcp_forward
+                                .iter()
+                                .zip(&tcp_rules)
+                                .all(|(next, current)| next.same_startup(current))
+                            && next.udp_forward.len() == udp_rules.len()
+                            && next
+                                .udp_forward
+                                .iter()
+                                .zip(&udp_rules)
+                                .all(|(next, current)| next.same_startup(current))
+                            && next.acme == acme_config,
+                        "server, forwarding, ACME, and module settings require restart"
+                    );
+                    let mut next = Generation::new(next, &guard);
+                    let new_slots = next.retain_web_slots(&previous);
+                    let mut bindings = Vec::with_capacity(new_slots.len());
+                    for slot in new_slots {
+                        let index = next.web_slots[slot].expect("new slot has a listener");
+                        let startup = &next.web[index].startup;
+                        let listener =
+                            bind_web_listener(startup.binding).await.with_context(|| {
+                                format!("bind candidate Web listener {}", startup.binding.address)
+                            })?;
+                        let extra = match startup.extra_http {
+                            Some(binding) => {
+                                Some(bind_web_listener(binding).await.with_context(|| {
+                                    format!(
+                                        "bind candidate extra HTTP listener {}",
+                                        binding.address
+                                    )
+                                })?)
+                            }
+                            None => None,
+                        };
+                        bindings.push((slot, listener, extra));
+                    }
+                    Ok::<_, anyhow::Error>((next, bindings))
+                };
+                match candidate.await {
+                    Ok(next) => return next,
+                    Err(error) => tracing::warn!(%error, "configuration reload rejected"),
+                }
             }
-        }
+            std::future::pending::<(Generation, Vec<(usize, TcpListener, Option<TcpListener>)>)>()
+                .await
+        };
 
-        // Hold the sender for the module lifetime on platforms without SIGHUP.
-        let _publications = &publications;
-        std::future::pending::<()>().await;
-    };
-
-    let shutdown_result: std::io::Result<()> = {
-        tokio::pin!(reload);
-        loop {
-            tokio::select! {
-                biased;
-                result = &mut shutdown => break result,
-                _ = &mut reload => unreachable!(),
-                Some(result) = modules.join_next(), if !modules.is_empty() => {
-                    if let Err(error) = result {
-                        tracing::warn!(%error, "module task failed");
+        let (next, bindings) = {
+            tokio::pin!(reload);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut shutdown => break 'serving result,
+                    next = &mut reload => break next,
+                    Some(result) = modules.join_next(), if !modules.is_empty() => {
+                        if let Err(error) = result {
+                            tracing::warn!(%error, "module task failed");
+                        }
                     }
                 }
             }
+        };
+        let next = Arc::new(next);
+        next.certs.refresh_acme();
+        state.store(next.clone());
+        next.certs.refresh_acme();
+        publications.send_replace(next.clone());
+        retired.retain(|worker| !worker.is_closed());
+        for (slot, worker) in web_workers.iter_mut().enumerate() {
+            if (next.web_slots.get(slot).is_none_or(Option::is_none)
+                || bindings.iter().any(|(new_slot, _, _)| *new_slot == slot))
+                && let Some(worker) = worker.take()
+            {
+                worker.send_replace(true);
+                retired.push(worker);
+            }
         }
+        web_workers.resize_with(next.web_slots.len(), || None);
+        for (slot, listener, extra) in bindings {
+            let index = next.web_slots[slot].expect("new slot has a listener");
+            web_workers[slot] =
+                start_web(slot, next.web[index].lease, listener, extra, &mut modules);
+        }
+        tracing::info!("configuration reloaded");
     };
 
     drain.send_replace(true);
+    for worker in web_workers.into_iter().flatten() {
+        worker.send_replace(true);
+    }
     tracing::info!("gateway draining connections");
     if timeout(milliseconds(settings.shutdown_timeout_ms), async {
         while modules.join_next().await.is_some() {}
@@ -768,6 +920,7 @@ mod tests {
         for (slot, listener) in [first, second].into_iter().enumerate() {
             let web = Web {
                 slot,
+                lease: state.load().web[slot].lease,
                 listener,
                 extra: None,
                 settings: settings.clone(),
