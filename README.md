@@ -39,7 +39,7 @@ TLS 监听器通过 ALPN 提供 HTTP/2 和 HTTP/1.1。明文 HTTP/2 后端的路
 
 为 `fgate serve --config <TOML>` 加上 `--log-dir <绝对路径>` 可启用运行日志落盘，保存当前和上一份日志，并在重启后恢复近期记录。[运行日志验证](docs/EXECUTION.md#wp-09-运行日志基础链路)
 
-运行中的 `GET /api/openapi.json` 提供该实例已注册的管理路由。`fgate api-docs <目录>` 默认离线导出核心管理接口。可重复传入 `--module` 选择已编译且平台支持的可选模块，包括 `backup`、`cloudflared`、`cron`、`ddns`、`docker`、`easytier`、`filebrowser`、`frp`、`ftp`、`guard`、`knock`、`netbird`、`nettools`、`notify`、`perf`、`protoroute`、`smb`、`storage`、`stun`、`tailscale`、`waf`、`webdav`、`webterminal` 和 `wol`。WAF 和 Web 终端导出只读清单接口。备份依赖存储模块，Docker 仅支持 Unix。使用 `--all-modules` 可一次选择全部可用的可选模块，该选项与 `--module` 互斥。`fgate api-docs --list-modules` 用同一批 24 个选项输出 ID 和构建可用性 JSON，单独运行，省略输出目录。使用 `fgate api-docs <目录> --check` 可按相同模块选择只读核对现有两个产物。[可选模块导出](docs/EXECUTION.md#wp-11-可选模块离线-api-目录)
+运行中的 `GET /api/openapi.json` 提供该实例已注册的管理路由。`fgate api-docs <目录>` 默认离线导出核心管理接口。可重复传入 `--module` 选择已编译且平台支持的可选模块，包括 `backup`、`cloudflared`、`cron`、`ddns`、`docker`、`easytier`、`filebrowser`、`frp`、`ftp`、`guard`、`knock`、`netbird`、`nettools`、`notify`、`perf`、`protoroute`、`smb`、`storage`、`stun`、`tailscale`、`waf`、`webdav`、`webterminal` 和 `wol`。WAF 导出只读清单，Web 终端另提供管理员会话专用的固定 SSH 主机密钥检查。备份依赖存储模块，Docker 仅支持 Unix。使用 `--all-modules` 可一次选择全部可用的可选模块，该选项与 `--module` 互斥。`fgate api-docs --list-modules` 用同一批 24 个选项输出 ID 和构建可用性 JSON，单独运行，省略输出目录。使用 `fgate api-docs <目录> --check` 可按相同模块选择只读核对现有两个产物。[可选模块导出](docs/EXECUTION.md#wp-11-可选模块离线-api-目录)
 
 在根目录运行 `cargo test --workspace --locked`，可执行 Rust 单元测试和真实回环端到端测试。
 

@@ -797,9 +797,14 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                 .keys()
                 .filter(|path| path.starts_with(&prefix))
                 .count();
+            let host_key_check = usize::from(present && module == "webterminal");
             assert_eq!(
                 registered,
-                if present { endpoints.len() } else { 0 },
+                if present {
+                    endpoints.len() + host_key_check
+                } else {
+                    0
+                },
                 "{module}"
             );
             for endpoint in endpoints {
@@ -816,6 +821,14 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
                     assert_eq!(operations["get"]["x-token-allowed"], true, "{path}");
                 }
             }
+        }
+        let probe = "/api/webterminal/security/host-key-check/{key}";
+        assert_eq!(markdown.contains(probe), modules.contains(&"webterminal"));
+        if modules.contains(&"webterminal") {
+            let operations = paths[probe].as_object().expect("host key check operation");
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations["post"]["x-required-scope"], "!denied");
+            assert_eq!(operations["post"]["x-token-allowed"], false);
         }
         assert!(spec["paths"]["/api/filebrowser/settings"].is_null());
     }

@@ -15,11 +15,11 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "web_listener_admin/changeset_preflight.rs"]
+mod changeset_preflight;
 #[allow(dead_code)]
 #[path = "gateway/common.rs"]
 mod common;
-#[path = "web_listener_admin/changeset_preflight.rs"]
-mod changeset_preflight;
 #[path = "web_listener_admin/guarded.rs"]
 mod guarded;
 #[path = "web_listener_admin/shared_auth.rs"]
