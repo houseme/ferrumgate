@@ -3,7 +3,7 @@
 use std::{
     env,
     io::{ErrorKind, Write as _},
-    os::unix::net::UnixListener,
+    os::unix::{fs::FileTypeExt as _, net::UnixListener},
     time::{Duration, Instant},
 };
 
@@ -24,7 +24,12 @@ fn main() {
         std::fs::read("./tailscaled.state").expect("read preserved state"),
         b"fixture-private-state",
     );
-    let socket = UnixListener::bind("./tailscaled.sock").expect("bind local control socket");
+    let socket_path = "./tailscaled.sock";
+    if let Ok(metadata) = std::fs::symlink_metadata(socket_path) {
+        assert!(metadata.file_type().is_socket());
+        std::fs::remove_file(socket_path).expect("remove stale fixture socket");
+    }
+    let socket = UnixListener::bind(socket_path).expect("bind local control socket");
     socket.set_nonblocking(true).expect("set nonblocking");
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut stream = loop {

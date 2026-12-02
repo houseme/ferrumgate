@@ -11,6 +11,7 @@ use crate::FileConfig;
 /// A trusted, startup-configured daemon using private, persistent local state.
 pub struct ManagedInstance {
     process: ManagedProcess,
+    paused: watch::Sender<bool>,
     #[cfg(unix)]
     _state_lease: std::fs::File,
 }
@@ -113,6 +114,7 @@ impl ManagedInstance {
         spec.clear_env = true;
         Ok(Self {
             process: ManagedProcess::new(spec),
+            paused: watch::channel(false).0,
             _state_lease: lease,
         })
     }
@@ -126,14 +128,66 @@ impl ManagedInstance {
         self.process.status()
     }
 
+    /// Reports the requested pause state for the current fgate process.
+    pub fn paused(&self) -> bool {
+        *self.paused.borrow()
+    }
+
+    /// Requests a pause or resume. This never overrides global outbound policy.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.send_if_modified(|current| {
+            if *current == paused {
+                return false;
+            }
+            *current = paused;
+            true
+        });
+    }
+
     pub async fn run(
         &self,
-        outbound: watch::Receiver<Arc<Settings>>,
+        mut outbound: watch::Receiver<Arc<Settings>>,
         drain: watch::Receiver<bool>,
     ) -> Result<()> {
-        self.process.run(outbound, drain).await?;
-        Ok(())
+        if outbound.has_changed().is_err() {
+            return Ok(());
+        }
+        let mut paused = self.paused.subscribe();
+        let initial = effective_outbound(
+            outbound.borrow_and_update().clone(),
+            *paused.borrow_and_update(),
+        );
+        let (effective, process_outbound) = watch::channel(initial);
+        let process = self.process.run(process_outbound, drain);
+        tokio::pin!(process);
+        loop {
+            let changed = tokio::select! {
+                result = &mut process => {
+                    result?;
+                    return Ok(());
+                }
+                changed = outbound.changed() => changed,
+                changed = paused.changed() => changed,
+            };
+            if changed.is_err() {
+                // Closing the source has the same fail-closed behavior as
+                // passing it directly to ManagedProcess.
+                drop(effective);
+                process.await?;
+                return Ok(());
+            }
+            let paused = *paused.borrow_and_update();
+            let settings = outbound.borrow_and_update().clone();
+            effective.send_replace(effective_outbound(settings, paused));
+        }
     }
+}
+
+fn effective_outbound(mut settings: Arc<Settings>, paused: bool) -> Arc<Settings> {
+    if paused && !settings.restrict_outbound {
+        Arc::make_mut(&mut settings).restrict_outbound = true;
+    }
+    settings
 }
 
 #[cfg(all(test, unix))]

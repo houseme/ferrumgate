@@ -13,6 +13,7 @@ use mesh_inventory::{request, start, token};
 
 const INSTANCES: &str = "/api/tailscale/instances";
 const STATUS: &str = "/api/tailscale/status";
+const PAUSE: &str = "/api/tailscale/instance/pause";
 
 #[tokio::test]
 async fn tailscale_inventory_is_opt_in_scoped_and_secret_free() -> Result<()> {
@@ -85,6 +86,22 @@ async fn tailscale_inventory_is_opt_in_scoped_and_secret_free() -> Result<()> {
     assert!(openapi["paths"][INSTANCES]["get"].is_object());
     assert!(openapi["paths"][INSTANCES]["post"].is_null());
     assert!(openapi["paths"]["/api/tailscale/instances/{key}/secrets"].is_null());
+    assert_eq!(
+        openapi["paths"][PAUSE]["put"]["x-required-scope"],
+        "tailscale:write"
+    );
+    assert_eq!(
+        mesh_inventory::request_with_credentials(
+            admin,
+            Method::PUT,
+            PAUSE,
+            Some((hyper::header::AUTHORIZATION, format!("Bearer {write}"))),
+            Some(json!({"paused":true})),
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND,
+    );
     assert_eq!(store.load_raw("tailscale")?, before);
     child.kill().await?;
     Ok(())
@@ -128,6 +145,7 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
         std::time::Instant::now(),
     )?;
     let read = token(&tokens, "tailscale-reader", "tailscale:read")?;
+    let write = token(&tokens, "tailscale-writer", "tailscale:write")?;
     drop(tokens);
     store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
     store.save(
@@ -152,26 +170,52 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
     assert_eq!(code, StatusCode::OK);
     assert_eq!(restricted["runtimeAvailable"], true);
     assert_eq!(restricted["instance"]["running"], false);
+    assert_eq!(restricted["instance"]["paused"], false);
     assert!(!socket.exists());
 
-    let (code, body) = mesh_inventory::request_with_credentials(
-        admin,
-        Method::PUT,
-        "/api/system/settings",
-        Some((header::COOKIE, cookie)),
-        Some(json!({"restrictOutbound": false})),
-    )
-    .await?;
+    let pause = |bearer, body| {
+        mesh_inventory::request_with_credentials(admin, Method::PUT, PAUSE, bearer, Some(body))
+    };
+    let set_outbound = |restricted| {
+        mesh_inventory::request_with_credentials(
+            admin,
+            Method::PUT,
+            "/api/system/settings",
+            Some((header::COOKIE, cookie.clone())),
+            Some(json!({"restrictOutbound": restricted})),
+        )
+    };
+    let writer = || Some((header::AUTHORIZATION, format!("Bearer {write}")));
+    assert_eq!(
+        pause(None, json!({"paused":true})).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        pause(
+            Some((header::AUTHORIZATION, format!("Bearer {read}"))),
+            json!({"paused":true}),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        pause(writer(), json!({"paused":true,"unknown":true}))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (code, body) = set_outbound(false).await?;
     assert_eq!(code, StatusCode::OK, "{body}");
-    let mut connection = timeout(DEADLINE, async {
+    let connect = || async {
         loop {
             match UnixStream::connect(&socket).await {
                 Ok(connection) => return connection,
                 Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
-    })
-    .await?;
+    };
+    let mut connection = timeout(DEADLINE, connect()).await?;
     let mut ready = [0; 5];
     timeout(DEADLINE, connection.read_exact(&mut ready)).await??;
     assert_eq!(&ready, b"ready");
@@ -183,6 +227,53 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
         .as_u64()
         .context("managed tailscaled pid")?;
     assert_eq!(state_dir.metadata()?.permissions().mode() & 0o777, 0o700);
+    let before = store.load_raw("tailscale")?;
+    assert_eq!(
+        pause(writer(), json!({"paused":true})).await?,
+        (StatusCode::OK, json!({"paused":true})),
+    );
+    assert_eq!(timeout(DEADLINE, connection.read(&mut ready)).await??, 0);
+    timeout(DEADLINE, async {
+        loop {
+            let (code, paused) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(paused["instance"]["paused"], true);
+            if paused["instance"]["running"] == false {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(store.load_raw("tailscale")?, before);
+    assert_eq!(set_outbound(true).await?.0, StatusCode::OK);
+    assert_eq!(
+        pause(writer(), json!({"paused":false})).await?,
+        (StatusCode::OK, json!({"paused":false})),
+    );
+    let (code, restricted) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(restricted["instance"]["paused"], false);
+    assert_eq!(restricted["instance"]["running"], false);
+    assert!(
+        timeout(Duration::from_millis(200), connect())
+            .await
+            .is_err()
+    );
+
+    let (code, body) = set_outbound(false).await?;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let mut connection = timeout(DEADLINE, connect()).await?;
+    timeout(DEADLINE, connection.read_exact(&mut ready)).await??;
+    assert_eq!(&ready, b"ready");
+    assert_eq!(store.load_raw("tailscale")?, before);
+    let (code, restarted) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(restarted["instance"]["paused"], false);
+    assert_eq!(restarted["instance"]["running"], true);
+    let restarted_pid = restarted["instance"]["pid"]
+        .as_u64()
+        .context("resumed tailscaled pid")?;
     assert!(
         Command::new("kill")
             .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
@@ -193,13 +284,15 @@ async fn managed_tailscale_runs_userspace_and_preserves_private_state() -> Resul
     assert!(timeout(DEADLINE, child.wait()).await??.success());
     assert_eq!(timeout(DEADLINE, connection.read(&mut ready)).await??, 0);
     assert_eq!(std::fs::read(&state)?, b"fixture-private-state");
-    assert!(
-        !Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .stderr(Stdio::null())
-            .status()
-            .await?
-            .success()
-    );
+    for pid in [pid, restarted_pid] {
+        assert!(
+            !Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .await?
+                .success()
+        );
+    }
     Ok(())
 }
