@@ -278,16 +278,16 @@ mod tests {
         let original = compile_config(&config).unwrap().1;
         config.settings.max_udp_sessions = super::super::validate::MAX_UDP_SESSIONS;
         let same = compile_config(&config).unwrap().1;
-        assert!(original[0].same_startup(&same[0]));
+        assert!(original[0].same_startup(&same[0], true));
         config.settings.max_udp_sessions = 1;
         let changed = compile_config(&config).unwrap().1;
-        assert!(!original[0].same_startup(&changed[0]));
+        assert!(!original[0].same_startup(&changed[0], true));
         config.settings.max_udp_sessions = u32::MAX;
         let over_limit = compile_config(&config).unwrap().1;
         config.settings.max_udp_sessions = crate::udp_forward::MAX_SESSIONS as u32;
         config.settings.default_max_connections = 32;
         let clamped = compile_config(&config).unwrap().1;
-        assert!(over_limit[0].same_startup(&clamped[0]));
+        assert!(over_limit[0].same_startup(&clamped[0], true));
     }
 
     #[test]

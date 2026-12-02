@@ -247,7 +247,7 @@ pub fn added_listeners(
 }
 
 /// Checks a saved replacement and reports whether its staged delta only
-/// changes source policy or TCP targets. The reload itself still checks the live startup
+/// changes source policy or forward targets. The reload itself still checks the live startup
 /// configuration, which can differ from the previous saved file.
 pub fn check_rule_replacement(
     previous: FileConfig,
@@ -296,7 +296,7 @@ pub fn check_rule_replacement(
             && udp
                 .iter()
                 .zip(&previous_udp)
-                .all(|(new, old)| new.same_startup(old)))
+                .all(|(new, old)| new.same_startup(old, true)))
     }
     #[cfg(not(unix))]
     {
@@ -833,7 +833,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn replacement_reloads_source_policy_and_tcp_only_targets() -> anyhow::Result<()> {
+    fn replacement_reloads_source_policy_and_forward_targets() -> anyhow::Result<()> {
         let mut rule = base_rule("edge");
         rule["enable"] = true.into();
         rule["protocols"] = json!(["tcp", "udp"]);
@@ -858,7 +858,7 @@ mod tests {
         candidate.rules[0].target_addresses = vec!["127.0.0.1:19105".into()];
         assert!(matches!(
             check_rule_replacement(original.clone(), &candidate),
-            Ok(false)
+            Ok(true)
         ));
 
         let mut tcp = normalize(original);

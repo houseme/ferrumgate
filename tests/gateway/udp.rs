@@ -452,3 +452,95 @@ async fn udp_source_reload_blocks_pending_replies_and_new_datagrams() -> Result<
     assert_eq!(&buffer[..len], b"new reply");
     Ok(())
 }
+
+#[cfg(unix)]
+async fn probe_session(
+    sender: &UdpSocket,
+    target_peers: &mut mpsc::UnboundedReceiver<SocketAddr>,
+) -> Result<SocketAddr> {
+    sender.send(b"probe").await?;
+    let mut response = [0; 16];
+    let received = timeout(DEADLINE, sender.recv(&mut response)).await??;
+    assert_eq!(&response[..received], b"probe");
+    Ok(timeout(DEADLINE, target_peers.recv())
+        .await?
+        .expect("echo target still listening"))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reloads_directory_udp_targets_without_moving_sessions_or_releasing_slots() -> Result<()> {
+    let (old, mut old_peers) = echo_target().await?;
+    let (backup, _backup_peers) = echo_target().await?;
+    let (new, mut new_peers) = echo_target().await?;
+    let ports = free_udp_ports(2)?;
+    let listen = SocketAddr::from(([127, 0, 0, 1], ports[0]));
+    let alternate = SocketAddr::from(([127, 0, 0, 1], ports[1]));
+    let settings = |addr: SocketAddr, targets: &[SocketAddr]| {
+        forwarding_json(
+            json!({"max_udp_sessions": 3}),
+            &[udp_rule(
+                &addr.to_string(),
+                &targets.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                json!({}),
+            )],
+        )
+    };
+    let mut gateway = Gateway::spawn_forwarding(
+        &config("", "http_enabled = false", ""),
+        &settings(listen, &[old, backup]),
+    )
+    .await?;
+    let existing = client(gateway.addr).await?;
+    let upstream = probe_session(&existing, &mut old_peers).await?;
+
+    // The next round-robin index from the original pool is past the end
+    // of this single-target pool. Its new session must still be admitted.
+    gateway.replace_forwarding(&settings(listen, &[new]))?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    let fresh = client(gateway.addr).await?;
+    let fresh_upstream = probe_session(&fresh, &mut new_peers).await?;
+    assert_eq!(probe_session(&existing, &mut old_peers).await?, upstream);
+
+    for rejected in [settings(listen, &[listen]), settings(alternate, &[backup])] {
+        gateway.replace_forwarding(&rejected)?;
+        gateway.signal("-HUP").await?;
+        gateway.wait_log("configuration reload rejected").await?;
+        assert_eq!(probe_session(&fresh, &mut new_peers).await?, fresh_upstream);
+    }
+    let last = client(gateway.addr).await?;
+    probe_session(&last, &mut new_peers).await?;
+    let excess = client(gateway.addr).await?;
+    excess.send(b"over budget").await?;
+    assert!(
+        timeout(Duration::from_millis(100), new_peers.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(probe_session(&existing, &mut old_peers).await?, upstream);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_udp_targets_still_require_restart() -> Result<()> {
+    let (old, mut old_peers) = echo_target().await?;
+    let (new, _new_peers) = echo_target().await?;
+    let toml = |target| {
+        format!(
+            "{}\n[[udp_forward]]\nlisten = \"127.0.0.1:0\"\ntarget = \"{target}\"\n",
+            config("", "http_enabled = false", "")
+        )
+    };
+    let mut gateway = Gateway::with_dir_toml(&toml(old), tempfile::tempdir()?).await?;
+    let existing = client(gateway.addr).await?;
+    let upstream = probe_session(&existing, &mut old_peers).await?;
+    gateway.replace(&toml(new))?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reload rejected").await?;
+    let fresh = client(gateway.addr).await?;
+    assert_ne!(probe_session(&fresh, &mut old_peers).await?, upstream);
+    assert_eq!(probe_session(&existing, &mut old_peers).await?, upstream);
+    Ok(())
+}

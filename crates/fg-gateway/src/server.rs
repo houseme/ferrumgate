@@ -57,6 +57,7 @@ pub(crate) struct Generation {
     has_site_auth: bool,
     pub forward_sources: Vec<SourcePolicy>,
     pub(crate) tcp_targets: Vec<Arc<[SocketAddr]>>,
+    pub(crate) udp_targets: Vec<Arc<[SocketAddr]>>,
     /// Live ssl.json certificate state (the renewal scheduler updates
     /// whichever generation is current).
     pub certs: Arc<crate::certs::SslState>,
@@ -115,6 +116,11 @@ impl Generation {
             oidc: config.oidc,
             tcp_targets: config
                 .tcp_forward
+                .iter()
+                .map(|rule| rule.targets.clone())
+                .collect(),
+            udp_targets: config
+                .udp_forward
                 .iter()
                 .map(|rule| rule.targets.clone())
                 .collect(),
@@ -839,7 +845,7 @@ async fn serve_gateway(
                                 .udp_forward
                                 .iter()
                                 .zip(&udp_rules)
-                                .all(|(next, current)| next.same_startup(current))
+                                .all(|(next, current)| next.same_startup(current, directory_config))
                             && next.acme == acme_config,
                         "server, forwarding, ACME, and module settings require restart"
                     );

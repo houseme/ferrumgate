@@ -155,12 +155,24 @@ impl Module for L4 {
             let slot = tcp_count + index;
             let permits = permits.clone();
             let state = state.clone();
+            let targets_for = {
+                let permits = permits.clone();
+                let state = state.clone();
+                move |ip| {
+                    let generation = state.load();
+                    permits(&generation, slot, ip).then(|| generation.udp_targets[index].clone())
+                }
+            };
             let listen = socket.local_addr()?;
             let stats = counters("udp", listen);
             tracing::info!(%listen, "UDP forward ready");
-            forwarding.spawn(rule.serve(socket, drain.clone(), stats, move |ip| {
-                permits(&state.load(), slot, ip)
-            }));
+            forwarding.spawn(rule.serve(
+                socket,
+                drain.clone(),
+                stats,
+                move |ip| permits(&state.load(), slot, ip),
+                targets_for,
+            ));
         }
         for (index, (rule, listener)) in self.tcp.into_iter().enumerate() {
             let permits = permits.clone();

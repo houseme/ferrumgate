@@ -157,10 +157,10 @@ impl UdpForward {
     }
 
     #[cfg(unix)]
-    pub fn same_startup(&self, other: &Self) -> bool {
+    pub fn same_startup(&self, other: &Self, reload_targets: bool) -> bool {
         self.listen == other.listen
             && self.auto_firewall == other.auto_firewall
-            && self.targets == other.targets
+            && (reload_targets || self.targets == other.targets)
             && self.listener_session_limit() == other.listener_session_limit()
             && self.shared_sessions.as_ref().map(|budget| budget.limit)
                 == other.shared_sessions.as_ref().map(|budget| budget.limit)
@@ -177,10 +177,10 @@ impl UdpForward {
         mut drain: watch::Receiver<bool>,
         stats: Option<Arc<ForwardStats>>,
         permits: impl Fn(IpAddr) -> bool + Clone + Send + Sync + 'static,
+        targets_for: impl Fn(IpAddr) -> Option<Arc<[SocketAddr]>> + Send + Sync,
     ) {
         let socket = Arc::new(socket);
-        let rule = Arc::new(self);
-        let listener_limit = rule.listener_session_limit();
+        let listener_limit = self.listener_session_limit();
         let mut tasks = JoinSet::new();
         let mut sessions = HashMap::<SocketAddr, (Id, mpsc::Sender<Packet>)>::new();
         let mut buffer = vec![0; MAX_DATAGRAM];
@@ -218,20 +218,27 @@ impl UdpForward {
                     let (_, queue) = match sessions.entry(peer) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) if can_start => {
-                            let slot = rule.shared_sessions.as_ref()
+                            let Some(targets) = targets_for(peer.ip()) else {
+                                if let Some(stats) = &stats {
+                                    stats.denied.fetch_add(1, Relaxed);
+                                }
+                                continue;
+                            };
+                            let slot = self.shared_sessions.as_ref()
                                 .map(|budget| Arc::clone(&budget.permits).try_acquire_owned())
                                 .transpose();
                             let Ok(slot) = slot else { continue };
                             let (send, receive) = mpsc::channel(4);
                             let socket = socket.clone();
                             let permits = permits.clone();
-                            let rule = rule.clone();
+                            let idle = self.idle;
                             let stats = stats.clone();
-                            let start = next_target;
-                            next_target = (start + 1) % rule.targets.len();
+                            let start = next_target % targets.len();
+                            next_target = (start + 1) % targets.len();
                             let task = tasks.spawn(async move {
                                 let _slot = slot;
-                                if let Err(error) = relay(socket, peer, receive, &rule, start, stats.as_deref(), permits).await {
+                                let candidates = targets[start..].iter().chain(&targets[..start]).copied();
+                                if let Err(error) = relay(socket, peer, receive, candidates, idle, stats.as_deref(), permits).await {
                                     tracing::debug!(kind = ?error.kind(), "UDP relay ended");
                                 }
                                 peer
@@ -254,14 +261,13 @@ async fn relay(
     listener: Arc<UdpSocket>,
     peer: SocketAddr,
     mut packets: mpsc::Receiver<Packet>,
-    rule: &UdpForward,
-    start: usize,
+    mut candidates: impl Iterator<Item = SocketAddr>,
+    idle: Duration,
     stats: Option<&ForwardStats>,
     permits: impl Fn(IpAddr) -> bool + Send + Sync,
 ) -> io::Result<()> {
-    let mut candidates = rule.targets[start..].iter().chain(&rule.targets[..start]);
-    let mut connected = connect(*candidates.next().expect("validated UDP target list")).await;
-    for &target in candidates {
+    let mut connected = connect(candidates.next().expect("validated UDP target list")).await;
+    for target in candidates {
         if connected.is_ok() {
             break;
         }
@@ -270,7 +276,7 @@ async fn relay(
     let upstream = connected?;
     let _active = stats.map(ForwardStats::open);
     loop {
-        let result = timeout(rule.idle, async {
+        let result = timeout(idle, async {
             tokio::select! {
                 packet = packets.recv() => {
                     let Some(packet) = packet else { return Ok(false) };
