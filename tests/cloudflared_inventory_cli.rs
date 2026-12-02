@@ -254,6 +254,7 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
         std::time::Instant::now(),
     )?;
     let read = token(&tokens, "cloudflared-reader", "cloudflared:read")?;
+    let write = token(&tokens, "cloudflared-writer", "cloudflared:write")?;
     drop(tokens);
     store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
     let tunnel = if quick {
@@ -310,6 +311,58 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
         }
     );
     assert!(!response.to_string().contains("fixture-api-token"));
+    let preflight = "/api/cloudflared/tunnels/012345abcdef/ingress-preflight";
+    let candidate = json!({
+        "expectedVersion": 0,
+        "rules": [{"hostname": "app.example.test", "service": "https://127.0.0.1:8080/"}],
+        "catchAllStatus": 404
+    });
+    let (code, _) = request_with_credentials(
+        admin,
+        Method::POST,
+        preflight,
+        Some((header::AUTHORIZATION, format!("Bearer {read}"))),
+        Some(candidate.clone()),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let (_, catalog) = request(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
+    let operation = &catalog["paths"]["/api/cloudflared/tunnels/{key}/ingress-preflight"]["post"];
+    assert_eq!(operation["x-required-scope"], "cloudflared:write");
+    assert_eq!(operation["x-upload-max-bytes"], 128 * 1024);
+    let before = store.load_raw("cloudflared")?;
+    let (code, body) = request_with_credentials(
+        admin,
+        Method::POST,
+        preflight,
+        Some((header::AUTHORIZATION, format!("Bearer {write}"))),
+        Some(candidate),
+    )
+    .await?;
+    assert_eq!(
+        code,
+        if quick {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+    );
+    assert!(!body.to_string().contains("fixture-api-token"));
+    let (code, body) = request_with_credentials(
+        admin,
+        Method::POST,
+        preflight,
+        Some((header::COOKIE, cookie.clone())),
+        Some(json!({
+            "expectedVersion": 0,
+            "rules": [{"hostname": "app.example.test", "service": "https://fixture-secret@127.0.0.1"}],
+            "catchAllStatus": 404
+        })),
+    )
+    .await?;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(!body.to_string().contains("fixture-secret"));
+    assert_eq!(store.load_raw("cloudflared")?, before);
     let (code, body) = request_with_credentials(
         admin,
         Method::PUT,

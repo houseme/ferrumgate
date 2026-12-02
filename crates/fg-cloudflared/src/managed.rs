@@ -12,7 +12,9 @@ use fg_core::settings::Settings;
 use fg_proc::{LogHandle, ManagedProcess, Owner, ProcessStatus, Spec, resolve::trusted_executable};
 use tokio::sync::watch;
 
-use crate::{FileConfig, MODULE_ID, TunnelKind, model::limits, token::connector_token};
+use crate::{
+    FileConfig, MODULE_ID, Rule, Service, TunnelKind, model::limits, token::connector_token,
+};
 
 /// A startup-configured Cloudflare connector with an isolated child environment.
 pub struct ManagedConnector {
@@ -50,6 +52,120 @@ impl IngressSummary {
     pub fn matches_expected_version(&self, version: u64) -> bool {
         self.comparable_version == Some(version)
     }
+}
+
+/// A candidate validated locally before any Cloudflare request.
+pub struct IngressCandidate {
+    expected_version: u64,
+    rules: Vec<Rule>,
+    catch_all_status: u16,
+}
+
+impl IngressCandidate {
+    /// Validates a complete ordered rule list and an explicit static fallback.
+    pub fn checked(
+        expected_version: u64,
+        mut rules: Vec<Rule>,
+        catch_all_status: u16,
+    ) -> Option<Self> {
+        if !(100..=599).contains(&catch_all_status)
+            || rules.len() > 64
+            || rules.iter().any(|rule| {
+                rule.hostname.len() > 253
+                    || rule.path.as_ref().is_some_and(|path| path.len() > 1024)
+                    || rule.origin_request.is_some()
+                    || !candidate_service(&rule.service)
+            })
+        {
+            return None;
+        }
+        crate::normalize_rules(&mut rules).ok()?;
+        Some(Self {
+            expected_version,
+            rules,
+            catch_all_status,
+        })
+    }
+}
+
+fn candidate_service(service: &Service) -> bool {
+    let Service::Url(text) = service else {
+        return true;
+    };
+    if text.len() > 1024 || text.chars().any(char::is_control) {
+        return false;
+    }
+    let text = text.trim();
+    if matches!(text, "hello_world" | "bastion") {
+        return true;
+    }
+    if let Some(path) = text
+        .strip_prefix("unix:")
+        .or_else(|| text.strip_prefix("unix+tls:"))
+    {
+        return path.starts_with('/');
+    }
+    url::Url::parse(text).is_ok_and(|url| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.port() != Some(0)
+    })
+}
+
+/// A single Cloudflare observation. Raw provider rules stay inside this type.
+pub struct IngressObservation {
+    summary: IngressSummary,
+    rules: Vec<Rule>,
+    catch_all: Rule,
+}
+
+impl IngressObservation {
+    /// Returns only the redacted inventory fields.
+    pub fn summary(self) -> IngressSummary {
+        self.summary
+    }
+
+    /// Compares the candidate with this observation of the requested version.
+    pub fn preflight(self, candidate: IngressCandidate) -> Option<IngressPlan> {
+        if !self
+            .summary
+            .matches_expected_version(candidate.expected_version)
+        {
+            return None;
+        }
+        let rules_changed = self.rules != candidate.rules;
+        Some(IngressPlan {
+            observed_version: self.summary.version,
+            current_rule_count: self.rules.len(),
+            candidate_rule_count: candidate.rules.len(),
+            current_catch_all_status: self.catch_all.service.status(),
+            candidate_catch_all_status: candidate.catch_all_status,
+            rules_changed,
+            catch_all_changed: self.catch_all.service
+                != Service::HttpStatus(candidate.catch_all_status),
+            current_rule_origin_override_count: self
+                .rules
+                .iter()
+                .filter(|rule| rule.origin_request.is_some())
+                .count(),
+        })
+    }
+}
+
+/// Redacted comparison with the observed configuration.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngressPlan {
+    observed_version: u64,
+    current_rule_count: usize,
+    candidate_rule_count: usize,
+    current_catch_all_status: Option<u16>,
+    candidate_catch_all_status: u16,
+    rules_changed: bool,
+    catch_all_changed: bool,
+    current_rule_origin_override_count: usize,
 }
 
 #[derive(Default)]
@@ -213,11 +329,11 @@ impl ManagedConnector {
             .is_some_and(|target| target.key == key)
     }
 
-    pub async fn ingress_summary(
+    pub async fn observe_ingress(
         &self,
         key: &str,
         http: crate::FetchFn,
-    ) -> Result<Option<IngressSummary>, crate::CfError> {
+    ) -> Result<Option<IngressObservation>, crate::CfError> {
         let Some(target) = self.ingress.as_ref().filter(|target| target.key == key) else {
             return Ok(None);
         };
@@ -233,7 +349,7 @@ impl ManagedConnector {
                 && (remote.tunnel_id.is_empty()
                     || remote.tunnel_id.eq_ignore_ascii_case(&target.tunnel))
         });
-        Ok(Some(IngressSummary {
+        let summary = IngressSummary {
             version: remote.version,
             comparable_version,
             source: match remote.source.as_str() {
@@ -249,6 +365,11 @@ impl ManagedConnector {
                 .is_some_and(|value| !value.is_null())
                 || catch_all.origin_request.is_some()
                 || rules.iter().any(|rule| rule.origin_request.is_some()),
+        };
+        Ok(Some(IngressObservation {
+            summary,
+            rules,
+            catch_all,
         }))
     }
 
@@ -307,9 +428,10 @@ mod tests {
             })
         });
         let summary = connector
-            .ingress_summary("fixture", fetch.clone())
+            .observe_ingress("fixture", fetch.clone())
             .await?
-            .expect("configured ingress");
+            .expect("configured ingress")
+            .summary();
         assert!(summary.matches_expected_version(4));
         assert!(!summary.matches_expected_version(5));
         assert_eq!(
@@ -319,7 +441,41 @@ mod tests {
                 "catchAllStatus": 404, "hasOriginRequest": true
             })
         );
-        assert!(connector.ingress_summary("another", fetch).await?.is_none());
+        let candidate = IngressCandidate::checked(
+            4,
+            vec![Rule {
+                hostname: "candidate.example.test".into(),
+                service: Service::parse("https://candidate-private-backend.test/"),
+                ..Rule::default()
+            }],
+            503,
+        )
+        .expect("valid candidate");
+        let preview = connector
+            .observe_ingress("fixture", fetch.clone())
+            .await?
+            .expect("configured ingress")
+            .preflight(candidate)
+            .expect("matching version");
+        assert_eq!(
+            serde_json::to_value(preview)?,
+            json!({
+                "observedVersion": 4, "currentRuleCount": 1, "candidateRuleCount": 1,
+                "currentCatchAllStatus": 404, "candidateCatchAllStatus": 503,
+                "rulesChanged": true, "catchAllChanged": true,
+                "currentRuleOriginOverrideCount": 1
+            })
+        );
+        let stale = IngressCandidate::checked(5, Vec::new(), 404).expect("valid candidate");
+        assert!(
+            connector
+                .observe_ingress("fixture", fetch.clone())
+                .await?
+                .expect("configured ingress")
+                .preflight(stale)
+                .is_none()
+        );
+        assert!(connector.observe_ingress("another", fetch).await?.is_none());
         for (metadata, comparable) in [
             (json!({"version":0,"source":"cloudflare"}), true),
             (json!({"version":null,"source":"cloudflare"}), false),
@@ -342,13 +498,51 @@ mod tests {
                     })
                 })
             });
-            let summary = connector
-                .ingress_summary("fixture", fetch)
+            let observation = connector
+                .observe_ingress("fixture", fetch)
                 .await?
                 .expect("configured ingress");
-            assert_eq!(serde_json::to_value(&summary)?["version"], 0);
-            assert_eq!(summary.matches_expected_version(0), comparable);
+            assert_eq!(serde_json::to_value(&observation.summary)?["version"], 0);
+            assert_eq!(observation.summary.matches_expected_version(0), comparable);
+            let candidate = IngressCandidate::checked(0, Vec::new(), 404).expect("valid candidate");
+            assert_eq!(observation.preflight(candidate).is_some(), comparable);
         }
         Ok(())
+    }
+
+    #[test]
+    fn ingress_candidates_bound_explicit_rules_and_reject_origin_credentials() {
+        let sample = Rule {
+            hostname: "fixture.example.test".into(),
+            service: Service::parse("https://fixture.test"),
+            ..Rule::default()
+        };
+        assert!(IngressCandidate::checked(0, vec![sample.clone(); 64], 404).is_some());
+        assert!(IngressCandidate::checked(0, vec![sample.clone(); 65], 404).is_none());
+        assert!(IngressCandidate::checked(0, Vec::new(), 600).is_none());
+        for service in [
+            "https://fixture-user:fixture-secret@fixture.test",
+            "https://fixture.test?fixture-secret",
+            "https://fixture.test#fragment",
+            "https://fixture.test:0",
+            "https://fixture.test/non-root",
+            "unix:relative.sock",
+        ] {
+            let rule = Rule {
+                service: Service::parse(service),
+                ..sample.clone()
+            };
+            assert!(IngressCandidate::checked(0, vec![rule], 404).is_none());
+        }
+        let invalid_path = Rule {
+            path: Some("x".repeat(1025)),
+            ..sample.clone()
+        };
+        assert!(IngressCandidate::checked(0, vec![invalid_path], 404).is_none());
+        let implicit_catch_all = Rule {
+            hostname: " ".into(),
+            ..sample
+        };
+        assert!(IngressCandidate::checked(0, vec![implicit_catch_all], 404).is_none());
     }
 }

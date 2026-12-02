@@ -43,7 +43,10 @@ pub use ingress::{
     split_ingress, validate_service,
 };
 pub use inventory::CloudflaredInventory;
-pub use managed::{ConnectorStatus, IngressSummary, ManagedConnector};
+pub use managed::{
+    ConnectorStatus, IngressCandidate, IngressObservation, IngressPlan, IngressSummary,
+    ManagedConnector,
+};
 pub use model::{FileConfig, InstallConfig, Settings, Tunnel, TunnelKind};
 pub use routes::{LatestInfo, PersistFn, RoutesState};
 pub use token::{TokenError, TokenInfo, parse_token};
