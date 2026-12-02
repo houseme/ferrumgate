@@ -36,6 +36,29 @@ pub(super) const STATE_FILE: &str = "pending-confirm.state";
 /// Persistent lock identity must not change when a state file is replaced or removed.
 const LOCK_FILE: &str = ".pending-confirm.lock";
 const SETTINGS: &str = "ferrumgate";
+const WEB: &str = "webservice";
+
+/// Configurations eligible for guarded publication on the next restart.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GuardedConfig {
+    #[default]
+    Settings,
+    Webservice,
+}
+
+impl GuardedConfig {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Settings => SETTINGS,
+            Self::Webservice => WEB,
+        }
+    }
+
+    fn is_settings(&self) -> bool {
+        *self == Self::Settings
+    }
+}
 /// Confirmation window when the caller passes zero.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Minimum remaining window after a restart.
@@ -116,15 +139,16 @@ pub enum GuardedRollback {
     Conflict,
 }
 
-/// Lifecycle phase of a current independent guarded settings candidate.
+/// Lifecycle phase of a current independent guarded candidate.
 pub enum GuardedRollbackPhase {
     AwaitingRestart,
     AwaitingConfirmation,
     Expired,
 }
 
-/// Read-only projection for listing a guarded settings candidate.
+/// Read-only projection for listing a guarded candidate.
 pub struct GuardedRollbackSummary {
+    pub config: GuardedConfig,
     pub phase: GuardedRollbackPhase,
     pub scheduled: bool,
     /// A restart was requested in the recorded state, regardless of daemon availability.
@@ -196,6 +220,9 @@ struct StoredConfirm {
     /// the candidate was never published or has since been superseded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guarded_settings: Option<String>,
+    // Existing records omit this field and always guard ferrumgate.json.
+    #[serde(default, skip_serializing_if = "GuardedConfig::is_settings")]
+    guarded_config: GuardedConfig,
     #[serde(default, skip_serializing_if = "is_false")]
     manual_rollback: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -230,15 +257,26 @@ fn parse_pending(bytes: &[u8]) -> Result<StoredConfirm> {
         )
     })?;
     anyhow::ensure!(
-        stored.guarded_settings.is_none()
-            || (stored.pending.files.len() == 1 && stored.pending.files.contains_key(SETTINGS)),
-        "invalid guarded settings registration"
+        match stored.guarded_settings {
+            None => stored.guarded_config.is_settings(),
+            Some(_) =>
+                stored.pending.files.len() == 1
+                    && stored
+                        .pending
+                        .files
+                        .contains_key(stored.guarded_config.name()),
+        },
+        "invalid guarded configuration registration"
     );
     Ok(stored)
 }
 
-fn matches_settings(dir: &Path, expected: Option<&[u8]>) -> Result<bool> {
-    match (open_config(&dir.join("ferrumgate.json"))?, expected) {
+fn matches_guarded(dir: &Path, config: GuardedConfig, expected: Option<&[u8]>) -> Result<bool> {
+    let filename = match config {
+        GuardedConfig::Settings => "ferrumgate.json",
+        GuardedConfig::Webservice => "webservice.json",
+    };
+    match (open_config(&dir.join(filename))?, expected) {
         (Some(mut current), Some(bytes)) => {
             Ok(current.metadata()?.len() == bytes.len() as u64
                 && same_contents(&mut current, bytes)?)
@@ -259,6 +297,7 @@ pub struct PendingGeneration {
 #[derive(Clone)]
 pub struct GuardedRuntimeDeadline {
     pub deadline: SystemTime,
+    pub config: GuardedConfig,
     directory: Arc<Path>,
     digest: [u8; 32],
     state_size: u64,
@@ -276,6 +315,7 @@ impl GuardedRuntimeDeadline {
 impl PartialEq for GuardedRuntimeDeadline {
     fn eq(&self, other: &Self) -> bool {
         self.deadline == other.deadline
+            && self.config == other.config
             && self.directory == other.directory
             && self.digest == other.digest
     }
@@ -316,35 +356,61 @@ impl ConfigStore {
         replacement: &[u8],
         timeout: Duration,
     ) -> Result<Option<Saved>> {
-        check_size(SETTINGS, replacement.len())?;
+        self.save_guarded_wait_restart(GuardedConfig::Settings, expected, replacement, timeout)
+    }
+
+    /// Registers and publishes an exact Web candidate under both writer locks.
+    pub fn save_web_wait_restart(
+        &self,
+        expected: Option<&[u8]>,
+        value: &impl Serialize,
+        timeout: Duration,
+    ) -> Result<Option<Saved>> {
+        let replacement = crate::serialize_config(WEB, value)?;
+        self.save_guarded_wait_restart(GuardedConfig::Webservice, expected, &replacement, timeout)
+    }
+
+    fn save_guarded_wait_restart(
+        &self,
+        config: GuardedConfig,
+        expected: Option<&[u8]>,
+        replacement: &[u8],
+        timeout: Duration,
+    ) -> Result<Option<Saved>> {
+        let name = config.name();
+        check_size(name, replacement.len())?;
         // Always take the pending-state lock before the store lock. The
         // latter is the same lock used by normal settings writers.
         let _transaction = lock_state(self.dir(), true)?;
         let mut history = self.lock.lock().expect("config store lock poisoned");
-        if !matches_settings(self.dir(), expected)? {
+        if !matches_guarded(self.dir(), config, expected)? {
             return Ok(None);
         }
         // Retain rollback intents for retries. Other guarded intents can
         // be compared with the exact persisted bytes checked above.
-        if let Some(previous) = read_state_checked(self.dir())?
-            && (previous.pending.rollback
-                || previous
-                    .guarded_settings
-                    .as_deref()
-                    .is_none_or(|candidate| expected == Some(candidate.as_bytes())))
-        {
-            return Ok(None);
+        if let Some(previous) = read_state_checked(self.dir())? {
+            match previous.guarded_settings {
+                Some(candidate)
+                    if !previous.pending.rollback
+                        && !matches_guarded(
+                            self.dir(),
+                            previous.guarded_config,
+                            Some(candidate.as_bytes()),
+                        )? => {}
+                _ => return Ok(None),
+            }
         }
         if expected == Some(replacement) {
             return Ok(Some(Saved { changed: false }));
         }
-        let candidate = std::str::from_utf8(replacement).context("invalid settings encoding")?;
+        let candidate =
+            std::str::from_utf8(replacement).context("invalid configuration encoding")?;
         let original = expected
             .map(std::str::from_utf8)
             .transpose()
-            .context("invalid previous settings encoding")?;
+            .context("invalid previous configuration encoding")?;
         let mut pending = new_pending(
-            BTreeMap::from([(SETTINGS.to_owned(), original.map(str::to_owned))]),
+            BTreeMap::from([(name.to_owned(), original.map(str::to_owned))]),
             timeout,
             SystemTime::now(),
             true,
@@ -357,17 +423,21 @@ impl ConfigStore {
         let state = StoredConfirm {
             pending,
             guarded_settings: Some(candidate.to_owned()),
+            guarded_config: config,
             manual_rollback: false,
             restart_requested: false,
             boot_limit_rollback: false,
             listener_bind_rollback: false,
         };
         write_state_locked(self.dir(), &state)?;
-        let result = self.write_locked(SETTINGS, &self.path(SETTINGS)?, replacement, &mut history);
+        let result = self.write_locked(name, &self.path(name)?, replacement, &mut history);
         // A sync/prune error can happen after rename. Keep that registration
         // (or an indeterminate one) for the next startup to reconcile.
-        if result.is_err() && matches_settings(self.dir(), expected).is_ok_and(|matches| matches) {
-            fs::remove_file(self.dir().join(STATE_FILE)).context("discard unpublished settings")?;
+        if result.is_err()
+            && matches_guarded(self.dir(), config, expected).is_ok_and(|matches| matches)
+        {
+            fs::remove_file(self.dir().join(STATE_FILE))
+                .context("discard unpublished configuration")?;
             sync_directory(self.dir())?;
         }
         result.map(Some)
@@ -380,6 +450,20 @@ impl ConfigStore {
         &self,
         expected_id: Option<&str>,
         publish: impl FnOnce(Option<&str>) -> Result<()>,
+    ) -> Result<GuardedRollback> {
+        self.rollback_guarded_wait_restart(
+            expected_id,
+            Some(GuardedConfig::Settings),
+            |_, saved| publish(saved),
+        )
+    }
+
+    /// Cancels a staged write and publishes any affected in-memory settings.
+    pub fn rollback_guarded_wait_restart(
+        &self,
+        expected_id: Option<&str>,
+        expected_config: Option<GuardedConfig>,
+        publish: impl FnOnce(GuardedConfig, Option<&str>) -> Result<()>,
     ) -> Result<GuardedRollback> {
         let dir = self.dir();
         let Some(_transaction) = lock_state(dir, false)? else {
@@ -398,7 +482,9 @@ impl ConfigStore {
         let Some(candidate) = stored.guarded_settings.as_deref() else {
             return Ok(GuardedRollback::Conflict);
         };
-        if !stored.pending.wait_restart
+        let config = stored.guarded_config;
+        if expected_config.is_some_and(|expected| expected != config)
+            || !stored.pending.wait_restart
             || stored.pending.hold
             || stored.pending.applied != SystemTime::UNIX_EPOCH
         {
@@ -407,33 +493,37 @@ impl ConfigStore {
         // Use the same lock order as registration and confirmation. Normal
         // settings writes cannot race the comparison, restore, or publication.
         let _settings = self.lock.lock().expect("config store lock poisoned");
-        let original = stored.pending.files[SETTINGS].as_deref();
-        let candidate_matches = matches_settings(dir, Some(candidate.as_bytes()))?;
+        let name = config.name();
+        let original = stored.pending.files[name].as_deref();
+        let candidate_matches = matches_guarded(dir, config, Some(candidate.as_bytes()))?;
         if !candidate_matches
-            && !(stored.pending.rollback && matches_settings(dir, original.map(str::as_bytes))?)
+            && !(stored.pending.rollback
+                && matches_guarded(dir, config, original.map(str::as_bytes))?)
         {
             return Ok(GuardedRollback::Conflict);
         }
         if !stored.pending.rollback {
             stored.pending.rollback = true;
             stored.manual_rollback = true;
-            write_state_locked(dir, &stored).context("persist guarded settings rollback")?;
+            write_state_locked(dir, &stored).context("persist staged rollback")?;
         }
         if candidate_matches {
-            let path = self.path(SETTINGS)?;
+            let path = self.path(name)?;
             match original {
                 Some(contents) => {
-                    check_size(SETTINGS, contents.len())?;
-                    let staged = stage(dir, SETTINGS, |file| file.write_all(contents.as_bytes()))?;
-                    staged.persist(&path).context("restore guarded settings")?;
+                    check_size(name, contents.len())?;
+                    let staged = stage(dir, name, |file| file.write_all(contents.as_bytes()))?;
+                    staged
+                        .persist(&path)
+                        .context("restore guarded configuration")?;
                 }
-                None => fs::remove_file(path).context("remove guarded settings")?,
+                None => fs::remove_file(path).context("remove guarded configuration")?,
             }
         }
-        sync_directory(dir).context("sync restored guarded settings")?;
-        publish(original)?;
-        fs::remove_file(dir.join(STATE_FILE)).context("remove guarded settings state")?;
-        sync_directory(dir).context("sync guarded settings state removal")?;
+        sync_directory(dir).context("sync restored guarded configuration")?;
+        publish(config, original)?;
+        fs::remove_file(dir.join(STATE_FILE)).context("remove guarded state")?;
+        sync_directory(dir).context("sync guarded state removal")?;
         Ok(GuardedRollback::Restored)
     }
 
@@ -478,31 +568,16 @@ impl ConfigStore {
         expected: &GuardedRuntimeDeadline,
         failed_address: SocketAddr,
     ) -> Result<bool> {
-        if expected.directory.as_ref() != self.dir() {
-            return Ok(false);
-        }
-        let Some(generation) = self.pending_generation()? else {
-            return Ok(false);
-        };
-        let mut stored = parse_pending(&generation.bytes)?;
-        if generation.digest() != expected.digest {
-            // If rename succeeded but the directory sync failed, accept only
-            // our own listener rollback marker on the same original generation.
-            if !stored.pending.rollback || !stored.listener_bind_rollback {
-                return Ok(false);
-            }
-            stored.pending.rollback = false;
-            stored.listener_bind_rollback = false;
-            let original_digest: [u8; 32] =
-                Sha256::digest(serde_json::to_vec_pretty(&stored)?).into();
-            if original_digest != expected.digest {
-                return Ok(false);
-            }
-        }
-        let Some(candidate) = guarded_runtime_candidate(&stored) else {
+        let Some((generation, stored)) =
+            self.listener_rollback_generation(expected, GuardedConfig::Settings)?
+        else {
             return Ok(false);
         };
-        let mut candidate: Settings = serde_json::from_slice(candidate)
+        let candidate = stored
+            .guarded_settings
+            .as_deref()
+            .expect("guarded candidate");
+        let mut candidate: Settings = serde_json::from_str(candidate)
             .map_err(|_| anyhow::anyhow!("invalid guarded settings candidate"))?;
         let mut original: Settings = stored.pending.files[SETTINGS]
             .as_deref()
@@ -530,6 +605,50 @@ impl ConfigStore {
             GuardedRollbackTrigger::ListenerBindFailed,
             SystemTime::now,
         )
+    }
+
+    /// Records startup rollback for the exact Web generation that failed to bind.
+    pub fn schedule_guarded_web_rollback(&self, expected: &GuardedRuntimeDeadline) -> Result<bool> {
+        let Some((generation, _)) =
+            self.listener_rollback_generation(expected, GuardedConfig::Webservice)?
+        else {
+            return Ok(false);
+        };
+        self.schedule_guarded_rollback_inner(
+            &generation,
+            GuardedRollbackTrigger::ListenerBindFailed,
+            SystemTime::now,
+        )
+    }
+
+    fn listener_rollback_generation(
+        &self,
+        expected: &GuardedRuntimeDeadline,
+        config: GuardedConfig,
+    ) -> Result<Option<(PendingGeneration, StoredConfirm)>> {
+        if expected.config != config || expected.directory.as_ref() != self.dir() {
+            return Ok(None);
+        }
+        let Some(generation) = self.pending_generation()? else {
+            return Ok(None);
+        };
+        let mut stored = parse_pending(&generation.bytes)?;
+        if generation.digest() != expected.digest {
+            // A retry can finish syncing its own rollback marker.
+            if !stored.pending.rollback || !stored.listener_bind_rollback {
+                return Ok(None);
+            }
+            stored.pending.rollback = false;
+            stored.listener_bind_rollback = false;
+            let original_digest: [u8; 32] =
+                Sha256::digest(serde_json::to_vec_pretty(&stored)?).into();
+            if original_digest != expected.digest {
+                return Ok(None);
+            }
+        }
+        Ok(guarded_runtime_candidate(&stored)
+            .is_some()
+            .then_some((generation, stored)))
     }
 
     fn schedule_guarded_rollback_inner(
@@ -568,7 +687,7 @@ impl ConfigStore {
             return Ok(false);
         }
         let _settings = self.lock.lock().expect("config store lock poisoned");
-        if !matches_settings(dir, Some(candidate.as_bytes()))? {
+        if !matches_guarded(dir, stored.guarded_config, Some(candidate.as_bytes()))? {
             return Ok(false);
         }
         // The write-lock wait and exact file comparison can cross the
@@ -630,7 +749,7 @@ impl ConfigStore {
             return Ok(false);
         }
         let _settings = self.lock.lock().expect("config store lock poisoned");
-        if !matches_settings(dir, Some(candidate))? {
+        if !matches_guarded(dir, stored.guarded_config, Some(candidate))? {
             return Ok(false);
         }
         sync_directory(dir).context("sync guarded restart request")?;
@@ -667,7 +786,11 @@ impl ConfigStore {
         if status.guarded_settings.is_some() {
             let candidate: GuardedValue = serde_json::from_slice(&generation.bytes)?;
             let _settings = self.lock.lock().expect("config store lock poisoned");
-            if !matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))? {
+            if !matches_guarded(
+                self.dir(),
+                candidate.guarded_config,
+                Some(candidate.guarded_settings.as_bytes()),
+            )? {
                 return Ok(None);
             }
             status.guarded_candidate_matches = true;
@@ -694,11 +817,12 @@ impl ConfigStore {
         };
         let digest = generation.digest();
         let _settings = self.lock.lock().expect("config store lock poisoned");
-        if !matches_settings(dir, Some(candidate))? {
+        if !matches_guarded(dir, stored.guarded_config, Some(candidate))? {
             return Ok(None);
         }
         Ok(Some(GuardedRuntimeDeadline {
             deadline: stored.pending.deadline,
+            config: stored.guarded_config,
             directory: generation.directory.into(),
             digest,
             state_size: generation.bytes.len() as u64,
@@ -747,7 +871,9 @@ impl ConfigStore {
         // Serialize with normal settings writes from the byte check through
         // the durable update, taking the pending transaction lock first.
         let _settings = self.lock.lock().expect("config store lock poisoned");
-        if !matches_settings(dir, Some(candidate))? || (!retry && !stored.pending.expired(now())) {
+        if !matches_guarded(dir, stored.guarded_config, Some(candidate))?
+            || (!retry && !stored.pending.expired(now()))
+        {
             return Ok(false);
         }
         let published = if retry {
@@ -803,7 +929,11 @@ impl ConfigStore {
         let stored = parse_pending(&expected.bytes)?;
         let _settings = if let Some(candidate) = stored.guarded_settings.as_deref() {
             let lock = self.lock.lock().expect("config store lock poisoned");
-            if !matches_settings(self.dir(), Some(candidate.as_bytes()))? {
+            if !matches_guarded(
+                self.dir(),
+                stored.guarded_config,
+                Some(candidate.as_bytes()),
+            )? {
                 return Ok(ConfirmResult::Stale);
             }
             Some(lock)
@@ -845,7 +975,7 @@ impl ConfigStore {
 fn guarded_runtime_candidate(stored: &StoredConfirm) -> Option<&[u8]> {
     let pending = &stored.pending;
     let candidate = stored.guarded_settings.as_deref()?;
-    // parse_pending already requires exactly the one settings archive.
+    // parse_pending already requires exactly the matching archive.
     (!pending.wait_restart
         && !pending.hold
         && valid_guarded_id(&pending.id)
@@ -878,6 +1008,8 @@ pub struct PendingStatus {
     #[serde(default)]
     boots: u32,
     guarded_settings: Option<IgnoredAny>,
+    #[serde(default)]
+    guarded_config: GuardedConfig,
     #[serde(skip)]
     guarded_candidate_matches: bool,
     files: StatusFiles,
@@ -900,7 +1032,7 @@ impl PendingStatus {
         self.is_applying(now) && (self.guarded_settings.is_none() || self.guarded_candidate_matches)
     }
 
-    /// The version of a guarded settings change awaiting first activation.
+    /// The version of a guarded change awaiting first activation.
     pub fn guarded_restart_id(&self) -> Option<&str> {
         (self.wait_restart
             && !self.rollback
@@ -939,8 +1071,8 @@ impl PendingStatus {
         Some(format!("{:032x}", u128::from_be_bytes(version)))
     }
 
-    /// The activated candidate can be rolled back while its exact settings
-    /// remain current, even after its confirmation deadline has elapsed.
+    /// The activated candidate can be rolled back while its exact configuration
+    /// remains current, even after its confirmation deadline has elapsed.
     pub fn active_rollback_id(&self) -> Option<String> {
         if !self.guarded_candidate_matches {
             return None;
@@ -951,7 +1083,12 @@ impl PendingStatus {
     fn is_standalone_guarded(&self) -> bool {
         !self.hold
             && self.guarded_settings.is_some()
-            && self.files.ferrumgate
+            && match self.guarded_config {
+                GuardedConfig::Settings => self.files.ferrumgate && !self.files.webservice,
+                GuardedConfig::Webservice => self.files.webservice && !self.files.ferrumgate,
+            }
+            && !self.files.portforward
+            && !self.files.protoroute
             && !self.files.has_other
             && valid_guarded_id(&self.id)
     }
@@ -1021,7 +1158,6 @@ impl<'de> Deserialize<'de> for StatusFiles {
                             continue;
                         }
                     };
-                    files.has_other |= name != SETTINGS;
                     if std::mem::replace(present, true) {
                         return Err(de::Error::duplicate_field(name));
                     }
@@ -1069,6 +1205,7 @@ impl ConfigStore {
         Ok(self
             .guarded_candidate_matches(file)?
             .then_some(GuardedRollbackSummary {
+                config: status.guarded_config,
                 phase,
                 scheduled: status.rollback,
                 restart_requested: cfg!(unix)
@@ -1104,7 +1241,11 @@ impl ConfigStore {
         file.rewind()?;
         let candidate: GuardedValue = decode_status(file)?;
         let _settings = self.lock.lock().expect("config store lock poisoned");
-        matches_settings(self.dir(), Some(candidate.guarded_settings.as_bytes()))
+        matches_guarded(
+            self.dir(),
+            candidate.guarded_config,
+            Some(candidate.guarded_settings.as_bytes()),
+        )
     }
 }
 
@@ -1112,6 +1253,8 @@ impl ConfigStore {
 #[serde(rename_all = "camelCase")]
 struct GuardedValue {
     guarded_settings: String,
+    #[serde(default)]
+    guarded_config: GuardedConfig,
 }
 
 fn decode_status<T: DeserializeOwned>(file: impl Read) -> Result<T> {
@@ -1276,13 +1419,16 @@ fn recover_with_sync(
         return Ok(empty());
     };
     let guarded_already_restored = if let Some(candidate) = stored.guarded_settings.as_deref()
-        && !matches_settings(dir, Some(candidate.as_bytes()))?
+        && !matches_guarded(dir, stored.guarded_config, Some(candidate.as_bytes()))?
     {
         // A previous recovery may have restored the exact archive before
         // syncing the directory. Keep the rollback record until that is durable.
-        let original = stored.pending.files[SETTINGS].as_deref().map(str::as_bytes);
-        if !stored.pending.rollback || !matches_settings(dir, original)? {
-            fs::remove_file(dir.join(STATE_FILE)).context("discard superseded guarded settings")?;
+        let original = stored.pending.files[stored.guarded_config.name()]
+            .as_deref()
+            .map(str::as_bytes);
+        if !stored.pending.rollback || !matches_guarded(dir, stored.guarded_config, original)? {
+            fs::remove_file(dir.join(STATE_FILE))
+                .context("discard superseded guarded configuration")?;
             sync_directory(dir)?;
             return Ok(empty());
         }
@@ -1335,6 +1481,7 @@ fn recover_with_sync(
         let guarded_runtime_deadline =
             guarded_runtime_candidate(&stored).map(|_| GuardedRuntimeDeadline {
                 deadline: stored.pending.deadline,
+                config: stored.guarded_config,
                 directory: Arc::from(dir),
                 digest: Sha256::digest(&bytes).into(),
                 state_size: bytes.len() as u64,
@@ -1633,6 +1780,7 @@ mod tests {
         let mut stored = StoredConfirm {
             pending,
             guarded_settings: Some(candidate.to_owned()),
+            guarded_config: GuardedConfig::Settings,
             manual_rollback: false,
             restart_requested: false,
             boot_limit_rollback: false,
@@ -1663,6 +1811,57 @@ mod tests {
 
     fn now() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
+    #[test]
+    fn expired_guarded_web_restore_is_bound_to_the_published_bytes() -> Result<()> {
+        for superseded in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let dir = directory.path();
+            let store = ConfigStore::open(dir)?;
+            let original = b"{ \"listeners\": [] }\n";
+            let replacement = serde_json::json!({"listeners":[{"key":"candidate"}]});
+            let newer = b"{ \"listeners\": [{\"key\":\"newer\"}] }\n";
+            store.write_raw(SETTINGS, b"{}\n")?;
+            store.write_raw(WEB, original)?;
+            assert!(
+                store
+                    .save_web_wait_restart(Some(original), &replacement, DEFAULT_TIMEOUT)?
+                    .context("guarded Web write was rejected")?
+                    .changed
+            );
+            let staged = store.confirmation_status()?.context("staged Web status")?;
+            assert!(staged.guarded_restart_id().is_some());
+            assert_eq!(staged.modules().collect::<Vec<_>>(), [WEB]);
+            let mut armed = recover(dir, SystemTime::now() + Duration::from_secs(1))?
+                .guarded_runtime_deadline
+                .context("Web activation did not arm confirmation")?;
+            assert!(armed.config == GuardedConfig::Webservice);
+            if superseded {
+                store.write_raw(WEB, newer)?;
+            }
+            let deadline = armed.deadline;
+            assert_eq!(
+                store.latch_guarded_expiry(&mut armed, || deadline)?,
+                !superseded
+            );
+            let recovered = recover(dir, deadline)?;
+            let expected = if superseded {
+                assert!(recovered.reason.is_none());
+                newer.as_slice()
+            } else {
+                assert_eq!(recovered.reason, Some(RollbackReason::Timeout));
+                assert_eq!(recovered.rolled_back, [WEB]);
+                original.as_slice()
+            };
+            assert_eq!(store.load_raw(WEB)?.as_deref(), Some(expected));
+            assert_eq!(
+                store.load_raw(SETTINGS)?.as_deref(),
+                Some(b"{}\n".as_slice())
+            );
+            assert!(read_state(dir).is_none());
+        }
+        Ok(())
     }
 
     fn files() -> BTreeMap<String, Option<String>> {
@@ -2479,6 +2678,7 @@ mod tests {
             &StoredConfirm {
                 pending,
                 guarded_settings: Some("{\"disabledModules\":[\"ddns\"]}\n".to_owned()),
+                guarded_config: GuardedConfig::Settings,
                 manual_rollback: false,
                 restart_requested: false,
                 boot_limit_rollback: false,

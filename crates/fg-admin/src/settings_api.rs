@@ -9,7 +9,7 @@ use axum::{
 use fg_auth::{AccountManager, MAX_SESSION_HOURS, third_login::ThirdLoginConfig};
 use fg_config::{
     ConfigStore, Loaded,
-    confirm::{GuardedRollback, valid_guarded_id},
+    confirm::{GuardedConfig, GuardedRollback, valid_guarded_id},
 };
 use fg_core::{
     registry::{CATALOG, Registry},
@@ -23,7 +23,9 @@ use url::Url;
 use crate::{
     ApiError, ApiRouter, RouteModels, SECRET_MASK,
     access::listener::TcpAcceptedAt,
-    confirm::{ACTIVE_ROLLBACK_PREFIX, CONFIRM_HEADER, forwarded_request, writable_session},
+    confirm::{
+        ACTIVE_ROLLBACK_PREFIX, confirmation_requested, forwarded_request, writable_session,
+    },
     http::{JsonBody, confirmation_origin_matches, invalid_json, run_blocking, single_header},
     item_json, keep_secret,
     login::{COOKIE_NAME, cookie},
@@ -177,7 +179,8 @@ impl SettingsState {
         }
     }
 
-    fn direct_confirmation_session(
+    /// Validates a writable session on the direct management listener.
+    pub fn direct_confirmation_session(
         &self,
         accepted: Option<Extension<TcpAcceptedAt>>,
         source: Option<Extension<fg_net::ClientAddr>>,
@@ -195,13 +198,16 @@ impl SettingsState {
                 .is_some_and(|session| writable_session(accounts, session))
     }
 
-    fn rollback_guarded_settings(
+    fn rollback_guarded_save(
         &self,
         expected_id: Option<&str>,
     ) -> Result<Json<serde_json::Value>, ApiError> {
         let outcome = self
             .store
-            .rollback_settings_wait_restart(expected_id, |original| {
+            .rollback_guarded_wait_restart(expected_id, None, |kind, original| {
+                if kind == GuardedConfig::Webservice {
+                    return Ok(());
+                }
                 // Restore only the fields eligible for guarded staging.
                 let mut restored: Settings = match original {
                     Some(contents) => serde_json::from_str(contents)?,
@@ -220,7 +226,7 @@ impl SettingsState {
             GuardedRollback::Restored => Ok(Json(serde_json::json!({"result":"rolledBack"}))),
             GuardedRollback::Conflict => Err(ApiError::new(
                 StatusCode::CONFLICT,
-                "only an unchanged guarded settings save awaiting restart can be rolled back",
+                "only an unchanged guarded save awaiting restart can be rolled back",
             )),
         }
     }
@@ -493,18 +499,7 @@ impl ApiRouter {
                   uri: Uri,
                   headers: HeaderMap,
                   JsonBody(bytes): JsonBody| async move {
-                let mut flags = headers.get_all(CONFIRM_HEADER).iter();
-                let guarded = match (flags.next(), flags.next()) {
-                    (None, None) => false,
-                    (Some(flag), None) if flag == "0" => false,
-                    (Some(flag), None) if flag == "1" => true,
-                    _ => {
-                        return Err(ApiError::new(
-                            StatusCode::BAD_REQUEST,
-                            "invalid save confirmation header",
-                        ));
-                    }
-                };
+                let guarded = confirmation_requested(&headers)?;
                 let writer = put.writer.clone();
                 run_blocking(
                     &writer,
@@ -539,7 +534,7 @@ impl ApiRouter {
         .route(
             Method::POST,
             "/api/system/confirm/rollback",
-            "Roll back a guarded settings save",
+            "Roll back a guarded configuration save",
             move |accepted: Option<Extension<TcpAcceptedAt>>,
                   source: Option<Extension<fg_net::ClientAddr>>,
                   uri: Uri,
@@ -596,10 +591,10 @@ impl ApiRouter {
                             }
                             return Err(ApiError::new(
                                 StatusCode::CONFLICT,
-                                "no matching active guarded settings save",
+                                "no matching active guarded save",
                             ));
                         }
-                        rollback.rollback_guarded_settings(expected_id)
+                        rollback.rollback_guarded_save(expected_id)
                     },
                 )
                 .await?
@@ -678,7 +673,7 @@ fn check_log_directory(directory: &Path, config: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Principal;
+    use crate::{Principal, confirm::CONFIRM_HEADER};
     use http_body_util::{BodyExt, Full};
     use hyper::{Request, body::Bytes, client::conn::http1};
     use hyper_util::rt::TokioIo;

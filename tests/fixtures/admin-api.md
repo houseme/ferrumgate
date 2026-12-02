@@ -40,7 +40,7 @@
 | GET | `/api/system/security` | Get management security score | system:read |
 | GET | `/api/system/settings` | Get global settings | !denied |
 | PUT | `/api/system/settings` | Save global settings | !denied |
-| POST | `/api/system/confirm/rollback` | Roll back a guarded settings save | !denied |
+| POST | `/api/system/confirm/rollback` | Roll back a guarded configuration save | !denied |
 | GET | `/api/system/settings/secrets` | Get third-party login client secrets | !denied |
 | POST | `/api/system/restart` | Restart the service | !denied |
 | POST | `/api/webservice/import/nginx` | Preview or save an Nginx configuration import | webservice:write |

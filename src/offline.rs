@@ -80,7 +80,7 @@ pub fn run(options: RollbackOptions) -> Result<i32> {
         if restart {
             ensure!(
                 store.schedule_guarded_restart(&generation)?,
-                "当前没有可通过重启回滚的已生效守护设置"
+                "当前没有可通过重启回滚的已生效守护配置"
             );
             println!(
                 "已登记回滚与重启请求。运行中的实例核验后将重启，离线实例将在下次启动时恢复。"
@@ -217,14 +217,18 @@ fn list_guarded_candidate(store: &ConfigStore) {
             } else {
                 "未登记"
             };
-            println!("守护设置候选：{phase}");
+            let subject = match summary.config {
+                fg_config::confirm::GuardedConfig::Settings => "守护设置候选",
+                fg_config::confirm::GuardedConfig::Webservice => "守护 Web 监听候选",
+            };
+            println!("{subject}：{phase}");
             println!("下次启动回滚：{scheduled}");
             if summary.restart_requested {
                 println!("运行实例重启请求：已登记");
             }
         }
         Ok(None) => {}
-        Err(_) => eprintln!("无法核对守护设置候选状态。"),
+        Err(_) => eprintln!("无法核对守护配置候选状态。"),
     }
 }
 

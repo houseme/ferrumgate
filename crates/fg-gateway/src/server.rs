@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{fmt, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -30,6 +30,16 @@ use crate::{
 };
 
 pub const REGISTRY: Registry = Registry::new(&[L4::ID, Certificates::ID, Web::ID]);
+
+/// Identifies an error applying a guarded Web listener topology.
+#[derive(Debug)]
+pub struct GuardedWebStartupError;
+
+impl fmt::Display for GuardedWebStartupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("activate Web listeners")
+    }
+}
 
 pub(crate) struct Generation {
     pub web: Box<[WebGeneration]>,
@@ -104,7 +114,7 @@ impl Generation {
 
 /// Run the configured data plane until a process shutdown signal arrives.
 pub async fn serve(path: PathBuf) -> Result<()> {
-    serve_gateway(path, &[], None, None, None, GuardOptions::default()).await
+    serve_gateway(path, &[], None, None, None, GuardOptions::default(), false).await
 }
 
 /// Optional Guard integration for managed directory-mode data-plane listeners.
@@ -231,6 +241,7 @@ pub async fn serve_with_management(
         None,
         None,
         GuardOptions::default(),
+        false,
     )
     .await
 }
@@ -249,6 +260,7 @@ pub async fn serve_with_management_events(
         Some(events),
         None,
         GuardOptions::default(),
+        false,
     )
     .await
 }
@@ -268,6 +280,19 @@ pub async fn serve_managed(
     shutdown: oneshot::Receiver<()>,
     guard: GuardOptions,
 ) -> Result<()> {
+    serve_managed_with_confirmation(path, disabled, ready, events, shutdown, guard, false).await
+}
+
+/// Requires every listener in a guarded Web topology to bind before publishing readiness.
+pub async fn serve_managed_with_confirmation(
+    path: Option<PathBuf>,
+    disabled: &[String],
+    ready: oneshot::Sender<ManagementReady>,
+    events: EventBus,
+    shutdown: oneshot::Receiver<()>,
+    guard: GuardOptions,
+    guarded_web: bool,
+) -> Result<()> {
     match path {
         Some(path) => {
             serve_gateway(
@@ -277,6 +302,7 @@ pub async fn serve_managed(
                 Some(events),
                 Some(shutdown),
                 guard,
+                guarded_web,
             )
             .await
         }
@@ -356,6 +382,7 @@ async fn serve_gateway(
     events: Option<EventBus>,
     shutdown: Option<oneshot::Receiver<()>>,
     guard: GuardOptions,
+    guarded_web: bool,
 ) -> Result<()> {
     let managed = Arc::new(Managed::default());
     let web_auth_events = events
@@ -377,6 +404,10 @@ async fn serve_gateway(
         tracing::warn!(module = module.id, required_by = ?module.by, "required module kept enabled");
     }
     let settings = config.settings.clone();
+    let web_enabled = enabled.contains(Web::ID) && settings.http_enabled;
+    if guarded_web && !web_enabled {
+        return Err(anyhow::anyhow!("the Web service is disabled").context(GuardedWebStartupError));
+    }
     let acme_config = config.acme.clone();
     let certificates = match &acme_config {
         Some(acme) if enabled.contains(Certificates::ID) => Some(
@@ -394,14 +425,17 @@ async fn serve_gateway(
 
     // Bind every enabled listener before starting any task.
     let mut http = Vec::new();
-    if enabled.contains(Web::ID) && settings.http_enabled {
+    if web_enabled {
         for listener in &config.web {
             let binding = listener.startup.binding;
-            http.push(
-                bind_web_listener(binding)
-                    .await
-                    .with_context(|| format!("bind business listener {}", binding.address))?,
-            );
+            let bound = bind_web_listener(binding)
+                .await
+                .with_context(|| format!("bind business listener {}", binding.address));
+            http.push(if guarded_web {
+                bound.context(GuardedWebStartupError)?
+            } else {
+                bound?
+            });
         }
     }
     let http_addr = http.first().map(TcpListener::local_addr).transpose()?;
@@ -443,6 +477,11 @@ async fn serve_gateway(
         let socket = if let Some(binding) = binding {
             match bind_web_listener(binding).await {
                 Ok(socket) => Some(socket),
+                Err(source) if guarded_web => {
+                    return Err(anyhow::Error::new(source)
+                        .context(format!("bind extra HTTP listener {}", binding.address))
+                        .context(GuardedWebStartupError));
+                }
                 Err(error) => {
                     tracing::warn!(address = %binding.address, %error, "extra HTTP listener unavailable");
                     None

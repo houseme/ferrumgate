@@ -1,16 +1,22 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::Path,
-    http::{HeaderMap, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use data_encoding::BASE64URL_NOPAD;
-use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SECRET_MASK, WEB_LISTENER_PREVIEW};
+use fg_admin::{
+    ApiError, ApiJson, ApiRouter, RouteModels, SECRET_MASK, SettingsState, WEB_LISTENER_PREVIEW,
+    access::listener::TcpAcceptedAt,
+    confirm::{CONFIRM_HEADER, confirmation_requested},
+};
+use fg_auth::AccountManager;
 use fg_config::{ConfigStore, Loaded};
 use fg_core::access_path::PathRisk;
 use fg_gateway::web::{
@@ -38,6 +44,7 @@ struct WebAdmin {
     store: Arc<ConfigStore>,
     workers: Arc<Semaphore>,
     preview_key: Option<[u8; 32]>,
+    guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
 }
 
 /// Simulates the saved listener edit, then probes only new TCP addresses.
@@ -142,11 +149,13 @@ pub(super) fn mount(
     router: ApiRouter,
     store: Arc<ConfigStore>,
     preview_key: Option<[u8; 32]>,
+    guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
 ) -> ApiRouter {
     let state = Arc::new(WebAdmin {
         store,
         workers: Arc::new(Semaphore::new(4)),
         preview_key,
+        guarded,
     });
     let router = panel_admin::mount(router, state.clone());
     router
@@ -246,26 +255,60 @@ pub(super) fn mount(
             Method::PUT,
             "/api/webservice/listeners-enable",
             "Enable or disable Web listeners",
-            RouteModels::default().optional_header(
-                WEB_LISTENER_PREVIEW,
-                "Exact candidate receipt from the access path preflight; mismatched candidates or saved configuration return 409",
-            ),
+            RouteModels::default()
+                .optional_header(
+                    WEB_LISTENER_PREVIEW,
+                    "Exact candidate receipt from the access path preflight; mismatched candidates or saved configuration return 409",
+                )
+                .optional_header(
+                    CONFIRM_HEADER,
+                    "Send 1 with an exact preflight receipt to stage a guarded restart from a direct administrator session",
+                ),
             {
                 let state = state.clone();
-                move |headers: HeaderMap, ApiJson(batch): ApiJson<BatchEnable>| async move {
+                move |accepted: Option<Extension<TcpAcceptedAt>>,
+                      source: Option<Extension<fg_net::ClientAddr>>,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      ApiJson(batch): ApiJson<BatchEnable>| async move {
+                    let guarded = match confirmation_requested(&headers) {
+                        Ok(guarded) => guarded,
+                        Err(error) => return error.into_response(),
+                    };
                     let tag = match preview_header(&headers) {
                         Ok(tag) => tag,
                         Err(error) => return error.into_response(),
                     };
-                    let Some(tag) = tag else {
-                        return change_config(state, move |file| {
-                            routes::batch_enable(file, batch.keys, batch.enable)
-                        })
-                        .await;
+                    let timeout = if guarded {
+                        let Some((settings, accounts)) = &state.guarded else {
+                            return ApiError::new(StatusCode::BAD_REQUEST, "guarded Web listener staging is unavailable for this launch").into_response();
+                        };
+                        if !settings.direct_confirmation_session(accepted, source, &uri, &headers, accounts) {
+                            return ApiError::new(StatusCode::FORBIDDEN, "direct administrator session required for save confirmation").into_response();
+                        }
+                        if tag.is_none() {
+                            return ApiError::new(StatusCode::PRECONDITION_REQUIRED, "guarded Web listener save requires a preflight receipt").into_response();
+                        }
+                        let settings = settings.snapshot();
+                        if settings.disabled_modules.iter().any(|module| module == CONFIG) {
+                            return ApiError::new(StatusCode::CONFLICT, "Web service is disabled in saved settings").into_response();
+                        }
+                        let Some(timeout) = settings.confirm_timeout() else {
+                            return ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled").into_response();
+                        };
+                        Some(timeout)
+                    } else {
+                        None
                     };
                     let key = state.preview_key;
-                    edit_config_with_snapshot(state, move |file, raw| {
-                        if !key.is_some_and(|key| {
+                    edit_config_with_snapshot(state, timeout, move |file, raw| {
+                        if timeout.is_some() && !file.settings.enable {
+                            return Err(routes::Failure::Api(
+                                StatusCode::CONFLICT,
+                                "Web service is disabled in saved configuration",
+                            ));
+                        }
+                        if let Some(tag) = tag && !key.is_some_and(|key| {
                             preview_mac(&key, raw, &batch).verify_slice(&tag).is_ok()
                         }) {
                             return Err(routes::Failure::Api(
@@ -663,11 +706,12 @@ async fn edit_config<T>(
 where
     T: IntoResponse + Send + 'static,
 {
-    edit_config_with_snapshot(state, move |file, _| apply(file)).await
+    edit_config_with_snapshot(state, None, move |file, _| apply(file)).await
 }
 
 async fn edit_config_with_snapshot<T>(
     state: Arc<WebAdmin>,
+    guarded_timeout: Option<Duration>,
     apply: impl FnOnce(&mut FileConfig, Option<&[u8]>) -> Result<(T, ConfigChange), routes::Failure>
     + Send
     + 'static,
@@ -736,6 +780,11 @@ where
     }
     let saved = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if let Some(timeout) = guarded_timeout {
+            return state
+                .store
+                .save_web_wait_restart(raw.as_deref(), &config, timeout);
+        }
         state
             .store
             .save_if_unchanged(CONFIG, raw.as_deref(), &config)
@@ -753,7 +802,11 @@ where
         }
         Ok(Ok(None)) => ApiError::new(
             StatusCode::CONFLICT,
-            "Web configuration changed; read it and retry",
+            if guarded_timeout.is_some() {
+                "Web configuration changed or confirmation is already pending"
+            } else {
+                "Web configuration changed; read it and retry"
+            },
         )
         .into_response(),
         _ => internal().into_response(),
@@ -924,6 +977,7 @@ mod tests {
             store: store.clone(),
             workers: Arc::new(Semaphore::new(1)),
             preview_key: None,
+            guarded: None,
         });
         store.save(CONFIG, &FileConfig::default())?;
         let (started, loaded) = tokio::sync::oneshot::channel();
