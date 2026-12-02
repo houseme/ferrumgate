@@ -42,6 +42,8 @@
 //! [`mount_admin`] installs these handlers with session/token permissions
 //! (GET → `cron:read`, mutations → `cron:write`) and auditing.
 
+pub(crate) mod cleanup;
+
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{

@@ -249,6 +249,15 @@ impl Scheduler {
         self.inner.inflight.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn is_running(&self, key: &str) -> bool {
+        self.inner
+            .running
+            .read()
+            .expect("running lock")
+            .get(key)
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
     /// Drops a task's history and running flag (the task is gone).
     pub fn forget(&self, key: &str) {
         self.inner
@@ -344,18 +353,14 @@ impl Scheduler {
     /// overlap rule; the record carries `manual: true`. A run still in
     /// progress leads to a skipped record and [`RunNow::Busy`].
     pub async fn run_now(&self, key: &str) -> RunNow {
-        let Some(task) = self
-            .config
-            .read()
-            .await
-            .tasks
-            .iter()
-            .find(|task| task.key == key)
-            .cloned()
-        else {
+        let config = self.config.read().await;
+        let Some(task) = config.tasks.iter().find(|task| task.key == key).cloned() else {
             return RunNow::NotFound;
         };
-        let Some(_guard) = self.try_start(&task.key) else {
+        // Serialize admission against removal, just as the scheduled loop does.
+        let guard = self.try_start(&task.key);
+        drop(config);
+        let Some(_guard) = guard else {
             self.inner
                 .push_record(&task, skipped_record(&self.inner, true));
             return RunNow::Busy;

@@ -61,6 +61,7 @@ pub struct Deps {
 pub struct Module {
     scheduler: Arc<Scheduler>,
     state: Arc<RoutesState>,
+    cleanup: Arc<routes::cleanup::Cleanup>,
 }
 
 impl Module {
@@ -129,13 +130,19 @@ impl Module {
             persist,
             scheduler: Arc::clone(&scheduler),
         });
-        Self { scheduler, state }
+        let cleanup = Arc::new(routes::cleanup::Cleanup::new(store, Arc::clone(&state)));
+        Self {
+            scheduler,
+            state,
+            cleanup,
+        }
     }
 
     /// Registers the cron routes under the management API's authorization,
     /// audit and OpenAPI machinery.
     pub fn mount_admin(&self, router: fg_admin::ApiRouter) -> fg_admin::ApiRouter {
-        routes::mount_admin(router, Arc::clone(&self.state))
+        let router = routes::mount_admin(router, Arc::clone(&self.state));
+        self.cleanup.mount(router)
     }
 
     /// Adds the management routes (`/api/cron/…`) to the assembler's

@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result};
 use fg_auth::AccountManager;
 use fg_auth::token::{TokenInput, TokenManager};
-use fg_config::ConfigStore;
+use fg_config::{ConfigStore, Loaded};
 use hickory_proto::{
     op::{Message, MessageType, OpCode},
     rr::{
@@ -853,6 +853,194 @@ async fn cron_conditional_http_timeout_applies_to_future_runs_without_rearming()
     );
     assert_eq!(store.load_raw("cron")?, drift_bytes);
     assert_eq!(current().await?, (StatusCode::OK, json!({"timeout": 1})));
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cron_conditional_cleanup_checks_task_admission_and_exact_saved_bytes() -> Result<()> {
+    const ENABLED: &str = "112345abcdef";
+    const OTHER: &str = "212345abcdef";
+    const LIST: &str = "/api/cron/tasks";
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    let original = fg_cron::validate::normalize(serde_json::from_value(json!({"tasks": [
+        {"key":TASK,"name":"disabled callback","enable":false,"spec":"@every 1h","type":"http",
+         "http":{"url":format!("http://{}/cleanup", backend.local_addr()?),"method":"GET",
+                 "headers":["Authorization: Bearer cleanup-fixture-secret"],"timeout":30}},
+        {"key":ENABLED,"name":"enabled sibling","enable":true,"spec":"@every 1h",
+         "type":"command","command":"echo fixture"},
+        {"key":OTHER,"name":"disabled sibling","enable":false,"spec":"@every 1h",
+         "type":"command","command":"echo placeholder","remark":"preserve raw"}
+    ]}))?);
+    let mut original_document = serde_json::to_value(&original)?;
+    original_document["tasks"][2]["remark"] = " preserve raw ".into();
+    store.save("cron", &original_document)?;
+    let original_raw = store.load_raw("cron")?.context("original cron")?;
+    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let reader = token(&tokens, "read")?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+    let cleanup = format!("{LIST}/{TASK}/cleanup");
+    let preview = format!("{cleanup}/preview");
+    let armed = timeout(DEADLINE, async {
+        loop {
+            let (_, tasks) = request(admin, Method::GET, LIST, Some(&reader)).await?;
+            if tasks[1]["nextRun"].is_string() {
+                return Ok::<_, anyhow::Error>(tasks[1]["nextRun"].clone());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let prepare = || request(admin, Method::POST, &preview, Some(&writer));
+    let submit = |body| request_with_body(admin, Method::POST, &cleanup, Some(&writer), body);
+    assert_eq!(
+        request(admin, Method::POST, &preview, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request(admin, Method::POST, &preview, Some(&reader))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        request(
+            admin,
+            Method::POST,
+            &format!("{LIST}/{ENABLED}/cleanup/preview"),
+            Some(&writer),
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (status, metadata) = prepare().await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metadata.as_object().context("preview fields")?.len(), 1);
+    assert_eq!(
+        metadata["revision"]
+            .as_str()
+            .context("cleanup revision")?
+            .len(),
+        32
+    );
+    let receipt = Bytes::from(json!({"revision":metadata["revision"]}).to_string());
+    assert_eq!(
+        request_with_body(
+            admin,
+            Method::POST,
+            &cleanup,
+            Some(&reader),
+            receipt.clone()
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        submit(Bytes::from_static(b"{}")).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request_with_body(
+            admin,
+            Method::POST,
+            &format!("{LIST}/{OTHER}/cleanup"),
+            Some(&writer),
+            receipt.clone(),
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    // Manual requests can still run a disabled task. An admitted request
+    // must block cleanup until its response and run record complete.
+    let manual = tokio::spawn({
+        let writer = writer.clone();
+        async move {
+            request(
+                admin,
+                Method::POST,
+                &format!("{LIST}/{TASK}/run"),
+                Some(&writer),
+            )
+            .await
+        }
+    });
+    let (mut stream, _) = timeout(DEADLINE, backend.accept()).await??;
+    let mut reader_stream = BufReader::new(&mut stream);
+    let mut headers = Vec::new();
+    timeout(DEADLINE, async {
+        loop {
+            let mut line = Vec::new();
+            let count = reader_stream.read_until(b'\n', &mut line).await?;
+            anyhow::ensure!(
+                count > 0 && headers.len() + count <= 4096,
+                "invalid fixture request"
+            );
+            headers.extend_from_slice(&line);
+            if line == b"\r\n" {
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await??;
+    assert!(headers.starts_with(b"GET /cleanup HTTP/1.1\r\n"));
+    assert_eq!(submit(receipt.clone()).await?.0, StatusCode::CONFLICT);
+    assert_eq!(prepare().await?.0, StatusCode::CONFLICT);
+    assert_eq!(
+        store.load_raw("cron")?.as_deref(),
+        Some(original_raw.as_slice())
+    );
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        .await?;
+    assert_eq!(timeout(DEADLINE, manual).await???.0, StatusCode::OK);
+
+    // A byte-only file edit keeps the same task model but invalidates the receipt.
+    let mut reformatted = original_raw;
+    reformatted.push(b'\n');
+    store.write_raw("cron", &reformatted)?;
+    assert_eq!(submit(receipt).await?.0, StatusCode::CONFLICT);
+    assert_eq!(
+        store.load_raw("cron")?.as_deref(),
+        Some(reformatted.as_slice())
+    );
+    let history_before = store.versions("cron")?.len();
+    let (status, fresh) = prepare().await?;
+    assert_eq!(status, StatusCode::OK);
+    let receipt = Bytes::from(json!({"revision":fresh["revision"]}).to_string());
+    assert_eq!(
+        submit(receipt.clone()).await?,
+        (StatusCode::OK, json!({"removed":1}))
+    );
+    assert_eq!(submit(receipt).await?.0, StatusCode::NOT_FOUND);
+    let Loaded::Found(saved) = store.load::<fg_cron::FileConfig>("cron")? else {
+        anyhow::bail!("missing cron configuration after cleanup");
+    };
+    let mut expected = original;
+    expected.tasks.remove(0);
+    assert_eq!(saved.tasks[1].remark, " preserve raw ");
+    assert_eq!(fg_cron::normalize(saved), expected);
+    let history = store.versions("cron")?;
+    assert_eq!(history.len(), history_before + 1);
+    assert_eq!(store.read_version("cron", &history[0].id)?, reformatted);
+    let (_, active) = request(admin, Method::GET, LIST, Some(&reader)).await?;
+    assert_eq!(active[0]["key"], ENABLED);
+    assert_eq!(active[0]["nextRun"], armed);
     child.kill().await?;
     Ok(())
 }
