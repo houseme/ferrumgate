@@ -1668,13 +1668,15 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
 }
 
 #[tokio::test]
-async fn restores_only_observed_backup_retention_and_can_roll_it_back() -> Result<()> {
+async fn restores_observed_local_backup_retention_and_schedule_and_can_roll_them_back() -> Result<()>
+{
     use std::{
         collections::BTreeMap,
         time::{Duration, SystemTime},
     };
 
     const APPLY: &str = "/api/system/restore/candidate/apply-backup-retention";
+    const APPLY_SCHEDULE: &str = "/api/system/restore/candidate/apply-backup-schedule";
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
     store.save("storage", &json!({}))?;
@@ -1725,7 +1727,6 @@ async fn restores_only_observed_backup_retention_and_can_roll_it_back() -> Resul
         source.path(),
         OffsetDateTime::now_utc(),
     )?);
-    let digest = fg_backup::archive::sha256_hex(&archive);
     let (mut child, address, _logs) = start_backup(directory.path(), &[]).await?;
     let call = async |method, path: &str, identity: Option<(&str, &str)>, body| {
         let mut request = Request::builder()
@@ -1739,7 +1740,8 @@ async fn restores_only_observed_backup_retention_and_can_roll_it_back() -> Resul
         send_once(address, request.body(Full::new(body))?).await
     };
     let admin = Some(("cookie", admin_cookie.as_str()));
-    let stage = async || -> Result<Value> {
+    let stage_archive = async |archive: &Bytes| -> Result<Value> {
+        let digest = fg_backup::archive::sha256_hex(archive);
         let (preview, body) = call(
             Method::POST,
             "/api/system/restore/preflight?compare=true&keepAccount=true",
@@ -1762,6 +1764,7 @@ async fn restores_only_observed_backup_retention_and_can_roll_it_back() -> Resul
             "configurationRevision": receipt["configurationRevision"],
         }))
     };
+    let stage = async || stage_archive(&archive).await;
     let apply = async |identity, request: &Value| {
         call(
             Method::POST,
@@ -1860,6 +1863,115 @@ async fn restores_only_observed_backup_retention_and_can_roll_it_back() -> Resul
     );
     assert_eq!(store.versions("backup")?.len(), 1);
 
+    let before_schedule = store.load_raw("backup")?.context("restored retention")?;
+    let apply_schedule = async |request: &Value| {
+        call(
+            Method::POST,
+            APPLY_SCHEDULE,
+            admin,
+            Bytes::from(request.to_string()),
+        )
+        .await
+    };
+    for settings in [
+        json!({"enable":true}),
+        json!({"enable":true,"schedule":"  "}),
+        json!({"enable":true,"schedule":"not a schedule"}),
+    ] {
+        std::fs::write(
+            source.path().join("backup.json"),
+            serde_json::to_vec(&json!({"settings":settings}))?,
+        )?;
+        let invalid = Bytes::from(fg_backup::archive::pack_config_dir(
+            source.path(),
+            OffsetDateTime::now_utc(),
+        )?);
+        let request = stage_archive(&invalid).await?;
+        assert_eq!(
+            apply_schedule(&request).await?.0.status,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(store.load_raw("backup")?, Some(before_schedule.clone()));
+        assert_eq!(store.versions("backup")?.len(), 1);
+        let discard = format!(
+            "{CANDIDATE_PATH}?candidateId={}",
+            request["candidateId"]
+                .as_str()
+                .context("invalid schedule candidate ID")?
+        );
+        assert_eq!(
+            call(Method::DELETE, &discard, admin, Bytes::new())
+                .await?
+                .0
+                .status,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    let selected = stage().await?;
+    assert_eq!(
+        call(
+            Method::POST,
+            APPLY_SCHEDULE,
+            Some(("authorization", bearer.as_str())),
+            Bytes::from(selected.to_string()),
+        )
+        .await?
+        .0
+        .status,
+        StatusCode::FORBIDDEN
+    );
+    let (parts, body) = apply_schedule(&selected).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"changed":true})
+    );
+    assert_eq!(
+        apply_schedule(&selected).await?.0.status,
+        StatusCode::NOT_FOUND
+    );
+    restored["settings"]["schedule"] = json!("@hourly");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&store.load_raw("backup")?.context("restored schedule")?)?,
+        restored
+    );
+    assert_eq!(store.load_raw("account")?, account);
+    assert_eq!(store.load_raw("tokens")?, tokens);
+    assert_eq!(store.load_raw("ferrumgate")?, settings);
+    assert_eq!(store.versions("backup")?.len(), 2);
+    let schedule_version = store
+        .versions("backup")?
+        .into_iter()
+        .find(|version| version.id != versions[0].id)
+        .context("schedule restore history")?;
+    assert_eq!(
+        store.read_version("backup", &schedule_version.id)?,
+        before_schedule
+    );
+    let (parts, body) = apply_schedule(&stage().await?).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert!(!parts.headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"changed":false})
+    );
+    assert_eq!(store.versions("backup")?.len(), 2);
+
+    let active_schedule = async |address: SocketAddr| -> Result<Value> {
+        let (parts, body) = send_once(
+            address,
+            Request::builder()
+                .uri("/api/backup/status")
+                .header(header::HOST, address.to_string())
+                .header(header::COOKIE, &admin_cookie)
+                .body(Full::new(Bytes::new()))?,
+        )
+        .await?;
+        assert_eq!(parts.status, StatusCode::OK);
+        Ok(serde_json::from_slice(&body)?)
+    };
     let active = async |address| -> Result<Value> {
         let (parts, body) = send_once(
             address,
@@ -1874,23 +1986,37 @@ async fn restores_only_observed_backup_retention_and_can_roll_it_back() -> Resul
         Ok(serde_json::from_slice(&body)?)
     };
     assert_eq!(active(address).await?["keepCount"], 7);
+    assert_eq!(
+        active_schedule(address).await?["schedule"],
+        fg_backup::model::limits::DEFAULT_SCHEDULE
+    );
     stop_backup(&mut child).await?;
     let (mut child, address, _logs) = start_backup(directory.path(), &[]).await?;
     assert_eq!(active(address).await?["keepCount"], 3);
     assert_eq!(active(address).await?["keepDays"], 42);
+    let status = active_schedule(address).await?;
+    assert_eq!(status["schedule"], "@hourly");
+    assert_eq!(status["enabled"], false);
+    assert!(status["nextRunAt"].is_null());
     stop_backup(&mut child).await?;
 
+    let rollback_to = async |version: &str| -> Result<()> {
+        let rollback = timeout(
+            DEADLINE,
+            Command::new(env!("CARGO_BIN_EXE_fgate"))
+                .args(["rollback", "--admin-dir"])
+                .arg(directory.path())
+                .args(["--config", "backup", "--version", version, "--yes"])
+                .output(),
+        )
+        .await??;
+        assert!(rollback.status.success(), "{:?}", rollback.stderr);
+        Ok(())
+    };
+    rollback_to(&schedule_version.id.to_string()).await?;
+    assert_eq!(store.load_raw("backup")?, Some(before_schedule));
     let version = versions[0].id.to_string();
-    let rollback = timeout(
-        DEADLINE,
-        Command::new(env!("CARGO_BIN_EXE_fgate"))
-            .args(["rollback", "--admin-dir"])
-            .arg(directory.path())
-            .args(["--config", "backup", "--version", &version, "--yes"])
-            .output(),
-    )
-    .await??;
-    assert!(rollback.status.success(), "{:?}", rollback.stderr);
+    rollback_to(&version).await?;
     assert_eq!(store.load_raw("backup")?, Some(disk));
     assert_eq!(store.load_raw("account")?, account);
     Ok(())

@@ -150,6 +150,12 @@ enum UploadPreflightMode {
     Recheck,
 }
 
+#[cfg(unix)]
+enum LocalRestorePolicy {
+    Retention,
+    Schedule,
+}
+
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Release);
@@ -1016,6 +1022,45 @@ impl BackupManager {
         archive_sha256: &str,
         configuration_revision: &str,
     ) -> Result<bool, ManagerError> {
+        self.restore_candidate_local_policy(
+            candidate_id,
+            password,
+            archive_sha256,
+            configuration_revision,
+            LocalRestorePolicy::Retention,
+        )
+        .await
+    }
+
+    /// Restores an explicit schedule in the existing local backup configuration.
+    /// It takes effect at the next startup without changing the enable setting.
+    #[cfg(unix)]
+    pub async fn restore_candidate_schedule(
+        self: &Arc<Self>,
+        candidate_id: String,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> Result<bool, ManagerError> {
+        self.restore_candidate_local_policy(
+            candidate_id,
+            password,
+            archive_sha256,
+            configuration_revision,
+            LocalRestorePolicy::Schedule,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn restore_candidate_local_policy(
+        self: &Arc<Self>,
+        candidate_id: String,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+        policy: LocalRestorePolicy,
+    ) -> Result<bool, ManagerError> {
         if let Some(password) = &password {
             check_preflight_password(password)?;
         }
@@ -1068,6 +1113,18 @@ impl BackupManager {
             let compared =
                 downloads.compare_restore_archive(&zip, digest, true, &cancel, |entry| {
                     if entry.name == "backup.json" {
+                        if matches!(policy, LocalRestorePolicy::Schedule) {
+                            let original: serde_json::Value = serde_json::from_slice(&entry.data)
+                                .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
+                            if !original["settings"]["schedule"]
+                                .as_str()
+                                .is_some_and(|schedule| !schedule.trim().is_empty())
+                            {
+                                return Err(ManagerError::BadRequest(
+                                    "backup schedule restore requires an explicit archived schedule".into(),
+                                ));
+                            }
+                        }
                         archived = Some(local_restore_settings(&entry.data)?);
                     }
                     Ok(())
@@ -1081,8 +1138,11 @@ impl BackupManager {
                 ManagerError::BadRequest("restore archive does not contain backup settings".into())
             })?;
             let current = local_restore_settings(&raw)?;
-            let changed = (current.keep_count, current.keep_days)
-                != (archived.keep_count, archived.keep_days);
+            let changed = match policy {
+                LocalRestorePolicy::Retention => (current.keep_count, current.keep_days)
+                    != (archived.keep_count, archived.keep_days),
+                LocalRestorePolicy::Schedule => current.schedule != archived.schedule,
+            };
             let mut document: serde_json::Value = serde_json::from_slice(&raw)
                 .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
             if changed {
@@ -1091,8 +1151,15 @@ impl BackupManager {
                     .ok_or_else(|| ManagerError::BadRequest("invalid backup settings".into()))?
                     .entry("settings")
                     .or_insert_with(|| serde_json::json!({}));
-                settings["keepCount"] = archived.keep_count.into();
-                settings["keepDays"] = archived.keep_days.into();
+                match policy {
+                    LocalRestorePolicy::Retention => {
+                        settings["keepCount"] = archived.keep_count.into();
+                        settings["keepDays"] = archived.keep_days.into();
+                    }
+                    LocalRestorePolicy::Schedule => {
+                        settings["schedule"] = archived.schedule.into();
+                    }
+                }
             }
             downloads.ensure_live_config_dir(store.dir())?;
             if cancel.is_cancelled() || !manager.candidate.discard(&candidate_id) {
@@ -1103,13 +1170,13 @@ impl BackupManager {
             if changed {
                 return store
                     .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
-                    .map_err(|_| ManagerError::Io("could not save backup retention".into()))?
+                    .map_err(|_| ManagerError::Io("could not save restored backup policy".into()))?
                     .map(|saved| saved.changed)
                     .ok_or_else(|| ManagerError::Conflict("backup settings have changed".into()));
             }
             if !store
                 .raw_matches(CONFIG_NAME, Some(&raw))
-                .map_err(|_| ManagerError::Io("could not check backup retention".into()))?
+                .map_err(|_| ManagerError::Io("could not check restored backup policy".into()))?
             {
                 return Err(ManagerError::Conflict(
                     "backup settings have changed".into(),
@@ -1118,7 +1185,7 @@ impl BackupManager {
             Ok(false)
         })
         .await
-        .map_err(|_| ManagerError::Io("backup retention restore failed".into()))?
+        .map_err(|_| ManagerError::Io("backup policy restore failed".into()))?
     }
 
     #[cfg(unix)]
@@ -1616,7 +1683,7 @@ fn local_restore_settings(bytes: &[u8]) -> Result<Settings, ManagerError> {
         || !validate::validate_settings(&config.settings).is_empty()
     {
         return Err(ManagerError::BadRequest(
-            "retention restore requires valid local backup settings".into(),
+            "restore requires valid local backup settings".into(),
         ));
     }
     Ok(config.settings)
