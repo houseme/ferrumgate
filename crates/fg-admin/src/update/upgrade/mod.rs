@@ -1,6 +1,7 @@
 //! Online self-upgrade orchestration, binary upload upgrade, and management API
 //! routes (`/api/system/update*` and `/api/system/upgrade*`).
 
+mod artifact;
 pub mod download;
 pub mod install;
 mod preflight;

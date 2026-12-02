@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use axum::{
     Json,
-    http::{Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
 };
 use tokio::sync::Semaphore;
 
-use super::download::{
-    MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY, SignatureVerifier, signed_checksum_for,
+use super::{
+    artifact::{self, PROOF_HEADER, ProofSigner},
+    download::{MAX_CHECKSUMS_BODY, MAX_SIGNATURE_BODY, SignatureVerifier, signed_checksum_for},
 };
 use crate::{ApiError, ApiJson, ApiRouter, RouteModels, http::run_blocking};
 
@@ -30,6 +31,9 @@ struct ChecksumsPreflight {
     checksums: String,
     /// The original UTF-8 detached Minisign signature.
     signature: String,
+    /// Include a short-lived proof for verifying the artifact bytes.
+    #[serde(default, rename = "prepareUpload")]
+    prepare_upload: bool,
 }
 
 #[derive(schemars::JsonSchema, serde::Serialize)]
@@ -76,8 +80,17 @@ pub fn mount_checksums_preflight(router: ApiRouter) -> ApiRouter {
             keys.into_iter().map(str::to_owned).collect(),
         ))
     });
+    mount_with_verifier(router, verifier)
+}
+
+fn mount_with_verifier(router: ApiRouter, verifier: Option<Arc<SignatureVerifier>>) -> ApiRouter {
+    let proofs = verifier
+        .as_ref()
+        .and_then(|_| ProofSigner::new())
+        .map(Arc::new);
+    let prepare_proofs = proofs.clone();
     let workers = Arc::new(Semaphore::new(1));
-    router.modeled_upload_route(
+    let router = router.modeled_upload_route(
         Method::POST,
         "/api/system/upgrade/checksums/preflight",
         "Verify a release checksum manifest and read one signed artifact digest",
@@ -85,6 +98,10 @@ pub fn mount_checksums_preflight(router: ApiRouter) -> ApiRouter {
         RouteModels::default()
             .request::<ChecksumsPreflight>()
             .response::<VerifiedChecksum>()
+            .response_header(
+                PROOF_HEADER,
+                "10-minute artifact proof when prepareUpload is requested",
+            )
             .error_response(
                 StatusCode::BAD_REQUEST,
                 "Invalid input, checksum manifest or signature",
@@ -103,20 +120,45 @@ pub fn mount_checksums_preflight(router: ApiRouter) -> ApiRouter {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "no trusted release signing keys configured",
             ))?;
+            let prepare_proof = if candidate.prepare_upload {
+                Some(prepare_proofs.ok_or(artifact::UNAVAILABLE)?)
+            } else {
+                None
+            };
             let result = run_blocking(
                 &workers,
                 ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "verification is busy"),
                 move || candidate.verify(&verifier),
             )
             .await??;
-            Ok::<_, ApiError>(([(header::CACHE_CONTROL, "no-store")], Json(result)))
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Some(proofs) = prepare_proof {
+                let proof = proofs.prepare(&result.artifact, &result.sha256);
+                let mut value = HeaderValue::from_str(&proof).map_err(|_| ApiError::internal())?;
+                value.set_sensitive(true);
+                headers.insert(PROOF_HEADER, value);
+            }
+            Ok::<_, ApiError>((headers, Json(result)))
         },
-    )
+    );
+    artifact::mount(router, proofs)
 }
 
 #[cfg(test)]
 mod tests {
+    use axum::{
+        body::{Body, Bytes},
+        http::Request,
+    };
     use fg_release_sig::{KeyId, SecretKey};
+    use http_body::Frame;
+    use http_body_util::BodyExt;
+    use hyper_util::rt::TokioIo;
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::net::{TcpListener, TcpStream};
 
     use super::*;
 
@@ -140,6 +182,7 @@ mod tests {
             artifact: artifact.to_owned(),
             checksums: checksums.to_owned(),
             signature: signature.to_owned(),
+            prepare_upload: false,
         };
         let result = candidate(artifact, &checksums, &signature)
             .verify(&verifier)
@@ -176,5 +219,117 @@ mod tests {
         );
         assert_eq!(result.err().unwrap().status, StatusCode::BAD_REQUEST);
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn artifact_upload_matches_the_verified_manifest_through_the_management_router()
+    -> anyhow::Result<()> {
+        const MANIFEST_PATH: &str = "/api/system/upgrade/checksums/preflight";
+        const ARTIFACT_PATH: &str = "/api/system/upgrade/artifact/verify";
+        let key = SecretKey::from_seed(KeyId([23; 8]), [9; 32]);
+        let verifier = Arc::new(SignatureVerifier::from_minisign_keys(vec![
+            key.public_key().to_pub_file("fixture signing trust"),
+        ]));
+        let router = mount_with_verifier(
+            ApiRouter::new(|headers| {
+                headers
+                    .get(header::COOKIE)
+                    .filter(|value| *value == "fixture=session")
+                    .map(|_| crate::Principal::Session { read_only: false })
+            }),
+            Some(verifier),
+        )
+        .finish()
+        .router;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let artifact = "ferrumgate-fixture-v0.1.0.tar.gz";
+        let sha256 = data_encoding::HEXLOWER.encode(&Sha256::digest(b"fixture artifact"));
+        let checksums = format!("{sha256}  {artifact}\n");
+        let signature = String::from_utf8(key.sign(checksums.as_bytes(), "fixture", "release")?)?;
+        let prepare = |include_proof| {
+            let mut request =
+                json!({"artifact":artifact, "checksums":checksums, "signature":signature});
+            if include_proof {
+                request["prepareUpload"] = json!(true);
+            }
+            Request::post(MANIFEST_PATH)
+                .header(header::HOST, address.to_string())
+                .header(header::COOKIE, "fixture=session")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(request.to_string()))
+        };
+        let old = send(address, prepare(false)?).await?;
+        assert_eq!(old.0, StatusCode::OK);
+        assert!(!old.1.contains_key(PROOF_HEADER));
+        assert_eq!(old.2, json!({"artifact":artifact, "sha256":sha256}));
+
+        let prepared = send(address, prepare(true)?).await?;
+        assert_eq!(prepared.0, StatusCode::OK);
+        let proof = prepared.1[PROOF_HEADER].to_str()?;
+        assert_eq!(prepared.1[header::CACHE_CONTROL], "no-store");
+        let upload = |proof: &str, pieces: &'static [&'static [u8]]| {
+            // A stream with no exact length hint takes the chunked upload path.
+            let frames = tokio_stream::iter(pieces.iter().map(|piece| {
+                Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from_static(piece)))
+            }));
+            Request::post(ARTIFACT_PATH)
+                .header(header::HOST, address.to_string())
+                .header(header::COOKIE, "fixture=session")
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(PROOF_HEADER, proof)
+                .body(Body::new(http_body_util::StreamBody::new(frames)))
+        };
+        let receipt = send(address, upload(proof, &[b"fixture ", b"artifact"])?).await?;
+        assert_eq!(receipt.0, StatusCode::OK);
+        assert_eq!(receipt.1[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            receipt.2,
+            json!({"artifact":artifact, "sha256":sha256, "bytes":16})
+        );
+
+        let mismatch = send(address, upload(proof, &[b"other"])?).await?;
+        assert_eq!(mismatch.0, StatusCode::CONFLICT);
+        assert!(!mismatch.2.to_string().contains("other"));
+        let tampered = proof.replace(artifact, "different.tar.gz");
+        assert_eq!(
+            send(address, upload(&tampered, &[b"fixture artifact"])?)
+                .await?
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(address, upload(proof, &[])?).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut unauthenticated = upload(proof, &[b"fixture artifact"])?;
+        unauthenticated.headers_mut().remove(header::COOKIE);
+        assert_eq!(
+            send(address, unauthenticated).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        server.abort();
+        Ok(())
+    }
+
+    async fn send(
+        address: SocketAddr,
+        request: Request<Body>,
+    ) -> anyhow::Result<(StatusCode, HeaderMap, Value)> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let stream = TcpStream::connect(address).await?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+            tokio::spawn(connection);
+            let (parts, body) = sender.send_request(request).await?.into_parts();
+            Ok((
+                parts.status,
+                parts.headers,
+                serde_json::from_slice(&body.collect().await?.to_bytes())?,
+            ))
+        })
+        .await?
     }
 }
