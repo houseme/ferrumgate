@@ -98,6 +98,8 @@ pub enum FsError {
     PathTraversal(String),
     /// Destination path already exists (e.g., `mkdir` or non-overwriting `rename`).
     AlreadyExists(String),
+    /// The source changed while a local copy was in progress.
+    SourceChanged,
     /// Expected a directory, found a regular file.
     NotADirectory(String),
     /// Expected a regular file, found a directory.
@@ -122,6 +124,7 @@ impl fmt::Display for FsError {
             Self::Protected => write!(f, "access to protected configuration directory is denied"),
             Self::PathTraversal(msg) => write!(f, "invalid or escaping path: {msg}"),
             Self::AlreadyExists(msg) => write!(f, "already exists: {msg}"),
+            Self::SourceChanged => write!(f, "copy source changed"),
             Self::NotADirectory(msg) => write!(f, "not a directory: {msg}"),
             Self::IsADirectory(msg) => write!(f, "is a directory: {msg}"),
             Self::TooLarge { limit } => {

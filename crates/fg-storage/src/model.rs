@@ -33,11 +33,11 @@ pub mod limits {
     pub const MAX_MANAGED_MKDIR_PATH_BYTES: usize = 4096;
     /// Maximum length of an unnormalized management metadata path.
     pub const MAX_MANAGED_STAT_PATH_BYTES: usize = 4096;
-    /// Maximum length of either unnormalized management rename path.
+    /// Maximum length of either unnormalized management rename or copy path.
     pub const MAX_MANAGED_RENAME_PATH_BYTES: usize = 4096;
-    /// Maximum JSON body size for a management rename.
+    /// Maximum JSON body size for a management rename or copy.
     pub const MAX_MANAGED_RENAME_BODY_BYTES: u64 = 16 * 1024;
-    /// Concurrent blocking upload writers, separate from short mutations.
+    /// Concurrent blocking upload or copy writers, separate from short mutations.
     pub const MAX_MANAGED_UPLOADS: usize = 2;
     /// Maximum length of an unnormalized management upload path.
     pub const MAX_MANAGED_UPLOAD_PATH_BYTES: usize = 4096;

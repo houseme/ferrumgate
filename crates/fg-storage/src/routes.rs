@@ -20,6 +20,7 @@
 //! - `POST /api/storage/{mounts,files}/{key}/upload?path=...` (constant-memory streaming)
 //! - `POST /api/storage/{mounts,files}/{key}/mkdir`
 //! - `POST /api/storage/{mounts,files}/{key}/rename`
+//! - `POST /api/storage/files/{key}/copy` (managed local files, create only)
 //! - `DELETE /api/storage/mounts/{key}/delete` & `DELETE /api/storage/files/{key}`
 
 use std::{
@@ -235,7 +236,9 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
         let router = {
             let rename = manager.clone();
             let upload = manager.clone();
+            let copy = manager.clone();
             let uploads = Arc::new(Semaphore::new(limits::MAX_MANAGED_UPLOADS));
+            let copy_budget = uploads.clone();
             router
                 .upload_route(
                     Method::POST,
@@ -243,8 +246,22 @@ pub(crate) fn mount_admin(router: ApiRouter, manager: Arc<StorageManager>) -> Ap
                     "Rename a confined local entry without replacing its destination",
                     limits::MAX_MANAGED_RENAME_BODY_BYTES,
                     move |path: Result<Path<String>, PathRejection>,
-                          ApiJson(input): ApiJson<RenameBody>| {
+                          ApiJson(input): ApiJson<FilePathPair>| {
                         managed_rename(rename, writes, path, input)
+                    },
+                )
+                .modeled_upload_route(
+                    Method::POST,
+                    "/api/storage/files/{key}/copy",
+                    "Copy a confined local file without replacing its destination",
+                    limits::MAX_MANAGED_RENAME_BODY_BYTES,
+                    RouteModels::default()
+                        .request::<FilePathPair>()
+                        .response::<LocalCopyReceipt>()
+                        .response_status(StatusCode::CREATED),
+                    move |path: Result<Path<String>, PathRejection>,
+                          ApiJson(input): ApiJson<FilePathPair>| {
+                        managed_copy(copy, copy_budget, path, input)
                     },
                 )
                 .modeled_upload_route(
@@ -595,7 +612,7 @@ async fn managed_rename(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
     path: Result<Path<String>, PathRejection>,
-    input: RenameBody,
+    input: FilePathPair,
 ) -> Response {
     let key = match extract_key(path) {
         Ok(key) => key,
@@ -607,7 +624,7 @@ async fn managed_rename(
     {
         return bad_request("rename path exceeds 4096 bytes");
     }
-    let RenameBody { from, to } = match input.normalize() {
+    let FilePathPair { from, to } = match input.normalize() {
         Ok(paths) => paths,
         Err(response) => return response,
     };
@@ -628,6 +645,59 @@ async fn managed_rename(
         Ok(Ok((from, to))) => Json(json!({"ok": true, "from": from, "to": to})).into_response(),
         Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
         _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage rename failed")
+            .into_response(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[derive(schemars::JsonSchema, serde::Serialize)]
+struct LocalCopyReceipt {
+    from: String,
+    to: String,
+    size: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn managed_copy(
+    manager: Arc<StorageManager>,
+    budget: Arc<Semaphore>,
+    path: Result<Path<String>, PathRejection>,
+    input: FilePathPair,
+) -> Response {
+    use tokio_util::sync::CancellationToken;
+
+    let key = match extract_key(path) {
+        Ok(key) => key,
+        Err(response) => return response,
+    };
+    if input.from.len() > limits::MAX_MANAGED_RENAME_PATH_BYTES
+        || input.to.len() > limits::MAX_MANAGED_RENAME_PATH_BYTES
+    {
+        return bad_request("copy path exceeds 4096 bytes");
+    }
+    let FilePathPair { from, to } = match input.normalize() {
+        Ok(paths) => paths,
+        Err(response) => return response,
+    };
+    let Ok(permit) = budget.try_acquire_owned() else {
+        return fg_admin::ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "local storage copies are busy",
+        )
+        .into_response();
+    };
+    let cancelled = CancellationToken::new();
+    let _cancel_on_drop = cancelled.clone().drop_guard();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let size = manager.copy_local_file(&key, &from, &to, &cancelled)?;
+        Ok::<_, FsError>(LocalCopyReceipt { from, to, size })
+    })
+    .await
+    {
+        Ok(Ok(receipt)) => (StatusCode::CREATED, Json(receipt)).into_response(),
+        Ok(Err(error)) if !matches!(error, FsError::Backend(_)) => fs_error_response(error),
+        _ => fg_admin::ApiError::new(StatusCode::BAD_GATEWAY, "local storage copy failed")
             .into_response(),
     }
 }
@@ -1582,11 +1652,11 @@ async fn file_rename(
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    let input: RenameBody = match serde_json::from_slice(&body) {
+    let input: FilePathPair = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => return bad_request("invalid rename payload"),
     };
-    let RenameBody { from, to } = match input.normalize() {
+    let FilePathPair { from, to } = match input.normalize() {
         Ok(paths) => paths,
         Err(response) => return response,
     };
@@ -1799,14 +1869,14 @@ struct DeleteBody {
     recursive: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct RenameBody {
+struct FilePathPair {
     from: String,
     to: String,
 }
 
-impl RenameBody {
+impl FilePathPair {
     #[allow(clippy::result_large_err)]
     fn normalize(self) -> Result<Self, Response> {
         #[allow(clippy::result_large_err)]
@@ -1962,6 +2032,9 @@ fn fs_error_response(err: FsError) -> Response {
             Json(json!({ "error": format!("already exists: {msg}") })),
         )
             .into_response(),
+        FsError::SourceChanged => {
+            fg_admin::ApiError::new(StatusCode::CONFLICT, "copy source changed").into_response()
+        }
         FsError::NotADirectory(msg) => bad_request(&format!("not a directory: {msg}")),
         FsError::IsADirectory(msg) => bad_request(&format!("is a directory: {msg}")),
         FsError::TooLarge { limit } => (

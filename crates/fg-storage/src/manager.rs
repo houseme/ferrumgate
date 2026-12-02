@@ -611,6 +611,100 @@ impl StorageManager {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub(crate) fn copy_local_file(
+        &self,
+        key: &str,
+        from: &str,
+        to: &str,
+        cancelled: &tokio_util::sync::CancellationToken,
+    ) -> Result<u64, FsError> {
+        use std::{fs::Metadata, io::Read, os::unix::fs::MetadataExt};
+
+        use crate::{fs::local::map_dir_error, model::limits};
+
+        let io_error = |error: std::io::Error| FsError::Backend(error.to_string());
+        let check_cancelled = || {
+            if cancelled.is_cancelled() {
+                return Err(FsError::Backend("copy cancelled".into()));
+            }
+            Ok(())
+        };
+        check_cancelled()?;
+        let root = self.open_writable_local_root(key)?;
+        let store = self
+            .store
+            .as_deref()
+            .ok_or_else(|| FsError::Backend("private copy staging unavailable".into()))?;
+        let mut source = root
+            .open_read_no_follow(from)
+            .map_err(|error| map_dir_error(error, "copy source"))?
+            .into_std();
+        let initial = source.metadata().map_err(io_error)?;
+        if initial.nlink() != 1 {
+            return Err(FsError::PathTraversal(
+                "copy source must have exactly one link".into(),
+            ));
+        }
+        let limit = self.snapshot().effective_max_upload_bytes();
+        if initial.len() > limit {
+            return Err(FsError::TooLarge { limit });
+        }
+
+        let mut staged = root
+            .stage_upload(to, store.dir())
+            .map_err(local_upload_error)?;
+        let mut buffer = vec![0; limits::STREAM_CHUNK_BYTES];
+        let mut size = 0;
+        loop {
+            check_cancelled()?;
+            let count = source.read(&mut buffer).map_err(io_error)?;
+            if count == 0 {
+                break;
+            }
+            size += count as u64;
+            if size > limit {
+                return Err(FsError::TooLarge { limit });
+            }
+            if size > initial.len() {
+                return Err(FsError::SourceChanged);
+            }
+            staged.write_all(&buffer[..count]).map_err(io_error)?;
+        }
+
+        // Reopen the source path after copying to detect replacement as well as
+        // changes made through an already-open handle.
+        let current = root
+            .open_read_no_follow(from)
+            .map_err(|error| match error {
+                fg_files::DirError::NotFound | fg_files::DirError::Forbidden => {
+                    FsError::SourceChanged
+                }
+                other => map_dir_error(other, "copy source"),
+            })?
+            .into_std()
+            .metadata()
+            .map_err(io_error)?;
+        let version = |meta: &Metadata| {
+            (
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.nlink(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        };
+        if size != initial.len() || version(&current) != version(&initial) {
+            return Err(FsError::SourceChanged);
+        }
+        check_cancelled()?;
+        staged.publish().map_err(local_upload_error)?;
+        Ok(size)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     pub(crate) fn stage_local_upload(
         &self,
         key: &str,

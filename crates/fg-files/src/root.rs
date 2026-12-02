@@ -361,31 +361,48 @@ impl ConfinedRoot {
     /// Opens an existing regular file for reading.
     pub fn open_read(&self, rel: &str) -> Result<(File, Metadata), DirError> {
         let resolved = self.resolve_existing(rel)?;
-        if resolved.as_os_str().is_empty() {
+        #[cfg(unix)]
+        {
+            self.open_regular_file(&resolved)
+        }
+        #[cfg(not(unix))]
+        {
+            if resolved.as_os_str().is_empty() || !self.dir.metadata(&resolved)?.is_file() {
+                return Err(DirError::Forbidden);
+            }
+            let file = self.dir.open(&resolved)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(DirError::Forbidden);
+            }
+            Ok((file, meta))
+        }
+    }
+
+    /// Opens a regular file without following symbolic links at any path component.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    pub fn open_read_no_follow(&self, rel: &str) -> Result<File, DirError> {
+        let path: PathBuf = parse_rel_segments(rel)?.iter().collect();
+        if self.is_hidden_rel(&path) {
+            return Err(DirError::Protected);
+        }
+        self.open_regular_file(&path).map(|(file, _)| file)
+    }
+
+    #[cfg(unix)]
+    fn open_regular_file(&self, path: &Path) -> Result<(File, Metadata), DirError> {
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let name = path.file_name().ok_or(DirError::Forbidden)?;
+        let directory = self.open_resolved_directory(path.parent().ok_or(DirError::Forbidden)?)?;
+        if !directory.symlink_metadata(name)?.is_file() {
             return Err(DirError::Forbidden);
         }
-        #[cfg(unix)]
-        let file = {
-            use rustix::fs::{Mode, OFlags, openat};
-            let name = resolved.file_name().ok_or(DirError::Forbidden)?;
-            let directory =
-                self.open_resolved_directory(resolved.parent().unwrap_or(Path::new("")))?;
-            if !directory.symlink_metadata(name)?.is_file() {
-                return Err(DirError::Forbidden);
-            }
-            // A concurrent replacement cannot follow a different link or block on a FIFO.
-            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-            let fd = openat(&directory, name, flags, Mode::empty()).map_err(io::Error::from)?;
-            File::from_std(fd.into())
-        };
-        #[cfg(not(unix))]
-        let file = {
-            if !self.dir.metadata(&resolved)?.is_file() {
-                return Err(DirError::Forbidden);
-            }
-            self.dir.open(&resolved)?
-        };
-        let meta = file.metadata().map_err(DirError::from)?;
+        // A concurrent replacement cannot follow a different link or block on a FIFO.
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let fd = openat(&directory, name, flags, Mode::empty()).map_err(io::Error::from)?;
+        let file = File::from_std(fd.into());
+        let meta = file.metadata()?;
         if !meta.is_file() {
             return Err(DirError::Forbidden);
         }

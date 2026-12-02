@@ -774,7 +774,10 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-    check_managed_uploads(admin, &reader, &writer, fixture.path(), &directory).await?;
+    {
+        check_managed_uploads(admin, &reader, &writer, fixture.path(), &directory).await?;
+        check_managed_copies(admin, &reader, &writer, fixture.path(), &directory).await?;
+    }
 
     let store = ConfigStore::open(&directory)?;
     let before = store
@@ -1540,6 +1543,119 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     assert_eq!(local.group, "备份节点");
     assert_eq!(local.remark, "Backup clients");
     assert!(!local.read_only);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+async fn check_managed_copies(
+    admin: SocketAddr,
+    reader: &str,
+    writer: &str,
+    mount: &std::path::Path,
+    config: &std::path::Path,
+) -> Result<()> {
+    const COPY: &str = "/api/storage/files/writable/copy";
+    const PAYLOAD: &str = r#"{"from":"visible.txt","to":"copy-fixture.txt"}"#;
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(admin, Method::POST, COPY, credential, None, Some(PAYLOAD))
+                .await?
+                .0,
+            expected
+        );
+    }
+    for (key, expected) in [
+        ("local", StatusCode::FORBIDDEN),
+        ("disabled", StatusCode::FORBIDDEN),
+        ("dav", StatusCode::NOT_IMPLEMENTED),
+    ] {
+        let route = format!("/api/storage/files/{key}/copy");
+        assert_eq!(
+            request(
+                admin,
+                Method::POST,
+                &route,
+                Some(writer),
+                None,
+                Some(PAYLOAD)
+            )
+            .await?
+            .0,
+            expected
+        );
+    }
+    let linked_source = mount.join("copy-linked-source.txt");
+    std::fs::write(&linked_source, "fixture")?;
+    let link = mount.join("copy-hardlink.txt");
+    std::fs::hard_link(&linked_source, &link)?;
+    let symlink = mount.join("copy-symlink.txt");
+    std::os::unix::fs::symlink("visible.txt", &symlink)?;
+    let oversized = mount.join("copy-oversized.txt");
+    std::fs::File::create(&oversized)?.set_len(65_537)?;
+    for (payload, expected) in [
+        (
+            r#"{"from":"copy-hardlink.txt","to":"copy-fixture.txt"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"from":"private-config/hidden.txt","to":"copy-fixture.txt"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"from":"copy-symlink.txt","to":"copy-fixture.txt"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"from":"many","to":"copy-fixture.txt"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"from":"copy-oversized.txt","to":"copy-fixture.txt"}"#,
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            r#"{"from":"visible.txt","to":"../copy-fixture.txt"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            r#"{"from":"visible.txt","to":"private-config/copy-fixture.txt"}"#,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, _, body) =
+            request(admin, Method::POST, COPY, Some(writer), None, Some(payload)).await?;
+        assert_eq!(status, expected, "{payload}: {body:?}");
+        assert!(!mount.join("copy-fixture.txt").exists());
+        assert!(!config.join("copy-fixture.txt").exists());
+    }
+    std::fs::remove_file(link)?;
+    std::fs::remove_file(linked_source)?;
+    std::fs::remove_file(symlink)?;
+    std::fs::remove_file(oversized)?;
+
+    let (status, _, body) =
+        request(admin, Method::POST, COPY, Some(writer), None, Some(PAYLOAD)).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"from":"visible.txt", "to":"copy-fixture.txt", "size":10})
+    );
+    let target = mount.join("copy-fixture.txt");
+    assert_eq!(std::fs::read(&target)?, b"0123456789");
+    std::fs::write(&target, "sentinel")?;
+    assert_eq!(
+        request(admin, Method::POST, COPY, Some(writer), None, Some(PAYLOAD))
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(std::fs::read(&target)?, b"sentinel");
+    assert_eq!(std::fs::read(mount.join("visible.txt"))?, b"0123456789");
+    std::fs::remove_file(target)?;
+    wait_for_upload_staging(config, 0).await?;
     Ok(())
 }
 
