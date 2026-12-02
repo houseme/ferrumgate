@@ -128,7 +128,41 @@ fn service_cli_checks_registration_drift_without_service_changes() -> anyhow::Re
     let missing = check(":16680")?;
     if fg_service::unit::Platform::detect() == fg_service::unit::Platform::OpenWrt {
         assert_eq!(missing.status.code(), Some(1), "{missing:?}");
-        assert!(String::from_utf8_lossy(&missing.stderr).contains("unavailable on openwrt"));
+        assert!(
+            String::from_utf8_lossy(&missing.stderr).contains("omit --config-dir and --listen")
+        );
+        let check_script = || {
+            Command::new(executable)
+                .args(["service", "check-registration", "--registration"])
+                .arg(&registration)
+                .output()
+        };
+        let missing = check_script()?;
+        assert!(missing.status.success(), "{missing:?}");
+        assert_eq!(missing.stdout, b"missing\n");
+
+        let packaged = include_bytes!("../deploy/openwrt/ferrumgate.init");
+        fs::write(&registration, packaged)?;
+        let current = check_script()?;
+        assert!(current.status.success(), "{current:?}");
+        assert_eq!(current.stdout, b"current\n");
+        assert_eq!(fs::read(&registration)?, packaged);
+
+        let edited = b"fixture edit\n";
+        fs::write(&registration, edited)?;
+        let drifted = check_script()?;
+        assert!(drifted.status.success(), "{drifted:?}");
+        assert_eq!(drifted.stdout, b"drifted\n");
+        assert_eq!(fs::read(&registration)?, edited);
+
+        let target = fixture.path().join("target");
+        fs::rename(&registration, &target)?;
+        symlink(&target, &registration)?;
+        let linked = check_script()?;
+        assert_eq!(linked.status.code(), Some(1), "{linked:?}");
+        assert!(String::from_utf8_lossy(&linked.stderr).contains("must be a regular file"));
+        assert_eq!(fs::read(target)?, edited);
+        assert!(!config.exists());
         return Ok(());
     }
     assert!(missing.status.success(), "{missing:?}");

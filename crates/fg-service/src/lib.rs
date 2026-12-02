@@ -245,7 +245,7 @@ pub fn preview_install(
     Ok(())
 }
 
-/// Compare a Linux or macOS service descriptor with the current install plan.
+/// Compare a service descriptor with the install plan (Linux and macOS) or package (OpenWrt).
 /// Writes a status of `current`, `drifted` or `missing` without exposing file contents.
 pub fn check_registration(
     config_dir: Option<PathBuf>,
@@ -255,6 +255,15 @@ pub fn check_registration(
     out: &mut dyn Write,
 ) -> Result<()> {
     let platform = Platform::detect();
+    #[cfg(unix)]
+    if platform == Platform::OpenWrt {
+        ensure!(!user, "--user requires macOS");
+        ensure!(
+            config_dir.is_none() && listen.is_none(),
+            "OpenWrt checks the packaged init script; omit --config-dir and --listen"
+        );
+        return manage::openwrt::check_registration(registration.as_deref(), out);
+    }
     #[cfg(unix)]
     if matches!(platform, Platform::Linux | Platform::Darwin) {
         let spec = resolve_preview_spec(platform, config_dir, listen, user)?;

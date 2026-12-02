@@ -30,15 +30,15 @@ enum ServiceAction {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Compare a Linux or macOS registration file with the install plan.
+    /// Check a Linux, macOS or OpenWrt service registration file for drift.
     CheckRegistration {
-        /// Configuration directory (defaults to the platform location).
+        /// Configuration directory for Linux or macOS (defaults to the platform location).
         #[arg(short = 'c', long)]
         config_dir: Option<PathBuf>,
-        /// Override the loopback management listener.
+        /// Override the expected Linux or macOS loopback management listener.
         #[arg(long = "listen", value_parser = fg_core::settings::management_bind_address)]
         listen: Option<SocketAddr>,
-        /// Check a specified descriptor instead of the default install destination.
+        /// Check a specified descriptor instead of the installed file.
         #[arg(long)]
         registration: Option<PathBuf>,
     },

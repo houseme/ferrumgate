@@ -130,6 +130,29 @@ fn systemd_status_reports_inactivity_without_privileges() -> Result<()> {
 }
 
 #[test]
+fn openwrt_checks_the_packaged_init_script_without_executing_it() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ferrumgate");
+    let check = || -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        openwrt::check_registration(Some(&path), &mut out)?;
+        Ok(out)
+    };
+
+    assert_eq!(check()?, b"missing\n");
+    let packaged = include_bytes!("../../../../deploy/openwrt/ferrumgate.init");
+    std::fs::write(&path, packaged)?;
+    assert_eq!(check()?, b"current\n");
+    assert_eq!(std::fs::read(&path)?, packaged);
+
+    let modified = b"#!/bin/sh\necho modified\n";
+    std::fs::write(&path, modified)?;
+    assert_eq!(check()?, b"drifted\n");
+    assert_eq!(std::fs::read(&path)?, modified);
+    Ok(())
+}
+
+#[test]
 fn openwrt_reads_only_the_packaged_instance_status_without_privileges() -> Result<()> {
     let cases = [
         (

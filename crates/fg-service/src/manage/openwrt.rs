@@ -1,6 +1,8 @@
 //! Read-only status for the single instance registered by the packaged procd init script.
 
 use std::io::Write;
+#[cfg(unix)]
+use std::path::Path;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use serde::Deserialize;
@@ -16,6 +18,15 @@ const STATUS_ARGS: &[&str] = &[
     "list",
     r#"{"name":"ferrumgate"}"#,
 ];
+
+#[cfg(unix)]
+pub(crate) fn check_registration(path: Option<&Path>, out: &mut dyn Write) -> Result<()> {
+    let path = path.unwrap_or_else(|| Path::new("/etc/init.d/ferrumgate"));
+    let expected = include_bytes!("../../../../deploy/openwrt/ferrumgate.init");
+    let status = super::registration_status(path, expected)?;
+    writeln!(out, "{status}")?;
+    Ok(())
+}
 
 #[derive(Deserialize)]
 struct ServiceList {
