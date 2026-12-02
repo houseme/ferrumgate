@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{rc::Rc, time::Duration};
 
 use leptos::{html, prelude::*};
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,9 @@ use crate::api::{self, Error, ReleaseUpload};
 const MAX_MANIFEST_BYTES: u32 = 1 << 20;
 const MAX_SIGNATURE_BYTES: u32 = 64 << 10;
 const MAX_ARTIFACT_BYTES: u32 = 128 << 20;
+const MAX_ARCHIVE_MEMBERS: u16 = 1024;
+const MAX_BINARY_BYTES: u32 = 256 << 20;
+const INSPECT_PATH: &str = "api/system/upgrade/artifact/stage/inspect";
 const PROOF_LIFETIME: Duration = Duration::from_secs(10 * 60);
 const STAGING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const EXPIRED: &str = "核对凭据已过期，请重新核对签名。";
@@ -77,6 +80,43 @@ impl StagedReceipt {
     }
 }
 
+#[derive(Deserialize)]
+struct InspectedArtifact {
+    #[serde(flatten)]
+    receipt: StagedReceipt,
+    #[serde(flatten)]
+    layout: ArchiveLayout,
+}
+
+impl InspectedArtifact {
+    fn layout_for(self, expected: &StagedReceipt) -> Result<ArchiveLayout, Error> {
+        if self.receipt.id != expected.id
+            || !(1..=MAX_ARCHIVE_MEMBERS).contains(&self.layout.member_count)
+            || !(20..=MAX_BINARY_BYTES).contains(&self.layout.binary_bytes)
+        {
+            return Err(Error::BadResponse);
+        }
+        self.receipt
+            .artifact
+            .validate(&expected.artifact.digest, expected.artifact.bytes)?;
+        Ok(self.layout)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveLayout {
+    member_count: u16,
+    binary_bytes: u32,
+}
+
+enum Inspection {
+    Idle,
+    Pending,
+    Complete(ArchiveLayout),
+    Failed(&'static str),
+}
+
 #[derive(Clone)]
 struct Prepared {
     file: File,
@@ -93,19 +133,55 @@ enum Stage {
     Verified(Receipt),
     Reading,
     Staged {
-        receipt: StagedReceipt,
+        receipt: Rc<StagedReceipt>,
         confirm_discard: bool,
+        inspection: Inspection,
     },
     Discarding,
     Notice(&'static str),
 }
 
 impl Stage {
+    fn staged(receipt: StagedReceipt) -> Self {
+        Self::Staged {
+            receipt: Rc::new(receipt),
+            confirm_discard: false,
+            inspection: Inspection::Idle,
+        }
+    }
+
     fn busy(&self) -> bool {
         matches!(
             self,
-            Self::Preparing | Self::Uploading(_) | Self::Reading | Self::Discarding
+            Self::Preparing
+                | Self::Uploading(_)
+                | Self::Reading
+                | Self::Discarding
+                | Self::Staged {
+                    inspection: Inspection::Pending,
+                    ..
+                }
         )
+    }
+
+    fn finish_inspection(
+        &mut self,
+        expected: &Rc<StagedReceipt>,
+        result: Result<ArchiveLayout, Error>,
+    ) {
+        if let Self::Staged {
+            receipt,
+            inspection,
+            ..
+        } = self
+            && Rc::ptr_eq(receipt, expected)
+            && matches!(inspection, Inspection::Pending)
+        {
+            *inspection = match result {
+                Ok(layout) => Inspection::Complete(layout),
+                Err(error) => Inspection::Failed(inspection_failure(&error)),
+            };
+        }
     }
 }
 
@@ -187,6 +263,20 @@ fn staging_failure(error: &Error, upload: bool) -> &'static str {
         Error::Http(503) => "暂存暂不可用或正在处理。请确认平台支持暂存且服务已配置发布签名信任。",
         Error::BadResponse | Error::Connection => "无法确认暂存结果，请重新读取暂存回执。",
         other => failure(other, upload),
+    }
+}
+
+fn inspection_failure(error: &Error) -> &'static str {
+    match error {
+        Error::Http(401) => "会话已失效，请重新登录。",
+        Error::Http(403) => "当前会话无权检查归档结构。",
+        Error::Http(404) => "暂存回执可能已失效，或此实例未提供归档结构检查。请重新读取回执。",
+        Error::Http(405) => "此实例未提供归档结构检查。",
+        Error::Http(408) => "归档结构检查超时，请重新读取暂存回执。",
+        Error::Http(422) => "归档结构未通过检查，请核对发布包格式。",
+        Error::Http(503) => "归档结构检查暂不可用或正在处理。",
+        Error::BadResponse => "检查结果与当前暂存回执不符，或超出归档上限。",
+        other => other.notice(),
     }
 }
 
@@ -342,10 +432,7 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                         receipt
                             .artifact
                             .validate(&prepared.signed, prepared.bytes)?;
-                        Ok(Stage::Staged {
-                            receipt,
-                            confirm_discard: false,
-                        })
+                        Ok(Stage::staged(receipt))
                     }
                 }
             }
@@ -391,25 +478,53 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                     Ok(receipt)
                 });
             match result {
-                Ok(receipt) => show_until(
-                    Stage::Staged {
-                        receipt,
-                        confirm_discard: false,
-                    },
-                    STAGING_LIFETIME,
-                    STAGING_EXPIRED,
-                ),
+                Ok(receipt) => {
+                    show_until(Stage::staged(receipt), STAGING_LIFETIME, STAGING_EXPIRED)
+                }
                 Err(error) => {
                     let _ = step.try_set(Stage::Notice(staging_failure(&error, false)));
                 }
             }
         });
     };
+    let inspect = move |_| {
+        let Some(receipt) = step.with_untracked(|value| match value {
+            Stage::Staged {
+                receipt,
+                confirm_discard: false,
+                inspection,
+            } if !matches!(inspection, Inspection::Pending)
+                && receipt.artifact.digest.artifact.ends_with(".tar.gz") =>
+            {
+                Some(Rc::clone(receipt))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+        step.update(|value| {
+            if let Stage::Staged { inspection, .. } = value {
+                *inspection = Inspection::Pending;
+            }
+        });
+        spawn_local(async move {
+            let result = api::post::<InspectedArtifact>(
+                INSPECT_PATH,
+                &serde_json::json!({"id": &receipt.id}),
+            )
+            .await
+            .and_then(|inspected| inspected.layout_for(&receipt));
+            let _ = step.try_update(|value| value.finish_inspection(&receipt, result));
+        });
+    };
     let confirm_discard = move |confirm| {
         step.update(|value| {
             if let Stage::Staged {
-                confirm_discard, ..
+                confirm_discard,
+                inspection,
+                ..
             } = value
+                && !matches!(inspection, Inspection::Pending)
             {
                 *confirm_discard = confirm;
             }
@@ -420,6 +535,7 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
             Stage::Staged {
                 receipt,
                 confirm_discard: true,
+                ..
             } => Some(receipt.id.clone()),
             _ => None,
         }) else {
@@ -484,10 +600,26 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                 }.into_any(),
                 Stage::Reading => view! { <p class="help" role="status">"正在读取暂存回执…"</p> }.into_any(),
                 Stage::Discarding => view! { <p class="help" role="status">"正在丢弃暂存制品…"</p> }.into_any(),
-                Stage::Staged { receipt, confirm_discard: reviewing } => view! {
+                Stage::Staged { receipt, confirm_discard: reviewing, inspection } => view! {
                     <p class="help" role="status">"已核对暂存回执。服务端暂存最多五分钟。"</p>
                     {summary(&receipt.artifact.digest, receipt.artifact.bytes)}
                     <dl><dt>"暂存标识"</dt><dd><code>{receipt.id.clone()}</code></dd></dl>
+                    {match inspection {
+                        Inspection::Idle => ().into_any(),
+                        Inspection::Pending => view! {
+                            <p class="help" role="status">"正在检查归档结构…"</p>
+                        }.into_any(),
+                        Inspection::Complete(layout) => view! {
+                            <p class="help" role="status">"本次归档结构检查通过。"</p>
+                            <dl>
+                                <dt>"归档成员数"</dt><dd>{layout.member_count}</dd>
+                                <dt>"fgate 大小（字节）"</dt><dd>{layout.binary_bytes}</dd>
+                            </dl>
+                        }.into_any(),
+                        Inspection::Failed(message) => view! {
+                            <p class="help" role="status">{*message}</p>
+                        }.into_any(),
+                    }}
                     {if *reviewing {
                         view! {
                             <button type="button" on:click=discard>"确认丢弃暂存制品"</button>
@@ -495,7 +627,12 @@ pub(super) fn VerifyReleaseView() -> impl IntoView {
                         }.into_any()
                     } else {
                         view! {
-                            <button class="quiet" type="button" on:click=move |_| confirm_discard(true)>"丢弃暂存制品"</button>
+                            {receipt.artifact.digest.artifact.ends_with(".tar.gz").then(|| view! {
+                                <button class="quiet" type="button" disabled=matches!(inspection, Inspection::Pending)
+                                    on:click=inspect>"检查归档结构"</button>
+                            })}
+                            <button class="quiet" type="button" disabled=matches!(inspection, Inspection::Pending)
+                                on:click=move |_| confirm_discard(true)>"丢弃暂存制品"</button>
                         }.into_any()
                     }}
                 }.into_any(),
@@ -629,5 +766,82 @@ mod tests {
         assert!(staged.artifact.validate(&signed, 24).is_err());
         signed.sha256 = "b".repeat(64);
         assert!(staged.artifact.validate(&signed, 23).is_err());
+    }
+
+    #[test]
+    fn archive_inspection_matches_all_receipt_fields_and_checks_layout_limits() {
+        let accepted = json!({
+            "id": "9".repeat(32),
+            "artifact": "fgate.tar.gz",
+            "sha256": "a".repeat(64),
+            "bytes": 23,
+            "memberCount": MAX_ARCHIVE_MEMBERS,
+            "binaryBytes": MAX_BINARY_BYTES,
+        });
+        let receipt: StagedReceipt = serde_json::from_value(accepted.clone()).unwrap();
+        let layout = serde_json::from_value::<InspectedArtifact>(accepted.clone())
+            .unwrap()
+            .layout_for(&receipt)
+            .unwrap();
+        assert_eq!(layout.member_count, MAX_ARCHIVE_MEMBERS);
+        assert_eq!(layout.binary_bytes, MAX_BINARY_BYTES);
+        for (field, invalid) in [
+            ("id", json!("8".repeat(32))),
+            ("artifact", json!("different.tar.gz")),
+            ("sha256", json!("b".repeat(64))),
+            ("bytes", json!(24)),
+            ("memberCount", json!(0)),
+            ("memberCount", json!(MAX_ARCHIVE_MEMBERS + 1)),
+            ("binaryBytes", json!(19)),
+            ("binaryBytes", json!(MAX_BINARY_BYTES + 1)),
+        ] {
+            let mut response = accepted.clone();
+            response[field] = invalid;
+            assert!(
+                serde_json::from_value::<InspectedArtifact>(response)
+                    .unwrap()
+                    .layout_for(&receipt)
+                    .is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_late_inspection_cannot_restore_an_expired_or_reread_receipt_result() {
+        let payload = json!({
+            "id": "9".repeat(32),
+            "artifact": "fgate.tar.gz",
+            "sha256": "a".repeat(64),
+            "bytes": 23,
+        });
+        let original = Rc::new(serde_json::from_value(payload.clone()).unwrap());
+        let mut stage = Stage::Notice(STAGING_EXPIRED);
+        stage.finish_inspection(
+            &original,
+            Ok(ArchiveLayout {
+                member_count: 1,
+                binary_bytes: 20,
+            }),
+        );
+        assert!(matches!(stage, Stage::Notice(STAGING_EXPIRED)));
+
+        let reread = Rc::new(serde_json::from_value::<StagedReceipt>(payload).unwrap());
+        stage = Stage::Staged {
+            receipt: reread.clone(),
+            confirm_discard: false,
+            inspection: Inspection::Pending,
+        };
+        assert!(stage.busy());
+        stage.finish_inspection(&original, Err(Error::BadResponse));
+        assert!(stage.busy());
+        stage.finish_inspection(&reread, Err(Error::Http(405)));
+        assert!(matches!(
+            stage,
+            Stage::Staged {
+                inspection: Inspection::Failed("此实例未提供归档结构检查。"),
+                ..
+            }
+        ));
     }
 }
