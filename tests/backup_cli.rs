@@ -1667,6 +1667,235 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
     stop_backup(&mut demo).await
 }
 
+#[tokio::test]
+async fn restores_only_observed_backup_retention_and_can_roll_it_back() -> Result<()> {
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, SystemTime},
+    };
+
+    const APPLY: &str = "/api/system/restore/candidate/apply-backup-retention";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save("storage", &json!({}))?;
+    store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    store.save("backup", &json!({
+        "settings": {"keepCount": 7, "keepDays": 0, "encrypt": true, "password": "current-fixture-password"}
+    }))?;
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-backup$123"))?;
+    accounts.change_credentials("Fixture-backup$123", "operator", "Local-backup$Fixture123")?;
+    let admin = accounts
+        .login("operator", "Local-backup$Fixture123")?
+        .context("fixture administrator session")?;
+    accounts.add_readonly_user(&admin.token, "viewer", "Local-observe$Fixture123")?;
+    let viewer = accounts
+        .login("viewer", "Local-observe$Fixture123")?
+        .context("fixture read-only session")?;
+    let admin_cookie = format!("gately_token={}", admin.token);
+    let viewer_cookie = format!("gately_token={}", viewer.token);
+    drop(accounts);
+
+    let token_store = TokenManager::open(store.clone(), ["backup".into()], Instant::now())?;
+    let (_, writer) = token_store.create(
+        TokenInput {
+            name: "backup-writer".into(),
+            scopes: vec!["backup:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let bearer = format!("Bearer {writer}");
+    drop(token_store);
+
+    let source = tempfile::tempdir()?;
+    std::fs::write(source.path().join("account.json"), "{}")?;
+    std::fs::write(
+        source.path().join("ferrumgate.json"),
+        br#"{"restrictOutbound": false}"#,
+    )?;
+    std::fs::write(
+        source.path().join("backup.json"),
+        br#"{"settings":{
+        "keepCount": 3, "keepDays": 42, "enable": true, "schedule": "@hourly"
+    }}"#,
+    )?;
+    let archive = Bytes::from(fg_backup::archive::pack_config_dir(
+        source.path(),
+        OffsetDateTime::now_utc(),
+    )?);
+    let digest = fg_backup::archive::sha256_hex(&archive);
+    let (mut child, address, _logs) = start_backup(directory.path(), &[]).await?;
+    let call = async |method, path: &str, identity: Option<(&str, &str)>, body| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, address.to_string())
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some((name, value)) = identity {
+            request = request.header(name, value);
+        }
+        send_once(address, request.body(Full::new(body))?).await
+    };
+    let admin = Some(("cookie", admin_cookie.as_str()));
+    let stage = async || -> Result<Value> {
+        let (preview, body) = call(
+            Method::POST,
+            "/api/system/restore/preflight?compare=true&keepAccount=true",
+            admin,
+            archive.clone(),
+        )
+        .await?;
+        assert_eq!(preview.status, StatusCode::OK);
+        let preview: Value = serde_json::from_slice(&body)?;
+        let revision = configuration_revision(&preview)?;
+        let path = format!(
+            "{CANDIDATE_PATH}?archiveSha256={digest}&configurationRevision={revision}&keepAccount=true"
+        );
+        let (staged, body) = call(Method::POST, &path, admin, archive.clone()).await?;
+        assert_eq!(staged.status, StatusCode::CREATED);
+        let receipt: Value = serde_json::from_slice(&body)?;
+        Ok(json!({
+            "candidateId": receipt["candidateId"],
+            "archiveSha256": receipt["archiveSha256"],
+            "configurationRevision": receipt["configurationRevision"],
+        }))
+    };
+    let apply = async |identity, request: &Value| {
+        call(
+            Method::POST,
+            APPLY,
+            identity,
+            Bytes::from(request.to_string()),
+        )
+        .await
+    };
+
+    let stale = stage().await?;
+    // Ordinary saved settings can change without writing a confirmation state.
+    let mut disk = store.load_raw("backup")?.context("initial saved backup")?;
+    disk.extend_from_slice(b"\n ");
+    std::fs::write(directory.path().join("backup.json"), &disk)?;
+    assert_eq!(apply(admin, &stale).await?.0.status, StatusCode::CONFLICT);
+    assert_eq!(store.load_raw("backup")?, Some(disk.clone()));
+    let discard = format!(
+        "{CANDIDATE_PATH}?candidateId={}",
+        stale["candidateId"].as_str().context("stale id")?
+    );
+    assert_eq!(
+        call(Method::DELETE, &discard, admin, Bytes::new())
+            .await?
+            .0
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    let selected = stage().await?;
+    for (identity, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (
+            Some(("cookie", viewer_cookie.as_str())),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            Some(("authorization", bearer.as_str())),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(apply(identity, &selected).await?.0.status, expected);
+    }
+    let mut wrong = selected.clone();
+    wrong["archiveSha256"] = json!("0".repeat(64));
+    assert_eq!(apply(admin, &wrong).await?.0.status, StatusCode::CONFLICT);
+    fg_config::confirm::begin_wait_restart(
+        directory.path(),
+        BTreeMap::from([("fixture".into(), None)]),
+        Duration::from_secs(300),
+        SystemTime::now(),
+    )?;
+    assert_eq!(
+        apply(admin, &selected).await?.0.status,
+        StatusCode::CONFLICT
+    );
+    assert!(fg_config::confirm::read_status(directory.path())?.is_some());
+    assert_eq!(store.load_raw("backup")?, Some(disk.clone()));
+    assert!(store.versions("backup")?.is_empty());
+    fg_config::confirm::discard(directory.path());
+
+    let account = store.load_raw("account")?;
+    let settings = store.load_raw("ferrumgate")?;
+    let tokens = store.load_raw("tokens")?;
+    let (parts, body) = apply(admin, &selected).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_eq!(parts.headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"changed": true})
+    );
+    assert_eq!(
+        apply(admin, &selected).await?.0.status,
+        StatusCode::NOT_FOUND
+    );
+    let original: Value = serde_json::from_slice(&disk)?;
+    let mut restored = original.clone();
+    restored["settings"]["keepCount"] = json!(3);
+    restored["settings"]["keepDays"] = json!(42);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&store.load_raw("backup")?.context("restored backup")?)?,
+        restored
+    );
+    assert_eq!(store.load_raw("account")?, account);
+    assert_eq!(store.load_raw("tokens")?, tokens);
+    assert_eq!(store.load_raw("ferrumgate")?, settings);
+    let versions = store.versions("backup")?;
+    assert_eq!(versions.len(), 1);
+    assert_eq!(store.read_version("backup", &versions[0].id)?, disk);
+
+    let (parts, body) = apply(admin, &stage().await?).await?;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert!(!parts.headers.contains_key("x-ferrumgate-activation"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"changed": false})
+    );
+    assert_eq!(store.versions("backup")?.len(), 1);
+
+    let active = async |address| -> Result<Value> {
+        let (parts, body) = send_once(
+            address,
+            Request::builder()
+                .uri(RETENTION_PATH)
+                .header(header::HOST, address.to_string())
+                .header(header::COOKIE, &admin_cookie)
+                .body(Full::new(Bytes::new()))?,
+        )
+        .await?;
+        assert_eq!(parts.status, StatusCode::OK);
+        Ok(serde_json::from_slice(&body)?)
+    };
+    assert_eq!(active(address).await?["keepCount"], 7);
+    stop_backup(&mut child).await?;
+    let (mut child, address, _logs) = start_backup(directory.path(), &[]).await?;
+    assert_eq!(active(address).await?["keepCount"], 3);
+    assert_eq!(active(address).await?["keepDays"], 42);
+    stop_backup(&mut child).await?;
+
+    let version = versions[0].id.to_string();
+    let rollback = timeout(
+        DEADLINE,
+        Command::new(env!("CARGO_BIN_EXE_fgate"))
+            .args(["rollback", "--admin-dir"])
+            .arg(directory.path())
+            .args(["--config", "backup", "--version", &version, "--yes"])
+            .output(),
+    )
+    .await??;
+    assert!(rollback.status.success(), "{:?}", rollback.stderr);
+    assert_eq!(store.load_raw("backup")?, Some(disk));
+    assert_eq!(store.load_raw("account")?, account);
+    Ok(())
+}
+
 async fn check_rejected_preflight(address: SocketAddr, identity: &str) -> Result<StatusCode> {
     timeout(DEADLINE, async {
         let mut connection = TcpStream::connect(address).await?;

@@ -236,7 +236,8 @@ impl LocalDownloads {
         let data = read_preflight_snapshot(&mut file, &before, cancel)?;
         let archive_sha256 = preflight_archive_digest(&data, cancel)?;
         let zip = restore::preflight_zip(data.into(), password)?;
-        let preview = self.compare_restore_archive(&zip, archive_sha256, keep_account, cancel)?;
+        let preview =
+            self.compare_restore_archive(&zip, archive_sha256, keep_account, cancel, |_| Ok(()))?;
         // Check the named archive again after comparing the configuration.
         // The original descriptor alone would still refer to a renamed file.
         let (_, after) = open_archive(&self.config_dir, name).map_err(|error| match error {
@@ -255,6 +256,7 @@ impl LocalDownloads {
         archive_sha256: String,
         keep_account: bool,
         cancel: &CancellationToken,
+        mut observe: impl FnMut(&ArchiveEntry) -> Result<(), ManagerError>,
     ) -> Result<RestorePreflight, ManagerError> {
         ensure_preflight_running(cancel)?;
         let directory = self.config_dir.metadata().map_err(io_error)?;
@@ -267,6 +269,7 @@ impl LocalDownloads {
         let mut targets = Vec::new();
         archive::visit_validated_entries(zip, |entry| {
             ensure_preflight_running(cancel)?;
+            observe(&entry)?;
             result.entry_count += 1;
             result.has_account |= entry.name == "account.json";
             let changes = &mut result.changes;

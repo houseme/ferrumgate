@@ -1006,6 +1006,121 @@ impl BackupManager {
         Ok(compared.matches(&preview.archive_sha256, &preview.configuration_revision))
     }
 
+    /// Restores just the local retention fields in the existing backup configuration.
+    /// The saved policy takes effect when the process next starts.
+    #[cfg(unix)]
+    pub async fn restore_candidate_retention(
+        self: &Arc<Self>,
+        candidate_id: String,
+        password: Option<String>,
+        archive_sha256: &str,
+        configuration_revision: &str,
+    ) -> Result<bool, ManagerError> {
+        if let Some(password) = &password {
+            check_preflight_password(password)?;
+        }
+        let permit = self.restore_upload_permit()?;
+        let (bytes, preview, cancel) = self
+            .candidate
+            .archive(&candidate_id)
+            .ok_or_else(candidate_unavailable)?;
+        if !preview.archive_sha256.eq_ignore_ascii_case(archive_sha256)
+            || !preview
+                .configuration_revision
+                .eq_ignore_ascii_case(configuration_revision)
+        {
+            return Err(ManagerError::Conflict("restore preview has changed".into()));
+        }
+        let lock = self
+            .run_lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ManagerError::Conflict("a backup operation is in progress".into()))?;
+        let cancel = cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
+        let manager = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let (_permit, _lock) = (permit, lock);
+            let digest = crate::download::preflight_archive_digest(&bytes, &cancel)?;
+            let zip = restore::preflight_zip(bytes, password.as_deref())?;
+            let store = &manager.store;
+            let downloads = &manager.downloads;
+            let _transaction = lock_preflight_targets(downloads, store.dir())?;
+            if fg_config::confirm::read_status(store.dir())
+                .map_err(|_| {
+                    ManagerError::Conflict("configuration transaction unavailable".into())
+                })?
+                .is_some()
+            {
+                return Err(ManagerError::Conflict(
+                    "a configuration confirmation is pending".into(),
+                ));
+            }
+            // Read the exact bytes that will be compared and swapped before rechecking
+            // the archive revision. A later ordinary settings save still loses the CAS.
+            let raw = store
+                .load_raw(CONFIG_NAME)
+                .map_err(|_| ManagerError::Io("could not read backup settings".into()))?
+                .ok_or_else(|| {
+                    ManagerError::BadRequest("backup configuration is missing".into())
+                })?;
+            let mut archived = None;
+            let compared =
+                downloads.compare_restore_archive(&zip, digest, true, &cancel, |entry| {
+                    if entry.name == "backup.json" {
+                        archived = Some(local_restore_settings(&entry.data)?);
+                    }
+                    Ok(())
+                })?;
+            if compared.configuration_revision != preview.configuration_revision
+                || compared.archive_sha256 != preview.archive_sha256
+            {
+                return Err(ManagerError::Conflict("restore preview has changed".into()));
+            }
+            let archived = archived.ok_or_else(|| {
+                ManagerError::BadRequest("restore archive does not contain backup settings".into())
+            })?;
+            let current = local_restore_settings(&raw)?;
+            let changed = (current.keep_count, current.keep_days)
+                != (archived.keep_count, archived.keep_days);
+            let mut document: serde_json::Value = serde_json::from_slice(&raw)
+                .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
+            if changed {
+                let settings = document
+                    .as_object_mut()
+                    .ok_or_else(|| ManagerError::BadRequest("invalid backup settings".into()))?
+                    .entry("settings")
+                    .or_insert_with(|| serde_json::json!({}));
+                settings["keepCount"] = archived.keep_count.into();
+                settings["keepDays"] = archived.keep_days.into();
+            }
+            downloads.ensure_live_config_dir(store.dir())?;
+            if cancel.is_cancelled() || !manager.candidate.discard(&candidate_id) {
+                return Err(candidate_unavailable());
+            }
+            // Consuming the candidate is the one-shot commit point. No candidate
+            // slot lock is held across the configuration store's filesystem I/O.
+            if changed {
+                return store
+                    .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
+                    .map_err(|_| ManagerError::Io("could not save backup retention".into()))?
+                    .map(|saved| saved.changed)
+                    .ok_or_else(|| ManagerError::Conflict("backup settings have changed".into()));
+            }
+            if !store
+                .raw_matches(CONFIG_NAME, Some(&raw))
+                .map_err(|_| ManagerError::Io("could not check backup retention".into()))?
+            {
+                return Err(ManagerError::Conflict(
+                    "backup settings have changed".into(),
+                ));
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(|_| ManagerError::Io("backup retention restore failed".into()))?
+    }
+
     #[cfg(unix)]
     fn restore_upload_permit(&self) -> Result<OwnedSemaphorePermit, ManagerError> {
         self.upload_preflight_slot
@@ -1072,6 +1187,7 @@ impl BackupManager {
                     archive_sha256,
                     keep_account,
                     &cancel,
+                    |_| Ok(()),
                 )?;
                 if let Some(store) = &store {
                     downloads.ensure_live_config_dir(store.dir())?;
@@ -1489,6 +1605,21 @@ pub(crate) fn format_rfc3339(dt: OffsetDateTime) -> String {
 #[cfg(unix)]
 fn candidate_unavailable() -> ManagerError {
     ManagerError::NotFound("restore candidate is unavailable".into())
+}
+
+#[cfg(unix)]
+fn local_restore_settings(bytes: &[u8]) -> Result<Settings, ManagerError> {
+    let mut config: FileConfig = serde_json::from_slice(bytes)
+        .map_err(|_| ManagerError::BadRequest("invalid backup settings".into()))?;
+    validate::normalize_settings(&mut config.settings);
+    if config.settings.target != BackupTarget::Local
+        || !validate::validate_settings(&config.settings).is_empty()
+    {
+        return Err(ManagerError::BadRequest(
+            "retention restore requires valid local backup settings".into(),
+        ));
+    }
+    Ok(config.settings)
 }
 
 #[cfg(unix)]
