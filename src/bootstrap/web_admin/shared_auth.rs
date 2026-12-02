@@ -192,7 +192,7 @@ fn decode_revision(value: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut decoded = [0; 32];
-    for (byte, pair) in decoded.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+    for (byte, pair) in decoded.iter_mut().zip(value.as_bytes().as_chunks::<2>().0) {
         *byte = nibble(pair[0])? << 4 | nibble(pair[1])?;
     }
     Some(decoded)
