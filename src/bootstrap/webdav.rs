@@ -1,4 +1,4 @@
-use std::{net::IpAddr, path::Path as FsPath, sync::Arc};
+use std::{collections::BTreeSet, net::IpAddr, path::Path as FsPath, sync::Arc};
 
 use anyhow::Result;
 use axum::{
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tokio::sync::Semaphore;
 
 const SETTINGS_PATH: &str = "/api/webdav/settings";
+const SHARED_USER_ACCESS_PATH: &str = "/api/webdav/shared-user-access/{name}";
 
 pub(super) fn prepare(
     store: Arc<ConfigStore>,
@@ -70,14 +71,15 @@ fn mount_webdav(router: ApiRouter, module: &Module, workers: Arc<Semaphore>) -> 
     let settings = module.routes_state();
     let status = settings.clone();
     let runtime = module.runtime();
-    router
+    let router = router
         .route(Method::GET, SETTINGS_PATH, "Get masked WebDAV settings", {
             let state = settings.clone();
             let workers = workers.clone();
             move || async move {
-                with_config(state, workers, |_, _, config| Ok((config, false)))
-                    .await
-                    .map(|(view, _)| Json(view))
+                with_config(state, workers, |state, _, config| {
+                    Ok(Json(settings_view(state, &config)))
+                })
+                .await
             }
         })
         .route(
@@ -85,10 +87,13 @@ fn mount_webdav(router: ApiRouter, module: &Module, workers: Arc<Semaphore>) -> 
             SETTINGS_PATH,
             "Stage WebDAV listener settings",
             {
+                let settings = settings.clone();
+                let workers = workers.clone();
                 move |ApiJson(update): ApiJson<SettingsUpdate>| async move {
                     let (view, changed) =
                         with_config(settings, workers, move |state, raw, config| {
-                            stage_settings(state, raw, config, update)
+                            let (config, changed) = stage_settings(state, raw, config, update)?;
+                            Ok((settings_view(state, &config), changed))
                         })
                         .await?;
                     let mut headers = HeaderMap::new();
@@ -120,7 +125,139 @@ fn mount_webdav(router: ApiRouter, module: &Module, workers: Arc<Semaphore>) -> 
             "/api/webdav/status",
             "Get WebDAV listener status",
             move || routes::get_status(status),
+        );
+    mount_shared_user_access(router, settings, workers)
+}
+
+fn mount_shared_user_access(
+    router: ApiRouter,
+    state: Arc<RoutesState>,
+    workers: Arc<Semaphore>,
+) -> ApiRouter {
+    router
+        .modeled_route(
+            Method::GET,
+            SHARED_USER_ACCESS_PATH,
+            "Read saved and loaded WebDAV shared-user access policy",
+            RouteModels::default().response::<SharedUserAccess>(),
+            {
+                let state = state.clone();
+                let workers = workers.clone();
+                move |Path(name): Path<String>| async move {
+                    with_config(state, workers, move |state, _, config| {
+                        let name = name.to_lowercase();
+                        require_shared_user(state, &config, &name)?;
+                        Ok(Json(shared_user_access(state, &config, &name)))
+                    })
+                    .await
+                }
+            },
         )
+        .modeled_upload_route(
+            Method::PUT,
+            SHARED_USER_ACCESS_PATH,
+            "Stage WebDAV-only shared-user access policy",
+            1024,
+            RouteModels::default()
+                .request::<SharedUserAccessUpdate>()
+                .response::<SharedUserAccess>(),
+            move |Path(name): Path<String>, ApiJson(update): ApiJson<SharedUserAccessUpdate>| async move {
+                let (view, changed) = with_config(state, workers, move |state, raw, config| {
+                    stage_shared_user_access(state, raw, config, &name.to_lowercase(), update)
+                })
+                .await?;
+                let mut headers = HeaderMap::new();
+                if changed {
+                    headers.insert("x-ferrumgate-activation", HeaderValue::from_static("restart"));
+                }
+                Ok::<_, ApiError>((headers, Json(view)))
+            },
+        )
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SharedUserAccessUpdate {
+    expected_denied: bool,
+    denied: bool,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct SharedUserAccess {
+    saved_denied: bool,
+    loaded_denied: bool,
+}
+
+fn shared_user_access(state: &RoutesState, config: &Settings, name: &str) -> SharedUserAccess {
+    SharedUserAccess {
+        saved_denied: config.denied_shared_users.contains(name),
+        loaded_denied: state
+            .runtime
+            .snapshot()
+            .settings
+            .denied_shared_users
+            .contains(name),
+    }
+}
+
+fn require_shared_user(state: &RoutesState, config: &Settings, name: &str) -> Result<(), ApiError> {
+    // A policy for a removed account remains addressable so it can be cleared.
+    if config.denied_shared_users.contains(name) {
+        return Ok(());
+    }
+    let users = FileUsersStore::open(state.store.clone());
+    if users.is_broken() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared file user configuration unavailable",
+        ));
+    }
+    if !users
+        .snapshot()
+        .users
+        .iter()
+        .any(|user| user.name.to_lowercase() == name)
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "shared file user not found",
+        ));
+    }
+    Ok(())
+}
+
+fn stage_shared_user_access(
+    state: &RoutesState,
+    raw: &[u8],
+    mut config: Settings,
+    name: &str,
+    update: SharedUserAccessUpdate,
+) -> Result<(SharedUserAccess, bool), ApiError> {
+    require_shared_user(state, &config, name)?;
+    let saved_denied = config.denied_shared_users.contains(name);
+    if saved_denied != update.expected_denied {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "WebDAV shared-user access policy changed; read it and retry",
+        ));
+    }
+    if saved_denied == update.denied {
+        return Ok((shared_user_access(state, &config, name), false));
+    }
+    if update.denied {
+        config.denied_shared_users.insert(name.to_owned());
+    } else {
+        config.denied_shared_users.remove(name);
+    }
+    state.validate_staged_settings(&config).map_err(|_| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "staged WebDAV access policy would invalidate the listener configuration",
+        )
+    })?;
+    let changed = save_staged_settings(state, raw, &config)?;
+    Ok((shared_user_access(state, &config, name), changed))
 }
 
 fn mount_fileusers(
@@ -407,6 +544,7 @@ struct SettingsUpdate {
     tls: Option<bool>,
     users: Option<Vec<LocalUser>>,
     shared_users: Option<bool>,
+    denied_shared_users: Option<BTreeSet<String>>,
     trusted_proxies: Option<Vec<String>>,
     #[serde(rename = "status")]
     _status: Option<IgnoredAny>,
@@ -419,13 +557,11 @@ struct SettingsView {
     status: RuntimeStatus,
 }
 
-async fn with_config(
+async fn with_config<T: Send + 'static>(
     state: Arc<RoutesState>,
     workers: Arc<Semaphore>,
-    operation: impl FnOnce(&RoutesState, &[u8], Settings) -> Result<(Settings, bool), ApiError>
-    + Send
-    + 'static,
-) -> Result<(SettingsView, bool), ApiError> {
+    operation: impl FnOnce(&RoutesState, &[u8], Settings) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
     let permit = workers.try_acquire_owned().map_err(|_| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -448,16 +584,7 @@ async fn with_config(
                 ApiError::new(StatusCode::NOT_FOUND, "WebDAV configuration is missing")
             })?;
         let config = serde_json::from_slice(&raw).map_err(|_| read_error())?;
-        let (config, changed) = operation(&state, &raw, config)?;
-        let mut config = fg_webdav::validate::mask_settings(&config);
-        config.listen_ip = config.managed_listen_ip();
-        Ok((
-            SettingsView {
-                config,
-                status: state.runtime.status(),
-            },
-            changed,
-        ))
+        operation(&state, &raw, config)
     })
     .await
     .map_err(|_| {
@@ -466,6 +593,15 @@ async fn with_config(
             "WebDAV configuration operation failed",
         )
     })?
+}
+
+fn settings_view(state: &RoutesState, config: &Settings) -> SettingsView {
+    let mut config = fg_webdav::validate::mask_settings(config);
+    config.listen_ip = config.managed_listen_ip();
+    SettingsView {
+        config,
+        status: state.runtime.status(),
+    }
 }
 
 fn stage_settings(
@@ -478,6 +614,9 @@ fn stage_settings(
         || update
             .shared_users
             .is_some_and(|value| value != config.shared_users)
+        || update
+            .denied_shared_users
+            .is_some_and(|value| value != config.denied_shared_users)
         || update
             .trusted_proxies
             .is_some_and(|value| value != config.trusted_proxies)
@@ -524,24 +663,33 @@ fn stage_settings(
         state.validate_staged_settings(&config).map_err(|_| {
             ApiError::new(StatusCode::BAD_REQUEST, "invalid staged WebDAV settings")
         })?;
-        let saved = state
-            .store
-            .save_if_unchanged(CONFIG_NAME, Some(raw), &config)
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "could not save WebDAV configuration",
-                )
-            })?
-            .ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::CONFLICT,
-                    "WebDAV configuration changed; read it and retry",
-                )
-            })?;
-        return Ok((config, saved.changed));
+        let changed = save_staged_settings(state, raw, &config)?;
+        return Ok((config, changed));
     }
     Ok((config, false))
+}
+
+fn save_staged_settings(
+    state: &RoutesState,
+    raw: &[u8],
+    config: &Settings,
+) -> Result<bool, ApiError> {
+    let saved = state
+        .store
+        .save_if_unchanged(CONFIG_NAME, Some(raw), config)
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not save WebDAV configuration",
+            )
+        })?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "WebDAV configuration changed; read it and retry",
+            )
+        })?;
+    Ok(saved.changed)
 }
 
 #[cfg(test)]

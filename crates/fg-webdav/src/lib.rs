@@ -139,11 +139,14 @@ impl Module {
                 };
             };
             let snap = usage_runtime.snapshot();
+            // The shared-user view omits this service when a name is excluded
+            // from shared authentication, whether locally shadowed or denied.
             let local_usernames: HashSet<String> = snap
                 .settings
                 .users
                 .iter()
                 .map(|u| u.name.to_lowercase())
+                .chain(snap.settings.denied_shared_users.iter().cloned())
                 .collect();
             ServiceUsage {
                 kind: ServiceKind::Webdav,

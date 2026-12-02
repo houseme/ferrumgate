@@ -1,6 +1,7 @@
 //! Configuration models, defaults, and resource limits for WebDAV (`webdav.json`, WP-63).
 
 use std::{
+    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr},
     time::Duration,
 };
@@ -74,6 +75,9 @@ pub struct Settings {
     pub tls: bool,
     pub users: Vec<LocalUser>,
     pub shared_users: bool,
+    /// Lowercase account names excluded from shared authentication on WebDAV.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub denied_shared_users: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_proxies: Vec<String>,
 }
@@ -87,6 +91,7 @@ impl Default for Settings {
             tls: false,
             users: Vec::new(),
             shared_users: false,
+            denied_shared_users: BTreeSet::new(),
             trusted_proxies: Vec::new(),
         }
     }

@@ -138,13 +138,14 @@ async fn put_settings(state: Arc<RoutesState>, body: Bytes) -> Response {
     };
 
     let mut guard = state.settings.write().await;
+    submitted.denied_shared_users = guard.denied_shared_users.clone();
     if let Err(problems) =
         validate::merge_and_hash_passwords(&mut submitted, &guard, state.bcrypt_cost)
     {
         return problems_response("invalid webdav configuration", problems);
     }
 
-    let usable_shared = state.shared_users.usable_user_count();
+    let usable_shared = validate::usable_shared_users(&submitted, &state.shared_users);
     let problems = validate::validate_settings(&submitted, usable_shared, true);
     if !problems.is_empty() {
         return problems_response("invalid webdav configuration", problems);

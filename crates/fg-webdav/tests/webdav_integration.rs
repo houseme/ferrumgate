@@ -137,7 +137,7 @@ async fn webdav_auth_basic_local_and_shared() {
         ..Settings::default()
     };
 
-    let (rt, addr) = start_runtime(settings, shared, RuntimeTimeouts::default()).await;
+    let (rt, addr) = start_runtime(settings, Arc::clone(&shared), RuntimeTimeouts::default()).await;
 
     // Local user succeeds and reads local directory.
     let (status, _, body) = send_dav(
@@ -176,6 +176,32 @@ async fn webdav_auth_basic_local_and_shared() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(&body[..], b"from-shared");
+
+    let mut denied = rt.snapshot().settings.clone();
+    denied.denied_shared_users = ["alice".to_owned(), "bob".to_owned()].into();
+    rt.apply(denied).await.unwrap();
+    let (status, _, body) = send_dav(
+        addr,
+        "GET",
+        "/who.txt",
+        Some(&basic_auth("ALICE", "local-alice-pw")),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[..], b"from-local");
+    let (status, _, _) = send_dav(
+        addr,
+        "GET",
+        "/who.txt",
+        Some(&basic_auth("BoB", "shared-bob-pw")),
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(shared.check("BOB", "shared-bob-pw").is_ok());
 
     rt.stop().await;
 }

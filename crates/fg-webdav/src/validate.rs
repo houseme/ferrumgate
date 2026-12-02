@@ -133,7 +133,7 @@ pub fn validate_managed_settings(
     if let Some(issue) = managed_transport_issues(settings, has_certificate_source).next() {
         anyhow::bail!(issue.message());
     }
-    let problems = validate_settings(settings, users.usable_user_count(), true);
+    let problems = validate_settings(settings, usable_shared_users(settings, users), true);
     ensure!(
         problems.is_empty(),
         "invalid WebDAV configuration fields: {}",
@@ -157,6 +157,23 @@ pub fn validate_managed_settings(
         "WebDAV configuration contains a masked password instead of a stored credential"
     );
     Ok(())
+}
+
+pub(crate) fn usable_shared_users(settings: &Settings, users: &FileUsersStore) -> usize {
+    let count = users.usable_user_count();
+    if count == 0 || settings.denied_shared_users.is_empty() {
+        return count;
+    }
+    users
+        .snapshot()
+        .users
+        .into_iter()
+        .filter(|user| {
+            !settings
+                .denied_shared_users
+                .contains(&user.name.to_lowercase())
+        })
+        .count()
 }
 
 /// Returns a copy of `settings` with all non-empty local user passwords masked
@@ -254,6 +271,19 @@ pub fn validate_settings(
                     .to_string(),
             });
         }
+    }
+
+    if settings.denied_shared_users.iter().any(|name| {
+        name.is_empty()
+            || name.trim() != name
+            || name.contains(':')
+            || name.chars().any(char::is_control)
+            || name.to_lowercase() != *name
+    }) {
+        problems.push(Problem {
+            field: "deniedSharedUsers".to_string(),
+            reason: "denied accounts must use canonical lowercase usernames".to_string(),
+        });
     }
 
     let mut seen_names = HashSet::new();

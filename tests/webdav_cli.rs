@@ -1000,7 +1000,7 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
 }
 
 #[tokio::test]
-async fn shared_user_creation_requires_an_admin_and_activates_read_only_on_restart() -> Result<()> {
+async fn shared_user_creation_and_webdav_only_access_stage_until_restart() -> Result<()> {
     let temporary = tempfile::tempdir()?;
     let directory = temporary.path().join("private");
     let share = temporary.path().join("share");
@@ -1052,6 +1052,17 @@ async fn shared_user_creation_requires_an_admin_and_activates_read_only_on_resta
     };
     let reader = make_token("read")?;
     let writer = make_token("write")?;
+    let (_, webdav_writer) = tokens.create(
+        TokenInput {
+            name: "fixture-webdav-writer".into(),
+            scopes: vec!["webdav:write".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let webdav_writer = format!("Bearer {webdav_writer}");
     drop(tokens);
     drop(reserved);
 
@@ -1063,6 +1074,9 @@ async fn shared_user_creation_requires_an_admin_and_activates_read_only_on_resta
     let create_spec = &spec["paths"]["/api/fileusers"]["post"];
     assert_eq!(create_spec["x-token-allowed"], false);
     assert!(create_spec["responses"].get("201").is_some());
+    let access_spec = &spec["paths"]["/api/webdav/shared-user-access/{name}"];
+    assert_eq!(access_spec["get"]["x-required-scope"], "webdav:read");
+    assert_eq!(access_spec["put"]["x-required-scope"], "webdav:write");
     let (status, headers, _) = request(
         admin,
         Method::POST,
@@ -1169,7 +1183,134 @@ async fn shared_user_creation_requires_an_admin_and_activates_read_only_on_resta
         StatusCode::FORBIDDEN
     );
     assert!(!share.join("new.txt").exists());
+
+    let path = "/api/webdav/shared-user-access/STAGED";
+    let before = json!({"savedDenied":false,"loadedDenied":false});
+    let (status, body) = call(admin, Method::GET, path, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body)?, before);
+    let deny = json!({"expectedDenied":false,"denied":true});
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(writer.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(admin, Method::PUT, path, credential, Some(&deny))
+                .await?
+                .0,
+            expected
+        );
+    }
+    let before_webdav = store
+        .load_raw("webdav")?
+        .context("initial WebDAV settings")?;
+    let access = async |admin, path, payload: &Value| {
+        request(
+            admin,
+            Method::PUT,
+            path,
+            Some(&webdav_writer),
+            Some(payload),
+        )
+        .await
+    };
+    assert_eq!(
+        access(admin, path, &json!({"denied":true})).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        access(admin, "/api/webdav/shared-user-access/missing", &deny)
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    let (code, headers, body) = access(admin, path, &deny).await?;
+    assert_eq!(code, StatusCode::OK, "{body:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"savedDenied":true,"loadedDenied":false})
+    );
+    assert_eq!(access(admin, path, &deny).await?.0, StatusCode::CONFLICT);
+    assert_eq!(
+        access(admin, "/api/webdav/shared-user-access/original", &deny)
+            .await?
+            .0,
+        StatusCode::CONFLICT,
+        "the listener must keep the other shared account"
+    );
+    let (status, headers, _) =
+        access(admin, path, &json!({"expectedDenied":true,"denied":true})).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    let webdav = store
+        .load_raw("webdav")?
+        .context("staged WebDAV settings")?;
+    let saved_webdav: Value = serde_json::from_slice(&webdav)?;
+    assert_eq!(saved_webdav["deniedSharedUsers"], json!(["staged"]));
+    let webdav_history = store.versions("webdav")?;
+    assert_eq!(webdav_history.len(), 1);
+    assert_eq!(
+        store.read_version("webdav", &webdav_history[0].id)?,
+        before_webdav
+    );
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(staged.as_slice())
+    );
+    assert_eq!(store.versions("fileusers")?.len(), 1);
+    assert_eq!(
+        call(dav, Method::GET, "/visible.txt", Some(credentials))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+
     stop(&mut restarted).await?;
+    let (mut denied, admin) = start(&directory).await?;
+    wait_for_listener(admin, dav, &reader).await?;
+    let (status, body) = call(admin, Method::GET, path, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"savedDenied":true,"loadedDenied":true})
+    );
+    // The uppercase spelling uses the same shared username throughout authentication.
+    let upper_credentials = "Basic U1RBR0VEOkZpeHR1cmUtV2ViREFWLWNyZWF0ZWQkMTIzIQ==";
+    assert_eq!(
+        call(dav, Method::GET, "/visible.txt", Some(upper_credentials))
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, body) = call(admin, Method::GET, "/api/fileusers", Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let users = serde_json::from_slice::<Value>(&body)?;
+    assert_eq!(users["users"][0]["services"], json!(["webdav"]));
+    assert_eq!(users["users"][1]["services"], json!([]));
+
+    let (status, headers, body) =
+        access(admin, path, &json!({"expectedDenied":true,"denied":false})).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"savedDenied":false,"loadedDenied":true})
+    );
+    stop(&mut denied).await?;
+    let (mut restored, admin) = start(&directory).await?;
+    wait_for_listener(admin, dav, &reader).await?;
+    assert_eq!(
+        call(dav, Method::GET, "/visible.txt", Some(upper_credentials))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(staged.as_slice())
+    );
+    stop(&mut restored).await?;
     Ok(())
 }
 

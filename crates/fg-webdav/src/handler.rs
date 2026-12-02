@@ -226,18 +226,16 @@ impl WebDavHandler {
 
         let auth_result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let lower = username.to_lowercase();
+            let settings = &snapshot.settings;
+            let shared = (settings.shared_users && !settings.denied_shared_users.contains(&lower))
+                .then_some(shared_store.as_ref());
             let auth = authenticate_local_or_shared(
                 &username,
                 &password,
-                |name| {
-                    let lower = name.to_lowercase();
-                    snapshot.settings.users
-                        .iter()
-                        .find(|u| u.name.to_lowercase() == lower)
-                        .cloned()
-                },
+                |_| settings.users.iter().find(|u| u.name.to_lowercase() == lower).cloned(),
                 |local, pass| verify_password(pass, &local.password),
-                snapshot.settings.shared_users.then_some(shared_store.as_ref()),
+                shared,
             );
             let (owner, root) = match auth {
                 Ok(ResolvedAuth::Local(user)) => (user.name.to_lowercase(), user.open_multi_root()),
