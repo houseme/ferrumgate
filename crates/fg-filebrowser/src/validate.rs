@@ -111,7 +111,29 @@ pub(crate) fn normalize_managed(config: &mut FileConfig) -> anyhow::Result<()> {
         config.settings.program_path.is_empty() || program.is_absolute(),
         "File Browser binPath must be absolute"
     );
+    program_digest(&config.settings)?;
     Ok(())
+}
+
+pub(crate) fn program_digest(
+    settings: &super::model::Settings,
+) -> anyhow::Result<Option<[u8; 32]>> {
+    use anyhow::{Context as _, ensure};
+
+    let Some(digest) = settings.program_sha256.as_deref() else {
+        return Ok(None);
+    };
+    ensure!(
+        Path::new(settings.program_path.trim()).is_absolute(),
+        "File Browser binSha256 requires an explicit absolute binPath"
+    );
+    ensure!(
+        digest.len() == 64,
+        "File Browser binSha256 must contain 64 hexadecimal digits"
+    );
+    fg_proc::install::verify::parse_digest(digest)
+        .map(Some)
+        .context("File Browser binSha256 must contain 64 hexadecimal digits")
 }
 
 /// Validates one instance against the documented constraints.
@@ -320,6 +342,21 @@ mod tests {
             listen_ip: Some(std::net::Ipv4Addr::UNSPECIFIED.into()),
             ..local
         }];
+        assert!(normalize_managed(&mut config).is_err());
+    }
+
+    #[test]
+    fn pinned_program_requires_an_absolute_path_and_a_full_hex_digest() {
+        let mut config = FileConfig::default();
+        assert!(normalize_managed(&mut config).is_ok());
+        config.settings.program_sha256 = Some("AB".repeat(32));
+        assert!(normalize_managed(&mut config).is_err());
+        config.settings.program_path = std::env::temp_dir()
+            .join("filebrowser")
+            .display()
+            .to_string();
+        assert!(normalize_managed(&mut config).is_ok());
+        config.settings.program_sha256 = Some("z".repeat(64));
         assert!(normalize_managed(&mut config).is_err());
     }
 }

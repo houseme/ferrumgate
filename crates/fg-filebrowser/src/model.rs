@@ -43,6 +43,8 @@ pub mod limits {
     pub const ACCESS_URL_MAX_CHARS: usize = 512;
     /// FerrumGate protection: configured `binPath` length.
     pub const PROGRAM_PATH_MAX_CHARS: usize = 1024;
+    /// Maximum size of a locally pinned program snapshot.
+    pub const PROGRAM_SNAPSHOT_MAX_BYTES: u64 = 128 * 1024 * 1024;
     /// FerrumGate protection: download proxy length.
     pub const PROXY_MAX_CHARS: usize = 255;
     /// Instance data directory under the config dir (upstream
@@ -80,6 +82,9 @@ pub struct Settings {
     /// (upstream `binPath`).
     #[serde(rename = "binPath")]
     pub program_path: String,
+    /// Optional SHA-256 of the explicitly configured local executable.
+    #[serde(rename = "binSha256", skip_serializing_if = "Option::is_none")]
+    pub program_sha256: Option<String>,
 }
 
 /// Per-program online install settings (upstream `binstall.Config`): only

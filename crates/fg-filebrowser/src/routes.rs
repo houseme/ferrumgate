@@ -560,10 +560,13 @@ fn stage_instance_change(
 
     validate_staged_config(store, &mut candidate)?;
     if validate_program {
-        crate::instance::trusted_program(
-            Some(FsPath::new(&candidate.settings.program_path)),
-            store.dir(),
-        )
+        let digest = validate::program_digest(&candidate.settings).map_err(|_| config_error())?;
+        let path = FsPath::new(&candidate.settings.program_path);
+        if let Some(digest) = digest {
+            crate::instance::VerifiedProgram::prepare(path, store.dir(), digest).map(|_| ())
+        } else {
+            crate::instance::trusted_program(Some(path), store.dir()).map(|_| ())
+        }
         .map_err(|_| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -1159,14 +1162,16 @@ async fn settings_save(state: Arc<RoutesState>, body: Bytes) -> Response {
     let Ok(SettingsBody { bin_path, proxy }) = serde_json::from_slice::<SettingsBody>(&body) else {
         return decode_error();
     };
-    let settings = crate::Settings {
-        program_path: bin_path.unwrap_or_default(),
-    };
+    let bin_path = bin_path.unwrap_or_default();
     let proxy = proxy.unwrap_or_default();
     match mutate(&state, move |config| {
-        let changed =
-            config.settings.program_path != settings.program_path || config.install.proxy != proxy;
-        config.settings = settings;
+        if config.settings.program_sha256.is_some() && config.settings.program_path != bin_path {
+            return Err(Failure::bad_request(
+                "A pinned File Browser binPath must be changed together with binSha256 on disk",
+            ));
+        }
+        let changed = config.settings.program_path != bin_path || config.install.proxy != proxy;
+        config.settings.program_path = bin_path;
         config.install.proxy = proxy;
         Ok((json!({ "ok": true }), changed))
     })

@@ -114,10 +114,12 @@ impl Module {
         }
         let program_path = (!config.settings.program_path.is_empty())
             .then(|| PathBuf::from(&config.settings.program_path));
+        let program_digest = validate::program_digest(&config.settings)?;
         let config = Arc::new(RwLock::new(config));
         let runtime = Arc::new(InstanceRuntime::with_proc(
             config_dir.clone(),
             deps.as_ref().map(|deps| deps.proc.clone()),
+            program_digest,
         ));
         runtime.set_program_path(program_path);
         let installer = deps.map(|deps| (deps.proc.installer(&install::SPEC), deps.fetch));

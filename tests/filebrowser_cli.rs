@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
     net::TcpStream,
-    process::Command,
+    process::{Child, Command},
     time::{sleep, timeout},
 };
 
@@ -34,6 +34,49 @@ fn build_fixture(dir: &Path) -> Result<std::path::PathBuf> {
         .status()?;
     anyhow::ensure!(status.success(), "compile File Browser fixture");
     Ok(executable)
+}
+
+async fn launch(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(store.dir())
+        .args(["--admin-listen", "127.0.0.1:0"])
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_LOG_LEVEL")
+        .env_remove("FERRUMGATE_DEMO")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
+    let address = timeout(DEADLINE, async {
+        while let Some(line) = lines.next_line().await? {
+            if line.contains("management ready")
+                && let Some(address) = line
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("listen="))
+            {
+                return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
+            }
+        }
+        anyhow::bail!("management listener did not start")
+    })
+    .await??;
+    // Keep draining so the running process does not lose its diagnostics pipe.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    Ok((child, address))
+}
+
+async fn send_term(pid: u32) -> Result<()> {
+    assert!(
+        Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    Ok(())
 }
 
 async fn read(address: SocketAddr, path: &str, token: Option<&str>) -> Result<(StatusCode, Value)> {
@@ -420,32 +463,7 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
                 }),
             )?;
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
-            .args(["run", "-c"])
-            .arg(store.dir())
-            .args(["--admin-listen", "127.0.0.1:0"])
-            .env_remove("FERRUMGATE_APPLY_DIR")
-            .env_remove("FERRUMGATE_LOG_LEVEL")
-            .env_remove("FERRUMGATE_DEMO")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut lines = BufReader::new(child.stderr.take().context("bootstrap output")?).lines();
-        let address = timeout(DEADLINE, async {
-            while let Some(line) = lines.next_line().await? {
-                if line.contains("management ready")
-                    && let Some(address) = line
-                        .split_whitespace()
-                        .find_map(|word| word.strip_prefix("listen="))
-                {
-                    return Ok::<SocketAddr, anyhow::Error>(address.parse()?);
-                }
-            }
-            anyhow::bail!("management listener did not start")
-        })
-        .await??;
+        let (mut child, address) = launch(&store).await?;
 
         let path = "/api/filebrowser/instances";
         assert_eq!(read(address, path, None).await?.0, StatusCode::UNAUTHORIZED);
@@ -733,16 +751,133 @@ async fn filebrowser_starts_only_the_configured_program_and_protects_management_
                 assert_eq!(store.versions("filebrowser")?.len(), versions + 1);
             }
         }
-        let pid = child.id().context("running process id")?.to_string();
-        assert!(
-            Command::new("/bin/kill")
-                .args(["-TERM", &pid])
-                .status()
-                .await?
-                .success()
-        );
+        send_term(child.id().context("running process id")?).await?;
         assert!(timeout(DEADLINE, child.wait()).await??.success());
         assert!(TcpStream::connect(listener).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn filebrowser_restarts_only_the_pinned_local_executable() -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    let directory = tempfile::tempdir()?;
+    let executable = build_fixture(directory.path())?;
+    let fingerprint = hex::encode(Sha256::digest(fs::read(&executable)?));
+    let saved_executable = directory.path().join("actual-program");
+    fs::copy(&executable, &saved_executable)?;
+    let symlink = directory.path().join("program-link");
+    std::os::unix::fs::symlink(&saved_executable, &symlink)?;
+    let oversized = directory.path().join("oversized");
+    fs::File::create(&oversized)?.set_len(128 * 1024 * 1024 + 1)?;
+    fs::set_permissions(&oversized, fs::Permissions::from_mode(0o700))?;
+    let shared = directory.path().join("shared");
+    fs::create_dir(&shared)?;
+    let store = ConfigStore::open(&directory.path().join("config"))?;
+    drop(AccountManager::open(
+        store.clone(),
+        Some("Fixture-filebrowser$321"),
+    )?);
+    let tokens = TokenManager::open(
+        store.clone(),
+        ["filebrowser".into()],
+        std::time::Instant::now(),
+    )?;
+    let (_, reader) = tokens.create(
+        TokenInput {
+            name: "filebrowser-reader".into(),
+            scopes: vec!["filebrowser:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        time::OffsetDateTime::now_utc(),
+    )?;
+    drop(tokens);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let listener = SocketAddr::from(([127, 0, 0, 1], port));
+
+    let settings = |path: &Path| -> Result<()> {
+        store.save(
+            "filebrowser",
+            &json!({
+                "settings": {"binPath":path, "binSha256":fingerprint},
+                "instances":[{"key":"localfiles","name":"pinned", "enable":true, "port":port,
+                    "adminPassword":"fixture-filebrowser-secret","sources":[{"path":shared}]}]
+            }),
+        )?;
+        Ok(())
+    };
+    let status = |address, prior: Option<u32>| {
+        let reader = &reader;
+        async move {
+            timeout(DEADLINE, async {
+                loop {
+                    let (_, response) =
+                        read(address, "/api/filebrowser/instances", Some(reader)).await?;
+                    let instance = &response["instances"][0];
+                    let pid = instance["pid"].as_u64().map(|pid| pid as u32);
+                    if instance["failed"].is_string() || (pid.is_some() && pid != prior) {
+                        return Ok::<_, anyhow::Error>(instance.clone());
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await?
+        }
+    };
+
+    settings(&executable)?;
+    let (mut child, address) = launch(&store).await?;
+    let initial = status(address, None).await?;
+    assert_eq!(initial["running"], true, "{initial}");
+    let pid = initial["pid"].as_u64().context("pinned child pid")? as u32;
+    let replacement = directory.path().join("replacement");
+    fs::write(&replacement, b"program bytes do not match")?;
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700))?;
+    fs::rename(replacement, &executable)?;
+    send_term(pid).await?;
+    let restarted = status(address, Some(pid)).await?;
+    assert_eq!(restarted["running"], true, "{restarted}");
+    timeout(DEADLINE, async {
+        while TcpStream::connect(listener).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await?;
+    send_term(child.id().context("gateway process id")?).await?;
+    assert!(timeout(DEADLINE, child.wait()).await??.success());
+
+    for (source, reason) in [
+        (&executable, "does not match binSha256"),
+        (&symlink, "without a symlink"),
+        (&oversized, "at most 128 MiB"),
+    ] {
+        settings(source)?;
+        let (mut child, address) = launch(&store).await?;
+        let refused = status(address, None).await?;
+        assert_eq!(refused["running"], false, "{refused}");
+        assert!(
+            refused["failed"]
+                .as_str()
+                .is_some_and(|message| message.contains(reason)),
+            "{refused}"
+        );
+        assert!(TcpStream::connect(listener).await.is_err());
+        send_term(child.id().context("gateway process id")?).await?;
+        assert!(timeout(DEADLINE, child.wait()).await??.success());
+        for entry in fs::read_dir(store.dir())? {
+            assert!(
+                !entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".filebrowser-program-")
+            );
+        }
     }
     Ok(())
 }

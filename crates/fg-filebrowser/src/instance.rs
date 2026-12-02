@@ -41,6 +41,8 @@ pub struct InstanceRuntime {
     /// The configured `binPath` mirror (set by the module on load and on
     /// settings saves); `None` → config dir `bin/` → `PATH`.
     configured_program_path: Mutex<Option<PathBuf>>,
+    program_digest: Option<[u8; 32]>,
+    verified_program: Mutex<Option<Arc<VerifiedProgram>>>,
     /// Serializes start/stop/restart per module so reconcile loops don't
     /// race the route handlers.
     op_lock: AsyncMutex<()>,
@@ -49,14 +51,25 @@ pub struct InstanceRuntime {
 struct SupervisedInstance {
     process: Arc<fg_proc::supervise::Supervisor>,
     _published: Vec<Arc<Path>>,
+    _program: Option<Arc<VerifiedProgram>>,
+}
+
+pub(crate) struct VerifiedProgram {
+    source: PathBuf,
+    executable: PathBuf,
+    _directory: tempfile::TempDir,
 }
 
 impl InstanceRuntime {
     pub fn new(config_dir: PathBuf, proc: Arc<fg_proc::Proc>) -> Self {
-        Self::with_proc(config_dir, Some(proc))
+        Self::with_proc(config_dir, Some(proc), None)
     }
 
-    pub(crate) fn with_proc(config_dir: PathBuf, proc: Option<Arc<fg_proc::Proc>>) -> Self {
+    pub(crate) fn with_proc(
+        config_dir: PathBuf,
+        proc: Option<Arc<fg_proc::Proc>>,
+        program_digest: Option<[u8; 32]>,
+    ) -> Self {
         Self {
             config_dir,
             proc,
@@ -64,6 +77,8 @@ impl InstanceRuntime {
             supervisors: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             configured_program_path: Mutex::new(None),
+            program_digest,
+            verified_program: Mutex::new(None),
             op_lock: AsyncMutex::new(()),
         }
     }
@@ -115,6 +130,7 @@ impl InstanceRuntime {
         exe: &Path,
         config_path: &Path,
         published: Vec<Arc<Path>>,
+        program: Option<Arc<VerifiedProgram>>,
     ) -> Arc<fg_proc::supervise::Supervisor> {
         let mut supervisors = self.supervisors.lock().expect("supervisors lock");
         if let Some(existing) = supervisors.get(&instance.key) {
@@ -144,6 +160,7 @@ impl InstanceRuntime {
             SupervisedInstance {
                 process: Arc::clone(&supervisor),
                 _published: published,
+                _program: program,
             },
         );
         supervisor
@@ -181,8 +198,14 @@ impl InstanceRuntime {
         let config_dir = self.config_dir.clone();
         let proc = self.proc.clone();
         let configured = self.program_path();
+        let digest = self.program_digest;
+        let cached = self
+            .verified_program
+            .lock()
+            .expect("program snapshot lock")
+            .clone();
         let mut effective = instance.clone();
-        let (exe, config_path, published) = tokio::task::spawn_blocking(move || {
+        let (exe, config_path, published, verified) = tokio::task::spawn_blocking(move || {
             let mut published = Vec::with_capacity(effective.sources.len());
             for source in &mut effective.sources {
                 let root = Path::new(&source.path)
@@ -203,7 +226,20 @@ impl InstanceRuntime {
                         .map_err(|error| error.to_string())?,
                 );
             }
-            let exe = if let Some(proc) = &proc {
+            let verified = if let Some(digest) = digest {
+                let path = configured
+                    .as_deref()
+                    .ok_or("File Browser binSha256 requires an explicit absolute binPath")?;
+                Some(match cached.filter(|program| program.source == path) {
+                    Some(program) => program,
+                    None => Arc::new(VerifiedProgram::prepare(path, &config_dir, digest)?),
+                })
+            } else {
+                None
+            };
+            let exe = if let Some(program) = &verified {
+                program.executable.clone()
+            } else if let Some(proc) = &proc {
                 proc.resolve(configured.as_deref(), "filebrowser")
                     .map(|(_, exe)| exe)
                     .ok_or_else(|| "程序未安装".to_owned())?
@@ -212,11 +248,12 @@ impl InstanceRuntime {
             };
             let config_path =
                 Self::write_config(&config_dir, &effective).map_err(|e| e.to_string())?;
-            Ok::<_, String>((exe, config_path, published))
+            Ok::<_, String>((exe, config_path, published, verified))
         })
         .await
         .map_err(|_| "File Browser preparation worker stopped".to_owned())??;
-        let supervisor = self.supervisor_for(instance, &exe, &config_path, published);
+        *self.verified_program.lock().expect("program snapshot lock") = verified.clone();
+        let supervisor = self.supervisor_for(instance, &exe, &config_path, published, verified);
         supervisor.start().await.map_err(|e| e.to_string())
     }
 
@@ -307,6 +344,70 @@ impl InstanceRuntime {
             }
         }
         self.supervisors.lock().expect("supervisors lock").clear();
+    }
+}
+
+impl VerifiedProgram {
+    pub(crate) fn prepare(
+        path: &Path,
+        config_dir: &Path,
+        digest: [u8; 32],
+    ) -> Result<Self, String> {
+        use std::{fs, io::Read as _};
+
+        let unavailable = |_| "File Browser could not prepare its program snapshot".to_owned();
+        if !fs::symlink_metadata(path).map_err(unavailable)?.is_file() {
+            return Err(
+                "File Browser pinned binPath must name a regular file, without a symlink".into(),
+            );
+        }
+        let resolved = trusted_program(Some(path), config_dir)?;
+        let source = fs::File::open(resolved).map_err(unavailable)?;
+        let metadata = source.metadata().map_err(unavailable)?;
+        let limit = limits::PROGRAM_SNAPSHOT_MAX_BYTES;
+        if !metadata.is_file() || !(1..=limit).contains(&metadata.len()) {
+            return Err(
+                "File Browser pinned executable must be a regular file of at most 128 MiB".into(),
+            );
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".filebrowser-program-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir_in(config_dir).map_err(unavailable)?;
+        let executable = directory.path().join(if cfg!(windows) {
+            "filebrowser.exe"
+        } else {
+            "filebrowser"
+        });
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&executable)
+            .map_err(unavailable)?;
+        let size = std::io::copy(&mut source.take(limit + 1), &mut output).map_err(unavailable)?;
+        if size != metadata.len() {
+            return Err("File Browser pinned executable changed while it was read".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            output
+                .set_permissions(fs::Permissions::from_mode(0o500))
+                .map_err(unavailable)?;
+        }
+        drop(output);
+        if fg_proc::install::verify::sha256_file(&executable).map_err(unavailable)? != digest {
+            return Err("File Browser executable SHA-256 does not match binSha256".into());
+        }
+        Ok(Self {
+            source: path.to_owned(),
+            executable,
+            _directory: directory,
+        })
     }
 }
 
