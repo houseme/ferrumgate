@@ -179,6 +179,7 @@ pub fn parse_tls_mode(raw: u8) -> Result<TlsMode, Problem> {
 /// whether a TLS certificate resolver is available.
 ///
 /// - `port` must be `1..=65535`.
+/// - `maxConnections` must be between 1 and the listener's hard limit.
 /// - `passiveStart` / `passiveEnd` must either both be `0` or satisfy
 ///   `1 <= passiveStart <= passiveEnd <= 65535`.
 /// - When `enable` is `true`, requires at least one local user or usable shared
@@ -199,6 +200,15 @@ pub fn validate_settings(
         problems.push(Problem {
             field: "port".to_string(),
             reason: "port must be between 1 and 65535".to_string(),
+        });
+    }
+    if !(1..=limits::MAX_CONNECTIONS).contains(&settings.max_connections) {
+        problems.push(Problem {
+            field: "maxConnections".to_string(),
+            reason: format!(
+                "maxConnections must be between 1 and {}",
+                limits::MAX_CONNECTIONS
+            ),
         });
     }
 

@@ -767,6 +767,7 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
     assert!(!headers.contains_key("x-ferrumgate-activation"));
     preview["idleTimeout"] = json!(900);
     preview["connectionTimeout"] = json!(30);
+    preview["maxConnections"] = json!(512);
     preview["tlsMode"] = json!(0);
     assert_eq!(serde_json::from_slice::<Value>(&bytes)?, preview);
     assert_eq!(store.load_raw("ftp")?.as_deref(), Some(original.as_slice()));
@@ -826,6 +827,180 @@ async fn directory_ftp_stages_loopback_settings_until_restart() -> Result<()> {
     let reply = send(&mut control, "EPSV\r\n", "229 ").await?;
     let port: u16 = reply.split('|').nth(3).context("EPSV port")?.parse()?;
     assert_eq!(port, passive_port);
+    fgate.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn directory_ftp_stages_the_control_connection_limit_until_restart() -> Result<()> {
+    const SETTINGS: &str = "/api/ftp/settings";
+    const PREVIEW: &str = "/api/ftp/settings/preview";
+    const STATUS: &str = "/api/ftp/status";
+    const ACTIVATION: &str = "x-ferrumgate-activation";
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let share = temporary.path().join("share");
+    std::fs::create_dir(&share)?;
+    let store = ConfigStore::open(&directory)?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator", "passwordHash": bcrypt::hash("Admin-FTP-Fixture$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-ftp-capacity"
+        }),
+    )?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let ftp = reserved.local_addr()?;
+    let users = json!([{
+        "name": "local", "password": bcrypt::hash("Fixture-local-FTP", 4)?,
+        "root": share, "readOnly": true
+    }]);
+    store.save(
+        "ftp",
+        &json!({"enable": true, "port": ftp.port(), "maxConnections": 2, "users": users}),
+    )?;
+    let tokens = TokenManager::open(store.clone(), ["ftp".into()], Instant::now())?;
+    let token = |level| {
+        tokens.create(
+            TokenInput {
+                name: format!("ftp-{level}"),
+                scopes: vec![format!("ftp:{level}")],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            OffsetDateTime::now_utc(),
+        )
+    };
+    let (_, read) = token("read")?;
+    let (_, write) = token("write")?;
+    drop(tokens);
+    drop(reserved);
+
+    let wait_for_connections = |admin, count| {
+        let read = read.as_str();
+        async move {
+            timeout(DEADLINE, async {
+                loop {
+                    let (status, body) = get(admin, STATUS, Some(read)).await?;
+                    assert_eq!(status, StatusCode::OK);
+                    let status: Value = serde_json::from_slice(&body)?;
+                    if status["running"] == true && status["activeConnections"] == count {
+                        return Ok::<_, anyhow::Error>(status);
+                    }
+                    assert!(status.get("lastError").is_none(), "{status}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await?
+        }
+    };
+
+    let (mut fgate, admin, _stderr) = start(&directory).await?;
+    assert_eq!(wait_for_connections(admin, 0).await?["maxConnections"], 2);
+    let before = store
+        .load_raw("ftp")?
+        .context("FTP config before capacity change")?;
+    let request = json!({"maxConnections": 1, "expectedMaxConnections": 2});
+    for (method, path) in [(Method::POST, PREVIEW), (Method::PUT, SETTINGS)] {
+        for (token, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(read.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                http(admin, method.clone(), path, token, Some(&request))
+                    .await?
+                    .0,
+                expected
+            );
+        }
+        for (input, expected) in [
+            (
+                json!({"maxConnections": 1}),
+                StatusCode::PRECONDITION_REQUIRED,
+            ),
+            (
+                json!({"expectedMaxConnections": 2}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"maxConnections": null, "expectedMaxConnections": 2}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"maxConnections": 1, "expectedMaxConnections": 3}),
+                StatusCode::CONFLICT,
+            ),
+            (
+                json!({"maxConnections": 0, "expectedMaxConnections": 2}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"maxConnections": 513, "expectedMaxConnections": 2}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            assert_eq!(
+                http(admin, method.clone(), path, Some(&write), Some(&input))
+                    .await?
+                    .0,
+                expected,
+                "{input}"
+            );
+        }
+    }
+    let (status, headers, bytes) =
+        http(admin, Method::POST, PREVIEW, Some(&write), Some(&request)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes)?["maxConnections"],
+        1
+    );
+    assert!(!headers.contains_key(ACTIVATION));
+    assert_eq!(store.load_raw("ftp")?.as_deref(), Some(before.as_slice()));
+    assert!(store.versions("ftp")?.is_empty());
+
+    let (status, headers, bytes) =
+        http(admin, Method::PUT, SETTINGS, Some(&write), Some(&request)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[ACTIVATION], "restart");
+    let desired: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(desired["maxConnections"], 1);
+    assert_eq!(desired["status"]["maxConnections"], 2);
+    let after: Value = serde_json::from_slice(&store.load_raw("ftp")?.context("staged capacity")?)?;
+    assert_eq!(after["maxConnections"], 1);
+    assert_eq!(after["users"], users);
+    let history = store.versions("ftp")?;
+    assert_eq!(history.len(), 1);
+    assert_eq!(store.read_version("ftp", &history[0].id)?, before);
+
+    let mut first = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
+    reply(&mut first, "220 ").await?;
+    let mut second = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
+    reply(&mut second, "220 ").await?;
+    assert_eq!(wait_for_connections(admin, 2).await?["maxConnections"], 2);
+    fgate.kill().await?;
+
+    let (mut fgate, admin, _stderr) = start(&directory).await?;
+    assert_eq!(wait_for_connections(admin, 0).await?["maxConnections"], 1);
+    let mut control = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
+    reply(&mut control, "220 ").await?;
+    send(&mut control, "USER local\r\n", "331 ").await?;
+    send(&mut control, "PASS Fixture-local-FTP\r\n", "230 ").await?;
+    let mut excess = timeout(DEADLINE, TcpStream::connect(ftp)).await??;
+    let rejected = timeout(DEADLINE, excess.read(&mut [0])).await?;
+    assert!(
+        matches!(&rejected, Ok(0))
+            || rejected
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset),
+        "{rejected:?}"
+    );
+    assert_eq!(wait_for_connections(admin, 1).await?["maxConnections"], 1);
+    send(&mut control, "QUIT\r\n", "221 ").await?;
+    wait_for_connections(admin, 0).await?;
+    let mut replacement = BufReader::new(timeout(DEADLINE, TcpStream::connect(ftp)).await??);
+    reply(&mut replacement, "220 ").await?;
     fgate.kill().await?;
     Ok(())
 }

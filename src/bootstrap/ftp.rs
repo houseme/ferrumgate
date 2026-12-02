@@ -92,6 +92,10 @@ struct SettingsUpdate {
     idle_timeout: Option<u32>,
     connection_timeout: Option<u32>,
     #[serde(default, deserialize_with = "provided")]
+    max_connections: Option<usize>,
+    #[serde(default, deserialize_with = "provided")]
+    expected_max_connections: Option<usize>,
+    #[serde(default, deserialize_with = "provided")]
     tls_mode: Option<TlsMode>,
     #[serde(default, deserialize_with = "provided")]
     expected_tls_mode: Option<TlsMode>,
@@ -119,6 +123,7 @@ struct ListenerPreview {
     passive_end: u16,
     idle_timeout: u32,
     connection_timeout: u32,
+    max_connections: usize,
     tls_mode: TlsMode,
 }
 
@@ -169,6 +174,7 @@ async fn settings_view(
                     passive_end: candidate.passive_end,
                     idle_timeout: candidate.idle_timeout,
                     connection_timeout: candidate.connection_timeout,
+                    max_connections: candidate.max_connections,
                     tls_mode: candidate.tls_mode,
                 })
                 .into_response());
@@ -321,6 +327,34 @@ fn apply_settings_update(
     let connection_timeout = update
         .connection_timeout
         .unwrap_or(config.connection_timeout);
+    let max_connections = match (update.max_connections, update.expected_max_connections) {
+        (None, None) => config.max_connections,
+        (None, Some(_)) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "expectedMaxConnections requires maxConnections",
+            ));
+        }
+        (Some(_), None) => {
+            return Err(ApiError::new(
+                StatusCode::PRECONDITION_REQUIRED,
+                "changing maxConnections requires expectedMaxConnections",
+            ));
+        }
+        (Some(_), Some(expected)) if expected != config.max_connections => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "FTP connection limit has changed; read it and retry",
+            ));
+        }
+        (Some(requested), Some(_)) => requested,
+    };
+    if !(1..=fg_ftp::limits::MAX_CONNECTIONS).contains(&max_connections) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid FTP connection limit",
+        ));
+    }
     let mut listen_ip = config.listen_ip;
     if let Some(raw_ip) = update.listen_ip {
         let raw_ip = raw_ip.trim();
@@ -351,6 +385,7 @@ fn apply_settings_update(
         && passive_end == config.passive_end
         && idle_timeout == config.idle_timeout
         && connection_timeout == config.connection_timeout
+        && max_connections == config.max_connections
         && tls_mode == config.tls_mode
     {
         return Ok((config, false));
@@ -362,6 +397,7 @@ fn apply_settings_update(
     config.passive_end = passive_end;
     config.idle_timeout = idle_timeout;
     config.connection_timeout = connection_timeout;
+    config.max_connections = max_connections;
     config.tls_mode = tls_mode;
     Ok((config, true))
 }

@@ -41,6 +41,7 @@ pub struct RuntimeStatus {
     pub listen: Option<String>,
     pub tls_mode: TlsMode,
     pub active_connections: usize,
+    pub max_connections: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -302,6 +303,7 @@ impl FtpRuntime {
             listen: self.bound_addr().map(|a| a.to_string()),
             tls_mode: snap.tls_mode,
             active_connections: self.active_conns.load(Ordering::Relaxed),
+            max_connections: snap.effective_max_connections(),
             last_error: self
                 .last_error
                 .lock()
@@ -558,7 +560,8 @@ async fn accept_loop(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer)) => {
-                        if active_conns.load(Ordering::Relaxed) >= limits::MAX_CONNECTIONS {
+                        let max_connections = ctx.snapshot.load().effective_max_connections();
+                        if active_conns.load(Ordering::Relaxed) >= max_connections {
                             tracing::warn!(%peer, "FTP connection rejected: max connections reached");
                             drop(stream);
                             continue;

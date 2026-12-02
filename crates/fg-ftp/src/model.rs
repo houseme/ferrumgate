@@ -22,7 +22,7 @@ pub mod limits {
     pub const SECRET_MASK: &str = "********";
     /// Maximum length of a single FTP control command line (including CRLF).
     pub const MAX_COMMAND_LINE_BYTES: usize = 4096;
-    /// Maximum concurrent control connections accepted by the listener.
+    /// Default and maximum concurrent control connections per listener.
     pub const MAX_CONNECTIONS: usize = 512;
     /// Maximum concurrent blocking password checks and login root opens.
     pub const MAX_AUTH_CONCURRENCY: usize = 16;
@@ -142,6 +142,7 @@ pub struct Settings {
     pub tls_mode: TlsMode,
     pub idle_timeout: u32,
     pub connection_timeout: u32,
+    pub max_connections: usize,
     pub disable_active_mode: bool,
     pub users: Vec<LocalUser>,
     pub shared_users: bool,
@@ -159,6 +160,7 @@ impl Default for Settings {
             tls_mode: TlsMode::Optional,
             idle_timeout: limits::DEFAULT_IDLE_TIMEOUT_SECS,
             connection_timeout: limits::DEFAULT_CONNECTION_TIMEOUT_SECS,
+            max_connections: limits::MAX_CONNECTIONS,
             disable_active_mode: false,
             users: Vec::new(),
             shared_users: false,
@@ -167,6 +169,10 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub(crate) fn effective_max_connections(&self) -> usize {
+        self.max_connections.clamp(1, limits::MAX_CONNECTIONS)
+    }
+
     /// The loopback default of an enabled directory-mode control listener.
     pub fn managed_listen_ip(&self) -> Option<IpAddr> {
         self.listen_ip
