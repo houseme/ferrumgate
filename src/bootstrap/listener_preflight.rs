@@ -1,7 +1,57 @@
 use std::net::SocketAddr;
 
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use data_encoding::BASE64URL_NOPAD;
+use fg_admin::ApiError;
 use fg_core::access_path::{PathRisk, RiskKind};
+use hmac::{KeyInit, Mac, SimpleHmac};
+use sha2::Sha256;
 use socket2::{Domain, Protocol, Socket, Type};
+
+pub(super) fn preview_mac(
+    domain: &[u8],
+    key: &[u8],
+    raw: Option<&[u8]>,
+    enable: bool,
+    keys: &[String],
+) -> SimpleHmac<Sha256> {
+    let mut mac = SimpleHmac::<Sha256>::new_from_slice(key).expect("HMAC key");
+    mac.update(domain);
+    mac.update(&[u8::from(raw.is_some()), u8::from(enable)]);
+    let raw = raw.unwrap_or_default();
+    mac.update(&(raw.len() as u64).to_be_bytes());
+    mac.update(raw);
+    for key in keys {
+        mac.update(&(key.len() as u64).to_be_bytes());
+        mac.update(key.as_bytes());
+    }
+    mac
+}
+
+pub(super) fn preview_header(
+    headers: &HeaderMap,
+    name: &'static str,
+    message: &'static str,
+) -> Result<Option<[u8; 32]>, ApiError> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let invalid = || ApiError::new(StatusCode::BAD_REQUEST, message);
+    if values.next().is_some() || value.as_bytes().len() != 43 {
+        return Err(invalid());
+    }
+    let mut tag = [0; 32];
+    BASE64URL_NOPAD
+        .decode_mut(value.as_bytes(), &mut tag)
+        .map_err(|_| invalid())?;
+    Ok(Some(tag))
+}
+
+pub(super) fn receipt(mac: SimpleHmac<Sha256>) -> HeaderValue {
+    HeaderValue::from_str(&BASE64URL_NOPAD.encode(&mac.finalize().into_bytes()))
+        .expect("base64url is a valid header value")
+}
 
 /// Holds successful binds until the whole batch has been checked. TCP
 /// sockets are never put into the listening state.

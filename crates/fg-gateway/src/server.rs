@@ -31,13 +31,20 @@ use crate::{
 
 pub const REGISTRY: Registry = Registry::new(&[L4::ID, Certificates::ID, Web::ID]);
 
-/// Identifies an error applying a guarded Web listener topology.
-#[derive(Debug)]
-pub struct GuardedWebStartupError;
+/// Data-plane listener configuration awaiting confirmation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GuardedListener {
+    Web,
+    Portforward,
+}
 
-impl fmt::Display for GuardedWebStartupError {
+/// Identifies an error applying the selected guarded listener topology.
+#[derive(Debug)]
+pub struct GuardedListenerStartupError;
+
+impl fmt::Display for GuardedListenerStartupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("activate Web listeners")
+        formatter.write_str("activate guarded listeners")
     }
 }
 
@@ -117,7 +124,7 @@ impl Generation {
 
 /// Run the configured data plane until a process shutdown signal arrives.
 pub async fn serve(path: PathBuf) -> Result<()> {
-    serve_gateway(path, &[], None, None, None, GuardOptions::default(), false).await
+    serve_gateway(path, &[], None, None, None, GuardOptions::default(), None).await
 }
 
 /// Optional Guard integration for managed directory-mode data-plane listeners.
@@ -253,7 +260,7 @@ pub async fn serve_with_management(
         None,
         None,
         GuardOptions::default(),
-        false,
+        None,
     )
     .await
 }
@@ -272,7 +279,7 @@ pub async fn serve_with_management_events(
         Some(events),
         None,
         GuardOptions::default(),
-        false,
+        None,
     )
     .await
 }
@@ -292,10 +299,10 @@ pub async fn serve_managed(
     shutdown: oneshot::Receiver<()>,
     guard: GuardOptions,
 ) -> Result<()> {
-    serve_managed_with_confirmation(path, disabled, ready, events, shutdown, guard, false).await
+    serve_managed_with_confirmation(path, disabled, ready, events, shutdown, guard, None).await
 }
 
-/// Requires every listener in a guarded Web topology to bind before publishing readiness.
+/// Requires every listener in the selected guarded topology before publishing readiness.
 pub async fn serve_managed_with_confirmation(
     path: Option<PathBuf>,
     disabled: &[String],
@@ -303,7 +310,7 @@ pub async fn serve_managed_with_confirmation(
     events: EventBus,
     shutdown: oneshot::Receiver<()>,
     guard: GuardOptions,
-    guarded_web: bool,
+    confirmation: Option<GuardedListener>,
 ) -> Result<()> {
     match path {
         Some(path) => {
@@ -314,7 +321,7 @@ pub async fn serve_managed_with_confirmation(
                 Some(events),
                 Some(shutdown),
                 guard,
-                guarded_web,
+                confirmation,
             )
             .await
         }
@@ -394,7 +401,7 @@ async fn serve_gateway(
     events: Option<EventBus>,
     shutdown: Option<oneshot::Receiver<()>>,
     guard: GuardOptions,
-    guarded_web: bool,
+    confirmation: Option<GuardedListener>,
 ) -> Result<()> {
     let managed = Arc::new(Managed::default());
     let web_auth_events = events
@@ -416,9 +423,18 @@ async fn serve_gateway(
         tracing::warn!(module = module.id, required_by = ?module.by, "required module kept enabled");
     }
     let settings = config.settings.clone();
+    let guarded_web = confirmation == Some(GuardedListener::Web);
+    let guarded_portforward = confirmation == Some(GuardedListener::Portforward);
     let web_enabled = enabled.contains(Web::ID) && settings.http_enabled;
     if guarded_web && !web_enabled {
-        return Err(anyhow::anyhow!("the Web service is disabled").context(GuardedWebStartupError));
+        return Err(
+            anyhow::anyhow!("the Web service is disabled").context(GuardedListenerStartupError)
+        );
+    }
+    if guarded_portforward && !enabled.contains(L4::ID) {
+        return Err(
+            anyhow::anyhow!("port forwarding is disabled").context(GuardedListenerStartupError)
+        );
     }
     let acme_config = config.acme.clone();
     let mut certificates = match &acme_config {
@@ -444,7 +460,7 @@ async fn serve_gateway(
                 .await
                 .with_context(|| format!("bind business listener {}", binding.address));
             http.push(if guarded_web {
-                bound.context(GuardedWebStartupError)?
+                bound.context(GuardedListenerStartupError)?
             } else {
                 bound?
             });
@@ -475,6 +491,7 @@ async fn serve_gateway(
                 settings.metrics_listen,
                 state.clone(),
                 portforward_bans,
+                guarded_portforward,
             )
             .await
             .context("prepare portforward")?,
@@ -492,7 +509,7 @@ async fn serve_gateway(
                 Err(source) if guarded_web => {
                     return Err(anyhow::Error::new(source)
                         .context(format!("bind extra HTTP listener {}", binding.address))
-                        .context(GuardedWebStartupError));
+                        .context(GuardedListenerStartupError));
                 }
                 Err(error) => {
                     tracing::warn!(address = %binding.address, %error, "extra HTTP listener unavailable");

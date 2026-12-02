@@ -1,25 +1,36 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, rejection::PathRejection},
-    http::{HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter, PortforwardListenerCandidate};
-use fg_config::ConfigStore;
+use fg_admin::{
+    ApiError, ApiJson, ApiRouter, PORTFORWARD_LISTENER_PREVIEW, PortforwardListenerCandidate,
+    RouteModels, SettingsState,
+    access::listener::TcpAcceptedAt,
+    confirm::{CONFIRM_HEADER, confirmation_requested},
+};
+use fg_auth::AccountManager;
+use fg_config::{ConfigStore, confirm::GuardedConfig};
 use fg_core::access_path::{PathRisk, RiskKind};
 use fg_gateway::l4::portforward::{
     FileConfig, Rule, Settings, normalize,
     routes::{self, BatchEnable, Change, Enable, Failure, Group, Keys},
     startup_udp_session_limit,
 };
+use hmac::Mac;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::Semaphore;
 
+use super::listener_preflight::{preview_header, preview_mac, receipt};
+
 const CONFIG: &str = "portforward";
+const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:portforward-batch-enable:v1\0";
+const ACTIVATION: &str = "x-ferrumgate-activation";
 const MAX_CONFIG_WORKERS: usize = 2;
 // The data-plane loader rejects portforward.json above 1 MiB.
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
@@ -31,17 +42,36 @@ pub(super) fn check_listener_candidate(
     store: &ConfigStore,
     target: PortforwardListenerCandidate,
     body: &Value,
-) -> Result<Vec<PathRisk>, ApiError> {
+    signing_key: &[u8],
+) -> Result<(Vec<PathRisk>, Option<HeaderValue>), ApiError> {
     let invalid = |message| ApiError::new(StatusCode::BAD_REQUEST, message);
     match target {
         PortforwardListenerCandidate::BatchEnable => {
             let batch = BatchEnable::deserialize(body)
                 .map_err(|_| invalid("invalid port forwarding batch candidate"))?;
-            check_saved_listeners(
+            let (findings, raw) = check_saved_listeners(
                 store,
-                |config| routes::batch_enable_listeners(config, batch),
+                |config| {
+                    routes::batch_enable_listeners(
+                        config,
+                        BatchEnable {
+                            keys: batch.keys.clone(),
+                            enable: batch.enable,
+                        },
+                    )
+                },
                 |tcp, udp| probe_listeners(tcp, udp, false),
-            )
+            )?;
+            let tag = findings.is_empty().then(|| {
+                receipt(preview_mac(
+                    PREVIEW_DOMAIN,
+                    signing_key,
+                    raw.as_deref(),
+                    batch.enable,
+                    &batch.keys,
+                ))
+            });
+            Ok((findings, tag))
         }
         PortforwardListenerCandidate::EnableRule(key) => {
             let Enable { enable } = Enable::deserialize(body)
@@ -51,6 +81,7 @@ pub(super) fn check_listener_candidate(
                 |config| routes::rule_enable_listeners(config, key, enable),
                 |tcp, udp| probe_listeners(tcp, udp, false),
             )
+            .map(|(findings, _)| (findings, None))
         }
         PortforwardListenerCandidate::ReplaceRule(key) => {
             let rule = Rule::deserialize(body)
@@ -60,6 +91,7 @@ pub(super) fn check_listener_candidate(
                 |config| replacement_listeners(config, key, rule),
                 |tcp, udp| probe_listeners(tcp, udp, true),
             )
+            .map(|(findings, _)| (findings, None))
         }
     }
 }
@@ -68,7 +100,7 @@ fn check_saved_listeners(
     store: &ConfigStore,
     listeners: impl FnOnce(FileConfig) -> Result<(Vec<SocketAddr>, Vec<SocketAddr>), Failure>,
     probe: impl FnOnce(Vec<SocketAddr>, Vec<SocketAddr>) -> Vec<PathRisk>,
-) -> Result<Vec<PathRisk>, ApiError> {
+) -> Result<(Vec<PathRisk>, Option<Vec<u8>>), ApiError> {
     let error = |failure| match failure {
         Failure::Api(status, message) => ApiError::new(status, message),
         Failure::Problems(_) => {
@@ -90,7 +122,7 @@ fn check_saved_listeners(
             "port forwarding configuration changed during preflight",
         ));
     }
-    findings
+    findings.map(|findings| (findings, raw))
 }
 
 fn replacement_listeners(
@@ -184,20 +216,30 @@ fn load_config(store: &ConfigStore) -> Result<(Option<Vec<u8>>, FileConfig), Fai
 struct PortforwardAdmin {
     store: Arc<ConfigStore>,
     workers: Arc<Semaphore>,
+    preview_key: Option<[u8; 32]>,
+    guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
 }
 
 #[derive(Clone, Copy)]
 enum ChangeKind {
     Metadata,
     Restart,
+    GuardedRestart(Duration),
     RuleReplacement,
     SettingsReplacement,
 }
 
-pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
+pub(super) fn mount(
+    router: ApiRouter,
+    store: Arc<ConfigStore>,
+    preview_key: Option<[u8; 32]>,
+    guarded: Option<(Arc<SettingsState>, Arc<AccountManager>)>,
+) -> ApiRouter {
     let admin = Arc::new(PortforwardAdmin {
         store,
         workers: Arc::new(Semaphore::new(MAX_CONFIG_WORKERS)),
+        preview_key,
+        guarded,
     });
     let rules = admin.clone();
     let settings = admin.clone();
@@ -308,16 +350,44 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
                 }
             },
         )
-        .route(
+        .modeled_route(
             Method::PUT,
             "/api/portforward/rules-enable",
             "Enable or disable port forwarding rules",
+            RouteModels::default()
+                .optional_header(PORTFORWARD_LISTENER_PREVIEW, "Exact port forwarding batch candidate receipt from access path preflight")
+                .optional_header(CONFIRM_HEADER, "Send 1 with the preflight receipt to stage a guarded restart from a direct administrator session")
+                .response_header(ACTIVATION, "A topology change requires restart")
+                .error_response(StatusCode::CONFLICT, "The candidate or saved configuration changed, another confirmation is pending, or port forwarding is disabled")
+                .error_response(StatusCode::PRECONDITION_REQUIRED, "A guarded save requires the port forwarding preflight receipt")
+                .error_response(StatusCode::SERVICE_UNAVAILABLE, "The port forwarding configuration workers are busy"),
             {
                 let admin = admin.clone();
-                move |ApiJson(BatchEnable { keys, enable }): ApiJson<BatchEnable>| {
-                    admin.change(ChangeKind::Restart, move |config| {
-                        routes::enable_rules(config, keys, enable)
-                    })
+                move |accepted: Option<Extension<TcpAcceptedAt>>,
+                      source: Option<Extension<fg_net::ClientAddr>>,
+                      uri: Uri,
+                      headers: HeaderMap,
+                      ApiJson(batch): ApiJson<BatchEnable>| async move {
+                    let kind = admin.batch_change_kind(accepted, source, &uri, &headers)
+                        .map_err(|error| Failure::Api(error.status, error.message))?;
+                    let tag = preview_header(&headers, PORTFORWARD_LISTENER_PREVIEW, "invalid port forwarding preview receipt")
+                        .map_err(|error| Failure::Api(error.status, error.message))?;
+                    if matches!(kind, ChangeKind::GuardedRestart(_)) && tag.is_none() {
+                        return Err(Failure::Api(StatusCode::PRECONDITION_REQUIRED, "guarded port forwarding save requires a preflight receipt"));
+                    }
+                    let key = admin.preview_key;
+                    admin.change_with_snapshot(kind, move |config, raw| {
+                        if let Some(tag) = tag && !key.is_some_and(|key| {
+                            preview_mac(PREVIEW_DOMAIN, &key, raw, batch.enable, &batch.keys)
+                                .verify_slice(&tag).is_ok()
+                        }) {
+                            return Err(Failure::Api(StatusCode::CONFLICT, "port forwarding preview no longer matches; run preflight again"));
+                        }
+                        if matches!(kind, ChangeKind::GuardedRestart(_)) && !config.settings.enable {
+                            return Err(Failure::Api(StatusCode::CONFLICT, "port forwarding is disabled in saved configuration"));
+                        }
+                        routes::enable_rules(config, batch.keys, batch.enable)
+                    }).await
                 }
             },
         )
@@ -361,17 +431,65 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
 }
 
 impl PortforwardAdmin {
+    fn batch_change_kind(
+        &self,
+        accepted: Option<Extension<TcpAcceptedAt>>,
+        source: Option<Extension<fg_net::ClientAddr>>,
+        uri: &Uri,
+        headers: &HeaderMap,
+    ) -> Result<ChangeKind, ApiError> {
+        if !confirmation_requested(headers)? {
+            return Ok(ChangeKind::Restart);
+        }
+        let Some((settings, accounts)) = &self.guarded else {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "guarded port forwarding staging is unavailable for this launch",
+            ));
+        };
+        if !settings.direct_confirmation_session(accepted, source, uri, headers, accounts) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "direct administrator session required for save confirmation",
+            ));
+        }
+        let settings = settings.snapshot();
+        if settings
+            .disabled_modules
+            .iter()
+            .any(|module| module == CONFIG)
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "port forwarding is disabled in saved settings",
+            ));
+        }
+        settings
+            .confirm_timeout()
+            .map(ChangeKind::GuardedRestart)
+            .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled"))
+    }
+
     async fn change<T: IntoResponse + Send + 'static>(
         self: Arc<Self>,
         kind: ChangeKind,
         apply: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
+    ) -> Result<Response, Failure> {
+        self.change_with_snapshot(kind, move |config, _| apply(config))
+            .await
+    }
+
+    async fn change_with_snapshot<T: IntoResponse + Send + 'static>(
+        self: Arc<Self>,
+        kind: ChangeKind,
+        apply: impl FnOnce(&mut FileConfig, Option<&[u8]>) -> Change<T> + Send + 'static,
     ) -> Result<Response, Failure> {
         let (value, activation) = self
             .with_config(move |store, raw, mut config| {
                 let previous = matches!(kind, ChangeKind::RuleReplacement).then(|| config.clone());
                 let previous_settings = matches!(kind, ChangeKind::SettingsReplacement)
                     .then(|| config.settings.clone());
-                let (value, changed) = apply(&mut config)?;
+                let (value, changed) = apply(&mut config, raw)?;
                 if !changed {
                     return Ok((value, None));
                 }
@@ -398,14 +516,21 @@ impl PortforwardAdmin {
                         Some("restart")
                     }
                 };
-                if store
-                    .save_if_unchanged(CONFIG, raw, &config)
+                let saved = match kind {
+                    ChangeKind::GuardedRestart(timeout) => store.save_listener_wait_restart(GuardedConfig::Portforward, raw, &config, timeout),
+                    _ => store.save_if_unchanged(CONFIG, raw, &config),
+                };
+                if saved
                     .map_err(|_| internal("could not save port forwarding configuration"))?
                     .is_none()
                 {
                     return Err(Failure::Api(
                         StatusCode::CONFLICT,
-                        "port forwarding configuration changed; read it and retry",
+                        if matches!(kind, ChangeKind::GuardedRestart(_)) {
+                            "port forwarding configuration changed or confirmation is already pending"
+                        } else {
+                            "port forwarding configuration changed; read it and retry"
+                        },
                     ));
                 }
                 Ok((value, activation))
@@ -413,10 +538,9 @@ impl PortforwardAdmin {
             .await?;
         let mut response = value.into_response();
         if let Some(activation) = activation {
-            response.headers_mut().insert(
-                "x-ferrumgate-activation",
-                HeaderValue::from_static(activation),
-            );
+            response
+                .headers_mut()
+                .insert(ACTIVATION, HeaderValue::from_static(activation));
         }
         Ok(response)
     }
@@ -517,7 +641,7 @@ mod tests {
             Vec::new()
         })
         .expect("the probed configuration is still current");
-        assert!(unchanged.is_empty());
+        assert!(unchanged.0.is_empty());
         assert!(store.raw_matches(CONFIG, Some(&before))?);
 
         let changed = check_saved_listeners(&store, enable, |_, _| {

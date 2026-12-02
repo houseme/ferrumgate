@@ -45,6 +45,7 @@ pub enum GuardedConfig {
     #[default]
     Settings,
     Webservice,
+    Portforward,
 }
 
 impl GuardedConfig {
@@ -52,6 +53,7 @@ impl GuardedConfig {
         match self {
             Self::Settings => SETTINGS,
             Self::Webservice => WEB,
+            Self::Portforward => "portforward",
         }
     }
 
@@ -275,6 +277,7 @@ fn matches_guarded(dir: &Path, config: GuardedConfig, expected: Option<&[u8]>) -
     let filename = match config {
         GuardedConfig::Settings => "ferrumgate.json",
         GuardedConfig::Webservice => "webservice.json",
+        GuardedConfig::Portforward => "portforward.json",
     };
     match (open_config(&dir.join(filename))?, expected) {
         (Some(mut current), Some(bytes)) => {
@@ -366,8 +369,20 @@ impl ConfigStore {
         value: &impl Serialize,
         timeout: Duration,
     ) -> Result<Option<Saved>> {
-        let replacement = crate::serialize_config(WEB, value)?;
-        self.save_guarded_wait_restart(GuardedConfig::Webservice, expected, &replacement, timeout)
+        self.save_listener_wait_restart(GuardedConfig::Webservice, expected, value, timeout)
+    }
+
+    /// Records and publishes a restart-only listener candidate.
+    pub fn save_listener_wait_restart(
+        &self,
+        config: GuardedConfig,
+        expected: Option<&[u8]>,
+        value: &impl Serialize,
+        timeout: Duration,
+    ) -> Result<Option<Saved>> {
+        anyhow::ensure!(!config.is_settings(), "expected a listener configuration");
+        let replacement = crate::serialize_config(config.name(), value)?;
+        self.save_guarded_wait_restart(config, expected, &replacement, timeout)
     }
 
     fn save_guarded_wait_restart(
@@ -607,10 +622,15 @@ impl ConfigStore {
         )
     }
 
-    /// Records startup rollback for the exact Web generation that failed to bind.
-    pub fn schedule_guarded_web_rollback(&self, expected: &GuardedRuntimeDeadline) -> Result<bool> {
-        let Some((generation, _)) =
-            self.listener_rollback_generation(expected, GuardedConfig::Webservice)?
+    /// Records startup rollback for the exact data-plane generation that failed to bind.
+    pub fn schedule_guarded_data_plane_rollback(
+        &self,
+        expected: &GuardedRuntimeDeadline,
+    ) -> Result<bool> {
+        if expected.config.is_settings() {
+            return Ok(false);
+        }
+        let Some((generation, _)) = self.listener_rollback_generation(expected, expected.config)?
         else {
             return Ok(false);
         };
@@ -1083,13 +1103,8 @@ impl PendingStatus {
     fn is_standalone_guarded(&self) -> bool {
         !self.hold
             && self.guarded_settings.is_some()
-            && match self.guarded_config {
-                GuardedConfig::Settings => self.files.ferrumgate && !self.files.webservice,
-                GuardedConfig::Webservice => self.files.webservice && !self.files.ferrumgate,
-            }
-            && !self.files.portforward
-            && !self.files.protoroute
             && !self.files.has_other
+            && self.modules().eq([self.guarded_config.name()])
             && valid_guarded_id(&self.id)
     }
 
@@ -1814,8 +1829,14 @@ mod tests {
     }
 
     #[test]
-    fn expired_guarded_web_restore_is_bound_to_the_published_bytes() -> Result<()> {
-        for superseded in [false, true] {
+    fn expired_guarded_listener_restore_is_bound_to_the_published_bytes() -> Result<()> {
+        for (config, superseded) in [
+            (GuardedConfig::Webservice, false),
+            (GuardedConfig::Webservice, true),
+            (GuardedConfig::Portforward, false),
+            (GuardedConfig::Portforward, true),
+        ] {
+            let name = config.name();
             let directory = tempfile::tempdir()?;
             let store = ConfigStore::open(directory.path())?;
             let dir = store.dir();
@@ -1823,22 +1844,29 @@ mod tests {
             let replacement = serde_json::json!({"listeners":[{"key":"candidate"}]});
             let newer = b"{ \"listeners\": [{\"key\":\"newer\"}] }\n";
             store.write_raw(SETTINGS, b"{}\n")?;
-            store.write_raw(WEB, original)?;
+            store.write_raw(name, original)?;
             assert!(
                 store
-                    .save_web_wait_restart(Some(original), &replacement, DEFAULT_TIMEOUT)?
-                    .context("guarded Web write was rejected")?
+                    .save_listener_wait_restart(
+                        config,
+                        Some(original),
+                        &replacement,
+                        DEFAULT_TIMEOUT
+                    )?
+                    .context("guarded candidate write was rejected")?
                     .changed
             );
-            let staged = store.confirmation_status()?.context("staged Web status")?;
+            let staged = store
+                .confirmation_status()?
+                .context("staged listener status")?;
             assert!(staged.guarded_restart_id().is_some());
-            assert_eq!(staged.modules().collect::<Vec<_>>(), [WEB]);
+            assert_eq!(staged.modules().collect::<Vec<_>>(), [name]);
             let mut armed = recover(dir, SystemTime::now() + Duration::from_secs(1))?
                 .guarded_runtime_deadline
-                .context("Web activation did not arm confirmation")?;
-            assert!(armed.config == GuardedConfig::Webservice);
+                .context("listener activation did not arm confirmation")?;
+            assert!(armed.config == config);
             if superseded {
-                store.write_raw(WEB, newer)?;
+                store.write_raw(name, newer)?;
             }
             let deadline = armed.deadline;
             assert_eq!(
@@ -1851,10 +1879,10 @@ mod tests {
                 newer.as_slice()
             } else {
                 assert_eq!(recovered.reason, Some(RollbackReason::Timeout));
-                assert_eq!(recovered.rolled_back, [WEB]);
+                assert_eq!(recovered.rolled_back, [name]);
                 original.as_slice()
             };
-            assert_eq!(store.load_raw(WEB)?.as_deref(), Some(expected));
+            assert_eq!(store.load_raw(name)?.as_deref(), Some(expected));
             assert_eq!(
                 store.load_raw(SETTINGS)?.as_deref(),
                 Some(b"{}\n".as_slice())

@@ -24,6 +24,10 @@ const RULES: &str = "/api/portforward/rules";
 const SETTINGS: &str = "/api/portforward/settings";
 const GROUP: &str = "/api/portforward/rules-group";
 
+#[cfg(unix)]
+#[path = "portforward_admin/guarded.rs"]
+mod guarded;
+
 async fn call(
     address: SocketAddr,
     method: Method,
@@ -57,26 +61,33 @@ async fn call_with_headers(
     token: Option<&str>,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value, HeaderMap)> {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, address.to_string())
+        .header(header::CONNECTION, "close");
+    if let Some(token) = token {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let body = if let Some(body) = body {
+        request = request.header(header::CONTENT_TYPE, "application/json");
+        Bytes::from(serde_json::to_vec(&body)?)
+    } else {
+        Bytes::new()
+    };
+    exchange(address, request.body(Full::new(body))?).await
+}
+
+async fn exchange(
+    address: SocketAddr,
+    request: Request<Full<Bytes>>,
+) -> Result<(StatusCode, Value, HeaderMap)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(connection);
-        let mut request = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, address.to_string())
-            .header(header::CONNECTION, "close");
-        if let Some(token) = token {
-            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-        }
-        let body = if let Some(body) = body {
-            request = request.header(header::CONTENT_TYPE, "application/json");
-            Bytes::from(serde_json::to_vec(&body)?)
-        } else {
-            Bytes::new()
-        };
-        let response = sender.send_request(request.body(Full::new(body))?).await?;
+        let response = sender.send_request(request).await?;
         let (metadata, body) = response.into_parts();
         let bytes = body.collect().await?.to_bytes();
         Ok((

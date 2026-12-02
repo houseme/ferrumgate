@@ -205,7 +205,7 @@ impl SettingsState {
         let outcome = self
             .store
             .rollback_guarded_wait_restart(expected_id, None, |kind, original| {
-                if kind == GuardedConfig::Webservice {
+                if kind != GuardedConfig::Settings {
                     return Ok(());
                 }
                 // Restore only the fields eligible for guarded staging.

@@ -38,6 +38,8 @@ const PATH_CHECK_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
 
 pub const WEB_LISTENER_PREVIEW: &str = "x-ferrumgate-web-listener-preview";
+pub const PORTFORWARD_LISTENER_PREVIEW: &str = "x-ferrumgate-portforward-preview";
+const PORTFORWARD_BATCH_ENABLE: &str = "/api/portforward/rules-enable";
 
 type PathCheck = (Vec<PathRisk>, Option<HeaderValue>);
 
@@ -53,7 +55,7 @@ pub enum PortforwardListenerCandidate {
 
 impl PortforwardListenerCandidate {
     fn from_change(method: &str, path: &str) -> Option<Self> {
-        if path == "/api/portforward/rules-enable" {
+        if path == PORTFORWARD_BATCH_ENABLE {
             return Some(Self::BatchEnable);
         }
         let rule = path.strip_prefix("/api/portforward/rules/")?;
@@ -71,7 +73,8 @@ pub type PortforwardListenerCheck = fn(
     &fg_config::ConfigStore,
     PortforwardListenerCandidate,
     &serde_json::Value,
-) -> Result<Vec<PathRisk>, ApiError>;
+    &[u8],
+) -> Result<PathCheck, ApiError>;
 
 #[derive(Default)]
 pub struct ListenerBatchChecks {
@@ -273,7 +276,8 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             "Check a candidate change against the access path",
             RouteModels::default()
                 .response::<Vec<RiskView>>()
-                .response_header(WEB_LISTENER_PREVIEW, "Receipt for the Web listener batch candidate when preflight produced no findings"),
+                .response_header(WEB_LISTENER_PREVIEW, "Receipt for the Web listener batch candidate when preflight produced no findings")
+                .response_header(PORTFORWARD_LISTENER_PREVIEW, "Receipt for the port forwarding batch enable candidate when preflight produced no findings"),
             move |source: Option<Extension<ClientAddr>>,
                   peer: Option<Extension<ConnectInfo<SocketAddr>>>,
                   gateway: Option<Extension<ViaGateway>>,
@@ -311,12 +315,17 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                     peer.map(|Extension(ConnectInfo(peer))| peer),
                     gateway.is_some(),
                 );
+                let header = if request.path == PORTFORWARD_BATCH_ENABLE {
+                    PORTFORWARD_LISTENER_PREVIEW
+                } else {
+                    WEB_LISTENER_PREVIEW
+                };
                 let (risks, preview) =
                     check_change(path_check, &path_checks, request, method, client_is_lan).await?;
                 let mut response =
                     Json(risks.iter().map(RiskView::from).collect::<Vec<_>>()).into_response();
                 if let Some(preview) = preview {
-                    response.headers_mut().insert(WEB_LISTENER_PREVIEW, preview);
+                    response.headers_mut().insert(header, preview);
                 }
                 Ok::<_, ApiError>(response)
             },
@@ -432,11 +441,17 @@ async fn check_change(
             .portforward
             .ok_or(CHECK_UNAVAILABLE)?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
-            let mut findings = check(&state.confirm.store, target, &change.body)?;
+            let (mut findings, receipt) = check(
+                &state.confirm.store,
+                target,
+                &change.body,
+                &state.signing_key,
+            )?;
             if single_enable {
                 findings.extend(traced_risks(&state, &change, client_is_lan));
             }
-            Ok((findings, None))
+            let receipt = findings.is_empty().then_some(receipt).flatten();
+            Ok((findings, receipt))
         })
         .await?;
     }
