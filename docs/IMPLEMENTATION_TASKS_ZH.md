@@ -98,6 +98,8 @@
 
 目录 HTTP-01 的首次签发、账户复用、重启恢复、续期和 Unix 本机证书发布已接入。单监听启用复用绑定预检，与单键批量启用绑定候选票据。该流程仍需关闭动态拓扑、其余传输协议、其他证书签发与部署能力，以及实际平台和上游兼容性剩余验收。[本轮执行记录](EXECUTION.md#核心网关与证书)
 
+Unix 目录模式已接通次 Web 监听器原子热切换和排空。目录 TCP 转发的新连接可切换上游，既有连接保留原目标。目录 Cloudflare DNS-01 已通过泛域名、重启及限定范围的 TXT 清理回环。主监听热切换、UDP 及 L4 监听切换、其余 DNS 供应商和真实网络验收仍待完成。[运行契约与验收](EXECUTION.md#核心网关热切换与目录-dns-01)
+
 ## 协议分流与运行防护
 
 主要改动路径为 [fg-protoroute](../crates/fg-protoroute)、[fg-net](../crates/fg-net)、[fg-guard](../crates/fg-guard)、[fg-knock](../crates/fg-knock) 和 [fg-waf](../crates/fg-waf)。
