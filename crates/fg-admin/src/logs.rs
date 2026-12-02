@@ -16,7 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, oneshot},
     task::spawn_blocking,
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -64,11 +64,11 @@ impl ApiRouter {
                           query: Result<Query<LogQuery>, QueryRejection>| async move {
                         let Query(query) = query.map_err(|_| INVALID)?;
                         let filter = query.filter.into_filter()?;
+                        let (worker, _request) = oneshot::channel::<()>();
                         blocking(query_budget, move || {
-                            let page = query_logs.query_projected(
+                            let page = query_logs.query_projected_cancellable(
                                 module,
-                                query.since,
-                                query.before,
+                                (query.since, query.before),
                                 query.limit,
                                 &filter,
                                 |entry| {
@@ -78,6 +78,7 @@ impl ApiRouter {
                                         Cow::Borrowed(entry)
                                     }
                                 },
+                                || worker.is_closed(),
                             )?;
                             Ok(Json(page.entries).into_response())
                         })

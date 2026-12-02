@@ -1,6 +1,6 @@
 use std::{path::Path, process::Command};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use aws_lc_rs::digest::{SHA256, digest};
 use data_encoding::HEXLOWER;
 use serde_json::Value;
@@ -86,6 +86,19 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         b"this is deliberately invalid config"
     );
     assert_eq!(std::fs::read_dir(config.path())?.count(), 1);
+    let header_name = "x-ferrumgate-web-listener-preview";
+    let response_header = &spec["paths"]["/api/system/access-path/check"]["post"]["responses"]["200"]
+        ["headers"][header_name];
+    assert_eq!(response_header["schema"]["type"], "string");
+    let parameters = spec["paths"]["/api/webservice/listeners-enable"]["put"]["parameters"]
+        .as_array()
+        .context("Web listener batch parameters")?;
+    assert!(parameters.iter().any(|parameter| {
+        parameter["name"] == header_name
+            && parameter["in"] == "header"
+            && parameter["required"] == false
+            && parameter["schema"]["type"] == "string"
+    }));
     check_snapshots(spec, &markdown)?;
     Ok(())
 }

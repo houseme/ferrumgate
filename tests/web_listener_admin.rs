@@ -34,6 +34,7 @@ const LISTENERS: &str = "/api/webservice/listeners";
 const SETTINGS: &str = "/api/webservice/settings";
 const SITES: &str = "/api/webservice/listeners/edge/sites";
 const ACTIVATION: &str = "x-ferrumgate-activation";
+const WEB_PREVIEW: &str = "x-ferrumgate-web-listener-preview";
 const STATS: &str = "/api/webservice/stats";
 
 fn token(tokens: &TokenManager, level: &str) -> Result<String> {
@@ -57,14 +58,7 @@ async fn api(
     token: Option<&str>,
     json: Value,
 ) -> Result<(StatusCode, bool, Value)> {
-    let mut req = request(method, path, "localhost", full(json.to_string()));
-    req.headers_mut()
-        .insert(header::CONTENT_TYPE, "application/json".parse()?);
-    if let Some(token) = token {
-        req.headers_mut()
-            .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-    }
-    let response = send(admin, req).await?;
+    let response = api_response(admin, method, path, token, json, None).await?;
     let status = response.status();
     let activation = response
         .headers()
@@ -72,6 +66,27 @@ async fn api(
         .is_some_and(|value| value == "reload-or-restart");
     let data = response.into_body().collect().await?.to_bytes();
     Ok((status, activation, serde_json::from_slice(&data)?))
+}
+
+async fn api_response(
+    admin: &mut SendRequest<TestBody>,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    json: Value,
+    preview: Option<&str>,
+) -> Result<hyper::Response<hyper::body::Incoming>> {
+    let mut req = request(method, path, "localhost", full(json.to_string()));
+    req.headers_mut()
+        .insert(header::CONTENT_TYPE, "application/json".parse()?);
+    if let Some(token) = token {
+        req.headers_mut()
+            .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+    }
+    if let Some(preview) = preview {
+        req.headers_mut().insert(WEB_PREVIEW, preview.parse()?);
+    }
+    send(admin, req).await
 }
 
 async fn start(
@@ -207,15 +222,19 @@ async fn web_listener_batch_preflight_checks_only_new_bindings_and_leaves_files_
         json!({"error": "batch listener preflight requires PUT"})
     );
 
-    let (status, _, findings) = api(
+    let response = api_response(
         &mut admin,
         Method::POST,
         PREVIEW,
         Some(&session),
         preview(&["edge", "busy", "free"], true),
+        None,
     )
     .await?;
-    assert_eq!(status, StatusCode::OK, "{findings}");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key(WEB_PREVIEW));
+    let findings: Value =
+        serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     let findings = findings.as_array().context("bind findings")?;
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0]["kind"], "listenUnavailable");
@@ -246,7 +265,7 @@ async fn web_listener_batch_preflight_checks_only_new_bindings_and_leaves_files_
         .0,
         StatusCode::BAD_REQUEST
     );
-    let _released = std::net::TcpListener::bind(("127.0.0.1", ports[1]))?;
+    drop(std::net::TcpListener::bind(("127.0.0.1", ports[1]))?);
     let service = SocketAddr::from(([127, 0, 0, 1], ports[0]));
     let mut client = http_client(connect(service).await?).await?;
     assert_eq!(
@@ -255,7 +274,168 @@ async fn web_listener_batch_preflight_checks_only_new_bindings_and_leaves_files_
     );
     assert_eq!(store.load_raw("webservice")?, before);
     assert_eq!(store.versions("webservice")?.len(), history_count);
+
+    async fn receipt(
+        admin: &mut SendRequest<TestBody>,
+        session: &str,
+        candidate: Value,
+    ) -> Result<String> {
+        let response = api_response(
+            admin,
+            Method::POST,
+            "/api/system/access-path/check",
+            Some(session),
+            candidate,
+            None,
+        )
+        .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let tag = response
+            .headers()
+            .get(WEB_PREVIEW)
+            .context("preview receipt")?
+            .to_str()?
+            .to_owned();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.into_body().collect().await?.to_bytes())?,
+            json!([])
+        );
+        Ok(tag)
+    }
+    let tag = receipt(&mut admin, &session, preview(&["free"], true)).await?;
+    let enable = json!({"keys":["free"],"enable":true});
+    const ENABLE: &str = "/api/webservice/listeners-enable";
+    for (candidate, header, expected) in [
+        (enable.clone(), "invalid", StatusCode::BAD_REQUEST),
+        (
+            json!({"keys":["busy"],"enable":true}),
+            tag.as_str(),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"keys":["free"],"enable":false}),
+            tag.as_str(),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let response = api_response(
+            &mut admin,
+            Method::PUT,
+            ENABLE,
+            Some(&session),
+            candidate,
+            Some(header),
+        )
+        .await?;
+        assert_eq!(response.status(), expected);
+        response.into_body().collect().await?;
+    }
+    assert_eq!(store.load_raw("webservice")?, before);
+    assert_eq!(store.versions("webservice")?.len(), history_count);
+
+    let original = String::from_utf8(before.context("saved Web configuration")?)?;
+    let updated = original.replacen("still serving", "live snapshot", 1);
+    assert_ne!(updated, original);
+    assert_eq!(updated.len(), original.len());
+    store.write_raw("webservice", updated.as_bytes())?;
+    let response = api_response(
+        &mut admin,
+        Method::PUT,
+        ENABLE,
+        Some(&session),
+        enable.clone(),
+        Some(&tag),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    response.into_body().collect().await?;
+    assert!(store.raw_matches("webservice", Some(updated.as_bytes()))?);
+    assert_eq!(store.versions("webservice")?.len(), history_count);
+
+    let fresh = receipt(&mut admin, &session, preview(&["free"], true)).await?;
+    let response = api_response(
+        &mut admin,
+        Method::PUT,
+        ENABLE,
+        Some(&session),
+        enable,
+        Some(&fresh),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[ACTIVATION], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&response.into_body().collect().await?.to_bytes())?,
+        json!({"changed":1})
+    );
+    let saved: Value =
+        serde_json::from_slice(&store.load_raw("webservice")?.context("saved candidate")?)?;
+    assert_eq!(saved["listeners"][2]["enable"], true);
+    assert_eq!(
+        saved["listeners"][0]["sites"][0]["textBody"],
+        "live snapshot"
+    );
+    assert_eq!(
+        get(&mut client, "keep.test", "/").await?,
+        (200, Bytes::from_static(b"still serving"))
+    );
+    timeout(DEADLINE, async {
+        loop {
+            let (status, _, audit) = api(
+                &mut admin,
+                Method::GET,
+                "/api/audit?category=change&q=%2Fapi%2Fwebservice%2Flisteners-enable",
+                Some(&session),
+                Value::Null,
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            if audit["total"].as_u64().context("audit total")? >= 5 {
+                let entries = audit["entries"].as_array().context("audit entries")?;
+                assert_eq!(entries.len(), 5);
+                for (entry, status) in entries.iter().zip([200, 409, 409, 409, 400]) {
+                    assert_eq!(entry["actor"], "operator");
+                    assert_eq!(entry["ip"], "127.0.0.1");
+                    assert_eq!(entry["method"], "PUT");
+                    assert_eq!(entry["path"], ENABLE);
+                    assert_eq!(entry["status"], status);
+                }
+                assert!(!audit.to_string().contains(&tag));
+                assert!(!audit.to_string().contains(&fresh));
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("wait for conditional Web save audit entries")??;
+
+    let old_process_tag = receipt(&mut admin, &session, preview(&["free"], true)).await?;
     child.kill().await?;
+    let (mut restarted, _logs, address) = start(directory.path()).await?;
+    let mut admin = http_client(connect(address).await?).await?;
+    let mut client = http_client(connect(service).await?).await?;
+    assert_eq!(
+        get(&mut client, "keep.test", "/").await?,
+        (200, Bytes::from_static(b"live snapshot"))
+    );
+    let new_listener = SocketAddr::from(([127, 0, 0, 1], ports[1]));
+    drop(connect(new_listener).await?);
+
+    // The saved bytes and the requested no-op did not change between
+    // preview and save. The restarted process must still reject the tag.
+    let response = api_response(
+        &mut admin,
+        Method::PUT,
+        ENABLE,
+        Some(&write),
+        json!({"keys":["free"],"enable":true}),
+        Some(&old_process_tag),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    response.into_body().collect().await?;
+    restarted.kill().await?;
     Ok(())
 }
 

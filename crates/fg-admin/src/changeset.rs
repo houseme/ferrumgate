@@ -8,7 +8,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use axum::{
     Extension, Json,
     extract::ConnectInfo,
-    http::{Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode},
+    response::IntoResponse,
 };
 use fg_core::access_path::{self, AccessPath, Change, HopRegistry, PathRisk, SavedConfig};
 use fg_core::apply_hold::{AlreadyPending, ApplyHold};
@@ -36,8 +37,12 @@ const CHECK_UNAVAILABLE: ApiError = ApiError::new(
 const PATH_CHECK_BUSY: ApiError =
     ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "candidate preview is busy");
 
+pub const WEB_LISTENER_PREVIEW: &str = "x-ferrumgate-web-listener-preview";
+
+type PathCheck = (Vec<PathRisk>, Option<HeaderValue>);
+
 pub type ListenerBatchCheck =
-    fn(&fg_config::ConfigStore, &serde_json::Value) -> Result<Vec<PathRisk>, ApiError>;
+    fn(&fg_config::ConfigStore, &serde_json::Value, &[u8]) -> Result<PathCheck, ApiError>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PortforwardListenerCandidate {
@@ -266,7 +271,9 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
             Method::POST,
             "/api/system/access-path/check",
             "Check a candidate change against the access path",
-            RouteModels::default().response::<Vec<RiskView>>(),
+            RouteModels::default()
+                .response::<Vec<RiskView>>()
+                .response_header(WEB_LISTENER_PREVIEW, "Receipt for the Web listener batch candidate when preflight produced no findings"),
             move |source: Option<Extension<ClientAddr>>,
                   peer: Option<Extension<ConnectInfo<SocketAddr>>>,
                   gateway: Option<Extension<ViaGateway>>,
@@ -304,9 +311,14 @@ pub(super) fn mount(router: ApiRouter, state: Arc<ChangesetState>) -> ApiRouter 
                     peer.map(|Extension(ConnectInfo(peer))| peer),
                     gateway.is_some(),
                 );
-                let risks =
+                let (risks, preview) =
                     check_change(path_check, &path_checks, request, method, client_is_lan).await?;
-                Ok::<_, ApiError>(Json(risks.iter().map(RiskView::from).collect::<Vec<_>>()))
+                let mut response =
+                    Json(risks.iter().map(RiskView::from).collect::<Vec<_>>()).into_response();
+                if let Some(preview) = preview {
+                    response.headers_mut().insert(WEB_LISTENER_PREVIEW, preview);
+                }
+                Ok::<_, ApiError>(response)
             },
         )
 }
@@ -338,7 +350,7 @@ async fn check_change(
     request: AccessCheckRequest,
     method: &'static str,
     client_is_lan: bool,
-) -> Result<Vec<PathRisk>, ApiError> {
+) -> Result<PathCheck, ApiError> {
     let change = Change {
         method,
         path: request.path,
@@ -356,7 +368,7 @@ async fn check_change(
             .webservice
             .ok_or(CHECK_UNAVAILABLE)?;
         return run_blocking(path_checks, PATH_CHECK_BUSY, move || {
-            check(&state.confirm.store, &change.body)
+            check(&state.confirm.store, &change.body, &state.signing_key)
         })
         .await?;
     }
@@ -395,7 +407,7 @@ async fn check_change(
             if single_enable {
                 findings.extend(traced_risks(&state, &change, client_is_lan));
             }
-            Ok(findings)
+            Ok((findings, None))
         })
         .await?;
     }
@@ -403,17 +415,20 @@ async fn check_change(
         // These settings flags have no rule key, enable switch or listener.
         // Their risks do not depend on any hop or on a socket probe.
         let saved = saved_config(&state.settings, &state.admin_listen);
-        return Ok(access_path::risks(
-            &AccessPath::default(),
-            &change,
-            &saved,
-            client_is_lan,
-            false,
-            &|_| Err("candidate has no listener probe".to_owned()),
+        return Ok((
+            access_path::risks(
+                &AccessPath::default(),
+                &change,
+                &saved,
+                client_is_lan,
+                false,
+                &|_| Err("candidate has no listener probe".to_owned()),
+            ),
+            None,
         ));
     }
     run_blocking(path_checks, PATH_CHECK_BUSY, move || {
-        traced_risks(&state, &change, client_is_lan)
+        (traced_risks(&state, &change, client_is_lan), None)
     })
     .await
 }
@@ -515,7 +530,7 @@ mod tests {
         };
         let budget = Arc::new(Semaphore::new(1));
         let _occupied = budget.clone().try_acquire_owned()?;
-        let risks = check_change(
+        let (risks, preview) = check_change(
             state.clone(),
             &budget,
             request(json!({"lanOnly":true, "forceHTTPS":true})),
@@ -524,6 +539,7 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(preview.is_none());
         let kinds: Vec<_> = risks.iter().map(|risk| risk.kind.as_str()).collect();
         assert_eq!(kinds, ["lanOnly", "forceHttps"]);
 
