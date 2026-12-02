@@ -796,10 +796,66 @@ fn openwrt_packages_arch_all_with_arch_check() {
 }
 
 #[test]
+fn openwrt_staging_checks_elf_machine_class_and_endianness() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let binary = temp.path().join("fgate");
+    let staged = temp.path().join("stage");
+    let payload = staged.join("rootfs/usr/bin/fgate");
+    for (target, class, endian, machine) in [
+        ("openwrt-amd64", 2, 1, 62),
+        ("openwrt-arm64", 2, 1, 183),
+        ("openwrt-arm", 1, 1, 40),
+        ("openwrt-mipsle", 1, 1, 8),
+        ("openwrt-mips", 1, 2, 8),
+        ("openwrt-riscv64", 2, 1, 243),
+    ] {
+        let arch = find_openwrt_arch(target).expect("known OpenWrt target");
+        let valid = openwrt_elf_header(class, endian, machine);
+        std::fs::write(&binary, &valid)?;
+        stage_openwrt_tree(&binary, "v0.5.4", arch, &staged, None)?;
+        assert_eq!(std::fs::read(&payload)?, valid);
+        for invalid in [
+            openwrt_elf_header(class, endian, 3),
+            openwrt_elf_header(3 - class, endian, machine),
+            openwrt_elf_header(class, 3 - endian, machine),
+            valid[..valid.len() - 1].to_vec(),
+            b"unexpected binary format".to_vec(),
+        ] {
+            std::fs::write(&binary, invalid)?;
+            let error = stage_openwrt_tree(&binary, "v0.5.4", arch, &staged, None).unwrap_err();
+            assert!(format!("{error:#}").contains("ELF"), "{error:#}");
+            assert_eq!(std::fs::read(&payload)?, valid);
+        }
+    }
+    Ok(())
+}
+
+fn openwrt_elf_header(class: u8, endian: u8, machine: u16) -> Vec<u8> {
+    let (size, header_size_offset) = if class == 1 { (52, 40) } else { (64, 52) };
+    let encode = if endian == 1 {
+        u16::to_le_bytes
+    } else {
+        u16::to_be_bytes
+    };
+    let mut header = vec![0; size];
+    header[..7].copy_from_slice(&[0x7f, b'E', b'L', b'F', class, endian, 1]);
+    header[16..18].copy_from_slice(&encode(2));
+    header[18..20].copy_from_slice(&encode(machine));
+    let version = if endian == 1 {
+        1_u32.to_le_bytes()
+    } else {
+        1_u32.to_be_bytes()
+    };
+    header[20..24].copy_from_slice(&version);
+    header[header_size_offset..header_size_offset + 2].copy_from_slice(&encode(size as u16));
+    header
+}
+
+#[test]
 fn openwrt_keep_d_preserves_config_dir() {
     let temp = TempDir::new().expect("tempdir");
     let bin = temp.path().join("fgate");
-    std::fs::write(&bin, b"elf").unwrap();
+    std::fs::write(&bin, openwrt_elf_header(2, 1, 183)).unwrap();
     let stage = temp.path().join("openwrt-stage");
     let arch = find_openwrt_arch("openwrt-arm64").unwrap();
 
@@ -828,7 +884,7 @@ fn openwrt_cli_stages_the_published_management_ui_and_rejects_partial_updates() 
     let binary = temp.path().join("fgate");
     let bundle = temp.path().join("published ui");
     let out = temp.path().join("dist");
-    std::fs::write(&binary, b"fixture executable")?;
+    std::fs::write(&binary, openwrt_elf_header(2, 1, 183))?;
     write_admin_ui_fixture(&bundle);
     let staged = out.join("stage-openwrt-arm64/rootfs/usr/share/ferrumgate/admin-ui");
     let run = || {
@@ -853,6 +909,15 @@ fn openwrt_cli_stages_the_published_management_ui_and_rejects_partial_updates() 
         assert_eq!(std::fs::read(&asset)?, name.as_bytes());
         assert_eq!(asset.metadata()?.permissions().mode() & 0o777, 0o644);
     }
+
+    std::fs::write(&binary, openwrt_elf_header(2, 1, 62))?;
+    let mismatched_binary = run()?;
+    assert!(!mismatched_binary.status.success());
+    assert!(
+        String::from_utf8_lossy(&mismatched_binary.stderr).contains("ELF machine does not match")
+    );
+    assert_eq!(std::fs::read(staged.join("index.html"))?, b"index.html");
+    std::fs::write(&binary, openwrt_elf_header(2, 1, 183))?;
 
     // A changed index with a missing required asset must leave the previous stage usable.
     std::fs::write(bundle.join("index.html"), b"updated index")?;
