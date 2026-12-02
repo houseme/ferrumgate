@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 mod panel_admin;
+mod shared_auth;
 
 const CONFIG: &str = "webservice";
 const ACTIVATION: &str = "x-ferrumgate-activation";
@@ -96,6 +97,7 @@ pub(super) fn mount(router: ApiRouter, store: Arc<ConfigStore>) -> ApiRouter {
         workers: Arc::new(Semaphore::new(4)),
     });
     let router = panel_admin::mount(router, state.clone());
+    let router = shared_auth::mount(router, state.clone());
     router
         .upload_route(
             Method::POST,
@@ -566,6 +568,7 @@ enum ConfigChange {
     Unchanged,
     Metadata,
     Runtime,
+    Restart,
 }
 
 async fn edit_config<T>(
@@ -613,11 +616,12 @@ where
         };
         let previous = restart_settings(&config);
         let (value, changed) = apply(&mut config)?;
-        let activation = if restart_settings(&config) == previous {
-            "reload-or-restart"
-        } else {
-            "restart"
-        };
+        let activation =
+            if changed != ConfigChange::Restart && restart_settings(&config) == previous {
+                "reload-or-restart"
+            } else {
+                "restart"
+            };
         Ok::<_, routes::Failure>((raw, config, value, changed, activation, permit))
     })
     .await;
@@ -629,7 +633,7 @@ where
     if changed == ConfigChange::Unchanged {
         return value.into_response();
     }
-    if changed == ConfigChange::Runtime
+    if matches!(changed, ConfigChange::Runtime | ConfigChange::Restart)
         && let Err(error) = routes::check_candidate(&config).await
     {
         return candidate_error(error);
@@ -644,7 +648,7 @@ where
     match saved {
         Ok(Ok(Some(saved))) => {
             let mut response = value.into_response();
-            if changed == ConfigChange::Runtime && saved.changed {
+            if matches!(changed, ConfigChange::Runtime | ConfigChange::Restart) && saved.changed {
                 response
                     .headers_mut()
                     .insert(ACTIVATION, HeaderValue::from_static(activation));
