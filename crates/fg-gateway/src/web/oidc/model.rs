@@ -17,6 +17,8 @@ pub const DISCOVERY_PATH: &str = "/.well-known/openid-configuration";
 pub const AUTHORIZE_PATH: &str = "/__gately_oidc/authorize";
 /// Token endpoint path.
 pub const TOKEN_PATH: &str = "/__gately_oidc/token";
+/// Refresh token revocation endpoint path for authenticated confidential clients.
+pub const REVOKE_PATH: &str = "/__gately_oidc/revoke";
 /// UserInfo endpoint path.
 pub const USERINFO_PATH: &str = "/__gately_oidc/userinfo";
 /// JSON Web Key Set endpoint path.

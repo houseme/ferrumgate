@@ -9,6 +9,7 @@
 //! - `/__gately_oidc/jwks` — Public RSA JWK Set (CORS enabled)
 //! - `/__gately_oidc/authorize` — Authorization Code + PKCE S256 endpoint
 //! - `/__gately_oidc/token` — Token & Refresh endpoint (CORS enabled, 64 KiB cap)
+//! - `/__gately_oidc/revoke` — Confidential client refresh-token revocation over HTTPS
 //! - `/__gately_oidc/userinfo` — Bearer RS256 UserInfo endpoint (CORS enabled)
 //! - `/__gately_oidc/logout` — RP-Initiated Logout endpoint
 //! - `/__gately_oidc/login` — Virtual-site login page for shared users (+ TOTP & SSO)
@@ -56,7 +57,8 @@ use authorize::sign_reauth_token;
 use keys::{KeyError, KeyPair};
 use model::{
     AUTHORIZE_PATH, DISCOVERY_PATH, JWKS_PATH, LOGIN_PATH, LOGOUT_PATH, MAX_FORM_BYTES, OIDC_PATH,
-    OIDC_SESSION_COOKIE, OIDC_TOTP_COOKIE, OidcSettings, REAUTH_PARAM, TOKEN_PATH, USERINFO_PATH,
+    OIDC_SESSION_COOKIE, OIDC_TOTP_COOKIE, OidcSettings, REAUTH_PARAM, REVOKE_PATH, TOKEN_PATH,
+    USERINFO_PATH,
 };
 use revocation::Revocation;
 use validate::{ParsedIssuer, parse_issuer};
@@ -469,6 +471,9 @@ impl OidcProvider {
             }
             TOKEN_PATH => {
                 token::handle_token(req, &guard, key_pair, &issuer.canonical, &self.revocation)
+            }
+            REVOKE_PATH if issuer.is_https() => {
+                token::handle_revoke(req, &guard.settings.clients, &self.revocation)
             }
             USERINFO_PATH => userinfo::handle_userinfo(
                 req,

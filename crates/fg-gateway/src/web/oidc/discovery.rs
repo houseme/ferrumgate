@@ -5,13 +5,14 @@ use serde_json::{Value, json};
 
 use super::keys::KeyPair;
 use super::model::{
-    AUTHORIZE_PATH, JWKS_PATH, LOGOUT_PATH, SUPPORTED_SCOPES, TOKEN_PATH, USERINFO_PATH,
+    AUTHORIZE_PATH, JWKS_PATH, LOGOUT_PATH, REVOKE_PATH, SUPPORTED_SCOPES, TOKEN_PATH,
+    USERINFO_PATH,
 };
 use super::{OidcRequest, OidcResponse, cors_preflight_response, json_response_with_cors};
 
 /// Builds the OpenID Connect Discovery 1.0 metadata document for `issuer`.
 pub fn discovery_document(issuer: &str) -> Value {
-    json!({
+    let mut document = json!({
         "issuer": issuer,
         "authorization_endpoint": format!("{issuer}{AUTHORIZE_PATH}"),
         "token_endpoint": format!("{issuer}{TOKEN_PATH}"),
@@ -47,7 +48,13 @@ pub fn discovery_document(issuer: &str) -> Value {
             "groups"
         ],
         "code_challenge_methods_supported": ["S256"]
-    })
+    });
+    if issuer.starts_with("https://") {
+        document["revocation_endpoint"] = json!(format!("{issuer}{REVOKE_PATH}"));
+        document["revocation_endpoint_auth_methods_supported"] =
+            json!(["client_secret_basic", "client_secret_post"]);
+    }
+    document
 }
 
 /// Handles `/.well-known/openid-configuration` (GET / HEAD / OPTIONS).
@@ -101,6 +108,14 @@ mod tests {
             "https://auth.example.com:8443/__gately_oidc/token"
         );
         assert_eq!(
+            doc["revocation_endpoint"],
+            "https://auth.example.com:8443/__gately_oidc/revoke"
+        );
+        assert_eq!(
+            doc["revocation_endpoint_auth_methods_supported"],
+            json!(["client_secret_basic", "client_secret_post"])
+        );
+        assert_eq!(
             doc["userinfo_endpoint"],
             "https://auth.example.com:8443/__gately_oidc/userinfo"
         );
@@ -131,5 +146,10 @@ mod tests {
             json!(["client_secret_basic", "client_secret_post", "none"])
         );
         assert_eq!(doc["code_challenge_methods_supported"], json!(["S256"]));
+        assert!(
+            discovery_document("http://localhost")
+                .get("revocation_endpoint")
+                .is_none()
+        );
     }
 }

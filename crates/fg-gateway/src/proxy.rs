@@ -1487,6 +1487,7 @@ async fn serve_oidc(
             target.path(),
             oidc_paths::LOGIN_PATH
                 | oidc_paths::TOKEN_PATH
+                | oidc_paths::REVOKE_PATH
                 | oidc_paths::USERINFO_PATH
                 | oidc_paths::LOGOUT_PATH
         ) {

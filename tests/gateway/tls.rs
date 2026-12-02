@@ -9,13 +9,19 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
     use anyhow::Context as _;
     use fg_gateway::web::oidc::{keys::KeyPair, model::*, token::compute_pkce_s256};
     use http_body_util::BodyExt as _;
-    use hyper::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE};
+    use hyper::header::{
+        AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE,
+    };
     use serde_json::{Value, json};
 
     const HOST: &str = "identity.test";
     const REDIRECT: &str = "https://application.test/callback";
     const ENCODED_REDIRECT: &str = "https%3A%2F%2Fapplication.test%2Fcallback";
     const VERIFIER: &str = "verifier-identifier-oidc-fixture-0123456789-ABCDEFG";
+    const SECRET: &str = "fixture-oidc-client-secret";
+    const OTHER_SECRET: &str = "fixture-oidc-other-secret";
+    // HTTP Basic encoding of the synthetic local-confidential client credentials.
+    const BASIC: &str = "Basic bG9jYWwtY29uZmlkZW50aWFsOmZpeHR1cmUtb2lkYy1jbGllbnQtc2VjcmV0";
     let directory = tempfile::tempdir()?;
     let ca = Ca::new()?;
     let identity = ca.identity(HOST)?;
@@ -37,7 +43,11 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
             "authUsers":[{"id":"u1","name":"alice","password":bcrypt::hash("fixture-password-oidc", 4)?}],
             "oidc":{"enable":true,"issuer":issuer,"signingKey":signing.to_pem(),
                 "clients":[{"id":"local-app","name":"Fixture app","public":true,
-                    "redirectUris":[REDIRECT]}]}
+                    "redirectUris":[REDIRECT]},
+                    {"id":"local-confidential","secret":bcrypt::hash(SECRET, 4)?,
+                        "redirectUris":[REDIRECT]},
+                    {"id":"local-other","secret":bcrypt::hash(OTHER_SECRET, 4)?,
+                        "redirectUris":[REDIRECT]}]}
         },
         "listeners":[
             {"key":"plain","enable":true,"listenIp":"127.0.0.1","port":ports[0]},
@@ -75,6 +85,15 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
         403
     );
     assert_eq!(
+        send(
+            &mut plain,
+            request(Method::POST, REVOKE_PATH, HOST, full(""))
+        )
+        .await?
+        .status(),
+        403
+    );
+    assert_eq!(
         get(&mut plain, "elsewhere.test", DISCOVERY_PATH).await?.0,
         404
     );
@@ -88,6 +107,14 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
     assert_eq!(status, 200);
     let discovery: Value = serde_json::from_slice(&body)?;
     assert_eq!(discovery["issuer"], issuer);
+    assert_eq!(
+        discovery["revocation_endpoint"],
+        format!("{issuer}{REVOKE_PATH}")
+    );
+    assert_eq!(
+        discovery["revocation_endpoint_auth_methods_supported"],
+        json!(["client_secret_basic", "client_secret_post"])
+    );
     assert_eq!(get(&mut secure, &authority, "/").await?.1, "site");
     assert_eq!(get(&mut secure, HOST, DISCOVERY_PATH).await?.0, 421);
     let mut other = http_client(
@@ -175,6 +202,99 @@ async fn directory_oidc_uses_tls_issuer_and_rotates_live_signing_state() -> Resu
         request
     };
     assert_eq!(send(&mut secure, userinfo()).await?.status(), 200);
+
+    let mut authorization = request(
+        Method::GET,
+        &format!(
+            "{AUTHORIZE_PATH}?client_id=local-confidential&redirect_uri={ENCODED_REDIRECT}&response_type=code&scope=openid%20offline_access"
+        ),
+        &authority,
+        full(""),
+    );
+    authorization.headers_mut().insert(COOKIE, session.parse()?);
+    let authorized = send(&mut secure, authorization).await?;
+    assert_eq!(authorized.status(), 302);
+    let code = authorized.headers()[LOCATION]
+        .to_str()?
+        .strip_prefix(REDIRECT)
+        .and_then(|query| query.strip_prefix("?code="))
+        .context("confidential client callback code")?;
+    let post_form = |path, body: String| {
+        let mut req = request(Method::POST, path, &authority, full(body));
+        req.headers_mut().insert(
+            CONTENT_TYPE,
+            "application/x-www-form-urlencoded".parse().unwrap(),
+        );
+        req
+    };
+    let exchanged = send(
+        &mut secure,
+        post_form(
+            TOKEN_PATH,
+            format!("grant_type=authorization_code&client_id=local-confidential&client_secret={SECRET}&redirect_uri={ENCODED_REDIRECT}&code={code}"),
+        ),
+    )
+    .await?;
+    assert_eq!(exchanged.status(), 200);
+    let tokens: Value = serde_json::from_slice(&exchanged.into_body().collect().await?.to_bytes())?;
+    let refresh = tokens["refresh_token"].as_str().context("refresh token")?;
+    let refresh_request = || {
+        post_form(
+            TOKEN_PATH,
+            format!(
+                "grant_type=refresh_token&client_id=local-confidential&client_secret={SECRET}&refresh_token={refresh}"
+            ),
+        )
+    };
+
+    for (body, status) in [
+        (format!("client_id=local-confidential&token={refresh}"), 401),
+        (format!("client_id=local-app&token={refresh}"), 400),
+        (
+            format!("client_id=local-other&client_secret={OTHER_SECRET}&token={refresh}"),
+            200,
+        ),
+        (
+            format!("client_id=local-confidential&client_secret={SECRET}&token=unknown"),
+            200,
+        ),
+    ] {
+        let response = send(&mut secure, post_form(REVOKE_PATH, body)).await?;
+        assert_eq!(response.status(), status);
+        let body = response.into_body().collect().await?.to_bytes();
+        assert!(!String::from_utf8_lossy(&body).contains(refresh));
+    }
+    let refreshed = send(&mut secure, refresh_request()).await?;
+    assert_eq!(refreshed.status(), 200);
+    let refreshed: Value =
+        serde_json::from_slice(&refreshed.into_body().collect().await?.to_bytes())?;
+    assert_eq!(refreshed["refresh_token"], refresh);
+
+    for _ in 0..2 {
+        let mut revoke = post_form(
+            REVOKE_PATH,
+            format!("token={refresh}&token_type_hint=access_token"),
+        );
+        revoke.headers_mut().insert(AUTHORIZATION, BASIC.parse()?);
+        let response = send(&mut secure, revoke).await?;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert!(response.into_body().collect().await?.to_bytes().is_empty());
+    }
+    let rejected = send(&mut secure, refresh_request()).await?;
+    assert_eq!(rejected.status(), 400);
+    let error: Value = serde_json::from_slice(&rejected.into_body().collect().await?.to_bytes())?;
+    assert_eq!(error["error"], "invalid_grant");
+    let mut prior_access = request(Method::GET, USERINFO_PATH, &authority, full(""));
+    prior_access.headers_mut().insert(
+        AUTHORIZATION,
+        format!(
+            "Bearer {}",
+            refreshed["access_token"].as_str().context("access token")?
+        )
+        .parse()?,
+    );
+    assert_eq!(send(&mut secure, prior_access).await?.status(), 200);
 
     config["listeners"][1]["sites"][0]["textBody"] = json!("updated site");
     write(gateway.dir.path(), &config)?;

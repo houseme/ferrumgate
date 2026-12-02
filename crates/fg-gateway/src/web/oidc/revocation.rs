@@ -308,6 +308,18 @@ impl Revocation {
         self.lock().refresh_tokens.remove(token);
     }
 
+    /// Invalidates only a refresh token issued to the authenticated client.
+    pub(super) fn revoke_refresh_token(&self, client_id: &str, token: &str) {
+        let mut guard = self.lock();
+        if guard
+            .refresh_tokens
+            .get(token)
+            .is_some_and(|record| record.client_id == client_id)
+        {
+            guard.refresh_tokens.remove(token);
+        }
+    }
+
     /// Looks up a refresh token without rotating it or sliding its expiry.
     /// Returns `None` if unknown, expired, or revoked.
     pub fn lookup_refresh_token(&self, token: &str, now_secs: i64) -> Option<RefreshToken> {

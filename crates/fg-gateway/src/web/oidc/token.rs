@@ -89,6 +89,69 @@ pub fn handle_token(
     }
 }
 
+/// Handles confidential client refresh-token revocation (RFC 7009).
+pub(super) fn handle_revoke(
+    req: &OidcRequest<'_>,
+    clients: &[OidcClient],
+    revocation: &Revocation,
+) -> OidcResponse {
+    if !req.is_tls {
+        return oauth_error(
+            403,
+            "invalid_request",
+            "HTTPS is required for revocation",
+            false,
+        );
+    }
+    if req.method == "OPTIONS" {
+        return cors_preflight_response(TOKEN_CORS_METHODS);
+    }
+    if req.method != "POST" {
+        return OidcResponse::method_not_allowed(TOKEN_CORS_METHODS);
+    }
+    if req.body.len() > MAX_FORM_BYTES {
+        return oauth_error(413, "invalid_request", "request body exceeds 64 KiB", false);
+    }
+
+    let form = parse_form_params(req.body);
+    if ["token", "token_type_hint", "client_id", "client_secret"]
+        .iter()
+        .any(|key| form.iter().filter(|(name, _)| name == key).nth(1).is_some())
+    {
+        return oauth_error(400, "invalid_request", "duplicate form parameter", false);
+    }
+    let Some((_, token)) = form
+        .iter()
+        .find(|(name, value)| name == "token" && !value.is_empty())
+    else {
+        return oauth_error(400, "invalid_request", "token is required", false);
+    };
+    let (client, _) = match authenticate_client(req, &form, clients) {
+        Ok(authenticated) => authenticated,
+        Err(error) => return error,
+    };
+    if client.public {
+        return oauth_error(
+            400,
+            "unauthorized_client",
+            "public clients do not hold refresh tokens",
+            false,
+        );
+    }
+
+    // The token type hint is advisory. Unknown tokens and ownership mismatches
+    // deliberately receive the same success response as a valid revocation.
+    revocation.revoke_refresh_token(&client.id, token);
+    OidcResponse {
+        status: 200,
+        headers: vec![
+            ("Cache-Control".to_owned(), NO_STORE.to_owned()),
+            ("Access-Control-Allow-Origin".to_owned(), "*".to_owned()),
+        ],
+        body: Vec::new(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_authorization_code(
     client: &OidcClient,
