@@ -207,7 +207,10 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
         (method, path),
         (
             &Method::PUT,
-            "/api/easytier/settings" | "/api/tailscale/settings" | "/api/netbird/settings"
+            "/api/easytier/settings"
+                | "/api/tailscale/settings"
+                | "/api/netbird/settings"
+                | "/api/cloudflared/settings/activation"
         ) | (&Method::GET, "/api/backup/secrets")
             | (&Method::POST, "/api/backup/retention-preview")
             | (&Method::POST, "/api/system/public-ip" | "/api/fileusers")

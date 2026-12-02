@@ -9,7 +9,7 @@ use fg_auth::{
 };
 use fg_config::ConfigStore;
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Request, StatusCode, body::Bytes, header};
+use hyper::{HeaderMap, Method, Request, StatusCode, body::Bytes, header};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -22,6 +22,7 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const TUNNELS: &str = "/api/cloudflared/tunnels";
+const ACTIVATION: &str = "/api/cloudflared/settings/activation";
 
 async fn start(store: &ConfigStore) -> Result<(Child, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -73,6 +74,17 @@ async fn request_with_credentials(
     credentials: Option<(header::HeaderName, String)>,
     body: Option<Value>,
 ) -> Result<(StatusCode, Value)> {
+    let (status, _, value) = request_with_headers(admin, method, path, credentials, body).await?;
+    Ok((status, value))
+}
+
+async fn request_with_headers(
+    admin: SocketAddr,
+    method: Method,
+    path: &str,
+    credentials: Option<(header::HeaderName, String)>,
+    body: Option<Value>,
+) -> Result<(StatusCode, HeaderMap, Value)> {
     timeout(DEADLINE, async move {
         let stream = TcpStream::connect(admin).await?;
         let (mut sender, connection) =
@@ -93,14 +105,14 @@ async fn request_with_credentials(
             Bytes::new()
         };
         let response = sender.send_request(builder.body(Full::new(bytes))?).await?;
-        let status = response.status();
-        let bytes = response.into_body().collect().await?.to_bytes();
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await?.to_bytes();
         let json = if bytes.is_empty() {
             Value::Null
         } else {
             serde_json::from_slice(&bytes)?
         };
-        Ok((status, json))
+        Ok((parts.status, parts.headers, json))
     })
     .await?
 }
@@ -139,6 +151,7 @@ async fn cloudflared_inventory_is_opt_in_scoped_and_excludes_tunnel_credentials(
     let (status, openapi) = request(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert!(openapi["paths"][TUNNELS].is_null());
+    assert!(openapi["paths"][ACTIVATION].is_null());
     child.kill().await?;
 
     store.save(
@@ -199,6 +212,14 @@ async fn cloudflared_inventory_is_opt_in_scoped_and_excludes_tunnel_credentials(
     assert!(openapi["paths"]["/api/cloudflared/tunnels/{key}/secrets"].is_null());
     assert!(openapi["paths"]["/api/cloudflared/tunnels/{key}/ingress"].is_null());
     assert!(openapi["paths"]["/api/cloudflared/install"].is_null());
+    assert_eq!(
+        openapi["paths"][ACTIVATION]["get"]["x-required-scope"],
+        "cloudflared:read"
+    );
+    assert_eq!(
+        openapi["paths"][ACTIVATION]["put"]["x-token-allowed"],
+        false
+    );
     assert_eq!(store.load_raw("cloudflared")?, original);
     assert!(!store.dir().join("bin").exists());
     child.kill().await?;
@@ -271,9 +292,13 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
     store.save(
         "cloudflared",
         &json!({
-            "manageTunnel": true, "settings": {"binPath": executable}, "tunnels": [tunnel],
+            "manageTunnel": quick, "settings": {"binPath": executable}, "tunnels": [tunnel],
         }),
     )?;
+
+    if !quick {
+        stage_connector_activation(&store, &read, &write, &cookie).await?;
+    }
 
     let (mut child, admin) = start(&store).await?;
     let (code, blocked) = request(admin, Method::GET, STATUS, Some(&read)).await?;
@@ -367,7 +392,7 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
         admin,
         Method::PUT,
         "/api/system/settings",
-        Some((header::COOKIE, cookie)),
+        Some((header::COOKIE, cookie.clone())),
         Some(json!({"restrictOutbound": false})),
     )
     .await?;
@@ -425,6 +450,20 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
         assert_eq!(record["args"][7], "http://127.0.0.1:8080/");
     } else {
         assert_eq!(record["args"][6], "run");
+        let (code, view) = request(admin, Method::GET, ACTIVATION, Some(&read)).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(view["savedManageTunnel"], true);
+        assert_eq!(view["loadedManageTunnel"], true);
+        let (code, headers, state) =
+            set_activation(admin, Some((header::COOKIE, cookie)), &view, false).await?;
+        assert_eq!(code, StatusCode::OK, "{state}");
+        assert_eq!(headers["x-ferrumgate-activation"], "restart");
+        assert_eq!(
+            state,
+            json!({"savedManageTunnel":false,"loadedManageTunnel":true})
+        );
+        let (_, current) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+        assert_eq!(current["connector"]["pid"], pid);
     }
 
     assert!(
@@ -443,5 +482,111 @@ async fn managed_cloudflared(quick: bool) -> Result<()> {
             .await?
             .success()
     );
+    if !quick {
+        let (mut restarted, admin) = start(&store).await?;
+        let (code, view) = request(admin, Method::GET, ACTIVATION, Some(&read)).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(view["savedManageTunnel"], false);
+        assert_eq!(view["loadedManageTunnel"], false);
+        let (_, current) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+        assert!(current["connector"].is_null());
+        restarted.kill().await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn set_activation(
+    admin: SocketAddr,
+    credentials: Option<(header::HeaderName, String)>,
+    view: &Value,
+    manage_tunnel: bool,
+) -> Result<(StatusCode, HeaderMap, Value)> {
+    request_with_headers(
+        admin,
+        Method::PUT,
+        ACTIVATION,
+        credentials,
+        Some(json!({"manageTunnel":manage_tunnel,"revision":view["revision"]})),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn stage_connector_activation(
+    store: &ConfigStore,
+    read: &str,
+    write: &str,
+    cookie: &str,
+) -> Result<()> {
+    let (mut child, admin) = start(store).await?;
+    let session = Some((header::COOKIE, cookie.to_owned()));
+    let (code, initial) = request(admin, Method::GET, ACTIVATION, Some(read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(initial["savedManageTunnel"], false);
+    assert_eq!(initial["loadedManageTunnel"], false);
+    assert_eq!(initial["revision"].as_str().map(str::len), Some(43));
+
+    let (code, _, _) = set_activation(admin, None, &initial, true).await?;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    let (code, _, _) = set_activation(
+        admin,
+        Some((header::AUTHORIZATION, format!("Bearer {write}"))),
+        &initial,
+        true,
+    )
+    .await?;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    let (code, headers, state) = set_activation(admin, session.clone(), &initial, false).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        state,
+        json!({"savedManageTunnel":false,"loadedManageTunnel":false})
+    );
+    assert!(!headers.contains_key("x-ferrumgate-activation"));
+    assert!(store.versions("cloudflared")?.is_empty());
+
+    let mut candidate: Value =
+        serde_json::from_slice(&store.load_raw("cloudflared")?.context("configuration")?)?;
+    candidate["tunnels"][0]["extraArgs"] = json!(["--fixture-invalid"]);
+    store.save("cloudflared", &candidate)?;
+    let (code, _, _) = set_activation(admin, session.clone(), &initial, true).await?;
+    assert_eq!(code, StatusCode::PRECONDITION_FAILED);
+    let (code, invalid) = request(admin, Method::GET, ACTIVATION, Some(read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    let (code, _, error) = set_activation(admin, session.clone(), &invalid, true).await?;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(!error.to_string().contains("fixture-invalid"));
+    let saved: Value =
+        serde_json::from_slice(&store.load_raw("cloudflared")?.context("configuration")?)?;
+    assert_eq!(saved, candidate);
+
+    candidate["tunnels"][0]["extraArgs"] = json!([]);
+    store.save("cloudflared", &candidate)?;
+    let previous = store
+        .load_raw("cloudflared")?
+        .context("configuration before enable")?;
+    let (code, ready) = request(admin, Method::GET, ACTIVATION, Some(read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    let (code, headers, state) = set_activation(admin, session, &ready, true).await?;
+    assert_eq!(code, StatusCode::OK, "{state}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        state,
+        json!({"savedManageTunnel":true,"loadedManageTunnel":false})
+    );
+    let (_, status) = request(admin, Method::GET, "/api/cloudflared/status", Some(read)).await?;
+    assert!(status["connector"].is_null());
+    let updated: Value =
+        serde_json::from_slice(&store.load_raw("cloudflared")?.context("configuration")?)?;
+    candidate["manageTunnel"] = true.into();
+    assert_eq!(updated, candidate);
+    let versions = store.versions("cloudflared")?;
+    assert_eq!(versions.len(), 1);
+    assert_eq!(
+        store.read_version("cloudflared", &versions[0].id)?,
+        previous
+    );
+    child.kill().await?;
     Ok(())
 }

@@ -42,6 +42,27 @@ impl CloudflaredInventory {
         Ok(Some((inventory, managed)))
     }
 
+    /// Decodes one explicit configuration using the same limits as startup.
+    pub fn decode_config(bytes: &[u8]) -> Result<FileConfig> {
+        ensure!(
+            bytes.len() <= MAX_INVENTORY_CONFIG_BYTES,
+            "cloudflared.json exceeds the 1 MiB inventory limit"
+        );
+        let config: FileConfig = serde_json::from_slice(bytes).map_err(|error| {
+            anyhow!(
+                "invalid cloudflared.json at line {}, column {}",
+                error.line(),
+                error.column()
+            )
+        })?;
+        ensure!(
+            config.tunnels.len() <= limits::TUNNELS_MAX,
+            "cloudflared.json exceeds the {}-tunnel inventory limit",
+            limits::TUNNELS_MAX
+        );
+        Ok(config)
+    }
+
     fn from_config(config: &FileConfig) -> Self {
         Self {
             tunnels: config
@@ -63,23 +84,7 @@ fn load_config(store: &ConfigStore) -> Result<Option<FileConfig>> {
     let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
         return Ok(None);
     };
-    ensure!(
-        bytes.len() <= MAX_INVENTORY_CONFIG_BYTES,
-        "cloudflared.json exceeds the 1 MiB inventory limit"
-    );
-    let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
-        anyhow!(
-            "invalid cloudflared.json at line {}, column {}",
-            error.line(),
-            error.column()
-        )
-    })?;
-    ensure!(
-        config.tunnels.len() <= limits::TUNNELS_MAX,
-        "cloudflared.json exceeds the {}-tunnel inventory limit",
-        limits::TUNNELS_MAX
-    );
-    Ok(Some(config))
+    CloudflaredInventory::decode_config(&bytes).map(Some)
 }
 
 fn label(value: &str, limit: usize) -> String {

@@ -1,31 +1,69 @@
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use axum::{
     Json,
     extract::{Path, Query, rejection::QueryRejection},
-    http::{Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse as _,
 };
+use data_encoding::BASE64URL_NOPAD;
 use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_cloudflared::{
-    CloudflaredInventory, FetchFn, IngressCandidate, IngressObservation, ManagedConnector, Rule,
-    Service,
+    CONFIG_NAME, CloudflaredInventory, FetchFn, FileConfig, IngressCandidate, IngressObservation,
+    ManagedConnector, Rule, Service,
 };
 use fg_config::ConfigStore;
+use hmac::{Mac, SimpleHmac};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes, header};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use schemars::JsonSchema;
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::Sha256;
 use tokio::sync::{Semaphore, SemaphorePermit, watch};
+
+use super::listener_preflight::preview_mac;
+
+const ACTIVATION_PATH: &str = "/api/cloudflared/settings/activation";
+const ACTIVATION_HEADER: &str = "x-ferrumgate-activation";
+const REVISION_DOMAIN: &[u8] = b"ferrumgate-cloudflared-activation-v1";
 
 pub(super) struct Module {
     inventory: CloudflaredInventory,
     managed: Option<Arc<ManagedConnector>>,
+    saved: Arc<SavedActivation>,
     outbound: watch::Receiver<Arc<fg_core::settings::Settings>>,
+}
+
+struct SavedActivation {
+    store: Arc<ConfigStore>,
+    revision_key: [u8; 32],
+    loaded_manage_tunnel: bool,
+    worker: Arc<Semaphore>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ActivationCandidate {
+    manage_tunnel: bool,
+    revision: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct ActivationState {
+    saved_manage_tunnel: bool,
+    loaded_manage_tunnel: bool,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct ActivationInspection {
+    #[serde(flatten)]
+    state: ActivationState,
+    revision: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -100,12 +138,13 @@ impl IngressRead {
 
 impl Module {
     pub(super) fn mount(&self, router: ApiRouter) -> ApiRouter {
-        mount(
+        let router = mount_inventory(
             router,
             &self.inventory,
             self.managed.clone(),
             Some(self.outbound.clone()),
-        )
+        );
+        mount_activation(router, Some(self.saved.clone()))
     }
 
     pub(super) async fn run(self, drain: watch::Receiver<bool>) -> Result<()> {
@@ -117,7 +156,7 @@ impl Module {
 }
 
 pub(super) fn prepare(
-    store: &ConfigStore,
+    store: &Arc<ConfigStore>,
     settings: &SettingsState,
     demo: bool,
 ) -> Result<Option<Module>> {
@@ -130,16 +169,35 @@ pub(super) fn prepare(
     {
         return Ok(None);
     }
-    Ok(
-        CloudflaredInventory::prepare(store)?.map(|(inventory, managed)| Module {
-            inventory,
-            managed: managed.map(Arc::new),
-            outbound: settings.subscribe(),
+    let Some((inventory, managed)) = CloudflaredInventory::prepare(store)? else {
+        return Ok(None);
+    };
+    let mut revision_key = [0; 32];
+    getrandom::fill(&mut revision_key)
+        .context("generate cloudflared configuration revision key")?;
+    Ok(Some(Module {
+        inventory,
+        saved: Arc::new(SavedActivation {
+            store: store.clone(),
+            revision_key,
+            loaded_manage_tunnel: managed.is_some(),
+            worker: Arc::new(Semaphore::new(1)),
         }),
-    )
+        managed: managed.map(Arc::new),
+        outbound: settings.subscribe(),
+    }))
 }
 
 pub(super) fn mount(
+    router: ApiRouter,
+    inventory: &CloudflaredInventory,
+    managed: Option<Arc<ManagedConnector>>,
+    policy: Option<watch::Receiver<Arc<fg_core::settings::Settings>>>,
+) -> ApiRouter {
+    mount_activation(mount_inventory(router, inventory, managed, policy), None)
+}
+
+fn mount_inventory(
     router: ApiRouter,
     inventory: &CloudflaredInventory,
     managed: Option<Arc<ManagedConnector>>,
@@ -224,6 +282,197 @@ pub(super) fn mount(
                 Ok::<_, ApiError>(([(header::CACHE_CONTROL, "no-store")], Json(preview)))
             },
         )
+}
+
+fn mount_activation(router: ApiRouter, saved: Option<Arc<SavedActivation>>) -> ApiRouter {
+    let read = saved.clone();
+    router
+        .modeled_route(
+            Method::GET,
+            ACTIVATION_PATH,
+            "Read saved and loaded Cloudflare Tunnel connector activation",
+            RouteModels::default().response::<ActivationInspection>(),
+            move || async move { with_saved_activation(read, SavedActivation::inspect).await },
+        )
+        .modeled_upload_route(
+            Method::PUT,
+            ACTIVATION_PATH,
+            "Conditionally stage Cloudflare Tunnel connector activation for restart",
+            1024,
+            RouteModels::default()
+                .request::<ActivationCandidate>()
+                .response::<ActivationState>()
+                .response_header(ACTIVATION_HEADER, "Restart required after a saved change")
+                .error_response(
+                    StatusCode::PRECONDITION_FAILED,
+                    "Saved connector configuration changed",
+                )
+                .error_response(
+                    StatusCode::CONFLICT,
+                    "Saved connector configuration is unavailable for changes",
+                ),
+            move |ApiJson(candidate): ApiJson<ActivationCandidate>| async move {
+                with_saved_activation(saved, move |configuration| configuration.stage(candidate))
+                    .await
+            },
+        )
+}
+
+async fn with_saved_activation<T: Send + 'static>(
+    configuration: Option<Arc<SavedActivation>>,
+    operation: impl FnOnce(&SavedActivation) -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let configuration = configuration.ok_or_else(activation_busy)?;
+    let permit = configuration
+        .worker
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| activation_busy())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation(&configuration)
+    })
+    .await
+    .map_err(|_| activation_error())?
+}
+
+impl SavedActivation {
+    fn snapshot(&self) -> Result<(Vec<u8>, FileConfig), ApiError> {
+        let raw = self
+            .store
+            .load_raw(CONFIG_NAME)
+            .map_err(|_| activation_error())?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "cloudflared configuration is missing",
+                )
+            })?;
+        let config = CloudflaredInventory::decode_config(&raw).map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "saved cloudflared configuration is invalid",
+            )
+        })?;
+        Ok((raw, config))
+    }
+
+    fn revision(&self, raw: &[u8], manage_tunnel: bool) -> SimpleHmac<Sha256> {
+        preview_mac(
+            REVISION_DOMAIN,
+            &self.revision_key,
+            Some(raw),
+            manage_tunnel,
+            &[],
+        )
+    }
+
+    fn state(&self, saved_manage_tunnel: bool) -> ActivationState {
+        ActivationState {
+            saved_manage_tunnel,
+            loaded_manage_tunnel: self.loaded_manage_tunnel,
+        }
+    }
+
+    fn inspect(&self) -> Result<(HeaderMap, Json<ActivationInspection>), ApiError> {
+        let (raw, config) = self.snapshot()?;
+        let tag = self.revision(&raw, config.manage_tunnel).finalize();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        Ok((
+            headers,
+            Json(ActivationInspection {
+                state: self.state(config.manage_tunnel),
+                revision: BASE64URL_NOPAD.encode(&tag.into_bytes()),
+            }),
+        ))
+    }
+
+    fn stage(
+        &self,
+        request: ActivationCandidate,
+    ) -> Result<(HeaderMap, Json<ActivationState>), ApiError> {
+        let mut tag = [0; 32];
+        if request.revision.len() != 43
+            || BASE64URL_NOPAD
+                .decode_mut(request.revision.as_bytes(), &mut tag)
+                .is_err()
+        {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid cloudflared activation revision",
+            ));
+        }
+        let _transaction = fg_config::confirm::lock_for_restore(self.store.dir())
+            .map_err(|_| activation_busy())?;
+        if fg_config::confirm::read_status(self.store.dir())
+            .map_err(|_| activation_error())?
+            .is_some_and(|pending| pending.modules().any(|name| name == CONFIG_NAME))
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "cloudflared configuration has a pending confirmation",
+            ));
+        }
+        let (raw, config) = self.snapshot()?;
+        self.revision(&raw, config.manage_tunnel)
+            .verify_slice(&tag)
+            .map_err(|_| activation_drift())?;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if config.manage_tunnel != request.manage_tunnel {
+            let mut document: Value =
+                serde_json::from_slice(&raw).map_err(|_| activation_error())?;
+            document["manageTunnel"] = json!(request.manage_tunnel);
+            // Match the store's persisted encoding before applying the startup size limit.
+            let mut bytes = serde_json::to_vec_pretty(&document).map_err(|_| activation_error())?;
+            bytes.push(b'\n');
+            let config =
+                CloudflaredInventory::decode_config(&bytes).map_err(|_| invalid_activation())?;
+            ManagedConnector::validate_startup(&self.store, config)
+                .map_err(|_| invalid_activation())?;
+            self.store
+                .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
+                .map_err(|_| activation_error())?
+                .ok_or_else(activation_drift)?;
+            headers.insert(ACTIVATION_HEADER, HeaderValue::from_static("restart"));
+        } else if !self
+            .store
+            .raw_matches(CONFIG_NAME, Some(&raw))
+            .map_err(|_| activation_error())?
+        {
+            return Err(activation_drift());
+        }
+        Ok((headers, Json(self.state(request.manage_tunnel))))
+    }
+}
+
+fn activation_busy() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "cloudflared configuration worker is busy or unavailable",
+    )
+}
+
+fn activation_drift() -> ApiError {
+    ApiError::new(
+        StatusCode::PRECONDITION_FAILED,
+        "saved cloudflared configuration changed",
+    )
+}
+
+fn invalid_activation() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_REQUEST,
+        "invalid managed cloudflared startup candidate",
+    )
+}
+
+fn activation_error() -> ApiError {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "cloudflared configuration operation failed",
+    )
 }
 
 fn ingress_version_conflict() -> ApiError {

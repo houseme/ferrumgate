@@ -187,6 +187,55 @@ pub struct ConnectorStatus {
 
 impl ManagedConnector {
     pub(crate) fn new(store: &ConfigStore, config: FileConfig) -> Result<Self> {
+        let (mut spec, ingress, quick) = Self::startup_spec(store, config)?;
+
+        // Explicit empty YAML suppresses the executable's default configuration
+        // discovery. The token stays outside the argument vector and this file.
+        let mut empty_config = tempfile::Builder::new()
+            .prefix(".cloudflared-")
+            .suffix(".yml")
+            .tempfile_in(store.dir())?;
+        empty_config.write_all(b"{}\n")?;
+        spec.args.insert(1, "--config".into());
+        spec.args
+            .insert(2, empty_config.path().as_os_str().to_owned());
+
+        let observation = Arc::new(Mutex::new(Observation::default()));
+        let for_line = observation.clone();
+        let for_start = observation.clone();
+        let logs = LogHandle::new(move |_, line| {
+            let mut current = for_line.lock().expect("cloudflared observation");
+            if quick && current.quick_url.is_none() {
+                current.quick_url = crate::tunnel::parse_quick_url(line);
+            }
+            current.edge_registered |= crate::tunnel::is_registered_connection(line);
+        })
+        .with_start_notice(move |pid| {
+            *for_start.lock().expect("cloudflared observation") = Observation {
+                pid,
+                ..Observation::default()
+            };
+        });
+        Ok(Self {
+            process: ManagedProcess::with_observer(spec, logs),
+            _config: empty_config,
+            observation,
+            ingress,
+        })
+    }
+
+    /// Checks the exact supervised connector options without creating runtime files.
+    pub fn validate_startup(store: &ConfigStore, config: FileConfig) -> Result<()> {
+        if config.manage_tunnel {
+            Self::startup_spec(store, config)?;
+        }
+        Ok(())
+    }
+
+    fn startup_spec(
+        store: &ConfigStore,
+        config: FileConfig,
+    ) -> Result<(Spec, Option<IngressTarget>, bool)> {
         let mut enabled = config.tunnels.into_iter().filter(|tunnel| tunnel.enable);
         let tunnel = enabled
             .next()
@@ -212,19 +261,10 @@ impl ManagedConnector {
             trusted_executable(Path::new(config.settings.program_path.trim()), store.dir())
                 .context("validate managed cloudflared binPath")?;
 
-        // Explicit empty YAML suppresses the executable's default configuration
-        // discovery. The token stays outside the argument vector and this file.
-        let mut empty_config = tempfile::Builder::new()
-            .prefix(".cloudflared-")
-            .suffix(".yml")
-            .tempfile_in(store.dir())?;
-        empty_config.write_all(b"{}\n")?;
         let mut spec = Spec::new(Owner::new(MODULE_ID, &tunnel.key), executable);
         spec.clear_env = true;
         spec.args = vec![
             "tunnel".into(),
-            "--config".into(),
-            empty_config.path().as_os_str().to_owned(),
             "--no-autoupdate".into(),
             "--metrics".into(),
             "127.0.0.1:0".into(),
@@ -288,28 +328,7 @@ impl ManagedConnector {
             }
         }
 
-        let observation = Arc::new(Mutex::new(Observation::default()));
-        let for_line = observation.clone();
-        let for_start = observation.clone();
-        let logs = LogHandle::new(move |_, line| {
-            let mut current = for_line.lock().expect("cloudflared observation");
-            if quick && current.quick_url.is_none() {
-                current.quick_url = crate::tunnel::parse_quick_url(line);
-            }
-            current.edge_registered |= crate::tunnel::is_registered_connection(line);
-        })
-        .with_start_notice(move |pid| {
-            *for_start.lock().expect("cloudflared observation") = Observation {
-                pid,
-                ..Observation::default()
-            };
-        });
-        Ok(Self {
-            process: ManagedProcess::with_observer(spec, logs),
-            _config: empty_config,
-            observation,
-            ingress,
-        })
+        Ok((spec, ingress, quick))
     }
 
     pub fn status(&self) -> ConnectorStatus {
