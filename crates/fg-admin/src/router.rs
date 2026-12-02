@@ -920,6 +920,9 @@ fn document<'a>(operations: impl Iterator<Item = &'a Operation>) -> Value {
             definition["responses"][success]["headers"] =
                 Value::Object(route.models.response_headers.clone());
         }
+        for (status, error) in &route.models.error_responses {
+            definition["responses"][status] = error.clone();
+        }
         paths.entry(route.path.clone()).or_insert_with(|| json!({}))
             [route.method.as_str().to_ascii_lowercase()] = definition;
     }
