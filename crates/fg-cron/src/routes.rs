@@ -18,6 +18,8 @@
 //! | DELETE | `/api/cron/tasks/{key}` | — | `{"removed":1}` |
 //! | PUT | `/api/cron/tasks/{key}/enable` | `{"enable":bool,"expectedEnable"?:bool}` | `{"ok":true}` or `409` on a stale enabled state |
 //! | PUT | `/api/cron/tasks/{key}/schedule` | `{"spec":"…","expectedSpec":"…"}` | `{"ok":true}` or `409` on a stale expression or disk configuration |
+//! | GET | `/api/cron/tasks/{key}/http-timeout` | — | `{"timeout":seconds}` for an HTTP task |
+//! | PUT | `/api/cron/tasks/{key}/http-timeout` | `{"timeout":seconds,"expectedTimeout":seconds}` | `{"timeout":seconds}` or `409` on a stale timeout or disk configuration |
 //! | PUT | `/api/cron/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
 //! | PUT | `/api/cron/tasks-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` |
 //! | PUT | `/api/cron/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
@@ -62,7 +64,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     history::{RunRecord, RunSummary},
-    model::{FileConfig, Task, limits},
+    model::{FileConfig, Task, TaskKind, limits},
     runtime::{RunNow, Scheduler, embedded_time_zone},
     schedule,
     validate::{normalize, validate, validate_spec},
@@ -73,6 +75,7 @@ use crate::{
 pub type PersistFn = Arc<dyn Fn(&FileConfig, &FileConfig) -> anyhow::Result<bool> + Send + Sync>;
 
 const SPEC_BODY_MAX_BYTES: u64 = 4096;
+const HTTP_TIMEOUT_BODY_MAX_BYTES: u64 = 1024;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 
 /// Shared state behind the cron management routes.
@@ -177,6 +180,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
     let (copy, enable) = (state.clone(), state.clone());
     let remark = state.clone();
     let set_schedule = state.clone();
+    let (http_timeout, set_http_timeout) = (state.clone(), state.clone());
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
     let scheduler = state.scheduler.clone();
@@ -238,6 +242,12 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             .layer(DefaultBodyLimit::max(SPEC_BODY_MAX_BYTES as usize)),
         )
         .route(
+            "/api/cron/tasks/{key}/http-timeout",
+            get(move |path| tasks_http_timeout(http_timeout, path))
+                .put(move |path, body: Bytes| tasks_set_http_timeout(set_http_timeout, path, body))
+                .layer(DefaultBodyLimit::max(HTTP_TIMEOUT_BODY_MAX_BYTES as usize)),
+        )
+        .route(
             "/api/cron/tasks/{key}/run",
             post(
                 move |path: Result<Path<String>, PathRejection>| async move {
@@ -276,6 +286,7 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let (copy, enable) = (state.clone(), state.clone());
     let remark = state.clone();
     let set_schedule = state.clone();
+    let (http_timeout, set_http_timeout) = (state.clone(), state.clone());
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
     let scheduler = state.scheduler.clone();
@@ -350,6 +361,26 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
             move |path: Result<Path<String>, PathRejection>, body: Bytes| {
                 tasks_schedule(set_schedule, path, body)
             },
+        )
+        .modeled_route(
+            Method::GET,
+            "/api/cron/tasks/{key}/http-timeout",
+            "Read the timeout in seconds of one scheduled HTTP task",
+            RouteModels::default()
+                .response::<HttpTimeoutView>()
+                .error_response(StatusCode::CONFLICT, "The task is not an HTTP task"),
+            move |path| tasks_http_timeout(http_timeout, path),
+        )
+        .modeled_upload_route(
+            Method::PUT,
+            "/api/cron/tasks/{key}/http-timeout",
+            "Change the timeout for future runs of one scheduled HTTP task if its observed timeout still matches",
+            HTTP_TIMEOUT_BODY_MAX_BYTES,
+            RouteModels::default()
+                .request::<HttpTimeoutChange>()
+                .response::<HttpTimeoutView>()
+                .error_response(StatusCode::CONFLICT, "The task type, observed timeout, or stored cron configuration has changed"),
+            move |path, body: Bytes| tasks_set_http_timeout(set_http_timeout, path, body),
         )
         .route(
             Method::POST,
@@ -864,6 +895,84 @@ async fn tasks_schedule(
     }
 }
 
+async fn tasks_http_timeout(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+) -> Result<Json<HttpTimeoutView>, Failure> {
+    let key = item_key(path)?;
+    let config = state.config.read().await;
+    let task = &config.tasks[locate(&config.tasks, &key)?];
+    let http = task
+        .http
+        .as_ref()
+        .filter(|_| task.kind == TaskKind::Http)
+        .ok_or_else(http_timeout_requires_http_task)?;
+    Ok(Json(HttpTimeoutView {
+        timeout: http.timeout,
+    }))
+}
+
+async fn tasks_set_http_timeout(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Response {
+    let Ok(HttpTimeoutChange {
+        timeout,
+        expected_timeout,
+    }) = serde_json::from_slice(&body)
+    else {
+        return decode_error();
+    };
+    let range = 1..=limits::HTTP_TIMEOUT_MAX;
+    if !range.contains(&timeout) || !range.contains(&expected_timeout) {
+        return Failure::Api(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "HTTP timeout must be between 1 and {} seconds",
+                limits::HTTP_TIMEOUT_MAX
+            ),
+        )
+        .into_response();
+    }
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(failure) => return failure.into_response(),
+    };
+    // Timers read the task snapshot when admitting a run, so a timeout edit
+    // does not need to rearm them or affect a request already in progress.
+    match persist_change(&state, None, Vec::new(), move |config| {
+        let index = locate(&config.tasks, &key)?;
+        let task = &mut config.tasks[index];
+        let http = task
+            .http
+            .as_mut()
+            .filter(|_| task.kind == TaskKind::Http)
+            .ok_or_else(http_timeout_requires_http_task)?;
+        if http.timeout != expected_timeout {
+            return Err(Failure::Api(
+                StatusCode::CONFLICT,
+                "scheduled task HTTP timeout has changed".into(),
+            ));
+        }
+        let changed = http.timeout != timeout;
+        http.timeout = timeout;
+        Ok((HttpTimeoutView { timeout }, changed))
+    })
+    .await
+    {
+        Ok(view) => Json(view).into_response(),
+        Err(response) => response,
+    }
+}
+
+fn http_timeout_requires_http_task() -> Failure {
+    Failure::Api(
+        StatusCode::CONFLICT,
+        "scheduled task is not an HTTP task".into(),
+    )
+}
+
 async fn tasks_run(state: Arc<RoutesState>, path: Result<Path<String>, PathRejection>) -> Response {
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key".into()).into();
@@ -1149,6 +1258,23 @@ struct ScheduleChange {
     spec: String,
     /// Exact expression last read from the task list.
     expected_spec: String,
+}
+
+#[derive(serde::Serialize, JsonSchema)]
+struct HttpTimeoutView {
+    /// Request timeout in seconds.
+    timeout: u32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HttpTimeoutChange {
+    /// Request timeout in seconds for future runs.
+    #[schemars(range(min = 1, max = 600))]
+    timeout: u32,
+    /// Exact timeout last read from the HTTP task.
+    #[schemars(range(min = 1, max = 600))]
+    expected_timeout: u32,
 }
 
 #[derive(Deserialize)]
