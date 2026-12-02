@@ -9,51 +9,111 @@ use super::{TaskStatus, Tool, status};
 use crate::api::{self, Error};
 
 const MAX_RECORDS: usize = 16;
+const MAX_TEXT_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 enum RecordKind {
     A,
     Aaaa,
+    Cname,
+    Mx,
+    Txt,
+    Ns,
+    Ptr,
 }
 
 impl RecordKind {
+    const ALL: [Self; 7] = [
+        Self::A,
+        Self::Aaaa,
+        Self::Cname,
+        Self::Mx,
+        Self::Txt,
+        Self::Ns,
+        Self::Ptr,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Self::A => "A",
             Self::Aaaa => "AAAA",
+            Self::Cname => "CNAME",
+            Self::Mx => "MX",
+            Self::Txt => "TXT",
+            Self::Ns => "NS",
+            Self::Ptr => "PTR",
         }
     }
 
-    fn address(self, line: &str) -> Option<IpAddr> {
+    fn query_target(self, input: &str) -> Option<&str> {
+        match self {
+            Self::Ptr => {
+                let input = input.trim_ascii();
+                input.parse::<IpAddr>().ok().map(|_| input)
+            }
+            _ => query_name(input),
+        }
+    }
+
+    fn value(self, line: &str) -> Option<String> {
         // The production answer format is owner, TTL, record type, and data.
-        // Re-render the typed address instead of any of the source text.
-        let mut fields = line.split_ascii_whitespace();
-        let _owner = fields.next()?;
+        let mut fields = line.splitn(4, ' ');
+        answer_name(fields.next()?)?;
         fields.next()?.parse::<u32>().ok()?;
         if fields.next()? != self.label() {
             return None;
         }
-        let address = fields.next()?.parse::<IpAddr>().ok()?;
-        if fields.next().is_some() {
-            return None;
-        }
-        match (self, address) {
-            (Self::A, IpAddr::V4(_)) | (Self::Aaaa, IpAddr::V6(_)) => Some(address),
-            _ => None,
+        let data = fields.next()?;
+        match self {
+            Self::A => data
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+                .map(|ip| ip.to_string()),
+            Self::Aaaa => data
+                .parse::<std::net::Ipv6Addr>()
+                .ok()
+                .map(|ip| ip.to_string()),
+            Self::Cname | Self::Ns | Self::Ptr => answer_name(data).map(str::to_owned),
+            Self::Mx => {
+                let (priority, target) = data.split_once(' ')?;
+                Some(format!(
+                    "{} {}",
+                    priority.parse::<u16>().ok()?,
+                    answer_name(target)?
+                ))
+            }
+            Self::Txt => (data.len() <= MAX_TEXT_BYTES
+                && !data.chars().any(|ch| {
+                    ch.is_control()
+                        || matches!(
+                            ch,
+                            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        )
+                }))
+            .then(|| data.to_owned()),
         }
     }
+}
+
+fn answer_name(input: &str) -> Option<&str> {
+    let name = input.strip_suffix('.').unwrap_or(input);
+    (input == "." || valid_dns_labels(name)).then_some(input)
 }
 
 fn query_name(input: &str) -> Option<&str> {
     let name = input.trim_ascii();
     let bare = name.strip_suffix('.').unwrap_or(name);
     let (_, suffix) = bare.rsplit_once('.')?;
-    if bare.len() > 253 || !suffix.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+    if !suffix.bytes().any(|byte| byte.is_ascii_alphabetic()) {
         return None;
     }
-    bare.split('.')
-        .all(|label| {
+    valid_dns_labels(bare).then_some(name)
+}
+
+fn valid_dns_labels(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
                 && !label.ends_with('-')
@@ -61,7 +121,6 @@ fn query_name(input: &str) -> Option<&str> {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
-        .then_some(name)
 }
 
 fn job_path(id: &str) -> Option<String> {
@@ -95,7 +154,7 @@ struct JobResponse {
 
 struct JobSnapshot {
     status: TaskStatus,
-    records: Vec<IpAddr>,
+    records: Vec<String>,
 }
 
 impl JobResponse {
@@ -106,7 +165,7 @@ impl JobResponse {
         let records = if matches!(self.status, TaskStatus::Done) {
             self.lines
                 .iter()
-                .filter_map(|line| record.address(line))
+                .filter_map(|line| record.value(line))
                 .take(MAX_RECORDS)
                 .collect()
         } else {
@@ -187,17 +246,22 @@ pub(super) fn DnsQueryView() -> impl IntoView {
         if pending.get_untracked() || confirmation.with_untracked(Option::is_some) {
             return;
         }
+        let selected = record.get_untracked();
         let name = input
             .get_untracked()
-            .and_then(|field| query_name(&field.value()).map(str::to_owned));
+            .and_then(|field| selected.query_target(&field.value()).map(str::to_owned));
         let Some(name) = name else {
-            notice.set(Some("请输入一个有效的 ASCII 域名。"));
+            notice.set(Some(if matches!(selected, RecordKind::Ptr) {
+                "请输入一个有效的 IPv4 或 IPv6 地址。"
+            } else {
+                "请输入一个有效的 ASCII 域名。"
+            }));
             return;
         };
         let query = Query {
             tool: "dns",
             name,
-            record: record.get_untracked(),
+            record: selected,
         };
         pending.set(true);
         notice.set(None);
@@ -316,16 +380,23 @@ pub(super) fn DnsQueryView() -> impl IntoView {
             aria-labelledby="nettools-dns-heading" aria-busy=move || pending.get().to_string()>
             <form class="configuration-toolbar" on:submit=submit>
                 <h3 id="nettools-dns-heading">"DNS 查询"</h3>
-                <label for="nettools-dns-name">"域名"</label>
+                <label for="nettools-dns-name">
+                    {move || if matches!(record.get(), RecordKind::Ptr) { "IP 地址" } else { "域名" }}
+                </label>
                 <input id="nettools-dns-name" type="text" maxlength="254"
                     autocomplete="off" spellcheck="false" node_ref=input disabled=busy/>
                 <label for="nettools-dns-record">"记录类型"</label>
                 <select id="nettools-dns-record" disabled=busy
                     on:change=move |event| {
-                        record.set(if event_target_value(&event) == "AAAA" { RecordKind::Aaaa } else { RecordKind::A });
+                        let label = event_target_value(&event);
+                        if let Some(selected) = RecordKind::ALL.into_iter().find(|kind| kind.label() == label) {
+                            record.set(selected);
+                        }
                     }>
-                    <option value="A">"A"</option>
-                    <option value="AAAA">"AAAA"</option>
+                    {RecordKind::ALL.into_iter().map(|kind| {
+                        let label = kind.label();
+                        view! { <option value=label>{label}</option> }
+                    }).collect_view()}
                 </select>
                 <button id="nettools-dns-run" type="submit" class="quiet"
                     disabled=busy>"执行一次 DNS 查询"</button>
@@ -386,7 +457,7 @@ fn result_view(snapshot: &JobSnapshot, record: RecordKind) -> impl IntoView + us
     let records = snapshot
         .records
         .iter()
-        .map(|address| view! { <li>{format!("{record_kind} {address}")}</li> })
+        .map(|value| view! { <li>{format!("{record_kind} {value}")}</li> })
         .collect_view();
     let done = matches!(snapshot.status, TaskStatus::Done);
     let empty = snapshot.records.is_empty();
@@ -436,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn accepts_one_ascii_dns_name_and_the_two_record_types() {
+    fn accepts_an_ascii_domain_or_a_ptr_address_and_serializes_supported_types() {
         for invalid in [
             "",
             "localhost",
@@ -455,16 +526,23 @@ mod tests {
         }
         assert!(query_name(&format!("{}.test", "a".repeat(64))).is_none());
         assert_eq!(query_name(" example.test. "), Some("example.test."));
-        let body = serde_json::to_value(Query {
-            tool: "dns",
-            name: "example.test".into(),
-            record: RecordKind::Aaaa,
-        })
-        .unwrap();
         assert_eq!(
-            body,
-            serde_json::json!({"tool":"dns","name":"example.test","record":"AAAA"})
+            RecordKind::Ptr.query_target(" 2001:db8::36 "),
+            Some("2001:db8::36")
         );
+        assert_eq!(
+            RecordKind::Ptr.query_target("192.0.2.36"),
+            Some("192.0.2.36")
+        );
+        assert_eq!(RecordKind::Ptr.query_target("example.test"), None);
+        assert_eq!(RecordKind::Ptr.query_target("[::1]:53"), None);
+        for (kind, expected) in RecordKind::ALL
+            .into_iter()
+            .zip(["A", "AAAA", "CNAME", "MX", "TXT", "NS", "PTR"])
+        {
+            assert_eq!(kind.label(), expected);
+            assert_eq!(serde_json::to_value(kind).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -501,15 +579,74 @@ mod tests {
         let answer: JobResponse = serde_json::from_value(payload).unwrap();
         let report = answer.snapshot("012345abcdef", RecordKind::A).unwrap();
         assert_eq!(report.records.len(), MAX_RECORDS);
-        assert!(
-            report
-                .records
-                .iter()
-                .all(|address| address.to_string() == "192.0.2.36")
-        );
+        assert!(report.records.iter().all(|address| address == "192.0.2.36"));
         assert_eq!(
-            RecordKind::Aaaa.address("fixture.example.test. 60 AAAA 2001:db8::36"),
-            Some("2001:db8::36".parse().unwrap())
+            RecordKind::Aaaa
+                .value("fixture.example.test. 60 AAAA 2001:db8::36")
+                .as_deref(),
+            Some("2001:db8::36")
+        );
+    }
+
+    #[test]
+    fn projects_additional_answers_as_bounded_text() {
+        for (kind, line, expected) in [
+            (
+                RecordKind::Cname,
+                "example.test. 60 CNAME alias.example.test.",
+                "alias.example.test.",
+            ),
+            (
+                RecordKind::Mx,
+                "example.test. 60 MX 10 mail.example.test.",
+                "10 mail.example.test.",
+            ),
+            (RecordKind::Mx, "example.test. 60 MX 0 .", "0 ."),
+            (
+                RecordKind::Txt,
+                "example.test. 60 TXT 资料 <b>fixture</b>",
+                "资料 <b>fixture</b>",
+            ),
+            (
+                RecordKind::Ns,
+                "example.test. 60 NS ns.example.test.",
+                "ns.example.test.",
+            ),
+            (
+                RecordKind::Ptr,
+                "36.2.0.192.in-addr.arpa. 60 PTR host.example.test.",
+                "host.example.test.",
+            ),
+        ] {
+            assert_eq!(kind.value(line).as_deref(), Some(expected));
+        }
+        assert!(
+            RecordKind::Mx
+                .value("example.test. 60 MX 65536 mx.example.test.")
+                .is_none()
+        );
+        assert!(
+            RecordKind::Cname
+                .value("example.test. 60 CNAME https://example.test")
+                .is_none()
+        );
+        assert!(
+            RecordKind::Txt
+                .value("example.test. 60 TXT fake\nrecord")
+                .is_none()
+        );
+        assert!(
+            RecordKind::Txt
+                .value("example.test. 60 TXT a\u{202e}b")
+                .is_none()
+        );
+        assert!(
+            RecordKind::Txt
+                .value(&format!(
+                    "example.test. 60 TXT {}",
+                    "a".repeat(MAX_TEXT_BYTES + 1)
+                ))
+                .is_none()
         );
     }
 }

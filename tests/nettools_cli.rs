@@ -1,7 +1,7 @@
 #![cfg(all(unix, feature = "mod-nettools"))]
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     process::Stdio,
     time::{Duration, Instant},
@@ -12,7 +12,10 @@ use fg_auth::token::{TokenInput, TokenManager};
 use fg_config::ConfigStore;
 use hickory_proto::{
     op::{Message, MessageType, OpCode},
-    rr::{RData, Record, rdata::A},
+    rr::{
+        Name, RData, Record, RecordType,
+        rdata::{A, AAAA, CNAME, MX, NS, PTR, TXT},
+    },
 };
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, StatusCode, body::Bytes, header};
@@ -28,6 +31,20 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const START: &str = "/api/nettools/run";
+
+async fn finished_job(admin: SocketAddr, token: &str, path: &str) -> Result<Value> {
+    timeout(DEADLINE, async {
+        loop {
+            let (status, job) = request(admin, Some(token), Method::GET, path, Value::Null).await?;
+            assert_eq!(status, StatusCode::OK);
+            if job["status"] != "running" {
+                return Ok(job);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?
+}
 
 async fn launch(directory: &Path) -> Result<(Child, Lines<BufReader<ChildStderr>>, SocketAddr)> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
@@ -182,18 +199,7 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
     udp.send_to(&reply.to_vec()?, source).await?;
 
     let path = format!("/api/nettools/tasks/{id}");
-    let final_job = timeout(DEADLINE, async {
-        loop {
-            let (status, job) =
-                request(admin, Some(&reader), Method::GET, &path, Value::Null).await?;
-            assert_eq!(status, StatusCode::OK);
-            if job["status"] != "running" {
-                return Ok::<_, anyhow::Error>(job);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
+    let final_job = finished_job(admin, &reader, &path).await?;
     assert_eq!(final_job["status"], "done", "{final_job}");
     assert!(final_job["lines"].to_string().contains("A 127.0.0.1"));
     assert!(
@@ -202,6 +208,86 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
             .is_err(),
         "managed DNS performed more than one exchange"
     );
+    for (name, kind, answer, expected) in [
+        (
+            "fixture.example.test",
+            RecordType::AAAA,
+            RData::AAAA(AAAA(Ipv6Addr::LOCALHOST)),
+            "AAAA ::1",
+        ),
+        (
+            "fixture.example.test",
+            RecordType::CNAME,
+            RData::CNAME(CNAME(Name::from_ascii("alias.example.test.")?)),
+            "CNAME alias.example.test.",
+        ),
+        (
+            "fixture.example.test",
+            RecordType::MX,
+            RData::MX(MX::new(10, Name::from_ascii("mail.example.test.")?)),
+            "MX 10 mail.example.test.",
+        ),
+        (
+            "fixture.example.test",
+            RecordType::TXT,
+            RData::TXT(TXT::try_new(std::iter::once(b"fixture text".as_slice()))?),
+            "TXT fixture text",
+        ),
+        (
+            "fixture.example.test",
+            RecordType::NS,
+            RData::NS(NS(Name::from_ascii("ns.example.test.")?)),
+            "NS ns.example.test.",
+        ),
+        (
+            "2001:db8::36",
+            RecordType::PTR,
+            RData::PTR(PTR(Name::from_ascii("host.example.test.")?)),
+            "PTR host.example.test.",
+        ),
+    ] {
+        let (status, job) = request(
+            admin,
+            Some(&writer),
+            Method::POST,
+            START,
+            json!({"tool":"dns","name":name,"record":kind.to_string()}),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{job}");
+        let path = format!(
+            "/api/nettools/tasks/{}",
+            job["id"].as_str().context("job id")?
+        );
+        let (size, source) = timeout(DEADLINE, udp.recv_from(&mut wire)).await??;
+        let query = Message::from_vec(&wire[..size])?;
+        let question = query.queries.first().context("DNS question")?;
+        assert_eq!(question.query_type, kind);
+        let queried_name = question.name.to_utf8();
+        if kind == RecordType::PTR {
+            assert!(queried_name.starts_with("6.3."), "{queried_name}");
+            assert!(queried_name.ends_with(".ip6.arpa."), "{queried_name}");
+        } else {
+            assert_eq!(queried_name, "fixture.example.test.");
+        }
+        let mut reply = Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+        reply.add_query(question.clone());
+        reply
+            .answers
+            .push(Record::from_rdata(question.name.clone(), 60, answer));
+        udp.send_to(&reply.to_vec()?, source).await?;
+
+        let final_job = finished_job(admin, &reader, &path).await?;
+        assert_eq!(final_job["status"], "done", "{final_job}");
+        assert!(
+            final_job["lines"]
+                .as_array()
+                .context("output lines")?
+                .iter()
+                .any(|line| line.as_str().is_some_and(|line| line.ends_with(expected))),
+            "{final_job}"
+        );
+    }
     let (_, pending) = request(admin, Some(&writer), Method::POST, START, query.clone()).await?;
     let pending = format!(
         "/api/nettools/tasks/{}",

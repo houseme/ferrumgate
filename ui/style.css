@@ -228,6 +228,7 @@ tbody th { font-family: ui-monospace, monospace; font-size: .92rem; overflow-wra
 .table-scroll, .configuration-table { overflow-x: auto; }
 .configuration-panel { margin-top: 1rem; }
 .configuration-panel td, .system-details, .system-log-table td { overflow-wrap: anywhere; }
+#nettools-dns-records li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .configuration-panel .forward-protocol { overflow-wrap: normal; }
 .system-page > .module-panel { margin-top: 1rem; }
 .system-log-heading { padding-right: 1rem; }

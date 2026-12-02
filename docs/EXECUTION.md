@@ -5660,3 +5660,11 @@ Unix 目录模式可在监听地址、配额、超时和协议保持一致时重
 Web 次监听器切换成功后为新套接字登记，并在旧监听器停止接入时撤销其登记。候选绑定失败会保留已运行的放行范围。仅更改同一绑定的自动放行选项，以及端口转发的放行选项，通过重启生效。iptables 的目录入口要求可读回规则注释，旧环境无注释模块的专用链回退待接入。Web HTTP/3 尚无独立 UDP 监听接线，当前只登记已绑定的 TCP 端口。
 
 隔离 Linux 验收运行 `cargo test --test firewall_cli -- --ignored`，需要 nftables 和容器或网络命名空间内的 `CAP_NET_ADMIN`。Debian 12 arm64 上的真实 `fgate` 写入五条预期规则，覆盖 Web、TCP 与 UDP 转发、协议分流和 STUN。夹具核对回环及冲突端口排除、IPv4 范围、同目录排他锁、外部链重载后补回、Web 热切换与冲突候选回滚、SIGTERM 回收和外部规则保留。
+
+### WP-71 与 WP-85 管理台 DNS 记录类型
+
+管理员可在网络诊断页向当前配置的 UDP 解析器提交一项 A、AAAA、CNAME、MX、TXT、NS 或 PTR 查询，再按需读取、取消或移除任务。PTR 输入为 IPv4 或 IPv6 字面量，网关生成反向查询名称。其他类型沿用单个 ASCII 主机名的校验。生产 API 沿用现有权限、出站限制和查询期限。
+
+管理台最多渲染 16 条与请求类型匹配的校验结果。地址、域名和 MX 优先级按类型校验。TXT 作为可换行的纯文本保留空白，单条上限 1,024 字节，过滤控制字符和影响显示方向的控制符。未完成、失败及取消的任务仅显示状态。[管理台实现](../ui/src/nettools_view/dns_query.rs) · [回环用例](../tests/nettools_cli.rs)
+
+macOS arm64、Rust stable 1.100.1 验证。锁定的 nettools_cli 集成用例使用真实 fgate 和回环 UDP 解析器覆盖全部七种记录，并回归现有权限、出站限制及取消。管理台 264 项宿主测试与 wasm32-unknown-unknown 全目标严格 Clippy 通过。离线发布制品通过 fgate check 的管理资源校验。
