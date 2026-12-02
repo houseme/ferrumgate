@@ -5,6 +5,8 @@
 //! envelope (`{"title","message","kind","level","time","server","vars"}`).
 //! A 2xx response is success.
 
+use std::time::Duration;
+
 use tokio_util::sync::CancellationToken;
 
 use crate::channels::{
@@ -37,7 +39,7 @@ pub(crate) async fn send(
     } else {
         (render_values(&config.body, &resolve), Some("text/plain"))
     };
-    let (status, _) = http_request(
+    let send = http_request(
         &method,
         &url,
         &headers,
@@ -46,8 +48,13 @@ pub(crate) async fn send(
         effective,
         cancel,
         config.insecure_skip_verify,
-    )
-    .await?;
+    );
+    let (status, _) = match config.timeout_ms {
+        Some(timeout_ms) => tokio::time::timeout(Duration::from_millis(timeout_ms.into()), send)
+            .await
+            .map_err(|_| "请求超时".to_owned())??,
+        None => send.await?,
+    };
     require_2xx(status)?;
     Ok(())
 }

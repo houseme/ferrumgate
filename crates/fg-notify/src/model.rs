@@ -61,6 +61,9 @@ pub mod limits {
     pub const HTTP_RESPONSE_MAX_BYTES: usize = 64 * 1024;
     /// Upstream default per-request timeout for HTTP channel sends.
     pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+    /// A Webhook override may shorten the delivery deadline without extending it.
+    pub const WEBHOOK_TIMEOUT_MS: std::ops::RangeInclusive<u32> =
+        250..=SEND_TIMEOUT.as_millis() as u32;
     /// FerrumGate protection: the whole SMTP conversation (greeting
     /// through QUIT) is bounded even when the server stalls.
     pub const SMTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -322,6 +325,9 @@ pub struct ChannelConfig {
     pub url: String,
     /// Webhook HTTP method (default POST).
     pub method: String,
+    /// Optional Webhook request deadline in milliseconds. Omitted uses the HTTP default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
     /// Raw `Key: Value` header lines (webhook).
     pub headers: Vec<String>,
     /// Webhook request body template (`{var}` placeholders; empty = the

@@ -387,6 +387,15 @@ fn validate_channel_config(prefix: &str, channel: &Channel, problems: &mut Vec<P
     }
 
     let config = &channel.config;
+    if let Some(timeout_ms) = config.timeout_ms
+        && (channel.kind != ChannelKind::Webhook
+            || !limits::WEBHOOK_TIMEOUT_MS.contains(&timeout_ms))
+    {
+        problems.push(Problem::new(
+            format!("{prefix}.config.timeoutMs"),
+            "仅 Webhook 支持 250 至 10000 毫秒的请求超时",
+        ));
+    }
     match channel.kind {
         ChannelKind::Webhook => {
             http_url(prefix, config, "url", "Webhook 地址", problems);
@@ -617,6 +626,25 @@ mod tests {
                     "{kind:?} should report {field}: {problems:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn timeout_override_requires_a_webhook_and_a_bounded_deadline() {
+        for (kind, timeout_ms, invalid) in [
+            (ChannelKind::Webhook, None, false),
+            (ChannelKind::Webhook, Some(250), false),
+            (ChannelKind::Webhook, Some(10_000), false),
+            (ChannelKind::Webhook, Some(249), true),
+            (ChannelKind::Webhook, Some(10_001), true),
+            (ChannelKind::Slack, Some(500), true),
+        ] {
+            let mut channel = channel(kind);
+            channel.config.timeout_ms = timeout_ms;
+            let problem = validate(&config(vec![channel]))
+                .iter()
+                .any(|problem| problem.field.ends_with(".config.timeoutMs"));
+            assert_eq!(problem, invalid, "{kind:?} / {timeout_ms:?}");
         }
     }
 

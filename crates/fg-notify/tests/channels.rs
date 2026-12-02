@@ -111,6 +111,42 @@ async fn webhook_request_format() {
 }
 
 #[tokio::test]
+async fn webhook_timeout_override_bounds_response_body_reads() {
+    use std::time::Duration;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fixture");
+    let base = format!(
+        "http://{}",
+        listener.local_addr().expect("listener address")
+    );
+    let (ready, response_started) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept fixture");
+        let mut request = [0; 11];
+        stream.read_exact(&mut request).await.expect("read request");
+        assert_eq!(&request, b"POST /hook ");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+            .await
+            .expect("start incomplete response");
+        ready.send(()).expect("signal the start of the response");
+        std::future::pending::<()>().await;
+    });
+    let channel = common::channel(
+        "webhook",
+        serde_json::json!({"url":"http://fake/hook","timeoutMs":500}),
+    );
+    let result = tokio::time::timeout(Duration::from_secs(3), send(&channel, &base)).await;
+    peer.abort();
+    response_started
+        .await
+        .expect("fixture started sending response");
+    assert_eq!(result.expect("configured deadline"), Err("请求超时".into()));
+}
+
+#[tokio::test]
 async fn telegram_request_format() {
     let chain = common::FakeHttps::start("200 OK", r#"{"ok":true,"result":{}}"#).await;
     let channel = common::channel(

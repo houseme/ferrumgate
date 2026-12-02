@@ -27,6 +27,8 @@
 //! | PUT | `/api/notify/channels/{key}/webhook-endpoint` (managed API) | `{"url":string,"revision":string}` | conditionally replace the draft URL, return only masked endpoint and updated revision |
 //! | GET | `/api/notify/channels/{key}/webhook-bearer` (managed API) | — | credential presence and opaque draft revision |
 //! | PUT | `/api/notify/channels/{key}/webhook-bearer` (managed API) | `{"token":string\|null,"revision":string}` | conditionally replace or clear the credential on a disabled HTTPS draft |
+//! | GET | `/api/notify/channels/{key}/webhook-timeout` (managed API) | — | millisecond deadline override and opaque draft revision |
+//! | PUT | `/api/notify/channels/{key}/webhook-timeout` (managed API) | `{"timeoutMs":250..10000\|null,"revision":string}` | conditionally shorten the HTTPS draft deadline or restore the default with `null` |
 //! | GET | `/api/notify/channels/{key}/secrets` | — | `{"config.<field>": value, …}` unmasked |
 //! | POST | `/api/notify/channels/{key}/test` | — | `{"ok":true}` or `500 {"error":…}`; single send, no retry/pending |
 //! | GET | `/api/notify/rules` | — | `[Rule]` (normalized) |
@@ -289,6 +291,7 @@ pub(crate) fn mount_admin(
     let draft = state.clone();
     let (endpoint_get, endpoint_put) = (state.clone(), state.clone());
     let (bearer_get, bearer_put) = (state.clone(), state.clone());
+    let (timeout_get, timeout_put) = (state.clone(), state.clone());
     let (history, pending) = (state.clone(), state.clone());
     let clear = state.clone();
     let (settings_get, settings_put) = (state.clone(), state.clone());
@@ -340,6 +343,24 @@ pub(crate) fn mount_admin(
             move |path: Result<Path<String>, PathRejection>,
                   ApiJson(input): ApiJson<WebhookBearerUpdate>| {
                 replace_webhook_bearer(bearer_put, path, endpoint_revision_key, input)
+            },
+        )
+        .route(
+            Method::GET,
+            "/api/notify/channels/{key}/webhook-timeout",
+            "Read the timeout override and revision of a disabled HTTPS Webhook draft",
+            move |path: Result<Path<String>, PathRejection>| {
+                webhook_timeout_view(timeout_get, path, endpoint_revision_key)
+            },
+        )
+        .upload_route(
+            Method::PUT,
+            "/api/notify/channels/{key}/webhook-timeout",
+            "Conditionally replace or clear a disabled HTTPS Webhook draft timeout override",
+            1024,
+            move |path: Result<Path<String>, PathRejection>,
+                  ApiJson(input): ApiJson<WebhookTimeoutUpdate>| {
+                replace_webhook_timeout(timeout_put, path, endpoint_revision_key, input)
             },
         )
         .route(
@@ -1074,7 +1095,7 @@ fn valid_webhook_bearer(token: &str) -> bool {
         })
 }
 
-fn bearer_draft(config: &ChannelConfig) -> bool {
+fn static_https_webhook_draft(config: &ChannelConfig) -> bool {
     webhook_endpoint(&config.url)
         .is_some_and(|url| url.starts_with("https://") && !url.contains(['{', '}']))
         && match config.headers.as_slice() {
@@ -1100,7 +1121,7 @@ async fn webhook_bearer_view(
 ) -> Result<Json<serde_json::Value>, Failure> {
     let key = item_key(path)?;
     let config = state.config.read().await;
-    let index = webhook_draft_index(&config, &key, bearer_draft)?;
+    let index = webhook_draft_index(&config, &key, static_https_webhook_draft)?;
     Ok(masked_bearer(&revision_key, &config.channels[index]))
 }
 
@@ -1135,12 +1156,71 @@ async fn replace_webhook_bearer(
     match mutate_config(
         &state,
         move |config| {
-            let index = webhook_draft_index(config, &key, bearer_draft)?;
+            let index = webhook_draft_index(config, &key, static_https_webhook_draft)?;
             let channel = &mut config.channels[index];
             let changed = channel.config.headers != headers;
             check_draft_change(&revision_key, channel, &revision, changed, &dispatcher)?;
             channel.config.headers = headers;
             Ok((masked_bearer(&revision_key, channel), changed))
+        },
+        false,
+    )
+    .await
+    {
+        Ok(saved) => saved.into_response(),
+        Err(response) => response,
+    }
+}
+
+fn timeout_view(revision_key: &[u8; 32], channel: &Channel) -> Json<serde_json::Value> {
+    Json(json!({
+        "timeoutMs": channel.config.timeout_ms,
+        "revision": draft_revision(revision_key, channel),
+    }))
+}
+
+async fn webhook_timeout_view(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    revision_key: [u8; 32],
+) -> Result<Json<serde_json::Value>, Failure> {
+    let key = item_key(path)?;
+    let config = state.config.read().await;
+    let index = webhook_draft_index(&config, &key, static_https_webhook_draft)?;
+    Ok(timeout_view(&revision_key, &config.channels[index]))
+}
+
+async fn replace_webhook_timeout(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    revision_key: [u8; 32],
+    input: WebhookTimeoutUpdate,
+) -> Response {
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(error) => return error.into_response(),
+    };
+    if input
+        .timeout_ms
+        .is_some_and(|timeout_ms| !limits::WEBHOOK_TIMEOUT_MS.contains(&timeout_ms))
+    {
+        return ApiError::new(StatusCode::BAD_REQUEST, "invalid Webhook timeout override")
+            .into_response();
+    }
+    let revision = match decode_draft_revision(&input.revision) {
+        Ok(revision) => revision,
+        Err(error) => return error.into_response(),
+    };
+    let dispatcher = Arc::clone(&state.dispatcher);
+    match mutate_config(
+        &state,
+        move |config| {
+            let index = webhook_draft_index(config, &key, static_https_webhook_draft)?;
+            let channel = &mut config.channels[index];
+            let changed = channel.config.timeout_ms != input.timeout_ms;
+            check_draft_change(&revision_key, channel, &revision, changed, &dispatcher)?;
+            channel.config.timeout_ms = input.timeout_ms;
+            Ok((timeout_view(&revision_key, channel), changed))
         },
         false,
     )
@@ -1886,6 +1966,14 @@ struct WebhookEndpointUpdate {
 struct WebhookBearerUpdate {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     token: Option<String>,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct WebhookTimeoutUpdate {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    timeout_ms: Option<u32>,
     revision: String,
 }
 

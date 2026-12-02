@@ -1156,6 +1156,7 @@ impl Module {
                                 updated.group.clone_from(&after.group);
                                 updated.config.url.clone_from(&after.config.url);
                                 updated.config.headers.clone_from(&after.config.headers);
+                                updated.config.timeout_ms = after.config.timeout_ms;
                                 &updated == after
                             },
                         );
@@ -1182,6 +1183,9 @@ impl Module {
                         }
                         if before.config.headers != after.config.headers {
                             saved.config.headers.clone_from(&after.config.headers);
+                        }
+                        if before.config.timeout_ms != after.config.timeout_ms {
+                            saved.config.timeout_ms = after.config.timeout_ms;
                         }
                     }
                 } else if let Some(appended) =
