@@ -1351,8 +1351,12 @@ async fn presented_certificate(
 }
 
 fn install_near_expiry_fixture(path: &Path) -> Result<()> {
+    install_near_expiry_fixture_for(path, "acme.example.test")
+}
+
+fn install_near_expiry_fixture_for(path: &Path, domain: &str) -> Result<()> {
     let now = time::OffsetDateTime::now_utc();
-    let mut params = rcgen::CertificateParams::new(vec!["acme.example.test".to_owned()])?;
+    let mut params = rcgen::CertificateParams::new(vec![domain.to_owned()])?;
     params.not_before = now - time::Duration::days(2);
     params.not_after = now + time::Duration::hours(1);
     let key = rcgen::KeyPair::generate()?;
@@ -1413,6 +1417,8 @@ struct CloudflareFixture {
     owner: &'static str,
     zone_name: &'static str,
     zone_reads: AtomicUsize,
+    publishes: AtomicUsize,
+    publication_gates: Vec<Arc<DnsValidationGate>>,
 }
 
 impl CloudflareFixture {
@@ -1459,12 +1465,19 @@ impl CloudflareFixture {
                 .await?;
                 record["id"] = Value::String(ACTUAL_RECORD.into());
                 self.records.lock().await.push(record.clone());
+                if let Some(gate) = self
+                    .publication_gates
+                    .get(self.publishes.fetch_add(1, Relaxed))
+                {
+                    gate.observed.notify_one();
+                    gate.release.notified().await;
+                }
                 Ok(cf_response(200, record))
             }
             (Method::GET, "") => {
                 let query = head.uri.query().context("record list query")?;
                 assert!(query.contains(&format!("name.exact={}", self.owner)));
-                assert!(query.contains(&format!("comment.exact={ORPHAN_TAG}")));
+                assert!(query.contains("comment.exact=ferrumgate-"));
                 Ok(cf_response(
                     200,
                     Value::Array(self.records.lock().await.clone()),
@@ -1531,33 +1544,54 @@ async fn dns_admin(address: SocketAddr, path: &str, payload: Value) -> Result<()
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_issues_a_wildcard_and_recovers_failed_provider_cleanup() -> Result<()> {
-    pebble_dns01_lifecycle(false, false, false).await
+    pebble_dns01_lifecycle(false, false, false, None).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_follows_cross_zone_cname_and_cleans_the_original_target() -> Result<()> {
-    pebble_dns01_lifecycle(true, false, false).await
+    pebble_dns01_lifecycle(true, false, false, None).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_dns01_discovers_the_soa_zone_after_cname() -> Result<()> {
-    pebble_dns01_lifecycle(true, true, false).await
+    pebble_dns01_lifecycle(true, true, false, None).await
 }
 
 #[tokio::test]
 #[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
 async fn pebble_directory_dns01_discovers_and_cleans_a_wildcard_challenge() -> Result<()> {
-    pebble_dns01_lifecycle(true, true, true).await
+    pebble_dns01_lifecycle(true, true, true, None).await
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_dns01_resumes_before_submitting_the_challenge() -> Result<()> {
+    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Resume)).await
+}
+
+#[tokio::test]
+#[ignore = "requires the Pebble and pebble-challtestsrv binaries"]
+async fn pebble_directory_dns01_orders_again_after_configuration_drift() -> Result<()> {
+    pebble_dns01_lifecycle(false, false, true, Some(DnsRestart::Drift)).await
+}
+
+enum DnsRestart {
+    Resume,
+    Drift,
 }
 
 async fn pebble_dns01_lifecycle(
     delegated: bool,
     automatic: bool,
     directory_mode: bool,
+    restart: Option<DnsRestart>,
 ) -> Result<()> {
-    let pebble = pebble(false).await?;
+    let validation_gate = restart
+        .as_ref()
+        .map(|_| Arc::new(DnsValidationGate::default()));
+    let pebble = pebble_with_dns_gate(false, validation_gate.clone()).await?;
     let (zone, owner) = match (delegated, automatic) {
         (true, true) => ("sub.validation.test", "proof.sub.validation.test"),
         (true, false) => ("validation.test", "proof.validation.test"),
@@ -1593,12 +1627,20 @@ async fn pebble_dns01_lifecycle(
     });
     let provider = Arc::new(CloudflareFixture {
         records: Mutex::new(vec![foreign, orphan]),
-        refuse_delete: AtomicBool::new(true),
+        refuse_delete: AtomicBool::new(restart.is_none()),
         retired_new_record: Notify::new(),
         dns_admin: pebble.dns_admin,
         owner,
         zone_name: zone,
         zone_reads: AtomicUsize::new(0),
+        publishes: AtomicUsize::new(0),
+        publication_gates: if restart.is_some() {
+            (0..2)
+                .map(|_| Arc::new(DnsValidationGate::default()))
+                .collect()
+        } else {
+            Vec::new()
+        },
     });
     let cloudflare = Origin::spawn({
         let provider = provider.clone();
@@ -1632,6 +1674,15 @@ async fn pebble_dns01_lifecycle(
     std::fs::create_dir(&state)?;
     std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
     let journal = state.join("dns-cleanup.json");
+    let order_journal = state.join("dns-order.json");
+    let identity = state.join("identity.pem");
+    let previous_identity = if restart.is_some() {
+        install_near_expiry_fixture_for(&identity, "*.example.test")?;
+        std::fs::set_permissions(&identity, std::fs::Permissions::from_mode(0o600))?;
+        Some(std::fs::read(&identity)?)
+    } else {
+        None
+    };
     std::fs::write(
         &journal,
         json!({
@@ -1735,6 +1786,85 @@ propagation_timeout_secs = 10
     } else {
         Gateway::spawn(&settings).await?
     };
+    if let Some((restart, previous_identity)) = restart.zip(previous_identity) {
+        let [first, second] = provider.publication_gates.as_slice() else {
+            anyhow::bail!("expected two publication gates");
+        };
+        timeout(DEADLINE, first.observed.notified()).await?;
+        let saved = std::fs::read(&order_journal)?;
+        let order: Value = serde_json::from_slice(&saved)?;
+        assert_eq!(order["domains"], json!(["*.example.test"]));
+        assert!(order["url"].as_str().unwrap().contains("/my-order/"));
+        assert_eq!(
+            std::fs::metadata(&order_journal)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let cleanup: Value = serde_json::from_slice(&std::fs::read(&journal)?)?;
+        assert_eq!(cleanup["records"][0]["record_id"], Value::Null);
+        assert_eq!(std::fs::read(&identity)?, previous_identity);
+
+        let policy = gateway.dir.path().join("ferrumgate.json");
+        let restricted = tempfile::NamedTempFile::new_in(gateway.dir.path())?;
+        std::fs::write(restricted.path(), r#"{"restrictOutbound":true}"#)?;
+        restricted.persist(&policy)?;
+        gateway
+            .wait_log("ACME DNS-01 issuance paused by configuration")
+            .await?;
+        assert_eq!(std::fs::read(&order_journal)?, saved);
+        assert_eq!(std::fs::read(&identity)?, previous_identity);
+        assert_eq!(provider.publishes.load(Relaxed), 1);
+        gateway.signal("-TERM").await?;
+        gateway.wait_exit().await?;
+        first.release.notify_one();
+
+        std::fs::remove_file(&policy)?;
+        if matches!(restart, DnsRestart::Drift) {
+            let ssl_file = gateway.dir.path().join("ssl.json");
+            let mut ssl: Value = serde_json::from_slice(&std::fs::read(&ssl_file)?)?;
+            ssl["certs"][0]["acme"]["propagationTimeout"] = json!(11);
+            std::fs::write(&ssl_file, serde_json::to_vec(&ssl)?)?;
+        }
+        gateway = Gateway::spawn_directory(gateway.dir).await?;
+        if matches!(restart, DnsRestart::Resume) {
+            gateway.wait_log("ACME DNS-01 order resumed").await?;
+        }
+        timeout(DEADLINE, second.observed.notified()).await?;
+        assert_eq!(std::fs::read(&identity)?, previous_identity);
+        let records = provider.records.lock().await;
+        assert_eq!(
+            records.len(),
+            2,
+            "orphan TXT must be retired before publishing again"
+        );
+        let proof = records
+            .iter()
+            .find(|record| record["id"] == ACTUAL_RECORD)
+            .unwrap();
+        match restart {
+            DnsRestart::Resume => {
+                assert_eq!(std::fs::read(&order_journal)?, saved);
+                assert_eq!(proof["content"], cleanup["records"][0]["content"]);
+            }
+            DnsRestart::Drift => {
+                let fresh: Value = serde_json::from_slice(&std::fs::read(&order_journal)?)?;
+                assert_ne!(fresh["url"], order["url"]);
+                assert_ne!(fresh["dns_configuration"], order["dns_configuration"]);
+                assert_eq!(fresh["account"], order["account"]);
+            }
+        }
+        assert_ne!(proof["comment"], cleanup["records"][0]["comment"]);
+        drop(records);
+        provider.refuse_delete.store(true, Relaxed);
+        second.release.notify_one();
+        let gate = validation_gate.context("missing CA validation gate")?;
+        timeout(DEADLINE, gate.observed.notified()).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&std::fs::read(&order_journal)?)?,
+            Value::Null,
+        );
+        assert_eq!(std::fs::read(&identity)?, previous_identity);
+        gate.release.notify_one();
+    }
     gateway.wait_log("ACME certificate installed").await?;
     let issued = wait_for_directory_certificate(gateway.addr, pebble.root.clone()).await?;
     gateway.wait_log("ACME DNS cleanup will retry").await?;

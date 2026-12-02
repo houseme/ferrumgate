@@ -8,6 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use ::aws_lc_rs::digest::{SHA256, digest};
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwapOption;
 use base64::{
@@ -54,6 +55,7 @@ const CHALLENGE_PATH: &str = "/.well-known/acme-challenge/";
 const STAGING_DIRECTORY: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 const ACCOUNT_FILE: &str = "account.json";
 const HTTP_ORDER_FILE: &str = "http-order.json";
+const DNS_ORDER_FILE: &str = "dns-order.json";
 pub(crate) const MAX_DEPLOY_TARGETS: usize = 16;
 const IDENTITY_FILE: &str = "identity.pem";
 const PROFILE_MARKER: &str = "# ferrumgate-acme-profile=";
@@ -339,13 +341,15 @@ struct StoredAccount {
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredHttpOrder {
+struct StoredOrder {
     directory: String,
     account: String,
     key_thumbprint: String,
     domains: Vec<String>,
     profile: Option<String>,
     url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dns_configuration: Option<String>,
 }
 
 struct OrderChallenges<'a>(&'a Managed);
@@ -781,7 +785,24 @@ impl AcmeConfig {
                 sleep(Duration::from_secs((remaining as u64).min(3600))).await;
                 continue;
             }
-            match timeout(Duration::from_secs(360), self.issue(&managed, &lock)).await {
+            let issue = timeout(Duration::from_secs(360), self.issue(&managed, &lock));
+            let result = if self.dns01.is_some() && self.directory_entry.is_some() {
+                tokio::select! {
+                    biased;
+                    () = async {
+                        while self.issuance_enabled().await {
+                            sleep(Duration::from_secs(1)).await;
+                        }
+                    } => {
+                        tracing::info!("ACME DNS-01 issuance paused by configuration");
+                        continue;
+                    }
+                    result = issue => result,
+                }
+            } else {
+                issue.await
+            };
+            match result {
                 Ok(Ok(next)) => {
                     renew_at = next.max(unix_now().saturating_add(60));
                     delay = Duration::from_secs(30);
@@ -931,14 +952,19 @@ impl AcmeConfig {
         Ok(account)
     }
 
-    async fn resume_http_order(&self, account: &Account) -> Result<Option<Order>> {
-        let Some(bytes) = read_saved(&self.state_dir.join(HTTP_ORDER_FILE)).await? else {
+    async fn resume_order(
+        &self,
+        account: &Account,
+        file: &'static str,
+        dns_configuration: Option<&str>,
+    ) -> Result<Option<Order>> {
+        let Some(bytes) = read_saved(&self.state_dir.join(file)).await? else {
             return Ok(None);
         };
-        let saved: Option<StoredHttpOrder> = match serde_json::from_slice(&bytes) {
+        let saved: Option<StoredOrder> = match serde_json::from_slice(&bytes) {
             Ok(saved) => saved,
             Err(_) => {
-                tracing::warn!("stored ACME HTTP-01 order could not be decoded");
+                tracing::warn!("stored ACME order could not be decoded");
                 return Ok(None);
             }
         };
@@ -948,6 +974,7 @@ impl AcmeConfig {
             || saved.key_thumbprint != account.key_thumbprint()
             || saved.domains != self.domains
             || saved.profile != self.profile
+            || saved.dns_configuration.as_deref() != dns_configuration
             || !same_order_origin(&self.directory, &saved.url)
         {
             return Ok(None);
@@ -958,7 +985,7 @@ impl AcmeConfig {
                 status: Some(404 | 410),
                 ..
             })) => return Ok(None),
-            Err(_) => anyhow::bail!("could not load saved ACME HTTP-01 order"),
+            Err(_) => anyhow::bail!("could not load saved ACME order"),
         };
         let state = order.state();
         // A submitted finalization may already have produced a certificate for
@@ -974,19 +1001,28 @@ impl AcmeConfig {
         );
         let mut expected: std::collections::HashSet<_> =
             self.domains.iter().map(String::as_str).collect();
-        let mut identifiers = order.identifiers();
-        while let Some(identifier) = identifiers.next().await {
-            let name = order_identifier(&identifier?)?;
+        let mut authorizations = order.authorizations();
+        let mut unsubmitted = true;
+        while let Some(authorization) = authorizations.next().await {
+            let authorization = authorization?;
+            let name = order_identifier(&authorization.identifier())?;
             ensure!(
                 expected.remove(name.as_str()),
                 "saved ACME order identifiers do not match the configuration"
             );
+            if dns_configuration.is_some() && authorization.status != AuthorizationStatus::Valid {
+                unsubmitted &= authorization.status == AuthorizationStatus::Pending
+                    && authorization.challenges.iter().any(|challenge| {
+                        challenge.r#type == ChallengeType::Dns01
+                            && challenge.status == ChallengeStatus::Pending
+                    });
+            }
         }
         ensure!(
             expected.is_empty(),
             "saved ACME order identifiers do not match the configuration"
         );
-        Ok(Some(order))
+        Ok(unsubmitted.then_some(order))
     }
 
     async fn issue(&self, managed: &Managed, lock: &Arc<std::fs::File>) -> Result<i64> {
@@ -1013,11 +1049,21 @@ impl AcmeConfig {
         } else {
             request
         };
-        let durable_http = self.directory_entry.is_some() && dns.is_none();
-        let saved = if durable_http {
-            self.resume_http_order(&account).await?
-        } else {
-            None
+        let (checkpoint, dns_configuration) = match (&self.directory_entry, &dns) {
+            (Some(entry), Some(_)) => {
+                let configuration = serde_json::to_vec(&(&entry.key, &entry.params))?;
+                let binding = URL_SAFE_NO_PAD.encode(digest(&SHA256, &configuration));
+                (Some(DNS_ORDER_FILE), Some(binding))
+            }
+            (Some(_), None) => (Some(HTTP_ORDER_FILE), None),
+            (None, _) => (None, None),
+        };
+        let saved = match checkpoint {
+            Some(file) => {
+                self.resume_order(&account, file, dns_configuration.as_deref())
+                    .await?
+            }
+            None => None,
         };
         let resumed = saved.is_some();
         let mut order = match saved {
@@ -1030,7 +1076,7 @@ impl AcmeConfig {
                 "ACME order did not confirm the configured profile"
             );
         }
-        if durable_http
+        if let Some(file) = checkpoint
             && !resumed
             && matches!(
                 order.state().status,
@@ -1040,18 +1086,23 @@ impl AcmeConfig {
         {
             persist_private(
                 &self.state_dir,
-                HTTP_ORDER_FILE,
+                file,
                 lock,
-                serde_json::to_vec(&StoredHttpOrder {
+                serde_json::to_vec(&StoredOrder {
                     directory: self.directory.clone(),
                     account: account.id().to_owned(),
                     key_thumbprint: account.key_thumbprint().to_owned(),
                     domains: self.domains.clone(),
                     profile: self.profile.clone(),
                     url: order.url().to_owned(),
+                    dns_configuration,
                 })?,
             )
             .await?;
+        }
+        let mut unsubmitted_dns = checkpoint == Some(DNS_ORDER_FILE);
+        if resumed && unsubmitted_dns {
+            tracing::info!("ACME DNS-01 order resumed");
         }
         let challenges = OrderChallenges(managed);
         let mut authorizations = order.authorizations();
@@ -1075,8 +1126,23 @@ impl AcmeConfig {
                 "unexpected ACME challenge host or token"
             );
             if let Some(dns) = dns.as_mut() {
+                ensure!(
+                    self.issuance_enabled().await,
+                    "ACME configuration changed before publishing DNS-01 validation"
+                );
                 dns.provision(&authorized, challenge.key_authorization().dns_value())
                     .await?;
+                ensure!(
+                    self.issuance_enabled().await,
+                    "ACME configuration changed before submitting DNS-01 validation"
+                );
+                // Once told to validate, the CA might act while restart cleanup
+                // removes our TXT. This order can no longer be recovered here.
+                if unsubmitted_dns {
+                    persist_private(&self.state_dir, DNS_ORDER_FILE, lock, b"null".to_vec())
+                        .await?;
+                    unsubmitted_dns = false;
+                }
             } else {
                 challenges
                     .0
@@ -1097,7 +1163,7 @@ impl AcmeConfig {
                 challenge.set_ready().await?;
             }
         }
-        if resumed {
+        if resumed && checkpoint == Some(HTTP_ORDER_FILE) {
             tracing::info!("ACME HTTP-01 order resumed");
         }
         let policy = RetryPolicy::new().timeout(Duration::from_secs(120));
@@ -1106,6 +1172,10 @@ impl AcmeConfig {
             "ACME order could not become ready"
         );
         drop(challenges);
+        if unsubmitted_dns {
+            // An immediately ready order had no new challenge to submit.
+            persist_private(&self.state_dir, DNS_ORDER_FILE, lock, b"null".to_vec()).await?;
+        }
         let key = order.finalize().await?;
         let chain = order.poll_certificate(&policy).await?;
         let bundle = match self.profile.as_deref() {
@@ -1120,7 +1190,7 @@ impl AcmeConfig {
         }
         #[cfg(unix)]
         managed.deployment_changed.notify_one();
-        if durable_http
+        if checkpoint == Some(HTTP_ORDER_FILE)
             && persist_private(&self.state_dir, HTTP_ORDER_FILE, lock, b"null".to_vec())
                 .await
                 .is_err()
