@@ -33,6 +33,7 @@ pub(crate) struct Web {
     pub lease: u64,
     pub listener: TcpListener,
     pub extra: Option<TcpListener>,
+    pub firewall: Option<fg_net::fwopen::Opening>,
     pub settings: Settings,
     pub state: Arc<ArcSwap<Generation>>,
     pub generations: watch::Receiver<Arc<Generation>>,
@@ -49,6 +50,7 @@ impl Module for Web {
             lease,
             listener,
             extra,
+            firewall,
             settings,
             state,
             mut generations,
@@ -227,6 +229,7 @@ impl Module for Web {
         }
         drop(listener);
         drop(extra);
+        drop(firewall);
         if timeout(milliseconds(settings.shutdown_timeout_ms), async {
             while connections.join_next().await.is_some() {}
         })

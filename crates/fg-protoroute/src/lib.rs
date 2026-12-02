@@ -87,11 +87,24 @@ impl Module {
         Self::configured_with(store, Deps::default())
     }
 
-    pub fn configured_with(store: Arc<ConfigStore>, deps: Deps) -> Result<Option<Self>> {
+    pub fn configured_with(store: Arc<ConfigStore>, mut deps: Deps) -> Result<Option<Self>> {
         let Loaded::Found(config) = store.load::<FileConfig>(CONFIG_NAME)? else {
             return Ok(None);
         };
         let config = validate::normalize_managed_with_knock(config, deps.knock.as_deref())?;
+        if deps.fw_open.is_none() {
+            let requested = config.settings.enable
+                && config
+                    .rules
+                    .iter()
+                    .any(|rule| rule.enable && rule.auto_firewall);
+            match fwopen::Group::scoped(store.dir(), "protoroute", requested) {
+                Ok(group) => deps.fw_open = group,
+                Err(error) => {
+                    tracing::warn!(%error, "could not acquire the protocol routing firewall opening scope")
+                }
+            }
+        }
         Ok(Some(Self {
             store,
             manager: Arc::new(Manager::new(config, deps)),

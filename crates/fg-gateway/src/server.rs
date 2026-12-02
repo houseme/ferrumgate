@@ -618,6 +618,30 @@ async fn serve_gateway(
     };
     let metrics_addr = l4.as_ref().map(L4::metrics_addr).transpose()?.flatten();
 
+    let firewall = std::sync::Mutex::new(None::<Arc<fg_net::fwopen::Group>>);
+    let firewall_group = |requested| {
+        let mut group = firewall.lock().expect("gateway firewall group");
+        if group.is_none() && directory_config {
+            match fg_net::fwopen::Group::scoped(&path, "gateway", requested) {
+                Ok(scoped) => *group = scoped,
+                Err(error) => {
+                    tracing::warn!(%error, "could not acquire the gateway firewall opening scope")
+                }
+            };
+        }
+        group.clone()
+    };
+    if directory_config {
+        let forwarded = l4
+            .as_ref()
+            .map(L4::firewall_ports)
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(group) = firewall_group(!forwarded.is_empty()) {
+            group.want("forwarding", forwarded);
+        }
+    }
+
     // All listeners are bound. Publish readiness before module tasks can emit their first event.
     tracing::info!(
         listen = ready_addr.map(tracing::field::display),
@@ -671,13 +695,43 @@ async fn serve_gateway(
     let events = events.unwrap_or_default();
     let shared_connections = (directory_config && cfg!(unix) || http.len() > 1)
         .then(|| Arc::new(Semaphore::new(settings.max_connections)));
-    let start_web = |slot, lease, listener, extra, modules: &mut JoinSet<()>| {
+    let start_web = |slot,
+                     lease,
+                     listener: TcpListener,
+                     extra: Option<TcpListener>,
+                     modules: &mut JoinSet<()>| {
         let (sender, receiver) = watch::channel(false);
+        let firewall = if directory_config
+            && state
+                .load()
+                .web_listener(slot, lease)
+                .is_some_and(|web| web.startup.auto_firewall)
+        {
+            use fg_net::fwopen::{Proto, for_bound};
+            let ports: Vec<_> = std::iter::once(&listener)
+                .chain(extra.iter())
+                .filter_map(|socket| {
+                    Some((
+                        socket.local_addr().ok()?,
+                        socket2::SockRef::from(socket).only_v6().unwrap_or(true),
+                    ))
+                })
+                .flat_map(|(addr, only_v6)| for_bound(Proto::Tcp, addr, only_v6))
+                .collect();
+            if ports.is_empty() {
+                None
+            } else {
+                firewall_group(true).map(|group| group.open(format!("web:{lease}"), ports))
+            }
+        } else {
+            None
+        };
         let web = Web {
             slot,
             lease,
             listener,
             extra,
+            firewall,
             settings: settings.clone(),
             state: state.clone(),
             generations: generations.clone(),
@@ -867,15 +921,24 @@ async fn serve_gateway(
         worker.send_replace(true);
     }
     tracing::info!("gateway draining connections");
-    if timeout(milliseconds(settings.shutdown_timeout_ms), async {
-        while modules.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        tracing::warn!("drain deadline expired");
-        modules.shutdown().await;
-    }
+    tokio::join!(
+        async {
+            if timeout(milliseconds(settings.shutdown_timeout_ms), async {
+                while modules.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                tracing::warn!("drain deadline expired");
+                modules.shutdown().await;
+            }
+        },
+        async {
+            if let Some(group) = firewall.into_inner().expect("gateway firewall group") {
+                group.shutdown(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    );
     shutdown_result.context("wait for gateway shutdown")
 }
 
@@ -946,6 +1009,7 @@ mod tests {
                 lease: state.load().web[slot].lease,
                 listener,
                 extra: None,
+                firewall: None,
                 settings: settings.clone(),
                 state: state.clone(),
                 generations: generations.clone(),

@@ -89,6 +89,40 @@ impl L4 {
             .map(TcpListener::local_addr)
             .transpose()
     }
+
+    pub fn firewall_ports(&self) -> io::Result<Vec<fg_net::fwopen::Port>> {
+        let tcp = self
+            .tcp
+            .iter()
+            .filter(|(rule, _)| rule.auto_firewall)
+            .map(|(_, socket)| {
+                socket.local_addr().map(|addr| {
+                    fg_net::fwopen::for_bound(
+                        fg_net::fwopen::Proto::Tcp,
+                        addr,
+                        socket2::SockRef::from(socket).only_v6().unwrap_or(true),
+                    )
+                })
+            });
+        let udp = self
+            .udp
+            .iter()
+            .filter(|(rule, _)| rule.auto_firewall)
+            .map(|(_, socket)| {
+                socket.local_addr().map(|addr| {
+                    fg_net::fwopen::for_bound(
+                        fg_net::fwopen::Proto::Udp,
+                        addr,
+                        socket2::SockRef::from(socket).only_v6().unwrap_or(true),
+                    )
+                })
+            });
+        let mut ports = Vec::new();
+        for bound in tcp.chain(udp) {
+            ports.extend(bound?);
+        }
+        Ok(ports)
+    }
 }
 
 impl Module for L4 {

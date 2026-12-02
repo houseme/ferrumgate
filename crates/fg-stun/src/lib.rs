@@ -95,11 +95,23 @@ impl Module {
             return Ok(None);
         };
         let config = validate::normalize_managed(config)?;
+        let requested = config.settings.enable
+            && config
+                .rules
+                .iter()
+                .any(|rule| rule.enable && rule.auto_firewall);
+        let fw_open = match fg_net::fwopen::Group::scoped(store.dir(), "stun", requested) {
+            Ok(group) => group,
+            Err(error) => {
+                tracing::warn!(%error, "could not acquire the STUN firewall opening scope");
+                None
+            }
+        };
         Ok(Some(Self::from_config(
             store,
             Deps {
                 events: Some(events),
-                fw_open: None,
+                fw_open,
             },
             config,
             Some(outbound),

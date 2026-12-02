@@ -58,6 +58,7 @@ impl Default for RawUdpForward {
 #[derive(Clone)]
 pub(crate) struct UdpForward {
     pub listen: SocketAddr,
+    pub auto_firewall: bool,
     pub(crate) targets: Arc<[SocketAddr]>,
     pub max_sessions: usize,
     pub(crate) idle: Duration,
@@ -149,6 +150,7 @@ impl UdpForward {
                     source: source.clone(),
                     shared_sessions: None,
                     limit_listener_sessions: true,
+                    auto_firewall: false,
                 })
             })
             .collect()
@@ -157,6 +159,7 @@ impl UdpForward {
     #[cfg(unix)]
     pub fn same_startup(&self, other: &Self) -> bool {
         self.listen == other.listen
+            && self.auto_firewall == other.auto_firewall
             && self.targets == other.targets
             && self.listener_session_limit() == other.listener_session_limit()
             && self.shared_sessions.as_ref().map(|budget| budget.limit)

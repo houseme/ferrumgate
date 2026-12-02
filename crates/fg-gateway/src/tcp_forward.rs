@@ -69,6 +69,7 @@ impl Default for RawForward {
 #[derive(Clone)]
 pub(crate) struct TcpForward {
     pub listen: SocketAddr,
+    pub auto_firewall: bool,
     pub(crate) targets: Arc<[SocketAddr]>,
     pub(crate) max_connections: usize,
     pub(crate) connect_timeout: Duration,
@@ -151,6 +152,7 @@ impl TcpForward {
                     listen,
                     targets: targets.into(),
                     max_connections: raw.max_connections,
+                    auto_firewall: false,
                     connect_timeout: Duration::from_millis(raw.connect_timeout_ms),
                     first_data_timeout: Duration::from_millis(raw.first_data_timeout_ms),
                     connection_lifetime: Duration::from_millis(raw.connection_lifetime_ms),
@@ -165,6 +167,7 @@ impl TcpForward {
     #[cfg(unix)]
     pub fn same_startup(&self, other: &Self, reload_targets: bool) -> bool {
         self.listen == other.listen
+            && self.auto_firewall == other.auto_firewall
             && (reload_targets || self.targets == other.targets)
             && self.max_connections == other.max_connections
             && self.connect_timeout == other.connect_timeout

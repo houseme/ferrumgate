@@ -100,8 +100,12 @@ pub(crate) fn normalize_managed(config: FileConfig) -> anyhow::Result<FileConfig
             &rule.webhook
         };
         ensure!(
-            !rule.auto_firewall && !rule.script_enable && webhook.url.trim().is_empty(),
-            "STUN rules[{index}] uses unsupported firewall or notification settings",
+            !rule.script_enable && webhook.url.trim().is_empty(),
+            "STUN rules[{index}] uses unsupported notification settings",
+        );
+        ensure!(
+            !rule.auto_firewall || !rule.disable_forward,
+            "STUN rules[{index}] autoFirewall requires UDP forwarding",
         );
         if rule.upnp {
             let gateway = rule.upnp_gateway.trim().parse::<std::net::Ipv4Addr>().ok();

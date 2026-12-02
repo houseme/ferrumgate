@@ -20,7 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, RwLock};
 use std::thread;
@@ -396,6 +396,9 @@ pub trait Backend: Send + Sync {
     fn add(&self, target: &Target, comment: &str, port: &Port) -> Result<(), FwError>;
     /// Removes a previously listed rule.
     fn del(&self, target: &Target, rule: &Rule) -> Result<(), FwError>;
+    fn del_batch(&self, target: &Target, rules: &[&Rule]) -> Result<(), FwError> {
+        rules.iter().try_for_each(|rule| self.del(target, rule))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -468,6 +471,20 @@ pub fn for_listen(network: &str, host: Option<IpAddr>, ports: &[u16], extra: &[u
     out
 }
 
+/// Derives the address and IP families from a successfully bound socket.
+pub fn for_bound(proto: Proto, address: SocketAddr, ipv6_only: bool) -> Vec<Port> {
+    let ip = address.ip().to_canonical();
+    let network = match (proto, ip, ipv6_only) {
+        (Proto::Tcp, IpAddr::V4(_), _) => "tcp4",
+        (Proto::Udp, IpAddr::V4(_), _) => "udp4",
+        (Proto::Tcp, IpAddr::V6(_), true) => "tcp6",
+        (Proto::Udp, IpAddr::V6(_), true) => "udp6",
+        (Proto::Tcp, IpAddr::V6(_), false) => "tcp",
+        (Proto::Udp, IpAddr::V6(_), false) => "udp",
+    };
+    for_listen(network, Some(ip), &[address.port()], &[])
+}
+
 /// Whether the bound address is a loopback address (127.0.0.0/8, ::1);
 /// such listeners are unreachable from the outside and need no opening.
 pub fn is_loopback(host: Option<IpAddr>) -> bool {
@@ -480,10 +497,9 @@ fn collapse_ports(ports: &[u16]) -> Vec<(u16, u16)> {
     crate::ports::collapse(&valid)
 }
 
-/// Validates, deduplicates and sorts registered ports; a bound address
+/// Validates and coalesces registered ports; a bound address
 /// forces its family, and `last` is clamped up to `first`.
 fn normalize(ports: Vec<Port>) -> Vec<Port> {
-    let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(ports.len());
     for mut p in ports {
         if p.first == 0 {
@@ -499,13 +515,22 @@ fn normalize(ports: Vec<Port>) -> Vec<Port> {
                 Family::V6
             };
         }
-        if !seen.insert(p.clone()) {
-            continue;
-        }
         out.push(p);
     }
-    out.sort_by(|a, b| a.first.cmp(&b.first).then_with(|| a.key().cmp(&b.key())));
-    out
+    out.sort_unstable_by_key(|p| (p.proto, p.family, p.addr, p.first, p.last));
+    let mut merged: Vec<Port> = Vec::with_capacity(out.len());
+    for port in out {
+        if let Some(last) = merged.last_mut()
+            && (last.proto, last.family, last.addr) == (port.proto, port.family, port.addr)
+            && port.first <= last.last.saturating_add(1)
+        {
+            last.last = last.last.max(port.last);
+        } else {
+            merged.push(port);
+        }
+    }
+    merged.sort_by(|a, b| a.first.cmp(&b.first).then_with(|| a.key().cmp(&b.key())));
+    merged
 }
 
 /// Restricts an owner name to characters that are safe inside a rule
@@ -562,6 +587,7 @@ struct ManagerInner {
     /// Fixed comment prefix; `None` reads the live instance prefix. Tests
     /// pin it so they stay deterministic.
     prefix: Option<String>,
+    _owner_lock: Option<std::fs::File>,
 }
 
 #[derive(Default)]
@@ -602,6 +628,7 @@ impl Manager {
                 run: Mutex::new(()),
                 interval,
                 prefix,
+                _owner_lock: None,
             }),
         }
     }
@@ -654,6 +681,15 @@ impl Manager {
         if existed {
             self.inner.reconcile();
         }
+    }
+
+    fn clear_many(&self, owners: impl IntoIterator<Item = String>) {
+        let mut state = lock(&self.inner.state);
+        for owner in owners {
+            state.owners.remove(&owner);
+        }
+        drop(state);
+        self.inner.reconcile();
     }
 
     fn status(&self, owner: &str) -> String {
@@ -745,6 +781,7 @@ impl ManagerInner {
                 for (target, rules) in &pairs {
                     let key = target.key();
                     let mut present: HashSet<String> = HashSet::new();
+                    let mut stale = Vec::new();
                     for rule in rules {
                         let Some(owner) = owner_of(&prefix, &rule.comment) else {
                             // Rules of other programs or other instances are
@@ -760,11 +797,16 @@ impl ManagerInner {
                             present.insert(rule.comment.clone());
                             continue;
                         }
-                        if let Err(e) = be.del(target, rule)
-                            && let Some(r) = results.get_mut(&owner)
-                        {
-                            r.fail.push(format!("{key}: {e}"));
+                        stale.push(rule);
+                    }
+                    if !stale.is_empty()
+                        && let Err(error) = be.del_batch(target, &stale)
+                    {
+                        tracing::warn!(chain = %key, %error, "could not revoke firewall openings");
+                        for result in results.values_mut() {
+                            result.fail.push(format!("{key}: {error}"));
                         }
+                        continue;
                     }
                     if !target.needed() {
                         // The chain accepts everything already.
@@ -807,6 +849,13 @@ impl ManagerInner {
                 continue;
             };
             let (status, ok) = describe(r, in_container());
+            if o.status != status {
+                if ok {
+                    tracing::info!(owner, %status, "firewall opening status");
+                } else {
+                    tracing::warn!(owner, %status, "firewall opening failed");
+                }
+            }
             o.status = status;
             o.ok = ok;
         }
@@ -884,6 +933,18 @@ pub struct Group {
     shared: Arc<GroupShared>,
 }
 
+/// Revokes one listener's opening when the listener stops accepting.
+pub struct Opening {
+    group: Arc<Group>,
+    key: String,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        self.group.want(&self.key, Vec::new());
+    }
+}
+
 struct GroupShared {
     /// Module prefix (`web`, `pf`, …) used in the rule owner.
     prefix: &'static str,
@@ -911,10 +972,79 @@ impl GroupShared {
 impl Group {
     /// Creates a group; `prefix` namespaces the rule owners of the module.
     pub fn new(prefix: &'static str) -> Arc<Self> {
+        Self::with_manager(prefix, global_manager())
+    }
+
+    pub fn open(self: &Arc<Self>, key: String, ports: Vec<Port>) -> Opening {
+        self.want(&key, ports);
+        Opening {
+            group: self.clone(),
+            key,
+        }
+    }
+
+    /// A directory-mode group with a stable identity and exclusive ownership.
+    /// Reclaims old tagged rules from previous runs of this directory and group.
+    pub fn scoped(
+        dir: &Path,
+        prefix: &'static str,
+        requested: bool,
+    ) -> std::io::Result<Option<Arc<Self>>> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let dir = dir.canonicalize()?;
+            let name = short_hash(prefix, 8);
+            let path = dir.join(format!(".fwopen-{name}.lock"));
+            if !requested && !path.try_exists()? {
+                return Ok(None);
+            }
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(path)?;
+            if !lock.metadata()?.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "firewall owner lock is not a regular file",
+                ));
+            }
+            lock.try_lock()?;
+            let mut identity = name.into_bytes();
+            identity.extend_from_slice(dir.as_os_str().as_encoded_bytes());
+            let scope = hex(&sha256(&identity)[..12]);
+            let mut manager = Manager::with_backend(
+                Arc::new(CmdBackend::tagged()),
+                RECONCILE_INTERVAL,
+                Some(format!("{COMMENT_PREFIX}{scope}:")),
+                false,
+            );
+            Arc::get_mut(&mut manager.inner)
+                .expect("fresh manager")
+                ._owner_lock = Some(lock);
+            let sweep = manager.clone();
+            thread::Builder::new()
+                .name("fwopen-sweep".into())
+                .spawn(move || sweep.sweep())?;
+            Ok(Some(Self::with_manager(prefix, manager)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            Ok(requested.then(|| Self::new(prefix)))
+        }
+    }
+
+    fn with_manager(prefix: &'static str, manager: Manager) -> Arc<Self> {
         Arc::new(Self {
             shared: Arc::new(GroupShared {
                 prefix,
-                manager: global_manager(),
+                manager,
                 state: Mutex::new(GroupState::default()),
                 op: Mutex::new(()),
             }),
@@ -1014,8 +1144,42 @@ impl Group {
         }
         keys.sort_unstable();
         keys.dedup();
-        for key in keys {
-            self.shared.manager.clear(&self.shared.owner(&key));
+        if !keys.is_empty() || self.shared.manager.inner.prefix.is_some() {
+            self.shared
+                .manager
+                .clear_many(keys.into_iter().map(|key| self.shared.owner(&key)));
+        }
+    }
+
+    /// Gives the owner a bounded opportunity to remove its rules without
+    /// synchronously blocking an async worker on external commands.
+    pub async fn shutdown(self: &Arc<Self>, deadline: Duration) {
+        let group = self.clone();
+        let cleanup = thread::Builder::new()
+            .name("fwopen-cleanup".into())
+            .spawn(move || group.clear_all());
+        match cleanup {
+            Ok(cleanup) => {
+                if tokio::time::timeout(deadline, async {
+                    while !cleanup.is_finished() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .is_err()
+                {
+                    tracing::warn!(
+                        group = self.shared.prefix,
+                        "firewall opening cleanup exceeded the deadline"
+                    );
+                } else if cleanup.join().is_err() {
+                    tracing::warn!(
+                        group = self.shared.prefix,
+                        "firewall opening cleanup failed"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(%error, "could not start firewall opening cleanup"),
         }
     }
 }
@@ -1494,6 +1658,7 @@ mod linux {
         ipt_nft: bool,
         ip6t_nft: bool,
         chain: Option<ChainState>,
+        tagged_only: bool,
     }
 
     /// Backend that drives nft / iptables / ip6tables by executing the
@@ -1506,6 +1671,15 @@ mod linux {
         pub(super) fn new() -> Self {
             Self {
                 state: Mutex::new(CmdState::default()),
+            }
+        }
+
+        pub(super) fn tagged() -> Self {
+            Self {
+                state: Mutex::new(CmdState {
+                    tagged_only: true,
+                    ..CmdState::default()
+                }),
             }
         }
 
@@ -1676,7 +1850,23 @@ mod linux {
                 match run(None, &nft, &["-j", "list", "chains"]) {
                     Ok(out) => chains_out = out,
                     Err(e) => {
-                        if super::text::kernel_no_nft(&e.to_string()) {
+                        if super::text::kernel_no_nft(&e.to_string()) && st.tagged_only {
+                            st.nft = None;
+                            let families = find_chain_fams();
+                            st.iptables = families
+                                .iter()
+                                .find(|family| !family.v6)
+                                .map(|family| family.bin.clone());
+                            st.ip6tables = families
+                                .iter()
+                                .find(|family| family.v6)
+                                .map(|family| family.bin.clone());
+                            st.ipt_nft = false;
+                            st.ip6t_nft = false;
+                            if st.iptables.is_none() && st.ip6tables.is_none() {
+                                return Err(e);
+                            }
+                        } else if super::text::kernel_no_nft(&e.to_string()) {
                             let fams = find_chain_fams();
                             if !fams.is_empty() {
                                 st.chain = Some(ChainState {
@@ -1688,8 +1878,9 @@ mod linux {
                             return Err(FwError::CommandFailed(format!(
                                 "当前系统内核不支持 nftables，且没有 iptables（legacy）命令，无法放行防火墙: {e}"
                             )));
+                        } else {
+                            return Err(e);
                         }
-                        return Err(e);
                     }
                 }
             }
@@ -1753,6 +1944,11 @@ mod linux {
                 // Some trimmed systems (Synology) ship an iptables without
                 // the comment module; fall back to the dedicated chain mode.
                 if st.nft.is_none() && !st.ipt_nft && !ipt_has_comment(&ipt) {
+                    if st.tagged_only {
+                        return Err(FwError::CommandFailed(
+                            "legacy iptables comment support is required".into(),
+                        ));
+                    }
                     let fams = find_chain_fams();
                     if !fams.is_empty() {
                         st.chain = Some(ChainState {
@@ -1885,6 +2081,31 @@ mod linux {
                 }
             }
         }
+
+        fn del_batch(&self, target: &Target, rules: &[&Rule]) -> Result<(), FwError> {
+            let Target::Nft {
+                family,
+                table,
+                chain,
+                ..
+            } = target
+            else {
+                return rules.iter().try_for_each(|rule| self.del(target, rule));
+            };
+            let state = lock(&self.state);
+            let nft = state.nft.as_deref().ok_or(FwError::NoFirewallCommand)?;
+            let mut script = String::new();
+            use std::fmt::Write as _;
+            for rule in rules {
+                writeln!(
+                    script,
+                    "delete rule {family} {table} {chain} handle {}",
+                    rule.reference
+                )
+                .expect("writing to a string cannot fail");
+            }
+            run(Some(&script), nft, &["-f", "-"]).map(|_| ())
+        }
     }
 
     /// Removes every jump to the dedicated chain, then inserts a fresh one
@@ -2005,20 +2226,22 @@ mod linux {
             Ok(child) => child,
             Err(e) => return Err(classify(&e.to_string())),
         };
-        if let Some((input, mut pipe)) = stdin.zip(child.stdin.take()) {
-            let _ = pipe.write_all(input.as_bytes());
-        }
-        let stdout_t = child.stdout.take().map(|mut pipe| {
+        let stdin_t = stdin.zip(child.stdin.take()).map(|(input, mut pipe)| {
+            let input = input.as_bytes().to_vec();
+            thread::spawn(move || pipe.write_all(&input))
+        });
+        const OUTPUT_LIMIT: u64 = 32 * 1024 * 1024;
+        let stdout_t = child.stdout.take().map(|pipe| {
             thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
+                let _ = pipe.take(OUTPUT_LIMIT).read_to_end(&mut buf);
                 buf
             })
         });
-        let stderr_t = child.stderr.take().map(|mut pipe| {
+        let stderr_t = child.stderr.take().map(|pipe| {
             thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
+                let _ = pipe.take(OUTPUT_LIMIT).read_to_end(&mut buf);
                 buf
             })
         });
@@ -2046,6 +2269,11 @@ mod linux {
                 msg = status.to_string();
             }
             return Err(classify(&msg));
+        }
+        if let Some(writer) = stdin_t {
+            writer.join().ok().and_then(Result::ok).ok_or_else(|| {
+                FwError::CommandFailed("incomplete firewall command input".into())
+            })?;
         }
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
@@ -2261,6 +2489,26 @@ mod tests {
     // ------------------------------------------------------------------
     // Port computation
     // ------------------------------------------------------------------
+
+    #[test]
+    fn bound_socket_openings_follow_actual_family_and_address() {
+        let v4 = for_bound(Proto::Tcp, "0.0.0.0:7000".parse().unwrap(), false);
+        assert_eq!(v4, [Port::single(Proto::Tcp, Family::V4, 7000)]);
+        let v6 = for_bound(Proto::Udp, "[::]:7001".parse().unwrap(), true);
+        assert_eq!(v6, [Port::single(Proto::Udp, Family::V6, 7001)]);
+        let dual = for_bound(Proto::Udp, "[::]:7001".parse().unwrap(), false);
+        assert_eq!(dual, [Port::single(Proto::Udp, Family::Both, 7001)]);
+        assert!(
+            for_bound(
+                Proto::Tcp,
+                "[::ffff:127.0.0.1]:7002".parse().unwrap(),
+                false
+            )
+            .is_empty()
+        );
+        let specific = for_bound(Proto::Tcp, "192.0.2.40:7002".parse().unwrap(), false);
+        assert_eq!(specific[0].addr, Some("192.0.2.40".parse().unwrap()));
+    }
 
     #[test]
     fn for_listen_dual_stack_opens_both_families() {

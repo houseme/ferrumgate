@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime};
 use arc_swap::ArcSwap;
 use fg_core::events::{Event, EventBus, Kind};
 use fg_core::metrics::Sample;
-use fg_net::fwopen::{Family, Group, Port};
+use fg_net::fwopen::{Group, for_bound};
 use fg_net::openports::Proto as FwProto;
 use regex::Regex;
 use tokio::io::AsyncReadExt;
@@ -456,7 +456,7 @@ impl Runtime {
             );
         }
         if let Some(group) = &self.fw_open {
-            group.clear_all();
+            group.shutdown(Duration::from_secs(2)).await;
         }
         let mut tasks = self.tasks.lock().await;
         while tasks.join_next().await.is_some() {}
@@ -574,30 +574,18 @@ impl Runtime {
         self.update_view(key, |view| view.nat_consistent = consistent);
     }
 
-    fn open_firewall(&self, rule: &Rule, bind: SocketAddr) {
+    fn open_firewall(&self, rule: &Rule, bind: SocketAddr, only_v6: bool) {
         if !rule.auto_firewall {
             return;
         }
         let Some(group) = &self.fw_open else {
             return;
         };
-        let port = if bind.port() == 0 {
-            rule.local_port
-        } else {
-            bind.port()
-        };
-        if port == 0 {
-            return;
-        }
-        let family = match bind.ip() {
-            IpAddr::V4(_) => Family::V4,
-            IpAddr::V6(_) => Family::V6,
-        };
         let fw_proto = match rule.protocol {
             Proto::Tcp => FwProto::Tcp,
             Proto::Udp => FwProto::Udp,
         };
-        group.want(&rule.key, vec![Port::single(fw_proto, family, port)]);
+        group.want(&rule.key, for_bound(fw_proto, bind, only_v6));
     }
 
     fn revoke_firewall(&self, key: &str) {
@@ -1000,14 +988,23 @@ async fn entry_loop(
             };
             let local = socket.local_addr().ok().unwrap_or(bind);
             runtime.set_local_addr(&key, local);
-            runtime.open_firewall(&rule, local);
+            let forward = crate::forward::Forward::from_rule(&rule, local);
+            if forward.is_some()
+                && let Ok(address) = socket.local_addr()
+            {
+                runtime.open_firewall(
+                    &rule,
+                    address,
+                    socket2::SockRef::from(&socket).only_v6().unwrap_or(true),
+                );
+            }
             let socket = Arc::new(socket);
             let channel = async {
                 let mut input = client::UdpInput {
                     socket: &socket,
                     control: None,
                 };
-                if let Some(forward) = crate::forward::Forward::from_rule(&rule, local) {
+                if let Some(forward) = forward {
                     let (tx, rx) = tokio::sync::mpsc::channel(16);
                     input.control = Some(rx);
                     let forward_stop = token.child_token();
@@ -1069,7 +1066,13 @@ async fn entry_loop(
             };
             let local = listener.local_addr().ok().unwrap_or(bind);
             runtime.set_local_addr(&key, local);
-            runtime.open_firewall(&rule, local);
+            if let Ok(address) = listener.local_addr() {
+                runtime.open_firewall(
+                    &rule,
+                    address,
+                    socket2::SockRef::from(&listener).only_v6().unwrap_or(true),
+                );
+            }
             spawn_port_mapping(&runtime, &rule, local, &token);
             // TCP rules hold plain long connections to the keep-alive
             // targets so the NAT mapping survives between heartbeats.

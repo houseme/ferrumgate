@@ -57,6 +57,7 @@ pub(crate) struct WebStartup {
     pub binding: crate::web::model::ListenerBind,
     pub extra_http: Option<crate::web::model::ListenerBind>,
     pub tls: bool,
+    pub auto_firewall: bool,
 }
 
 pub(crate) struct WebConfig {
@@ -602,6 +603,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
                 },
                 extra_http: None,
                 tls: settings.tls,
+                auto_firewall: false,
             },
             tls,
             routes: Routes {

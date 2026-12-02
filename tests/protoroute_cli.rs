@@ -26,7 +26,6 @@ const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/protoroute/rules";
 const RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdef/enable";
 const RULE_ROUTES: &str = "/api/protoroute/rules/012345abcdef/routes";
-const FIREWALL_RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdee/enable";
 
 async fn read_rules(address: SocketAddr, token: Option<&str>) -> Result<(StatusCode, Value)> {
     let (status, _, body) = api_request(address, Method::GET, RULES, token, "").await?;
@@ -139,17 +138,13 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
     let reserved = TcpListener::bind("127.0.0.1:0").await?;
     let relay = reserved.local_addr()?;
     let configured = json!({"rules": [{
-        "key": "012345abcdef", "name": "fixture rule", "enable": true,
+        "key": "012345abcdef", "name": "fixture rule", "enable": true, "autoFirewall": true,
         "protocols": ["tcp4"], "listenAddress": "127.0.0.1",
         "listenPorts": relay.port().to_string(),
         "routes": [{
             "name": "fixture HTTP route", "protocol": "http", "domains": ["app.test"],
             "targetAddresses": ["127.0.0.1"], "targetPort": backend.local_addr()?.port()
         }]
-    }, {
-        "key": "012345abcdee", "name": "inactive firewall fixture", "enable": false,
-        "autoFirewall": true, "protocols": ["tcp4"], "listenAddress": "127.0.0.1",
-        "listenPorts": relay.port().to_string()
     }]});
     store.save("protoroute", &configured)?;
     let manager = TokenManager::open(store.clone(), ["protoroute".into()], Instant::now())?;
@@ -224,10 +219,10 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
             StatusCode::BAD_REQUEST,
         ),
         (
-            FIREWALL_RULE_ENABLE,
+            "/api/protoroute/rules/missing/enable",
             Some(writer.as_str()),
             r#"{"enable":true}"#,
-            StatusCode::BAD_REQUEST,
+            StatusCode::NOT_FOUND,
         ),
     ] {
         let (status, restart, _) = api_request(admin, Method::PUT, path, actor, body).await?;

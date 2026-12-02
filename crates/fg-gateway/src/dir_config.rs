@@ -264,6 +264,7 @@ async fn load_inner(
                 .extra_http_binding()
                 .expect("active listener binding validated"),
             tls: listener.tls,
+            auto_firewall: listener.auto_firewall,
         };
         let minimum = MinimumVersion::parse(&listener.min_tls)
             .map_err(|reason| anyhow::anyhow!("webservice.json listener minTls: {reason}"))?;
