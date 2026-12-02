@@ -1,4 +1,4 @@
-//! The production DNS-only diagnostics lifecycle and query limits.
+//! The production lifecycle for scoped DNS and loopback diagnostics.
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -19,7 +19,9 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::{
     CONFIG_NAME, Caps, FileConfig, JobError, JobRegistry, JobView, RecordKind,
     dns_lookup::{query_message, query_name, record_line},
+    jobs::{JobFut, JobHandle},
     model::limits,
+    ping,
     validate::{self, DenyEntry, ServerSpec},
 };
 
@@ -31,26 +33,28 @@ pub struct DnsDiagnostics {
     _owner: DropGuard,
 }
 
-/// Shared management operations for single-server DNS diagnostics.
+/// Shared management operations for DNS and opt-in IPv4 loopback diagnostics.
 pub struct DnsService {
-    resolver: SocketAddr,
+    resolver: Option<SocketAddr>,
+    loopback_ping: bool,
     deny: Vec<DenyEntry>,
     registry: Arc<JobRegistry>,
     settings: watch::Receiver<Arc<HostSettings>>,
     stopping: CancellationToken,
 }
 
-/// Rejected DNS job admission.
-pub enum DnsStartError {
+/// Rejected managed diagnostic job admission.
+pub enum DiagnosticStartError {
     Invalid,
     Denied,
     Restricted,
     Busy,
     Stopped,
+    Unavailable,
 }
 
 impl DnsDiagnostics {
-    /// Activates only for an existing nettools.json with a configured UDP resolver.
+    /// Activates only for an existing nettools.json with a configured diagnostic.
     pub fn configured(
         store: &ConfigStore,
         settings: watch::Receiver<Arc<HostSettings>>,
@@ -69,26 +73,28 @@ impl DnsDiagnostics {
             "invalid nettools settings"
         );
         let config = validate::normalize(config);
-        let resolver = match config
-            .settings
-            .dns_server
-            .as_deref()
-            .map(validate::parse_server)
-        {
-            Some(Ok(ServerSpec::Udp(addr))) => addr,
-            _ => anyhow::bail!("nettools settings.dnsServer requires a numeric UDP resolver"),
+        let resolver = match config.settings.dns_server.as_deref() {
+            Some(server) => match validate::parse_server(server) {
+                Ok(ServerSpec::Udp(addr)) => Some(addr),
+                _ => anyhow::bail!("nettools settings.dnsServer requires a numeric UDP resolver"),
+            },
+            None if config.settings.loopback_ping => None,
+            None => anyhow::bail!("nettools settings.dnsServer requires a numeric UDP resolver"),
         };
-        ensure!(
-            resolver.port() != 0
-                && !resolver.ip().is_unspecified()
-                && !resolver.ip().is_multicast()
-                && resolver.ip() != IpAddr::V4(Ipv4Addr::BROADCAST),
-            "nettools settings.dnsServer requires a usable unicast address"
-        );
+        if let Some(resolver) = resolver {
+            ensure!(
+                resolver.port() != 0
+                    && !resolver.ip().is_unspecified()
+                    && !resolver.ip().is_multicast()
+                    && resolver.ip() != IpAddr::V4(Ipv4Addr::BROADCAST),
+                "nettools settings.dnsServer requires a usable unicast address"
+            );
+        }
         let caps = Caps::from_settings(&config.settings);
         let stopping = CancellationToken::new();
         let service = Arc::new(DnsService {
             resolver,
+            loopback_ping: config.settings.loopback_ping,
             deny: validate::parse_deny_list(&config.settings.deny_list),
             registry: Arc::new(JobRegistry::new(caps)),
             settings,
@@ -119,47 +125,27 @@ impl fg_core::module::Module for DnsDiagnostics {
 
 impl DnsService {
     /// Starts one DNS query at the configured resolver, subject to live egress policy.
-    pub fn start(&self, name: &str, kind: RecordKind) -> Result<JobView, DnsStartError> {
-        if self.stopping.is_cancelled() || self.settings.has_changed().is_err() {
-            return Err(DnsStartError::Stopped);
-        }
-        if self.settings.borrow().restrict_outbound {
-            return Err(DnsStartError::Restricted);
-        }
+    pub fn start(&self, name: &str, kind: RecordKind) -> Result<JobView, DiagnosticStartError> {
+        self.check_admission()?;
+        let resolver = self.resolver.ok_or(DiagnosticStartError::Unavailable)?;
         let name_text = name.trim();
-        let mut name = query_name(name_text, kind).map_err(|_| DnsStartError::Invalid)?;
+        let mut name = query_name(name_text, kind).map_err(|_| DiagnosticStartError::Invalid)?;
         name.set_fqdn(true);
-        let addresses = [
-            self.resolver.ip(),
-            name_text.parse().unwrap_or(self.resolver.ip()),
-        ];
+        let addresses = [resolver.ip(), name_text.parse().unwrap_or(resolver.ip())];
         if validate::deny_reason(name_text, &addresses, &self.deny).is_some() {
-            return Err(DnsStartError::Denied);
+            return Err(DiagnosticStartError::Denied);
         }
 
-        let resolver = self.resolver;
-        let mut settings = self.settings.clone();
-        let stopping = self.stopping.clone();
         let question = Query::query(name, kind.record_type());
-        let id = self
-            .registry
-            .spawn("dns", &format!("dns {name_text} {}", kind.label()), move |handle| {
+        self.start_job(
+            "dns",
+            &format!("dns {name_text} {}", kind.label()),
+            move |handle| {
                 Box::pin(async move {
                     let started = Instant::now();
-                    let replies = tokio::select! {
-                        biased;
-                        _ = stopping.cancelled() => {
-                            handle.token().cancel();
-                            return Ok(());
-                        }
-                        _ = settings.wait_for(|snapshot| snapshot.restrict_outbound) => {
-                            handle.token().cancel();
-                            return Ok(());
-                        }
-                        result = timeout(limits::DNS_TIMEOUT, exchange(resolver, question)) => {
-                            result.map_err(|_| JobError::Message("DNS query timed out".into()))??
-                        }
-                    };
+                    let replies = timeout(limits::DNS_TIMEOUT, exchange(resolver, question))
+                        .await
+                        .map_err(|_| JobError::Message("DNS query timed out".into()))??;
                     handle.line(format!(
                         "DNS {} {:.1} ms",
                         kind.label(),
@@ -171,17 +157,91 @@ impl DnsService {
                     handle.line(format!("{} records", replies.len()));
                     Ok(())
                 })
-            })
-            .map_err(|_| DnsStartError::Busy)?;
-        self.registry.get(&id).ok_or(DnsStartError::Stopped)
+            },
+        )
     }
 
-    /// Returns recent DNS jobs.
+    /// Starts one unprivileged IPv4 echo to the built-in loopback address.
+    pub fn start_loopback_ping(&self) -> Result<JobView, DiagnosticStartError> {
+        self.check_admission()?;
+        if !self.loopback_ping {
+            return Err(DiagnosticStartError::Unavailable);
+        }
+        const TARGET: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        if validate::deny_reason("127.0.0.1", &[TARGET], &self.deny).is_some() {
+            return Err(DiagnosticStartError::Denied);
+        }
+        self.start_job("ping", "ping 127.0.0.1", |handle| {
+            Box::pin(async move {
+                let elapsed = ping::ping_once(TARGET, limits::PING_TIMEOUT)
+                    .await
+                    .map_err(|error| JobError::Message(format!("loopback ping failed: {error}")))?;
+                handle.line(format!(
+                    "127.0.0.1 {:.3} ms",
+                    elapsed.as_secs_f64() * 1000.0
+                ));
+                Ok(())
+            })
+        })
+    }
+
+    /// Whether this instance has a DNS resolver configured.
+    pub fn resolver_configured(&self) -> bool {
+        self.resolver.is_some()
+    }
+
+    /// Whether this instance permits an IPv4 loopback echo.
+    pub fn loopback_ping_enabled(&self) -> bool {
+        self.loopback_ping
+    }
+
+    fn check_admission(&self) -> Result<(), DiagnosticStartError> {
+        if self.stopping.is_cancelled() || self.settings.has_changed().is_err() {
+            return Err(DiagnosticStartError::Stopped);
+        }
+        if self.settings.borrow().restrict_outbound {
+            return Err(DiagnosticStartError::Restricted);
+        }
+        Ok(())
+    }
+
+    fn start_job(
+        &self,
+        kind: &str,
+        name: &str,
+        run: impl FnOnce(JobHandle) -> JobFut + Send + 'static,
+    ) -> Result<JobView, DiagnosticStartError> {
+        let mut settings = self.settings.clone();
+        let stopping = self.stopping.clone();
+        let id = self
+            .registry
+            .spawn(kind, name, move |handle| {
+                Box::pin(async move {
+                    let token = handle.token().clone();
+                    tokio::select! {
+                        biased;
+                        _ = stopping.cancelled() => {
+                            token.cancel();
+                            Ok(())
+                        }
+                        _ = settings.wait_for(|snapshot| snapshot.restrict_outbound) => {
+                            token.cancel();
+                            Ok(())
+                        }
+                        result = run(handle) => result,
+                    }
+                })
+            })
+            .map_err(|_| DiagnosticStartError::Busy)?;
+        self.registry.get(&id).ok_or(DiagnosticStartError::Stopped)
+    }
+
+    /// Returns recent diagnostic jobs.
     pub fn list(&self) -> Vec<JobView> {
         self.registry.list()
     }
 
-    /// Reads one DNS job.
+    /// Reads one diagnostic job.
     pub fn get(&self, id: &str) -> Option<JobView> {
         self.registry.get(id)
     }
@@ -250,6 +310,49 @@ mod tests {
     use crate::JobStatus;
     use std::time::Duration;
 
+    #[test]
+    fn loopback_ping_requires_opt_in_and_observes_live_policy() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let (settings, watch) = watch::channel(Arc::new(HostSettings::default()));
+        store.save(
+            CONFIG_NAME,
+            &serde_json::json!({"settings": {"dnsServer": "127.0.0.1:53"}}),
+        )?;
+        let module = DnsDiagnostics::configured(&store, watch.clone())?.expect("configured DNS");
+        assert!(matches!(
+            module.service().start_loopback_ping(),
+            Err(DiagnosticStartError::Unavailable)
+        ));
+        drop(module);
+
+        store.save(
+            CONFIG_NAME,
+            &serde_json::json!({"settings": {"loopbackPing": true, "denyList": ["127.0.0.0/8"]}}),
+        )?;
+        let module = DnsDiagnostics::configured(&store, watch)?.expect("configured loopback test");
+        let service = module.service();
+        assert!(matches!(
+            service.start("fixture.example.test", RecordKind::A),
+            Err(DiagnosticStartError::Unavailable)
+        ));
+        assert!(matches!(
+            service.start_loopback_ping(),
+            Err(DiagnosticStartError::Denied)
+        ));
+        settings.send_modify(|snapshot| Arc::make_mut(snapshot).restrict_outbound = true);
+        assert!(matches!(
+            service.start_loopback_ping(),
+            Err(DiagnosticStartError::Restricted)
+        ));
+        drop(module);
+        assert!(matches!(
+            service.start_loopback_ping(),
+            Err(DiagnosticStartError::Stopped)
+        ));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn pending_query_cancels_when_outbound_policy_tightens() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -284,12 +387,12 @@ mod tests {
         .await?;
         assert!(matches!(
             service.start("fixture.example.test", RecordKind::A),
-            Err(DnsStartError::Restricted)
+            Err(DiagnosticStartError::Restricted)
         ));
         drop(module);
         assert!(matches!(
             service.start("fixture.example.test", RecordKind::A),
-            Err(DnsStartError::Stopped)
+            Err(DiagnosticStartError::Stopped)
         ));
         Ok(())
     }

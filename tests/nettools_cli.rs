@@ -4,6 +4,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     process::Stdio,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -31,6 +32,7 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const START: &str = "/api/nettools/run";
+const PING_LOOPBACK: &str = "/api/nettools/ping-loopback";
 
 async fn finished_job(admin: SocketAddr, token: &str, path: &str) -> Result<Value> {
     timeout(DEADLINE, async {
@@ -110,10 +112,7 @@ async fn request(
     .await?
 }
 
-#[tokio::test]
-async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let store = ConfigStore::open(directory.path())?;
+fn diagnostic_tokens(store: &Arc<ConfigStore>) -> Result<(String, String)> {
     store.save(
         "account",
         &json!({
@@ -122,18 +121,10 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
             "sessionSecret": "fixture-session-secret-for-managed-dns"
         }),
     )?;
-    let udp = UdpSocket::bind("127.0.0.1:0").await?;
-    store.save(
-        "nettools",
-        &json!({"settings": {
-            "dnsServer": udp.local_addr()?.to_string(),
-            "denyList": ["_blocked.example.test."],
-        }}),
-    )?;
-    let tokens = TokenManager::open(store.clone(), ["nettools".into()], Instant::now())?;
+    let tokens = TokenManager::open(Arc::clone(store), ["nettools".into()], Instant::now())?;
     let (_, writer) = tokens.create(
         TokenInput {
-            name: "dns-writer".into(),
+            name: "diagnostics-writer".into(),
             scopes: vec!["nettools:write".into()],
             disabled: false,
             expires_at: None,
@@ -143,7 +134,7 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
     )?;
     let (_, reader) = tokens.create(
         TokenInput {
-            name: "dns-reader".into(),
+            name: "diagnostics-reader".into(),
             scopes: vec!["nettools:read".into()],
             disabled: false,
             expires_at: None,
@@ -151,9 +142,30 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
         },
         OffsetDateTime::now_utc(),
     )?;
-    drop(tokens);
+    Ok((writer, reader))
+}
+
+#[tokio::test]
+async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    store.save(
+        "nettools",
+        &json!({"settings": {
+            "dnsServer": udp.local_addr()?.to_string(),
+            "denyList": ["_blocked.example.test."],
+        }}),
+    )?;
+    let (writer, reader) = diagnostic_tokens(&store)?;
 
     let (mut child, _output, admin) = launch(directory.path()).await?;
+    assert_eq!(
+        request(admin, Some(&writer), Method::POST, PING_LOOPBACK, json!({}),)
+            .await?
+            .0,
+        StatusCode::NOT_FOUND
+    );
     let query = json!({"tool": "dns", "name": "fixture.example.test", "record": "A"});
     for (token, expected) in [
         (None, StatusCode::UNAUTHORIZED),
@@ -346,6 +358,113 @@ async fn directory_dns_routes_query_only_the_configured_resolver() -> Result<()>
             .is_err(),
         "restricted query contacted the resolver"
     );
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_ping_is_configured_scoped_and_has_no_target_argument() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let (writer, reader) = diagnostic_tokens(&store)?;
+    store.save("nettools", &json!({"settings": {"loopbackPing": true}}))?;
+    let (mut child, _output, admin) = launch(directory.path()).await?;
+    let (status, settings) = request(
+        admin,
+        Some(&reader),
+        Method::GET,
+        "/api/nettools/settings",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["tools"], json!(["ping"]));
+    assert_eq!(settings["resolverConfigured"], false);
+    assert_eq!(settings["loopbackPingTimeoutSeconds"], 2);
+    for (token, body, expected) in [
+        (None, json!({}), StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), json!({}), StatusCode::FORBIDDEN),
+        (
+            Some(writer.as_str()),
+            json!({"target": "::1"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            json!({"count": 2}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (Some(writer.as_str()), json!([]), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            request(admin, token, Method::POST, PING_LOOPBACK, body)
+                .await?
+                .0,
+            expected
+        );
+    }
+    assert_eq!(
+        request(
+            admin,
+            Some(&writer),
+            Method::POST,
+            START,
+            json!({"tool": "dns", "name": "fixture.example.test"}),
+        )
+        .await?
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let (status, started) =
+        request(admin, Some(&writer), Method::POST, PING_LOOPBACK, json!({})).await?;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["kind"], "ping");
+    assert_eq!(started["name"], "ping 127.0.0.1");
+    let path = format!(
+        "/api/nettools/tasks/{}",
+        started["id"].as_str().context("job id")?
+    );
+    let job = finished_job(admin, &reader, &path).await?;
+    if job["status"] == "failed" {
+        // Some test environments disallow the existing unprivileged ICMP mode.
+        use fg_nettools::ping::{EchoError, ping_once};
+        let echo = ping_once(Ipv4Addr::LOCALHOST.into(), Duration::from_secs(2)).await;
+        assert!(
+            matches!(echo, Err(EchoError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied),
+            "{job}"
+        );
+        assert_eq!(job["error"], "loopback ping failed: 权限不足");
+    } else {
+        assert_eq!(job["status"], "done", "{job}");
+        let lines = job["lines"].as_array().context("loopback output")?;
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0]
+                .as_str()
+                .is_some_and(|line| line.starts_with("127.0.0.1 ") && line.ends_with(" ms"))
+        );
+    }
+    child.kill().await?;
+    store.save(
+        "nettools",
+        &json!({"settings": {"loopbackPing": true, "denyList": ["127.0.0.0/8"]}}),
+    )?;
+    let (mut child, _output, admin) = launch(directory.path()).await?;
+    assert_eq!(
+        request(admin, Some(&writer), Method::POST, PING_LOOPBACK, json!({}))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, inventory) = request(
+        admin,
+        Some(&reader),
+        Method::GET,
+        "/api/nettools/tasks",
+        Value::Null,
+    )
+    .await?;
+    assert_eq!(inventory["tasks"], json!([]));
     child.kill().await?;
     Ok(())
 }

@@ -95,6 +95,9 @@ pub struct Settings {
     /// Dedicated UDP resolver for the managed DNS entry point.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dns_server: Option<String>,
+    /// Enable a single managed IPv4 loopback ICMP echo per request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub loopback_ping: bool,
     /// Download URL used when a speed-test request does not carry one.
     pub default_speed_url: String,
 }
@@ -108,6 +111,7 @@ impl Default for Settings {
             task_timeout_seconds: limits::TASK_TIMEOUT.as_secs(),
             deny_list: Vec::new(),
             dns_server: None,
+            loopback_ping: false,
             default_speed_url: limits::DEFAULT_SPEED_URL.to_owned(),
         }
     }

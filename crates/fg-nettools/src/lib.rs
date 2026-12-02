@@ -14,8 +14,8 @@
 //! [`Deps::dns_servers`] 是 WP-07 全局自定义 DNS 的注入点：DNS 查询的
 //! 「服务器留空」与局域网扫描的反解都经它取服务器列表；未注入时在 Unix
 //! 上读 `/etc/resolv.conf`，否则要求显式填写。网络诊断不受出站请求限制
-//! 约束（其目的就是探测内网）。实际管理入口使用独立的 DNS-only
-//! 装配路径，并遵循当前出站策略。
+//! 约束（其目的就是探测内网）。实际管理入口使用独立的 DNS 和本机
+//! 回环诊断装配路径，并遵循当前出站策略。
 
 #![forbid(unsafe_code)]
 
@@ -38,7 +38,7 @@ use fg_config::{ConfigStore, Loaded};
 use tokio::sync::{RwLock, watch};
 
 pub use jobs::{Caps, JobError, JobRegistry, JobStatus, JobView};
-pub use managed_dns::{DnsDiagnostics, DnsService, DnsStartError};
+pub use managed_dns::{DiagnosticStartError, DnsDiagnostics, DnsService};
 pub use model::{
     DnsParams, FileConfig, LanScanParams, PingParams, PortProbeParams, RecordKind, Settings,
     SpeedParams, Tool, TracerouteParams,
