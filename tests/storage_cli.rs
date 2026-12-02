@@ -233,6 +233,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let listing: Value = serde_json::from_slice(&data)?;
     assert_eq!(listing["readOnly"], true);
     assert_eq!(listing["renameAvailable"], false);
+    assert_eq!(listing["copyAvailable"], false);
     assert!(listing["uploadMaxBytes"].is_null());
     let (status, _, data) = get(
         admin,
@@ -254,6 +255,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         None
     };
     assert_eq!(writable_listing["uploadMaxBytes"], json!(upload_limit));
+    assert_eq!(writable_listing["copyAvailable"], upload_limit.is_some());
     assert_eq!(
         writable_listing["renameAvailable"],
         cfg!(any(
@@ -361,6 +363,7 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
     let child: Value = serde_json::from_slice(&data)?;
     assert_eq!(child["path"], encoded_name);
     assert_eq!(child["renameAvailable"], false);
+    assert_eq!(child["copyAvailable"], false);
     assert!(child["uploadMaxBytes"].is_null());
     let entries = child["entries"].as_array().context("child entries")?;
     assert_eq!(entries.len(), 1);

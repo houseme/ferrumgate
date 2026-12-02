@@ -5,7 +5,7 @@ use web_sys::{AbortController, File};
 
 use super::{
     DirectoryCreation, MAX_BASENAME_BYTES, RootOperation, RootPanel, RootRead, api, api::Error,
-    begin_root_read, load_root, local_file_path, rename, valid_entry_segment, valid_mount_key,
+    begin_root_read, load_root, local_file_path, transfer, valid_entry_segment, valid_mount_key,
 };
 
 const MAX_EXACT_BROWSER_BYTES: f64 = 9_007_199_254_740_991.0;
@@ -188,7 +188,7 @@ fn RootFileUpload(
         let expected_name = file.name();
         batch(|| {
             root.creation.set(DirectoryCreation::Editing(None));
-            root.rename.set(rename::State::Editing(None));
+            root.transfer.set(transfer::State::Editing(None));
             root.upload.set(State::Pending);
         });
         spawn_local(async move {

@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
-mod rename;
+mod transfer;
 mod upload;
 
 use crate::{
@@ -149,6 +149,8 @@ struct MountRootList {
     read_only: Option<bool>,
     #[serde(rename = "renameAvailable", default)]
     rename_available: bool,
+    #[serde(rename = "copyAvailable", default)]
+    copy_available: bool,
     #[serde(rename = "uploadMaxBytes")]
     upload_max_bytes: Option<u64>,
 }
@@ -171,11 +173,13 @@ impl MountRootList {
         let writable =
             mount_writable && self.path.as_deref() == Some("") && self.read_only == Some(false);
         let rename_available = writable && self.rename_available;
+        let copy_available = writable && self.copy_available;
         let upload_max_bytes = self.upload_max_bytes.filter(|&bytes| writable && bytes > 0);
         Ok(RootResult::Entries {
             entries: self.into_entries()?,
             writable,
             rename_available,
+            copy_available,
             upload_max_bytes,
         })
     }
@@ -349,6 +353,7 @@ enum RootResult {
         entries: Vec<MountRootListEntry>,
         writable: bool,
         rename_available: bool,
+        copy_available: bool,
         upload_max_bytes: Option<u64>,
     },
 }
@@ -419,6 +424,19 @@ impl RootRead {
                     rename_available: true,
                     ..
                 }))
+            )
+    }
+
+    fn can_copy(&self, key: &str, size: u64) -> bool {
+        self.key == key
+            && matches!(
+                self.outcome.as_ref(),
+                Some(Ok(RootResult::Entries {
+                    writable: true,
+                    copy_available: true,
+                    upload_max_bytes: Some(limit),
+                    ..
+                })) if *limit > 0 && size <= *limit
             )
     }
 
@@ -619,7 +637,7 @@ struct RootPanel {
     child_entry: RwSignal<Option<EntryRead>>,
     child_directory: DirectoryPage,
     creation: RwSignal<DirectoryCreation>,
-    rename: RwSignal<rename::State>,
+    transfer: RwSignal<transfer::State>,
     upload: RwSignal<upload::State>,
     refresh_required: Memo<bool>,
 }
@@ -628,7 +646,7 @@ impl RootPanel {
     fn new() -> Self {
         let read = RwSignal::new(None::<RootRead>);
         let child = RwSignal::new(None::<EntryRead>);
-        let rename = RwSignal::new(rename::State::Editing(None));
+        let transfer = RwSignal::new(transfer::State::Editing(None));
         let upload = RwSignal::new(upload::State::Idle);
         Self {
             read,
@@ -638,10 +656,10 @@ impl RootPanel {
             child_entry: RwSignal::new(None::<EntryRead>),
             child_directory: DirectoryPage::new(child, EntryRead::entries),
             creation: RwSignal::new(DirectoryCreation::Editing(None)),
-            rename,
+            transfer,
             upload,
             refresh_required: Memo::new(move |_| {
-                rename.with(rename::State::needs_refresh)
+                transfer.with(transfer::State::needs_refresh)
                     || upload.with(upload::State::needs_refresh)
             }),
         }
@@ -788,7 +806,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                     || root
                         .creation
                         .with(|state| matches!(state, DirectoryCreation::Pending))
-                    || root.rename.with(rename::State::pending)
+                    || root.transfer.with(transfer::State::pending)
                     || root.upload.with(upload::State::pending)
                     || root
                         .entry
@@ -824,7 +842,7 @@ pub fn MountsView(administrator: bool) -> impl IntoView {
                                 root.child.set(None);
                                 root.child_entry.set(None);
                                 root.creation.set(DirectoryCreation::Editing(None));
-                                root.rename.set(rename::State::Editing(None));
+                                root.transfer.set(transfer::State::Editing(None));
                                 root.upload.set(upload::State::Idle);
                             }
                             mounts.dispatch(());
@@ -1113,7 +1131,7 @@ fn root_read_button(
                     return;
                 }
                 root.creation.set(DirectoryCreation::Editing(None));
-                root.rename.set(rename::State::Editing(None));
+                root.transfer.set(transfer::State::Editing(None));
                 root.upload.set(upload::State::Idle);
                 if begin_root_read(root, &key, &name, operation) {
                     let path = path.clone();
@@ -1221,7 +1239,7 @@ fn root_read_view(read: &RootRead, root: RootPanel, pending: Memo<bool>) -> impl
             {directory}
             {create_directory}
             {upload_file}
-            {move || root.rename.with(|state| state.notice().map(|message| view! {
+            {move || root.transfer.with(|state| state.notice().map(|message| view! {
                 <p class="configuration-message" role="status">{message}</p>
             }))}
             {move || root.upload.with(|state| state.notice().map(|message| view! {
@@ -1299,7 +1317,7 @@ fn confirm_directory_creation(
     let key = key.to_owned();
     let mount_name = mount_name.to_owned();
     root.creation.set(DirectoryCreation::Pending);
-    root.rename.set(rename::State::Editing(None));
+    root.transfer.set(transfer::State::Editing(None));
     spawn_local(async move {
         let result = api::post::<CreatedDirectory>(&path, &CreateDirectory { path: &name })
             .await
@@ -1696,7 +1714,7 @@ fn entry_read_button(
                 };
                 batch(|| {
                     if matches!(operation, RootOperation::Stat) && parent.is_none() {
-                        root.rename.set(rename::State::Editing(None));
+                        root.transfer.set(transfer::State::Editing(None));
                     }
                     let retains_directory = selected.try_update(|slot| {
                         let next = EntryRead::start(slot.take(), &key, index, &name, parent.as_deref(), operation);
@@ -1841,7 +1859,7 @@ fn entry_read_view(
     root: RootPanel,
     pending: Memo<bool>,
 ) -> impl IntoView + use<> {
-    let rename_form = rename::view(read, root, pending);
+    let transfer_form = transfer::view(read, root, pending);
     let (heading, title, loading, forbidden) = match (read.operation, read.parent.is_some()) {
         (RootOperation::Stat, false) => (
             "mount-root-entry-heading",
@@ -1903,7 +1921,7 @@ fn entry_read_view(
         <section aria-labelledby=heading>
             <h3 id=heading>{title}</h3>
             {details}
-            {rename_form}
+            {transfer_form}
             {read.retained_entries.is_some().then(|| view! {
                 <p class="configuration-message" role="status">"显示上次读取的清单，条目操作暂不可用。"</p>
             })}
@@ -2084,6 +2102,7 @@ mod tests {
             entries: Vec::new(),
             writable: true,
             rename_available: false,
+            copy_available: false,
             upload_max_bytes: None,
         }));
         let mut refreshed = RootRead::start(Some(read), "local", "Mount", RootOperation::List);
@@ -2103,6 +2122,7 @@ mod tests {
             }],
             writable: true,
             rename_available: false,
+            copy_available: false,
             upload_max_bytes: None,
         }));
         assert!(validate_directory_creation(&read, "local", "新的 + 目录").is_ok());
@@ -2161,6 +2181,7 @@ mod tests {
             entries,
             writable: false,
             rename_available: false,
+            copy_available: false,
             upload_max_bytes: None,
         }
     }
@@ -2544,6 +2565,7 @@ mod tests {
             path: None,
             read_only: None,
             rename_available: false,
+            copy_available: false,
             upload_max_bytes: None,
             entries: (0..count)
                 .map(|index| MountRootListEntry {
@@ -2929,6 +2951,7 @@ mod tests {
                 path: None,
                 read_only: None,
                 rename_available: false,
+                copy_available: false,
                 upload_max_bytes: None,
                 entries: Vec::new()
             }

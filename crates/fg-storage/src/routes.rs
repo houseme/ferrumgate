@@ -1438,6 +1438,7 @@ async fn file_list(
                 "path": clean,
                 "readOnly": read_only,
                 "renameAvailable": writable_root,
+                "copyAvailable": upload_max_bytes.is_some(),
                 "uploadMaxBytes": upload_max_bytes,
                 "entries": entries,
             }))
