@@ -1217,6 +1217,186 @@ async fn certificate_admin_persists_settings_and_stages_valid_uploads() -> Resul
             .context("connect after reloading the deleted batch")?;
         assert_eq!(peer(&live).as_ref(), Some(activation_cert.der()));
         check_certificate().await?;
+
+        let rotation_path = format!("{entry_path}/rotation");
+        let read_rotation = async || -> Result<Value> {
+            let (status, headers, response) = call_with_headers(
+                admin,
+                Method::GET,
+                &rotation_path,
+                Some(&read),
+                Bytes::new(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+            assert!(!std::str::from_utf8(&response)?.contains("-----BEGIN"));
+            let view: Value = serde_json::from_slice(&response)?;
+            assert_eq!(view["key"], entry_key);
+            assert_eq!(view["enabled"], true);
+            assert!(view["notAfterUnix"].as_i64().is_some());
+            assert_eq!(view["revision"].as_str().map(str::len), Some(43));
+            Ok(view)
+        };
+        assert_eq!(
+            call(admin, Method::GET, &rotation_path, None).await?.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(admin, Method::GET, &rotation_path, Some(&unrelated))
+                .await?
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let previous = read_rotation().await?;
+        let fingerprint =
+            |pem: &str| fg_gateway::certs::info::CertInfo::parse(pem).map(|info| info.fingerprint);
+        assert_eq!(previous["fingerprint"], fingerprint(&rotated_cert.pem())?);
+
+        let mut guarded = json!({
+            "revision": previous["revision"],
+            "certPem": staged_cert.pem(),
+            "keyPem": staged_key.serialize_pem()
+        });
+        let (status, _) = call_with_body(
+            admin,
+            Method::PUT,
+            &rotation_path,
+            writer_scope,
+            guarded.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(store.load_raw("ssl")?.as_deref() == Some(persisted.as_slice()));
+        let mut eligible: Value = serde_json::from_slice(&persisted)?;
+        eligible["certs"]
+            .as_array_mut()
+            .context("certificate entries")?
+            .iter_mut()
+            .find(|cert| cert["key"] == entry_key)
+            .context("rotation target")?["deploys"] = json!([]);
+        store.save("ssl", &eligible)?;
+        guarded["revision"] = read_rotation().await?["revision"].clone();
+        let mut changed_raw = store.load_raw("ssl")?.context("eligible SSL")?;
+        changed_raw.push(b'\n');
+        store.write_raw("ssl", &changed_raw)?;
+        let versions_before = store.versions("ssl")?.len();
+        let (status, _) = call_with_body(
+            admin,
+            Method::PUT,
+            &rotation_path,
+            writer_scope,
+            guarded.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        guarded["revision"] = read_rotation().await?["revision"].clone();
+        let mut wrong_san = guarded.clone();
+        wrong_san["certPem"] = activation_cert.pem().into();
+        wrong_san["keyPem"] = activation_key.serialize_pem().into();
+        let mut wrong_key = guarded.clone();
+        wrong_key["keyPem"] = rotated_key.serialize_pem().into();
+        for (path, token, body, expected) in [
+            (
+                rotation_path.as_str(),
+                None,
+                &guarded,
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                rotation_path.as_str(),
+                Some(read.as_str()),
+                &guarded,
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "/api/ssl/certs/upload/rotation",
+                writer_scope,
+                &guarded,
+                StatusCode::PRECONDITION_FAILED,
+            ),
+            (
+                rotation_path.as_str(),
+                writer_scope,
+                &wrong_key,
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                rotation_path.as_str(),
+                writer_scope,
+                &wrong_san,
+                StatusCode::CONFLICT,
+            ),
+        ] {
+            let (status, body) =
+                call_with_body(admin, Method::PUT, path, token, body.to_string().into()).await?;
+            assert_eq!(status, expected);
+            assert!(!std::str::from_utf8(&body)?.contains("-----BEGIN"));
+        }
+        assert!(store.load_raw("ssl")?.as_deref() == Some(changed_raw.as_slice()));
+        assert_eq!(store.versions("ssl")?.len(), versions_before);
+
+        let (status, headers, response) = call_with_headers(
+            admin,
+            Method::PUT,
+            &rotation_path,
+            writer_scope,
+            guarded.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers["x-ferrumgate-activation"], "reload-or-restart");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response)?,
+            json!({"ok": true})
+        );
+        let versions = store.versions("ssl")?;
+        assert_eq!(versions.len(), versions_before + 1);
+        assert!(store.read_version("ssl", &versions[0].id)? == changed_raw);
+        let mut expected: Value = serde_json::from_slice(&changed_raw)?;
+        let target = expected["certs"]
+            .as_array_mut()
+            .context("certificate entries")?
+            .iter_mut()
+            .find(|cert| cert["key"] == entry_key)
+            .context("rotation target")?;
+        target["certPem"] = guarded["certPem"].clone();
+        target["keyPem"] = guarded["keyPem"].clone();
+        target["issuerPem"] = "".into();
+        let actual: Value = serde_json::from_slice(
+            &store
+                .load_raw("ssl")?
+                .context("SSL after conditional rotation")?,
+        )?;
+        assert!(
+            actual == expected,
+            "conditional rotation changed unrelated fields"
+        );
+        let current = read_rotation().await?;
+        assert_eq!(current["fingerprint"], fingerprint(&staged_cert.pem())?);
+        assert_ne!(current["revision"], guarded["revision"]);
+        guarded["revision"] = current["revision"].clone();
+        let (status, headers, _) = call_with_headers(
+            admin,
+            Method::PUT,
+            &rotation_path,
+            writer_scope,
+            guarded.to_string().into(),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-ferrumgate-activation"));
+        assert_eq!(store.versions("ssl")?.len(), versions_before + 1);
+        let live = connect_uploaded()
+            .await?
+            .context("connect before guarded reload")?;
+        assert_eq!(peer(&live).as_ref(), Some(rotated_cert.der()));
+        reload().await?;
+        let live = connect_uploaded()
+            .await?
+            .context("connect after guarded reload")?;
+        assert_eq!(peer(&live).as_ref(), Some(staged_cert.der()));
+        check_certificate().await?;
     }
 
     let renewal_key = KeyPair::generate()?;

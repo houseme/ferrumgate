@@ -22,6 +22,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
+mod rotation;
+
 const CONFIG: &str = "ssl";
 const CERTS: &str = "/api/ssl/certs";
 const CERT_ENTRY: &str = "/api/ssl/certs/{key}";
@@ -118,7 +120,7 @@ pub(super) fn mount(
     let (order_store, order_workers) = (store.clone(), workers.clone());
     let (group_store, group_workers) = (store.clone(), workers.clone());
     let (settings_store, settings_workers) = (store.clone(), workers.clone());
-    router
+    rotation::mount(router, store.clone(), workers.clone())
         .route(Method::GET, CERTS, "List certificate entries", move || {
             with_config(list_store, list_workers, move |_, _, config| {
                 let now = SystemTime::now();
@@ -737,7 +739,7 @@ fn save_group(
 fn save_config(
     store: &ConfigStore,
     raw: Option<&[u8]>,
-    config: &FileConfig,
+    config: &impl serde::Serialize,
 ) -> Result<(), ApiError> {
     if store
         .save_if_unchanged(CONFIG, raw, config)
