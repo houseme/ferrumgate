@@ -25,6 +25,7 @@ use tokio::{
 const DEADLINE: Duration = Duration::from_secs(10);
 const RULES: &str = "/api/protoroute/rules";
 const RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdef/enable";
+const RULE_ROUTES: &str = "/api/protoroute/rules/012345abcdef/routes";
 const FIREWALL_RULE_ENABLE: &str = "/api/protoroute/rules/012345abcdee/enable";
 
 async fn read_rules(address: SocketAddr, token: Option<&str>) -> Result<(StatusCode, Value)> {
@@ -39,6 +40,22 @@ async fn api_request(
     token: Option<&str>,
     body: &str,
 ) -> Result<(StatusCode, bool, Value)> {
+    let (status, headers, body) =
+        api_request_with_revision(address, method, path, token, body, None).await?;
+    let restart = headers
+        .get("x-ferrumgate-activation")
+        .is_some_and(|value| value == "restart");
+    Ok((status, restart, body))
+}
+
+async fn api_request_with_revision(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+    revision: Option<&header::HeaderValue>,
+) -> Result<(StatusCode, header::HeaderMap, Value)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -53,16 +70,16 @@ async fn api_request(
         if let Some(token) = token {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
         }
+        if let Some(revision) = revision {
+            request = request.header(header::IF_MATCH, revision);
+        }
         let response = sender
             .send_request(request.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))?)
             .await?;
         let status = response.status();
-        let restart = response
-            .headers()
-            .get("x-ferrumgate-activation")
-            .is_some_and(|value| value == "restart");
+        let headers = response.headers().clone();
         let bytes = response.into_body().collect().await?.to_bytes();
-        Ok((status, restart, serde_json::from_slice(&bytes)?))
+        Ok((status, headers, serde_json::from_slice(&bytes)?))
     })
     .await?
 }
@@ -225,6 +242,47 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
     };
     assert_eq!(read_saved()?, configured);
     assert!(store.versions("protoroute")?.is_empty());
+    let (status, headers, mut routes) =
+        api_request_with_revision(admin, Method::GET, RULE_ROUTES, Some(&token), "", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let revision = headers
+        .get("x-ferrumgate-config-revision")
+        .context("configuration revision")?;
+    let second = TcpListener::bind("127.0.0.1:0").await?;
+    routes[0]["targetPort"] = json!(second.local_addr()?.port());
+    let body = routes.to_string();
+    for (actor, tag, expected) in [
+        (token.as_str(), Some(revision), StatusCode::FORBIDDEN),
+        (writer.as_str(), None, StatusCode::PRECONDITION_REQUIRED),
+        (writer.as_str(), Some(revision), StatusCode::OK),
+        (
+            writer.as_str(),
+            Some(revision),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+    ] {
+        let (status, headers, _) =
+            api_request_with_revision(admin, Method::PUT, RULE_ROUTES, Some(actor), &body, tag)
+                .await?;
+        assert_eq!(status, expected);
+        if expected == StatusCode::OK {
+            assert_eq!(headers["x-ferrumgate-activation"], "live");
+        }
+    }
+    let mut next = TcpStream::connect(relay).await?;
+    next.write_all(request).await?;
+    let (mut shifted, _) = timeout(DEADLINE, second.accept()).await??;
+    timeout(DEADLINE, shifted.read_exact(&mut received)).await??;
+    assert_eq!(received.as_slice(), request);
+    upstream.write_all(b"old relay now").await?;
+    timeout(DEADLINE, client.read_exact(&mut reply)).await??;
+    assert_eq!(&reply, b"old relay now");
+    drop((next, shifted));
+    let configured = read_saved()?;
+    assert_eq!(
+        configured["rules"][0]["routes"][0]["targetPort"],
+        routes[0]["targetPort"]
+    );
     let (status, restart, response) = api_request(
         admin,
         Method::PUT,
@@ -240,7 +298,7 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
     staged["rules"][0]["enable"] = Value::Bool(false);
     assert_eq!(read_saved()?, staged);
     let versions = store.versions("protoroute")?;
-    assert_eq!(versions.len(), 1);
+    assert_eq!(versions.len(), 2);
     assert_eq!(
         serde_json::from_slice::<Value>(&store.read_version("protoroute", &versions[0].id)?)?,
         configured
@@ -254,7 +312,7 @@ async fn directory_protocol_router_relays_with_read_scope_and_stops_on_drain() -
     )
     .await?;
     assert!(!restart);
-    assert_eq!(store.versions("protoroute")?.len(), 1);
+    assert_eq!(store.versions("protoroute")?.len(), 2);
     let (_, active) = read_rules(admin, Some(&token)).await?;
     assert_eq!(active[0]["enable"], true);
     assert_eq!(active[0]["listening"], true);

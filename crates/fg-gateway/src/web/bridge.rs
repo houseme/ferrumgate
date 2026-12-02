@@ -230,6 +230,8 @@ fn compile_wp23_options(
         ));
     }
     crate::config::SiteProxyOptions {
+        #[cfg(feature = "waf")]
+        waf: site.waf.trim().to_owned(),
         use_target_host: site.use_target_host,
         forwarded_headers: site.forwarded_headers,
         connect_timeout,

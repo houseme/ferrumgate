@@ -140,9 +140,9 @@ pub(super) struct ManagementModules {
     #[cfg(feature = "mod-guard")]
     guard: Option<fg_guard::ManagedGuard>,
     #[cfg(feature = "mod-waf")]
-    waf: Option<fg_waf::WafInventory>,
+    waf: Option<waf::ManagedWaf>,
     #[cfg(feature = "mod-knock")]
-    knock: Option<fg_knock::KnockInventory>,
+    knock: Option<knock::ManagedKnock>,
     #[cfg(feature = "mod-wol")]
     wol: Option<fg_wol::ManagedWol>,
     #[cfg(feature = "mod-frp")]
@@ -233,6 +233,42 @@ impl ManagementModules {
         let stun_lookup = stun.as_ref().map(stun::ddns_lookup);
         #[cfg(all(feature = "mod-ddns", not(feature = "mod-stun")))]
         let stun_lookup = None;
+        #[cfg(feature = "mod-guard")]
+        let guard =
+            guard::prepare(store, settings, events.clone(), demo).context("prepare guard")?;
+        #[cfg(feature = "mod-knock")]
+        let knock = {
+            #[cfg(feature = "mod-guard")]
+            let bans = guard.as_ref().map(|guard| guard.engine().service().table());
+            #[cfg(not(feature = "mod-guard"))]
+            let bans = None;
+            knock::prepare(store, settings, demo, events.clone(), bans).context("prepare knock")?
+        };
+        #[cfg(feature = "mod-protoroute")]
+        let protoroute = protoroute::prepare(
+            store.clone(),
+            settings,
+            demo,
+            fg_protoroute::Deps {
+                #[cfg(feature = "mod-knock")]
+                knock: knock
+                    .as_ref()
+                    .and_then(|module| module.engine.clone())
+                    .map(|engine| {
+                        Arc::new(knock::KnockProvider(engine))
+                            as Arc<dyn fg_protoroute::KnockProvider>
+                    }),
+                #[cfg(feature = "mod-guard")]
+                ban: guard
+                    .as_ref()
+                    .filter(|guard| guard.config().settings.enforce_proto_route_bans)
+                    .map(|guard| {
+                        guard.engine().service().table() as Arc<dyn fg_net::source_rule::BanCheck>
+                    }),
+                ..fg_protoroute::Deps::default()
+            },
+        )
+        .context("prepare protocol routing")?;
         Ok(Self {
             #[cfg(feature = "mod-cron")]
             cron: if demo {
@@ -264,8 +300,7 @@ impl ManagementModules {
                 fg_filebrowser::Module::configured(store.clone()).context("prepare File Browser")?
             },
             #[cfg(feature = "mod-protoroute")]
-            protoroute: protoroute::prepare(store.clone(), settings, demo)
-                .context("prepare protocol routing")?,
+            protoroute,
             #[cfg(feature = "mod-ftp")]
             ftp: ftp::prepare(store.clone(), settings, events.clone(), demo)
                 .context("prepare FTP")?,
@@ -291,12 +326,11 @@ impl ManagementModules {
             nettools: nettools::prepare(store.clone(), settings, demo)
                 .context("prepare DNS diagnostics")?,
             #[cfg(feature = "mod-guard")]
-            guard: guard::prepare(store, settings, events.clone(), demo)
-                .context("prepare guard")?,
+            guard,
             #[cfg(feature = "mod-waf")]
-            waf: waf::prepare(store, settings, demo).context("prepare waf")?,
+            waf: waf::prepare(store, settings, demo, events.clone()).context("prepare waf")?,
             #[cfg(feature = "mod-knock")]
-            knock: knock::prepare(store, settings, demo).context("prepare knock")?,
+            knock,
             #[cfg(feature = "mod-wol")]
             wol: wol::prepare(store, settings, demo).context("prepare wol")?,
             #[cfg(feature = "mod-frp")]
@@ -314,6 +348,11 @@ impl ManagementModules {
     }
 
     pub(super) fn gateway_guard_options(&self) -> fg_gateway::GuardOptions {
+        let options = fg_gateway::GuardOptions {
+            #[cfg(feature = "mod-waf")]
+            waf: self.waf.as_ref().and_then(|waf| waf.runtime.clone()),
+            ..Default::default()
+        };
         #[cfg(feature = "mod-guard")]
         if let Some(guard) = &self.guard {
             let config = guard.config();
@@ -322,9 +361,10 @@ impl ManagementModules {
                 portforward_bans: config.settings.enforce_port_forward_bans.then(table),
                 web_bans: config.settings.enforce_web_bans.then(table),
                 observe_web_auth_failures: guard.observes_web_auth_failures(),
+                ..options
             };
         }
-        fg_gateway::GuardOptions::default()
+        options
     }
 
     #[cfg(feature = "mod-perf")]
@@ -481,12 +521,26 @@ impl ManagementModules {
             None => router,
         };
         #[cfg(feature = "mod-guard")]
+        let protoroute_bans_active = {
+            #[cfg(feature = "mod-protoroute")]
+            {
+                self.protoroute
+                    .as_ref()
+                    .is_some_and(|module| module.manager().deps().ban.is_some())
+            }
+            #[cfg(not(feature = "mod-protoroute"))]
+            {
+                false
+            }
+        };
+        #[cfg(feature = "mod-guard")]
         let router = match &self.guard {
             Some(module) => guard::mount(
                 router,
                 module,
                 _portforward_bans_active,
                 _web_bans_active,
+                protoroute_bans_active,
                 _trusted_proxies,
             ),
             None => router,
@@ -607,6 +661,10 @@ impl ManagementModules {
         #[cfg(feature = "mod-guard")]
         if let Some(module) = self.guard {
             tasks.spawn(fg_core::module::Module::run(module, drain.clone()));
+        }
+        #[cfg(feature = "mod-knock")]
+        if let Some(module) = self.knock {
+            tasks.spawn(module.run(drain.clone()));
         }
         drop(drain);
         while let Some(result) = tasks.join_next().await {

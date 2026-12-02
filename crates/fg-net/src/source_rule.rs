@@ -141,6 +141,12 @@ pub trait BanCheck: Send + Sync {
     fn banned(&self, address: IpAddr) -> bool;
 }
 
+impl BanCheck for crate::banlist::BanTable {
+    fn banned(&self, address: IpAddr) -> bool {
+        self.is_banned(address, self.now())
+    }
+}
+
 /// Live knock-status gate (WP-50 will provide the real implementation).
 /// Queried per admission decision when knocking is required.
 pub trait KnockGate: Send + Sync {

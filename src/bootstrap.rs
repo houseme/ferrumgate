@@ -720,8 +720,8 @@ fn mount_api_docs_modules(
     #[cfg(feature = "mod-waf")]
     let router = if modules.iter().any(|id| id == fg_waf::CONFIG_NAME) {
         store.save(fg_waf::CONFIG_NAME, &fg_waf::FileConfig::default())?;
-        let inventory =
-            waf::prepare(store, settings, false)?.context("prepare WAF documentation fixture")?;
+        let inventory = waf::prepare(store, settings, false, EventBus::default())?
+            .context("prepare WAF documentation fixture")?;
         waf::mount(router, &inventory)
     } else {
         router
@@ -926,8 +926,13 @@ fn mount_api_docs_modules(
             fg_protoroute::routes::CONFIG_NAME,
             &fg_protoroute::model::FileConfig::default(),
         )?;
-        let module = protoroute::prepare(store.clone(), settings, false)?
-            .context("prepare protocol routing documentation fixture")?;
+        let module = protoroute::prepare(
+            store.clone(),
+            settings,
+            false,
+            fg_protoroute::Deps::default(),
+        )?
+        .context("prepare protocol routing documentation fixture")?;
         protoroute::mount(router, &module)
     } else {
         router
@@ -960,6 +965,7 @@ fn mount_api_docs_modules(
             &module,
             false,
             false,
+            false,
             &settings.snapshot().trusted_proxies,
         )
     } else {
@@ -968,7 +974,7 @@ fn mount_api_docs_modules(
     #[cfg(feature = "mod-knock")]
     let router = if modules.iter().any(|id| id == fg_knock::CONFIG_NAME) {
         store.save(fg_knock::CONFIG_NAME, &fg_knock::FileConfig::default())?;
-        let inventory = knock::prepare(store, settings, false)?
+        let inventory = knock::prepare(store, settings, false, EventBus::default(), None)?
             .context("prepare port authorization documentation fixture")?;
         knock::mount(router, &inventory)
     } else {

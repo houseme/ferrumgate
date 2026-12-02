@@ -6,6 +6,9 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
+[features]
+waf = ["dep:fg-waf"]
+
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
@@ -17,6 +20,7 @@ bcrypt.workspace = true
 cap-std.workspace = true
 fg-core.workspace = true
 fg-net.workspace = true
+fg-waf = { workspace = true, optional = true }
 fg-page.workspace = true
 flate2.workspace = true
 futures-util.workspace = true

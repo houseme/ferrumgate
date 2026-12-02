@@ -36,6 +36,10 @@ impl WafInventory {
     /// Loads an explicit `waf.json`. Parsing is limited to 1 MiB and 500
     /// instances. Only display metadata survives into the snapshot.
     pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
+        Ok(Self::load(store)?.map(|(inventory, _)| inventory))
+    }
+
+    pub fn load(store: &ConfigStore) -> Result<Option<(Self, FileConfig)>> {
         let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
             return Ok(None);
         };
@@ -43,13 +47,14 @@ impl WafInventory {
             bytes.len() <= MAX_CONFIG_BYTES,
             "waf.json exceeds the 1 MiB inventory limit"
         );
-        let FileConfig { instances } = serde_json::from_slice(&bytes).map_err(|error| {
+        let config: FileConfig = serde_json::from_slice(&bytes).map_err(|error| {
             anyhow!(
                 "invalid waf.json at line {}, column {}",
                 error.line(),
                 error.column()
             )
         })?;
+        let instances = &config.instances;
         ensure!(
             instances.len() <= MAX_INSTANCES,
             "waf.json exceeds the 500-instance inventory limit"
@@ -69,11 +74,19 @@ impl WafInventory {
             );
             entries.push(InstanceEntry::new(instance, key));
         }
-        Ok(Some(Self { instances: entries }))
+        Ok(Some((Self { instances: entries }, config)))
     }
 }
 
 impl InstanceEntry {
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+
     fn new(instance: &Instance, key: &str) -> Self {
         Self {
             key: key.to_owned(),

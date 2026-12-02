@@ -403,6 +403,42 @@ impl Manager {
         Ok(())
     }
 
+    /// Publishes a route-only update after the caller durably saves it.
+    /// Other changes on disk remain staged for restart.
+    pub async fn save_routes<T, E>(
+        &self,
+        candidate: FileConfig,
+        key: &str,
+        save: impl Future<Output = Result<T, E>>,
+    ) -> Result<(T, bool), E> {
+        let mut state = self.state.lock().await;
+        let update = (|| {
+            let active = state.active.get(key)?;
+            let index = state.config.rules.iter().position(|rule| rule.key == key)?;
+            let rule = candidate.rules.iter().find(|rule| rule.key == key)?;
+            let mut next_rule = state.config.rules[index].clone();
+            next_rule.routes.clone_from(&rule.routes);
+            if &next_rule != rule || state.config.settings != candidate.settings {
+                return None;
+            }
+            if !active.can_update(&next_rule, &state.config.settings) {
+                return None;
+            }
+            let old = active.runtime.load();
+            let runtime =
+                RuleRuntime::compile(&next_rule, &state.config.settings, &self.deps, Some(&old))
+                    .ok()?;
+            Some((index, next_rule, Arc::new(runtime)))
+        })();
+        let saved = save.await?;
+        if let Some((index, next_rule, runtime)) = update {
+            state.active[key].runtime.store(runtime);
+            state.config.rules[index] = next_rule;
+            return Ok((saved, true));
+        }
+        Ok((saved, false))
+    }
+
     /// Returns the runtime status of one rule, or an empty default status if
     /// the rule is disabled / not running.
     pub async fn rule_status(&self, key: &str) -> RuleStatus {
@@ -839,7 +875,7 @@ async fn handle_connection(
         Some(knock_key) => deps
             .knock
             .as_ref()
-            .is_some_and(|kp| kp.is_open(knock_key, peer_ip)),
+            .is_some_and(|kp| kp.is_open(knock_key, peer_ip, listen_port)),
     };
     if !rule_knock_open && !rt.table.has_spa() {
         rt.counters.denied.fetch_add(1, Ordering::Relaxed);
@@ -887,7 +923,7 @@ async fn handle_connection(
             // Hand the captured SPA packet to the knock module: no reply, no
             // forwarding, no route-hit increment (WP-35 §3.3).
             if let Some(kp) = &deps.knock {
-                kp.handle_spa(peer_ip, listen_port, &result.raw);
+                kp.handle_spa(peer_addr, listen_port, &result.raw).await;
             }
         }
         Target::Route(idx) => {
@@ -900,7 +936,7 @@ async fn handle_connection(
                 && !deps
                     .knock
                     .as_ref()
-                    .is_some_and(|kp| kp.is_open(knock_key, peer_ip))
+                    .is_some_and(|kp| kp.is_open(knock_key, peer_ip, listen_port))
             {
                 rt.counters.denied.fetch_add(1, Ordering::Relaxed);
                 return;
