@@ -30,8 +30,10 @@ use crate::{
 
 pub(crate) struct Web {
     pub slot: usize,
+    pub lease: u64,
     pub listener: TcpListener,
     pub extra: Option<TcpListener>,
+    pub firewall: Option<fg_net::fwopen::Opening>,
     pub settings: Settings,
     pub state: Arc<ArcSwap<Generation>>,
     pub generations: watch::Receiver<Arc<Generation>>,
@@ -45,8 +47,10 @@ impl Module for Web {
     async fn run(self, mut drain: watch::Receiver<bool>) -> Result<()> {
         let Self {
             slot,
+            lease,
             listener,
             extra,
+            firewall,
             settings,
             state,
             mut generations,
@@ -77,8 +81,11 @@ impl Module for Web {
             let health = async {
                 loop {
                     let current = generations.borrow_and_update().clone();
+                    let Some(listener) = current.web_listener(slot, lease) else {
+                        break;
+                    };
                     tokio::select! {
-                        _ = current.web[slot].proxy.monitor_health(&events) => {
+                        _ = listener.proxy.monitor_health(&events) => {
                             if generations.changed().await.is_err() {
                                 break;
                             }
@@ -151,7 +158,9 @@ impl Module for Web {
                 let _ = stream.set_nodelay(true);
                 let (tls, plain_http) = {
                     let current = state.load();
-                    let listener = &current.web[slot];
+                    let Some(listener) = current.web_listener(slot, lease) else {
+                        continue;
+                    };
                     (listener.tls.clone(), listener.plain_http)
                 };
                 let state = state.clone();
@@ -160,9 +169,10 @@ impl Module for Web {
                 let h2 = h2.clone();
                 connections.spawn(async move {
                     let _permit = permit;
+                    let endpoint = (slot, lease);
                     let _ = timeout_at(deadline, async {
                         if from_extra {
-                            serve_http(&http, stream, &state, slot, peer, Http1Ingress::ExtraPlain(main_port), drain)
+                            serve_http(&http, stream, &state, endpoint, peer, Http1Ingress::ExtraPlain(main_port), drain)
                                 .await;
                         } else if let Some(tls) = tls {
                             if plain_http != PlainHttpMode::Off {
@@ -177,7 +187,7 @@ impl Module for Web {
                                     return;
                                 }
                                 if first[0] != 0x16 {
-                                    serve_http(&http, stream, &state, slot, peer, Http1Ingress::MixedPlain, drain)
+                                    serve_http(&http, stream, &state, endpoint, peer, Http1Ingress::MixedPlain, drain)
                                         .await;
                                     return;
                                 }
@@ -191,14 +201,14 @@ impl Module for Web {
                                 Ok(Ok((stream, identity))) => {
                                     let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
                                     if http2 {
-                                        serve_h2(&h2, stream, &state, slot, peer, identity, drain)
+                                        serve_h2(&h2, stream, &state, endpoint, peer, identity, drain)
                                             .await;
                                     } else {
                                         serve_http(
                                             &http,
                                             stream,
                                             &state,
-                                            slot,
+                                            endpoint,
                                             peer,
                                             Http1Ingress::Tls(&identity),
                                             drain,
@@ -209,7 +219,7 @@ impl Module for Web {
                                 _ => tracing::debug!("TLS handshake failed or timed out"),
                             }
                         } else {
-                            serve_http(&http, stream, &state, slot, peer, Http1Ingress::Plain, drain)
+                            serve_http(&http, stream, &state, endpoint, peer, Http1Ingress::Plain, drain)
                                 .await;
                         }
                     })
@@ -219,7 +229,15 @@ impl Module for Web {
         }
         drop(listener);
         drop(extra);
-        while connections.join_next().await.is_some() {}
+        drop(firewall);
+        if timeout(milliseconds(settings.shutdown_timeout_ms), async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            connections.shutdown().await;
+        }
         Ok(())
     }
 }
@@ -236,7 +254,7 @@ async fn serve_http(
     http: &http1::Builder,
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     state: &ArcSwap<Generation>,
-    slot: usize,
+    endpoint: (usize, u64),
     peer: SocketAddr,
     ingress: Http1Ingress<'_>,
     mut drain: watch::Receiver<bool>,
@@ -245,7 +263,9 @@ async fn serve_http(
     let result = {
         let service = service_fn(|mut request: hyper::Request<hyper::body::Incoming>| async {
             let current = state.load_full();
-            let listener = &current.web[slot];
+            let listener = current
+                .web_listener(endpoint.0, endpoint.1)
+                .ok_or(Disconnect)?;
             let tls_identity = match ingress {
                 Http1Ingress::Plain => None,
                 Http1Ingress::Tls(identity) => Some(identity),
@@ -311,16 +331,17 @@ async fn serve_h2(
     http: &http2::Builder<TokioExecutor>,
     stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     state: &ArcSwap<Generation>,
-    slot: usize,
+    endpoint: (usize, u64),
     peer: SocketAddr,
     tls_identity: ConnectionIdentity,
     mut drain: watch::Receiver<bool>,
 ) {
     let service = service_fn(|request| {
         let current = state.load_full();
+        let index = current.web_listener_index(endpoint.0, endpoint.1);
         let tls_identity = tls_identity.clone();
         async move {
-            current.web[slot]
+            current.web[index.ok_or(Disconnect)?]
                 .proxy
                 .forward(request, peer, Some(&tls_identity), None)
                 .await

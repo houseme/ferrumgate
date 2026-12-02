@@ -422,8 +422,8 @@ async fn directory_tls_listener_dispatches_same_port_plaintext_and_reloads_mode(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn directory_multiple_listeners_reload_atomically_and_drain_together() -> Result<()> {
-    use std::sync::Arc;
+async fn directory_secondary_listeners_rebind_atomically_and_drain() -> Result<()> {
+    use std::{sync::Arc, time::Duration};
 
     use serde_json::{Value, json};
     use tokio::{sync::Semaphore, time::timeout};
@@ -439,7 +439,7 @@ async fn directory_multiple_listeners_reload_atomically_and_drain_together() -> 
             "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
         }]}))?,
     )?;
-    let ports = free_tcp_ports(3)?;
+    let ports = free_tcp_ports(4)?;
     let addresses = [ports[0], ports[1]].map(|port| ([127, 0, 0, 1], port).into());
     let mut config = json!({
         "settings":{"enable":true, "statsEnabled":true},
@@ -476,14 +476,22 @@ async fn directory_multiple_listeners_reload_atomically_and_drain_together() -> 
     config["listeners"][1]["sites"][0]["siteType"] = json!("text");
     config["listeners"][1]["sites"][0]["textBody"] = json!("secure after reload");
     config["listeners"][1]["port"] = json!(ports[2]);
+    config["listeners"][1]["httpPort"] = json!(ports[3].to_string());
+    let occupied = tokio::net::TcpListener::bind(("127.0.0.1", ports[3])).await?;
     write(gateway.dir.path(), &config)?;
     gateway.signal("-HUP").await?;
     let rejected = gateway.wait_log("configuration reload rejected").await?;
-    assert!(rejected.contains("Web listener topology"), "{rejected}");
+    assert!(
+        rejected.contains("bind candidate extra HTTP listener"),
+        "{rejected}"
+    );
     assert_eq!(get(&mut plain, HOST, "/").await?.1, "plain");
     assert_eq!(get(&mut secure, HOST, "/").await?.1, "secure");
+    drop(tokio::net::TcpListener::bind(("127.0.0.1", ports[2])).await?);
+    drop(occupied);
 
     config["listeners"][1]["port"] = json!(ports[1]);
+    config["listeners"][1]["httpPort"] = json!("");
     write(gateway.dir.path(), &config)?;
     gateway.signal("-HUP").await?;
     gateway.wait_log("configuration reloaded").await?;
@@ -519,22 +527,74 @@ async fn directory_multiple_listeners_reload_atomically_and_drain_together() -> 
     write(gateway.dir.path(), &config)?;
     gateway.signal("-HUP").await?;
     gateway.wait_log("configuration reloaded").await?;
-    let shutdown = async {
+    let replacement: std::net::SocketAddr = ([127, 0, 0, 1], ports[2]).into();
+    let added: std::net::SocketAddr = ([127, 0, 0, 1], ports[3]).into();
+    let replace = async {
         timeout(DEADLINE, entered.acquire_many(2)).await??.forget();
-        gateway.signal("-INT").await?;
-        gateway.wait_log("gateway draining connections").await?;
+        config["listeners"][1]["port"] = json!(ports[2]);
+        config["listeners"][1]["sites"][0] = json!({
+            "key":"same", "domains":[HOST], "siteType":"text", "textBody":"replacement"
+        });
+        config["listeners"].as_array_mut().unwrap().push(json!({
+            "key":"added", "enable":true, "listenIp":"127.0.0.1", "port":ports[3],
+            "sites":[{"key":"same", "domains":[HOST], "siteType":"text", "textBody":"added"}]
+        }));
+        write(gateway.dir.path(), &config)?;
+        gateway.signal("-HUP").await?;
+        gateway.wait_log("configuration reloaded").await?;
+        let mut tls = http_client(ca.connect(replacement, HOST, b"http/1.1").await?).await?;
+        assert_eq!(get(&mut tls, HOST, "/").await?.1, "replacement");
+        let mut retained = http_client(connect(added).await?).await?;
+        assert_eq!(get(&mut retained, HOST, "/").await?.1, "added");
+
+        config["listeners"].as_array_mut().unwrap().remove(1);
+        config["listeners"][1]["sites"][0]["textBody"] = json!("retained with new index");
+        write(gateway.dir.path(), &config)?;
+        gateway.signal("-HUP").await?;
+        let rejected = gateway.wait_log("configuration reload rejected").await?;
+        assert!(
+            rejected.contains("previous Web listeners are still draining"),
+            "{rejected}"
+        );
+        assert_eq!(get(&mut retained, HOST, "/").await?.1, "added");
+        timeout(DEADLINE, async {
+            while tokio::net::TcpStream::connect(addresses[1]).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
         release.add_permits(2);
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(retained)
     };
-    let (plain_response, secure_response, ()) = tokio::try_join!(
+    let (plain_response, secure_response, mut retained) = tokio::try_join!(
         get(&mut plain, HOST, "/"),
         get(&mut secure, HOST, "/"),
-        shutdown
+        replace
     )?;
     assert_eq!(plain_response.1, "drained");
     assert_eq!(secure_response.1, "drained");
+    timeout(DEADLINE, async {
+        loop {
+            gateway.signal("-HUP").await?;
+            let line = gateway.wait_log("configuration reload").await?;
+            if line.contains("configuration reloaded") {
+                return Ok::<_, anyhow::Error>(());
+            }
+            assert!(
+                line.contains("previous Web listeners are still draining"),
+                "{line}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(
+        get(&mut retained, HOST, "/").await?.1,
+        "retained with new index"
+    );
+    gateway.signal("-INT").await?;
     gateway.wait_exit().await?;
-    for address in addresses {
+    for address in addresses.into_iter().chain([replacement, added]) {
         assert!(connect(address).await.is_err());
     }
     Ok(())

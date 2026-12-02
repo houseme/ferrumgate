@@ -46,8 +46,7 @@ pub fn normalize(mut config: FileConfig) -> FileConfig {
 }
 
 /// Reject managed input that the legacy normalizer would silently drop or
-/// broaden, then validate the resulting TCP configuration with no firewall
-/// or knock capabilities.
+/// broaden, then validate the resulting TCP configuration.
 pub fn normalize_managed(config: FileConfig) -> Result<FileConfig> {
     normalize_managed_with_knock(config, None)
 }
@@ -122,14 +121,6 @@ pub fn normalize_managed_with_knock(
         problems.is_empty(),
         "invalid protoroute.json ({} validation problems)",
         problems.len()
-    );
-    ensure!(
-        !config.settings.enable
-            || !config
-                .rules
-                .iter()
-                .any(|rule| rule.enable && rule.auto_firewall),
-        "protocol routing autoFirewall requires the firewall runtime"
     );
     if let Some(knock) = knock {
         for rule in config.rules.iter().filter(|rule| rule.enable) {

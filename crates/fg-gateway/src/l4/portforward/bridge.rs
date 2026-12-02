@@ -82,13 +82,17 @@ pub(super) fn compile_config(
             let raw = to_tcp_forward(rule).map_err(anyhow::Error::msg)?;
             let rules = crate::tcp_forward::TcpForward::compile(raw)
                 .with_context(|| format!("invalid portforward rule {key}"))?;
-            tcp.extend(rules);
+            tcp.extend(rules.into_iter().map(|mut tcp| {
+                tcp.auto_firewall = rule.cfg.auto_firewall;
+                tcp
+            }));
         }
         if rule.cfg.protocols.contains(&Protocol::Udp) {
             let raw = to_udp_forward(rule).map_err(anyhow::Error::msg)?;
             let rules = crate::udp_forward::UdpForward::compile(raw)
                 .with_context(|| format!("invalid portforward rule {key}"))?;
             udp.extend(rules.into_iter().map(|mut udp| {
+                udp.auto_firewall = rule.cfg.auto_firewall;
                 udp.shared_sessions = Some(shared_sessions.clone());
                 // A directory rule consumes the shared pool unless a
                 // legacy per-listener limit was explicitly requested.
@@ -297,8 +301,8 @@ mod tests {
         assert_eq!(rules.0.len(), 2);
         assert_eq!(rules.0[0].listen, "127.0.0.1:8000".parse().unwrap());
         assert_eq!(
-            rules.0[0].targets,
-            vec![
+            *rules.0[0].targets,
+            [
                 "10.0.0.1:90".parse().unwrap(),
                 "10.0.0.2:7000".parse().unwrap()
             ]

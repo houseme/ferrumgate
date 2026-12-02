@@ -447,6 +447,56 @@ async fn reloads_tcp_source_rules_without_closing_existing_connections() -> Resu
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn reloads_directory_tcp_targets_for_new_connections_only() -> Result<()> {
+    async fn tagged_origin(tag: u8) -> Result<Origin> {
+        Origin::spawn(move |mut socket| async move {
+            while socket.read_u8().await.is_ok() {
+                socket.write_u8(tag).await?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    let before = tagged_origin(b'a').await?;
+    let after = tagged_origin(b'b').await?;
+    let listen = format!("127.0.0.1:{}", free_tcp_ports(1)?[0]);
+    let settings = |target: &str| {
+        forwarding_json(
+            json!({}),
+            &[tcp_rule(&listen, &[target.to_owned()], json!({}))],
+        )
+    };
+    let mut gateway = Gateway::spawn_forwarding(
+        &config("", "http_enabled = false", ""),
+        &settings(&before.addr.to_string()),
+    )
+    .await?;
+    let mut existing = connect(gateway.addr).await?;
+    existing.write_u8(1).await?;
+    assert_eq!(timeout(DEADLINE, existing.read_u8()).await??, b'a');
+
+    gateway.replace_forwarding(&settings(&listen))?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reload rejected").await?;
+    let mut unchanged = connect(gateway.addr).await?;
+    unchanged.write_u8(1).await?;
+    assert_eq!(timeout(DEADLINE, unchanged.read_u8()).await??, b'a');
+    drop(unchanged);
+
+    gateway.replace_forwarding(&settings(&after.addr.to_string()))?;
+    gateway.signal("-HUP").await?;
+    gateway.wait_log("configuration reloaded").await?;
+    let mut fresh = connect(gateway.addr).await?;
+    fresh.write_u8(1).await?;
+    assert_eq!(timeout(DEADLINE, fresh.read_u8()).await??, b'b');
+    existing.write_u8(2).await?;
+    assert_eq!(timeout(DEADLINE, existing.read_u8()).await??, b'a');
+    Ok(())
+}
+
 #[tokio::test]
 async fn tcp_source_quota_rejects_new_flows_and_releases_finished_slots() -> Result<()> {
     use std::time::Duration;

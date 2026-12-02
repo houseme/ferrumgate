@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use fg_net::fwopen;
 use fg_net::openports::{OpenPort, Proto};
@@ -274,7 +274,7 @@ struct ActiveRule {
     spec: ListenSpec,
     runtime: Arc<ArcSwap<RuleRuntime>>,
     listeners: Vec<ListenerStatus>,
-    bound_ports: Vec<(Net, u16)>,
+    bound_ports: Vec<(SocketAddr, bool)>,
     accept_cancel: CancellationToken,
     accept_tasks: Vec<JoinHandle<()>>,
 }
@@ -546,15 +546,17 @@ impl Manager {
         if let Some(open_ports) = &self.deps.open_ports {
             open_ports.set("protoroute", &[]);
         }
-        if let Some(fw) = &self.deps.fw_open {
-            fw.clear_all();
-        }
+        let cleanup = async {
+            if let Some(fw) = &self.deps.fw_open {
+                fw.shutdown(grace).await;
+            }
+        };
 
         let mut tasks: Vec<JoinHandle<()>> = {
             let mut guard = self.conn_tasks.lock().expect("conn_tasks lock");
             std::mem::take(&mut *guard)
         };
-        if !tasks.is_empty() {
+        let relays = async {
             let drain = async {
                 for task in &mut tasks {
                     let _ = task.await;
@@ -566,7 +568,8 @@ impl Manager {
                     task.abort();
                 }
             }
-        }
+        };
+        tokio::join!(relays, cleanup);
     }
 
     async fn reconcile_locked(&self, st: &mut State, cfg: &FileConfig, strict: bool) -> Result<()> {
@@ -646,16 +649,14 @@ impl Manager {
             fw.want(key, Vec::new());
             return;
         }
-        let host = parse_listen_ip(&active.spec.listen_address);
-        let mut by_net: BTreeMap<Net, Vec<u16>> = BTreeMap::new();
-        for &(net, port) in &active.bound_ports {
-            by_net.entry(net).or_default().push(port);
-        }
-        let mut fw_ports = Vec::new();
-        for (net, ports) in by_net {
-            fw_ports.extend(fwopen::for_listen(net.as_str(), host, &ports, &[]));
-        }
-        fw.want(key, fw_ports);
+        fw.want(
+            key,
+            active
+                .bound_ports
+                .iter()
+                .flat_map(|&(addr, only_v6)| fwopen::for_bound(Proto::Tcp, addr, only_v6))
+                .collect(),
+        );
     }
 
     fn sync_open_ports(&self, st: &State) {
@@ -666,9 +667,9 @@ impl Manager {
             .active
             .values()
             .flat_map(|active| {
-                active.bound_ports.iter().map(|&(_, port)| OpenPort {
+                active.bound_ports.iter().map(|&(addr, _)| OpenPort {
                     proto: Proto::Tcp,
-                    port,
+                    port: addr.port(),
                 })
             })
             .collect();
@@ -705,14 +706,20 @@ impl Manager {
             for &net in &spec.protocols {
                 match bind_tcp(net, &spec.listen_address, port).await {
                     Ok(listener) => {
-                        let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+                        let actual = listener.local_addr();
+                        let actual_port = actual.as_ref().map_or(port, SocketAddr::port);
                         listeners.push(ListenerStatus {
                             protocol: net.as_str().to_owned(),
                             port: actual_port,
                             listening: true,
                             error: None,
                         });
-                        bound_ports.push((net, actual_port));
+                        if let Ok(addr) = actual {
+                            bound_ports.push((
+                                addr,
+                                socket2::SockRef::from(&listener).only_v6().unwrap_or(true),
+                            ));
+                        }
 
                         let task = spawn_accept_loop(
                             listener,
@@ -1188,11 +1195,26 @@ fn encode_proxy_v2(peer: SocketAddr, local: SocketAddr) -> Vec<u8> {
 }
 
 async fn bind_tcp(net: Net, listen_address: &str, port: u16) -> Result<TcpListener> {
+    if net == Net::Tcp6 {
+        let ip = if listen_address.is_empty() {
+            Ipv6Addr::UNSPECIFIED
+        } else {
+            listen_address
+                .parse()
+                .context("tcp6 requires an IPv6 listen address")?
+        };
+        let socket = tokio::net::TcpSocket::new_v6()?;
+        socket2::SockRef::from(&socket).set_only_v6(true)?;
+        #[cfg(not(windows))]
+        socket.set_reuseaddr(true)?;
+        socket.bind((ip, port).into())?;
+        return Ok(socket.listen(1024)?);
+    }
     if !listen_address.is_empty() {
         let ip: IpAddr = listen_address
             .parse()
             .map_err(|_| anyhow::anyhow!("invalid listen address: {listen_address}"))?;
-        if (net == Net::Tcp4 && ip.is_ipv6()) || (net == Net::Tcp6 && ip.is_ipv4()) {
+        if net == Net::Tcp4 && ip.is_ipv6() {
             anyhow::bail!(
                 "listen address {listen_address} does not match protocol {}",
                 net.as_str()
@@ -1205,9 +1227,7 @@ async fn bind_tcp(net: Net, listen_address: &str, port: u16) -> Result<TcpListen
         Net::Tcp4 => {
             Ok(TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await?)
         }
-        Net::Tcp6 => {
-            Ok(TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)).await?)
-        }
+        Net::Tcp6 => unreachable!("tcp6 was bound with IPV6_V6ONLY"),
         Net::Tcp => {
             match TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)).await
             {
