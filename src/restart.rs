@@ -1,6 +1,6 @@
 //! Re-execution of the running process for `POST /api/system/restart`.
 
-use std::{ffi::OsString, path::PathBuf, process::Command};
+use std::{ffi::OsString, path::PathBuf};
 
 /// Replaces the current process with the same executable, arguments and
 /// environment. The caller passes `args` without `argv[0]`; the new process
@@ -14,6 +14,7 @@ pub(crate) fn exec_self(exe: PathBuf, args: Vec<OsString>) -> ! {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        use std::process::Command;
         // exec() only returns on failure; the environment and working
         // directory are inherited unchanged.
         let error = Command::new(exe).args(args).exec();

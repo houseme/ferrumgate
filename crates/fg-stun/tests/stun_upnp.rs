@@ -924,3 +924,57 @@ async fn upnp_permanent_lease_gateway_maps_after_725_fallback() {
     stun.stop();
     gateway_server.stop();
 }
+
+#[tokio::test]
+async fn configured_natpmp_releases_the_lease_before_resuming_outbound() -> anyhow::Result<()> {
+    let gateway = FakeNatPmp::spawn([127, 0, 0, 1], 40_000).await;
+    let stun = FakeStun::udp().await;
+    let directory = tempfile::tempdir()?;
+    let store = fg_config::ConfigStore::open(directory.path())?;
+    let policy_for = |restricted| {
+        let mut policy = fg_core::settings::Settings::default();
+        policy.restrict_outbound = restricted;
+        Arc::new(policy)
+    };
+    let (policy_tx, policy_rx) = watch::channel(policy_for(true));
+    let (drain_tx, drain_rx) = watch::channel(false);
+    let mut rule = channel_rule(false, true);
+    rule.disable_forward = true;
+    rule.stun_servers = vec![stun.udp_server()];
+    rule.natpmp_gateway = gateway.addr.to_string();
+    store.save(
+        fg_stun::CONFIG_NAME,
+        &FileConfig {
+            settings: Settings {
+                enable: true,
+                ..Default::default()
+            },
+            rules: vec![rule],
+        },
+    )?;
+    let module =
+        fg_stun::Module::configured(store, fg_core::events::EventBus::default(), policy_rx)?
+            .expect("explicit configuration");
+    let runtime = module.runtime();
+    let task = tokio::spawn(fg_core::module::Module::run(module, drain_rx));
+    assert!(runtime.mapped_endpoint("ch1").is_none());
+    assert!(gateway.requests().is_empty());
+
+    let restrict = |restricted| policy_tx.send_replace(policy_for(restricted));
+    restrict(false);
+    assert!(wait_until(|| !gateway.mappings().is_empty()).await);
+    assert!(runtime.mapped_endpoint("ch1").is_some());
+    restrict(true);
+    assert!(
+        wait_until(|| gateway.mappings().is_empty() && runtime.mapped_endpoint("ch1").is_none())
+            .await
+    );
+    restrict(false);
+    assert!(wait_until(|| !gateway.mappings().is_empty()).await);
+    drain_tx.send(true)?;
+    tokio::time::timeout(Duration::from_secs(10), task).await???;
+    assert!(gateway.mappings().is_empty());
+    stun.stop();
+    gateway.stop();
+    Ok(())
+}

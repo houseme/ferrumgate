@@ -2,7 +2,7 @@
 //! `<name>.old` backup retention.
 
 use std::{
-    fs::{self, File},
+    fs,
     io::{ErrorKind, Read, Write},
     path::Path,
     process::{Command, Stdio},
@@ -205,7 +205,7 @@ fn install_binary_sync(exe: &Path, bin: &[u8]) -> Result<String> {
         .with_context(|| format!("atomically replace {}", exe.display()))?;
 
     #[cfg(unix)]
-    if let Ok(parent_dir) = File::open(dir) {
+    if let Ok(parent_dir) = fs::File::open(dir) {
         let _ = parent_dir.sync_all();
     }
 

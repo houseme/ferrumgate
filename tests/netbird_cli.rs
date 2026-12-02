@@ -81,3 +81,108 @@ async fn netbird_inventory_is_opt_in_scoped_and_excludes_runtime_configuration()
     child.kill().await?;
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_netbird_supervises_one_private_userspace_peer() -> Result<()> {
+    use anyhow::Context as _;
+    use hyper::header;
+    use std::{process::Stdio, time::Duration};
+    use tokio::{process::Command, time::timeout};
+    const STATUS: &str = "/api/netbird/status";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let binary = store.dir().join("trusted-netbird");
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/netbird_managed.rs");
+    assert!(
+        Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2024", "-o"])
+            .arg(&binary)
+            .arg(fixture)
+            .status()
+            .await?
+            .success()
+    );
+
+    let (accounts, _) = AccountManager::open(store.clone(), Some("Fixture-netbird$123"))?;
+    accounts.change_credentials("Fixture-netbird$123", "operator", "Managed-NetBird$321")?;
+    let session = accounts
+        .login("operator", "Managed-NetBird$321")?
+        .context("login")?;
+    let cookie = format!("gately_token={}", session.token);
+    drop(accounts);
+    let tokens = TokenManager::open(store.clone(), ["netbird".into()], std::time::Instant::now())?;
+    let read = token(&tokens, "managed-netbird-reader", "netbird:read")?;
+    drop(tokens);
+    store.save("ferrumgate", &json!({"restrictOutbound":true}))?;
+    store.save("netbird", &json!({
+        "manageInstance":true,
+        "settings":{"programPath":binary},
+        "instances":[{"key":"012345abcdef","enable":true,"setupKey":"fixture-netbird-setup-key"}],
+    }))?;
+    let ready = store.dir().join("netbird/012345abcdef/fixture-ready");
+    let (mut child, admin) = start(&store).await?;
+    let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(status["runtimeAvailable"], true);
+    assert_eq!(status["instance"]["running"], false);
+    assert!(!ready.exists());
+
+    let policy = |restricted| {
+        let cookie = cookie.clone();
+        async move {
+            let (code, body) = mesh_inventory::request_with_credentials(
+                admin,
+                Method::PUT,
+                "/api/system/settings",
+                Some((header::COOKIE, cookie)),
+                Some(json!({"restrictOutbound":restricted})),
+            )
+            .await?;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            Ok::<_, anyhow::Error>(())
+        }
+    };
+    policy(false).await?;
+    let pid = timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+            assert!(!status.to_string().contains("fixture-netbird-setup-key"));
+            if let Some(pid) = status["instance"]["pid"].as_u64()
+                && ready.exists()
+            {
+                return Ok::<_, anyhow::Error>(pid.to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    policy(true).await?;
+    timeout(Duration::from_secs(10), async {
+        while Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .await?
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(ready.exists());
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(
+        timeout(Duration::from_secs(10), child.wait())
+            .await??
+            .success()
+    );
+    Ok(())
+}

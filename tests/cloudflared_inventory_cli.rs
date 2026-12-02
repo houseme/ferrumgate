@@ -208,6 +208,17 @@ async fn cloudflared_inventory_is_opt_in_scoped_and_excludes_tunnel_credentials(
 #[cfg(unix)]
 #[tokio::test]
 async fn managed_cloudflared_isolates_the_token_and_drains_the_connector() -> Result<()> {
+    managed_cloudflared(false).await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn managed_cloudflared_reports_quick_url_after_edge_registration() -> Result<()> {
+    managed_cloudflared(true).await
+}
+
+#[cfg(unix)]
+async fn managed_cloudflared(quick: bool) -> Result<()> {
     const STATUS: &str = "/api/cloudflared/status";
     const TUNNEL_TOKEN: &str = "eyJhIjoiZml4dHVyZS1hY2NvdW50IiwidCI6IjAxMjM0NTY3LTg5YWItY2RlZi0wMTIzLTQ1Njc4OWFiY2RlZiIsInMiOiJabUZyWlMxelpXTnlaWFF0Wm05eUxYUmxjM1J6TFc5dWJIaz0ifQ==";
 
@@ -245,15 +256,21 @@ async fn managed_cloudflared_isolates_the_token_and_drains_the_connector() -> Re
     let read = token(&tokens, "cloudflared-reader", "cloudflared:read")?;
     drop(tokens);
     store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
+    let tunnel = if quick {
+        json!({
+            "key": "012345abcdef", "name": "fixture quick", "enable": true, "mode": "quick",
+            "service": "http://127.0.0.1:8080"
+        })
+    } else {
+        json!({
+            "key": "012345abcdef", "name": "fixture connector", "enable": true, "mode": "token",
+            "token": TUNNEL_TOKEN.trim_end_matches('='), "apiToken": "fixture-api-token"
+        })
+    };
     store.save(
         "cloudflared",
         &json!({
-            "manageTunnel": true,
-            "settings": {"binPath": executable},
-            "tunnels": [{
-                "key": "012345abcdef", "name": "fixture connector", "enable": true, "mode": "token",
-                "token": TUNNEL_TOKEN.trim_end_matches('='), "apiToken": "fixture-api-token"
-            }]
+            "manageTunnel": true, "settings": {"binPath": executable}, "tunnels": [tunnel],
         }),
     )?;
 
@@ -276,7 +293,17 @@ async fn managed_cloudflared_isolates_the_token_and_drains_the_connector() -> Re
             let (_, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
             assert!(!status.to_string().contains(TUNNEL_TOKEN));
             assert!(!status.to_string().contains("fixture-api-token"));
-            if let Some(pid) = status["connector"]["pid"].as_u64() {
+            if status["connector"]["edgeRegistered"] == true
+                && let Some(pid) = status["connector"]["pid"].as_u64()
+            {
+                if quick {
+                    assert_eq!(
+                        status["connector"]["quickUrl"],
+                        "https://random-words-here.trycloudflare.com"
+                    );
+                } else {
+                    assert!(status["connector"]["quickUrl"].is_null());
+                }
                 let record = std::fs::read_dir(store.dir())?
                     .collect::<std::io::Result<Vec<_>>>()?
                     .into_iter()
@@ -297,7 +324,7 @@ async fn managed_cloudflared_isolates_the_token_and_drains_the_connector() -> Re
         }
     })
     .await??;
-    assert_eq!(record["tunnelToken"], TUNNEL_TOKEN);
+    assert_eq!(record["tunnelToken"], if quick { "" } else { TUNNEL_TOKEN });
     assert_eq!(record["inheritedEnvironment"], false);
     assert!(!record["args"].to_string().contains(TUNNEL_TOKEN));
     assert_eq!(record["args"][0], "tunnel");
@@ -309,7 +336,12 @@ async fn managed_cloudflared_isolates_the_token_and_drains_the_connector() -> Re
     assert_eq!(record["args"][3], "--no-autoupdate");
     assert_eq!(record["args"][4], "--metrics");
     assert_eq!(record["args"][5], "127.0.0.1:0");
-    assert_eq!(record["args"][6], "run");
+    if quick {
+        assert_eq!(record["args"][6], "--url");
+        assert_eq!(record["args"][7], "http://127.0.0.1:8080/");
+    } else {
+        assert_eq!(record["args"][6], "run");
+    }
 
     assert!(
         Command::new("kill")

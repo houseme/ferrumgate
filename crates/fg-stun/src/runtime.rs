@@ -340,7 +340,7 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         let managed = outbound.is_some();
         let _cancel_on_drop = self.exec_root.clone().drop_guard();
-        if *drain.borrow_and_update() {
+        if drain.has_changed().is_err() || *drain.borrow_and_update() {
             return Ok(());
         }
         let mut allowed = outbound.as_mut().is_none_or(|policy| {
@@ -356,7 +356,7 @@ impl Runtime {
             let tasks_pending = *task_count_rx.borrow_and_update() > 0;
             tokio::select! {
                 biased;
-                _ = drain.changed() => break,
+                _ = async { let _ = drain.wait_for(|stopping| *stopping).await; } => break,
                 changed = async {
                     match outbound.as_mut() {
                         Some(policy) => policy.changed().await,
@@ -416,12 +416,23 @@ impl Runtime {
         Ok(())
     }
 
-    // Managed UDP rules have no detached keep-alive, mapping, webhook or
-    // script work. Abort and join their owned tasks before resuming policy.
+    // Await owned NAT-PMP cleanup before allowing another generation to
+    // acquire the same port. A stuck task still has a bounded shutdown.
     async fn stop_managed_tasks(&self) {
         self.stop_loops();
         let mut tasks = self.tasks.lock().await;
-        tasks.shutdown().await;
+        if tokio::time::timeout(limits::SHUTDOWN_DEADLINE, async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                module = "stun",
+                "STUN rules did not drain before the deadline"
+            );
+            tasks.shutdown().await;
+        }
         self.task_count_tx.send_replace(0);
         self.inflight_ops.store(0, Ordering::SeqCst);
         self.handles.lock().expect("handles lock").clear();
@@ -843,7 +854,7 @@ fn mapping_target(rule: &Rule, local: SocketAddr) -> MappingTarget {
 
 /// Parses the NAT-PMP gateway setting: an IP literal (default port 5351)
 /// or `IP:port`.
-fn parse_natpmp_gateway(raw: &str) -> Option<SocketAddr> {
+pub(crate) fn parse_natpmp_gateway(raw: &str) -> Option<SocketAddr> {
     let (host, port) =
         crate::validate::parse_host_port(raw.trim(), crate::upnp::natpmp::DEFAULT_PORT)?;
     let ip = host.parse::<IpAddr>().ok()?;
@@ -873,28 +884,28 @@ async fn port_mapping_loop(
     let use_upnp = rule.upnp;
     let mut applied: Option<MappingResult> = None;
     let mut built_for: Option<SocketAddr> = None;
-    let mut refresh_at: Option<SystemTime> = None;
-    let poll = Duration::from_secs(1);
+    let mut next_attempt = Instant::now();
     loop {
         if token.is_cancelled() {
             break;
         }
-        let now = SystemTime::now();
+        let now = Instant::now();
         let public = current_public(&runtime, &rule.key);
-        let endpoint_changed = public.is_some() && built_for != public;
-        let refresh_due = applied.is_some()
-            && !matches!(applied.as_ref().map(|m| m.permanent), Some(true))
-            && refresh_at.is_some_and(|at| now >= at);
-        if endpoint_changed || refresh_due {
-            // A changed endpoint invalidates the old mapping (its external
-            // port moved); a refresh re-asserts the same mapping.
+        if built_for != public {
             if let Some(old) = applied.take() {
                 let cleanup = cleanup_token();
                 upnp::teardown_mapping(&target, &old, upnp::control_timeout(), &cleanup).await;
             }
-            refresh_at = None;
+            built_for = public;
+            next_attempt = Instant::now();
         }
-        if applied.is_none() && public.is_some() {
+        if public.is_some()
+            && now >= next_attempt
+            && !applied.as_ref().is_some_and(|result| result.permanent)
+        {
+            if token.is_cancelled() {
+                break;
+            }
             runtime.inflight_ops.fetch_add(1, Ordering::SeqCst);
             let result =
                 upnp::setup_mapping(&target, public, use_upnp, upnp::control_timeout(), &token)
@@ -902,37 +913,21 @@ async fn port_mapping_loop(
             runtime.inflight_ops.fetch_sub(1, Ordering::SeqCst);
             match result {
                 Ok(result) => {
-                    built_for = public;
-                    refresh_at = (!result.permanent && result.lease_secs > 0).then(|| {
-                        SystemTime::now() + Duration::from_secs(u64::from(result.lease_secs) / 2)
-                    });
+                    next_attempt = Instant::now()
+                        + Duration::from_secs((u64::from(result.lease_secs) / 2).max(1));
                     applied = Some(result);
                 }
                 Err(upnp::UpnpError::Cancelled) => break,
                 Err(error) => {
-                    tracing::warn!(
-                        module = "stun",
-                        rule = %rule.name,
-                        %error,
-                        "端口映射失败，稍后重试"
-                    );
-                    refresh_at = Some(SystemTime::now() + Duration::from_secs(30));
+                    tracing::warn!(module = "stun", rule = %rule.name, %error, "端口映射失败，稍后重试");
+                    next_attempt = Instant::now() + Duration::from_secs(30);
                 }
             }
         }
-        // Sleep until the next poll tick or the scheduled refresh; a
-        // cancellation breaks out for the deletion.
-        let wait = refresh_at
-            .map(|at| {
-                at.duration_since(SystemTime::now())
-                    .unwrap_or(Duration::ZERO)
-                    .min(poll)
-            })
-            .unwrap_or(poll);
         tokio::select! {
             biased;
             _ = token.cancelled() => break,
-            _ = tokio::time::sleep(wait) => {}
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
     }
     // Loop stopped: delete the mapping with a fresh grace token so the
@@ -1004,8 +999,19 @@ async fn entry_loop(
             let local = socket.local_addr().ok().unwrap_or(bind);
             runtime.set_local_addr(&key, local);
             runtime.open_firewall(&rule, local);
-            spawn_port_mapping(&runtime, &rule, local, &token);
-            udp_channel(&runtime, servers, &socket, &token, &handle, &timing).await;
+            let channel = udp_channel(&runtime, servers, &socket, &token, &handle, &timing);
+            if rule.natpmp || rule.upnp {
+                let mapping_token = token.child_token();
+                tokio::join!(
+                    async {
+                        channel.await;
+                        mapping_token.cancel();
+                    },
+                    port_mapping_loop(Arc::clone(&runtime), rule, local, mapping_token.clone()),
+                );
+            } else {
+                channel.await;
+            }
         }
         Proto::Tcp => {
             let Some(listener) = retry_opt(&token, 3, || TcpListener::bind(bind)).await else {

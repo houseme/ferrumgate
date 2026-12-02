@@ -6,10 +6,13 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::{
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    path::Path,
+};
 
 use anyhow::Context;
 use axum::body::{Body, to_bytes};
@@ -55,6 +58,7 @@ pub fn normalize_prefix(raw: &str) -> anyhow::Result<String> {
 /// 同名文件不是 Socket 时报错、不覆盖；权限 0660——只允许属主与同组访问
 /// （fnOS 的网关进程以 root 运行）。`UnixListener::bind` 会创建 Socket 文件，
 /// 因此 bind 之后再收紧一次权限才是生效的那次。
+#[cfg(unix)]
 pub async fn listen_unix(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {

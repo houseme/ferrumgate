@@ -29,12 +29,12 @@ pub struct InstanceMetadata {
 }
 
 /// Inventory status for the configured module.
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InventoryStatus {
     configured: bool,
     read_only: bool,
-    runtime_available: bool,
+    pub runtime_available: bool,
     instance_count: usize,
     enabled_count: usize,
 }
@@ -43,6 +43,22 @@ impl NetBirdInventory {
     /// Loads explicit configuration through the protected store, accepting
     /// at most 1 MiB of JSON and the existing 64-instance limit.
     pub fn configured(store: &ConfigStore) -> Result<Option<Self>> {
+        Ok(Self::load(store)?.as_ref().map(Self::from_config))
+    }
+
+    pub fn prepare(store: &ConfigStore) -> Result<Option<(Self, Option<fg_proc::ManagedProcess>)>> {
+        let Some(config) = Self::load(store)? else {
+            return Ok(None);
+        };
+        let inventory = Self::from_config(&config);
+        let managed = config
+            .manage_instance
+            .then(|| crate::managed::prepare(store, config))
+            .transpose()?;
+        Ok(Some((inventory, managed)))
+    }
+
+    fn load(store: &ConfigStore) -> Result<Option<FileConfig>> {
         let Some(bytes) = store.load_raw(CONFIG_NAME)? else {
             return Ok(None);
         };
@@ -62,13 +78,17 @@ impl NetBirdInventory {
             "netbird.json exceeds the {}-instance inventory limit",
             limits::INSTANCES_MAX
         );
-        Ok(Some(Self {
+        Ok(Some(config))
+    }
+
+    fn from_config(config: &FileConfig) -> Self {
+        Self {
             instances: config
                 .instances
                 .iter()
                 .map(InstanceMetadata::from)
                 .collect(),
-        }))
+        }
     }
 
     /// Configured instances projected onto management metadata.

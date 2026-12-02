@@ -5402,6 +5402,7 @@ macOS 严格 Clippy、无默认特性编译及严格 Rustdoc 通过。Linux x86_
 原生全量工作区测试完成 253 组，记录 3,201 项通过、1 项存储测试连接重置、22 项按既有条件忽略。用同一测试二进制复跑存储用例，2.68 秒通过。两次共 3,202 个不同用例通过。`308b38b` 的端口转发实际管理回归另行通过，已编码规则键与原请求同为 200，编码斜杠及非法 UTF-8 均返回 400。相应的严格 Clippy 及格式检查通过。新版原生归档重新打包并解包，二进制及所有管理台资源逐字节相同，配置检查通过，Wasm 包体与初次归档一致。从新版解包制品复跑上述证书和备份 Chrome 用例，请求数、分页、候选原因和配置及归档校验均复现。
 
 Wave37 远端 CI 通过 14 个作业，共 15 个。原生工作区流程、Clippy 和管理台门禁通过，唯一失败为供应链作业。[上一轮 CI](https://github.com/houseme/ferrumgate/actions/runs/46738960359)
+
 ## 2026-12-02 协议分流与目录运行防护
 
 | 工作包 | 本次交付 | 待验收 |
@@ -5422,12 +5423,92 @@ Wave37 远端 CI 通过 14 个作业，共 15 个。原生工作区流程、Clip
 - `knock.json` 使用 `settings.runtimeEnable: true` 和 `settings.autoFirewall: false`，启用规则的 `firewall` 保持关闭。`settings.port: 0` 仅使用协议分流的 `spa` 路由接收。端口可用 `"tcp/443"` 或 `{"proto":"tcp","port":443}` 表示。请为每条规则配置独立密钥，分流规则或匹配路由通过 `knock` 引用规则键。授权保存在内存，过期仅影响新建连接。接收器拒绝启动期间所属秒以及未来时间戳的报文。UDP 收包状态和在期授权数见 `GET /api/knock/status`。
 - `webservice.json` 的目录反向代理站点可通过 `"waf":"policy-key"` 引用 `waf.json` 中启用的实例。启动时验证并编译被引用的规则，规则配置变更需重启。最多同时检查 8 个请求，默认请求体前缀上限 12.5 MiB，最大 16 MiB，读取期限 5 秒。拒绝策略对超限上传返回 413，部分检查保持其余请求体字节的顺序和内容。配置的跳过路径及无 Content-Length 的 HTTP/2 gRPC 只检查请求元数据。需要检查请求体的编码上传返回 415。
 
+### 2026-12-02 Web 监听预检与条件保存
+
+管理员在现有 `POST /api/system/access-path/check` 提交 `method=PUT`、`path=/api/webservice/listeners-enable` 和批量启停候选。预检仅在试绑没有发现问题且配置原稿未变化时，在原有风险数组响应上附加 `x-ferrumgate-web-listener-preview`。检查不预留端口。
+
+向 `PUT /api/webservice/listeners-enable` 提交相同候选和该请求头可使用条件保存。凭据以本次进程的密钥签发，覆盖保存配置的原始字节、启停标志及有序规则键。格式无效或重复的头返回 400，候选不一致、原稿漂移或进程已重启时返回 409。校验通过后，持久化仍在配置锁下比较同一份原稿。未附凭据时兼容原保存契约。改变监听拓扑时保存回执报告 `restart`，运行中的监听继续服务。
+
+原有预检与保存授权保持不变。在线和离线 OpenAPI 使用相同的路由模型声明两个头。实际回环检查同长度的磁盘漂移、候选键或启停改变、格式错误和重新预检后成功保存。保存及拒绝均由审计记录真实操作者和 HTTP 状态。预检凭据不进入审计。审计查询在 HTTP 请求任务被丢弃后，于文件之间及记录之间检查取消并释放有界阻塞槽。
+
+Web 监听管理回归 22 项全部通过。真实进程重新启动后，新端口可服务，旧端口继续服务，重启前签发的凭据失效。Chrome 同源验证在线 OpenAPI 的两个头及预检、拒绝候选漂移、准确保存、重放拒绝，无额外外部请求和脚本错误。另通过 15 项核心 API 快照、12 项审计单元测试、4 项审计 HTTP 测试及 263 项管理台 Rust 测试，Wasm 发布构建通过。
+
+### WP-03 Unix 网关的平台边界
+
+fnOS 网关的 Socket 绑定与服务任务仅在 Unix 编译。其他平台显式传入 `--gateway-socket` 会在装配前报错。Windows GNU 最小目标通过编译和严格 Clippy。macOS 上两项 Unix Socket 测试验证旧 Socket 重绑、拒绝覆盖普通文件及 HTTP 服务。Windows 进程交接仍需实现和本机验收。
+
+### WP-09 日志分页读取取消
+
+日志分页请求取消后，阻塞读取在普通文件的逆向读块和 gzip 解压读块之间检查取消，退出时释放查询名额。过滤、分页、响应脱敏和导出继续沿用现有规则。25 项日志测试通过，覆盖普通日志、gzip、轮转、保留策略及存量分页。两项管理 HTTP 测试核对固定来源及精确级别、分页上限、导出和清空权限。
+
+原生工作区全量测试两次因主机重启中断。首次有 106 组跑完，共 1,113 项通过、无失败、9 项忽略。后一次有 3 组跑完，共 69 项通过、无失败。以上定向回归在重启后补验。全量结果由远端 CI 继续验证。
+
+## WP-40 至 WP-46 网络自动化与隧道增量
+
+所有托管模式均由配置目录显式启用。运行中把 `restrictOutbound` 改为
+`true` 会停止托管程序和 STUN 规则。开启出站后用已加载的配置重新启动。
+保存新配置后按既有配置历史及重启流程生效。
+
+- **WP-40 与 WP-41。** `ddns:write` 可向
+  `PUT /api/ddns/tasks/{key}/credentials` 提交 `provider` 和完整
+  `credentials` 对象。校验当前提供商及编译可用性。Cloudflare API Token
+  模式可以省略 `id`。记录配置用
+  `PUT /api/ddns/tasks/{key}/records/{record}` 完整替换记录字段，保留该记录
+  的键和启停状态。两类写入均使用配置原稿条件保存，返回确认及重启标志。
+  回环验收使用测试凭据和保留地址。DNS 提供商的 HTTP 调试日志只记录方法、
+  主机和响应状态。Pebble 加回环 DNS 夹具验证通配证书签发、跨区 CNAME、
+  SOA 区域发现及提供商清理失败后的重试。
+- **WP-42。** `stun.json` 的 UDP 规则可设置 `natpmp: true` 和显式
+  `natpmpGateway`。地址使用本地 IPv4 字面量，可带端口，默认 5351。
+  规则须指定 IPv4 bind 和 IPv4 STUN 对端。网关请求使用该 bind 地址作为源 IP。
+  规则继续使用 `disableForward`
+  和 `disableCheck`。租约按半寿命续期，失败后再等待 30 秒重试，映射
+  变化、丢失或停用时尝试释放。STUN 发布的端点仍表示 STUN 对端观测值。
+  出站暂停与进程关闭会等待规则执行租约回收。
+- **WP-43。** Unix 监督器为每个前台实例创建进程组。停止信号由负责子进程的
+  任务处理，默认五秒后转强制终止。前台实例退出时回收同组的辅助进程，然后
+  至多等待 300 毫秒排空输出。每行最多保留 8 KiB，输出通道最多缓存 64 行。
+- **WP-44。** `frp.json` 可独立设定 `manageServers: true`。启用项需要
+  可信的 `settings.frpsPath`，以及显式回环 `bindAddr`、`proxyBindAddr`、
+  非空 `token` 和 `allowPorts`。设置 `autoFirewall: false` 并保持附加
+  监听和来源列表关闭。客户端与服务端的键须不同。渲染配置权限为 0600。
+  受保护的状态接口提供进程状态及各类运行数。
+- **WP-45。** `netbird.json` 可设置 `manageInstance: true`，使用可信
+  `settings.programPath` 启动一个启用的用户态 peer。设置密钥使用
+  `NB_SETUP_KEY`，本地状态位于 `netbird/<key>`。可省略管理地址以使用
+  官方服务，或指定 HTTPS origin。以前台模式运行，关闭 DNS、客户端路由和
+  服务端路由，阻止网络入站。显式 SOCKS5 地址须为回环，留空关闭内置代理。
+  macOS arm64 官方 v0.84.1 的 CLI 已识别配置所用参数。
+  [NetBird CLI](https://docs.netbird.io/get-started/cli) ·
+  [NetBird 环境变量](https://docs.netbird.io/client/environment-variables)
+- **WP-46。** `cloudflared.json` 的 `manageTunnel: true` 同时支持现有
+  Token Connector 和一个 `mode: "quick"` 的临时隧道。Quick Tunnel
+  须显式填写 `service`，使用数字回环地址的 HTTP 或 HTTPS origin。
+  `/api/cloudflared/status` 的 `connector` 可报告该进程是否曾注册 Edge，
+  以及 Quick Tunnel 的公开 URL。每次进程启动重新收集状态。Quick Tunnel
+  会发布配置的回环服务，适用于测试服务。
+  [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+
+macOS arm64 上使用已校验的官方 frp v0.72.0 完成回环转发验收。
+验证启动后的客户端与服务端状态、echo 往返和退出后回收转发监听。
+可以用同一命令复验。
+
+```sh
+FERRUMGATE_FRP_TEST_BIN=/path/to/verified/frp-release \
+  cargo test --locked --test frp_cli upstream_frpc_frps_forward_loopback_and_drain -- --ignored
+cargo test --locked --test gateway pebble_dns01 -- --ignored
+```
+
+完整验收还需要真实 DNS 供应商、物理 NAT、组网节点及 Cloudflare Edge 环境。
+内置 STUN 转发、UPnP 管理入口、隧道在线安装和写入热应用、组网身份更新、
+Cloudflare Ingress 管理仍在相应工作包范围内。
+
 
 ### 核心网关与证书
 
 #### Web 单监听启用预检
 
-向 `POST /api/system/access-path/check` 提交 `method: "PUT"`、`path: "/api/webservice/listeners/{key}/enable"` 和只有布尔 `enable` 的候选。管理端复用批量启用的实际配置校验和仅绑定检查，包括新增的额外 HTTP 端点。检查后核对已保存配置原稿。预检不保留套接字。
+向 `POST /api/system/access-path/check` 提交 `method: "PUT"`、`path: "/api/webservice/listeners/{key}/enable"` 和只有布尔 `enable` 的候选。管理端复用批量启用的实际配置校验和仅绑定检查，包括新增的额外 HTTP 端点。检查后核对已保存配置原稿。预检不保留套接字。无风险时返回的票据可用于同一键的批量启用请求。
 
 #### 目录 HTTP-01 签发与本机部署
 

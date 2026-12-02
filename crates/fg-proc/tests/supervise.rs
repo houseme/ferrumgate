@@ -77,13 +77,22 @@ async fn supervisor_restarts_on_crash() {
 
 #[tokio::test]
 async fn supervisor_stop_grace_5s_then_kill() {
-    let (_lines, logs) = capture_logs();
+    let (lines, logs) = capture_logs();
     let supervisor = Supervisor::new(spec_for("stubborn", &["ignoreterm", "30"]), logs);
     start_ok(&supervisor).await;
     assert!(supervisor.state().running);
-    // 等夹具把 SIGTERM 设为忽略之后再停止；否则终止信号落在它设置
-    // SIG_IGN 之前的默认处置窗口里，测不到宽限路径。
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        wait_until(
+            || lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, line)| line == "termination handler ready"),
+            Duration::from_secs(10),
+        )
+        .await,
+        "fixture did not install its termination handler",
+    );
     let started = Instant::now();
     supervisor.stop().await.expect("stop succeeds");
     let elapsed = started.elapsed();
@@ -250,4 +259,35 @@ async fn supervisor_logs_cleaned_and_masked_lines() {
     );
     assert!(!stderr_line.1.contains("token123"), "一次性令牌不进日志");
     supervisor.stop().await.expect("stop");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_reaps_helpers_that_inherit_pipes_after_a_crash() {
+    let (lines, logs) = capture_logs();
+    let supervisor = Supervisor::new(spec_for("helper", &["exit-with-helper"]), logs);
+    start_ok(&supervisor).await;
+    assert!(
+        wait_until(|| supervisor.state().restarts >= 1, Duration::from_secs(3)).await,
+        "an inherited pipe must not delay restart"
+    );
+    supervisor.stop().await.expect("stop");
+    let pid = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(_, line)| {
+            line.strip_prefix("helper ")
+                .and_then(|pid| pid.parse().ok())
+        })
+        .expect("helper pid");
+    assert!(
+        wait_until(
+            || rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap())
+                .is_err(),
+            Duration::from_secs(3),
+        )
+        .await,
+        "helper survived the foreground process"
+    );
 }
