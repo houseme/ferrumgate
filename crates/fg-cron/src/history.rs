@@ -22,6 +22,8 @@ pub struct RunRecord {
     pub manual: bool,
     /// The trigger was skipped because the previous run was still going.
     pub skipped: bool,
+    /// An operator cancelled this admitted HTTP execution.
+    pub cancelled: bool,
     /// Merged output summary, at most [`limits::OUTPUT_MAX_CHARS`] chars.
     pub output: String,
 }
@@ -36,21 +38,28 @@ pub(crate) struct RunSummary {
     pub success: bool,
     pub manual: bool,
     pub skipped: bool,
+    /// Present when an operator cancelled the HTTP execution.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cancelled: bool,
 }
 
 impl From<&RunRecord> for RunSummary {
     fn from(record: &RunRecord) -> Self {
         Self {
-            started: record
-                .started
-                .format(&Rfc3339)
-                .unwrap_or_else(|_| record.started.to_string()),
+            started: format_started(record.started),
             duration_ms: u64::try_from(record.duration.as_millis()).unwrap_or(u64::MAX),
             success: record.success,
             manual: record.manual,
             skipped: record.skipped,
+            cancelled: record.cancelled,
         }
     }
+}
+
+pub(crate) fn format_started(started: OffsetDateTime) -> String {
+    started
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| started.to_string())
 }
 
 /// A bounded record per task: at most [`limits::HISTORY_PER_TASK`] entries,
@@ -94,6 +103,7 @@ mod tests {
             success,
             manual: false,
             skipped: false,
+            cancelled: false,
             output: "ok".into(),
         }
     }

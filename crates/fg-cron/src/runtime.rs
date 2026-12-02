@@ -11,6 +11,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt::Write as _,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -52,7 +53,7 @@ pub enum RunNow {
 /// State shared with the detached execution tasks.
 struct Inner {
     history: RwLock<BTreeMap<String, History>>,
-    running: RwLock<HashMap<String, Arc<AtomicBool>>>,
+    running: Mutex<HashMap<String, Arc<RunControl>>>,
     inflight: AtomicUsize,
     exec_root: CancellationToken,
     http: Option<exec::http::HttpExecutor>,
@@ -60,12 +61,12 @@ struct Inner {
 }
 
 impl Inner {
-    fn push_record(&self, task: &Task, record: RunRecord) {
-        log_run(task.kind, &record);
+    fn push_record(&self, key: &str, kind: TaskKind, record: RunRecord) {
+        log_run(kind, &record);
         self.history
             .write()
             .expect("history lock")
-            .entry(task.key.clone())
+            .entry(key.to_owned())
             .or_default()
             .push(record);
     }
@@ -81,7 +82,9 @@ fn log_run(kind: TaskKind, record: &RunRecord) {
         TaskKind::Http => "http",
     };
     let source = if record.manual { "manual" } else { "scheduled" };
-    let status = if record.skipped {
+    let status = if record.cancelled {
+        "cancelled"
+    } else if record.skipped {
         "skipped"
     } else if record.success {
         "succeeded"
@@ -111,15 +114,85 @@ fn log_run(kind: TaskKind, record: &RunRecord) {
     }
 }
 
-/// Marks a task as running; releases the flag on drop.
+/// Public metadata of one admitted HTTP execution.
+#[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
+pub(crate) struct HttpExecution {
+    /// Exact execution identity. A later run of this task gets a different ID.
+    id: String,
+    /// The start of the execution in UTC RFC 3339.
+    started: String,
+    /// The admitted configuration's timeout in seconds.
+    timeout: u32,
+    manual: bool,
+}
+
+struct RunControl {
+    token: CancellationToken,
+    http: Option<HttpExecution>,
+    cancelled: AtomicBool,
+}
+
+/// Marks a task as running; releases only the matching execution on drop.
 struct RunningGuard {
-    flag: Arc<AtomicBool>,
+    key: String,
+    control: Arc<RunControl>,
     inner: Arc<Inner>,
+    started: OffsetDateTime,
+    began: Instant,
+}
+
+impl RunningGuard {
+    fn finish(self, kind: TaskKind, mut record: RunRecord) -> RunRecord {
+        // Serialize cancellation with publication of the final history record.
+        let mut running = self.inner.running.lock().expect("running lock");
+        if self.control.cancelled.load(Ordering::Relaxed) {
+            record = self.cancelled_record(record.manual, record.duration);
+        }
+        if self.remove(&mut running) {
+            self.inner.push_record(&self.key, kind, record.clone());
+        }
+        drop(running);
+        record
+    }
+
+    fn remove(&self, running: &mut HashMap<String, Arc<RunControl>>) -> bool {
+        if running
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.control))
+        {
+            running.remove(&self.key);
+            return true;
+        }
+        false
+    }
+
+    fn cancelled_record(&self, manual: bool, duration: Duration) -> RunRecord {
+        RunRecord {
+            started: self.started,
+            duration,
+            success: false,
+            manual,
+            skipped: false,
+            cancelled: true,
+            output: "HTTP 任务执行已取消".into(),
+        }
+    }
 }
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        self.flag.store(false, Ordering::SeqCst);
+        let mut running = self.inner.running.lock().expect("running lock");
+        // The manual run's requester can disconnect after a cancellation was accepted.
+        if self.remove(&mut running)
+            && self.control.cancelled.load(Ordering::Relaxed)
+            && let Some(http) = &self.control.http
+        {
+            self.inner.push_record(
+                &self.key,
+                TaskKind::Http,
+                self.cancelled_record(http.manual, self.began.elapsed()),
+            );
+        }
         self.inner.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -164,7 +237,7 @@ impl Scheduler {
             config,
             inner: Arc::new(Inner {
                 history: RwLock::new(BTreeMap::new()),
-                running: RwLock::new(HashMap::new()),
+                running: Mutex::new(HashMap::new()),
                 inflight: AtomicUsize::new(0),
                 exec_root: CancellationToken::new(),
                 http,
@@ -252,23 +325,44 @@ impl Scheduler {
     pub(crate) fn is_running(&self, key: &str) -> bool {
         self.inner
             .running
-            .read()
+            .lock()
             .expect("running lock")
-            .get(key)
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            .contains_key(key)
+    }
+
+    /// Reads the admitted HTTP execution, independently of later task edits.
+    pub(crate) fn http_execution(&self, key: &str) -> Option<HttpExecution> {
+        self.inner
+            .running
+            .lock()
+            .expect("running lock")
+            .get(key)?
+            .http
+            .clone()
+    }
+
+    /// Cancels exactly the observed HTTP execution if it has not finalized.
+    pub(crate) fn cancel_http_execution(&self, key: &str, id: &str) -> bool {
+        let running = self.inner.running.lock().expect("running lock");
+        let Some(run) = running.get(key) else {
+            return false;
+        };
+        if run.http.as_ref().is_none_or(|http| http.id != id) {
+            return false;
+        }
+        run.cancelled.store(true, Ordering::Relaxed);
+        run.token.cancel();
+        true
     }
 
     /// Drops a task's history and running flag (the task is gone).
     pub fn forget(&self, key: &str) {
+        let mut running = self.inner.running.lock().expect("running lock");
+        running.remove(key);
         self.inner
             .history
             .write()
             .expect("history lock")
-            .remove(key);
-        self.inner
-            .running
-            .write()
-            .expect("running lock")
             .remove(key);
     }
 
@@ -358,40 +452,67 @@ impl Scheduler {
             return RunNow::NotFound;
         };
         // Serialize admission against removal, just as the scheduled loop does.
-        let guard = self.try_start(&task.key);
+        let started = self.inner.now();
+        let guard = self.try_start(&task, started, true);
         drop(config);
-        let Some(_guard) = guard else {
+        let Some(guard) = guard else {
             self.inner
-                .push_record(&task, skipped_record(&self.inner, true));
+                .push_record(&task.key, task.kind, skipped_record(&self.inner, true));
             return RunNow::Busy;
         };
-        let started = self.inner.now();
-        let token = self.inner.exec_root.child_token();
-        let record = exec::run_record(&task, true, self.inner.http.clone(), &token, started).await;
-        self.inner.push_record(&task, record.clone());
-        RunNow::Record(record)
+        let record = exec::run_record(
+            &task,
+            true,
+            self.inner.http.clone(),
+            &guard.control.token,
+            started,
+        )
+        .await;
+        RunNow::Record(guard.finish(task.kind, record))
     }
 
-    /// Marks the task running (or reports it busy); the guard releases the
-    /// flag on drop.
-    fn try_start(&self, key: &str) -> Option<RunningGuard> {
-        let flag = self
-            .inner
-            .running
-            .write()
-            .expect("running lock")
-            .entry(key.to_owned())
-            .or_default()
-            .clone();
-        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .ok()
-            .map(|_| {
-                self.inner.inflight.fetch_add(1, Ordering::SeqCst);
-                RunningGuard {
-                    flag,
-                    inner: Arc::clone(&self.inner),
-                }
+    fn try_start(
+        &self,
+        task: &Task,
+        started: OffsetDateTime,
+        manual: bool,
+    ) -> Option<RunningGuard> {
+        let mut running = self.inner.running.lock().expect("running lock");
+        let std::collections::hash_map::Entry::Vacant(entry) = running.entry(task.key.clone())
+        else {
+            return None;
+        };
+        let http = task.http.as_ref().filter(|_| task.kind == TaskKind::Http).and_then(|http| {
+            let mut random = [0_u8; 16];
+            if let Err(error) = getrandom::fill(&mut random) {
+                tracing::warn!(target: "fg_core::cron", %error, "cron HTTP execution ID unavailable");
+                return None;
+            }
+            let mut id = String::with_capacity(32);
+            for byte in random {
+                write!(id, "{byte:02x}").expect("writing to a String cannot fail");
+            }
+            Some(HttpExecution {
+                id,
+                started: crate::history::format_started(started),
+                timeout: http.timeout,
+                manual,
             })
+        });
+        let control = Arc::new(RunControl {
+            token: self.inner.exec_root.child_token(),
+            http,
+            cancelled: AtomicBool::new(false),
+        });
+        entry.insert(Arc::clone(&control));
+        self.inner.inflight.fetch_add(1, Ordering::SeqCst);
+        Some(RunningGuard {
+            key: task.key.clone(),
+            control,
+            inner: Arc::clone(&self.inner),
+            started,
+            began: Instant::now(),
+        })
     }
 
     /// Keep valid timers, cancel obsolete ones, and arm newly enabled schedules.
@@ -543,6 +664,7 @@ fn skipped_record(inner: &Inner, manual: bool) -> RunRecord {
         success: false,
         manual,
         skipped: true,
+        cancelled: false,
         output: "已跳过：上一次执行尚未结束".into(),
     }
 }
@@ -551,18 +673,110 @@ impl Scheduler {
     /// Detached execution of one scheduled trigger; releases the running
     /// flag when the run finishes.
     fn fire(&self, task: Task) {
-        let Some(_guard) = self.try_start(&task.key) else {
+        let started = self.inner.now();
+        let Some(guard) = self.try_start(&task, started, false) else {
             self.inner
-                .push_record(&task, skipped_record(&self.inner, false));
+                .push_record(&task.key, task.kind, skipped_record(&self.inner, false));
             return;
         };
         let inner = Arc::clone(&self.inner);
-        let token = inner.exec_root.child_token();
-        let started = inner.now();
         tokio::spawn(async move {
-            let record = exec::run_record(&task, false, inner.http.clone(), &token, started).await;
-            inner.push_record(&task, record);
-            drop(_guard);
+            let record = exec::run_record(
+                &task,
+                false,
+                inner.http.clone(),
+                &guard.control.token,
+                started,
+            )
+            .await;
+            guard.finish(task.kind, record);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::HttpTask;
+
+    fn fixture() -> (Scheduler, Task) {
+        let task = Task {
+            key: "012345abcdef".into(),
+            kind: TaskKind::Http,
+            http: Some(HttpTask::default()),
+            ..Task::default()
+        };
+        let scheduler = Scheduler::new(Arc::new(AsyncRwLock::new(FileConfig::default())), None);
+        (scheduler, task)
+    }
+
+    fn successful_record() -> RunRecord {
+        RunRecord {
+            started: OffsetDateTime::UNIX_EPOCH,
+            duration: Duration::from_millis(1),
+            success: true,
+            manual: false,
+            skipped: false,
+            cancelled: false,
+            output: "HTTP 200".into(),
+        }
+    }
+
+    #[test]
+    fn cancellation_and_completion_publish_one_winning_outcome() {
+        let (scheduler, task) = fixture();
+        let start = || {
+            let guard = scheduler
+                .try_start(&task, OffsetDateTime::UNIX_EPOCH, false)
+                .unwrap();
+            let execution = scheduler.http_execution(&task.key).unwrap();
+            (guard, execution)
+        };
+        let (guard, observed) = start();
+        assert!(scheduler.cancel_http_execution(&task.key, &observed.id));
+        assert!(scheduler.cancel_http_execution(&task.key, &observed.id));
+        assert!(guard.control.token.is_cancelled());
+        let record = guard.finish(task.kind, successful_record());
+        assert!(record.cancelled);
+        assert!(!record.success);
+        assert!(!record.manual);
+        assert_eq!(scheduler.history(&task.key), std::slice::from_ref(&record));
+
+        let (next, observed_next) = start();
+        assert!(!scheduler.cancel_http_execution(&task.key, &observed.id));
+        assert!(!next.control.token.is_cancelled());
+        let success = next.finish(task.kind, successful_record());
+        assert!(!scheduler.cancel_http_execution(&task.key, &observed_next.id));
+        assert!(success.success);
+        assert_eq!(scheduler.history(&task.key), [record, success]);
+        assert_eq!(scheduler.inflight(), 0);
+    }
+
+    #[test]
+    fn dropping_a_cancelled_run_preserves_history_but_forgetting_it_does_not() {
+        let (scheduler, task) = fixture();
+        let start = || {
+            scheduler
+                .try_start(&task, OffsetDateTime::UNIX_EPOCH, true)
+                .unwrap()
+        };
+        let guard = start();
+        let observed = scheduler.http_execution(&task.key).unwrap();
+        assert!(scheduler.cancel_http_execution(&task.key, &observed.id));
+        drop(guard);
+        let record = scheduler.history(&task.key).pop().unwrap();
+        assert!(record.cancelled);
+        assert!(record.manual);
+
+        let old = start();
+        scheduler.forget(&task.key);
+        let new = start();
+        let observed = scheduler.http_execution(&task.key).unwrap();
+        old.finish(task.kind, successful_record());
+        assert!(scheduler.history(&task.key).is_empty());
+        assert_eq!(scheduler.http_execution(&task.key).unwrap().id, observed.id);
+        assert_eq!(scheduler.inflight(), 1);
+        drop(new);
+        assert_eq!(scheduler.inflight(), 0);
     }
 }

@@ -687,6 +687,193 @@ async fn cron_conditional_enable_keeps_other_timers_and_rejects_disk_drift() -> 
 }
 
 #[tokio::test]
+async fn cron_cancels_only_the_observed_local_http_execution() -> Result<()> {
+    const SIBLING: &str = "112345abcdef";
+    let backend = TcpListener::bind("127.0.0.1:0").await?;
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    let original = fg_cron::validate::normalize(serde_json::from_value(json!({"tasks": [
+        {"key":TASK,"name":"cancellable","enable":true,"spec":"@every 1h","type":"http",
+         "http":{"method":"GET","url":format!("http://{}/first", backend.local_addr()?),"timeout":30}},
+        {"key":SIBLING,"name":"sibling","enable":true,"spec":"@every 1h","type":"http",
+         "http":{"method":"GET","url":format!("http://{}/second", backend.local_addr()?),"timeout":30}}
+    ]}))?);
+    store.save("cron", &original)?;
+    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let reader = token(&tokens, "read")?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    let raw = store.load_raw("cron")?;
+    let changes = store.versions("cron")?.len();
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+    let list = "/api/cron/tasks";
+    let execution = format!("{list}/{TASK}/http-execution");
+    let sibling_path = format!("{list}/{SIBLING}/http-execution");
+    let cancel = format!("{execution}/cancel");
+    let sibling_cancel = format!("{sibling_path}/cancel");
+    let history = format!("{list}/{TASK}/history");
+    let status = |path| request(admin, Method::GET, path, Some(&reader));
+    let schedule = timeout(DEADLINE, async {
+        loop {
+            let (status, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+            assert_eq!(status, StatusCode::OK);
+            if tasks[0]["nextRun"].is_string() && tasks[1]["nextRun"].is_string() {
+                return Ok::<_, anyhow::Error>([
+                    tasks[0]["nextRun"].clone(),
+                    tasks[1]["nextRun"].clone(),
+                ]);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    assert_eq!(
+        request(admin, Method::GET, &execution, None).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(&execution).await?,
+        (StatusCode::OK, json!({"execution":null}))
+    );
+    let start_run = |key| {
+        let writer = writer.clone();
+        let path = format!("{list}/{key}/run");
+        tokio::spawn(async move { request(admin, Method::POST, &path, Some(&writer)).await })
+    };
+    let receive = |path: &'static str| {
+        let backend = &backend;
+        async move {
+            let (mut stream, _) = backend.accept().await?;
+            let mut received = Vec::new();
+            while !received.ends_with(b"\r\n\r\n") {
+                let mut buffer = [0; 512];
+                let len = stream.read(&mut buffer).await?;
+                anyhow::ensure!(
+                    len > 0 && received.len() + len <= 4096,
+                    "invalid fixture request"
+                );
+                received.extend_from_slice(&buffer[..len]);
+            }
+            assert!(received.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
+            Ok::<_, anyhow::Error>(stream)
+        }
+    };
+    let post_cancel = |path, token, body| request_with_body(admin, Method::POST, path, token, body);
+
+    let run = start_run(TASK);
+    let mut first = timeout(DEADLINE, receive("/first")).await??;
+    let sibling = start_run(SIBLING);
+    let mut second = timeout(DEADLINE, receive("/second")).await??;
+    let (code, observed) = status(&execution).await?;
+    assert_eq!(code, StatusCode::OK);
+    let first_id = observed["execution"]["id"]
+        .as_str()
+        .context("active execution ID")?;
+    assert_eq!(first_id.len(), 32);
+    assert_eq!(observed["execution"]["timeout"], 30);
+    assert_eq!(observed["execution"]["manual"], true);
+    assert!(
+        observed["execution"]["started"]
+            .as_str()
+            .is_some_and(|time| time.ends_with('Z'))
+    );
+    let sibling_state = status(&sibling_path).await?.1;
+    let body = Bytes::from(json!({"id":first_id}).to_string());
+    for (token, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(post_cancel(&cancel, token, body.clone()).await?.0, expected);
+    }
+    assert_eq!(
+        post_cancel(
+            &cancel,
+            Some(&writer),
+            Bytes::from_static(br#"{"id":"invalid"}"#)
+        )
+        .await?
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_cancel(&sibling_cancel, Some(&writer), body.clone())
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        post_cancel(&cancel, Some(&writer), body.clone()).await?,
+        (StatusCode::OK, json!({"cancelled":true}))
+    );
+    assert_eq!(timeout(DEADLINE, first.read(&mut [0])).await??, 0);
+    assert_eq!(
+        timeout(DEADLINE, run).await???.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        status(&execution).await?,
+        (StatusCode::OK, json!({"execution":null}))
+    );
+    assert_eq!(status(&sibling_path).await?.1, sibling_state);
+    let canceled = status(&history).await?.1;
+    assert_eq!(canceled["total"], 1);
+    assert_eq!(canceled["history"][0]["cancelled"], true);
+    assert_eq!(canceled["history"][0]["success"], false);
+    assert_eq!(canceled["history"][0]["skipped"], false);
+
+    let next_run = start_run(TASK);
+    let mut next = timeout(DEADLINE, receive("/first")).await??;
+    let next_state = status(&execution).await?.1;
+    let next_id = next_state["execution"]["id"]
+        .as_str()
+        .context("next active execution ID")?;
+    assert_ne!(next_id, first_id);
+    assert_eq!(
+        post_cancel(&cancel, Some(&writer), body).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(status(&execution).await?.1, next_state);
+    for stream in [&mut next, &mut second] {
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            .await?;
+    }
+    assert_eq!(timeout(DEADLINE, next_run).await???.0, StatusCode::OK);
+    assert_eq!(timeout(DEADLINE, sibling).await???.0, StatusCode::OK);
+    assert_eq!(
+        post_cancel(
+            &cancel,
+            Some(&writer),
+            Bytes::from(json!({"id":next_id}).to_string())
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    let latest = status(&history).await?.1;
+    assert_eq!(latest["total"], 2);
+    assert!(latest["history"][0].get("cancelled").is_none());
+    assert_eq!(latest["history"][0]["success"], true);
+    let (_, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+    assert_eq!(
+        [tasks[0]["nextRun"].clone(), tasks[1]["nextRun"].clone()],
+        schedule
+    );
+    assert_eq!(store.load_raw("cron")?, raw);
+    assert_eq!(store.versions("cron")?.len(), changes);
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cron_conditional_http_timeout_applies_to_future_runs_without_rearming() -> Result<()> {
     let backend = TcpListener::bind("127.0.0.1:0").await?;
     let directory = tempfile::tempdir()?;

@@ -60,6 +60,7 @@ pub async fn run_record(
         success: outcome.success,
         manual,
         skipped: false,
+        cancelled: false,
         output: outcome.output,
     }
 }
@@ -72,6 +73,7 @@ pub fn skipped_record(started: OffsetDateTime, manual: bool, reason: &str) -> Ru
         success: false,
         manual,
         skipped: true,
+        cancelled: false,
         output: reason.to_owned(),
     }
 }
