@@ -6,8 +6,8 @@
 //!
 //! Missed triggers are not compensated: schedules are computed from "now"
 //! at (re)start, matching the upstream model where each task simply waits
-//! for its next occurrence. Any configuration change restarts the loops,
-//! so edits take effect immediately.
+//! for its next occurrence. Unchanged schedules keep their armed timers.
+//! A scheduled trigger reads the current execution input before starting.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -194,8 +194,7 @@ impl Scheduler {
         self.zone.borrow().clone()
     }
 
-    /// The change hook for the routes: bumps the generation so the module
-    /// loop restarts the per-task loops.
+    /// The change hook for the routes: wakes the module loop to reconcile timers.
     pub fn on_change_handle(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
         let scheduler = Arc::clone(self);
         Arc::new(move || {
@@ -264,8 +263,7 @@ impl Scheduler {
             .remove(key);
     }
 
-    /// Runs the module: spawns a loop per enabled task and restarts them on
-    /// config changes until `drain` fires.
+    /// Runs the module: maintains a timer per enabled task until `drain` fires.
     pub async fn run(self: Arc<Self>, mut drain: watch::Receiver<bool>) -> anyhow::Result<()> {
         let _cancel_on_exit = self.inner.exec_root.clone().drop_guard();
         if *drain.borrow() {
@@ -284,7 +282,7 @@ impl Scheduler {
         self.zone.send_replace(Some(initial_zone));
         let zone_rx = self.zone.subscribe();
         let mut loops = JoinSet::new();
-        self.spawn_enabled(&mut loops, &zone_rx).await;
+        self.reconcile_schedules(&mut loops, &zone_rx).await;
         loop {
             tokio::select! {
                 biased;
@@ -296,8 +294,7 @@ impl Scheduler {
                     let current = *reload_rx.borrow_and_update();
                     if current != generation {
                         generation = current;
-                        self.stop_loops();
-                        self.spawn_enabled(&mut loops, &zone_rx).await;
+                        self.reconcile_schedules(&mut loops, &zone_rx).await;
                     }
                 }
                 current = async {
@@ -392,45 +389,50 @@ impl Scheduler {
             })
     }
 
-    /// One wait-trigger loop per enabled task.
-    async fn spawn_enabled(
+    /// Keep valid timers, cancel obsolete ones, and arm newly enabled schedules.
+    async fn reconcile_schedules(
         self: &Arc<Self>,
         loops: &mut JoinSet<()>,
         zone: &watch::Receiver<Option<TimeZone>>,
     ) {
-        for task in self
-            .config
-            .read()
-            .await
+        let config = self.config.read().await;
+        let enabled: HashMap<_, _> = config
             .tasks
             .iter()
             .filter(|task| task.enable)
-            .cloned()
-        {
-            self.spawn_loop(task, loops, zone.clone());
-        }
-    }
-
-    fn spawn_loop(
-        self: &Arc<Self>,
-        task: Task,
-        loops: &mut JoinSet<()>,
-        zone: watch::Receiver<Option<TimeZone>>,
-    ) {
-        let token = CancellationToken::new();
-        let (next_run, observed) = watch::channel(None);
-        self.loops.lock().expect("loops lock").insert(
-            task.key.clone(),
-            ScheduledLoop {
-                token: token.clone(),
-                spec: task.spec.clone(),
-                next_run: observed,
-            },
-        );
-        let scheduler = Arc::clone(self);
-        loops.spawn(async move {
-            task_loop(&scheduler, task, token, zone, next_run).await;
+            .map(|task| (task.key.as_str(), task.spec.as_str()))
+            .collect();
+        let mut schedules = self.loops.lock().expect("loops lock");
+        schedules.retain(|key, schedule| {
+            let keep = enabled.get(key.as_str()) == Some(&schedule.spec.as_str())
+                && schedule.next_run.has_changed().is_ok();
+            if !keep {
+                schedule.token.cancel();
+            }
+            keep
         });
+        for (key, spec) in enabled {
+            if schedules.contains_key(key) {
+                continue;
+            }
+            let key = key.to_owned();
+            let spec = spec.to_owned();
+            let token = CancellationToken::new();
+            let (next_run, observed) = watch::channel(None);
+            schedules.insert(
+                key.clone(),
+                ScheduledLoop {
+                    token: token.clone(),
+                    spec: spec.clone(),
+                    next_run: observed,
+                },
+            );
+            let scheduler = Arc::clone(self);
+            let zone = zone.clone();
+            loops.spawn(async move {
+                task_loop(&scheduler, &key, &spec, token, zone, next_run).await;
+            });
+        }
     }
 
     fn stop_loops(&self) {
@@ -466,12 +468,13 @@ pub(crate) fn embedded_time_zone(name: &str) -> Option<TimeZone> {
 /// recorded).
 async fn task_loop(
     scheduler: &Arc<Scheduler>,
-    task: Task,
+    key: &str,
+    spec: &str,
     token: CancellationToken,
     mut zone_updates: watch::Receiver<Option<TimeZone>>,
     next_run: watch::Sender<Option<OffsetDateTime>>,
 ) {
-    let parsed = match schedule::parse(&task.spec) {
+    let parsed = match schedule::parse(spec) {
         Ok(parsed) => parsed,
         Err(_) => {
             tracing::warn!(target: "fg_core::cron", "invalid cron spec; task loop not started");
@@ -508,12 +511,22 @@ async fn task_loop(
             _ = tokio::time::sleep(wait) => {}
         }
         next_run.send_replace(None);
+        let config = scheduler.config.read().await;
         if token.is_cancelled() {
             return;
         }
+        let Some(task) = config
+            .tasks
+            .iter()
+            .find(|task| task.key == key && task.enable && task.spec == spec)
+        else {
+            return;
+        };
         // The overlap rule is applied in `fire`: a trigger landing while
         // the previous run is still going is skipped and recorded.
-        scheduler.fire(task.clone()).await;
+        // Hold the snapshot read lock through admission so a completed disable
+        // cannot be followed by a previously armed trigger.
+        scheduler.fire(task.clone());
     }
 }
 
@@ -532,7 +545,7 @@ fn skipped_record(inner: &Inner, manual: bool) -> RunRecord {
 impl Scheduler {
     /// Detached execution of one scheduled trigger; releases the running
     /// flag when the run finishes.
-    async fn fire(self: &Arc<Self>, task: Task) {
+    fn fire(&self, task: Task) {
         let Some(_guard) = self.try_start(&task.key) else {
             self.inner
                 .push_record(&task, skipped_record(&self.inner, false));

@@ -105,10 +105,21 @@ impl Module {
         };
         let scheduler = Arc::new(scheduler.with_settings(deps.settings));
         let persist_store = Arc::clone(&store);
-        let persist: PersistFn = Arc::new(move |config: &FileConfig| {
+        let persist: PersistFn = Arc::new(move |current, candidate| {
+            let raw = persist_store.load_raw(CONFIG_NAME)?;
+            let stored = match raw.as_deref() {
+                Some(bytes) => match serde_json::from_slice(bytes) {
+                    Ok(config) => normalize(config),
+                    Err(_) => return Ok(false),
+                },
+                None => FileConfig::default(),
+            };
+            if &stored != current {
+                return Ok(false);
+            }
             persist_store
-                .save(CONFIG_NAME, config)
-                .map(|_| ())
+                .save_if_unchanged(CONFIG_NAME, raw.as_deref(), candidate)
+                .map(|saved| saved.is_some())
                 .with_context(|| format!("save {CONFIG_NAME}.json"))
         });
         let on_change = scheduler.on_change_handle();

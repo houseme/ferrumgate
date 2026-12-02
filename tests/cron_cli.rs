@@ -579,6 +579,114 @@ async fn cron_remark_write_preserves_the_armed_timer_and_request() -> Result<()>
 }
 
 #[tokio::test]
+async fn cron_conditional_enable_keeps_other_timers_and_rejects_disk_drift() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    let mut config = json!({"tasks": [
+        {"key":TASK,"name":"first","enable":false,"spec":"@every 1h","type":"command","command":"echo first"},
+        {"key":"112345abcdef","name":"second","enable":true,"spec":"@every 1h","type":"command","command":"echo second"}
+    ]});
+    store.save("cron", &config)?;
+    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let reader = token(&tokens, "read")?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+    let list = "/api/cron/tasks";
+    let enable = format!("{list}/{TASK}/enable");
+    let enabling = Bytes::from_static(br#"{"enable":true,"expectedEnable":false}"#);
+
+    let sibling_timer = timeout(DEADLINE, async {
+        loop {
+            let (status, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+            assert_eq!(status, StatusCode::OK, "{tasks}");
+            assert!(tasks[0]["nextRun"].is_null());
+            if tasks[1]["nextRun"].is_string() {
+                return Ok::<_, anyhow::Error>(tasks[1]["nextRun"].clone());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let original = store.load_raw("cron")?;
+    for (token, body, expected) in [
+        (&reader, enabling.clone(), StatusCode::FORBIDDEN),
+        (
+            &writer,
+            Bytes::from_static(br#"{"enable":true,"expectedEnable":true}"#),
+            StatusCode::CONFLICT,
+        ),
+        (
+            &writer,
+            Bytes::from_static(br#"{"enable":true,"expectedEnable":null}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let (status, response) =
+            request_with_body(admin, Method::PUT, &enable, Some(token), body).await?;
+        assert_eq!(status, expected, "{response}");
+        assert_eq!(store.load_raw("cron")?, original);
+    }
+    let (status, body) =
+        request_with_body(admin, Method::PUT, &enable, Some(&writer), enabling.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({"ok":true}));
+    timeout(DEADLINE, async {
+        loop {
+            let (status, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+            assert_eq!(status, StatusCode::OK, "{tasks}");
+            if tasks[0]["nextRun"].is_string() {
+                assert_eq!(tasks[1]["nextRun"], sibling_timer);
+                return Ok::<(), anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let saved: serde_json::Value =
+        serde_json::from_slice(&store.load_raw("cron")?.context("persist enabled task")?)?;
+    assert_eq!(saved["tasks"][0]["enable"], true);
+    let (status, _) = request_with_body(
+        admin,
+        Method::PUT,
+        &enable,
+        Some(&writer),
+        Bytes::from_static(br#"{"enable":false}"#),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "legacy clients may omit expectedEnable"
+    );
+
+    config["tasks"][0]["remark"] = json!("updated outside the management server");
+    store.save("cron", &config)?;
+    let external = store.load_raw("cron")?;
+    let (status, body) =
+        request_with_body(admin, Method::PUT, &enable, Some(&writer), enabling).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(store.load_raw("cron")?, external);
+    child.kill().await?;
+    let (mut restarted, admin) = start(directory.path(), &[]).await?;
+    let (status, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK, "{tasks}");
+    assert_eq!(tasks[0]["enable"], false);
+    assert!(tasks[0]["nextRun"].is_null());
+    assert_eq!(tasks[0]["remark"], config["tasks"][0]["remark"]);
+    restarted.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;

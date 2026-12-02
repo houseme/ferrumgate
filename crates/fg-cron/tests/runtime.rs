@@ -161,6 +161,69 @@ async fn history_stays_bounded_through_scheduler() {
 }
 
 #[tokio::test]
+async fn disabling_a_task_stops_new_triggers_but_preserves_the_admitted_run() -> anyhow::Result<()>
+{
+    let config = Arc::new(tokio::sync::RwLock::new(FileConfig {
+        tasks: vec![Task {
+            key: "active".into(),
+            name: "active".into(),
+            spec: "@every 120ms".into(),
+            enable: true,
+            kind: TaskKind::Http,
+            http: Some(HttpTask::default()),
+            ..Task::default()
+        }],
+    }));
+    let started = Arc::new(Notify::new());
+    let finish = Arc::new(Notify::new());
+    let scheduler = Arc::new(Scheduler::new(
+        config.clone(),
+        Some(Arc::new({
+            let started = started.clone();
+            let finish = finish.clone();
+            move |_| {
+                let started = started.clone();
+                let finish = finish.clone();
+                Box::pin(async move {
+                    started.notify_one();
+                    finish.notified().await;
+                    Ok(HttpResponse {
+                        status: 200,
+                        body: String::new(),
+                    })
+                })
+            }
+        })),
+    ));
+    let (drain_tx, drain_rx) = watch::channel(false);
+    let runner = tokio::spawn(scheduler.clone().run(drain_rx));
+    tokio::time::timeout(Duration::from_secs(3), started.notified()).await?;
+
+    config.write().await.tasks[0].enable = false;
+    (scheduler.on_change_handle())();
+    assert_eq!(scheduler.inflight(), 1);
+    finish.notify_one();
+    assert!(
+        wait_for(Duration::from_secs(3), || {
+            scheduler
+                .history("active")
+                .iter()
+                .any(|record| record.success && !record.manual)
+        })
+        .await
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(360), started.notified())
+            .await
+            .is_err(),
+        "an already armed timer executed after the task was disabled"
+    );
+    drain_tx.send(true)?;
+    runner.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reload_restores_task_loops_on_config_change() {
     let config = Arc::new(tokio::sync::RwLock::new(FileConfig::default()));
     let scheduler = Arc::new(Scheduler::new(Arc::clone(&config), None));

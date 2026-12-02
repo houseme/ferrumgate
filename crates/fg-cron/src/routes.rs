@@ -16,7 +16,7 @@
 //! | PUT | `/api/cron/tasks/{key}` | `Task` | replaced `TaskView` |
 //! | PUT | `/api/cron/tasks/{key}/remark` | `{"remark":"…"}` | `{"ok":true}` |
 //! | DELETE | `/api/cron/tasks/{key}` | — | `{"removed":1}` |
-//! | PUT | `/api/cron/tasks/{key}/enable` | `{"enable":bool}` | `{"ok":true}` |
+//! | PUT | `/api/cron/tasks/{key}/enable` | `{"enable":bool,"expectedEnable"?:bool}` | `{"ok":true}` or `409` on a stale enabled state |
 //! | PUT | `/api/cron/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
 //! | PUT | `/api/cron/tasks-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` |
 //! | PUT | `/api/cron/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
@@ -66,8 +66,9 @@ use crate::{
     validate::{normalize, validate},
 };
 
-/// Writes the whole [`FileConfig`] to `cron.json`.
-pub type PersistFn = Arc<dyn Fn(&FileConfig) -> anyhow::Result<()> + Send + Sync>;
+/// Writes a candidate if the stored file matches the current [`FileConfig`].
+/// Returns false if the stored configuration has changed.
+pub type PersistFn = Arc<dyn Fn(&FileConfig, &FileConfig) -> anyhow::Result<bool> + Send + Sync>;
 
 const PARSE_BODY_MAX_BYTES: u64 = 4096;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
@@ -410,13 +411,14 @@ async fn mutate<T>(
     state: &RoutesState,
     change: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
 ) -> Result<T, Response> {
-    persist_change(state, Some(&state.on_change), change).await
+    persist_change(state, Some(&state.on_change), Vec::new(), change).await
 }
 
 #[allow(clippy::result_large_err)]
 async fn persist_change<T>(
     state: &RoutesState,
     on_saved: Option<&Arc<dyn Fn() + Send + Sync>>,
+    removed: Vec<String>,
     change: impl FnOnce(&mut FileConfig) -> Change<T> + Send + 'static,
 ) -> Result<T, Response> {
     let mut guard = Arc::clone(&state.config).write_owned().await;
@@ -425,15 +427,23 @@ async fn persist_change<T>(
     if changed {
         let persist = state.persist.clone();
         let notify = on_saved.cloned();
+        let scheduler = (!removed.is_empty()).then(|| state.scheduler.clone());
         // Keep the transaction serialized through publication even if the request disconnects.
-        tokio::task::spawn_blocking(move || {
-            persist(&candidate)?;
+        let saved = tokio::task::spawn_blocking(move || {
+            if !persist(&guard, &candidate)? {
+                return Ok(false);
+            }
             *guard = candidate;
+            if let Some(scheduler) = scheduler {
+                for key in removed {
+                    scheduler.forget(&key);
+                }
+            }
             drop(guard);
             if let Some(notify) = notify {
                 notify();
             }
-            Ok::<(), anyhow::Error>(())
+            Ok::<bool, anyhow::Error>(true)
         })
         .await
         .map_err(|_| internal())?
@@ -441,6 +451,13 @@ async fn persist_change<T>(
             tracing::warn!(%error, "persisting cron.json failed");
             internal()
         })?;
+        if !saved {
+            return Err(Failure::Api(
+                StatusCode::CONFLICT,
+                "cron configuration changed on disk; reload before saving".into(),
+            )
+            .into_response());
+        }
     }
     Ok(value)
 }
@@ -707,7 +724,7 @@ async fn tasks_remark(
         .into();
     }
     let remark = remark.to_owned();
-    let result = persist_change(&state, None, move |config| {
+    let result = persist_change(&state, None, Vec::new(), move |config| {
         let index = locate(&config.tasks, &key)?;
         let field = &mut config.tasks[index].remark;
         if *field == remark {
@@ -730,13 +747,16 @@ async fn tasks_delete(
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key".into()).into();
     };
-    let scheduler = Arc::clone(&state.scheduler);
-    match mutate(&state, move |config| {
-        let index = locate(&config.tasks, &key)?;
-        config.tasks.remove(index);
-        scheduler.forget(&key);
-        Ok((Json(json!({ "removed": 1 })), true))
-    })
+    match persist_change(
+        &state,
+        Some(&state.on_change),
+        vec![key.clone()],
+        move |config| {
+            let index = locate(&config.tasks, &key)?;
+            config.tasks.remove(index);
+            Ok((Json(json!({ "removed": 1 })), true))
+        },
+    )
     .await
     {
         Ok(removed) => removed.into_response(),
@@ -749,7 +769,11 @@ async fn tasks_enable(
     path: Result<Path<String>, PathRejection>,
     body: Bytes,
 ) -> Response {
-    let Ok(Enable { enable }) = serde_json::from_slice::<Enable>(&body) else {
+    let Ok(Enable {
+        enable,
+        expected_enable,
+    }) = serde_json::from_slice::<Enable>(&body)
+    else {
         return decode_error();
     };
     let Ok(key) = item_key(path) else {
@@ -758,6 +782,12 @@ async fn tasks_enable(
     match mutate(&state, move |config| {
         let index = locate(&config.tasks, &key)?;
         let task = &mut config.tasks[index];
+        if expected_enable.is_some_and(|expected| task.enable != expected) {
+            return Err(Failure::Api(
+                StatusCode::CONFLICT,
+                "scheduled task enabled state has changed".into(),
+            ));
+        }
         let changed = task.enable != enable;
         task.enable = enable;
         Ok((Json(json!({ "ok": true })), changed))
@@ -814,21 +844,21 @@ async fn tasks_batch_delete(state: Arc<RoutesState>, body: Bytes) -> Response {
         )
         .into();
     };
-    let scheduler = Arc::clone(&state.scheduler);
-    match mutate(&state, move |config| {
-        // Every requested key must exist, mirroring the fg-admin batch
-        // delete: no partial removals.
-        find_indices(&config.tasks, &keys).ok_or_else(missing_item)?;
-        let removed: std::collections::HashSet<_> = keys.iter().map(String::as_str).collect();
-        config
-            .tasks
-            .retain(|task| !removed.contains(task.key.as_str()));
-        for key in &keys {
-            scheduler.forget(key);
-        }
-        let count = keys.len();
-        Ok((Json(json!({ "removed": count })), true))
-    })
+    match persist_change(
+        &state,
+        Some(&state.on_change),
+        keys.clone(),
+        move |config| {
+            // Every requested key must exist; no partial removals.
+            find_indices(&config.tasks, &keys).ok_or_else(missing_item)?;
+            let removed: std::collections::HashSet<_> = keys.iter().map(String::as_str).collect();
+            config
+                .tasks
+                .retain(|task| !removed.contains(task.key.as_str()));
+            let count = keys.len();
+            Ok((Json(json!({ "removed": count })), true))
+        },
+    )
     .await
     {
         Ok(removed) => removed.into_response(),
@@ -1036,9 +1066,15 @@ struct Keys {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Enable {
     enable: bool,
+    #[serde(default, deserialize_with = "expected_enable")]
+    expected_enable: Option<bool>,
+}
+
+fn expected_enable<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -1097,11 +1133,11 @@ mod tests {
         let config = Arc::new(RwLock::new(FileConfig::default()));
         let scheduler = Arc::new(Scheduler::new(config.clone(), None));
         let (count_persist, slot) = (persists.clone(), last_saved.clone());
-        let persist: PersistFn = Arc::new(move |config: &FileConfig| {
+        let persist: PersistFn = Arc::new(move |_, config: &FileConfig| {
             serde_json::to_vec_pretty(config)?;
             *slot.lock().expect("slot") = Some(config.clone());
             count_persist.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(true)
         });
         let notifications = Arc::new(AtomicUsize::new(0));
         let count_notify = notifications.clone();
