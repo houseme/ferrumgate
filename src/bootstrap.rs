@@ -874,7 +874,8 @@ fn mount_api_docs_modules(
             "docker",
             &serde_json::json!({
                 "host": "unix:///nonexistent-catalog-fixture.sock",
-                "startAllowedContainerIds": ["0".repeat(64)]
+                "startAllowedContainerIds": ["0".repeat(64)],
+                "stopAllowedContainerIds": ["0".repeat(64)]
             }),
         )?;
         fg_docker::Inventory::configured(store)?

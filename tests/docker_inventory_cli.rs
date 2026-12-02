@@ -46,6 +46,7 @@ const IMAGE_DISK_USAGE: &str = "/api/docker/disk-usage/images";
 const VOLUMES: &str = "/api/docker/volumes";
 const NETWORKS: &str = "/api/docker/networks";
 const START_ROUTE: &str = "/api/docker/security/container-start/{id}";
+const STOP_ROUTE: &str = "/api/docker/security/container-stop/{id}";
 const START_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const CONTAINER_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const SECOND_CONTAINER_ID: &str =
@@ -643,6 +644,7 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
     );
     assert!(document["paths"][CONTAINERS]["post"].is_null());
     assert!(document["paths"][START_ROUTE].is_null());
+    assert!(document["paths"][STOP_ROUTE].is_null());
     let detail_path = &document["paths"]["/api/docker/containers/{id}"];
     assert_eq!(detail_path["get"]["x-required-scope"], "docker:read");
     assert!(detail_path["delete"].is_null());
@@ -1068,7 +1070,8 @@ async fn docker_inventory_uses_only_scoped_redacted_gets_to_the_explicit_socket(
 }
 
 #[tokio::test]
-async fn docker_start_is_bound_to_an_explicit_container_and_administrator_session() -> Result<()> {
+async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessions() -> Result<()>
+{
     let directory = tempfile::tempdir()?;
     let socket = directory.path().join("engine.sock");
     let listener = UnixListener::bind(&socket)?;
@@ -1090,14 +1093,16 @@ async fn docker_start_is_bound_to_an_explicit_container_and_administrator_sessio
                                 let calls = calls.clone();
                                 async move {
                                     let (parts, body) = request.into_parts();
-                                    assert!(parts.uri.query().is_none());
                                     assert!(body.collect().await.unwrap().to_bytes().is_empty());
                                     calls.lock().unwrap().push(parts.method.clone());
+                                    let id = parts.uri.path().split('/').nth(2).unwrap();
+                                    assert!(matches!(id, START_ID | SECOND_CONTAINER_ID));
                                     let (status, body) = if parts.method == Method::GET {
                                         assert_eq!(
                                             parts.uri.path(),
-                                            format!("/containers/{START_ID}/json")
+                                            format!("/containers/{id}/json")
                                         );
+                                        assert!(parts.uri.query().is_none());
                                         match mode {
                                             2 => (
                                                 StatusCode::OK,
@@ -1107,17 +1112,23 @@ async fn docker_start_is_bound_to_an_explicit_container_and_administrator_sessio
                                                 StatusCode::NOT_FOUND,
                                                 "engine-private-error".into(),
                                             ),
-                                            _ => (
-                                                StatusCode::OK,
-                                                json!({"Id": START_ID}).to_string(),
-                                            ),
+                                            _ => (StatusCode::OK, json!({"Id": id}).to_string()),
                                         }
                                     } else {
                                         assert_eq!(parts.method, Method::POST);
-                                        assert_eq!(
-                                            parts.uri.path(),
-                                            format!("/containers/{START_ID}/start")
-                                        );
+                                        if id == START_ID {
+                                            assert_eq!(
+                                                parts.uri.path(),
+                                                format!("/containers/{id}/start")
+                                            );
+                                            assert!(parts.uri.query().is_none());
+                                        } else {
+                                            assert_eq!(
+                                                parts.uri.path(),
+                                                format!("/containers/{id}/stop")
+                                            );
+                                            assert_eq!(parts.uri.query(), Some("t=5"));
+                                        }
                                         match mode {
                                             1 => (StatusCode::NOT_MODIFIED, String::new()),
                                             4 => (
@@ -1165,6 +1176,7 @@ async fn docker_start_is_bound_to_an_explicit_container_and_administrator_sessio
         &json!({
             "host": format!("unix://{}", socket.display()),
             "startAllowedContainerIds": [START_ID],
+            "stopAllowedContainerIds": [SECOND_CONTAINER_ID.to_ascii_uppercase()],
         }),
     )?;
     let tokens = TokenManager::open(store, ["docker".into()], Instant::now())?;
@@ -1181,83 +1193,94 @@ async fn docker_start_is_bound_to_an_explicit_container_and_administrator_sessio
     let bearer = format!("Bearer {token}");
     drop(tokens);
     let (mut child, _logs, address) = launch_docker(&config).await?;
-    let path = START_ROUTE.replace("{id}", START_ID);
-
-    for (credential, expected) in [
-        (None, StatusCode::UNAUTHORIZED),
-        (
-            Some((header::AUTHORIZATION, bearer.as_str())),
-            StatusCode::FORBIDDEN,
-        ),
-        (
-            Some((header::COOKIE, viewer_cookie.as_str())),
-            StatusCode::FORBIDDEN,
-        ),
-    ] {
-        assert_eq!(
-            request(address, Method::POST, &path, credential).await?.0,
-            expected
-        );
-    }
-    for (id, expected) in [
-        (&START_ID[..12], StatusCode::BAD_REQUEST),
-        ("f".repeat(64).as_str(), StatusCode::FORBIDDEN),
-    ] {
-        assert_eq!(
-            request(
-                address,
-                Method::POST,
-                &START_ROUTE.replace("{id}", id),
-                Some((header::COOKIE, &admin_cookie)),
-            )
-            .await?
-            .0,
-            expected
-        );
-    }
-    assert!(calls.lock().unwrap().is_empty());
-
     let (_, bytes) = call(address, Method::GET, "/api/openapi.json", Some(&token)).await?;
     let document: Value = serde_json::from_slice(&bytes)?;
-    let operation = &document["paths"][START_ROUTE]["post"];
-    assert_eq!(operation["x-required-scope"], "!denied");
-    assert_eq!(operation["x-token-allowed"], false);
-    assert!(operation["responses"]["204"].is_object());
-    assert_eq!(operation["parameters"][0]["name"], "id");
-    assert_eq!(operation["parameters"][0]["in"], "path");
-    assert!(!String::from_utf8_lossy(&bytes).contains(START_ID));
+    let document_text = String::from_utf8_lossy(&bytes);
+    assert!(!document_text.contains(START_ID));
+    assert!(!document_text.contains(SECOND_CONTAINER_ID));
 
-    for (mode_value, expected, sent_start) in [
-        (0, StatusCode::NO_CONTENT, true),
-        (1, StatusCode::NO_CONTENT, true),
-        (2, StatusCode::BAD_GATEWAY, false),
-        (3, StatusCode::NOT_FOUND, false),
-        (4, StatusCode::NOT_FOUND, true),
-        (5, StatusCode::BAD_GATEWAY, true),
-        (6, StatusCode::GATEWAY_TIMEOUT, true),
+    for (route, id, other_id) in [
+        (START_ROUTE, START_ID, SECOND_CONTAINER_ID),
+        (STOP_ROUTE, SECOND_CONTAINER_ID, START_ID),
     ] {
-        mode.store(mode_value, Ordering::Relaxed);
-        let (status, body) = request(
-            address,
-            Method::POST,
-            &path,
-            Some((header::COOKIE, &admin_cookie)),
-        )
-        .await?;
-        assert_eq!(status, expected);
-        if status == StatusCode::NO_CONTENT {
-            assert!(body.is_empty());
+        let path = route.replace("{id}", id);
+        for (credential, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (
+                Some((header::AUTHORIZATION, bearer.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                Some((header::COOKIE, viewer_cookie.as_str())),
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            assert_eq!(
+                request(address, Method::POST, &path, credential).await?.0,
+                expected
+            );
         }
-        assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
-        let observed = std::mem::take(&mut *calls.lock().unwrap());
-        assert_eq!(
-            observed,
-            if sent_start {
-                vec![Method::GET, Method::POST]
-            } else {
-                vec![Method::GET]
+        for (candidate, expected) in [
+            (&id[..12], StatusCode::BAD_REQUEST),
+            (other_id, StatusCode::FORBIDDEN),
+        ] {
+            assert_eq!(
+                request(
+                    address,
+                    Method::POST,
+                    &route.replace("{id}", candidate),
+                    Some((header::COOKIE, &admin_cookie)),
+                )
+                .await?
+                .0,
+                expected
+            );
+        }
+        assert!(calls.lock().unwrap().is_empty());
+
+        let operation = &document["paths"][route]["post"];
+        assert_eq!(operation["x-required-scope"], "!denied");
+        assert_eq!(operation["x-token-allowed"], false);
+        assert!(operation["responses"]["204"].is_object());
+        assert_eq!(operation["parameters"][0]["name"], "id");
+        assert_eq!(operation["parameters"][0]["in"], "path");
+        let path = if route == STOP_ROUTE {
+            format!("{path}?t=-1&signal=SIGKILL")
+        } else {
+            path
+        };
+        for (mode_value, expected, sent_action) in [
+            (0, StatusCode::NO_CONTENT, true),
+            (1, StatusCode::NO_CONTENT, true),
+            (2, StatusCode::BAD_GATEWAY, false),
+            (3, StatusCode::NOT_FOUND, false),
+            (4, StatusCode::NOT_FOUND, true),
+            (5, StatusCode::BAD_GATEWAY, true),
+            (6, StatusCode::GATEWAY_TIMEOUT, true),
+        ] {
+            mode.store(mode_value, Ordering::Relaxed);
+            let (status, body) = request(
+                address,
+                Method::POST,
+                &path,
+                Some((header::COOKIE, &admin_cookie)),
+            )
+            .await?;
+            assert_eq!(status, expected);
+            if status == StatusCode::NO_CONTENT {
+                assert!(body.is_empty());
             }
-        );
+            assert!(!String::from_utf8_lossy(&body).contains("engine-private-error"));
+            let observed = std::mem::take(&mut *calls.lock().unwrap());
+            assert_eq!(
+                observed,
+                if sent_action {
+                    vec![Method::GET, Method::POST]
+                } else {
+                    vec![Method::GET]
+                }
+            );
+        }
     }
     child.kill().await?;
     engine.abort();

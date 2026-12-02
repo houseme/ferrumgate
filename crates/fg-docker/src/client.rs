@@ -265,11 +265,13 @@ impl DockerClient {
         .await
     }
 
-    pub(crate) async fn inventory_start(&self, id: &str) -> Result<StatusCode, DockerError> {
-        let path = format!("/containers/{}/start", encode_seg(id));
+    pub(crate) async fn inventory_post_status(
+        &self,
+        path: &str,
+    ) -> Result<StatusCode, DockerError> {
         // The endpoint needs only the status. The Engine's body can contain
         // daemon diagnostics and is never buffered or forwarded.
-        self.inventory_request(Method::POST, &path, |response| async move {
+        self.inventory_request(Method::POST, path, |response| async move {
             Ok(response.status())
         })
         .await

@@ -247,8 +247,13 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     if *method == Method::POST
         && module == "docker"
         && tail
-            .strip_prefix("security/container-start/")
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+            .strip_prefix("security/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(action, id)| {
+                matches!(action, "container-start" | "container-stop")
+                    && !id.is_empty()
+                    && !id.contains('/')
+            })
     {
         return Access::SessionOnly;
     }
@@ -311,4 +316,26 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
             Level::Write
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_docker_container_actions_require_administrator_sessions() {
+        for path in [
+            "/api/docker/security/container-start/{id}",
+            "/api/docker/security/container-stop/{id}",
+        ] {
+            let access = required(&Method::POST, path);
+            assert_eq!(access, Access::SessionOnly);
+            assert!(!access.allows_token(&["*".to_owned()]));
+            assert_ne!(required(&Method::GET, path), Access::SessionOnly);
+        }
+        assert_ne!(
+            required(&Method::POST, "/api/docker/security/container-stop/a/b"),
+            Access::SessionOnly,
+        );
+    }
 }

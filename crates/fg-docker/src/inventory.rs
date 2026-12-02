@@ -23,23 +23,34 @@ use crate::{
         ImageSummary, Settings, SystemInfo,
     },
     redact::redact_container_summary,
+    self_protect::{DefaultSelfDetector, SelfGuard},
     validate::{validate_compose_project_name, validate_host},
 };
 
-const MAX_ACTIVE_READS: usize = 4;
+const MAX_ACTIVE_REQUESTS: usize = 4;
 const READ_DEADLINE: Duration = Duration::from_secs(3);
+const STOP_GRACE_SECS: u64 = 5;
+const STOP_DEADLINE: Duration = Duration::from_secs(7);
 const MAX_INFO_BYTES: usize = 256 * 1024;
 const MAX_CONTAINER_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESOURCE_LIST_ITEMS: usize = 1_000;
-const MAX_START_ALLOWED_IDS: usize = 64;
+const MAX_ACTION_ALLOWED_IDS: usize = 64;
 
 /// The request-driven Docker inventory does not run Docker workers.
 #[derive(Clone)]
 pub struct Inventory {
     client: DockerClient,
-    reads: Arc<Semaphore>,
+    requests: Arc<Semaphore>,
     start_allowed_ids: Arc<[String]>,
+    stop_allowed_ids: Arc<[String]>,
+    self_guard: Arc<SelfGuard>,
+}
+
+#[derive(Clone, Copy)]
+enum ContainerAction {
+    Start,
+    Stop,
 }
 
 #[derive(Deserialize)]
@@ -366,28 +377,22 @@ impl Inventory {
         );
         let client = DockerClient::from_host(host)
             .map_err(|_| anyhow!("Docker inventory cannot use Unix sockets on this platform"))?;
-        let mut ids = settings.start_allowed_container_ids;
-        ensure!(
-            ids.len() <= MAX_START_ALLOWED_IDS
-                && ids
-                    .iter()
-                    .all(|id| id.len() == 64 && valid_container_id(id)),
-            "Docker startAllowedContainerIds requires at most 64 full container IDs"
-        );
-        ids.iter_mut().for_each(|id| id.make_ascii_lowercase());
-        ids.sort_unstable();
-        ensure!(
-            ids.windows(2).all(|pair| pair[0] != pair[1]),
-            "Docker startAllowedContainerIds must not contain duplicate container IDs"
-        );
         Ok(Some(Self {
             client,
-            reads: Arc::new(Semaphore::new(MAX_ACTIVE_READS)),
-            start_allowed_ids: ids.into(),
+            requests: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
+            start_allowed_ids: action_ids(
+                settings.start_allowed_container_ids,
+                "startAllowedContainerIds",
+            )?,
+            stop_allowed_ids: action_ids(
+                settings.stop_allowed_container_ids,
+                "stopAllowedContainerIds",
+            )?,
+            self_guard: Arc::new(SelfGuard::new(Arc::new(DefaultSelfDetector))),
         }))
     }
 
-    /// Registers Engine metadata and the optional administrator start action.
+    /// Registers Engine metadata and the explicitly enabled administrator actions.
     pub fn mount_admin(&self, router: ApiRouter) -> ApiRouter {
         let info = self.clone();
         let containers = self.clone();
@@ -402,7 +407,7 @@ impl Inventory {
         let image_disk_usage = self.clone();
         let volumes = self.clone();
         let networks = self.clone();
-        let router = router
+        let mut router = router
             .route(
                 Method::GET,
                 "/api/docker/info",
@@ -489,33 +494,59 @@ impl Inventory {
                 "List bounded Docker network summaries from the local Engine",
                 move || async move { networks.networks().await.map(Json) },
             );
-        if self.start_allowed_ids.is_empty() {
-            return router;
+        for (allowed_ids, action, route, description) in [
+            (
+                &self.start_allowed_ids,
+                ContainerAction::Start,
+                "/api/docker/security/container-start/{id}",
+                "Start one explicitly allowed local Docker container",
+            ),
+            (
+                &self.stop_allowed_ids,
+                ContainerAction::Stop,
+                "/api/docker/security/container-stop/{id}",
+                "Stop one explicitly allowed local Docker container",
+            ),
+        ] {
+            if allowed_ids.is_empty() {
+                continue;
+            }
+            let inventory = self.clone();
+            let forbidden = match action {
+                ContainerAction::Start => "Container start is not allowed",
+                ContainerAction::Stop => "Container stop is not allowed",
+            };
+            router = router.modeled_route(
+                Method::POST,
+                route,
+                description,
+                RouteModels::default()
+                    .response_status(StatusCode::NO_CONTENT)
+                    .error_response(StatusCode::BAD_REQUEST, "A full container ID is required")
+                    .error_response(StatusCode::FORBIDDEN, forbidden)
+                    .error_response(StatusCode::NOT_FOUND, "Container not found")
+                    .error_response(StatusCode::BAD_GATEWAY, "Docker Engine request failed")
+                    .error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Docker Engine request limit reached",
+                    )
+                    .error_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "Docker Engine request timed out",
+                    ),
+                move |Path(id): Path<String>| async move {
+                    inventory.container_action(action, &id).await
+                },
+            );
         }
-        let starts = self.clone();
-        router.modeled_route(
-            Method::POST,
-            "/api/docker/security/container-start/{id}",
-            "Start one explicitly allowed local Docker container",
-            RouteModels::default()
-                .response_status(StatusCode::NO_CONTENT)
-                .error_response(StatusCode::BAD_REQUEST, "A full container ID is required")
-                .error_response(StatusCode::FORBIDDEN, "Container start is not allowed")
-                .error_response(StatusCode::NOT_FOUND, "Container not found")
-                .error_response(StatusCode::BAD_GATEWAY, "Docker Engine request failed")
-                .error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Docker Engine request limit reached",
-                )
-                .error_response(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Docker Engine request timed out",
-                ),
-            move |Path(id): Path<String>| async move { starts.start_container(&id).await },
-        )
+        router
     }
 
-    async fn start_container(&self, id: &str) -> Result<StatusCode, ApiError> {
+    async fn container_action(
+        &self,
+        action: ContainerAction,
+        id: &str,
+    ) -> Result<StatusCode, ApiError> {
         if id.len() != 64 || !valid_container_id(id) {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -523,14 +554,26 @@ impl Inventory {
             ));
         }
         let id = id.to_ascii_lowercase();
-        if self.start_allowed_ids.binary_search(&id).is_err() {
-            return Err(ApiError::new(
-                StatusCode::FORBIDDEN,
+        let (allowed_ids, forbidden, deadline) = match action {
+            ContainerAction::Start => (
+                &self.start_allowed_ids,
                 "Docker container start is not allowed",
-            ));
+                READ_DEADLINE,
+            ),
+            ContainerAction::Stop => (
+                &self.stop_allowed_ids,
+                "Docker container stop is not allowed",
+                STOP_DEADLINE,
+            ),
+        };
+        if allowed_ids.binary_search(&id).is_err()
+            || (matches!(action, ContainerAction::Stop)
+                && self.self_guard.is_self_container(&id, &[]))
+        {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, forbidden));
         }
-        let started = self
-            .read(async {
+        let applied = self
+            .engine_request(deadline, async {
                 // The Engine accepts IDs and names on the same path.
                 let path = format!("/containers/{id}/json");
                 let container: ContainerIdentity =
@@ -544,7 +587,11 @@ impl Inventory {
                         "Invalid Docker container identity".into(),
                     ));
                 }
-                match self.client.inventory_start(&id).await? {
+                let path = match action {
+                    ContainerAction::Start => format!("/containers/{id}/start"),
+                    ContainerAction::Stop => format!("/containers/{id}/stop?t={STOP_GRACE_SECS}"),
+                };
+                match self.client.inventory_post_status(&path).await? {
                     StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED => Ok(true),
                     StatusCode::NOT_FOUND => Ok(false),
                     status => Err(DockerError::Api {
@@ -554,7 +601,7 @@ impl Inventory {
                 }
             })
             .await?;
-        if started {
+        if applied {
             Ok(StatusCode::NO_CONTENT)
         } else {
             Err(ApiError::new(
@@ -917,14 +964,39 @@ impl Inventory {
         &self,
         operation: impl Future<Output = Result<T, DockerError>>,
     ) -> Result<T, ApiError> {
-        let _permit = self.reads.try_acquire().map_err(|_| {
+        self.engine_request(READ_DEADLINE, operation).await
+    }
+
+    async fn engine_request<T>(
+        &self,
+        deadline: Duration,
+        operation: impl Future<Output = Result<T, DockerError>>,
+    ) -> Result<T, ApiError> {
+        let _permit = self.requests.try_acquire().map_err(|_| {
             ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "Docker inventory is busy")
         })?;
-        timeout(READ_DEADLINE, operation)
+        timeout(deadline, operation)
             .await
             .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "Docker inventory timed out"))?
             .map_err(|_| ApiError::new(StatusCode::BAD_GATEWAY, "Docker inventory unavailable"))
     }
+}
+
+fn action_ids(mut ids: Vec<String>, field: &str) -> Result<Arc<[String]>> {
+    ensure!(
+        ids.len() <= MAX_ACTION_ALLOWED_IDS
+            && ids
+                .iter()
+                .all(|id| id.len() == 64 && valid_container_id(id)),
+        "Docker {field} requires at most 64 full container IDs"
+    );
+    ids.iter_mut().for_each(|id| id.make_ascii_lowercase());
+    ids.sort_unstable();
+    ensure!(
+        ids.windows(2).all(|pair| pair[0] != pair[1]),
+        "Docker {field} must not contain duplicate container IDs"
+    );
+    Ok(ids.into())
 }
 
 #[cfg(all(test, unix))]
@@ -955,22 +1027,50 @@ mod tests {
     }
 
     #[test]
-    fn only_full_distinct_container_ids_enable_start() -> Result<()> {
+    fn only_full_distinct_container_ids_enable_actions() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = ConfigStore::open(directory.path())?;
         let host = format!("unix://{}", directory.path().join("engine.sock").display());
-        for ids in [vec!["a".repeat(12)], vec!["b".repeat(64), "B".repeat(64)]] {
+        let oversized: Vec<String> = (0..=MAX_ACTION_ALLOWED_IDS)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        for field in ["startAllowedContainerIds", "stopAllowedContainerIds"] {
+            for ids in [
+                vec!["a".repeat(12)],
+                vec!["b".repeat(64), "B".repeat(64)],
+                oversized.clone(),
+            ] {
+                store.save(CONFIG_NAME, &json!({ "host": host, (field): ids }))?;
+                assert!(Inventory::configured(&store).is_err());
+            }
             store.save(
                 CONFIG_NAME,
-                &json!({ "host": host, "startAllowedContainerIds": ids }),
+                &json!({ "host": host, (field): ["a".repeat(64)] }),
             )?;
-            assert!(Inventory::configured(&store).is_err());
+            assert!(Inventory::configured(&store)?.is_some());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_cannot_target_the_gateway_even_if_allowlisted() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = ConfigStore::open(directory.path())?;
+        let host = format!("unix://{}", directory.path().join("engine.sock").display());
+        let id = "a".repeat(64);
         store.save(
             CONFIG_NAME,
-            &json!({ "host": host, "startAllowedContainerIds": ["a".repeat(64)] }),
+            &json!({ "host": host, "stopAllowedContainerIds": [id] }),
         )?;
-        assert!(Inventory::configured(&store)?.is_some());
+        let mut inventory = Inventory::configured(&store)?.expect("enabled inventory");
+        inventory.self_guard = Arc::new(SelfGuard::new(Arc::new(
+            crate::self_protect::StaticSelfDetector::container_id(&id[..12]),
+        )));
+        let error = inventory
+            .container_action(ContainerAction::Stop, &id)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
         Ok(())
     }
 }
