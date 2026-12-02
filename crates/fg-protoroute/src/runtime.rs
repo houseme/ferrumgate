@@ -473,6 +473,106 @@ impl Manager {
         Ok((saved, false))
     }
 
+    /// Binds an additional loopback socket, commits the caller's validated
+    /// configuration, then publishes the socket to the running rule.
+    pub async fn save_listener_append<E>(
+        &self,
+        candidate: FileConfig,
+        key: &str,
+        port: u16,
+        save: impl Future<Output = std::result::Result<(), E>>,
+        reject: impl Fn(anyhow::Error) -> E,
+    ) -> std::result::Result<(), E> {
+        let mut state = self.state.lock().await;
+        let (index, next, spec, runtime, net) = (|| {
+            anyhow::ensure!(
+                state.running && !self.relay_cancel.is_cancelled(),
+                "routing is not running"
+            );
+            let index = state
+                .config
+                .rules
+                .iter()
+                .position(|rule| rule.key == key)
+                .context("routing rule is not loaded")?;
+            let next = candidate
+                .rules
+                .get(index)
+                .context("missing candidate rule")?;
+            let mut expected = state.config.clone();
+            expected.rules[index]
+                .listen_ports
+                .clone_from(&next.listen_ports);
+            anyhow::ensure!(expected == candidate, "unrelated routing edits are staged");
+            let active = state
+                .active
+                .get(key)
+                .context("routing rule is not listening")?;
+            anyhow::ensure!(
+                active.can_update(&state.config.rules[index], &state.config.settings),
+                "existing listeners are not healthy"
+            );
+            let spec = ListenSpec::from_rule(next, &candidate.settings)?;
+            let &[net] = spec.protocols.as_slice() else {
+                anyhow::bail!("listener append requires one protocol family");
+            };
+            anyhow::ensure!(
+                parse_listen_ip(&spec.listen_address).is_some_and(|ip| ip.is_loopback())
+                    && !spec.auto_firewall,
+                "listener append requires an explicit loopback address"
+            );
+            let mut previous = spec.ports.clone();
+            previous.retain(|candidate_port| *candidate_port != port);
+            anyhow::ensure!(
+                spec.ports.len() == previous.len() + 1 && previous == active.spec.ports,
+                "listener append must add exactly one port"
+            );
+            let old = active.runtime.load();
+            let runtime = RuleRuntime::compile(next, &candidate.settings, &self.deps, Some(&old))?;
+            Ok((index, next.clone(), spec, Arc::new(runtime), net))
+        })()
+        .map_err(&reject)?;
+        let listener = bind_tcp(net, &spec.listen_address, port)
+            .await
+            .map_err(&reject)?;
+        let actual = listener
+            .local_addr()
+            .context("appended socket address")
+            .map_err(&reject)?;
+        let active = state
+            .active
+            .get_mut(key)
+            .context("routing rule stopped")
+            .map_err(reject)?;
+        save.await?;
+
+        active.runtime.store(runtime);
+        active.spec = spec;
+        let port_quota = Arc::new(PortQuota::new(active.spec.max_connections));
+        let source_quota = Arc::new(SourceQuota::new(
+            active.spec.max_conns_per_source,
+            false,
+            active
+                .spec
+                .per_source_exempt
+                .iter()
+                .filter_map(|entry| validate::parse_ip_or_cidr(entry))
+                .collect(),
+        ));
+        self.add_listener(
+            active,
+            net,
+            listener,
+            (actual.port(), Some(actual)),
+            port_quota,
+            source_quota,
+        );
+        active.listeners.sort_by_key(|listener| listener.port);
+        state.config.rules[index] = next;
+        self.sync_open_ports(&state);
+        Ok(())
+    }
+
     /// Returns the runtime status of one rule, or an empty default status if
     /// the rule is disabled / not running.
     pub async fn rule_status(&self, key: &str) -> RuleStatus {
@@ -500,6 +600,16 @@ impl Manager {
     /// Returns runtime status for all configured rules keyed by `rule.key`.
     pub async fn all_statuses(&self) -> BTreeMap<String, RuleStatus> {
         let st = self.state.lock().await;
+        self.statuses_locked(&st)
+    }
+
+    /// Read the rule descriptions and their listener status from the same generation.
+    pub(crate) async fn rules_and_statuses(&self) -> (Vec<Rule>, BTreeMap<String, RuleStatus>) {
+        let st = self.state.lock().await;
+        (st.config.rules.clone(), self.statuses_locked(&st))
+    }
+
+    fn statuses_locked(&self, st: &State) -> BTreeMap<String, RuleStatus> {
         let mut out = BTreeMap::new();
         for rule in &st.config.rules {
             let status = if let Some(active) = st.active.get(&rule.key) {
@@ -706,10 +816,14 @@ impl Manager {
             .filter_map(|e| validate::parse_ip_or_cidr(e))
             .collect();
 
-        let accept_cancel = self.relay_cancel.child_token();
-        let mut listeners = Vec::new();
-        let mut bound_ports = Vec::new();
-        let mut accept_tasks = Vec::new();
+        let mut active = ActiveRule {
+            spec: spec.clone(),
+            runtime,
+            listeners: Vec::new(),
+            bound_ports: Vec::new(),
+            accept_cancel: self.relay_cancel.child_token(),
+            accept_tasks: Vec::new(),
+        };
 
         for &port in &spec.ports {
             // Per-port quotas are shared across protocol families bound on the same port.
@@ -725,31 +839,14 @@ impl Manager {
                     Ok(listener) => {
                         let actual = listener.local_addr();
                         let actual_port = actual.as_ref().map_or(port, SocketAddr::port);
-                        listeners.push(ListenerStatus {
-                            protocol: net.as_str().to_owned(),
-                            port: actual_port,
-                            listening: true,
-                            error: None,
-                        });
-                        if let Ok(addr) = actual {
-                            bound_ports.push((
-                                addr,
-                                socket2::SockRef::from(&listener).only_v6().unwrap_or(true),
-                            ));
-                        }
-
-                        let task = spawn_accept_loop(
+                        self.add_listener(
+                            &mut active,
+                            net,
                             listener,
-                            actual_port,
-                            Arc::clone(&runtime),
+                            (actual_port, actual.ok()),
                             Arc::clone(&port_quota),
                             Arc::clone(&source_quota),
-                            self.deps.clone(),
-                            accept_cancel.clone(),
-                            self.relay_cancel.clone(),
-                            Arc::clone(&self.conn_tasks),
                         );
-                        accept_tasks.push(task);
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -760,7 +857,7 @@ impl Manager {
                             error = %err,
                             "listener bind failed; continuing with remaining ports"
                         );
-                        listeners.push(ListenerStatus {
+                        active.listeners.push(ListenerStatus {
                             protocol: net.as_str().to_owned(),
                             port,
                             listening: false,
@@ -771,14 +868,42 @@ impl Manager {
             }
         }
 
-        Ok(ActiveRule {
-            spec,
-            runtime,
-            listeners,
-            bound_ports,
-            accept_cancel,
-            accept_tasks,
-        })
+        Ok(active)
+    }
+
+    fn add_listener(
+        &self,
+        active: &mut ActiveRule,
+        net: Net,
+        listener: TcpListener,
+        endpoint: (u16, Option<SocketAddr>),
+        port_quota: Arc<PortQuota>,
+        source_quota: Arc<SourceQuota>,
+    ) {
+        let (port, actual) = endpoint;
+        active.listeners.push(ListenerStatus {
+            protocol: net.as_str().to_owned(),
+            port,
+            listening: true,
+            error: None,
+        });
+        if let Some(addr) = actual {
+            active.bound_ports.push((
+                addr,
+                socket2::SockRef::from(&listener).only_v6().unwrap_or(true),
+            ));
+        }
+        active.accept_tasks.push(spawn_accept_loop(
+            listener,
+            port,
+            Arc::clone(&active.runtime),
+            port_quota,
+            source_quota,
+            self.deps.clone(),
+            active.accept_cancel.clone(),
+            self.relay_cancel.clone(),
+            Arc::clone(&self.conn_tasks),
+        ));
     }
 }
 

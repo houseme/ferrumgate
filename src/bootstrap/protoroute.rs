@@ -27,7 +27,7 @@ use fg_protoroute::{
 use hmac::Mac;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const REVISION_HEADER: &str = "x-ferrumgate-config-revision";
 const ENABLE_PATH: &str = "/api/protoroute/rules/{key}/enable";
@@ -36,6 +36,7 @@ const PREVIEW_HEADER: &str = "x-ferrumgate-protoroute-preview";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:protoroute-enable:v1\0";
 const APPEND_DOMAIN: &[u8] = b"ferrumgate:protoroute-append-listener:v1\0";
+const LIVE_APPEND_DOMAIN: &[u8] = b"ferrumgate:protoroute-append-listener-live:v1\0";
 const LISTENER_BODY_MAX_BYTES: u64 = 1024;
 
 use super::listener_preflight::{preview_header, preview_mac, probe, receipt};
@@ -81,6 +82,7 @@ pub(super) fn mount(
     let preview_store = store.clone();
     let preview_knock = enable_knock.clone();
     let append_store = store.clone();
+    let append_manager = module.manager();
     let append_preview = writers.clone();
     let append_writer = writers.clone();
     let append_knock = enable_knock.clone();
@@ -220,7 +222,7 @@ pub(super) fn mount(
             RouteModels::default()
                 .request::<ListenerAppend>()
                 .response::<Vec<RiskView>>()
-                .response_header(PREVIEW_HEADER, "Guarded save receipt when the additional loopback listener can bind")
+                .response_header(PREVIEW_HEADER, "Mode-bound receipt when the additional loopback listener can bind")
                 .error_response(StatusCode::CONFLICT, "The port is already configured or the saved protocol routing configuration changed"),
             {
                 let store = append_store.clone();
@@ -230,7 +232,7 @@ pub(super) fn mount(
                     let permit = append_preview.try_acquire_owned().map_err(|_| busy())?;
                     join_writer(tokio::task::spawn_blocking(move || {
                         let _permit = permit;
-                        check_listener_append(&store, &key, update.port, knock.as_deref(), &signing_key)
+                        check_listener_append(&store, &key, update, knock.as_deref(), &signing_key)
                     })).await
                 }
             },
@@ -238,13 +240,13 @@ pub(super) fn mount(
         .modeled_upload_route(
             Method::POST,
             LISTENERS_PATH,
-            "Stage an additional loopback TCP listener from a direct administrator session",
+            "Save an additional loopback TCP listener for live or guarded-restart activation",
             LISTENER_BODY_MAX_BYTES,
             RouteModels::default()
                 .request::<ListenerAppend>()
                 .optional_header(PREVIEW_HEADER, "Exact listener append receipt returned by preflight")
-                .optional_header(CONFIRM_HEADER, "Send 1 to stage a guarded restart")
-                .response_header(ACTIVATION, "The staged listener activates on restart")
+                .optional_header(CONFIRM_HEADER, "Send 1 to confirm the selected activation mode")
+                .response_header(ACTIVATION, "The saved listener activates live or on restart")
                 .error_response(StatusCode::CONFLICT, "The candidate or configuration changed, another confirmation is pending, or protocol routing is disabled")
                 .error_response(StatusCode::PRECONDITION_REQUIRED, "A guarded listener append requires confirmation and its preflight receipt"),
             move |accepted: Option<Extension<TcpAcceptedAt>>,
@@ -273,15 +275,18 @@ pub(super) fn mount(
                 if settings.disabled_modules.iter().any(|module| module == CONFIG_NAME) {
                     return Err(ApiError::new(StatusCode::CONFLICT, "protocol routing is disabled in saved settings"));
                 }
-                let timeout = settings.confirm_timeout().ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled"))?;
                 let permit = append_writer.try_acquire_owned().map_err(|_| busy())?;
+                if update.live {
+                    return append_live_listener(append_store, append_manager, permit, key, update.port, signing_key, tag).await;
+                }
+                let timeout = settings.confirm_timeout().ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled"))?;
                 join_writer(tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let raw = load_routing_bytes(&append_store)?;
-                    if append_receipt_mac(&signing_key, &raw, &key, update.port).verify_slice(&tag).is_err() {
+                    if append_receipt_mac(&signing_key, &raw, &key, update.port, false).verify_slice(&tag).is_err() {
                         return Err(stale_receipt());
                     }
-                    let (document, _) = listener_append_candidate(&raw, &key, update.port, append_knock.as_deref())?;
+                    let (document, _, _) = listener_append_candidate(&raw, &key, update.port, append_knock.as_deref())?;
                     let result = append_store.save_listener_wait_restart(
                         GuardedConfig::Protoroute, Some(&raw), &document, timeout,
                     ).map_err(|_| internal("could not save routing configuration"))?
@@ -300,6 +305,9 @@ pub(super) fn mount(
 #[serde(deny_unknown_fields)]
 struct ListenerAppend {
     port: u16,
+    /// Activate immediately. Omit to use the guarded restart workflow.
+    #[serde(default)]
+    live: bool,
 }
 
 fn revision(raw: &[u8]) -> HeaderValue {
@@ -471,19 +479,25 @@ fn lock_unconfirmed_routing(
 fn check_listener_append(
     store: &ConfigStore,
     key: &str,
-    port: u16,
+    update: ListenerAppend,
     knock: Option<&dyn KnockProvider>,
     signing_key: &[u8],
 ) -> Result<(HeaderMap, Json<Vec<RiskView>>), ApiError> {
     let raw = load_routing_bytes(store)?;
-    let (_, endpoint) = listener_append_candidate(&raw, key, port, knock)?;
+    let (_, endpoint, _) = listener_append_candidate(&raw, key, update.port, knock)?;
     let findings = probe(CONFIG_NAME, &["listenPorts"], vec![endpoint], Vec::new());
     recheck_preflight(store, &raw)?;
     let mut headers = HeaderMap::new();
     if findings.is_empty() {
         headers.insert(
             PREVIEW_HEADER,
-            receipt(append_receipt_mac(signing_key, &raw, key, port)),
+            receipt(append_receipt_mac(
+                signing_key,
+                &raw,
+                key,
+                update.port,
+                update.live,
+            )),
         );
     }
     Ok((headers, Json(findings.iter().map(RiskView::from).collect())))
@@ -494,9 +508,14 @@ fn append_receipt_mac(
     raw: &[u8],
     key: &str,
     port: u16,
+    live: bool,
 ) -> hmac::SimpleHmac<Sha256> {
     preview_mac(
-        APPEND_DOMAIN,
+        if live {
+            LIVE_APPEND_DOMAIN
+        } else {
+            APPEND_DOMAIN
+        },
         signing_key,
         Some(raw),
         true,
@@ -509,7 +528,7 @@ fn listener_append_candidate(
     key: &str,
     port: u16,
     knock: Option<&dyn KnockProvider>,
-) -> Result<(Value, SocketAddr), ApiError> {
+) -> Result<(Value, SocketAddr, FileConfig), ApiError> {
     let config =
         normalize_managed_with_knock(serde_json::from_slice(raw).map_err(|_| invalid())?, knock)
             .map_err(|_| invalid())?;
@@ -568,12 +587,80 @@ fn listener_append_candidate(
     }
     let mut document: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
     document["rules"][index]["listenPorts"] = json!(format!("{},{}", rule.listen_ports, port));
-    normalize_managed_with_knock(
+    let candidate = normalize_managed_with_knock(
         serde_json::from_value(document.clone()).map_err(|_| invalid())?,
         knock,
     )
     .map_err(|_| invalid())?;
-    Ok((document, SocketAddr::new(ip, port)))
+    Ok((document, SocketAddr::new(ip, port), candidate))
+}
+
+async fn append_live_listener(
+    store: Arc<ConfigStore>,
+    manager: Arc<Manager>,
+    permit: OwnedSemaphorePermit,
+    key: String,
+    port: u16,
+    signing_key: [u8; 32],
+    tag: [u8; 32],
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    // Keep the operation alive through publication after the durable save.
+    join_writer(tokio::spawn(async move {
+        let _permit = permit;
+        let (raw, document, candidate) = join_writer(tokio::task::spawn_blocking({
+            let store = store.clone();
+            let key = key.clone();
+            let knock = manager.deps().knock.clone();
+            move || {
+                let raw = load_routing_bytes(&store)?;
+                append_receipt_mac(&signing_key, &raw, &key, port, true)
+                    .verify_slice(&tag)
+                    .map_err(|_| stale_receipt())?;
+                let (document, _, candidate) =
+                    listener_append_candidate(&raw, &key, port, knock.as_deref())?;
+                Ok((raw, document, candidate))
+            }
+        }))
+        .await?;
+        manager
+            .save_listener_append(
+                candidate,
+                &key,
+                port,
+                async move {
+                    join_writer(tokio::task::spawn_blocking(move || {
+                        let _confirmation = fg_config::confirm::lock_for_restore(store.dir())
+                            .map_err(|_| busy())?;
+                        if fg_config::confirm::read_status(store.dir())
+                            .map_err(|_| internal("could not read routing confirmation status"))?
+                            .is_some()
+                        {
+                            return Err(ApiError::new(
+                                StatusCode::CONFLICT,
+                                "configuration has a pending confirmation",
+                            ));
+                        }
+                        store
+                            .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
+                            .map_err(|_| internal("could not save routing configuration"))?
+                            .ok_or_else(stale_receipt)?;
+                        Ok(())
+                    }))
+                    .await
+                },
+                |_| {
+                    ApiError::new(
+                        StatusCode::CONFLICT,
+                        "live listener append requires matching healthy routing and a free port",
+                    )
+                },
+            )
+            .await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(ACTIVATION, HeaderValue::from_static("live"));
+        Ok((headers, Json(json!({"ok": true}))))
+    }))
+    .await
 }
 
 fn check_rule_enable(
@@ -804,7 +891,7 @@ mod tests {
             "remark": "owner note",
         }]});
         let raw = serde_json::to_vec(&original)?;
-        let (saved, endpoint) =
+        let (saved, endpoint, _) =
             listener_append_candidate(&raw, "rule", 18805, None).expect("eligible loopback rule");
         assert_eq!(endpoint, SocketAddr::from(([127, 0, 0, 1], 18805)));
         assert_eq!(

@@ -20,6 +20,8 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     let second_reservation = TcpListener::bind("127.0.0.1:0").await?;
     let extra_reservation = TcpListener::bind("127.0.0.1:0").await?;
     let extra = extra_reservation.local_addr()?;
+    let live_reservation = TcpListener::bind("127.0.0.1:0").await?;
+    let live = live_reservation.local_addr()?;
     let admin = admin_reservation.local_addr()?;
     let mut addresses = [
         first_reservation.local_addr()?,
@@ -225,7 +227,15 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     assert_eq!(child.id(), pid);
     let check_relay = async |address: SocketAddr| {
         timeout(DEADLINE, async {
-            let mut client = TcpStream::connect(address).await?;
+            let mut client = loop {
+                match TcpStream::connect(address).await {
+                    Ok(client) => break client,
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
             const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: fixture.test\r\n\r\n";
             client.write_all(REQUEST).await?;
             let (mut peer, _) = backend.accept().await?;
@@ -234,7 +244,8 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
             assert_eq!(&received, REQUEST);
             Ok::<_, anyhow::Error>(())
         })
-        .await?
+        .await
+        .with_context(|| format!("relay at {address} did not become usable"))?
     };
     for address in addresses {
         check_relay(address).await?;
@@ -332,6 +343,121 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     }
     confirm().await?;
     assert!(fg_config::confirm::read_state(directory.path()).is_none());
+
+    let previous = store.load_raw("protoroute")?.context("pre-append bytes")?;
+    let live_body = json!({"port": live.port(), "live": true});
+    let guarded_body = json!({"port": live.port()});
+    drop(live_reservation);
+    let preview_body = |body: &Value| request(Method::POST, APPEND_PREVIEW, body);
+    let (_, guarded_receipt, _) = exchange(admin, preview_body(&guarded_body)?).await?;
+    let (status, live_receipt, findings) = exchange(admin, preview_body(&live_body)?).await?;
+    assert_eq!((status, findings), (StatusCode::OK, json!([])));
+    let live_receipt = live_receipt.get(RECEIPT).context("live append receipt")?;
+    let guarded_receipt = guarded_receipt
+        .get(RECEIPT)
+        .context("guarded append receipt")?;
+    assert_eq!(
+        exchange(admin, append(&live_body, guarded_receipt)?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        exchange(admin, append(&guarded_body, live_receipt)?)
+            .await?
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: fixture.test\r\n\r\n";
+    let mut held = TcpStream::connect(first).await?;
+    held.write_all(REQUEST).await?;
+    let (mut peer, _) = timeout(DEADLINE, backend.accept()).await??;
+    let mut request_bytes = [0; REQUEST.len()];
+    timeout(DEADLINE, peer.read_exact(&mut request_bytes)).await??;
+    assert_eq!(&request_bytes, REQUEST);
+
+    let blocked = TcpListener::bind(live).await?;
+    assert_eq!(
+        exchange(admin, append(&live_body, live_receipt)?).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("protoroute")?, Some(previous.clone()));
+    drop(blocked);
+
+    let mut staged: Value = serde_json::from_slice(&previous)?;
+    staged["rules"][0]["remark"] = json!("unrelated staged edit");
+    let staged = serde_json::to_vec(&staged)?;
+    store.write_raw("protoroute", &staged)?;
+    assert_eq!(
+        exchange(admin, append(&live_body, live_receipt)?).await?.0,
+        StatusCode::CONFLICT
+    );
+    let (_, staged_receipt, _) = exchange(admin, preview_body(&live_body)?).await?;
+    assert_eq!(
+        exchange(
+            admin,
+            append(
+                &live_body,
+                staged_receipt.get(RECEIPT).context("staged receipt")?
+            )?
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("protoroute")?, Some(staged));
+    assert!(TcpStream::connect(live).await.is_err());
+    store.write_raw("protoroute", &previous)?;
+
+    let (status, headers, result) = exchange(admin, append(&live_body, live_receipt)?).await?;
+    assert_eq!((status, result), (StatusCode::OK, json!({"ok":true})));
+    assert_eq!(headers["x-ferrumgate-activation"], "live");
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    const ECHO: &[u8] = b"existing relay survives";
+    peer.write_all(ECHO).await?;
+    let mut echo = [0; ECHO.len()];
+    timeout(DEADLINE, held.read_exact(&mut echo)).await??;
+    assert_eq!(&echo, ECHO);
+    check_relay(live).await?;
+    assert_eq!(
+        exchange(admin, append(&live_body, live_receipt)?).await?.0,
+        StatusCode::CONFLICT
+    );
+    let (status, _, rules) = exchange(admin, request(Method::GET, RULES, &Value::Null)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        rules[0]["listeners"]
+            .as_array()
+            .context("listener list")?
+            .iter()
+            .any(|listener| { listener["port"] == live.port() && listener["listening"] == true })
+    );
+    drop((held, peer));
+    let version = store.versions("protoroute")?.remove(0).id;
+    assert_eq!(store.read_version("protoroute", &version)?, previous);
+    assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
+    assert!(!management_ready(&mut logs).await?);
+    check_relay(live).await?;
+
+    child.kill().await?;
+    let output = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["rollback", "--admin-dir"])
+        .arg(directory.path())
+        .args([
+            "--config",
+            "protoroute",
+            "--version",
+            &version.to_string(),
+            "--yes",
+        ])
+        .output()
+        .await?;
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(store.load_raw("protoroute")?, Some(previous));
+    let (_fgate, _, _output) = start_fgate(directory.path()).await?;
+    check_relay(first).await?;
+    assert!(TcpStream::connect(live).await.is_err());
     Ok(())
 }
 
