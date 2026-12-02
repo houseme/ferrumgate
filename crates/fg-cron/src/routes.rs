@@ -17,6 +17,7 @@
 //! | PUT | `/api/cron/tasks/{key}/remark` | `{"remark":"…"}` | `{"ok":true}` |
 //! | DELETE | `/api/cron/tasks/{key}` | — | `{"removed":1}` |
 //! | PUT | `/api/cron/tasks/{key}/enable` | `{"enable":bool,"expectedEnable"?:bool}` | `{"ok":true}` or `409` on a stale enabled state |
+//! | PUT | `/api/cron/tasks/{key}/schedule` | `{"spec":"…","expectedSpec":"…"}` | `{"ok":true}` or `409` on a stale expression or disk configuration |
 //! | PUT | `/api/cron/tasks-order` | `{"keys":[…]}` full ordered list | `{"ok":true}` |
 //! | PUT | `/api/cron/tasks-enable` | `{"keys":[…],"enable":bool}` | `{"changed":N}` |
 //! | PUT | `/api/cron/tasks-group` | `{"keys":[…],"group":"…"}` | `{"ok":true}` |
@@ -28,7 +29,8 @@
 //! The per-task history endpoint projects `started` in UTC RFC 3339,
 //! `durationMs`, `success`, `manual`, and `skipped` for every caller.
 //! Mutations validate and persist before publishing
-//! the new snapshot. Changes to remarks preserve armed timers. Validation
+//! the new snapshot. Schedule edits rearm only the changed enabled task.
+//! Changes to remarks preserve armed timers. Validation
 //! problems return `400` with `{"error":…,"problems":[{"field":…,"reason":…}]}`.
 //! Batch bodies carry at most 500 keys and all must exist before anything
 //! is saved. Task keys follow the fg-admin collection convention: 12
@@ -63,14 +65,14 @@ use crate::{
     model::{FileConfig, Task, limits},
     runtime::{RunNow, Scheduler, embedded_time_zone},
     schedule,
-    validate::{normalize, validate},
+    validate::{normalize, validate, validate_spec},
 };
 
 /// Writes a candidate if the stored file matches the current [`FileConfig`].
 /// Returns false if the stored configuration has changed.
 pub type PersistFn = Arc<dyn Fn(&FileConfig, &FileConfig) -> anyhow::Result<bool> + Send + Sync>;
 
-const PARSE_BODY_MAX_BYTES: u64 = 4096;
+const SPEC_BODY_MAX_BYTES: u64 = 4096;
 const PREVIEW_MAX_OCCURRENCES: u8 = 5;
 
 /// Shared state behind the cron management routes.
@@ -174,6 +176,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
     let (replace, remove) = (state.clone(), state.clone());
     let (copy, enable) = (state.clone(), state.clone());
     let remark = state.clone();
+    let set_schedule = state.clone();
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
     let scheduler = state.scheduler.clone();
@@ -226,6 +229,15 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
             ),
         )
         .route(
+            "/api/cron/tasks/{key}/schedule",
+            put(
+                move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                    tasks_schedule(set_schedule, path, body)
+                },
+            )
+            .layer(DefaultBodyLimit::max(SPEC_BODY_MAX_BYTES as usize)),
+        )
+        .route(
             "/api/cron/tasks/{key}/run",
             post(
                 move |path: Result<Path<String>, PathRejection>| async move {
@@ -252,7 +264,7 @@ pub fn mount(router: axum::Router, state: Arc<RoutesState>) -> axum::Router {
         .route(
             "/api/cron/parse",
             post(move |body: Bytes| async move { parse_spec(&scheduler, body) })
-                .layer(DefaultBodyLimit::max(PARSE_BODY_MAX_BYTES as usize)),
+                .layer(DefaultBodyLimit::max(SPEC_BODY_MAX_BYTES as usize)),
         )
 }
 
@@ -263,6 +275,7 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
     let (replace, remove) = (state.clone(), state.clone());
     let (copy, enable) = (state.clone(), state.clone());
     let remark = state.clone();
+    let set_schedule = state.clone();
     let (run, order) = (state.clone(), state.clone());
     let (batch_enable, group) = (state.clone(), state.clone());
     let scheduler = state.scheduler.clone();
@@ -326,6 +339,18 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
                 tasks_remark(remark, path, body)
             },
         )
+        .modeled_upload_route(
+            Method::PUT,
+            "/api/cron/tasks/{key}/schedule",
+            "Change the cron expression of one scheduled task if it still matches the observed expression",
+            SPEC_BODY_MAX_BYTES,
+            RouteModels::default()
+                .request::<ScheduleChange>()
+                .error_response(StatusCode::CONFLICT, "The observed expression or stored cron configuration has changed"),
+            move |path: Result<Path<String>, PathRejection>, body: Bytes| {
+                tasks_schedule(set_schedule, path, body)
+            },
+        )
         .route(
             Method::POST,
             "/api/cron/tasks/{key}/run",
@@ -360,7 +385,7 @@ pub fn mount_admin(router: ApiRouter, state: Arc<RoutesState>) -> ApiRouter {
             Method::POST,
             "/api/cron/parse",
             "Validate a cron expression",
-            PARSE_BODY_MAX_BYTES,
+            SPEC_BODY_MAX_BYTES,
             move |body: Bytes| async move { parse_spec(&scheduler, body) },
         )
 }
@@ -799,6 +824,46 @@ async fn tasks_enable(
     }
 }
 
+async fn tasks_schedule(
+    state: Arc<RoutesState>,
+    path: Result<Path<String>, PathRejection>,
+    body: Bytes,
+) -> Response {
+    let Ok(ScheduleChange {
+        spec,
+        expected_spec,
+    }) = serde_json::from_slice(&body)
+    else {
+        return decode_error();
+    };
+    let key = match item_key(path) {
+        Ok(key) => key,
+        Err(failure) => return failure.into(),
+    };
+    match mutate(&state, move |config| {
+        let index = locate(&config.tasks, &key)?;
+        let task = &mut config.tasks[index];
+        if task.spec != expected_spec {
+            return Err(Failure::Api(
+                StatusCode::CONFLICT,
+                "scheduled task expression has changed".into(),
+            ));
+        }
+        let spec = spec.trim();
+        validate_spec(&key, spec).map_err(|problem| Failure::Problems(vec![problem]))?;
+        if task.spec == spec {
+            return Ok(((), false));
+        }
+        task.spec = spec.to_owned();
+        Ok(((), true))
+    })
+    .await
+    {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(response) => response,
+    }
+}
+
 async fn tasks_run(state: Arc<RoutesState>, path: Result<Path<String>, PathRejection>) -> Response {
     let Ok(key) = item_key(path) else {
         return Failure::Api(StatusCode::BAD_REQUEST, "invalid item key".into()).into();
@@ -1075,6 +1140,15 @@ struct Enable {
 
 fn expected_enable<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
     bool::deserialize(value).map(Some)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScheduleChange {
+    /// New expression accepted by the scheduler. Surrounding whitespace is trimmed.
+    spec: String,
+    /// Exact expression last read from the task list.
+    expected_spec: String,
 }
 
 #[derive(Deserialize)]

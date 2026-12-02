@@ -25,6 +25,12 @@ impl Problem {
     }
 }
 
+pub(crate) fn validate_spec(key: &str, spec: &str) -> Result<(), Problem> {
+    schedule::parse(spec)
+        .map(|_| ())
+        .map_err(|error| Problem::new(format!("tasks.{key}.spec"), error.0))
+}
+
 /// Applies defaults and trims user-entered text: HTTP timeouts normalize to
 /// [`limits::HTTP_TIMEOUT_DEFAULT`] and clamp to [`limits::HTTP_TIMEOUT_MAX`];
 /// a `command` task drops a stray `http` block.
@@ -72,11 +78,12 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
     let mut problems = Vec::new();
     let mut keys = std::collections::BTreeSet::new();
     for task in &config.tasks {
-        let prefix = if task.key.is_empty() {
-            format!("tasks.{}", task.name)
+        let spec_key = if task.key.is_empty() {
+            &task.name
         } else {
-            format!("tasks.{}", task.key)
+            &task.key
         };
+        let prefix = format!("tasks.{spec_key}");
         if task.key.is_empty() {
             problems.push(Problem::new("key", "key 不能为空"));
         } else if !keys.insert(task.key.as_str()) {
@@ -102,9 +109,8 @@ pub fn validate(config: &FileConfig) -> Vec<Problem> {
                 format!("备注最多 {} 个字符", limits::REMARK_MAX_CHARS),
             ));
         }
-        match schedule::parse(&task.spec) {
-            Ok(_) => {}
-            Err(error) => problems.push(Problem::new(format!("{prefix}.spec"), error.0)),
+        if let Err(problem) = validate_spec(spec_key, &task.spec) {
+            problems.push(problem);
         }
         match task.kind {
             TaskKind::Command => {

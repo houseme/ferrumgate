@@ -687,6 +687,154 @@ async fn cron_conditional_enable_keeps_other_timers_and_rejects_disk_drift() -> 
 }
 
 #[tokio::test]
+async fn cron_conditional_schedule_rearms_only_the_changed_task() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash("Fixture-cron$123", 4)?,
+            "sessionSecret": "fixture-session-secret-for-cron-tests",
+        }),
+    )?;
+    let original = fg_cron::validate::normalize(serde_json::from_value(json!({"tasks": [
+        {"key":TASK,"name":"first","group":"fixtures","remark":"preserve me","enable":true,"spec":"@every 1h","type":"http",
+         "http":{"method":"POST","url":"http://127.0.0.1:1/fixture","headers":["X-Fixture: keep"],"body":"preserve body","timeout":15}},
+        {"key":"112345abcdef","name":"second","enable":true,"spec":"@every 1h","type":"command","command":"echo fixture"}
+    ]}))?);
+    store.save("cron", &original)?;
+    let tokens = TokenManager::open(store.clone(), ["cron".into()], Instant::now())?;
+    let reader = token(&tokens, "read")?;
+    let writer = token(&tokens, "write")?;
+    drop(tokens);
+    let (mut child, admin) = start(directory.path(), &[]).await?;
+    let list = "/api/cron/tasks";
+    let schedule = format!("{list}/{TASK}/schedule");
+    let update = Bytes::from_static(br#"{"spec":" @every 2h ","expectedSpec":"@every 1h"}"#);
+    let old_timers = timeout(DEADLINE, async {
+        loop {
+            let (status, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+            assert_eq!(status, StatusCode::OK, "{tasks}");
+            if let (Some(first), Some(second)) =
+                (tasks[0]["nextRun"].as_str(), tasks[1]["nextRun"].as_str())
+            {
+                return Ok::<_, anyhow::Error>((first.to_owned(), second.to_owned()));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let raw_before = store.load_raw("cron")?;
+    for (token, body, expected) in [
+        (Some(reader.as_str()), update.clone(), StatusCode::FORBIDDEN),
+        (None, update.clone(), StatusCode::UNAUTHORIZED),
+        (
+            Some(writer.as_str()),
+            Bytes::from(vec![b' '; 4097]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+        (
+            Some(writer.as_str()),
+            Bytes::from_static(br#"{"spec":"@every 2h"}"#),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Bytes::from_static(
+                br#"{"spec":"@every 2h","expectedSpec":"@every 1h","enable":false}"#,
+            ),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Some(writer.as_str()),
+            Bytes::from_static(br#"{"spec":"@every 2h","expectedSpec":"@every 3h"}"#),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let (status, response) =
+            request_with_body(admin, Method::PUT, &schedule, token, body).await?;
+        assert_eq!(status, expected, "{response}");
+        assert_eq!(store.load_raw("cron")?, raw_before);
+    }
+    let (status, body) = request_with_body(
+        admin,
+        Method::PUT,
+        &schedule,
+        Some(&writer),
+        Bytes::from_static(br#"{"spec":"@every 0s","expectedSpec":"@every 1h"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["problems"][0]["field"], format!("tasks.{TASK}.spec"));
+    assert_eq!(store.load_raw("cron")?, raw_before);
+
+    let (status, body) =
+        request_with_body(admin, Method::PUT, &schedule, Some(&writer), update).await?;
+    assert_eq!((status, body), (StatusCode::OK, json!({"ok":true})));
+    let mut expected = original;
+    expected.tasks[0].spec = "@every 2h".into();
+    let saved = store
+        .load_raw("cron")?
+        .context("persist changed expression")?;
+    assert_eq!(
+        serde_json::from_slice::<fg_cron::model::FileConfig>(&saved)?,
+        expected
+    );
+    let new_timer = timeout(DEADLINE, async {
+        loop {
+            let (status, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+            assert_eq!(status, StatusCode::OK, "{tasks}");
+            assert_eq!(tasks[0]["spec"], "@every 2h");
+            assert_eq!(tasks[1]["nextRun"], old_timers.1);
+            if let Some(armed) = tasks[0]["nextRun"].as_str() {
+                return Ok::<_, anyhow::Error>(armed.to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let date_format = &time::format_description::well_known::Rfc3339;
+    let old = OffsetDateTime::parse(&old_timers.0, date_format)?;
+    let new = OffsetDateTime::parse(&new_timer, date_format)?;
+    assert!(new > old + time::Duration::minutes(59));
+
+    let versions = store.versions("cron")?.len();
+    let (status, body) = request_with_body(
+        admin,
+        Method::PUT,
+        &schedule,
+        Some(&writer),
+        Bytes::from_static(br#"{"spec":"@every 2h","expectedSpec":"@every 2h"}"#),
+    )
+    .await?;
+    assert_eq!((status, body), (StatusCode::OK, json!({"ok":true})));
+    assert_eq!(store.load_raw("cron")?.as_deref(), Some(saved.as_slice()));
+    assert_eq!(store.versions("cron")?.len(), versions);
+    let (_, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+    assert_eq!(tasks[0]["nextRun"], new_timer);
+
+    expected.tasks[0].remark = "external edit".into();
+    store.save("cron", &expected)?;
+    let externally_edited = store.load_raw("cron")?;
+    let (status, body) = request_with_body(
+        admin,
+        Method::PUT,
+        &schedule,
+        Some(&writer),
+        Bytes::from_static(br#"{"spec":"@every 3h","expectedSpec":"@every 2h"}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(store.load_raw("cron")?, externally_edited);
+    let (_, tasks) = request(admin, Method::GET, list, Some(&reader)).await?;
+    assert_eq!(tasks[0]["spec"], "@every 2h");
+    assert_eq!(tasks[0]["nextRun"], new_timer);
+    child.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn cron_is_opt_in_and_only_writers_can_run_a_task() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let store = ConfigStore::open(directory.path())?;
