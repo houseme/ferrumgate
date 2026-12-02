@@ -8,6 +8,7 @@ use crate::{
 };
 
 mod site_stats;
+mod topology;
 
 const LISTENERS_PATH: &str = "api/webservice/listeners";
 const DISPLAY_DOMAINS: usize = 6;
@@ -468,6 +469,7 @@ pub fn WebView(administrator: bool) -> impl IntoView {
                     }.into_any()
                 })}
             </section>
+            <topology::Topology/>
             <PanelLibrary administrator/>
         </section>
     }
