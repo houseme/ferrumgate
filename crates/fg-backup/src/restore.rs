@@ -90,6 +90,10 @@ pub struct RestorePreflight {
     pub entry_count: usize,
     pub has_account: bool,
     pub changes: RestoreChanges,
+    /// SHA-256 of the original archive bytes, before any decryption.
+    pub archive_sha256: String,
+    /// Opaque identity of the observed non-preserved configuration targets.
+    pub configuration_revision: String,
 }
 
 /// Observed file changes for a restore that preserves the current accounts.
@@ -109,8 +113,13 @@ pub struct RestoreChanges {
 pub struct UploadedRestorePreflight {
     pub entry_count: usize,
     pub has_account: bool,
+    /// SHA-256 of the original upload, before any decryption.
+    pub archive_sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<RestoreChanges>,
+    /// Present when the archive was compared with the current configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub configuration_revision: Option<String>,
 }
 
 #[cfg(unix)]

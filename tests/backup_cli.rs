@@ -440,6 +440,8 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let preview: Value =
             serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(preview["archiveSha256"], digest);
+        configuration_revision(&preview)?;
         assert_eq!(
             preview["entryCount"],
             unpack_and_validate(&bytes)?.entries.len()
@@ -826,6 +828,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                 ..KdfParams::default()
             },
         )?;
+        let encrypted_digest = fg_backup::archive::sha256_hex(&encrypted);
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -843,7 +846,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let (parts, _) = send_once(address, get).await?;
         assert_eq!(parts.status, StatusCode::UNPROCESSABLE_ENTITY);
 
-        let mut saved_changes = None;
+        let mut saved_comparison = None;
         for (token, cookie, body, expected) in [
             (
                 None,
@@ -900,6 +903,7 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             if expected == StatusCode::OK {
                 assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
                 let preview: Value = serde_json::from_slice(&response)?;
+                assert_eq!(preview["archiveSha256"], encrypted_digest);
                 assert_eq!(preview["entryCount"], contents.entries.len());
                 assert_eq!(preview["hasAccount"], true);
                 assert!(
@@ -911,7 +915,10 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
                     preview["changes"]["preserved"],
                     json!(["account.json", "tokens.json"])
                 );
-                saved_changes = Some(preview["changes"].clone());
+                saved_comparison = Some((
+                    preview["changes"].clone(),
+                    configuration_revision(&preview)?.to_owned(),
+                ));
             }
         }
 
@@ -942,6 +949,9 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
         let compare_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=true");
         let summary_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=false");
         let invalid_path = format!("{UPLOAD_PREFLIGHT_PATH}?compare=maybe");
+        let plain_digest = fg_backup::archive::sha256_hex(&plain);
+        let (saved_changes, saved_revision) =
+            saved_comparison.context("saved archive comparison")?;
         for (identity, expected) in [
             (String::new(), StatusCode::UNAUTHORIZED),
             (
@@ -1039,11 +1049,14 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
             assert!(!std::str::from_utf8(&response)?.contains("fixture-"));
             if expected == StatusCode::OK {
-                let mut expected =
-                    json!({"entryCount": contents.entries.len(), "hasAccount": true});
+                let mut expected = json!({
+                    "entryCount": contents.entries.len(),
+                    "hasAccount": true,
+                    "archiveSha256": plain_digest,
+                });
                 if path == compare_path {
-                    expected["changes"] =
-                        saved_changes.clone().context("saved archive comparison")?;
+                    expected["changes"] = saved_changes.clone();
+                    expected["configurationRevision"] = json!(saved_revision);
                 }
                 assert_eq!(serde_json::from_slice::<Value>(&response)?, expected);
             }
@@ -1088,11 +1101,14 @@ async fn local_backup_uses_protected_metadata_and_keeps_the_archive_private() ->
             assert!(!text.contains("fixture-encrypted-"));
             assert!(!text.contains("fixture-wrong-password"));
             if status == StatusCode::OK {
-                let mut expected =
-                    json!({"entryCount": contents.entries.len(), "hasAccount": true});
+                let mut expected = json!({
+                    "entryCount": contents.entries.len(),
+                    "hasAccount": true,
+                    "archiveSha256": encrypted_digest,
+                });
                 if path == compare_path {
-                    expected["changes"] =
-                        saved_changes.clone().context("saved archive comparison")?;
+                    expected["changes"] = saved_changes.clone();
+                    expected["configurationRevision"] = json!(saved_revision);
                 }
                 assert_eq!(serde_json::from_slice::<Value>(&bytes)?, expected);
             }
@@ -1215,7 +1231,7 @@ async fn assert_legacy_local_preflight(
     *tampered
         .last_mut()
         .context("legacy fixture authentication tag")? ^= 1;
-    for (name, archive, status, expected) in [
+    for (name, archive, status, mut expected) in [
         (
             "ferrumgate-backup-20210101-000000.zip.enc",
             fixture,
@@ -1257,11 +1273,28 @@ async fn assert_legacy_local_preflight(
         let (parts, response) = send_once(address, request).await?;
         assert_eq!(parts.status, status);
         assert_eq!(parts.headers[header::CACHE_CONTROL], "no-store");
-        assert_eq!(serde_json::from_slice::<Value>(&response)?, expected);
+        let preview: Value = serde_json::from_slice(&response)?;
+        if status == StatusCode::OK {
+            expected["archiveSha256"] = json!(fg_backup::archive::sha256_hex(&archive));
+            expected["configurationRevision"] = json!(configuration_revision(&preview)?);
+        }
+        assert_eq!(preview, expected);
         assert_eq!(std::fs::read(&path)?, archive);
         std::fs::remove_file(path)?;
     }
     Ok(())
+}
+
+fn configuration_revision(preview: &Value) -> Result<&str> {
+    preview["configurationRevision"]
+        .as_str()
+        .filter(|value| {
+            value.len() == 64
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+        .context("valid configuration revision")
 }
 
 async fn send_once(

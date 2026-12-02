@@ -833,16 +833,22 @@ impl BackupManager {
                     "backup preflight was canceled".into(),
                 ));
             }
+            let archive_sha256 = crate::download::preflight_archive_digest(&bytes, &cancel)?;
             let zip = restore::preflight_zip(bytes, password.as_deref())?;
             if let Some(downloads) = downloads {
-                let compared = downloads.compare_restore_archive(&zip, &cancel)?;
+                let compared = downloads.compare_restore_archive(&zip, archive_sha256, &cancel)?;
                 return Ok(restore::UploadedRestorePreflight {
                     entry_count: compared.entry_count,
                     has_account: compared.has_account,
+                    archive_sha256: compared.archive_sha256,
                     changes: Some(compared.changes),
+                    configuration_revision: Some(compared.configuration_revision),
                 });
             }
-            let mut result = restore::UploadedRestorePreflight::default();
+            let mut result = restore::UploadedRestorePreflight {
+                archive_sha256,
+                ..restore::UploadedRestorePreflight::default()
+            };
             archive::visit_validated_entries(&zip, |entry| {
                 if cancel.is_cancelled() {
                     return Err(ManagerError::Conflict(

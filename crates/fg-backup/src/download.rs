@@ -221,18 +221,25 @@ impl LocalDownloads {
         }
         let (mut file, before) = open_archive(&self.config_dir, name)?;
         let data = read_preflight_snapshot(&mut file, &before, cancel)?;
+        let archive_sha256 = preflight_archive_digest(&data, cancel)?;
         let zip = restore::preflight_zip(data.into(), password)?;
-        self.compare_restore_archive(&zip, cancel)
+        self.compare_restore_archive(&zip, archive_sha256, cancel)
     }
 
     pub(crate) fn compare_restore_archive(
         &self,
         zip: &[u8],
+        archive_sha256: String,
         cancel: &CancellationToken,
     ) -> Result<RestorePreflight, ManagerError> {
         ensure_preflight_running(cancel)?;
-        let owner = self.config_dir.metadata().map_err(io_error)?.uid();
-        let mut result = RestorePreflight::default();
+        let directory = self.config_dir.metadata().map_err(io_error)?;
+        let owner = directory.uid();
+        let mut result = RestorePreflight {
+            archive_sha256,
+            ..RestorePreflight::default()
+        };
+        let mut targets = Vec::new();
         archive::visit_validated_entries(zip, |entry| {
             ensure_preflight_running(cancel)?;
             result.entry_count += 1;
@@ -241,7 +248,18 @@ impl LocalDownloads {
             let bucket = if ACCOUNT_FILES.contains(&entry.name.as_str()) {
                 &mut changes.preserved
             } else {
-                match compare_current(&self.config_dir, owner, &entry, cancel)? {
+                let current = if let Some((mut file, snapshot)) =
+                    open_restore_target(&self.config_dir, owner, &entry.name)?
+                {
+                    let unchanged =
+                        compare_current_snapshot(&mut file, &snapshot, &entry.data, cancel)?;
+                    Some((snapshot, unchanged))
+                } else {
+                    None
+                };
+                let unchanged = current.as_ref().map(|(_, unchanged)| *unchanged);
+                targets.push((entry.name.clone(), current.map(|(snapshot, _)| snapshot)));
+                match unchanged {
                     None => &mut changes.added,
                     Some(true) => &mut changes.unchanged,
                     Some(false) => &mut changes.replaced,
@@ -251,6 +269,28 @@ impl LocalDownloads {
             Ok::<_, ManagerError>(())
         })?;
         ensure_preflight_running(cancel)?;
+        targets.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let mut revision = Sha256::new();
+        revision.update(b"ferrumgate-backup-config-v1\0");
+        revision.update(directory.dev().to_be_bytes());
+        revision.update(directory.ino().to_be_bytes());
+        for (name, observed) in targets {
+            ensure_preflight_running(cancel)?;
+            let current =
+                open_restore_target(&self.config_dir, owner, &name)?.map(|(_, snapshot)| snapshot);
+            if current != observed {
+                return Err(configuration_changed());
+            }
+            revision.update((name.len() as u64).to_be_bytes());
+            revision.update(name.as_bytes());
+            if let Some(observed) = observed {
+                revision.update([1]);
+                observed.update_revision(&mut revision);
+            } else {
+                revision.update([0]);
+            }
+        }
+        result.configuration_revision = archive::encode_hex(&revision.finalize());
         let changes = &mut result.changes;
         changes.added.sort_unstable();
         changes.replaced.sort_unstable();
@@ -358,6 +398,19 @@ fn ensure_preflight_running(cancel: &CancellationToken) -> Result<(), ManagerErr
     Ok(())
 }
 
+pub(crate) fn preflight_archive_digest(
+    data: &[u8],
+    cancel: &CancellationToken,
+) -> Result<String, ManagerError> {
+    let mut hash = Sha256::new();
+    for chunk in data.chunks(ARCHIVE_READ_CHUNK) {
+        ensure_preflight_running(cancel)?;
+        hash.update(chunk);
+    }
+    ensure_preflight_running(cancel)?;
+    Ok(archive::encode_hex(&hash.finalize()))
+}
+
 fn read_preflight_snapshot(
     file: &mut File,
     before: &FileSnapshot,
@@ -391,7 +444,10 @@ fn metadata_matches(file: &File, before: &FileSnapshot) -> Result<bool, ManagerE
     Ok(before.matches(&after, false))
 }
 
+#[derive(PartialEq, Eq)]
 struct FileSnapshot {
+    device: u64,
+    inode: u64,
     size: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
@@ -400,6 +456,8 @@ struct FileSnapshot {
 impl FileSnapshot {
     fn capture(metadata: &Metadata) -> Self {
         Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
             size: metadata.len(),
             mtime: (metadata.mtime(), metadata.mtime_nsec()),
             ctime: (metadata.ctime(), metadata.ctime_nsec()),
@@ -407,22 +465,33 @@ impl FileSnapshot {
     }
 
     fn matches(&self, after: &Metadata, allow_unlinked: bool) -> bool {
-        self.size == after.len()
+        self.device == after.dev()
+            && self.inode == after.ino()
+            && self.size == after.len()
             && self.mtime == (after.mtime(), after.mtime_nsec())
             // A stream may finish reading a pinned archive pruned after it opened.
             && ((allow_unlinked && after.nlink() == 0)
                 || (after.nlink() == 1 && self.ctime == (after.ctime(), after.ctime_nsec())))
     }
+
+    fn update_revision(&self, revision: &mut Sha256) {
+        revision.update(self.device.to_be_bytes());
+        revision.update(self.inode.to_be_bytes());
+        revision.update(self.size.to_be_bytes());
+        revision.update(self.mtime.0.to_be_bytes());
+        revision.update(self.mtime.1.to_be_bytes());
+        revision.update(self.ctime.0.to_be_bytes());
+        revision.update(self.ctime.1.to_be_bytes());
+    }
 }
 
-fn compare_current(
+fn open_restore_target(
     directory: &File,
     owner: u32,
-    entry: &ArchiveEntry,
-    cancel: &CancellationToken,
-) -> Result<Option<bool>, ManagerError> {
+    name: &str,
+) -> Result<Option<(File, FileSnapshot)>, ManagerError> {
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let mut file = match openat(directory, entry.name.as_str(), flags, Mode::empty()) {
+    let file = match openat(directory, name, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
         Err(Errno::NOENT) => return Ok(None),
         Err(Errno::ACCESS | Errno::PERM | Errno::LOOP) => {
@@ -438,13 +507,7 @@ fn compare_current(
             "restore target is not a private configuration file".into(),
         ));
     }
-    compare_current_snapshot(
-        &mut file,
-        &FileSnapshot::capture(&meta),
-        &entry.data,
-        cancel,
-    )
-    .map(Some)
+    Ok(Some((file, FileSnapshot::capture(&meta))))
 }
 
 fn compare_current_snapshot(
@@ -472,9 +535,7 @@ fn compare_current_snapshot(
     }
     ensure_preflight_running(cancel)?;
     if !metadata_matches(file, before)? {
-        return Err(ManagerError::Conflict(
-            "configuration changed during backup preflight".into(),
-        ));
+        return Err(configuration_changed());
     }
     Ok(unchanged)
 }
@@ -555,6 +616,10 @@ fn verification_changed() -> ManagerError {
 
 fn preflight_changed() -> ManagerError {
     ManagerError::Conflict("backup archive changed during preflight".into())
+}
+
+fn configuration_changed() -> ManagerError {
+    ManagerError::Conflict("configuration changed during backup preflight".into())
 }
 
 fn export_invalid() -> ManagerError {
@@ -1034,6 +1099,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let preview = downloads.preflight_archive(NAME, None, &cancel)?;
+        assert_eq!(preview.archive_sha256, archive::sha256_hex(&bytes));
         assert_eq!(preview.entry_count, targets.len());
         assert!(preview.has_account);
         assert_eq!(preview.changes.added, ["added.json"]);
@@ -1044,6 +1110,23 @@ mod tests {
         assert!(!config.path().join("account.json").exists());
         assert_eq!(fs::read(&replaced)?, current);
         assert_eq!(fs::read(archived)?, bytes);
+
+        let repeated = downloads.preflight_archive(NAME, None, &cancel)?;
+        assert_eq!(
+            repeated.configuration_revision,
+            preview.configuration_revision
+        );
+
+        let staged = config.path().join("staged.json");
+        write_private(&staged, current)?;
+        fs::rename(staged, &replaced)?;
+        let changed = downloads.preflight_archive(NAME, None, &cancel)?;
+        assert_eq!(changed.changes, preview.changes);
+        assert_eq!(changed.archive_sha256, preview.archive_sha256);
+        assert_ne!(
+            changed.configuration_revision,
+            preview.configuration_revision
+        );
 
         symlink(&replaced, config.path().join("added.json"))?;
         assert!(matches!(
