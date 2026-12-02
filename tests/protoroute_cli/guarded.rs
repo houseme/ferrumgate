@@ -8,6 +8,8 @@ use tokio_tungstenite::{
 
 const PREVIEW: &str = "/api/protoroute/rules/012345abcdef/enable/preview";
 const RECEIPT: &str = "x-ferrumgate-protoroute-preview";
+const APPEND: &str = "/api/protoroute/rules/012345abcdef/listeners";
+const APPEND_PREVIEW: &str = "/api/protoroute/rules/012345abcdef/listeners/preview";
 
 #[tokio::test]
 async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation() -> Result<()> {
@@ -16,6 +18,8 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     let admin_reservation = TcpListener::bind("127.0.0.1:0").await?;
     let first_reservation = TcpListener::bind("127.0.0.1:0").await?;
     let second_reservation = TcpListener::bind("127.0.0.1:0").await?;
+    let extra_reservation = TcpListener::bind("127.0.0.1:0").await?;
+    let extra = extra_reservation.local_addr()?;
     let admin = admin_reservation.local_addr()?;
     let mut addresses = [
         first_reservation.local_addr()?,
@@ -145,6 +149,29 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     );
     assert_eq!(store.load_raw("protoroute")?, staged);
 
+    let (status, headers, _) =
+        exchange(admin, request(Method::GET, RULE_ROUTES, &Value::Null)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut update_routes = request(Method::PUT, RULE_ROUTES, &json!([]))?;
+    update_routes.headers_mut().insert(
+        header::IF_MATCH,
+        headers["x-ferrumgate-config-revision"].clone(),
+    );
+    assert_eq!(
+        exchange(admin, update_routes).await?.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        exchange(
+            admin,
+            request(Method::PUT, RULE_ENABLE, &json!({"enable":false}))?
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.load_raw("protoroute")?, staged);
+
     let occupied = TcpListener::bind(second).await?;
     assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
     assert!(management_ready(&mut logs).await?);
@@ -196,7 +223,7 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
     assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
     assert!(!management_ready(&mut logs).await?);
     assert_eq!(child.id(), pid);
-    for address in addresses {
+    let check_relay = async |address: SocketAddr| {
         timeout(DEADLINE, async {
             let mut client = TcpStream::connect(address).await?;
             const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: fixture.test\r\n\r\n";
@@ -207,35 +234,103 @@ async fn guarded_routing_recovers_a_partial_bind_and_confirms_a_live_generation(
             assert_eq!(&received, REQUEST);
             Ok::<_, anyhow::Error>(())
         })
-        .await??;
+        .await?
+    };
+    for address in addresses {
+        check_relay(address).await?;
     }
-    let (status, _, offer) = exchange(
-        admin,
-        request(Method::GET, "/api/system/confirm/offer", &Value::Null)?,
-    )
-    .await?;
+    let confirm = || async {
+        let (status, _, offer) = exchange(
+            admin,
+            request(Method::GET, "/api/system/confirm/offer", &Value::Null)?,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(offer["modules"], json!(["protoroute"]));
+        let proof = offer["confirmationProof"]
+            .as_str()
+            .context("confirmation proof")?;
+        timeout(DEADLINE, async {
+            let mut upgrade = format!("ws://{admin}/api/system/confirm/connect-versioned")
+                .into_client_request()?;
+            upgrade.headers_mut().insert(header::ORIGIN, origin.clone());
+            upgrade.headers_mut().insert(header::COOKIE, cookie.clone());
+            let (mut socket, _) = client_async(upgrade, TcpStream::connect(admin).await?).await?;
+            socket
+                .send(Message::text(format!("confirm:{proof}")))
+                .await?;
+            let result = socket.next().await.context("confirmation response")??;
+            assert_eq!(
+                serde_json::from_str::<Value>(result.to_text()?)?,
+                json!({"result":"confirmed"})
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?
+    };
+    confirm().await?;
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+
+    let body = json!({"port": extra.port()});
+    let append_preview = || request(Method::POST, APPEND_PREVIEW, &body);
+    let (status, headers, findings) = exchange(admin, append_preview()?).await?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(offer["modules"], json!(["protoroute"]));
-    let proof = offer["confirmationProof"]
-        .as_str()
-        .context("confirmation proof")?;
-    timeout(DEADLINE, async {
-        let mut upgrade =
-            format!("ws://{admin}/api/system/confirm/connect-versioned").into_client_request()?;
-        upgrade.headers_mut().insert(header::ORIGIN, origin.clone());
-        upgrade.headers_mut().insert(header::COOKIE, cookie.clone());
-        let (mut socket, _) = client_async(upgrade, TcpStream::connect(admin).await?).await?;
-        socket
-            .send(Message::text(format!("confirm:{proof}")))
-            .await?;
-        let result = socket.next().await.context("confirmation response")??;
-        assert_eq!(
-            serde_json::from_str::<Value>(result.to_text()?)?,
-            json!({"result":"confirmed"})
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    assert_eq!(findings[0]["module"], "protoroute");
+    assert!(!headers.contains_key(RECEIPT));
+    drop(extra_reservation);
+    assert_eq!(
+        exchange(admin, request(Method::POST, APPEND, &body)?)
+            .await?
+            .0,
+        StatusCode::PRECONDITION_REQUIRED,
+    );
+    let (status, headers, findings) = exchange(admin, append_preview()?).await?;
+    assert_eq!((status, findings), (StatusCode::OK, json!([])));
+    let append_receipt = headers.get(RECEIPT).context("listener append receipt")?;
+    let append = |body: &Value, receipt: &header::HeaderValue| {
+        let mut request = request(Method::POST, APPEND, body)?;
+        request
+            .headers_mut()
+            .insert("x-gately-confirm", "1".parse()?);
+        request.headers_mut().insert(RECEIPT, receipt.clone());
+        Ok::<_, anyhow::Error>(request)
+    };
+    assert_eq!(
+        exchange(
+            admin,
+            append(&json!({"port": first.port()}), append_receipt)?
+        )
+        .await?
+        .0,
+        StatusCode::CONFLICT,
+    );
+    let previous = store
+        .load_raw("protoroute")?
+        .context("active routing configuration")?;
+    let mut drifted = previous.clone();
+    drifted.push(b'\n');
+    store.write_raw("protoroute", &drifted)?;
+    assert_eq!(
+        exchange(admin, append(&body, append_receipt)?).await?.0,
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(store.load_raw("protoroute")?, Some(drifted));
+    let (_, headers, _) = exchange(admin, append_preview()?).await?;
+    let append_receipt = headers
+        .get(RECEIPT)
+        .context("fresh listener append receipt")?;
+    let (status, headers, result) = exchange(admin, append(&body, append_receipt)?).await?;
+    assert_eq!((status, result), (StatusCode::OK, json!({"ok":true})));
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert!(TcpStream::connect(extra).await.is_err());
+    check_relay(first).await?;
+    assert_eq!(exchange(admin, restart()?).await?.0, StatusCode::OK);
+    assert!(!management_ready(&mut logs).await?);
+    assert_eq!(child.id(), pid);
+    for address in [first, second, extra] {
+        check_relay(address).await?;
+    }
+    confirm().await?;
     assert!(fg_config::confirm::read_state(directory.path()).is_none());
     Ok(())
 }

@@ -19,7 +19,7 @@ use fg_auth::AccountManager;
 use fg_config::{ConfigStore, confirm::GuardedConfig};
 use fg_protoroute::{
     KnockProvider, Module,
-    model::{FileConfig, Net, Route, Rule, RuleFallback},
+    model::{FileConfig, Net, Protocol, Route, Rule, RuleFallback},
     routes::{CONFIG_NAME, EnableBody, rule_views},
     runtime::{Manager, RuleUpdate},
     validate::normalize_managed_with_knock,
@@ -31,9 +31,12 @@ use tokio::sync::Semaphore;
 
 const REVISION_HEADER: &str = "x-ferrumgate-config-revision";
 const ENABLE_PATH: &str = "/api/protoroute/rules/{key}/enable";
+const LISTENERS_PATH: &str = "/api/protoroute/rules/{key}/listeners";
 const PREVIEW_HEADER: &str = "x-ferrumgate-protoroute-preview";
 const ACTIVATION: &str = "x-ferrumgate-activation";
 const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:protoroute-enable:v1\0";
+const APPEND_DOMAIN: &[u8] = b"ferrumgate:protoroute-append-listener:v1\0";
+const LISTENER_BODY_MAX_BYTES: u64 = 1024;
 
 use super::listener_preflight::{preview_header, preview_mac, probe, receipt};
 
@@ -77,6 +80,11 @@ pub(super) fn mount(
     let previews = writers.clone();
     let preview_store = store.clone();
     let preview_knock = enable_knock.clone();
+    let append_store = store.clone();
+    let append_preview = writers.clone();
+    let append_writer = writers.clone();
+    let append_knock = enable_knock.clone();
+    let append_guarded = guarded.clone();
     router
         .route(
             Method::GET,
@@ -204,6 +212,94 @@ pub(super) fn mount(
                 set_rule_enable(store, writers, key, update.enable, enable_knock, receipt, timeout).await
             },
         )
+        .modeled_upload_route(
+            Method::POST,
+            "/api/protoroute/rules/{key}/listeners/preview",
+            "Preflight one additional TCP listener for an enabled loopback rule",
+            LISTENER_BODY_MAX_BYTES,
+            RouteModels::default()
+                .request::<ListenerAppend>()
+                .response::<Vec<RiskView>>()
+                .response_header(PREVIEW_HEADER, "Guarded save receipt when the additional loopback listener can bind")
+                .error_response(StatusCode::CONFLICT, "The port is already configured or the saved protocol routing configuration changed"),
+            {
+                let store = append_store.clone();
+                let knock = append_knock.clone();
+                move |Path(key): Path<String>, ApiJson(update): ApiJson<ListenerAppend>| async move {
+                    let signing_key = preview_key.ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "protocol routing preflight unavailable"))?;
+                    let permit = append_preview.try_acquire_owned().map_err(|_| busy())?;
+                    join_writer(tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        check_listener_append(&store, &key, update.port, knock.as_deref(), &signing_key)
+                    })).await
+                }
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            LISTENERS_PATH,
+            "Stage an additional loopback TCP listener from a direct administrator session",
+            LISTENER_BODY_MAX_BYTES,
+            RouteModels::default()
+                .request::<ListenerAppend>()
+                .optional_header(PREVIEW_HEADER, "Exact listener append receipt returned by preflight")
+                .optional_header(CONFIRM_HEADER, "Send 1 to stage a guarded restart")
+                .response_header(ACTIVATION, "The staged listener activates on restart")
+                .error_response(StatusCode::CONFLICT, "The candidate or configuration changed, another confirmation is pending, or protocol routing is disabled")
+                .error_response(StatusCode::PRECONDITION_REQUIRED, "A guarded listener append requires confirmation and its preflight receipt"),
+            move |accepted: Option<Extension<TcpAcceptedAt>>,
+                  source: Option<Extension<fg_net::ClientAddr>>,
+                  uri: Uri,
+                  headers: HeaderMap,
+                  Path(key): Path<String>,
+                  ApiJson(update): ApiJson<ListenerAppend>| async move {
+                let confirmation_required = || ApiError::new(
+                    StatusCode::PRECONDITION_REQUIRED,
+                    "guarded listener append requires confirmation and its preflight receipt",
+                );
+                if !confirmation_requested(&headers)? {
+                    return Err(confirmation_required());
+                }
+                let Some((settings, accounts)) = append_guarded else {
+                    return Err(ApiError::new(StatusCode::BAD_REQUEST, "guarded protocol routing staging is unavailable for this launch"));
+                };
+                if !settings.direct_confirmation_session(accepted, source, &uri, &headers, &accounts) {
+                    return Err(ApiError::new(StatusCode::FORBIDDEN, "direct administrator session required for save confirmation"));
+                }
+                let tag = preview_header(&headers, PREVIEW_HEADER, "invalid protocol routing preview receipt")?
+                    .ok_or_else(confirmation_required)?;
+                let signing_key = preview_key.ok_or_else(stale_receipt)?;
+                let settings = settings.snapshot();
+                if settings.disabled_modules.iter().any(|module| module == CONFIG_NAME) {
+                    return Err(ApiError::new(StatusCode::CONFLICT, "protocol routing is disabled in saved settings"));
+                }
+                let timeout = settings.confirm_timeout().ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "save confirmation is disabled"))?;
+                let permit = append_writer.try_acquire_owned().map_err(|_| busy())?;
+                join_writer(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let raw = load_routing_bytes(&append_store)?;
+                    if append_receipt_mac(&signing_key, &raw, &key, update.port).verify_slice(&tag).is_err() {
+                        return Err(stale_receipt());
+                    }
+                    let (document, _) = listener_append_candidate(&raw, &key, update.port, append_knock.as_deref())?;
+                    let result = append_store.save_listener_wait_restart(
+                        GuardedConfig::Protoroute, Some(&raw), &document, timeout,
+                    ).map_err(|_| internal("could not save routing configuration"))?
+                        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "routing configuration changed or confirmation is already pending"))?;
+                    let mut headers = HeaderMap::new();
+                    if result.changed {
+                        headers.insert(ACTIVATION, HeaderValue::from_static("restart"));
+                    }
+                    Ok((headers, Json(json!({"ok": true}))))
+                })).await
+            },
+        )
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListenerAppend {
+    port: u16,
 }
 
 fn revision(raw: &[u8]) -> HeaderValue {
@@ -291,27 +387,11 @@ async fn update_rule(
             }
         }))
         .await?;
-        let is_fallback = matches!(section, RuleUpdate::Fallback);
         let (saved, applied) = manager
             .save_rule_update(candidate, &key, section, async move {
                 join_writer(tokio::task::spawn_blocking(move || {
                     // Preserve the exact candidate used by guarded activation and rollback.
-                    let _confirmation = if is_fallback {
-                        let transaction = fg_config::confirm::lock_for_restore(store.dir())
-                            .map_err(|_| busy())?;
-                        if fg_config::confirm::read_status(store.dir())
-                            .map_err(|_| internal("could not read routing confirmation status"))?
-                            .is_some_and(|status| status.modules().any(|name| name == CONFIG_NAME))
-                        {
-                            return Err(ApiError::new(
-                                StatusCode::CONFLICT,
-                                "protocol routing has a pending confirmation",
-                            ));
-                        }
-                        Some(transaction)
-                    } else {
-                        None
-                    };
+                    let _confirmation = lock_unconfirmed_routing(&store)?;
                     let saved = store
                         .save_if_unchanged(CONFIG_NAME, Some(&raw), &document)
                         .map_err(|_| internal("could not save routing configuration"))?
@@ -372,6 +452,130 @@ fn stale_receipt() -> ApiError {
     )
 }
 
+fn lock_unconfirmed_routing(
+    store: &ConfigStore,
+) -> Result<fg_config::confirm::RestoreGuard<'_>, ApiError> {
+    let transaction = fg_config::confirm::lock_for_restore(store.dir()).map_err(|_| busy())?;
+    if fg_config::confirm::read_status(store.dir())
+        .map_err(|_| internal("could not read routing confirmation status"))?
+        .is_some_and(|status| status.modules().any(|name| name == CONFIG_NAME))
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "protocol routing has a pending confirmation",
+        ));
+    }
+    Ok(transaction)
+}
+
+fn check_listener_append(
+    store: &ConfigStore,
+    key: &str,
+    port: u16,
+    knock: Option<&dyn KnockProvider>,
+    signing_key: &[u8],
+) -> Result<(HeaderMap, Json<Vec<RiskView>>), ApiError> {
+    let raw = load_routing_bytes(store)?;
+    let (_, endpoint) = listener_append_candidate(&raw, key, port, knock)?;
+    let findings = probe(CONFIG_NAME, &["listenPorts"], vec![endpoint], Vec::new());
+    recheck_preflight(store, &raw)?;
+    let mut headers = HeaderMap::new();
+    if findings.is_empty() {
+        headers.insert(
+            PREVIEW_HEADER,
+            receipt(append_receipt_mac(signing_key, &raw, key, port)),
+        );
+    }
+    Ok((headers, Json(findings.iter().map(RiskView::from).collect())))
+}
+
+fn append_receipt_mac(
+    signing_key: &[u8],
+    raw: &[u8],
+    key: &str,
+    port: u16,
+) -> hmac::SimpleHmac<Sha256> {
+    preview_mac(
+        APPEND_DOMAIN,
+        signing_key,
+        Some(raw),
+        true,
+        &[key.to_owned(), port.to_string()],
+    )
+}
+
+fn listener_append_candidate(
+    raw: &[u8],
+    key: &str,
+    port: u16,
+    knock: Option<&dyn KnockProvider>,
+) -> Result<(Value, SocketAddr), ApiError> {
+    let config =
+        normalize_managed_with_knock(serde_json::from_slice(raw).map_err(|_| invalid())?, knock)
+            .map_err(|_| invalid())?;
+    let (index, rule) = config
+        .rules
+        .iter()
+        .enumerate()
+        .find(|(_, rule)| rule.key == key)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "routing rule does not exist"))?;
+    if !config.settings.enable || !rule.enable {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "protocol routing rule is disabled",
+        ));
+    }
+    let unsupported = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "listener append requires a non-zero port and one explicit loopback listener family with fixed upstream ports",
+        )
+    };
+    let ip = rule
+        .listen_address
+        .parse::<IpAddr>()
+        .ok()
+        .filter(IpAddr::is_loopback)
+        .ok_or_else(unsupported)?;
+    let fallback_ports = fg_protoroute::validate::parse_port_list(&rule.target_ports);
+    // Adding a port must not change the target selected by any old listener.
+    // Fixed targets also prevent a new loopback listener from forwarding to itself.
+    if port == 0
+        || rule.protocols.len() != 1
+        || rule.auto_firewall
+        || (!rule.target_addresses.is_empty()
+            && (fallback_ports.len() != 1 || fallback_ports.contains(&port)))
+        || rule
+            .routes
+            .iter()
+            .filter(|route| !route.disabled)
+            .any(|route| {
+                route.protocol == Protocol::Spa
+                    || (!route.target_addresses.is_empty()
+                        && (route.target_port == 0 || route.target_port == port))
+            })
+    {
+        return Err(unsupported());
+    }
+    if preview_endpoints(rule)?
+        .iter()
+        .any(|endpoint| endpoint.port() == port)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "listener port is already configured",
+        ));
+    }
+    let mut document: Value = serde_json::from_slice(raw).map_err(|_| invalid())?;
+    document["rules"][index]["listenPorts"] = json!(format!("{},{}", rule.listen_ports, port));
+    normalize_managed_with_knock(
+        serde_json::from_value(document.clone()).map_err(|_| invalid())?,
+        knock,
+    )
+    .map_err(|_| invalid())?;
+    Ok((document, SocketAddr::new(ip, port)))
+}
+
 fn check_rule_enable(
     store: &ConfigStore,
     key: &str,
@@ -391,15 +595,7 @@ fn check_rule_enable(
     } else {
         Vec::new()
     };
-    if !store
-        .raw_matches(CONFIG_NAME, Some(&raw))
-        .map_err(|_| internal("could not recheck protocol routing configuration"))?
-    {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "protocol routing configuration changed during preflight",
-        ));
-    }
+    recheck_preflight(store, &raw)?;
     let mut headers = HeaderMap::new();
     if findings.is_empty() {
         headers.insert(
@@ -414,6 +610,19 @@ fn check_rule_enable(
         );
     }
     Ok((headers, Json(findings.iter().map(RiskView::from).collect())))
+}
+
+fn recheck_preflight(store: &ConfigStore, raw: &[u8]) -> Result<(), ApiError> {
+    if store
+        .raw_matches(CONFIG_NAME, Some(raw))
+        .map_err(|_| internal("could not recheck protocol routing configuration"))?
+    {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::CONFLICT,
+        "protocol routing configuration changed during preflight",
+    ))
 }
 
 fn preview_endpoints(rule: &Rule) -> Result<Vec<SocketAddr>, ApiError> {
@@ -514,7 +723,10 @@ fn stage_rule_enable(
             &document,
             timeout,
         ),
-        None => store.save_if_unchanged(CONFIG_NAME, Some(raw), &document),
+        None => {
+            let _confirmation = lock_unconfirmed_routing(store)?;
+            store.save_if_unchanged(CONFIG_NAME, Some(raw), &document)
+        }
     };
     let saved = saved
         .map_err(|_| internal("could not save routing configuration"))?
@@ -577,6 +789,55 @@ fn candidate_rule_enable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_append_preserves_fixed_targets_and_other_fields() -> Result<()> {
+        let mut original = json!({"rules": [{
+            "key": "rule",
+            "name": "loopback relay",
+            "enable": true,
+            "protocols": ["tcp4"],
+            "listenAddress": "127.0.0.1",
+            "listenPorts": "18804",
+            "targetAddresses": ["127.0.0.1"],
+            "targetPorts": "18806",
+            "remark": "owner note",
+        }]});
+        let raw = serde_json::to_vec(&original)?;
+        let (saved, endpoint) =
+            listener_append_candidate(&raw, "rule", 18805, None).expect("eligible loopback rule");
+        assert_eq!(endpoint, SocketAddr::from(([127, 0, 0, 1], 18805)));
+        assert_eq!(
+            listener_append_candidate(&raw, "rule", 18804, None)
+                .expect_err("duplicate port")
+                .status,
+            StatusCode::CONFLICT,
+        );
+        assert_eq!(
+            listener_append_candidate(&raw, "rule", 18806, None)
+                .expect_err("same port as target")
+                .status,
+            StatusCode::BAD_REQUEST,
+        );
+        original["rules"][0]["listenPorts"] = json!("18804,18805");
+        assert_eq!(saved, original);
+        original["rules"][0]["targetPorts"] = json!("18806,18807");
+        assert_eq!(
+            listener_append_candidate(&serde_json::to_vec(&original)?, "rule", 18808, None)
+                .expect_err("positional fallback")
+                .status,
+            StatusCode::BAD_REQUEST,
+        );
+        original["rules"][0]["targetPorts"] = json!("18806");
+        original["rules"][0]["listenAddress"] = json!("0.0.0.0");
+        assert_eq!(
+            listener_append_candidate(&serde_json::to_vec(&original)?, "rule", 18808, None)
+                .expect_err("non-loopback listener")
+                .status,
+            StatusCode::BAD_REQUEST,
+        );
+        Ok(())
+    }
 
     #[test]
     fn staged_activation_rejects_stale_configuration() -> Result<()> {

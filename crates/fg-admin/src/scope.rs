@@ -260,6 +260,15 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     {
         return Access::SessionOnly;
     }
+    if *method == Method::POST
+        && module == "protoroute"
+        && tail
+            .strip_prefix("rules/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(key, action)| !key.is_empty() && action == "listeners")
+    {
+        return Access::SessionOnly;
+    }
     if read
         && module == "webservice"
         && tail
