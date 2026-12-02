@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 use web_sys::SubmitEvent;
 
-use super::{TaskStatus, Tool, status};
+use super::{TaskStatus, Tool, job_path, status};
 use crate::api::{self, Error};
 
 const MAX_RECORDS: usize = 16;
@@ -125,14 +125,6 @@ fn valid_dns_labels(name: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         })
-}
-
-fn job_path(id: &str) -> Option<String> {
-    (id.len() == 12
-        && id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
-    .then(|| format!("api/nettools/tasks/{id}"))
 }
 
 #[derive(Serialize)]

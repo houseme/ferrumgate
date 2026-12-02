@@ -1,4 +1,5 @@
 mod dns_query;
+mod loopback;
 
 use std::fmt;
 
@@ -22,24 +23,47 @@ struct Capabilities {
     max_tasks: u32,
     max_task_lines: u32,
     query_timeout_seconds: u64,
+    loopback_ping_timeout_seconds: Option<u64>,
+    loopback_ping_families: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Tool {
     Dns,
+    Ping,
     #[serde(other)]
     Unknown,
 }
 
 impl Capabilities {
     fn protocol(&self) -> &'static str {
-        if self.tools.iter().any(|tool| matches!(tool, Tool::Dns)) {
-            "DNS（UDP）"
-        } else {
-            "未提供"
+        match (
+            self.tools.iter().any(|tool| matches!(tool, Tool::Dns)),
+            self.loopback().is_some(),
+        ) {
+            (true, true) => "DNS（UDP）、回环 ICMP",
+            (true, false) => "DNS（UDP）",
+            (false, true) => "回环 ICMP",
+            (false, false) => "未提供",
         }
     }
+
+    fn loopback(&self) -> Option<loopback::Capabilities> {
+        self.tools.iter().find(|tool| matches!(tool, Tool::Ping))?;
+        loopback::Capabilities::from_settings(
+            self.loopback_ping_timeout_seconds?,
+            self.loopback_ping_families.as_deref(),
+        )
+    }
+}
+
+fn job_path(id: &str) -> Option<String> {
+    (id.len() == 12
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+    .then(|| format!("api/nettools/tasks/{id}"))
 }
 
 #[derive(Deserialize)]
@@ -68,6 +92,7 @@ enum TaskStatus {
 struct TaskSummary {
     total: usize,
     dns: usize,
+    ping: usize,
     running: usize,
     done: usize,
     failed: usize,
@@ -93,8 +118,10 @@ impl<'de> Deserialize<'de> for TaskSummary {
                         return Err(de::Error::invalid_length(counts.total + 1, &self));
                     }
                     counts.total += 1;
-                    if matches!(task.kind, Tool::Dns) {
-                        counts.dns += 1;
+                    match task.kind {
+                        Tool::Dns => counts.dns += 1,
+                        Tool::Ping => counts.ping += 1,
+                        Tool::Unknown => {}
                     }
                     match task.status {
                         TaskStatus::Running => counts.running += 1,
@@ -126,14 +153,16 @@ pub fn NetToolsView(administrator: bool) -> impl IntoView {
     let capabilities =
         Action::new_local(|_: &()| api::get::<Capabilities>("api/nettools/settings"));
     let tasks = Action::new_local(|_: &()| api::get::<TaskInventory>("api/nettools/tasks"));
+    let loopback_pending = RwSignal::new(false);
     view! {
         <section class="module-panel nettools-view" aria-labelledby="nettools-heading"
             aria-busy=move || capabilities.pending().get().to_string()>
             <div class="overview-heading">
                 <h2 id="nettools-heading">"网络诊断能力"</h2>
-                <button type="button" class="quiet" disabled=move || capabilities.pending().get()
+                <button type="button" class="quiet"
+                    disabled=move || capabilities.pending().get() || loopback_pending.get()
                     on:click=move |_| {
-                        if !capabilities.pending().get_untracked() {
+                        if !capabilities.pending().get_untracked() && !loopback_pending.get_untracked() {
                             capabilities.dispatch(());
                         }
                     }>
@@ -152,7 +181,15 @@ pub fn NetToolsView(administrator: bool) -> impl IntoView {
                     capabilities.value().with(|snapshot| match snapshot.as_ref() {
                         None => ().into_any(),
                         Some(Err(error)) => status(notice(error, "此实例未提供网络诊断能力接口。")).into_any(),
-                        Some(Ok(capabilities)) => details(capabilities).into_any(),
+                        Some(Ok(capabilities)) => view! {
+                            {details(capabilities)}
+                            {match capabilities.loopback() {
+                                Some(supported) => view! {
+                                    <loopback::LoopbackView administrator supported pending=loopback_pending/>
+                                }.into_any(),
+                                None => status("此实例未提供固定回环诊断。").into_any(),
+                            }}
+                        }.into_any(),
                     })
                 }}
             </div>
@@ -196,11 +233,12 @@ fn task_details(tasks: &TaskSummary) -> AnyView {
     if tasks.total == 0 {
         return status("暂无网络诊断任务。").into_any();
     }
-    let other = tasks.total - tasks.dns;
+    let other = tasks.total - tasks.dns - tasks.ping;
     view! {
         <dl class="metrics system-details">
             <div><dt>"任务记录"</dt><dd>{tasks.total}</dd></div>
             <div><dt>"DNS 任务"</dt><dd>{tasks.dns}</dd></div>
+            { (tasks.ping > 0).then(|| view! { <div><dt>"回环任务"</dt><dd>{tasks.ping}</dd></div> }) }
             { (other > 0).then(|| view! { <div><dt>"其他类型"</dt><dd>{other}</dd></div> }) }
             <div><dt>"运行中"</dt><dd>{tasks.running}</dd></div>
             <div><dt>"已完成"</dt><dd>{tasks.done}</dd></div>
@@ -269,16 +307,40 @@ mod tests {
                 {"kind":"dns","status":"done","lines":["A 192.0.2.1"]},
                 {"kind":"dns","status":"failed","error":"fixture-private-error"},
                 {"kind":"dns","status":"cancelled"},
+                {"kind":"ping","status":"done","lines":["::1 0.125 ms"]},
                 {"kind":"fixture-unknown","status":"fixture-unknown"}
             ]}"#,
         )
         .unwrap();
         let tasks = inventory.tasks;
-        assert_eq!((tasks.total, tasks.dns, tasks.unknown), (5, 4, 1));
+        assert_eq!(
+            (tasks.total, tasks.dns, tasks.ping, tasks.unknown),
+            (6, 4, 1, 1)
+        );
         assert_eq!(
             (tasks.running, tasks.done, tasks.failed, tasks.cancelled),
-            (1, 1, 1, 1)
+            (1, 2, 1, 1)
         );
+    }
+
+    #[test]
+    fn loopback_requires_both_the_advertised_tool_and_a_timeout() {
+        let decode = |tools, timeout| {
+            serde_json::from_value::<Capabilities>(serde_json::json!({
+                "tools": tools,
+                "resolverConfigured": false,
+                "maxRunning": 16,
+                "maxTasks": 200,
+                "maxTaskLines": 100,
+                "queryTimeoutSeconds": 6,
+                "loopbackPingTimeoutSeconds": timeout,
+                "loopbackPingFamilies": ["ipv4", "ipv6"]
+            }))
+            .unwrap()
+        };
+        assert_eq!(decode(vec!["ping"], Some(2)).protocol(), "回环 ICMP");
+        assert!(decode(vec!["dns"], Some(2)).loopback().is_none());
+        assert!(decode(vec!["ping"], None).loopback().is_none());
     }
 
     #[test]
