@@ -8,6 +8,7 @@
 //! - `GET /api/storage/mounts/{key}/secrets`
 //! - `POST /api/storage/mounts/{key}/test`
 //! - `POST /api/storage/mounts/{key}/webdav-check` (fixed HTTPS collection check)
+//! - `POST /api/storage/mounts/{key}/webdav-list` (read-only fixed HTTPS collection members)
 //! - `POST /api/storage/mounts/test`
 //! - `POST /api/storage/mounts-delete`
 //! - `PUT /api/storage/mounts-enable`
@@ -66,7 +67,7 @@ use crate::{
     validate,
 };
 
-/// The production surface includes confined local operations and a fixed WebDAV root check.
+/// The production surface includes confined local operations and fixed WebDAV root reads.
 pub(crate) fn mount_admin(
     router: ApiRouter,
     manager: Arc<StorageManager>,
@@ -76,17 +77,32 @@ pub(crate) fn mount_admin(
     let inventory = manager.clone();
     let listing = manager.clone();
     let list_budget = budget.clone();
-    let remote = manager.clone();
-    let remote_budget = budget.clone();
-    let router = router.upload_route(
-        Method::POST,
-        "/api/storage/mounts/{key}/webdav-check",
-        "Check an enabled read-only mount's configured HTTPS WebDAV collection",
-        1,
-        move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| {
-            managed_webdav_check(remote, remote_budget, outbound, path, uri, body)
-        },
-    );
+    let mut router = router;
+    for (path, description, operation) in [
+        (
+            "/api/storage/mounts/{key}/webdav-check",
+            "Check an enabled read-only mount's configured HTTPS WebDAV collection",
+            WebDavRootOperation::Check,
+        ),
+        (
+            "/api/storage/mounts/{key}/webdav-list",
+            "List direct members of an enabled read-only mount's configured HTTPS WebDAV root",
+            WebDavRootOperation::List,
+        ),
+    ] {
+        let remote = manager.clone();
+        let remote_budget = budget.clone();
+        let outbound = outbound.clone();
+        router = router.upload_route(
+            Method::POST,
+            path,
+            description,
+            1,
+            move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| {
+                managed_webdav_root(remote, remote_budget, outbound, path, uri, body, operation)
+            },
+        );
+    }
     #[cfg(unix)]
     let router = {
         use fg_admin::ApiJson;
@@ -568,13 +584,20 @@ async fn managed_test_mount(
     }
 }
 
-async fn managed_webdav_check(
+#[derive(Clone, Copy)]
+enum WebDavRootOperation {
+    Check,
+    List,
+}
+
+async fn managed_webdav_root(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
     outbound: Option<watch::Receiver<Arc<Settings>>>,
     path: Result<Path<String>, PathRejection>,
     uri: Uri,
     body: Bytes,
+    operation: WebDavRootOperation,
 ) -> Response {
     use std::time::Duration;
 
@@ -585,7 +608,7 @@ async fn managed_webdav_check(
     if uri.query().is_some() || !body.is_empty() {
         return bad_request("WebDAV check accepts only the configured mount key");
     }
-    let mount = match manager.managed_webdav_mount(&key) {
+    let (mount, max_entries) = match manager.managed_webdav_mount(&key) {
         Ok(mount) => mount,
         Err(error) => return fs_error_response(error),
     };
@@ -606,17 +629,32 @@ async fn managed_webdav_check(
     let Ok(_permit) = budget.try_acquire_owned() else {
         return managed_busy();
     };
+    let request = async {
+        use crate::fs::webdav::{check_managed_root, list_managed_root};
+        match operation {
+            WebDavRootOperation::Check => {
+                check_managed_root(&mount).await?;
+                Ok(json!({"ok": true, "kind": "webdav", "readOnly": true}))
+            }
+            WebDavRootOperation::List => {
+                let entries = list_managed_root(&mount, max_entries).await?;
+                Ok(json!({"kind": "webdav", "readOnly": true, "entries": entries}))
+            }
+        }
+    };
     tokio::select! {
         biased;
         _ = policy.wait_for(|settings| settings.restrict_outbound) => restricted(),
-        result = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::fs::webdav::check_managed_root(&mount),
-        ) => match result {
-            Ok(Ok(())) => Json(json!({"ok": true, "kind": "webdav", "readOnly": true})).into_response(),
+        result = tokio::time::timeout(Duration::from_secs(5), request) => match result {
+            Ok(Ok(response)) => Json(response).into_response(),
             Ok(Err(error)) => fs_error_response(error),
-            Err(_) => fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, "WebDAV root check timed out")
-                .into_response(),
+            Err(_) => {
+                let message = match operation {
+                    WebDavRootOperation::Check => "WebDAV root check timed out",
+                    WebDavRootOperation::List => "WebDAV root listing timed out",
+                };
+                fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, message).into_response()
+            }
         },
     }
 }

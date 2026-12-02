@@ -124,7 +124,7 @@ fn token(manager: &TokenManager, level: &str) -> Result<String> {
 }
 
 #[tokio::test]
-async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancels() -> Result<()> {
+async fn directory_storage_webdav_reads_one_https_collection_and_cancels() -> Result<()> {
     use std::convert::Infallible;
 
     use hyper::{Response, server::conn::http1, service::service_fn};
@@ -135,8 +135,18 @@ async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancel
     const REDIRECT: u8 = 2;
     const FOREIGN: u8 = 3;
     const LARGE: u8 = 4;
+    const LIST_READY: u8 = 5;
+    const LIST_FOREIGN: u8 = 6;
+    const LIST_NESTED: u8 = 7;
+    const LIST_ENCODED: u8 = 8;
+    const LIST_DUPLICATE: u8 = 9;
+    const LIST_MANY: u8 = 10;
+    const LIST_HOLD: u8 = 11;
     const CHECK: &str = "/api/storage/mounts/dav/webdav-check";
+    const LIST: &str = "/api/storage/mounts/dav/webdav-list";
     const ROOT_XML: &str = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+    const FILE_XML: &str = r#"<D:response><D:href>/dav/report%20%26%20notes.txt</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>19</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#;
+    const DIR_XML: &str = r#"<D:response><D:href>sub/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"#;
     let fixture = tempfile::tempdir()?;
     let store = ConfigStore::open(fixture.path())?;
     store.save(
@@ -166,6 +176,7 @@ async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancel
                         TokioIo::new(stream),
                         service_fn(move |request: Request<hyper::body::Incoming>| {
                             let mode = mode.load(Ordering::Relaxed);
+                            let depth = if mode >= LIST_READY { "1" } else { "0" };
                             let valid = request.method().as_str() == "PROPFIND"
                                 && request
                                     .uri()
@@ -174,14 +185,14 @@ async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancel
                                 && request
                                     .headers()
                                     .get("depth")
-                                    .is_some_and(|value| value == "0")
+                                    .is_some_and(|value| value == depth)
                                 && request
                                     .headers()
                                     .get(header::AUTHORIZATION)
                                     .is_some_and(|value| value == "Basic dXNlcjpwYXNz");
                             let _ = seen.send((mode, valid));
                             async move {
-                                if mode == HOLD {
+                                if matches!(mode, HOLD | LIST_HOLD) {
                                     std::future::pending::<()>().await;
                                 }
                                 let mut answer =
@@ -198,6 +209,30 @@ async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancel
                                         "<D:href>https://other.example.test/dav/",
                                     ),
                                     LARGE => "a".repeat(64 * 1024 + 1),
+                                    LIST_READY..=LIST_MANY => {
+                                        let file =
+                                            match mode {
+                                                LIST_FOREIGN => FILE_XML.replace(
+                                                    "/dav/report",
+                                                    "https://other.example.test/dav/report",
+                                                ),
+                                                LIST_NESTED => FILE_XML
+                                                    .replace("/dav/report", "/dav/sub/report"),
+                                                LIST_ENCODED => FILE_XML
+                                                    .replace("/dav/report", "/dav/sub%2Freport"),
+                                                _ => FILE_XML.to_owned(),
+                                            };
+                                        let extra = match mode {
+                                            LIST_DUPLICATE => {
+                                                FILE_XML.replace("report%20", "%72eport%20")
+                                            }
+                                            LIST_MANY => FILE_XML.replace("report", "other"),
+                                            _ => String::new(),
+                                        };
+                                        let root =
+                                            ROOT_XML.strip_suffix("</D:multistatus>").unwrap();
+                                        format!("{root}{file}{DIR_XML}{extra}</D:multistatus>")
+                                    }
                                     _ => ROOT_XML.to_owned(),
                                 };
                                 Ok::<_, Infallible>(
@@ -220,7 +255,7 @@ async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancel
     let target = format!("https://{peer_addr}/dav");
     store.save(
         "storage",
-        &json!({"mounts":[
+        &json!({"maxListEntries":2,"mounts":[
             mount("dav", target.clone(), true, false),
             mount("plain", format!("http://{peer_addr}/dav"), true, false),
             mount("skipped", target.clone(), true, true),
@@ -276,6 +311,10 @@ async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancel
     assert_eq!(check(CHECK, None).await?.0, StatusCode::UNAUTHORIZED);
     assert_eq!(check(CHECK, Some(&reader)).await?.0, StatusCode::FORBIDDEN);
     assert_eq!(check(CHECK, Some(&writer)).await?.0, StatusCode::FORBIDDEN);
+    assert!(traffic.try_recv().is_err());
+    assert_eq!(check(LIST, None).await?.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(check(LIST, Some(&reader)).await?.0, StatusCode::FORBIDDEN);
+    assert_eq!(check(LIST, Some(&writer)).await?.0, StatusCode::FORBIDDEN);
     assert!(traffic.try_recv().is_err());
 
     let set_restricted = |restricted| {
@@ -359,6 +398,61 @@ async fn directory_storage_webdav_check_confirms_one_https_collection_and_cancel
     };
     tokio::try_join!(check_inflight, restrict_after_request)?;
     assert_eq!(check(CHECK, Some(&writer)).await?.0, StatusCode::FORBIDDEN);
+    assert!(traffic.try_recv().is_err());
+
+    set_restricted(false).await?;
+    mode.store(LIST_READY, Ordering::Relaxed);
+    let (status, _, body) = check(LIST, Some(&writer)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"kind":"webdav","readOnly":true,"entries":[
+            {"name":"report & notes.txt","isDir":false,"size":19},
+            {"name":"sub","isDir":true,"size":null}
+        ]})
+    );
+    assert_eq!(traffic.try_recv()?, (LIST_READY, true));
+    for rejected in [
+        LIST_FOREIGN,
+        LIST_NESTED,
+        LIST_ENCODED,
+        LIST_DUPLICATE,
+        LIST_MANY,
+    ] {
+        mode.store(rejected, Ordering::Relaxed);
+        let (status, _, body) = check(LIST, Some(&writer)).await?;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{rejected}");
+        let body = std::str::from_utf8(&body)?;
+        assert!(!body.contains("report") && !body.contains("other.example.test"));
+        assert_eq!(traffic.try_recv()?, (rejected, true));
+    }
+    let (status, _, _) = request(admin, Method::POST, LIST, Some(&writer), None, Some("x")).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let query = format!("{LIST}?path=sub");
+    assert_eq!(
+        check(&query, Some(&writer)).await?.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(traffic.try_recv().is_err());
+
+    mode.store(LIST_HOLD, Ordering::Relaxed);
+    let listing = async {
+        let (status, _, _) = check(LIST, Some(&writer)).await?;
+        anyhow::ensure!(
+            status == StatusCode::FORBIDDEN,
+            "in-flight listing was not canceled"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let restrict_after_listing = async {
+        assert_eq!(
+            timeout(DEADLINE, traffic.recv()).await?,
+            Some((LIST_HOLD, true))
+        );
+        set_restricted(true).await
+    };
+    tokio::try_join!(listing, restrict_after_listing)?;
+    assert_eq!(check(LIST, Some(&writer)).await?.0, StatusCode::FORBIDDEN);
     assert!(traffic.try_recv().is_err());
 
     fgate.kill().await?;

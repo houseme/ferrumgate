@@ -4,6 +4,7 @@
 //! (with `Range`), streaming `PUT`, `MKCOL`, `MOVE`, and `DELETE`.
 
 use std::{
+    collections::HashSet,
     io,
     pin::Pin,
     task::{Context, Poll},
@@ -62,9 +63,43 @@ const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 
 const CHECK_BODY_LIMIT: usize = 64 * 1024;
 const CHECK_CA_LIMIT: usize = 16 * 1024;
+const MANAGED_LIST_LIMIT: usize = 256;
+const MANAGED_MEMBER_NAME_LIMIT: usize = 255;
+const MANAGED_LIST_BODY: &str = r#"<D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/></D:prop></D:propfind>"#;
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManagedDavEntry {
+    name: String,
+    is_dir: bool,
+    size: Option<u64>,
+}
 
 /// Checks the one configured HTTPS collection without opening a general remote filesystem.
 pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
+    let (target, xml) = managed_root_propfind(mount, "0", PROPFIND_BODY).await?;
+    let collection = extract_first_element(&xml, "multistatus").is_some_and(|multistatus| {
+        extract_all_elements(&multistatus, "response")
+            .iter()
+            .any(|entry| confirms_collection(entry, &target))
+    });
+    collection.then_some(()).ok_or_else(check_failed)
+}
+
+/// Lists only the directly addressed members of the configured HTTPS root.
+pub(crate) async fn list_managed_root(
+    mount: &Mount,
+    max_entries: usize,
+) -> Result<Vec<ManagedDavEntry>, FsError> {
+    let (target, xml) = managed_root_propfind(mount, "1", MANAGED_LIST_BODY).await?;
+    parse_managed_list(&xml, &target, max_entries.min(MANAGED_LIST_LIMIT))
+}
+
+async fn managed_root_propfind(
+    mount: &Mount,
+    depth: &'static str,
+    body: &'static str,
+) -> Result<(Url, String), FsError> {
     let mut target = validate::validate_webdav_url(&mount.url).map_err(|_| invalid_check_url())?;
     if target.scheme() != "https"
         || !target.username().is_empty()
@@ -100,9 +135,9 @@ pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
     let method = Method::from_bytes(b"PROPFIND").map_err(|_| check_failed())?;
     let mut request = client
         .request(method, target.clone())
-        .header("Depth", "0")
+        .header("Depth", depth)
         .header(CONTENT_TYPE, "application/xml; charset=utf-8")
-        .body(PROPFIND_BODY);
+        .body(body);
     if !mount.username.is_empty() || !mount.password.is_empty() {
         request = request.basic_auth(&mount.username, Some(&mount.password));
     }
@@ -121,13 +156,120 @@ pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    let xml = std::str::from_utf8(&bytes).map_err(|_| check_failed())?;
-    let collection = extract_first_element(xml, "multistatus").is_some_and(|multistatus| {
-        extract_all_elements(&multistatus, "response")
-            .iter()
-            .any(|entry| confirms_collection(entry, &target))
-    });
-    collection.then_some(()).ok_or_else(check_failed)
+    Ok((
+        target,
+        String::from_utf8(bytes).map_err(|_| check_failed())?,
+    ))
+}
+
+fn parse_managed_list(
+    xml: &str,
+    target: &Url,
+    max_entries: usize,
+) -> Result<Vec<ManagedDavEntry>, FsError> {
+    let multistatus = extract_first_element(xml, "multistatus").ok_or_else(check_failed)?;
+    let mut saw_root = false;
+    let mut names = HashSet::new();
+    let mut entries = Vec::new();
+    for response in extract_all_elements(&multistatus, "response") {
+        let href = managed_member_href(&response, target)?;
+        let (is_dir, size) = managed_member_properties(&response)?;
+        if href.path() == target.path() || target.path().strip_suffix('/') == Some(href.path()) {
+            if saw_root || !is_dir {
+                return Err(check_failed());
+            }
+            saw_root = true;
+            continue;
+        }
+        let segment = href
+            .path()
+            .strip_prefix(target.path())
+            .ok_or_else(check_failed)?;
+        let segment = segment.strip_suffix('/').unwrap_or(segment);
+        if segment.is_empty() || segment.contains('/') {
+            return Err(check_failed());
+        }
+        let name = percent_decode_str(segment)
+            .decode_utf8()
+            .map_err(|_| check_failed())?
+            .into_owned();
+        if name.len() > MANAGED_MEMBER_NAME_LIMIT
+            || entries.len() >= max_entries
+            || !names.insert(name.clone())
+        {
+            return Err(check_failed());
+        }
+        entries.push(ManagedDavEntry { name, is_dir, size });
+    }
+    saw_root.then_some(entries).ok_or_else(check_failed)
+}
+
+fn managed_member_href(response: &str, target: &Url) -> Result<Url, FsError> {
+    let mut hrefs = extract_all_elements(response, "href").into_iter();
+    let raw = hrefs.next().ok_or_else(check_failed)?;
+    let href = unescape_xml(raw.trim());
+    // Check the reference before URL resolution can normalize dot segments.
+    if hrefs.next().is_some()
+        || href.is_empty()
+        || raw.contains('<')
+        || href.contains(['?', '#', '\\'])
+        || href.chars().any(char::is_control)
+        || href.split('/').any(|segment| {
+            percent_decode_str(segment)
+                .decode_utf8()
+                .map_or(true, |segment| {
+                    matches!(segment.as_ref(), "." | "..")
+                        || segment.contains(['/', '\\'])
+                        || segment.chars().any(char::is_control)
+                })
+        })
+    {
+        return Err(check_failed());
+    }
+    let href = target.join(&href).map_err(|_| check_failed())?;
+    if href.origin() != target.origin()
+        || !href.username().is_empty()
+        || href.password().is_some()
+        || href.query().is_some()
+        || href.fragment().is_some()
+    {
+        return Err(check_failed());
+    }
+    Ok(href)
+}
+
+fn managed_member_properties(response: &str) -> Result<(bool, Option<u64>), FsError> {
+    let mut kind = None;
+    let mut size = None;
+    for part in extract_all_elements(response, "propstat") {
+        if !extract_first_element(&part, "status")
+            .is_some_and(|status| status.split_ascii_whitespace().nth(1) == Some("200"))
+        {
+            continue;
+        }
+        let props = extract_first_element(&part, "prop").ok_or_else(check_failed)?;
+        if let Some(resource_type) = extract_first_element(&props, "resourcetype") {
+            let is_dir = has_element(&resource_type, "collection");
+            if (!is_dir && !resource_type.trim().is_empty())
+                || kind
+                    .replace(is_dir)
+                    .is_some_and(|previous| previous != is_dir)
+            {
+                return Err(check_failed());
+            }
+        }
+        if let Some(length) = extract_first_element(&props, "getcontentlength") {
+            let length = length.trim().parse().map_err(|_| check_failed())?;
+            if size
+                .replace(length)
+                .is_some_and(|previous| previous != length)
+            {
+                return Err(check_failed());
+            }
+        }
+    }
+    let is_dir = kind.ok_or_else(check_failed)?;
+    Ok((is_dir, if is_dir { None } else { size }))
 }
 
 fn confirms_collection(entry: &str, target: &Url) -> bool {
