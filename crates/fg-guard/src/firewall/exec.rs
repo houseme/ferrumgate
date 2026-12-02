@@ -61,19 +61,29 @@ mod unsupported {
 pub(crate) use unsupported::detect;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::detect;
+pub(crate) use linux::{detect, detect_owned};
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn detect_owned(
+    _dir: &std::path::Path,
+    _protected: &[ipnet::IpNet],
+) -> Result<std::sync::Arc<dyn super::BanBackend>, super::FwUnavailable> {
+    Err(super::FwUnavailable::not_linux())
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use sha2::{Digest, Sha256};
     use std::{
         collections::BTreeMap,
+        fs::{File, OpenOptions},
         io::{Read as _, Write as _},
-        os::unix::fs::PermissionsExt,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
         path::{Path, PathBuf},
         process::{Command, Stdio},
         sync::Arc,
         thread,
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime},
     };
 
     use super::super::{
@@ -84,6 +94,285 @@ mod linux {
     /// nftables backend: scripts go to `nft -f -` on stdin.
     struct NftBackend {
         nft: PathBuf,
+    }
+
+    // A managed instance owns a single table in its current network namespace.
+    // Use a chain marker because nft 1.0.6 does not include table comments in JSON.
+    struct OwnedNftBackend {
+        nft: PathBuf,
+        table: String,
+        protected: Vec<ipnet::IpNet>,
+        _lock: File,
+    }
+
+    impl OwnedNftBackend {
+        fn read(&self) -> Result<Option<(u64, String)>, FwError> {
+            let raw = match run_owned(
+                None,
+                &self.nft,
+                &["-ja", "list", "table", "inet", &self.table],
+            ) {
+                Ok(raw) => raw,
+                Err(FwError::CommandFailed(message)) if missing_table(&message) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let value: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|error| FwError::Parse(error.to_string()))?;
+            let items = value["nftables"]
+                .as_array()
+                .ok_or_else(|| FwError::Parse("missing nftables array".into()))?;
+            let handle = items
+                .iter()
+                .filter_map(|item| item.get("table"))
+                .find_map(|table| {
+                    (table["family"] == "inet" && table["name"] == self.table)
+                        .then(|| table["handle"].as_u64())
+                        .flatten()
+                });
+            let owned = items
+                .iter()
+                .filter_map(|item| item.get("chain"))
+                .any(|chain| {
+                    chain["family"] == "inet"
+                        && chain["table"] == self.table
+                        && chain["name"] == render::OWNER_CHAIN
+                        && chain.get("hook").is_none()
+                });
+            match (handle, owned) {
+                (Some(handle), true) => Ok(Some((handle, raw))),
+                _ => Err(FwError::CommandFailed(
+                    "nftables table has no FerrumGate ownership marker".into(),
+                )),
+            }
+        }
+    }
+
+    impl BanBackend for OwnedNftBackend {
+        fn kind(&self) -> Option<FwBackend> {
+            Some(FwBackend::Nftables)
+        }
+
+        fn atomic_replacement(&self) -> bool {
+            true
+        }
+
+        fn rules_text(&self, elements: &[FwElement]) -> String {
+            render::table_script(
+                &self.table,
+                elements,
+                Some((&self.protected, SystemTime::now())),
+            )
+        }
+
+        fn rules_present(&self) -> Result<bool, FwError> {
+            match self.read()? {
+                Some((_, raw)) => Ok(render::parse_guard_table(&raw)?.rules_present()),
+                None => Ok(false),
+            }
+        }
+
+        fn apply_full(&self, elements: &[FwElement]) -> Result<(), FwError> {
+            let mut script = String::new();
+            if let Some((handle, _)) = self.read()? {
+                script.push_str(&format!("delete table inet handle {handle}\n"));
+            }
+            // Exclusive creation and handle-based deletion share one nft transaction.
+            script.push_str(&format!("create table inet {}\n", self.table));
+            script.push_str(&self.rules_text(elements));
+            run_owned(Some(&script), &self.nft, &["-f", "-"]).map(|_| ())
+        }
+
+        fn add_elements(&self, _elements: &[FwElement]) -> Result<(), FwError> {
+            Err(FwError::Unsupported)
+        }
+
+        fn del_elements(&self, _elements: &[FwElement]) -> Result<(), FwError> {
+            Err(FwError::Unsupported)
+        }
+
+        fn read_counters(&self) -> Result<BTreeMap<String, u64>, FwError> {
+            match self.read()? {
+                Some((_, raw)) => Ok(render::parse_guard_table(&raw)?.counters),
+                None => Ok(BTreeMap::new()),
+            }
+        }
+
+        fn remove_all(&self) -> Result<(), FwError> {
+            if let Some((handle, _)) = self.read()? {
+                let script = format!("delete table inet handle {handle}\n");
+                run_owned(Some(&script), &self.nft, &["-f", "-"])?;
+            }
+            Ok(())
+        }
+    }
+
+    pub(crate) fn detect_owned(
+        dir: &Path,
+        protected: &[ipnet::IpNet],
+    ) -> Result<Arc<dyn BanBackend>, FwUnavailable> {
+        let nft = look_path("nft").ok_or_else(FwUnavailable::no_nft)?;
+        match run_owned(None, &nft, &["list", "tables"]) {
+            Ok(_) => {}
+            Err(FwError::Permission) => return Err(FwUnavailable::no_permission()),
+            Err(_) => return Err(FwUnavailable::kernel_no_nf_tables()),
+        }
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(".guard-nft.lock"))
+            .map_err(|_| FwUnavailable::new("owner_lock", "guard.fwhint.owner_lock"))?;
+        if !lock.metadata().is_ok_and(|metadata| metadata.is_file()) || lock.try_lock().is_err() {
+            return Err(FwUnavailable::new("owner_lock", "guard.fwhint.owner_lock"));
+        }
+        Ok(Arc::new(OwnedNftBackend {
+            nft,
+            table: owned_table_name(dir),
+            protected: protected.to_vec(),
+            _lock: lock,
+        }))
+    }
+
+    fn owned_table_name(dir: &Path) -> String {
+        let digest = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+        format!("fg_guard_{}", hex::encode(&digest[..12]))
+    }
+
+    #[cfg(test)]
+    #[tokio::test]
+    #[ignore = "requires nftables and CAP_NET_ADMIN in an isolated Linux network namespace"]
+    async fn managed_firewall_kernel_lifecycle() -> anyhow::Result<()> {
+        use fg_config::ConfigStore;
+        use fg_core::{events::EventBus, module::Module};
+        use tokio::sync::watch;
+
+        let config_dir = tempfile::tempdir()?;
+        let store = ConfigStore::open(config_dir.path())?;
+        store.save(
+            "guard",
+            &serde_json::json!({
+                "settings": {"enable": true, "firewall": true}
+            }),
+        )?;
+        let guard = crate::ManagedGuard::configured_with_protected(
+            &store,
+            EventBus::default(),
+            &["192.0.2.15".to_owned()],
+        )?
+        .expect("guard configuration");
+        let table = owned_table_name(store.dir());
+        let nft = look_path("nft").expect("installed nft");
+        let read = || run_owned(None, &nft, &["list", "table", "inet", &table]);
+        let (signal, drain) = watch::channel(false);
+        let service = guard.engine().service().clone();
+        service.table().ban_manual(
+            "192.0.2.0/24".parse()?,
+            Some(Duration::from_secs(60)),
+            false,
+            SystemTime::now(),
+        )?;
+
+        // A same-name table from another owner survives both reconcile and shutdown.
+        run_owned(
+            Some(&format!("create table inet {table}\n")),
+            &nft,
+            &["-f", "-"],
+        )?;
+        let task = tokio::spawn(guard.run(drain));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if service
+                    .firewall()
+                    .is_some_and(|sync| sync.status().last_error.is_some())
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let backend = detect_owned(store.dir(), &[])
+            .err()
+            .expect("duplicate process lock");
+        assert_eq!(backend.code, "owner_lock");
+        signal.send(true)?;
+        task.await??;
+        assert!(!read()?.contains(render::OWNER_CHAIN));
+        run_owned(
+            Some(&format!("delete table inet {table}\n")),
+            &nft,
+            &["-f", "-"],
+        )?;
+
+        let guard = crate::ManagedGuard::configured_with_protected(
+            &store,
+            EventBus::default(),
+            &["192.0.2.15".to_owned()],
+        )?
+        .expect("guard configuration");
+        let service = guard.engine().service().clone();
+        service.table().ban_manual(
+            "192.0.2.0/24".parse()?,
+            Some(Duration::from_secs(60)),
+            false,
+            SystemTime::now(),
+        )?;
+        let (signal, drain) = watch::channel(false);
+        let task = tokio::spawn(guard.run(drain));
+        let wait = |rewrites| {
+            let service = service.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    loop {
+                        if service
+                            .firewall()
+                            .is_some_and(|sync| sync.status().stats.rewrites >= rewrites)
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+            }
+        };
+        wait(1).await?;
+        let installed = read()?;
+        assert!(installed.contains("192.0.2.0/24 timeout 40s"));
+        assert!(
+            installed
+                .find("ip saddr 192.0.2.15 accept")
+                .expect("protected source rule")
+                < installed
+                    .find("ip saddr @deny4")
+                    .expect("IPv4 CIDR drop rule")
+        );
+        let other = owned_table_name(tempfile::tempdir()?.path());
+        run_owned(
+            Some(&format!(
+                "create table inet {other}\ndelete table inet {table}\n"
+            )),
+            &nft,
+            &["-f", "-"],
+        )?;
+        wait(2).await?;
+        assert!(read()?.contains(render::OWNER_CHAIN));
+        service.unban("192.0.2.0/24")?;
+        wait(3).await?;
+        assert!(!read()?.contains("192.0.2.0/24"));
+        signal.send(true)?;
+        task.await??;
+        assert!(matches!(read(), Err(FwError::CommandFailed(message)) if missing_table(&message)));
+        run_owned(None, &nft, &["list", "table", "inet", &other])?;
+        run_owned(
+            Some(&format!("delete table inet {other}\n")),
+            &nft,
+            &["-f", "-"],
+        )?;
+        Ok(())
     }
 
     impl BanBackend for NftBackend {
@@ -464,6 +753,24 @@ mod linux {
         bin: &Path,
         args: &[S],
     ) -> Result<String, FwError> {
+        run_command(stdin, bin, args, NFT_TIMEOUT)
+    }
+
+    fn run_owned<S: AsRef<std::ffi::OsStr>>(
+        stdin: Option<&str>,
+        bin: &Path,
+        args: &[S],
+    ) -> Result<String, FwError> {
+        run_command(stdin, bin, args, Duration::from_millis(750))
+    }
+
+    fn run_command<S: AsRef<std::ffi::OsStr>>(
+        stdin: Option<&str>,
+        bin: &Path,
+        args: &[S],
+        timeout: Duration,
+    ) -> Result<String, FwError> {
+        const MAX_OUTPUT: u64 = 32 * 1024 * 1024;
         let mut cmd = Command::new(bin);
         cmd.args(args);
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -476,24 +783,25 @@ mod linux {
             Ok(child) => child,
             Err(error) => return Err(classify(&error.to_string())),
         };
-        if let Some((input, mut pipe)) = stdin.zip(child.stdin.take()) {
-            let _ = pipe.write_all(input.as_bytes());
-        }
-        let stdout_t = child.stdout.take().map(|mut pipe| {
+        let stdin_t = stdin.zip(child.stdin.take()).map(|(input, mut pipe)| {
+            let input = input.to_owned();
+            thread::spawn(move || pipe.write_all(input.as_bytes()))
+        });
+        let stdout_t = child.stdout.take().map(|pipe| {
             thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
+                let _ = pipe.take(MAX_OUTPUT).read_to_end(&mut buf);
                 buf
             })
         });
-        let stderr_t = child.stderr.take().map(|mut pipe| {
+        let stderr_t = child.stderr.take().map(|pipe| {
             thread::spawn(move || {
                 let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
+                let _ = pipe.take(MAX_OUTPUT).read_to_end(&mut buf);
                 buf
             })
         });
-        let deadline = Instant::now() + NFT_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -521,6 +829,11 @@ mod linux {
                 msg = status.to_string();
             }
             return Err(classify(&msg));
+        }
+        if let Some(input) = stdin_t {
+            input.join().ok().and_then(Result::ok).ok_or_else(|| {
+                FwError::CommandFailed("incomplete firewall command input".into())
+            })?;
         }
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     }

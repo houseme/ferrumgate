@@ -4,9 +4,13 @@
 //! restarts with the same backoff as the command source; unavailable
 //! journald (containers) keeps retrying in the background.
 
-use std::{process::Stdio, sync::Arc, time::Duration};
+use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
 
-use tokio::{io::AsyncBufReadExt, process::Command, task::AbortHandle};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt},
+    process::Command,
+    task::AbortHandle,
+};
 
 use super::{JailEngine, command_source};
 
@@ -30,37 +34,55 @@ pub fn spawn_with(
     base: Duration,
     max: Duration,
 ) -> AbortHandle {
-    let jail_key = jail_key.to_owned();
-    let units: Vec<String> = super::split_lines(units);
-    tokio::spawn(async move {
-        let mut attempt = 0u32;
-        loop {
-            let started = std::time::Instant::now();
-            if let Err(error) = run_once(&jail_key, &units, &engine).await {
-                tracing::warn!(module = "guard", jail = %jail_key, %error, "journalctl exited");
-            }
-            if started.elapsed() >= max {
-                attempt = 0;
-            }
-            attempt += 1;
-            tokio::time::sleep(command_source::retry_backoff(attempt, base, max)).await;
-        }
-    })
+    tokio::spawn(run(
+        engine,
+        jail_key.to_owned(),
+        super::split_lines(units),
+        base,
+        max,
+    ))
     .abort_handle()
+}
+
+pub(crate) async fn run(
+    engine: Arc<JailEngine>,
+    jail_key: String,
+    units: Vec<String>,
+    base: Duration,
+    max: Duration,
+) {
+    let mut attempt = 0u32;
+    loop {
+        let started = std::time::Instant::now();
+        if let Err(error) = run_once(Path::new("journalctl"), &jail_key, &units, &engine).await {
+            tracing::warn!(module = "guard", jail = %jail_key, %error, "journalctl exited");
+        }
+        if started.elapsed() >= max {
+            attempt = 0;
+        }
+        attempt = attempt.saturating_add(1);
+        tokio::time::sleep(command_source::retry_backoff(attempt, base, max)).await;
+    }
 }
 
 /// One `journalctl -f -n 0 -u …` run until it exits; `-n 0` means only
 /// entries written after the attach (no history replay).
-async fn run_once(jail_key: &str, units: &[String], engine: &JailEngine) -> anyhow::Result<()> {
+async fn run_once(
+    program: &Path,
+    jail_key: &str,
+    units: &[String],
+    engine: &JailEngine,
+) -> anyhow::Result<()> {
     if units.is_empty() {
         anyhow::bail!("journal jail without units");
     }
-    let mut command = Command::new("journalctl");
+    let mut command = Command::new(program);
     command.arg("-f").arg("-n").arg("0");
     for unit in units {
         command.arg("-u").arg(unit);
     }
     let mut child = command
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -69,18 +91,30 @@ async fn run_once(jail_key: &str, units: &[String], engine: &JailEngine) -> anyh
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("journalctl has no stdout"))?;
-    let mut lines = tokio::io::BufReader::new(stdout).lines();
-    while let Some(line) = lines.next_line().await? {
-        engine.on_line(jail_key, &line);
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut reader)
+            .take((super::tail::MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if read == 0 {
+            break;
+        }
+        anyhow::ensure!(
+            read <= super::tail::MAX_LINE_BYTES,
+            "journal record exceeds the size limit"
+        );
+        let line = String::from_utf8_lossy(&line);
+        engine.on_line(jail_key, line.trim_end_matches(['\r', '\n']));
     }
     let status = child.wait().await?;
     anyhow::bail!("journalctl exited with status {status}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::bans::GuardService;
     use crate::jail::JailEngine;
@@ -90,17 +124,13 @@ mod tests {
     use fg_core::events::EventBus;
     use fg_net::banlist::system_clock;
 
-    /// journald is rarely present in test environments: the reader must
-    /// keep retrying in the background without ever failing the module —
-    /// the restart loop is what this test pins down (fake `journalctl`
-    /// on PATH writing one line per run).
     #[tokio::test]
-    async fn journal_reader_retries_until_journalctl_answers() {
+    async fn journal_reader_passes_units_as_arguments_and_counts_new_records() {
         let dir = tempfile::tempdir().expect("tempdir");
         let fake = dir.path().join("journalctl");
         std::fs::write(
             &fake,
-            "#!/bin/sh\nprintf 'Failed password for root from 203.0.113.80\\n'\nexit 0\n",
+            "#!/bin/sh\n[ \"$*\" = '-f -n 0 -u ssh.service' ] || exit 2\nprintf 'Failed password for root from 203.0.113.80\\n'\nexit 0\n",
         )
         .expect("write fake journalctl");
         use std::os::unix::fs::PermissionsExt;
@@ -123,44 +153,10 @@ mod tests {
                 jails: vec![jail],
             })
             .expect("reload");
-        // The engine runs `journalctl` from PATH; the fake pretends to be
-        // it. We spawn the loop directly with a PATH override instead of
-        // mutating the process environment.
-        let path_var = dir.path().display().to_string();
-        let handle = tokio::spawn({
-            let engine = Arc::clone(&engine);
-            async move {
-                loop {
-                    let mut command = Command::new("journalctl");
-                    command
-                        .arg("-f")
-                        .arg("-n")
-                        .arg("0")
-                        .arg("-u")
-                        .arg("ssh.service");
-                    command.env("PATH", &path_var);
-                    if let Ok(mut child) =
-                        command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
-                    {
-                        let stdout = child.stdout.take().expect("stdout");
-                        let mut lines = tokio::io::BufReader::new(stdout).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            engine.on_line("bbaaccddeeff", &line);
-                        }
-                        let _ = child.wait().await;
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }
-        });
-        for _ in 0..200 {
-            if engine.service().is_banned("203.0.113.80".parse().unwrap()) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let error = run_once(&fake, "bbaaccddeeff", &["ssh.service".into()], &engine)
+            .await
+            .expect_err("a finite fixture exits");
+        assert!(error.to_string().contains("exit status: 0"));
         assert!(engine.service().is_banned("203.0.113.80".parse().unwrap()));
-        handle.abort();
-        engine.stop_sources();
     }
 }
