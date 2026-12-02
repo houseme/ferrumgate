@@ -182,6 +182,21 @@ pub fn run(action: Action, user: bool, out: &mut dyn Write) -> Result<()> {
     run_for_platform(Platform::detect(), action, user, out)
 }
 
+/// Write the OpenWrt service state as a JSON object.
+pub fn status_json(user: bool, out: &mut dyn Write) -> Result<()> {
+    let platform = Platform::detect();
+    ensure!(
+        !user || platform == Platform::Darwin,
+        "--user requires macOS"
+    );
+    ensure!(
+        platform == Platform::OpenWrt,
+        "JSON service status is unavailable on {}",
+        platform.as_str()
+    );
+    manage::openwrt::status(&runner::SystemRunner, true, out)
+}
+
 /// Execute the requested operation for an explicit [`Platform`].
 ///
 /// Exposed alongside [`run`] so unsupported-platform fallback (`Platform::Other`) and

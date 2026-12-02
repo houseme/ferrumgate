@@ -51,7 +51,11 @@ enum ServiceAction {
     /// Restart the service.
     Restart,
     /// Show the service status.
-    Status,
+    Status {
+        /// Print a JSON status object (OpenWrt).
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub(crate) fn run(args: ServiceArgs) -> Result<()> {
@@ -96,7 +100,10 @@ pub(crate) fn run(args: ServiceArgs) -> Result<()> {
         ServiceAction::Start => Action::Start,
         ServiceAction::Stop => Action::Stop,
         ServiceAction::Restart => Action::Restart,
-        ServiceAction::Status => Action::Status,
+        ServiceAction::Status { json: true } => {
+            return fg_service::status_json(args.user, &mut io::stdout().lock());
+        }
+        ServiceAction::Status { json: false } => Action::Status,
     };
     fg_service::run(action, args.user, &mut io::stdout().lock())
 }

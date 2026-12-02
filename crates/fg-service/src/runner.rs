@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 /// Captured result of running an external command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +64,23 @@ pub trait CommandRunner {
     /// Execute `program` with exact argument array `args` (never invokes a shell).
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
 
+    /// Capture bounded stdout for a read-only query. Production Unix runs also
+    /// enforce the total deadline and suppress stderr from the child.
+    fn run_bounded(
+        &self,
+        program: &str,
+        args: &[&str],
+        max_bytes: usize,
+        _timeout: Duration,
+    ) -> Result<CommandOutput> {
+        let output = self.run(program, args)?;
+        ensure!(
+            output.stdout.len() <= max_bytes,
+            "service manager response exceeds size limit"
+        );
+        Ok(output)
+    }
+
     /// Check whether `program` is available on the system.
     fn has_command(&self, program: &str) -> bool;
 
@@ -92,6 +109,81 @@ impl CommandRunner for SystemRunner {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
+    }
+
+    #[cfg(unix)]
+    fn run_bounded(
+        &self,
+        program: &str,
+        args: &[&str],
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<CommandOutput> {
+        use std::{
+            io::{ErrorKind, Read},
+            os::{fd::OwnedFd, unix::net::UnixStream},
+            process::Stdio,
+            time::Instant,
+        };
+
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .context("invalid service manager deadline")?;
+        let (mut reader, writer) = UnixStream::pair()?;
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to execute `{program}`"))?;
+        let result = (|| {
+            let mut stdout = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                ensure!(!remaining.is_zero(), "service manager query timed out");
+                reader.set_read_timeout(Some(remaining))?;
+                let read_limit = (max_bytes - stdout.len())
+                    .saturating_add(1)
+                    .min(buffer.len());
+                let count = match reader.read(&mut buffer[..read_limit]) {
+                    Ok(count) => count,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                    {
+                        anyhow::bail!("service manager query timed out")
+                    }
+                    Err(error) => return Err(error).context("read service manager response"),
+                };
+                if count == 0 {
+                    break;
+                }
+                ensure!(
+                    count <= max_bytes - stdout.len(),
+                    "service manager response exceeds size limit"
+                );
+                stdout.extend_from_slice(&buffer[..count]);
+            }
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                ensure!(!remaining.is_zero(), "service manager query timed out");
+                if let Some(status) = child.try_wait()? {
+                    return Ok(CommandOutput {
+                        status_code: status.code().unwrap_or(-1),
+                        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                        stderr: String::new(),
+                    });
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        result
     }
 
     fn has_command(&self, program: &str) -> bool {

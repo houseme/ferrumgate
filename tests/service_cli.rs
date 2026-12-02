@@ -23,10 +23,35 @@ fn service_cli_help_and_invalid_usage_are_available_without_side_effects() {
     for invalid in [
         vec!["service", "unknown"],
         vec!["service", "start", "extra"],
+        vec!["service", "start", "--json"],
     ] {
         let result = Command::new(executable).args(invalid).output().unwrap();
         assert_eq!(result.status.code(), Some(2), "{result:?}");
     }
+}
+
+#[test]
+fn service_cli_openwrt_json_status_rejects_other_platforms() -> anyhow::Result<()> {
+    let executable = env!("CARGO_BIN_EXE_fgate");
+    let help = Command::new(executable)
+        .args(["service", "status", "--help"])
+        .output()?;
+    assert!(help.status.success(), "{help:?}");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--json"));
+
+    let platform = fg_service::unit::Platform::detect();
+    if platform != fg_service::unit::Platform::OpenWrt {
+        let result = Command::new(executable)
+            .args(["service", "status", "--json"])
+            .output()?;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(&format!(
+            "JSON service status is unavailable on {}",
+            platform.as_str()
+        )));
+    }
+    Ok(())
 }
 
 #[test]

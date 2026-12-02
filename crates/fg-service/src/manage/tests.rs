@@ -170,28 +170,60 @@ fn openwrt_reads_only_the_packaged_instance_status_without_privileges() -> Resul
         ),
         ("{}", "inactive\n"),
     ];
-    let mut runner = Runner::new(
-        openwrt::UBUS,
-        cases.map(|(reply, _)| CommandOutput::ok(reply)),
-    );
-    runner.root = false;
-    for (_, expected) in cases {
-        let mut out = Vec::new();
-        openwrt::run(&runner, Action::Status, &mut out)?;
-        assert_eq!(out, expected.as_bytes());
+    for json in [false, true] {
+        let mut runner = Runner::new(
+            openwrt::UBUS,
+            cases.map(|(reply, _)| CommandOutput::ok(reply)),
+        );
+        runner.root = false;
+        for (_, expected) in cases {
+            let mut out = Vec::new();
+            if json {
+                openwrt::status(&runner, true, &mut out)?;
+                let expected = serde_json::json!({ "state": expected.trim_end() });
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&out)?, expected);
+            } else {
+                openwrt::run(&runner, Action::Status, &mut out)?;
+                assert_eq!(out, expected.as_bytes());
+            }
+        }
+        let calls = runner.calls.into_inner();
+        assert_eq!(calls.len(), cases.len());
+        assert!(calls.iter().all(|args| {
+            args == &[
+                "-t",
+                "3",
+                "call",
+                "service",
+                "list",
+                r#"{"name":"ferrumgate"}"#,
+            ]
+        }));
     }
-    let calls = runner.calls.into_inner();
-    assert_eq!(calls.len(), cases.len());
-    assert!(calls.iter().all(|args| {
-        args == &[
-            "-t",
-            "3",
-            "call",
-            "service",
-            "list",
-            r#"{"name":"ferrumgate"}"#,
-        ]
-    }));
+    Ok(())
+}
+
+#[test]
+fn bounded_service_query_checks_output_limit_and_deadline() -> Result<()> {
+    use std::time::Instant;
+
+    let runner = crate::runner::SystemRunner;
+    let timeout = Duration::from_secs(5);
+    let command = "/usr/bin/printf";
+    let output = runner.run_bounded(command, &["%s", "fixture"], 7, timeout)?;
+    assert_eq!(output, CommandOutput::ok("fixture"));
+    let large = runner
+        .run_bounded(command, &["%s", "oversized"], 4, timeout)
+        .unwrap_err();
+    assert!(large.to_string().contains("response exceeds size limit"));
+    assert!(!large.to_string().contains("oversized"));
+
+    let start = Instant::now();
+    let late = runner
+        .run_bounded("/bin/sleep", &["10"], 16, Duration::from_millis(100))
+        .unwrap_err();
+    assert!(late.to_string().contains("query timed out"));
+    assert!(start.elapsed() < timeout);
     Ok(())
 }
 
