@@ -1,6 +1,9 @@
 use std::{
     net::SocketAddr,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,6 +23,7 @@ use tokio::{
     time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 
+use super::idle_write::IdleWrite;
 use crate::{
     config::{Settings, milliseconds},
     proxy::{Disconnect, RedirectPlainHttp},
@@ -259,6 +263,12 @@ async fn serve_http(
     ingress: Http1Ingress<'_>,
     mut drain: watch::Receiver<bool>,
 ) {
+    let write_policy = state
+        .load()
+        .web_listener(endpoint.0, endpoint.1)
+        .and_then(|listener| listener.client_write_idle)
+        .map(|limit| (limit, Arc::new(AtomicBool::new(false))));
+    let stream = IdleWrite::new(stream, write_policy.clone());
     let tunnel = OnceLock::new();
     let result = {
         let service = service_fn(|mut request: hyper::Request<hyper::body::Incoming>| async {
@@ -318,6 +328,9 @@ async fn serve_http(
         return;
     }
     if let Some((tunnel, _permit)) = tunnel.into_inner() {
+        if let Some((_, upgraded)) = write_policy {
+            upgraded.store(true, Ordering::Relaxed);
+        }
         // Keep the tunnel inside the accepted connection's task and deadline.
         tokio::select! {
             biased;

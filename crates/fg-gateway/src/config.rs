@@ -66,6 +66,7 @@ pub(crate) struct WebConfig {
     pub tls: Tls,
     pub authenticator: Option<Arc<crate::web::auth::Authenticator>>,
     pub plain_http: crate::web::model::PlainHttpMode,
+    pub client_write_idle: Option<Duration>,
     /// An extra HTTP redirect uses the bound TLS port when this is `Some(0)`.
     pub extra_https_port: Option<u16>,
 }
@@ -620,6 +621,7 @@ pub(crate) async fn load(path: &Path, managed: Arc<Managed>) -> Result<Config> {
             },
             authenticator: None,
             plain_http: crate::web::model::PlainHttpMode::Off,
+            client_write_idle: None,
             extra_https_port: None,
         }],
         settings,

@@ -11,11 +11,87 @@ use http_body_util::BodyExt;
 use hyper::{Response, StatusCode};
 use serde_json::json;
 use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader},
+    net::TcpSocket,
     time::{sleep, timeout},
 };
 
 use super::common::*;
+
+#[tokio::test]
+async fn listener_http1_write_idle_closes_only_the_stalled_transport() -> Result<()> {
+    const FILE_BYTES: u64 = 8 * 1024 * 1024;
+    let directory = tempfile::tempdir()?;
+    let files = tempfile::tempdir()?;
+    std::fs::File::create(files.path().join("body.bin"))?.set_len(FILE_BYTES)?;
+    let slow = Origin::spawn(|socket| {
+        serve_http(socket, |_| async {
+            // The gateway is waiting on upstream data for longer than the
+            // write-idle limit, with nothing queued for the client socket.
+            sleep(Duration::from_millis(1_250)).await;
+            Response::new(full("slow origin"))
+        })
+    })
+    .await?;
+    let config = json!({
+        "settings": {"enable": true},
+        "listeners": [{
+            "key": "edge", "enable": true, "listenIp": "127.0.0.1", "port": 0,
+            "clientIdleWriteSecs": 1,
+            "sites": [
+                {"domains": ["static.test"], "siteType": "static", "root": files.path()},
+                {"domains": ["proxy.test"], "siteType": "proxy", "targets": [format!("http://{}", slow.addr)]}
+            ]
+        }]
+    });
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&config)?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let mut healthy = http_client(connect(gateway.addr).await?).await?;
+    let (status, bytes) = get(&mut healthy, "proxy.test", "/").await?;
+    assert_eq!(status, 200);
+    assert_eq!(bytes, "slow origin");
+
+    let socket = TcpSocket::new_v4()?;
+    socket.set_recv_buffer_size(4 * 1024)?;
+    let mut blocked = BufReader::new(timeout(DEADLINE, socket.connect(gateway.addr)).await??);
+    blocked
+        .write_all(b"GET /body.bin HTTP/1.1\r\nHost: static.test\r\n\r\n")
+        .await?;
+    let headers = timeout(DEADLINE, async {
+        let mut headers = String::new();
+        loop {
+            let mut line = String::new();
+            let bytes = blocked.read_line(&mut line).await?;
+            if bytes == 0 || line == "\r\n" {
+                return Ok::<_, std::io::Error>(headers);
+            }
+            headers.push_str(&line);
+        }
+    })
+    .await??;
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{headers:?}");
+    assert!(
+        headers.contains(&format!("content-length: {FILE_BYTES}")),
+        "{headers:?}"
+    );
+    // Leave the small receive window full until the gateway aborts the write.
+    sleep(Duration::from_millis(1_500)).await;
+    let mut received = Vec::new();
+    let outcome = timeout(DEADLINE, blocked.read_to_end(&mut received)).await?;
+    if let Err(error) = outcome {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    assert!((received.len() as u64) < FILE_BYTES);
+
+    // Other connections and idle keep-alives retain their own lifetimes.
+    let (status, bytes) = get(&mut healthy, "proxy.test", "/").await?;
+    assert_eq!(status, 200);
+    assert_eq!(bytes, "slow origin");
+    Ok(())
+}
 
 #[tokio::test]
 async fn directory_proxy_upload_idle_times_out_streams_and_replay_buffers() -> Result<()> {

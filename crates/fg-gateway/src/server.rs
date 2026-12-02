@@ -70,6 +70,7 @@ pub(crate) struct WebGeneration {
     pub proxy: Proxy,
     pub tls: Option<ServerTls>,
     pub plain_http: crate::web::model::PlainHttpMode,
+    pub client_write_idle: Option<std::time::Duration>,
     pub extra_https_port: Option<u16>,
 }
 
@@ -101,6 +102,7 @@ impl Generation {
                     proxy,
                     tls: listener.tls.server,
                     plain_http: listener.plain_http,
+                    client_write_idle: listener.client_write_idle,
                     extra_https_port: listener.extra_https_port,
                 }
             })

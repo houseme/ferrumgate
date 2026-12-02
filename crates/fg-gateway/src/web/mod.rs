@@ -2,6 +2,7 @@
 //! and the site table. The legacy TOML `[[routes]]` path keeps serving
 //! until WP-39 completes the migration.
 #![allow(dead_code, unused_imports)]
+mod idle_write;
 pub(crate) mod legacy;
 
 pub(crate) use legacy::Web;
