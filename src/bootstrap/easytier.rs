@@ -1,10 +1,15 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use axum::{Json, http::Method, response::IntoResponse as _};
-use fg_admin::{ApiRouter, SettingsState};
+use axum::{
+    Json,
+    http::{Method, StatusCode},
+    response::IntoResponse as _,
+};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
 use fg_easytier::{EasyTierInventory, ManagedInstance};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -58,6 +63,7 @@ pub(super) fn mount(
     let inventory = Arc::new(inventory.clone());
     let instance_count = inventory.instances().len();
     let enabled_count = inventory.enabled_count();
+    let pause_instance = managed.clone();
     router
         .route(
             Method::GET,
@@ -78,9 +84,35 @@ pub(super) fn mount(
                     "enabledCount": enabled_count,
                 });
                 if let Some(instance) = managed {
-                    status["instance"] = json!(instance.status());
+                    let mut process = json!(instance.status());
+                    process["paused"] = json!(instance.paused());
+                    status["instance"] = process;
                 }
                 Json(status)
             },
         )
+        .modeled_route(
+            Method::PUT,
+            "/api/easytier/instance/pause",
+            "Request a temporary pause or resume for the managed EasyTier peer",
+            RouteModels::default()
+                .request::<PauseState>()
+                .response::<PauseState>(),
+            move |ApiJson(request): ApiJson<PauseState>| async move {
+                let instance = pause_instance.ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::NOT_FOUND,
+                        "managed EasyTier instance is unavailable",
+                    )
+                })?;
+                instance.set_paused(request.paused);
+                Ok::<_, ApiError>(Json(request))
+            },
+        )
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct PauseState {
+    paused: bool,
 }

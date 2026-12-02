@@ -3,15 +3,16 @@
 use anyhow::Result;
 use fg_auth::{AccountManager, token::TokenManager};
 use fg_config::ConfigStore;
-use hyper::{Method, StatusCode};
+use hyper::{Method, StatusCode, header};
 use serde_json::json;
 
 #[path = "support/mesh_inventory.rs"]
 mod mesh_inventory;
 
-use mesh_inventory::{request, start, token};
+use mesh_inventory::{request, request_with_credentials, start, token};
 
 const INSTANCES: &str = "/api/easytier/instances";
+const PAUSE: &str = "/api/easytier/instance/pause";
 const STATUS: &str = "/api/easytier/status";
 
 #[tokio::test]
@@ -33,6 +34,7 @@ async fn explicit_easytier_inventory_is_scoped_readonly_and_filtered() -> Result
     let (status, openapi) = request(admin, Method::GET, "/api/openapi.json", Some(&read)).await?;
     assert_eq!(status, StatusCode::OK);
     assert!(openapi["paths"][INSTANCES].is_null());
+    assert!(openapi["paths"][PAUSE].is_null());
     child.kill().await?;
 
     store.save(
@@ -87,6 +89,22 @@ async fn explicit_easytier_inventory_is_scoped_readonly_and_filtered() -> Result
     assert!(openapi["paths"][INSTANCES]["get"].is_object());
     assert!(openapi["paths"][INSTANCES]["post"].is_null());
     assert!(openapi["paths"]["/api/easytier/install"].is_null());
+    assert_eq!(
+        openapi["paths"][PAUSE]["put"]["x-required-scope"],
+        "easytier:write"
+    );
+    assert_eq!(
+        request_with_credentials(
+            admin,
+            Method::PUT,
+            PAUSE,
+            Some((header::AUTHORIZATION, format!("Bearer {write}"))),
+            Some(json!({"paused": true})),
+        )
+        .await?
+        .0,
+        StatusCode::NOT_FOUND
+    );
     assert!(
         request(admin, Method::POST, INSTANCES, Some(&write))
             .await?
@@ -100,11 +118,10 @@ async fn explicit_easytier_inventory_is_scoped_readonly_and_filtered() -> Result
 
 #[cfg(unix)]
 #[tokio::test]
-async fn managed_easytier_isolates_credentials_and_drains_local_peer() -> Result<()> {
+async fn managed_easytier_pauses_and_drains_local_peer_under_outbound_policy() -> Result<()> {
     use std::{os::unix::fs::PermissionsExt as _, process::Stdio, time::Duration};
 
     use anyhow::Context as _;
-    use hyper::header;
     use tokio::{io::AsyncReadExt as _, net::TcpListener, process::Command, time::timeout};
 
     const DEADLINE: Duration = Duration::from_secs(10);
@@ -137,6 +154,7 @@ async fn managed_easytier_isolates_credentials_and_drains_local_peer() -> Result
         std::time::Instant::now(),
     )?;
     let read = token(&tokens, "easytier-reader", "easytier:read")?;
+    let write = token(&tokens, "easytier-writer", "easytier:write")?;
     drop(tokens);
     store.save("ferrumgate", &json!({"restrictOutbound": true}))?;
     store.save(
@@ -151,27 +169,57 @@ async fn managed_easytier_isolates_credentials_and_drains_local_peer() -> Result
             }]
         }),
     )?;
+    let original = store.load_raw("easytier")?;
 
     let (mut child, admin) = start(&store).await?;
     let (code, restricted) = request(admin, Method::GET, STATUS, Some(&read)).await?;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(restricted["runtimeAvailable"], true);
     assert_eq!(restricted["instance"]["running"], false);
+    assert_eq!(restricted["instance"]["paused"], false);
     assert!(
         timeout(Duration::from_millis(100), peer.accept())
             .await
             .is_err()
     );
 
-    let (code, body) = mesh_inventory::request_with_credentials(
-        admin,
-        Method::PUT,
-        "/api/system/settings",
-        Some((header::COOKIE, cookie)),
-        Some(json!({"restrictOutbound": false})),
-    )
-    .await?;
-    assert_eq!(code, StatusCode::OK, "{body}");
+    let pause = |credentials, body| {
+        request_with_credentials(admin, Method::PUT, PAUSE, credentials, Some(body))
+    };
+    let writer = || Some((header::AUTHORIZATION, format!("Bearer {write}")));
+    assert_eq!(
+        pause(None, json!({"paused": true})).await?.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        pause(
+            Some((header::AUTHORIZATION, format!("Bearer {read}"))),
+            json!({"paused": true}),
+        )
+        .await?
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        pause(writer(), json!({"paused": true, "key": "unknown"}))
+            .await?
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let policy = async |restricted| {
+        let (code, body) = request_with_credentials(
+            admin,
+            Method::PUT,
+            "/api/system/settings",
+            Some((header::COOKIE, cookie.clone())),
+            Some(json!({"restrictOutbound": restricted})),
+        )
+        .await?;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        Ok::<_, anyhow::Error>(())
+    };
+    policy(false).await?;
     let (mut socket, _) = timeout(DEADLINE, peer.accept()).await??;
     let mut ready = [0; 5];
     timeout(DEADLINE, socket.read_exact(&mut ready)).await??;
@@ -185,6 +233,62 @@ async fn managed_easytier_isolates_credentials_and_drains_local_peer() -> Result
         .context("managed EasyTier pid")?;
     let state_dir = store.data_dir("easytier")?.join("012345abcdef");
     assert_eq!(state_dir.metadata()?.permissions().mode() & 0o777, 0o700);
+
+    for _ in 0..2 {
+        assert_eq!(
+            pause(writer(), json!({"paused": true})).await?,
+            (StatusCode::OK, json!({"paused": true}))
+        );
+    }
+    assert_eq!(timeout(DEADLINE, socket.read(&mut ready)).await??, 0);
+    timeout(DEADLINE, async {
+        loop {
+            let (code, status) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+            assert_eq!(code, StatusCode::OK);
+            assert_eq!(status["instance"]["paused"], true);
+            if status["instance"]["pid"].is_null() {
+                assert_eq!(status["instance"]["running"], false);
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(
+        timeout(Duration::from_millis(200), peer.accept())
+            .await
+            .is_err()
+    );
+
+    policy(true).await?;
+    assert_eq!(
+        pause(writer(), json!({"paused": false})).await?,
+        (StatusCode::OK, json!({"paused": false}))
+    );
+    let (code, restricted) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(restricted["instance"]["running"], false);
+    assert_eq!(restricted["instance"]["paused"], false);
+    assert!(
+        timeout(Duration::from_millis(200), peer.accept())
+            .await
+            .is_err()
+    );
+
+    policy(false).await?;
+    let (mut socket, _) = timeout(DEADLINE, peer.accept()).await??;
+    timeout(DEADLINE, socket.read_exact(&mut ready)).await??;
+    assert_eq!(&ready, b"ready");
+    let (code, resumed) = request(admin, Method::GET, STATUS, Some(&read)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(resumed["instance"]["running"], true);
+    assert_eq!(resumed["instance"]["paused"], false);
+    let resumed_pid = resumed["instance"]["pid"]
+        .as_u64()
+        .context("resumed EasyTier pid")?;
+    assert_ne!(pid, resumed_pid);
+    assert_eq!(store.load_raw("easytier")?, original);
+
     assert!(
         Command::new("kill")
             .args(["-TERM", &child.id().context("fgate pid")?.to_string()])
@@ -196,7 +300,7 @@ async fn managed_easytier_isolates_credentials_and_drains_local_peer() -> Result
     assert_eq!(timeout(DEADLINE, socket.read(&mut ready)).await??, 0);
     assert!(
         !Command::new("kill")
-            .args(["-0", &pid.to_string()])
+            .args(["-0", &resumed_pid.to_string()])
             .stderr(Stdio::null())
             .status()
             .await?
