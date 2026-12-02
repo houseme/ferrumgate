@@ -179,8 +179,51 @@ async fn start_fgate(
     Ok((fgate, stderr, admin))
 }
 
+async fn wait_for_smb(
+    admin: SocketAddr,
+    smb: SocketAddr,
+    bearer: &str,
+    encrypted: bool,
+) -> Result<()> {
+    timeout(DEADLINE, async {
+        loop {
+            let (code, body) = api(admin, Method::GET, "/api/smb/status", Some(bearer)).await?;
+            assert_eq!(code, StatusCode::OK);
+            let state: Value = serde_json::from_slice(&body)?;
+            assert!(state.get("lastError").is_none(), "{state}");
+            if state["running"] == true
+                && state["activeUsers"] == 1
+                && state["activeShares"] == 1
+                && let Ok(mut connection) = TcpStream::connect(smb).await
+            {
+                assert_eq!(state["requireEncryption"], encrypted);
+                let mut fixture = [0; 11];
+                connection.read_exact(&mut fixture).await?;
+                assert_eq!(&fixture, b"smb-fixture");
+                return Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?
+}
+
+async fn stop_fgate(fgate: &mut tokio::process::Child, smb: SocketAddr) -> Result<()> {
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &fgate.id().context("fgate pid")?.to_string()])
+            .status()
+            .await?
+            .success()
+    );
+    assert!(timeout(DEADLINE, fgate.wait()).await??.success());
+    assert!(TcpStream::connect(smb).await.is_err());
+    Ok(())
+}
+
 #[tokio::test]
-async fn directory_smb_supervises_a_trusted_loopback_fixture_and_masks_settings() -> Result<()> {
+async fn directory_smb_masks_settings_and_activates_staged_encryption_after_restart() -> Result<()>
+{
     let temporary = tempfile::tempdir()?;
     let share = temporary.path().join("share");
     fs::create_dir(&share)?;
@@ -210,11 +253,21 @@ async fn directory_smb_supervises_a_trusted_loopback_fixture_and_masks_settings(
             "enable": true, "sharedUsers": true, "port": smb.port(), "smbdPath": executable
         }),
     )?;
-    let tokens = TokenManager::open(store, ["smb".into()], Instant::now())?;
+    let tokens = TokenManager::open(store.clone(), ["smb".into()], Instant::now())?;
     let (_, token) = tokens.create(
         TokenInput {
             name: "smb-reader".into(),
             scopes: vec!["smb:read".into()],
+            disabled: false,
+            expires_at: None,
+            group: None,
+        },
+        OffsetDateTime::now_utc(),
+    )?;
+    let (_, writer) = tokens.create(
+        TokenInput {
+            name: "smb-writer".into(),
+            scopes: vec!["smb:write".into()],
             disabled: false,
             expires_at: None,
             group: None,
@@ -243,36 +296,94 @@ async fn directory_smb_supervises_a_trusted_loopback_fixture_and_masks_settings(
         StatusCode::METHOD_NOT_ALLOWED
     );
 
-    timeout(DEADLINE, async {
-        loop {
-            let (code, body) = api(admin, Method::GET, "/api/smb/status", Some(&bearer)).await?;
-            assert_eq!(code, StatusCode::OK);
-            let state: Value = serde_json::from_slice(&body)?;
-            assert!(state.get("lastError").is_none(), "{state}");
-            if state["running"] == true
-                && state["activeUsers"] == 1
-                && state["activeShares"] == 1
-                && let Ok(mut connection) = TcpStream::connect(smb).await
-            {
-                let mut fixture = [0; 11];
-                connection.read_exact(&mut fixture).await?;
-                assert_eq!(&fixture, b"smb-fixture");
-                return Ok::<_, anyhow::Error>(());
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await??;
+    wait_for_smb(admin, smb, &bearer, false).await?;
+    let rendered = config.join("smb").join("smb.conf");
+    let loaded_config = fs::read_to_string(&rendered)?;
+    assert!(loaded_config.contains("smb encrypt = desired"));
 
-    assert!(
-        Command::new("kill")
-            .args(["-TERM", &fgate.id().context("fgate pid")?.to_string()])
-            .status()
-            .await?
-            .success()
+    let path = "/api/smb/settings/encryption";
+    let writer = format!("Bearer {writer}");
+    let enable = r#"{"expectedRequireEncryption":false,"requireEncryption":true}"#;
+    let stale = r#"{"expectedRequireEncryption":true,"requireEncryption":true}"#;
+    let raw = store.load_raw("smb")?.context("initial SMB settings")?;
+    let users = store.load_raw("fileusers")?;
+    assert_eq!(
+        api(admin, Method::GET, path, None).await?.0,
+        StatusCode::UNAUTHORIZED
     );
-    assert!(timeout(DEADLINE, fgate.wait()).await??.success());
-    assert!(TcpStream::connect(smb).await.is_err());
+    let (code, body) = api(admin, Method::GET, path, Some(&bearer)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"savedRequireEncryption":false, "loadedRequireEncryption":false})
+    );
+    for (authorization, body, expected) in [
+        (None, enable, StatusCode::UNAUTHORIZED),
+        (Some(bearer.as_str()), enable, StatusCode::FORBIDDEN),
+        (Some(writer.as_str()), stale, StatusCode::CONFLICT),
+        (
+            Some(writer.as_str()),
+            r#"{"requireEncryption":true}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            api_with_body(admin, Method::PUT, path, authorization, Some(body))
+                .await?
+                .0,
+            expected
+        );
+    }
+    let oversized = format!("{enable}{}", " ".repeat(1024));
+    assert_eq!(
+        api_with_body(admin, Method::PUT, path, Some(&writer), Some(&oversized))
+            .await?
+            .0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(store.load_raw("smb")?.as_deref(), Some(raw.as_slice()));
+
+    let (code, body) = api_with_body(admin, Method::PUT, path, Some(&writer), Some(enable)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"savedRequireEncryption":true, "loadedRequireEncryption":false})
+    );
+    let mut expected: fg_smb::Settings = serde_json::from_slice(&raw)?;
+    expected.require_encryption = true;
+    assert_eq!(store.load("smb")?, fg_config::Loaded::Found(expected));
+    assert_eq!(store.load_raw("fileusers")?, users);
+    assert_eq!(fs::read_to_string(&rendered)?, loaded_config);
+    let versions = store.versions("smb")?;
+    assert_eq!(versions.len(), 1);
+    for (body, expected) in [
+        (enable, StatusCode::CONFLICT),
+        (stale, StatusCode::OK),
+        (
+            r#"{"expectedRequireEncryption":true,"requireEncryption":false}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            api_with_body(admin, Method::PUT, path, Some(&writer), Some(body))
+                .await?
+                .0,
+            expected
+        );
+    }
+    assert_eq!(store.versions("smb")?.len(), versions.len());
+    stop_fgate(&mut fgate, smb).await?;
+
+    let (mut fgate, _stderr, admin) = start_fgate(&config).await?;
+    wait_for_smb(admin, smb, &bearer, true).await?;
+    assert!(fs::read_to_string(&rendered)?.contains("smb encrypt = required"));
+    let (code, body) = api(admin, Method::GET, path, Some(&bearer)).await?;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"savedRequireEncryption":true, "loadedRequireEncryption":true})
+    );
+    stop_fgate(&mut fgate, smb).await?;
     Ok(())
 }
 
