@@ -66,8 +66,44 @@ enum Inventory {
 }
 
 struct Selection {
+    key: String,
     name: String,
     outcome: ReadinessRead,
+    reachability: ReachabilityRead,
+}
+
+impl Selection {
+    fn can_check_reachability(&self, administrator: bool) -> bool {
+        administrator
+            && matches!(&self.outcome, ReadinessRead::Ready(readiness)
+                if readiness.enable && !readiness.outbound_restricted)
+            && !matches!(
+                self.reachability,
+                ReachabilityRead::Pending
+                    | ReachabilityRead::Failed(Error::Http(401 | 403 | 404 | 405))
+                    | ReachabilityRead::Checked(Reachability::Unknown {
+                        reason: UnknownReason::Disabled | UnknownReason::OutboundRestricted,
+                    })
+            )
+    }
+
+    fn begin_reachability(&mut self, key: &str, administrator: bool) -> Option<String> {
+        if self.key != key || !self.can_check_reachability(administrator) {
+            return None;
+        }
+        let path = device_path(&self.key, "status")?;
+        self.reachability = ReachabilityRead::Pending;
+        Some(path)
+    }
+
+    fn finish_reachability(&mut self, key: &str, result: Result<Reachability, Error>) {
+        if self.key == key && matches!(self.reachability, ReachabilityRead::Pending) {
+            self.reachability = match result {
+                Ok(status) => ReachabilityRead::Checked(status),
+                Err(error) => ReachabilityRead::Failed(error),
+            };
+        }
+    }
 }
 
 enum ReadinessRead {
@@ -77,19 +113,61 @@ enum ReadinessRead {
     PolicyChanged,
 }
 
-fn readiness_path(key: &str) -> Option<String> {
+enum ReachabilityRead {
+    NotChecked,
+    Pending,
+    Checked(Reachability),
+    Failed(Error),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+enum Reachability {
+    Reachable,
+    Unreachable,
+    Unknown { reason: UnknownReason },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum UnknownReason {
+    Disabled,
+    NoEligibleEndpoint,
+    OutboundRestricted,
+    TimedOut,
+}
+
+impl Reachability {
+    fn notice(&self) -> &'static str {
+        match self {
+            Self::Reachable => "检查时 TCP 端点可达。",
+            Self::Unreachable => "检查时 TCP 端点不可达。",
+            Self::Unknown { reason } => match reason {
+                UnknownReason::Disabled => "可达性未知，设备已停用。请重新读取设备就绪状态。",
+                UnknownReason::NoEligibleEndpoint => "可达性未知，设备未配置可用的检测端点。",
+                UnknownReason::OutboundRestricted => {
+                    "可达性未知，当前策略限制出站连接。请重新读取设备就绪状态。"
+                }
+                UnknownReason::TimedOut => "可达性未知，连接检查超时。",
+            },
+        }
+    }
+}
+
+fn device_path(key: &str, endpoint: &str) -> Option<String> {
     (!key.is_empty()
         && key.len() <= 128
         && key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
-    .then(|| format!("{DEVICES_PATH}/{key}/readiness"))
+    .then(|| format!("{DEVICES_PATH}/{key}/{endpoint}"))
 }
 
-fn readiness_pending(selection: &Option<Selection>) -> bool {
-    selection
-        .as_ref()
-        .is_some_and(|item| matches!(item.outcome, ReadinessRead::Pending))
+fn selection_pending(selection: &Option<Selection>) -> bool {
+    selection.as_ref().is_some_and(|item| {
+        matches!(item.outcome, ReadinessRead::Pending)
+            || matches!(item.reachability, ReachabilityRead::Pending)
+    })
 }
 
 fn observe_global_state(selection: &mut Option<Selection>, outcome: &Result<WolSettings, Error>) {
@@ -102,6 +180,7 @@ fn observe_global_state(selection: &mut Option<Selection>, outcome: &Result<WolS
             if readiness.outbound_restricted != settings.outbound_restricted)
     {
         selected.outcome = ReadinessRead::PolicyChanged;
+        selected.reachability = ReachabilityRead::NotChecked;
     }
 }
 
@@ -122,7 +201,7 @@ fn settings_notice(error: &Error) -> &'static str {
 }
 
 #[component]
-pub fn WolView() -> impl IntoView {
+pub fn WolView(administrator: bool) -> impl IntoView {
     let inventory = RwSignal::new(Inventory::Closed);
     let selected = RwSignal::new(None::<Selection>);
     let settings = Action::new_local(move |_: &()| async move {
@@ -130,7 +209,7 @@ pub fn WolView() -> impl IntoView {
         let _ = selected.try_update(|selection| observe_global_state(selection, &outcome));
         outcome
     });
-    let readiness_busy = Memo::new(move |_| selected.with(readiness_pending));
+    let selection_busy = Memo::new(move |_| selected.with(selection_pending));
     let query = RwSignal::new(String::new());
     let requested = RwSignal::new(1_usize);
 
@@ -140,10 +219,10 @@ pub fn WolView() -> impl IntoView {
                 <h1 id="wol-heading">"网络唤醒"</h1>
                 <button type="button" class="quiet"
                     disabled=move || inventory.with(|state| matches!(state, Inventory::Loading))
-                        || selected.with(readiness_pending)
+                        || selection_busy.get()
                     on:click=move |_| {
                         if inventory.with_untracked(|state| matches!(state, Inventory::Loading))
-                            || selected.with_untracked(readiness_pending)
+                            || selection_busy.get_untracked()
                         {
                             return;
                         }
@@ -163,7 +242,7 @@ pub fn WolView() -> impl IntoView {
                         "刷新设备"
                     })}</button>
             </div>
-            <WolSettingsView settings readiness_busy/>
+            <WolSettingsView settings selection_busy/>
             <section class="module-panel configuration-panel" aria-label="唤醒设备"
                 hidden=move || inventory.with(|state| matches!(state, Inventory::Closed))>
                 {move || inventory.with(|state| matches!(state,
@@ -191,7 +270,9 @@ pub fn WolView() -> impl IntoView {
                     ),
                 })}
             </section>
-            {move || selected.with(|selection| selection.as_ref().map(readiness_view))}
+            {move || selected.with(|selection| selection.as_ref().map(|selection| {
+                readiness_view(selection, selected, administrator, settings.pending())
+            }))}
         </section>
     }
 }
@@ -199,16 +280,16 @@ pub fn WolView() -> impl IntoView {
 #[component]
 fn WolSettingsView(
     settings: Action<(), Result<WolSettings, Error>>,
-    readiness_busy: Memo<bool>,
+    selection_busy: Memo<bool>,
 ) -> impl IntoView {
     view! {
         <section class="module-panel configuration-panel" aria-labelledby="wol-settings-heading"
             aria-busy=move || if settings.pending().get() { "true" } else { "false" }>
             <div class="overview-heading">
                 <h2 id="wol-settings-heading">"网络唤醒全局状态"</h2>
-                <button type="button" class="quiet" disabled=move || settings.pending().get() || readiness_busy.get()
+                <button type="button" class="quiet" disabled=move || settings.pending().get() || selection_busy.get()
                     on:click=move |_| {
-                        if !settings.pending().get_untracked() && !readiness_busy.get_untracked() {
+                        if !settings.pending().get_untracked() && !selection_busy.get_untracked() {
                             settings.dispatch(());
                         }
                     }>"读取全局状态"</button>
@@ -269,7 +350,8 @@ fn device_table(
         let name = device.label().to_owned();
         let selected_name = name.clone();
         let action_label = format!("读取就绪状态 · {name}");
-        let path = readiness_path(&device.key);
+        let path = device_path(&device.key, "readiness");
+        let key = device.key.clone();
         let valid = path.is_some();
         let enable = device.enable;
         let config_label = if device.wake_available { "有效" } else { "不可用" };
@@ -280,20 +362,26 @@ fn device_table(
                 <td>{config_label}</td>
                 <td>
                     <button type="button" class="quiet" aria-label=action_label
-                        disabled=move || !valid || settings_pending.get() || selected.with(readiness_pending)
+                        disabled=move || !valid || settings_pending.get() || selected.with(selection_pending)
                         on:click=move |_| {
                             if let Some(path) = &path && !settings_pending.get_untracked()
-                                && !selected.with_untracked(readiness_pending)
+                                && !selected.with_untracked(selection_pending)
                             {
-                                selected.set(Some(Selection { name: selected_name.clone(), outcome: ReadinessRead::Pending }));
+                                selected.set(Some(Selection {
+                                    key: key.clone(),
+                                    name: selected_name.clone(),
+                                    outcome: ReadinessRead::Pending,
+                                    reachability: ReachabilityRead::NotChecked,
+                                }));
                                 let path = path.clone();
+                                let key = key.clone();
                                 spawn_local(async move {
                                     let outcome = match api::get::<Readiness>(&path).await.and_then(Readiness::validate) {
                                         Ok(readiness) => ReadinessRead::Ready(readiness),
                                         Err(error) => ReadinessRead::Failed(error),
                                     };
                                     let _ = selected.try_update(|selection| {
-                                        if let Some(selection) = selection {
+                                        if let Some(selection) = selection && selection.key == key {
                                             selection.outcome = outcome;
                                         }
                                     });
@@ -341,7 +429,12 @@ fn status(message: &'static str) -> impl IntoView {
     view! { <p class="configuration-message" role="status">{message}</p> }
 }
 
-fn readiness_view(selection: &Selection) -> impl IntoView + use<> {
+fn readiness_view(
+    selection: &Selection,
+    selected: RwSignal<Option<Selection>>,
+    administrator: bool,
+    settings_pending: Memo<bool>,
+) -> impl IntoView + use<> {
     let title = format!("唤醒配置就绪状态 · {}", selection.name);
     let details = match &selection.outcome {
         ReadinessRead::Pending => status("正在读取设备就绪状态…").into_any(),
@@ -375,11 +468,61 @@ fn readiness_view(selection: &Selection) -> impl IntoView + use<> {
             .into_any()
         }
     };
+    let reachability = (administrator && matches!(selection.outcome, ReadinessRead::Ready(_)))
+        .then(|| {
+            let can_check = selection.can_check_reachability(administrator);
+            let key = selection.key.clone();
+            let message = match &selection.reachability {
+                ReachabilityRead::NotChecked
+                    if matches!(&selection.outcome, ReadinessRead::Ready(readiness)
+                        if readiness.enable && readiness.outbound_restricted) =>
+                {
+                    Some("读取时策略限制出站连接。请在策略变化后重新读取设备的就绪状态。")
+                }
+                ReachabilityRead::NotChecked => None,
+                ReachabilityRead::Pending => Some("正在检查 TCP 可达性…"),
+                ReachabilityRead::Checked(result) => Some(result.notice()),
+                ReachabilityRead::Failed(error) => Some(match error {
+                    Error::Http(401) => "会话已失效，请重新登录。",
+                    Error::Http(403) => "当前请求无权检查设备可达性。",
+                    Error::Http(404 | 405) => "此实例或所选设备未提供可达性检查。",
+                    Error::Http(429) => "已有网络唤醒请求正在执行，请稍后重试。",
+                    Error::Http(504) => "检查超时，请重试。",
+                    _ => error.notice(),
+                }),
+            };
+            view! {
+                <div class="perf-card-body">
+                    <p class="help">"检查服务端为所选设备配置的 TCP 端点。电源状态需另行确认。"</p>
+                    <button type="button" class="quiet"
+                        disabled=move || !can_check || settings_pending.get()
+                        on:click=move |_| {
+                            if settings_pending.get_untracked() {
+                                return;
+                            }
+                            let Some(path) = selected
+                                .try_update(|selection| selection.as_mut()?.begin_reachability(&key, administrator))
+                                .flatten() else { return; };
+                            let key = key.clone();
+                            spawn_local(async move {
+                                let outcome = api::post_without_body::<Reachability>(&path).await;
+                                let _ = selected.try_update(|selection| {
+                                    if let Some(selection) = selection {
+                                        selection.finish_reachability(&key, outcome);
+                                    }
+                                });
+                            });
+                        }>"检查 TCP 可达性"</button>
+                    {message.map(status)}
+                </div>
+            }
+        });
     view! {
         <section id="wol-readiness" class="module-panel configuration-panel"
             aria-labelledby="wol-readiness-heading" aria-live="polite">
             <h2 id="wol-readiness-heading">{title}</h2>
             {details}
+            {reachability}
         </section>
     }
 }
@@ -388,9 +531,9 @@ fn readiness_view(selection: &Selection) -> impl IntoView + use<> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_changed_global_policy_retires_previous_device_readiness() {
-        let mut selected = Some(Selection {
+    fn device_selection() -> Selection {
+        Selection {
+            key: "Machine-12_B".into(),
             name: "fixture".into(),
             outcome: ReadinessRead::Ready(Readiness {
                 enable: true,
@@ -398,7 +541,15 @@ mod tests {
                 outbound_restricted: false,
                 ready: true,
             }),
-        });
+            reachability: ReachabilityRead::NotChecked,
+        }
+    }
+
+    #[test]
+    fn a_changed_global_policy_retires_previous_device_readiness_and_probe() {
+        let mut device = device_selection();
+        assert!(device.begin_reachability("Machine-12_B", true).is_some());
+        let mut selected = Some(device);
         let settings = |outbound_restricted| {
             Ok(WolSettings {
                 enable: true,
@@ -417,6 +568,10 @@ mod tests {
             selected.as_ref().unwrap().outcome,
             ReadinessRead::PolicyChanged
         ));
+        let device = selected.as_mut().unwrap();
+        device.finish_reachability("Machine-12_B", Ok(Reachability::Reachable));
+        assert!(matches!(device.reachability, ReachabilityRead::NotChecked));
+        assert!(device.begin_reachability("Machine-12_B", true).is_none());
         observe_global_state(&mut selected, &settings(false));
         assert!(matches!(
             selected.as_ref().unwrap().outcome,
@@ -467,13 +622,106 @@ mod tests {
     #[test]
     fn readiness_requests_use_the_managed_device_key_grammar() {
         assert_eq!(
-            readiness_path("Machine-12_B").as_deref(),
+            device_path("Machine-12_B", "readiness").as_deref(),
             Some("api/wol/devices/Machine-12_B/readiness"),
         );
-        assert!(readiness_path(&"a".repeat(128)).is_some());
-        assert!(readiness_path(&"a".repeat(129)).is_none());
+        assert!(device_path(&"a".repeat(128), "status").is_some());
+        assert!(device_path(&"a".repeat(129), "status").is_none());
         for key in ["", ".", "..", "a/b", "a%2Fb", "a?b", "a#b", "设备"] {
-            assert!(readiness_path(key).is_none());
+            assert!(device_path(key, "readiness").is_none());
+            assert!(device_path(key, "status").is_none());
+        }
+    }
+
+    #[test]
+    fn diagnostic_is_admin_only_and_follows_the_current_ready_selection() {
+        let mut selected = device_selection();
+        assert!(selected.begin_reachability("Machine-12_B", false).is_none());
+        assert!(selected.begin_reachability("other", true).is_none());
+
+        // The diagnostic's fixed endpoint is independent of the wake configuration.
+        selected.outcome = ReadinessRead::Ready(Readiness {
+            enable: true,
+            wake_available: false,
+            outbound_restricted: false,
+            ready: false,
+        });
+        assert_eq!(
+            selected.begin_reachability("Machine-12_B", true).as_deref(),
+            Some("api/wol/devices/Machine-12_B/status"),
+        );
+        assert!(selected.begin_reachability("Machine-12_B", true).is_none());
+        selected.finish_reachability("other", Ok(Reachability::Reachable));
+        assert!(matches!(selected.reachability, ReachabilityRead::Pending));
+        selected.finish_reachability("Machine-12_B", Err(Error::Http(429)));
+        assert!(selected.begin_reachability("Machine-12_B", true).is_some());
+        selected.finish_reachability("Machine-12_B", Err(Error::Http(405)));
+        assert!(selected.begin_reachability("Machine-12_B", true).is_none());
+    }
+
+    #[test]
+    fn a_restricted_diagnostic_requires_a_fresh_readiness_snapshot() {
+        let mut selected = device_selection();
+        assert!(selected.begin_reachability("Machine-12_B", true).is_some());
+        selected.finish_reachability(
+            "Machine-12_B",
+            Ok(Reachability::Unknown {
+                reason: UnknownReason::TimedOut,
+            }),
+        );
+        assert!(selected.begin_reachability("Machine-12_B", true).is_some());
+        selected.finish_reachability(
+            "Machine-12_B",
+            Ok(Reachability::Unknown {
+                reason: UnknownReason::OutboundRestricted,
+            }),
+        );
+        assert!(selected.begin_reachability("Machine-12_B", true).is_none());
+    }
+
+    #[test]
+    fn disabled_or_restricted_readiness_cannot_start_a_probe() {
+        let mut selected = device_selection();
+        for (enable, restricted) in [(false, false), (true, true)] {
+            selected.outcome = ReadinessRead::Ready(Readiness {
+                enable,
+                wake_available: false,
+                outbound_restricted: restricted,
+                ready: false,
+            });
+            assert!(selected.begin_reachability("Machine-12_B", true).is_none());
+        }
+    }
+
+    #[test]
+    fn reachability_requires_the_managed_status_and_unknown_reason() {
+        for (json, expected) in [
+            (r#"{"status":"reachable","address":"fixture"}"#, "可达"),
+            (r#"{"status":"unreachable"}"#, "不可达"),
+            (r#"{"status":"unknown","reason":"disabled"}"#, "设备已停用"),
+            (
+                r#"{"status":"unknown","reason":"noEligibleEndpoint"}"#,
+                "未配置",
+            ),
+            (
+                r#"{"status":"unknown","reason":"outboundRestricted"}"#,
+                "限制出站",
+            ),
+            (r#"{"status":"unknown","reason":"timedOut"}"#, "超时"),
+        ] {
+            assert!(
+                serde_json::from_str::<Reachability>(json)
+                    .unwrap()
+                    .notice()
+                    .contains(expected)
+            );
+        }
+        for json in [
+            r#"{"online":true}"#,
+            r#"{"status":"unknown"}"#,
+            r#"{"status":"unknown","reason":"invalid"}"#,
+        ] {
+            assert!(serde_json::from_str::<Reachability>(json).is_err());
         }
     }
 }
