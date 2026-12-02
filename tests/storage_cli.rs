@@ -629,6 +629,48 @@ async fn directory_storage_browses_only_local_mounts_with_scoped_streaming() -> 
         const MOVE: &str = r#"{"from":"rename-source.txt","to":"many/renamed.txt"}"#;
         let source = fixture.path().join("rename-source.txt");
         std::fs::write(&source, "source bytes")?;
+        let child = fixture.path().join("rename-child");
+        std::fs::create_dir(&child)?;
+        std::fs::write(child.join("source.txt"), "child source bytes")?;
+        std::fs::write(child.join("occupied.txt"), "keep destination")?;
+        let (status, _, listed) = get(
+            admin,
+            "/api/storage/files/writable/list?path=rename-child",
+            Some(&writer),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Value = serde_json::from_slice(&listed)?;
+        assert_eq!(listed["path"], "rename-child");
+        assert_eq!(listed["renameAvailable"], true);
+        assert_eq!(listed["copyAvailable"], false);
+        assert!(listed["uploadMaxBytes"].is_null());
+        let collision = r#"{"from":"rename-child/source.txt","to":"rename-child/occupied.txt"}"#;
+        assert_eq!(
+            create(RENAME, Some(&writer), Some(collision)).await?.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            std::fs::read(child.join("occupied.txt"))?,
+            b"keep destination"
+        );
+        let rename = r#"{"from":"rename-child/source.txt","to":"rename-child/renamed.txt"}"#;
+        let (status, _, body) = create(RENAME, Some(&writer), Some(rename)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body)?,
+            json!({"ok":true,"from":"rename-child/source.txt","to":"rename-child/renamed.txt"})
+        );
+        assert!(!child.join("source.txt").exists());
+        assert_eq!(
+            std::fs::read(child.join("renamed.txt"))?,
+            b"child source bytes"
+        );
+        std::fs::remove_file(child.join("occupied.txt"))?;
+        std::fs::remove_file(child.join("renamed.txt"))?;
+        std::fs::remove_dir(child)?;
+
         for (credential, expected) in [
             (None, StatusCode::UNAUTHORIZED),
             (Some(reader.as_str()), StatusCode::FORBIDDEN),

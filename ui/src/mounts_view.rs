@@ -167,9 +167,11 @@ impl MountRootList {
             return Err(Error::BadResponse);
         }
         let writable = self.read_only == Some(false);
+        let rename_available = writable && self.rename_available;
         Ok(EntryResult::Entries {
             entries: self.into_entries()?,
             writable,
+            rename_available,
         })
     }
 
@@ -285,6 +287,7 @@ enum EntryResult {
     Entries {
         entries: Vec<MountRootListEntry>,
         writable: bool,
+        rename_available: bool,
     },
 }
 
@@ -1288,6 +1291,7 @@ fn writable_directory_entries<'a>(
         Ok(EntryResult::Entries {
             entries,
             writable: true,
+            ..
         }) => Some(entries),
         _ => None,
     }
@@ -1385,7 +1389,13 @@ fn confirm_directory_creation(
             .and_then(|response| response.confirm(&target));
         let state = match result {
             Ok(()) if let Some(parent) = parent.as_deref() => {
-                if refresh_created_child(root, list_path, parent, &target).await {
+                if refresh_child_listing(root, &list_path, parent, |entries| {
+                    entries.iter().any(|entry| {
+                        entry.is_dir && entry.read_target(Some(parent)) == Some(&target)
+                    })
+                })
+                .await
+                {
                     DirectoryCreation::Complete
                 } else {
                     DirectoryCreation::NeedsRefresh("服务已确认创建，请重新读取清单以核对新目录。")
@@ -1406,11 +1416,11 @@ fn confirm_directory_creation(
     });
 }
 
-async fn refresh_created_child(
+async fn refresh_child_listing(
     root: RootPanel,
-    list_path: String,
+    list_path: &str,
     parent: &str,
-    target: &str,
+    confirm: impl FnOnce(&[MountRootListEntry]) -> bool,
 ) -> bool {
     let started = root.child.try_update(|slot| {
         let Some(current) = slot.as_mut().filter(|current| current.name == parent) else {
@@ -1423,20 +1433,22 @@ async fn refresh_created_child(
     if !started {
         return false;
     }
-    root.child_entry.set(None);
+    let _ = root.child_entry.try_set(None);
     let encoded = String::from(web_sys::js_sys::encode_uri_component(parent));
     let uri = format!("{list_path}?path={encoded}");
     let outcome = RootOperation::List
         .load_entry(&uri, parent, parent, true)
         .await;
-    let confirmed = matches!(&outcome, Ok(EntryResult::Entries { entries, .. }) if
-        entries.iter().any(|entry| entry.is_dir && entry.read_target(Some(parent)) == Some(target)));
+    let confirmed =
+        matches!(&outcome, Ok(EntryResult::Entries { entries, .. }) if confirm(entries));
     batch(|| {
         let updated = root.child.try_update(|slot| {
-            slot.as_mut().is_some_and(|read| {
-                read.finish(outcome);
-                true
-            })
+            slot.as_mut()
+                .filter(|read| read.name == parent)
+                .is_some_and(|read| {
+                    read.finish(outcome);
+                    true
+                })
         }) == Some(true);
         if updated {
             root.child_directory.clamp_page();
@@ -1823,8 +1835,13 @@ fn entry_read_button(
                     (RootOperation::List, _) => root.child,
                 };
                 batch(|| {
-                    if matches!(operation, RootOperation::Stat) && parent.is_none() {
-                        root.transfer.set(transfer::State::Editing(None));
+                    root.transfer.set(transfer::State::Editing(None));
+                    if matches!(operation, RootOperation::Stat) {
+                        if parent.is_some() {
+                            root.entry.set(None);
+                        } else {
+                            root.child_entry.set(None);
+                        }
                     }
                     let retains_directory = selected.try_update(|slot| {
                         let next = EntryRead::start(slot.take(), &key, index, &name, parent.as_deref(), operation);
@@ -2427,6 +2444,7 @@ mod tests {
         read.finish(Ok(EntryResult::Entries {
             entries,
             writable: true,
+            rename_available: false,
         }));
         read
     }
@@ -2936,6 +2954,7 @@ mod tests {
             outcome: Some(Ok(EntryResult::Entries {
                 entries: page_entries(name, &path, false),
                 writable: true,
+                rename_available: false,
             })),
             retained_entries: None,
         };
@@ -3106,8 +3125,9 @@ mod tests {
             )
             .unwrap()
         };
-        let EntryResult::Entries { entries, writable } =
-            response().for_directory("档案 + ?").unwrap()
+        let EntryResult::Entries {
+            entries, writable, ..
+        } = response().for_directory("档案 + ?").unwrap()
         else {
             panic!("expected directory entries");
         };
@@ -3199,6 +3219,7 @@ mod tests {
             outcome: Some(Ok(EntryResult::Entries {
                 entries: vec![entry],
                 writable: true,
+                rename_available: false,
             })),
             retained_entries: None,
         };

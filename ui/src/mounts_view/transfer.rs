@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
 use super::{
-    DirectoryCreation, EntryRead, EntryResult, FileMetadata, MAX_BASENAME_BYTES, RootOperation,
-    RootPanel, RootRead, api, api::Error, begin_root_read, current_entry, load_root,
-    local_file_path, valid_entry_segment, valid_mount_key,
+    DirectoryCreation, EntryRead, EntryResult, FileMetadata, MAX_BASENAME_BYTES,
+    MountRootListEntry, RootOperation, RootPanel, RootRead, api, api::Error, begin_root_read,
+    current_child_entry, current_entry, load_root, local_file_path, refresh_child_listing,
+    valid_entry_segment, valid_mount_key,
 };
 
 pub(super) enum State {
@@ -13,6 +14,7 @@ pub(super) enum State {
     Review(Proposal),
     Pending(Operation),
     Complete(Operation),
+    Refreshed(&'static str),
     NeedsRefresh(&'static str),
 }
 
@@ -31,7 +33,7 @@ impl State {
             Self::Pending(Operation::Copy) => Some("正在复制…"),
             Self::Complete(Operation::Rename) => Some("条目已改名。"),
             Self::Complete(Operation::Copy) => Some("文件已复制。"),
-            Self::NeedsRefresh(message) => Some(message),
+            Self::NeedsRefresh(message) | Self::Refreshed(message) => Some(message),
             _ => None,
         }
     }
@@ -57,6 +59,7 @@ struct Source {
     key: String,
     index: usize,
     name: String,
+    parent: Option<String>,
     kind: SourceKind,
 }
 
@@ -68,13 +71,20 @@ enum SourceKind {
 
 impl Source {
     fn for_entry(read: &EntryRead) -> Option<Self> {
-        if !valid_mount_key(&read.key) || !valid_entry_segment(&read.name) {
+        if !valid_mount_key(&read.key)
+            || !valid_entry_segment(&read.name)
+            || read
+                .parent
+                .as_deref()
+                .is_some_and(|parent| !valid_entry_segment(parent))
+        {
             return None;
         }
         Some(Self {
             key: read.key.clone(),
             index: read.index,
             name: read.name.clone(),
+            parent: read.parent.clone(),
             kind: verified_kind(read)?,
         })
     }
@@ -83,6 +93,7 @@ impl Source {
         read.key == self.key
             && read.index == self.index
             && read.name == self.name
+            && read.parent == self.parent
             && verified_kind(read).as_ref() == Some(&self.kind)
     }
 
@@ -103,14 +114,83 @@ impl Source {
             )
     }
 
+    fn in_child_rows(
+        &self,
+        root: &RootRead,
+        root_rows: &[usize],
+        listing: &EntryRead,
+        child_rows: &[usize],
+        operation: Operation,
+    ) -> bool {
+        let Some(parent) = self.parent.as_deref() else {
+            return false;
+        };
+        operation == Operation::Rename
+            && matches!(self.kind, SourceKind::File(_))
+            && root.writable(&self.key)
+            && root_rows.contains(&listing.index)
+            && child_rows.contains(&self.index)
+            && matches!(
+                listing.outcome,
+                Some(Ok(EntryResult::Entries {
+                    writable: true,
+                    rename_available: true,
+                    ..
+                }))
+            )
+            && current_child_entry(
+                root,
+                listing,
+                &self.key,
+                parent,
+                self.index,
+                &self.path(&self.name),
+                false,
+            )
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.parent
+            .as_ref()
+            .map_or_else(|| name.to_owned(), |parent| format!("{parent}/{name}"))
+    }
+
+    fn with_current_directory<T>(
+        &self,
+        root: RootPanel,
+        operation: Operation,
+        inspect: impl FnOnce(&RootRead, &[MountRootListEntry]) -> T,
+    ) -> Option<T> {
+        root.directory.with_visible_rows(|root_rows| {
+            root.read.with(|read| {
+                let read = read.as_ref()?;
+                if self.parent.is_some() {
+                    root.child_directory.with_visible_rows(|child_rows| {
+                        root.child.with(|listing| {
+                            let listing = listing.as_ref()?;
+                            self.in_child_rows(read, root_rows, listing, child_rows, operation)
+                                .then_some(())?;
+                            Some(inspect(read, listing.current_entries()?))
+                        })
+                    })
+                } else {
+                    self.in_current_rows(read, root_rows, operation)
+                        .then_some(())?;
+                    Some(inspect(read, read.current_entries()?))
+                }
+            })
+        })
+    }
+
     async fn recheck_file(&self) -> bool {
         let Some(base) = local_file_path(&self.key, RootOperation::Stat) else {
             return false;
         };
-        let encoded = String::from(web_sys::js_sys::encode_uri_component(&self.name));
+        let target = self.path(&self.name);
+        let encoded = String::from(web_sys::js_sys::encode_uri_component(&target));
         let path = format!("{base}?path={encoded}");
         let result = RootOperation::Stat
-            .load_entry(&path, &self.name, &self.name, false)
+            .load_entry(&path, &self.name, &target, false)
             .await;
         self.matches_file(result)
     }
@@ -124,11 +204,11 @@ impl Source {
 }
 
 fn verified_kind(read: &EntryRead) -> Option<SourceKind> {
-    if read.parent.is_some() || !matches!(read.operation, RootOperation::Stat) {
+    if !matches!(read.operation, RootOperation::Stat) {
         return None;
     }
     match read.outcome.as_ref()? {
-        Ok(EntryResult::Directory) => Some(SourceKind::Directory),
+        Ok(EntryResult::Directory) if read.parent.is_none() => Some(SourceKind::Directory),
         Ok(EntryResult::File(file)) if file.writable_modified.is_some() => {
             Some(SourceKind::File(file.clone()))
         }
@@ -144,42 +224,43 @@ pub(super) struct Proposal {
 }
 
 impl Proposal {
-    fn check_target(&self, root: &RootRead) -> Result<(), &'static str> {
+    fn check_target(&self, entries: &[MountRootListEntry]) -> Result<(), &'static str> {
         if self.to.len() > MAX_BASENAME_BYTES || !valid_entry_segment(&self.to) {
             return Err("请输入合法的单个条目名称，最多 255 字节。");
         }
         if self.to == self.source.name {
             return Err("新名称与原名称相同。");
         }
-        if root
-            .current_entries()
-            .is_some_and(|entries| entries.iter().any(|entry| entry.name == self.to))
-        {
+        if self.source.path(&self.to).len() > super::MAX_ENTRY_PATH_BYTES {
+            return Err("目标路径超过 4096 字节。");
+        }
+        if entries.iter().any(|entry| entry.name == self.to) {
             return Err("同名条目已存在。");
         }
         Ok(())
     }
 
     fn validate(&self, root: RootPanel) -> Result<String, &'static str> {
+        let selected = if self.source.parent.is_some() {
+            root.child_entry
+        } else {
+            root.entry
+        };
         if root.refresh_required.get_untracked()
-            || !root.entry.with_untracked(|entry| {
+            || !selected.with_untracked(|entry| {
                 entry
                     .as_ref()
                     .is_some_and(|entry| self.source.matches(entry))
             })
         {
-            return Err("请重新读取并核对根目录条目。");
+            return Err("请重新读取并核对所选目录条目。");
         }
-        root.directory.with_visible_rows(|rows| {
-            root.read.with_untracked(|read| {
-                let read = read
-                    .as_ref()
-                    .filter(|read| self.source.in_current_rows(read, rows, self.operation))
-                    .ok_or("请重新读取并核对根目录条目。")?;
-                self.check_target(read)?;
+        self.source
+            .with_current_directory(root, self.operation, |read, entries| {
+                self.check_target(entries)?;
                 Ok(read.name.clone())
             })
-        })
+            .ok_or("请重新读取并核对所选目录条目。")?
     }
 }
 
@@ -204,7 +285,10 @@ impl TransferResponse {
             (Operation::Copy, SourceKind::File(file)) => self.size == Some(file.size),
             (Operation::Copy, SourceKind::Directory) => false,
         };
-        if verified && self.from == proposal.source.name && self.to == proposal.to {
+        if verified
+            && self.from == proposal.source.path(&proposal.source.name)
+            && self.to == proposal.source.path(&proposal.to)
+        {
             Ok(())
         } else {
             Err(Error::BadResponse)
@@ -270,6 +354,14 @@ fn confirm(proposal: Proposal, root: RootPanel, pending: Memo<bool>) {
                 return;
             }
             if !verified || proposal.validate(root).is_err() {
+                if let Some(parent) = proposal.source.parent.as_deref()
+                    && refresh_child_listing(root, &list_path, parent, |_| true).await
+                {
+                    let _ = root.transfer.try_set(State::Refreshed(
+                        "源文件已变化或无法核对，已重新读取子目录。",
+                    ));
+                    return;
+                }
                 batch(|| {
                     root.entry.set(None);
                     root.child.set(None);
@@ -281,23 +373,56 @@ fn confirm(proposal: Proposal, root: RootPanel, pending: Memo<bool>) {
                 return;
             }
         }
+        let from = proposal.source.path(&proposal.source.name);
+        let to = proposal.source.path(&proposal.to);
         let result = api::post::<TransferResponse>(
             &path,
             &TransferRequest {
-                from: &proposal.source.name,
-                to: &proposal.to,
+                from: &from,
+                to: &to,
             },
         )
         .await
         .and_then(|response| response.confirm(&proposal));
         let state = match result {
+            Ok(()) if let Some(parent) = proposal.source.parent.as_deref() => {
+                if refresh_child_listing(root, &list_path, parent, |entries| {
+                    entries.iter().any(|entry| {
+                        !entry.is_dir && entry.read_target(Some(parent)) == Some(to.as_str())
+                    }) && !entries
+                        .iter()
+                        .any(|entry| entry.read_target(Some(parent)) == Some(from.as_str()))
+                })
+                .await
+                {
+                    State::Complete(operation)
+                } else {
+                    State::NeedsRefresh("服务已确认改名，请重新读取根目录清单以核对。")
+                }
+            }
             Ok(()) => {
                 if begin_root_read(root, &proposal.source.key, &mount_name, RootOperation::List) {
                     load_root(root, list_path, RootOperation::List, true).await;
                 }
                 State::Complete(operation)
             }
-            Err(error) => failure(error, operation),
+            Err(error) => {
+                let conflict = matches!(error, Error::Http(409));
+                let state = failure(error, operation);
+                if let Some(parent) = proposal.source.parent.as_deref()
+                    && state.needs_refresh()
+                    && refresh_child_listing(root, &list_path, parent, |_| true).await
+                {
+                    let message = if conflict {
+                        "同名条目已存在，已重新读取子目录。"
+                    } else {
+                        "改名结果需要核对，请查看已重新读取的子目录。"
+                    };
+                    State::Refreshed(message)
+                } else {
+                    state
+                }
+            }
         };
         batch(|| {
             if state.needs_refresh() {
@@ -317,12 +442,9 @@ pub(super) fn view(
 ) -> Option<impl IntoView + use<>> {
     let source = Source::for_entry(read)?;
     let available = |operation| {
-        root.directory.with_visible_rows(|rows| {
-            root.read.with(|read| {
-                read.as_ref()
-                    .is_some_and(|read| source.in_current_rows(read, rows, operation))
-            })
-        })
+        source
+            .with_current_directory(root, operation, |_, _| ())
+            .is_some()
     };
     let can_rename = available(Operation::Rename);
     let can_copy = available(Operation::Copy);
@@ -375,7 +497,8 @@ pub(super) fn view(
                             Operation::Rename => ("改名为", "确认改名"),
                             Operation::Copy => ("复制为", "确认复制"),
                         };
-                        let prompt = format!("将「{}」{verb}「{}」？", proposal.source.name, proposal.to);
+                        let prompt = format!("将「{}」{verb}「{}」？",
+                            proposal.source.path(&proposal.source.name), proposal.source.path(&proposal.to));
                         view! {
                             <p class="configuration-message" role="status">{prompt}</p>
                             <button type="button" class="quiet" disabled=move || pending.get()
@@ -474,7 +597,7 @@ mod tests {
         assert!(stale.entries().is_some());
         assert!(!source.in_current_rows(&stale, &[0], Operation::Rename));
         entry.parent = Some("nested".into());
-        assert!(Source::for_entry(&entry).is_none());
+        assert!(Source::for_entry(&entry).is_some());
         assert!(!source.matches(&entry));
         entry.parent = None;
         entry.finish(Err(Error::Http(404)));
@@ -489,7 +612,8 @@ mod tests {
             to: "项目 +?.txt".into(),
             operation: Operation::Rename,
         };
-        assert!(proposal.check_target(&root).is_ok());
+        let entries = root.current_entries().unwrap();
+        assert!(proposal.check_target(entries).is_ok());
         for (ok, from, to, accepted) in [
             (true, "报告.txt", "项目 +?.txt", true),
             (false, "报告.txt", "项目 +?.txt", false),
@@ -521,7 +645,7 @@ mod tests {
             &"界".repeat(86),
         ] {
             proposal.to = to.into();
-            assert!(proposal.check_target(&root).is_err(), "{to:?}");
+            assert!(proposal.check_target(entries).is_err(), "{to:?}");
         }
         for error in [
             Error::Http(409),
@@ -531,6 +655,86 @@ mod tests {
         ] {
             assert!(failure(error, Operation::Rename).needs_refresh());
         }
+    }
+
+    #[test]
+    fn child_rename_requires_both_visible_rows_and_explicit_child_capability() {
+        let root = listed(true, READY);
+        let mut selected = stat();
+        selected.parent = Some("已有".into());
+        let source = Source::for_entry(&selected).unwrap();
+        let json = r#"{"path":"已有","readOnly":false,"renameAvailable":true,"entries":[
+            {"name":"报告.txt","path":"已有/报告.txt","isDir":false},
+            {"name":"sibling.txt","path":"已有/sibling.txt","isDir":false}
+        ]}"#;
+        let mut listing = EntryRead::start(None, "local", 1, "已有", None, RootOperation::List);
+        let read_list = |payload: &str| {
+            serde_json::from_str::<MountRootList>(payload)
+                .unwrap()
+                .for_directory("已有")
+        };
+        listing.finish(read_list(json));
+        assert!(source.in_child_rows(&root, &[1], &listing, &[0], Operation::Rename));
+        assert!(!source.in_child_rows(&root, &[0], &listing, &[0], Operation::Rename));
+        assert!(!source.in_child_rows(&root, &[1], &listing, &[1], Operation::Rename));
+        assert!(!source.in_child_rows(&root, &[1], &listing, &[0], Operation::Copy));
+        let mut proposal = Proposal {
+            source,
+            to: "sibling.txt".into(),
+            operation: Operation::Rename,
+        };
+        assert!(
+            proposal
+                .check_target(listing.current_entries().unwrap())
+                .is_err()
+        );
+        proposal.to = "other/renamed.txt".into();
+        assert!(
+            proposal
+                .check_target(listing.current_entries().unwrap())
+                .is_err()
+        );
+        proposal.to = "renamed.txt".into();
+        assert!(
+            proposal
+                .check_target(listing.current_entries().unwrap())
+                .is_ok()
+        );
+        let receipt = |from: &str, to: &str| TransferResponse {
+            ok: Some(true),
+            size: None,
+            from: from.into(),
+            to: to.into(),
+        };
+        assert!(
+            receipt("已有/报告.txt", "已有/renamed.txt")
+                .confirm(&proposal)
+                .is_ok()
+        );
+        assert!(
+            receipt("已有/报告.txt", "renamed.txt")
+                .confirm(&proposal)
+                .is_err()
+        );
+        assert!(
+            receipt("报告.txt", "已有/renamed.txt")
+                .confirm(&proposal)
+                .is_err()
+        );
+        for incompatible in [
+            json.replace("\"renameAvailable\":true,", ""),
+            json.replace("\"readOnly\":false", "\"readOnly\":true"),
+            json.replace("已有/报告.txt", "other/报告.txt"),
+        ] {
+            listing.finish(read_list(&incompatible));
+            assert!(
+                !proposal
+                    .source
+                    .in_child_rows(&root, &[1], &listing, &[0], Operation::Rename)
+            );
+        }
+        selected.finish(Ok(EntryResult::Directory));
+        assert!(Source::for_entry(&selected).is_none());
     }
 
     #[test]

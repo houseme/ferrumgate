@@ -1421,7 +1421,7 @@ async fn file_list(
     let read_only = fs.read_only();
     match fs.list(&clean).await {
         Ok(entries) => {
-            let writable_root = atomic_local_writes && clean.is_empty() && !read_only;
+            let rename_available = atomic_local_writes && !clean.contains('/') && !read_only;
             #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             let upload_max_bytes = if let Some((manager, key)) = upload_probe.filter(|_| !read_only)
             {
@@ -1437,7 +1437,7 @@ async fn file_list(
             Json(json!({
                 "path": clean,
                 "readOnly": read_only,
-                "renameAvailable": writable_root,
+                "renameAvailable": rename_available,
                 "copyAvailable": upload_max_bytes.is_some(),
                 "uploadMaxBytes": upload_max_bytes,
                 "entries": entries,
