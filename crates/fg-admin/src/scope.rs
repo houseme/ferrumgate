@@ -278,6 +278,20 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     {
         return Access::SessionOnly;
     }
+    if module == "webservice"
+        && tail
+            .strip_prefix("listeners/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(key, action)| {
+                !key.is_empty()
+                    && matches!(
+                        (method, action),
+                        (&Method::POST, "port/preview") | (&Method::PUT, "port")
+                    )
+            })
+    {
+        return Access::SessionOnly;
+    }
     if !read && tail == "shared-users" && matches!(module, "webdav" | "ftp" | "smb") {
         return Access::All(FILE_USERS);
     }

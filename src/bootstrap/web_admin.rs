@@ -31,6 +31,7 @@ use tokio::sync::Semaphore;
 use super::listener_preflight::{preview_header, preview_mac, receipt};
 
 mod panel_admin;
+mod primary_port;
 mod shared_auth;
 
 const PREVIEW_DOMAIN: &[u8] = b"ferrumgate:web-listeners-enable:v1\0";
@@ -129,6 +130,7 @@ pub(super) fn mount(
     });
     let router = panel_admin::mount(router, state.clone());
     let router = shared_auth::mount(router, state.clone());
+    let router = primary_port::mount(router, state.clone());
     router
         .upload_route(
             Method::POST,

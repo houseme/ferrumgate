@@ -205,15 +205,220 @@ async fn guarded_listener_cancels_restores_failed_bind_and_confirms_new_connecti
     assert!(!ready(&mut logs).await?);
     assert_eq!(child.id(), Some(pid));
     drop(connect(candidate).await?);
+    confirm_web(address, &cookie, &origin).await?;
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    assert_eq!(store.load_raw("webservice")?, saved);
+    Ok(())
+}
+
+#[tokio::test]
+async fn primary_port_preflight_binds_exact_change_and_failed_restart_restores_it() -> Result<()> {
+    const PORT: &str = "/api/webservice/listeners/edge/port";
+    const PREVIEW: &str = "/api/webservice/listeners/edge/port/preview";
+    let directory = tempfile::tempdir()?;
+    let store = ConfigStore::open(directory.path())?;
+    let ports = free_tcp_ports(4)?;
+    let address = SocketAddr::from(([127, 0, 0, 1], ports[0]));
+    let edge = SocketAddr::from(([127, 0, 0, 1], ports[1]));
+    let secondary = SocketAddr::from(([127, 0, 0, 1], ports[2]));
+    let candidate = SocketAddr::from(([127, 0, 0, 1], ports[3]));
+    store.save("ferrumgate", &json!({"listen":address.to_string()}))?;
+    store.save("webservice", &json!({
+        "settings":{"enable":true},
+        "listeners":[
+            {"key":"edge","enable":true,"listenIp":"127.0.0.1","port":edge.port(),
+             "sites":[{"key":"edge","domains":["edge.test"],"siteType":"text","textBody":"original"}]},
+            {"key":"next","enable":true,"listenIp":"127.0.0.1","port":secondary.port(),
+             "sites":[{"key":"secondary","domains":["other.test"],"siteType":"text","textBody":"secondary"}]}
+        ]
+    }))?;
+    let original = store
+        .load_raw("webservice")?
+        .context("original Web config")?;
+    let settings = store.load_raw("ferrumgate")?;
+    let password = "Fixture-primary-Web$123";
+    store.save(
+        "account",
+        &json!({
+            "username":"operator",
+            "passwordHash":bcrypt::hash(password, 4)?,
+            "sessionSecret":"fixture-session-secret-for-primary-web-activation"
+        }),
+    )?;
+    let (accounts, _) = fg_auth::AccountManager::open(store.clone(), None)?;
+    let session = accounts.login("operator", password)?.context("login")?;
+    let cookie = format!("gately_token={}", session.token);
+    let tokens = TokenManager::open(store.clone(), ["webservice".into()], Instant::now())?;
+    let writer = token(&tokens, "write")?;
+    drop((accounts, tokens));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fgate"))
+        .args(["run", "-c"])
+        .arg(directory.path())
+        .env_remove("FERRUMGATE_APPLY_DIR")
+        .env_remove("FERRUMGATE_DEMO")
+        .env("FERRUMGATE_LOG_LEVEL", "info")
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id().context("fixture process")?;
+    let mut logs = BufReader::new(child.stderr.take().context("fgate stderr")?).lines();
+    assert!(!ready(&mut logs).await?);
+
+    let origin = format!("http://{address}");
+    let send_to_admin = |method, path, body: Value| {
+        let mut req = request(method, path, &address.to_string(), full(body.to_string()));
+        req.headers_mut()
+            .insert(header::COOKIE, cookie.parse().unwrap());
+        req.headers_mut()
+            .insert(header::ORIGIN, origin.parse().unwrap());
+        req.headers_mut()
+            .insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+        req
+    };
+    let preview = || send_to_admin(Method::POST, PREVIEW, json!({"port":candidate.port()}));
+    let stage = |port, receipt: Option<&hyper::header::HeaderValue>| {
+        let mut req = send_to_admin(Method::PUT, PORT, json!({"port":port}));
+        req.headers_mut()
+            .insert("x-gately-confirm", "1".parse().unwrap());
+        if let Some(receipt) = receipt {
+            req.headers_mut().insert(WEB_PREVIEW, receipt.clone());
+        }
+        req
+    };
+    let restart = || send_to_admin(Method::POST, "/api/system/restart", Value::Null);
     let mut admin = http_client(connect(address).await?).await?;
-    let (status, offer) = drain(
-        send(
-            &mut admin,
-            send_to_admin(Method::GET, "/api/system/confirm/offer", Value::Null),
-        )
-        .await?,
+    assert_eq!(
+        drain(send(&mut admin, stage(candidate.port(), None)).await?)
+            .await?
+            .0,
+        428
+    );
+    let mut bearer = preview();
+    bearer.headers_mut().remove(header::COOKIE);
+    bearer
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {writer}").parse()?);
+    let mut denied = http_client(connect(address).await?).await?;
+    assert_eq!(drain(send(&mut denied, bearer).await?).await?.0, 403);
+    let nonprimary = send_to_admin(
+        Method::POST,
+        "/api/webservice/listeners/next/port/preview",
+        json!({"port":candidate.port()}),
+    );
+    assert_eq!(drain(send(&mut admin, nonprimary).await?).await?.0, 409);
+
+    let occupied = std::net::TcpListener::bind(candidate)?;
+    let response = send(&mut admin, preview()).await?;
+    assert!(!response.headers().contains_key(WEB_PREVIEW));
+    let (status, findings) = drain(response).await?;
+    assert_eq!(status, 200);
+    assert_eq!(findings[0]["kind"], "listenUnavailable");
+    assert_eq!(findings[0]["addr"], candidate.to_string());
+    drop(occupied);
+
+    let receipt = receive_preview(&mut admin, preview()).await?;
+    let batch_receipt = receive_preview(
+        &mut admin,
+        send_to_admin(
+            Method::POST,
+            "/api/system/access-path/check",
+            json!({"method":"PUT","path":ENABLE,"body":{"keys":["edge"],"enable":true}}),
+        ),
     )
     .await?;
+    for (port, tag) in [
+        (candidate.port(), &batch_receipt),
+        (secondary.port(), &receipt),
+    ] {
+        assert_eq!(
+            drain(send(&mut admin, stage(port, Some(tag))).await?)
+                .await?
+                .0,
+            409
+        );
+    }
+    let config_file = directory.path().join("webservice.json");
+    let mut drifted = original.clone();
+    drifted.push(b' ');
+    std::fs::write(&config_file, &drifted)?;
+    assert_eq!(
+        drain(send(&mut admin, stage(candidate.port(), Some(&receipt))).await?)
+            .await?
+            .0,
+        409
+    );
+    assert_eq!(store.load_raw("webservice")?, Some(drifted));
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    std::fs::write(&config_file, &original)?;
+
+    let receipt = receive_preview(&mut admin, preview()).await?;
+    let mut web = http_client(connect(edge).await?).await?;
+    let response = send(&mut admin, stage(candidate.port(), Some(&receipt))).await?;
+    assert_eq!(response.headers()[ACTIVATION], "restart");
+    assert_eq!(drain(response).await?, (200, json!({"ok":true})));
+    assert_eq!(
+        get(&mut web, "edge.test", "/").await?,
+        (200, Bytes::from_static(b"original"))
+    );
+    assert!(TcpStream::connect(candidate).await.is_err());
+
+    let racer = std::net::TcpListener::bind(candidate)?;
+    assert_eq!(drain(send(&mut admin, restart()).await?).await?.0, 200);
+    drop((admin, web));
+    assert!(ready(&mut logs).await?);
+    assert_eq!(child.id(), Some(pid));
+    assert_eq!(store.load_raw("webservice")?, Some(original));
+    assert_eq!(store.load_raw("ferrumgate")?, settings);
+    let mut web = http_client(connect(edge).await?).await?;
+    assert_eq!(
+        get(&mut web, "edge.test", "/").await?,
+        (200, Bytes::from_static(b"original"))
+    );
+    drop((racer, web));
+
+    let mut admin = http_client(connect(address).await?).await?;
+    let receipt = receive_preview(&mut admin, preview()).await?;
+    assert_eq!(
+        drain(send(&mut admin, stage(candidate.port(), Some(&receipt))).await?)
+            .await?
+            .0,
+        200
+    );
+    assert_eq!(drain(send(&mut admin, restart()).await?).await?.0, 200);
+    drop(admin);
+    assert!(!ready(&mut logs).await?);
+    assert_eq!(child.id(), Some(pid));
+    assert!(TcpStream::connect(edge).await.is_err());
+    for (address, host, body) in [
+        (candidate, "edge.test", "original"),
+        (secondary, "other.test", "secondary"),
+    ] {
+        let mut web = http_client(connect(address).await?).await?;
+        assert_eq!(
+            get(&mut web, host, "/").await?,
+            (200, Bytes::from_static(body.as_bytes()))
+        );
+    }
+    confirm_web(address, &cookie, &origin).await?;
+    assert!(fg_config::confirm::read_state(directory.path()).is_none());
+    Ok(())
+}
+
+async fn confirm_web(address: SocketAddr, cookie: &str, origin: &str) -> Result<()> {
+    let mut admin = http_client(connect(address).await?).await?;
+    let mut request = request(
+        Method::GET,
+        "/api/system/confirm/offer",
+        &address.to_string(),
+        full(""),
+    );
+    request
+        .headers_mut()
+        .insert(header::COOKIE, cookie.parse()?);
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, origin.parse()?);
+    let (status, offer) = drain(send(&mut admin, request).await?).await?;
     assert_eq!(status, 200, "{offer}");
     assert_eq!(offer["modules"], json!(["webservice"]));
     let proof = offer["confirmationProof"]
@@ -237,8 +442,6 @@ async fn guarded_listener_cancels_restores_failed_bind_and_confirms_new_connecti
     })
     .await??;
     assert_eq!(result, json!({"result":"confirmed"}));
-    assert!(fg_config::confirm::read_state(directory.path()).is_none());
-    assert_eq!(store.load_raw("webservice")?, saved);
     Ok(())
 }
 
