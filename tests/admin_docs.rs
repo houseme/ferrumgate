@@ -187,6 +187,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
     assert_eq!(std::fs::read_dir(config.path())?.count(), 1);
     for (path, method, scope) in [
         ("/api/ddns/tasks-saved", "get", "ddns:read"),
+        (
+            "/api/ddns/tasks/{key}/records/{record}/ttl",
+            "put",
+            "ddns:write",
+        ),
         ("/api/docker/images", "get", "docker:read"),
         ("/api/docker/compose/projects", "get", "docker:read"),
         (
@@ -366,6 +371,20 @@ fn api_docs_exports_selected_tunnel_inventory_routes_without_loading_deployment(
         } else {
             assert!(spec["paths"][preflight].is_null());
         }
+        let enabled = "/api/frp/clients/{key}/enabled";
+        assert_eq!(markdown.contains(enabled), expected[0]);
+        if expected[0] {
+            assert_eq!(
+                spec["paths"][enabled]["get"]["x-required-scope"],
+                "frp:read"
+            );
+            assert_eq!(
+                spec["paths"][enabled]["put"]["x-required-scope"],
+                "frp:write"
+            );
+        } else {
+            assert!(spec["paths"][enabled].is_null());
+        }
     }
     assert_eq!(std::fs::read_dir(config.path())?.count(), 2);
     for file in ["frp.json", "cloudflared.json"] {
@@ -451,14 +470,21 @@ fn api_docs_exports_selected_mesh_inventories() -> Result<()> {
                 .filter(|route| route.starts_with(&prefix))
                 .collect();
             if selected.contains(&provider) {
-                assert_eq!(routes, expected_routes.iter().collect::<Vec<_>>());
-                for route in routes {
-                    assert!(markdown.contains(route));
+                let pause = usize::from(provider == "tailscale");
+                assert_eq!(routes.len(), expected_routes.len() + pause);
+                for route in &expected_routes {
+                    assert!(markdown.contains(route.as_str()));
                     assert_eq!(
                         paths[route]["get"]["x-required-scope"],
                         format!("{provider}:read")
                     );
                     assert_eq!(paths[route]["get"]["x-token-allowed"], true);
+                }
+                if provider == "tailscale" {
+                    let route = "/api/tailscale/instance/pause";
+                    assert!(markdown.contains(route));
+                    assert_eq!(paths[route]["put"]["x-required-scope"], "tailscale:write");
+                    assert_eq!(paths[route]["put"]["x-token-allowed"], true);
                 }
             } else {
                 assert!(routes.is_empty(), "unexpected routes for {provider}");
@@ -597,6 +623,12 @@ fn api_docs_exports_selected_filebrowser_and_notify_routes() -> Result<()> {
             (
                 "filebrowser",
                 "/api/filebrowser/instances/{key}/remark",
+                "put",
+                "filebrowser:write",
+            ),
+            (
+                "filebrowser",
+                "/api/filebrowser/instances/{key}/runtime-policy",
                 "put",
                 "filebrowser:write",
             ),
@@ -807,6 +839,7 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
     let terminal_checks = [
         "/api/webterminal/security/host-key-check/{key}",
         "/api/webterminal/security/sftp-check/{key}",
+        "/api/webterminal/security/sftp-directory-check/{key}",
     ];
 
     for modules in [
