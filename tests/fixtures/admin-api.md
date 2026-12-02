@@ -60,6 +60,8 @@
 | PUT | `/api/webservice/panels/{key}/enable` | Enable or disable a navigation panel | webservice:write |
 | GET | `/api/webservice/auth-users/{id}/password` | Read shared Web password reset eligibility | !denied |
 | PUT | `/api/webservice/auth-users/{id}/password` | Stage a shared Web user password reset | !denied |
+| POST | `/api/webservice/listeners/{key}/port/preview` | Preflight a new port for the saved primary loopback Web listener | !denied |
+| PUT | `/api/webservice/listeners/{key}/port` | Stage a guarded restart on a new port for the saved primary loopback Web listener | !denied |
 | POST | `/api/webservice/loginpage/preview` | Preview site login appearance without saving | webservice:write |
 | GET | `/api/webservice/listeners` | List configured Web listeners | webservice:read |
 | POST | `/api/webservice/listeners` | Create a Web listener | webservice:write |

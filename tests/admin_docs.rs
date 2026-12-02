@@ -76,6 +76,8 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
         ("/api/system/upgrade/artifact/verify", "post"),
         ("/api/audit", "get"),
         ("/api/webservice/panels/{key}/links", "get"),
+        ("/api/webservice/listeners/{key}/port/preview", "post"),
+        ("/api/webservice/listeners/{key}/port", "put"),
     ] {
         assert_eq!(
             spec["paths"][path][method]["x-token-allowed"], false,
@@ -100,6 +102,12 @@ fn api_docs_exports_core_management_routes_without_opening_config() -> Result<()
     );
     assert_eq!(std::fs::read_dir(config.path())?.count(), 1);
     let header_name = "x-ferrumgate-web-listener-preview";
+    let port_preview = &spec["paths"]["/api/webservice/listeners/{key}/port/preview"]["post"];
+    let port_save = &spec["paths"]["/api/webservice/listeners/{key}/port"]["put"];
+    for operation in [port_preview, port_save] {
+        assert_eq!(operation["x-required-scope"], "!denied");
+        assert_eq!(operation["x-upload-max-bytes"], 1024);
+    }
     let response_header = &spec["paths"]["/api/system/access-path/check"]["post"]["responses"]["200"]
         ["headers"][header_name];
     assert_eq!(response_header["schema"]["type"], "string");
@@ -265,19 +273,20 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         assert_eq!(spec["paths"][path]["post"]["x-token-allowed"], false);
         assert!(markdown.contains(path));
     }
-    let native_mutations_supported = cfg!(any(
+    let native_storage_supported = cfg!(any(
         target_os = "linux",
         target_os = "android",
         target_vendor = "apple"
     ));
-    const NATIVE_STORAGE_MUTATIONS: [&str; 3] = [
+    const NATIVE_STORAGE_PATHS: [&str; 4] = [
         "/api/storage/files/{key}/rename",
         "/api/storage/files/{key}/copy",
         "/api/storage/files/{key}/upload",
+        "/api/storage/files/{key}/sha256",
     ];
-    for path in NATIVE_STORAGE_MUTATIONS {
-        assert_eq!(markdown.contains(path), native_mutations_supported);
-        if native_mutations_supported {
+    for path in NATIVE_STORAGE_PATHS {
+        assert_eq!(markdown.contains(path), native_storage_supported);
+        if native_storage_supported {
             assert_eq!(
                 spec["paths"][path]["post"]["x-required-scope"],
                 "storage:write"
@@ -287,7 +296,11 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
             assert!(spec["paths"].get(path).is_none());
         }
     }
-    if native_mutations_supported {
+    if native_storage_supported {
+        assert_eq!(
+            spec["paths"]["/api/storage/files/{key}/sha256"]["post"]["x-upload-max-bytes"],
+            32 * 1024
+        );
         let upload = &spec["paths"]["/api/storage/files/{key}/upload"]["post"];
         assert!(
             upload["x-upload-max-bytes"]
@@ -345,14 +358,14 @@ fn api_docs_exports_only_selected_optional_module_routes() -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     };
-    if native_mutations_supported {
+    if native_storage_supported {
         check_snapshot(
             "admin-api.optional.openapi.sha256",
             include_str!("fixtures/admin-api.optional.openapi.sha256"),
             paths,
         )?;
-        // Portable Unix mounts the same catalog without native storage mutations.
-        for path in NATIVE_STORAGE_MUTATIONS {
+        // Portable Unix mounts the same catalog without these native storage operations.
+        for path in NATIVE_STORAGE_PATHS {
             paths.remove(path);
         }
     }
@@ -488,6 +501,18 @@ fn api_docs_exports_selected_cron_and_performance_routes() -> Result<()> {
             (
                 "cron",
                 "/api/cron/tasks/{key}/schedule",
+                "put",
+                "cron:write",
+            ),
+            (
+                "cron",
+                "/api/cron/tasks/{key}/http-timeout",
+                "get",
+                "cron:read",
+            ),
+            (
+                "cron",
+                "/api/cron/tasks/{key}/http-timeout",
                 "put",
                 "cron:write",
             ),
@@ -968,6 +993,7 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
         "/api/webterminal/security/sftp-check/{key}",
         "/api/webterminal/security/sftp-directory-check/{key}",
         "/api/webterminal/security/sftp-directory-list/{key}",
+        "/api/webterminal/security/sftp-file-stat/{key}",
     ];
 
     for modules in [
@@ -1046,6 +1072,8 @@ fn api_docs_exports_selected_waf_and_web_terminal_inventories() -> Result<()> {
         if modules.contains(&"webterminal") {
             let listing = &paths["/api/webterminal/security/sftp-directory-list/{key}"]["post"];
             assert_eq!(listing["x-upload-max-bytes"], 1);
+            let file = &paths["/api/webterminal/security/sftp-file-stat/{key}"]["post"];
+            assert_eq!(file["x-upload-max-bytes"], 1024);
         }
         assert!(spec["paths"]["/api/filebrowser/settings"].is_null());
     }
