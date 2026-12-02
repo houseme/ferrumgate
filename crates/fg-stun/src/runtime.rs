@@ -928,6 +928,10 @@ async fn port_mapping_loop(
             .await;
             runtime.inflight_ops.fetch_sub(1, Ordering::SeqCst);
             match result {
+                Ok(result) if token.is_cancelled() => {
+                    applied = Some(result);
+                    break;
+                }
                 Ok(result) => {
                     let confirmed = Instant::now();
                     let lifetime = Duration::from_secs(u64::from(result.lease_secs));

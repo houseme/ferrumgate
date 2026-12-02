@@ -234,17 +234,24 @@ impl Gateway {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| UpnpError::Http(error.to_string()))?;
-        let action = self.action_header(envelope_action(envelope));
+        let action = envelope_action(envelope);
+        // An Add can take effect before its reply arrives. Once submitted, read
+        // the outcome within the HTTP deadline so the rule can release its
+        // lease on shutdown. A cancelled rule cannot start another Add.
+        let settle_add = action == "AddPortMapping";
         let url = reqwest::Url::parse(&self.control_url)
             .map_err(|error| UpnpError::Http(format!("控制地址无效：{error}")))?;
         let request = client
             .post(url)
-            .header("SOAPACTION", action)
+            .header("SOAPACTION", self.action_header(action))
             .header("CONTENT-TYPE", "text/xml; charset=\"utf-8\"")
             .body(envelope.to_owned());
+        if token.is_cancelled() {
+            return Err(UpnpError::Cancelled);
+        }
         let mut response = tokio::select! {
             biased;
-            _ = token.cancelled() => return Err(UpnpError::Cancelled),
+            _ = token.cancelled(), if !settle_add => return Err(UpnpError::Cancelled),
             result = request.send() => result.map_err(|error| UpnpError::Http(error.without_url().to_string()))?,
         };
         let status = response.status();
@@ -252,7 +259,7 @@ impl Gateway {
         loop {
             let chunk = tokio::select! {
                 biased;
-                _ = token.cancelled() => return Err(UpnpError::Cancelled),
+                _ = token.cancelled(), if !settle_add => return Err(UpnpError::Cancelled),
                 result = response.chunk() => result.map_err(|error| UpnpError::Http(error.without_url().to_string()))?,
             };
             let Some(chunk) = chunk else { break };

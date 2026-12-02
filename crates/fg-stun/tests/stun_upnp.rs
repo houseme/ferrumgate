@@ -42,6 +42,7 @@ async fn wait_until(mut check: impl FnMut() -> bool) -> bool {
 struct GatewayState {
     requests: Vec<String>,
     mappings: HashMap<(u16, String), (String, u16)>,
+    allow_add_response: Option<CancellationToken>,
 }
 
 /// A fake UPnP gateway: serves the device description and the WANIPConnection
@@ -190,6 +191,12 @@ async fn handle_http(
         external_ip,
         description,
     );
+    if action.ends_with("#AddPortMapping") {
+        let allow = state.lock().expect("state").allow_add_response.clone();
+        if let Some(allow) = allow {
+            allow.cancelled().await;
+        }
+    }
     stream.write_all(response.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
@@ -876,6 +883,67 @@ async fn upnp_mapping_lifecycle_maps_channel_port_and_cleans_up() {
     );
     stun.stop();
     gateway_server.stop();
+}
+
+#[tokio::test]
+async fn upnp_preserves_the_applied_mapping_when_shutdown_precedes_acknowledgment() {
+    let gateway = FakeGateway::spawn(false, "127.0.0.1").await;
+    let allow_add_response = CancellationToken::new();
+    gateway.state.lock().expect("state").allow_add_response = Some(allow_add_response.clone());
+    let local = "127.0.0.1:43210".parse().expect("local address");
+    let target = upnp::MappingTarget {
+        upnp_gateway: None,
+        upnp_control_url: Some(gateway.control_url()),
+        natpmp_gateway: None,
+        protocol: Proto::Udp,
+        internal_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+        internal_host: None,
+        channel_port: 43210,
+        upnp_internal_port: 0,
+        description: "fixture mapping".into(),
+    };
+    let stopping = CancellationToken::new();
+    let add = upnp::setup_mapping(
+        &target,
+        Some(local),
+        true,
+        upnp::control_timeout(),
+        &stopping,
+    );
+    let stop = async {
+        assert!(wait_until(|| !gateway.mappings().is_empty()).await);
+        stopping.cancel();
+        allow_add_response.cancel();
+    };
+    let (result, ()) = tokio::join!(add, stop);
+    let applied = result.expect("keep acknowledgment of the already applied mapping");
+    upnp::teardown_mapping(&target, &applied, upnp::control_timeout(), &token()).await;
+    assert!(gateway.mappings().is_empty());
+    gateway.stop();
+}
+
+#[tokio::test]
+async fn upnp_shutdown_does_not_retry_with_a_permanent_lease() {
+    let gateway = FakeGateway::spawn(true, "127.0.0.1").await;
+    let allow_add_response = CancellationToken::new();
+    gateway.state.lock().expect("state").allow_add_response = Some(allow_add_response.clone());
+    let control = Gateway::new(
+        gateway.control_url(),
+        "urn:schemas-upnp-org:service:WANIPConnection:1".into(),
+    );
+    let stopping = CancellationToken::new();
+    let request = mapping_request(43210, 43210, upnp::UPNP_LEASE_SECS);
+    let add = control.add_port_mapping(&request, upnp::control_timeout(), &stopping);
+    let stop = async {
+        assert!(wait_until(|| !gateway.requests().is_empty()).await);
+        stopping.cancel();
+        allow_add_response.cancel();
+    };
+    let (result, ()) = tokio::join!(add, stop);
+    assert_eq!(result, Err(UpnpError::Cancelled));
+    assert_eq!(gateway.requests().len(), 1);
+    assert!(gateway.mappings().is_empty());
+    gateway.stop();
 }
 
 #[tokio::test]
