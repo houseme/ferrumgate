@@ -183,6 +183,16 @@ pub enum StagePasswordError {
     Unavailable,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum StageCreateError {
+    InvalidName,
+    InvalidPassword,
+    InvalidRoot,
+    AlreadyExists,
+    Conflict,
+    Unavailable,
+}
+
 impl fmt::Display for SaveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -325,6 +335,14 @@ pub fn verify_password(candidate: &str, stored: &str) -> bool {
 /// Hashes a plaintext password with bcrypt at the given cost.
 pub fn hash_password(plaintext: &str, cost: u32) -> Result<String, String> {
     bcrypt::hash(plaintext, cost).map_err(|e| e.to_string())
+}
+
+fn valid_staged_password(password: &str) -> bool {
+    // bcrypt truncates long inputs, so reject them before hashing.
+    password.len() <= 72
+        && password.chars().count() >= SELF_SERVICE_MIN_LEN
+        && password != PASSWORD_MASK
+        && !password.chars().any(char::is_control)
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -735,6 +753,65 @@ impl FileUsersStore {
             .clone()
     }
 
+    /// Stages a read-only, single-root user without publishing credentials
+    /// to the active services. Existing users and settings remain intact.
+    pub fn stage_read_only_user(
+        &self,
+        name: &str,
+        password: &str,
+        path: &Path,
+    ) -> Result<(), StageCreateError> {
+        if name.is_empty()
+            || name.trim() != name
+            || name.contains(':')
+            || name.chars().any(char::is_control)
+        {
+            return Err(StageCreateError::InvalidName);
+        }
+        if !valid_staged_password(password) {
+            return Err(StageCreateError::InvalidPassword);
+        }
+        let raw = self
+            .store
+            .load_raw(CONFIG_NAME)
+            .map_err(|_| StageCreateError::Unavailable)?;
+        let mut config: FileUsers = match raw.as_deref() {
+            Some(bytes) => {
+                serde_json::from_slice(bytes).map_err(|_| StageCreateError::Unavailable)?
+            }
+            None => FileUsers::default(),
+        };
+        if !validate_users(&config.users, false).is_empty() {
+            return Err(StageCreateError::Unavailable);
+        }
+        let lower = name.to_lowercase();
+        if config
+            .users
+            .iter()
+            .any(|user| user.name.to_lowercase() == lower)
+        {
+            return Err(StageCreateError::AlreadyExists);
+        }
+        let root = root::ConfinedRoot::open(path).map_err(|_| StageCreateError::InvalidRoot)?;
+        let root = root
+            .canonical_root()
+            .to_str()
+            .ok_or(StageCreateError::InvalidRoot)?;
+        config.users.push(SharedUser {
+            name: name.to_owned(),
+            password: hash_password(password, self.bcrypt_cost)
+                .map_err(|_| StageCreateError::Unavailable)?,
+            root: root.to_owned(),
+            read_only: true,
+            ..SharedUser::default()
+        });
+        self.store
+            .save_if_unchanged(CONFIG_NAME, raw.as_deref(), &config)
+            .map_err(|_| StageCreateError::Unavailable)?
+            .ok_or(StageCreateError::Conflict)?;
+        Ok(())
+    }
+
     /// Stages one user's display remark for the next startup without changing
     /// the active authentication snapshot or its verification cache.
     pub fn stage_remark(
@@ -812,12 +889,7 @@ impl FileUsersStore {
     /// Stages a password for an existing bcrypt account. Plaintext accounts
     /// stay unchanged because SMB may use them to derive its NT hashes.
     pub fn stage_password(&self, name: &str, password: &str) -> Result<(), StagePasswordError> {
-        // bcrypt truncates long inputs, so reject them before hashing.
-        if password.len() > 72
-            || password.chars().count() < SELF_SERVICE_MIN_LEN
-            || password == PASSWORD_MASK
-            || password.chars().any(char::is_control)
-        {
+        if !valid_staged_password(password) {
             return Err(StagePasswordError::InvalidPassword);
         }
         let raw = self

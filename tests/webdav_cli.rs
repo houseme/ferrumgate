@@ -46,6 +46,23 @@ async fn request(
     authorization: Option<&str>,
     json: Option<&Value>,
 ) -> Result<(StatusCode, HeaderMap, Bytes)> {
+    request_with_credential(
+        address,
+        method,
+        path,
+        authorization.map(|value| (header::AUTHORIZATION, value)),
+        json,
+    )
+    .await
+}
+
+async fn request_with_credential(
+    address: SocketAddr,
+    method: Method,
+    path: &str,
+    credential: Option<(header::HeaderName, &str)>,
+    json: Option<&Value>,
+) -> Result<(StatusCode, HeaderMap, Bytes)> {
     timeout(DEADLINE, async {
         let stream = TcpStream::connect(address).await?;
         let (mut sender, connection) =
@@ -56,8 +73,8 @@ async fn request(
             .uri(path)
             .header(header::HOST, address.to_string())
             .header(header::CONNECTION, "close");
-        if let Some(value) = authorization {
-            request = request.header(header::AUTHORIZATION, value);
+        if let Some((name, value)) = credential {
+            request = request.header(name, value);
         }
         let body = if let Some(value) = json {
             request = request.header(header::CONTENT_TYPE, "application/json");
@@ -978,6 +995,180 @@ async fn webdav_directory_configuration_serves_shared_users_and_drains() -> Resu
         std::fs::read(temporary.path().join("new-from-shared-user.txt"))?,
         serde_json::to_vec(&payload)?,
     );
+    stop(&mut restarted).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_user_creation_requires_an_admin_and_activates_read_only_on_restart() -> Result<()> {
+    let temporary = tempfile::tempdir()?;
+    let directory = temporary.path().join("private");
+    let share = temporary.path().join("share");
+    let protected_alias = temporary.path().join("private-link");
+    std::fs::create_dir(&share)?;
+    std::fs::write(share.join("visible.txt"), "fixture file")?;
+    let store = ConfigStore::open(&directory)?;
+    std::os::unix::fs::symlink(&directory, &protected_alias)?;
+    let admin_password = "Admin-WebDAV-fixture$123";
+    store.save(
+        "account",
+        &json!({
+            "username": "operator",
+            "passwordHash": bcrypt::hash(admin_password, 4)?,
+            "sessionSecret": "fixture-session-secret-for-file-user-create"
+        }),
+    )?;
+    let existing = json!({
+        "selfServicePassword": true,
+        "users": [{"name":"original","password":bcrypt::hash("fixture-original", 4)?,"root":share,"readOnly":true}]
+    });
+    store.save("fileusers", &existing)?;
+    let original = store
+        .load_raw("fileusers")?
+        .context("initial shared users")?;
+    let reserved = TcpListener::bind("127.0.0.1:0").await?;
+    let dav = reserved.local_addr()?;
+    store.save(
+        "webdav",
+        &json!({"enable":true,"port":dav.port(),"sharedUsers":true}),
+    )?;
+    let tokens = TokenManager::open(
+        store.clone(),
+        ["webdav".into(), "fileusers".into()],
+        Instant::now(),
+    )?;
+    let make_token = |level| -> Result<String> {
+        let (_, token) = tokens.create(
+            TokenInput {
+                name: format!("fixture-{level}"),
+                scopes: vec![format!("fileusers:{level}"), "webdav:read".into()],
+                disabled: false,
+                expires_at: None,
+                group: None,
+            },
+            OffsetDateTime::now_utc(),
+        )?;
+        Ok(format!("Bearer {token}"))
+    };
+    let reader = make_token("read")?;
+    let writer = make_token("write")?;
+    drop(tokens);
+    drop(reserved);
+
+    let (mut child, admin) = start(&directory).await?;
+    wait_for_listener(admin, dav, &reader).await?;
+    let (status, document) = call(admin, Method::GET, "/api/openapi.json", Some(&reader)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let spec: Value = serde_json::from_slice(&document)?;
+    let create_spec = &spec["paths"]["/api/fileusers"]["post"];
+    assert_eq!(create_spec["x-token-allowed"], false);
+    assert!(create_spec["responses"].get("201").is_some());
+    let (status, headers, _) = request(
+        admin,
+        Method::POST,
+        "/api/login",
+        None,
+        Some(&json!({"username":"operator","password":admin_password})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = headers[header::SET_COOKIE]
+        .to_str()?
+        .split(';')
+        .next()
+        .context("admin login cookie")?;
+    let password = "Fixture-WebDAV-created$123!";
+    let proposed = json!({"name":"staged","root":share,"password":password});
+    for (credential, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some(reader.as_str()), StatusCode::FORBIDDEN),
+        (Some(writer.as_str()), StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(
+                admin,
+                Method::POST,
+                "/api/fileusers",
+                credential,
+                Some(&proposed)
+            )
+            .await?
+            .0,
+            expected
+        );
+    }
+    let create = async |payload: &Value| {
+        request_with_credential(
+            admin,
+            Method::POST,
+            "/api/fileusers",
+            Some((header::COOKIE, cookie)),
+            Some(payload),
+        )
+        .await
+    };
+    for invalid in [
+        json!({"name":"staged","root":directory,"password":password}),
+        json!({"name":"staged","root":protected_alias,"password":password}),
+        json!({"name":"staged","root":"relative","password":password}),
+        json!({"name":"staged","root":share,"password":"********"}),
+        json!({"name":"staged","root":share,"password":password,"readOnly":false}),
+    ] {
+        let (status, _, body) = create(&invalid).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body:?}");
+    }
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(original.as_slice())
+    );
+    let (status, headers, body) = create(&proposed).await?;
+    assert_eq!(status, StatusCode::CREATED, "{body:?}");
+    assert_eq!(headers["x-ferrumgate-activation"], "restart");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?,
+        json!({"name":"staged","readOnly":true})
+    );
+    let staged = store.load_raw("fileusers")?.context("staged fileusers")?;
+    let saved: Value = serde_json::from_slice(&staged)?;
+    assert_eq!(saved["users"][0], existing["users"][0]);
+    assert_eq!(saved["selfServicePassword"], true);
+    assert_eq!(saved["users"][1]["readOnly"], true);
+    let hash = saved["users"][1]["password"]
+        .as_str()
+        .context("staged bcrypt")?;
+    assert!(bcrypt::verify(password, hash)?);
+    assert_ne!(password, hash);
+    let duplicate = json!({"name":"STAGED","root":share,"password":password});
+    assert_eq!(create(&duplicate).await?.0, StatusCode::CONFLICT);
+    assert_eq!(
+        store.load_raw("fileusers")?.as_deref(),
+        Some(staged.as_slice())
+    );
+    let versions = store.versions("fileusers")?;
+    assert_eq!(versions.len(), 1);
+    assert_eq!(store.read_version("fileusers", &versions[0].id)?, original);
+
+    // Base64 of the staged account and this test's fixture password.
+    let credentials = "Basic c3RhZ2VkOkZpeHR1cmUtV2ViREFWLWNyZWF0ZWQkMTIzIQ==";
+    assert_eq!(
+        call(dav, Method::GET, "/visible.txt", Some(credentials))
+            .await?
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    stop(&mut child).await?;
+    let (mut restarted, admin) = start(&directory).await?;
+    wait_for_listener(admin, dav, &reader).await?;
+    let (status, body) = call(dav, Method::GET, "/visible.txt", Some(credentials)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "fixture file");
+    assert_eq!(
+        call(dav, Method::PUT, "/new.txt", Some(credentials))
+            .await?
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(!share.join("new.txt").exists());
     stop(&mut restarted).await?;
     Ok(())
 }

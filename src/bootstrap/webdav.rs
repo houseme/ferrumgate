@@ -1,4 +1,4 @@
-use std::{net::IpAddr, sync::Arc};
+use std::{net::IpAddr, path::Path as FsPath, sync::Arc};
 
 use anyhow::Result;
 use axum::{
@@ -6,12 +6,12 @@ use axum::{
     extract::Path,
     http::{HeaderMap, HeaderValue, Method, StatusCode},
 };
-use fg_admin::{ApiError, ApiJson, ApiRouter, SettingsState};
+use fg_admin::{ApiError, ApiJson, ApiRouter, RouteModels, SettingsState};
 use fg_config::ConfigStore;
 use fg_core::events::EventBus;
 use fg_webdav::{
     CONFIG_NAME, FileUsersStore, LocalUser, Module, RoutesState, RuntimeStatus, Settings,
-    StagePasswordError, StageReadOnlyError, StageRemarkError, routes,
+    StageCreateError, StagePasswordError, StageReadOnlyError, StageRemarkError, routes,
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tokio::sync::Semaphore;
@@ -135,6 +135,8 @@ fn mount_fileusers(
     let remark_workers = workers.clone();
     let policy = users.clone();
     let policy_workers = workers.clone();
+    let create = users.clone();
+    let create_workers = workers.clone();
     router
         .route(
             Method::GET,
@@ -146,6 +148,38 @@ fn mount_fileusers(
                 } else {
                     routes::get_fileusers(view).await
                 }
+            },
+        )
+        .modeled_upload_route(
+            Method::POST,
+            "/api/fileusers",
+            "Stage a new read-only shared file user",
+            8 * 1024,
+            RouteModels::default()
+                .request::<CreateFileUser>()
+                .response::<CreatedFileUser>()
+                .response_status(StatusCode::CREATED),
+            move |ApiJson(input): ApiJson<CreateFileUser>| async move {
+                let view = edit_fileuser(create_workers, move || {
+                    create
+                        .stage_read_only_user(
+                            &input.name,
+                            &input.password,
+                            FsPath::new(&input.root),
+                        )
+                        .map_err(create_error)?;
+                    Ok(CreatedFileUser {
+                        name: input.name,
+                        read_only: true,
+                    })
+                })
+                .await?;
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "x-ferrumgate-activation",
+                    HeaderValue::from_static("restart"),
+                );
+                Ok::<_, ApiError>((StatusCode::CREATED, headers, Json(view)))
             },
         )
         .route(
@@ -246,6 +280,48 @@ async fn edit_fileuser<T: Send + 'static>(
 #[serde(deny_unknown_fields)]
 struct RemarkUpdate {
     remark: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateFileUser {
+    name: String,
+    /// At least eight characters and at most 72 UTF-8 bytes.
+    password: String,
+    /// Existing absolute directory which may be shared.
+    root: String,
+}
+
+#[derive(Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct CreatedFileUser {
+    name: String,
+    read_only: bool,
+}
+
+fn create_error(error: StageCreateError) -> ApiError {
+    let (status, message) = match error {
+        StageCreateError::InvalidName => (StatusCode::BAD_REQUEST, "invalid shared file username"),
+        StageCreateError::InvalidPassword => {
+            (StatusCode::BAD_REQUEST, "invalid shared file user password")
+        }
+        StageCreateError::InvalidRoot => (
+            StatusCode::BAD_REQUEST,
+            "shared file user root must be an existing exposable directory",
+        ),
+        StageCreateError::AlreadyExists => {
+            (StatusCode::CONFLICT, "shared file username already exists")
+        }
+        StageCreateError::Conflict => (
+            StatusCode::CONFLICT,
+            "shared file user configuration changed; read it and retry",
+        ),
+        StageCreateError::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "shared file user configuration unavailable",
+        ),
+    };
+    ApiError::new(status, message)
 }
 
 #[derive(Deserialize)]
