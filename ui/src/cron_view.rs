@@ -9,6 +9,7 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod http_timeout_editor;
 mod schedule_editor;
 
 const TASKS_PATH: &str = "api/cron/tasks";
@@ -278,6 +279,7 @@ type TaskList = RwSignal<Option<Result<Vec<Task>, Error>>>;
 enum TaskEdit {
     Remark(usize),
     Schedule(String),
+    HttpTimeout { key: String, observed: u16 },
 }
 
 fn task_path(key: &str, action: &str) -> Option<String> {
@@ -429,6 +431,10 @@ pub fn CronView(administrator: bool) -> impl IntoView {
                         let task = task_by_key(rows, &key)?;
                         schedule_editor::editor(task, tasks, editing, saving, notice)
                     }
+                    TaskEdit::HttpTimeout { key, observed } => {
+                        let task = task_by_key(rows, &key)?;
+                        http_timeout_editor::editor(task, observed, tasks, editing, saving, notice)
+                    }
                 }
             }))}
             {administrator.then(|| view! { <SchedulePreview/> })}
@@ -542,6 +548,7 @@ fn task_row(
         }
     });
     let schedule = administrator.then(|| schedule_editor::button(task, editing, saving, notice));
+    let timeout = administrator.then(|| http_timeout_editor::button(task, editing, saving, notice));
     view! {
         <tr>
             <th scope="row">{name}</th><td>{remark}</td><td>{spec}</td>
@@ -557,6 +564,7 @@ fn task_row(
                     }>"执行记录"</button>
                 {edit}
                 {schedule}
+                {timeout}
             </td>
         </tr>
     }
