@@ -350,7 +350,14 @@ pub(crate) async fn recheck_restore_candidate(
     Ok(())
 }
 
-pub(crate) async fn apply_restore_candidate_retention(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackupRestoreField {
+    Retention,
+    Schedule,
+}
+
+pub(crate) async fn apply_restore_candidate(
+    field: BackupRestoreField,
     data: &impl Serialize,
     password: Option<BackupPassword>,
 ) -> Result<bool, Error> {
@@ -359,10 +366,14 @@ pub(crate) async fn apply_restore_candidate_retention(
         changed: bool,
     }
 
+    let path = match field {
+        BackupRestoreField::Retention => "api/system/restore/candidate/apply-backup-retention",
+        BackupRestoreField::Schedule => "api/system/restore/candidate/apply-backup-schedule",
+    };
     let json_body = serde_json::to_string(data).map_err(|_| Error::BadResponse)?;
     let response = checked(
         "POST",
-        "api/system/restore/candidate/apply-backup-retention",
+        path,
         Some(RequestBody::Json(
             json_body,
             None,
