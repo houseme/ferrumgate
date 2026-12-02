@@ -24,14 +24,42 @@ pub const FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 pub const MAX_INFLIGHT: usize = 8;
 /// Queued verifications per source.
 pub const MAX_WAITING: usize = 64;
+const MAX_FAILURE_SOURCES: usize = 8192;
 
 /// Shared gate state behind an `Arc`: a dropped [`Slot`] must reach the
 /// counters it drew its place from.
 struct Gates {
     inflight: Mutex<HashMap<IpAddr, usize>>,
     waiting: Mutex<HashMap<IpAddr, usize>>,
-    /// (failure count inside the window, window start = first failure).
-    failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    failures: Mutex<FailureWindows>,
+}
+
+#[derive(Default)]
+struct FailureWindows {
+    // (failures inside the window, window start = first failure).
+    sources: HashMap<IpAddr, (u32, Instant)>,
+    last_sweep: Option<Instant>,
+}
+
+impl FailureWindows {
+    fn admit(&mut self, source: IpAddr, now: Instant) -> bool {
+        if self.sources.len() < MAX_FAILURE_SOURCES || self.sources.contains_key(&source) {
+            return true;
+        }
+        if self
+            .last_sweep
+            .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1))
+        {
+            self.expire(now);
+        }
+        self.sources.len() < MAX_FAILURE_SOURCES
+    }
+
+    fn expire(&mut self, now: Instant) {
+        self.sources
+            .retain(|_, (_, start)| now < *start + FAILURE_WINDOW);
+        self.last_sweep = Some(now);
+    }
 }
 
 /// Reservation state: per-source concurrency gates and failure counters.
@@ -70,7 +98,7 @@ impl Reserve {
             gates: Arc::new(Gates {
                 inflight: Mutex::new(HashMap::new()),
                 waiting: Mutex::new(HashMap::new()),
-                failures: Mutex::new(HashMap::new()),
+                failures: Mutex::new(FailureWindows::default()),
             }),
         }
     }
@@ -130,30 +158,40 @@ impl Reserve {
     /// window lapsed restarts the count at one.
     pub fn record_failure(&self, source: IpAddr, now: Instant) {
         let mut failures = self.gates.failures.lock().expect("reserve failures lock");
-        let window = failures.entry(source_key(source)).or_insert((0, now));
+        let source = source_key(source);
+        if !failures.admit(source, now) {
+            return;
+        }
+        let window = failures.sources.entry(source).or_insert((0, now));
         if now >= window.1 + FAILURE_WINDOW {
             *window = (1, now);
         } else {
-            window.0 += 1;
+            window.0 = window.0.saturating_add(1);
         }
     }
 
     /// Is the source locked out at `now` (failures >= MAX_FAILURES inside
     /// the window)? A locked source stays locked until the window ends;
     /// callers must refuse its attempts (even correct credentials) while
-    /// this is true.
+    /// this is true. When the failure table is full, untracked sources
+    /// are refused until an expired window can be removed.
     pub fn locked(&self, source: IpAddr, now: Instant) -> bool {
-        let failures = self.gates.failures.lock().expect("reserve failures lock");
-        failures
-            .get(&source_key(source))
-            .is_some_and(|&(count, start)| count >= MAX_FAILURES && now < start + FAILURE_WINDOW)
+        let mut failures = self.gates.failures.lock().expect("reserve failures lock");
+        let source = source_key(source);
+        !failures.admit(source, now)
+            || failures
+                .sources
+                .get(&source)
+                .is_some_and(|&(count, start)| {
+                    count >= MAX_FAILURES && now < start + FAILURE_WINDOW
+                })
     }
 
     /// Clears the counters once the window has passed (housekeeping;
     /// `locked` also ignores lapsed entries when read).
     pub fn expire(&self, now: Instant) {
         let mut failures = self.gates.failures.lock().expect("reserve failures lock");
-        failures.retain(|_, (_, start)| now < *start + FAILURE_WINDOW);
+        failures.expire(now);
     }
 }
 
@@ -354,6 +392,27 @@ mod tests {
     }
 
     #[test]
+    fn failure_windows_refuse_untracked_sources_until_capacity_is_reclaimed() {
+        let reserve = Reserve::new();
+        let start = Instant::now();
+        for index in 0..MAX_FAILURE_SOURCES as u32 {
+            reserve.record_failure(IpAddr::V4((0x0a00_0000 + index).into()), start);
+        }
+        let tracked = IpAddr::V4(0x0a00_0000u32.into());
+        let newcomer = IpAddr::V4(0x7f00_0001u32.into());
+        let pre_expiry = start + FAILURE_WINDOW - Duration::from_millis(1);
+        assert!(!reserve.locked(tracked, pre_expiry));
+        assert!(reserve.locked(newcomer, pre_expiry));
+        assert!(reserve.locked(newcomer, start + FAILURE_WINDOW));
+        let next_sweep = pre_expiry + Duration::from_secs(1);
+        assert!(!reserve.locked(newcomer, next_sweep));
+        reserve.record_failure(newcomer, next_sweep);
+        let windows = reserve.gates.failures.lock().unwrap();
+        assert_eq!(windows.sources.len(), 1);
+        assert_eq!(windows.sources[&newcomer], (1, next_sweep));
+    }
+
+    #[test]
     fn failure_window_expiry_recovers_access() {
         let reserve = Reserve::new();
         let ip = v4(203, 0, 113, 20);
@@ -395,6 +454,7 @@ mod tests {
                 .failures
                 .lock()
                 .expect("reserve failures lock")
+                .sources
                 .is_empty()
         );
     }

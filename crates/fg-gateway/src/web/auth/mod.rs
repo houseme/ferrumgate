@@ -387,7 +387,7 @@ impl Authenticator {
             LoginHit::Code(user) => {
                 // One-time token bound to (user, host); the cookie
                 // carries it to the code step, which consumes it.
-                let token = self.tokens.issue(&user, cx.host);
+                let token = self.tokens.issue(&user, cx.host, SystemTime::now());
                 login_page::code_reply(
                     page,
                     cx.host,
@@ -432,11 +432,18 @@ impl Authenticator {
             .find(|(name, _)| *name == TOTP_COOKIE)
             .map(|(_, value)| *value);
         let verified = match token {
-            Some(token) if self.tokens.consume(token, &form.username, cx.host) => self
-                .shared
-                .iter()
-                .find(|user| user.name == form.username)
-                .filter(|user| self.verify_totp(&user.totp_secret, &form.code, unix_seconds_now())),
+            Some(token)
+                if self
+                    .tokens
+                    .consume(token, &form.username, cx.host, SystemTime::now()) =>
+            {
+                self.shared
+                    .iter()
+                    .find(|user| user.name == form.username)
+                    .filter(|user| {
+                        self.verify_totp(&user.totp_secret, &form.code, unix_seconds_now())
+                    })
+            }
             _ => None,
         };
         match verified {
