@@ -713,11 +713,10 @@ async fn pebble_directory_http01_issues_restores_and_renews() -> Result<()> {
     })
     .await??;
     assert_eq!(CertificateDer::from_pem_slice(&deployed)?, certificate);
+    let deployed_key_path = deployment.path().join("current/privkey.pem");
+    let deployed_key = std::fs::read(&deployed_key_path)?;
     assert_eq!(
-        std::fs::metadata(deployment.path().join("current/privkey.pem"))?
-            .permissions()
-            .mode()
-            & 0o777,
+        std::fs::metadata(&deployed_key_path)?.permissions().mode() & 0o777,
         0o600
     );
     let account = std::fs::read(state.join("account.json"))?;
@@ -738,10 +737,16 @@ async fn pebble_directory_http01_issues_restores_and_renews() -> Result<()> {
     )?;
     install_near_expiry_fixture(&state.join("identity.pem"))?;
     let mut renewed = Gateway::spawn_directory(restored.dir).await?;
-    renewed.wait_log("ACME certificate installed").await?;
+    renewed
+        .wait_log("deployment directory belongs to another ACME state directory")
+        .await?;
     let next = wait_for_directory_certificate(renewed.addr, ca.root.clone()).await?;
     assert_ne!(next, certificate);
     assert_eq!(std::fs::read(&deployed_path)?, deployed);
+    assert!(
+        std::fs::read(&deployed_key_path)? == deployed_key,
+        "a rejected deployment changed the published key"
+    );
     assert_eq!(std::fs::read(state.join("account.json"))?, account);
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(renewed.dir.path().join("ssl.json"))?)?,
