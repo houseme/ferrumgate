@@ -634,7 +634,7 @@ fn Workspace(app: AppState, status: Status, administrator: bool) -> impl IntoVie
             Route::Overview | Route::Audit | Route::History | Route::ApiTokens => view! { <Overview app status=status.get_value()/> }.into_any(),
             Route::Ddns => view! { <ddns_view::DdnsView administrator/> }.into_any(),
             Route::Web => view! { <web_view::WebView administrator/> }.into_any(),
-            Route::Certificates => view! { <cert_view::CertView/> }.into_any(),
+            Route::Certificates => view! { <cert_view::CertView administrator/> }.into_any(),
             Route::Forward => view! { <forward_view::ForwardView administrator/> }.into_any(),
             Route::Protocol => view! { <protocol_view::ProtocolView/> }.into_any(),
             Route::Performance => view! { <perf_view::PerfView/> }.into_any(),

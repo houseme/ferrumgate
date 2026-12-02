@@ -14,6 +14,8 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod rotation;
+
 const DOMAIN_PREVIEW: usize = 6;
 const SAN_PAGE_SIZE: usize = 20;
 const CERTIFICATES_PATH: &str = "api/ssl/certs";
@@ -487,7 +489,7 @@ fn snapshot_status(
 }
 
 #[component]
-pub fn CertView() -> impl IntoView {
+pub fn CertView(administrator: bool) -> impl IntoView {
     let certificates = RwSignal::new(None::<CertList>);
     let read = RwSignal::new(ReadState::Idle);
     let query = RwSignal::new(String::new());
@@ -495,6 +497,7 @@ pub fn CertView() -> impl IntoView {
     let expiry = RwSignal::new(None::<ExpiryState>);
     let renewal_filter = RwSignal::new(RenewalFilter::All);
     let requested = RwSignal::new(1_usize);
+    let selected_rotation = RwSignal::new(None::<(String, String)>);
     let counts = Memo::new(move |_| {
         certificates.with(|snapshot| {
             snapshot
@@ -528,7 +531,31 @@ pub fn CertView() -> impl IntoView {
             }
         });
     });
+    Effect::new(move |_| {
+        let Some((key, _)) = selected_rotation.get() else {
+            return;
+        };
+        let visible = matching.with(|matched| {
+            certificates.with(|snapshot| {
+                matched
+                    .as_ref()
+                    .zip(snapshot.as_ref())
+                    .is_some_and(|(matched, list)| {
+                        paginate(matched, requested.get(), DEFAULT_PAGE_SIZE)
+                            .rows
+                            .iter()
+                            .any(|&index| {
+                                rotation::eligible(&list.certs, index) == Some(key.as_str())
+                            })
+                    })
+            })
+        });
+        if !visible {
+            selected_rotation.set(None);
+        }
+    });
     let refresh = move || {
+        selected_rotation.set(None);
         read_snapshot(
             certificates,
             read,
@@ -587,10 +614,13 @@ pub fn CertView() -> impl IntoView {
                     if list.certs.is_empty() {
                         status("暂无证书条目。").into_any()
                     } else {
-                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested, certificates)
+                        certificate_table(&list.certs, matched.as_deref().unwrap_or_default(), requested, certificates, administrator.then_some(selected_rotation))
                     }
                 })))}
             </section>
+            {move || selected_rotation.with(|target| {
+                target.as_ref().map(|(key, label)| rotation::panel(key.clone(), label.clone(), selected_rotation))
+            })}
             <RenewalPolicyPanel/>
         </section>
     }
@@ -702,6 +732,7 @@ fn certificate_table(
     matching: &[usize],
     requested: RwSignal<usize>,
     snapshot: RwSignal<Option<CertList>>,
+    selection: Option<RwSignal<Option<(String, String)>>>,
 ) -> AnyView {
     if matching.is_empty() {
         return status("没有匹配的证书。").into_any();
@@ -731,6 +762,16 @@ fn certificate_table(
                 }
             });
             let enabled = cert.enable;
+            let rotate = selection
+                .zip(rotation::eligible(certificates, index))
+                .map(|(selection, key)| {
+                    let target = (key.to_owned(), name.clone());
+                    let label = format!("轮换证书 · {name}");
+                    view! {
+                        <button type="button" class="quiet" aria-label=label
+                            on:click=move |_| selection.set(Some(target.clone()))>"轮换证书"</button>
+                    }
+                });
             view! {
                 <tr>
                     <th scope="row">{name}</th>
@@ -760,6 +801,7 @@ fn certificate_table(
                     </span>
                         {automation}
                     </td>
+                    {selection.map(|_| view! { <td>{rotate}</td> })}
                 </tr>
             }
         })
@@ -769,7 +811,9 @@ fn certificate_table(
             <table>
                 <thead><tr><th scope="col">"名称"</th><th scope="col">"来源"</th>
                     <th scope="col">"证书域名或 IP"</th><th scope="col">"到期时间（UTC）"</th>
-                    <th scope="col">"配置状态"</th></tr></thead>
+                    <th scope="col">"配置状态"</th>
+                    {selection.map(|_| view! { <th scope="col">"操作"</th> })}
+                </tr></thead>
                 <tbody>{rows}</tbody>
             </table>
         </div>
