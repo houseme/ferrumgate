@@ -11,6 +11,8 @@ use crate::{
     list::{DEFAULT_PAGE_SIZE, filter_sorted, paginate},
 };
 
+mod stop;
+
 const CONTAINERS_PATH: &str = "api/docker/containers";
 const CONTAINER_LIST_NOT_FOUND: &str = "此实例未提供 Docker 清单接口。";
 const ENGINE_PATH: &str = "api/docker/info";
@@ -205,6 +207,8 @@ struct ContainerDetails {
     state: ContainerDetailState,
     restart_count: u64,
     resources: ResourceLimits,
+    #[serde(default)]
+    stop_available: bool,
 }
 
 #[derive(Deserialize)]
@@ -705,11 +709,19 @@ fn load_image_selection(
 }
 
 #[component]
-pub fn DockerView() -> impl IntoView {
+pub fn DockerView(administrator: bool) -> impl IntoView {
     let containers = RwSignal::new(None::<Vec<Container>>);
     let read = RwSignal::new(InventoryRead::Idle);
     let selected = RwSignal::new(None::<Selection>);
     let selection_busy = RwSignal::new(false);
+    let stop_notice = RwSignal::new(None);
+    let stop = stop::Editor {
+        containers,
+        read,
+        selected,
+        busy: selection_busy,
+        notice: stop_notice,
+    };
     let can_read_selection =
         Memo::new(move |_| read.get() == InventoryRead::Ready && !selection_busy.get());
     let select = Callback::new(move |target| {
@@ -781,6 +793,7 @@ pub fn DockerView() -> impl IntoView {
                 </div>
                 <div role="status">
                     {move || inventory_status(read.get(), containers.with(Option::is_some), "正在读取容器…")}
+                    {move || stop_notice.get().map(|message| view! { <p class="configuration-message">{message}</p> })}
                 </div>
                 {move || matching.with(|filtered| containers.with(|rows| rows.as_ref().map(|rows|
                     container_table(rows, filtered.as_deref().unwrap_or_default(), requested_page, select, can_read_selection),
@@ -792,6 +805,14 @@ pub fn DockerView() -> impl IntoView {
                     let resource = target.kind.label();
                     let heading = format!("容器{resource} · {}", target.name);
                     let refresh_label = format!("刷新{resource}");
+                    let stop_action = match &selection.snapshot {
+                        Load::Ready(ContainerSnapshot::Details(details))
+                            if administrator && stop::available(details, &target.id) =>
+                        {
+                            Some(stop.view(target.clone(), can_read_selection))
+                        }
+                        _ => None,
+                    };
                     let snapshot = match &selection.snapshot {
                         Load::Pending => view! { <p role="status">{format!("正在读取{resource}…")}</p> }.into_any(),
                         Load::Failed(reason) => view! { <p role="status">{*reason}</p> }.into_any(),
@@ -811,6 +832,7 @@ pub fn DockerView() -> impl IntoView {
                                 <button type="button" class="quiet" on:click=move |_| selected.set(None)>"关闭"</button>
                             </div>
                             <div class="perf-card-body">{snapshot}</div>
+                            {stop_action}
                         </section>
                     }
                 })

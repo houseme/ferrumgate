@@ -255,6 +255,8 @@ struct ContainerDetails {
     restart_count: u64,
     #[serde(default, alias = "HostConfig")]
     resources: ResourceLimits,
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    stop_available: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -554,22 +556,19 @@ impl Inventory {
             ));
         }
         let id = id.to_ascii_lowercase();
-        let (allowed_ids, forbidden, deadline) = match action {
+        let (allowed, forbidden, deadline) = match action {
             ContainerAction::Start => (
-                &self.start_allowed_ids,
+                self.start_allowed_ids.binary_search(&id).is_ok(),
                 "Docker container start is not allowed",
                 READ_DEADLINE,
             ),
             ContainerAction::Stop => (
-                &self.stop_allowed_ids,
+                self.stop_allowed(&id),
                 "Docker container stop is not allowed",
                 STOP_DEADLINE,
             ),
         };
-        if allowed_ids.binary_search(&id).is_err()
-            || (matches!(action, ContainerAction::Stop)
-                && self.self_guard.is_self_container(&id, &[]))
-        {
+        if !allowed {
             return Err(ApiError::new(StatusCode::FORBIDDEN, forbidden));
         }
         let applied = self
@@ -609,6 +608,13 @@ impl Inventory {
                 "Docker container not found",
             ))
         }
+    }
+
+    fn stop_allowed(&self, id: &str) -> bool {
+        self.stop_allowed_ids
+            .binary_search_by(|entry| entry.as_str().cmp(id))
+            .is_ok()
+            && !self.self_guard.is_self_container(id, &[])
     }
 
     async fn info(&self) -> Result<EngineInfo, ApiError> {
@@ -662,6 +668,11 @@ impl Inventory {
                     ));
                 }
                 detail.name = detail.name.filter(|name| valid_container_name(name));
+                detail.stop_available = self.stop_allowed(&detail.id)
+                    && matches!(detail.state.status, InspectionStatus::Running)
+                    && detail.state.running
+                    && !detail.state.paused
+                    && !detail.state.restarting;
                 Ok(Some(detail))
             })
             .await?;

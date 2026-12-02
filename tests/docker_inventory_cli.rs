@@ -1112,7 +1112,18 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
                                                 StatusCode::NOT_FOUND,
                                                 "engine-private-error".into(),
                                             ),
-                                            _ => (StatusCode::OK, json!({"Id": id}).to_string()),
+                                            _ => (
+                                                StatusCode::OK,
+                                                json!({
+                                                    "Id": id,
+                                                    "State": {
+                                                        "Status": if mode == 7 {"exited"} else {"running"},
+                                                        "Running": mode != 7,
+                                                    },
+                                                    "stopAvailable": true,
+                                                })
+                                                .to_string(),
+                                            ),
                                         }
                                     } else {
                                         assert_eq!(parts.method, Method::POST);
@@ -1198,6 +1209,27 @@ async fn docker_actions_are_bound_to_explicit_containers_and_administrator_sessi
     let document_text = String::from_utf8_lossy(&bytes);
     assert!(!document_text.contains(START_ID));
     assert!(!document_text.contains(SECOND_CONTAINER_ID));
+
+    for (id, mode_value, expected) in [
+        (SECOND_CONTAINER_ID, 0, json!(true)),
+        (START_ID, 0, Value::Null),
+        (SECOND_CONTAINER_ID, 7, Value::Null),
+    ] {
+        mode.store(mode_value, Ordering::Relaxed);
+        let (status, body) = request(
+            address,
+            Method::GET,
+            &format!("/api/docker/containers/{id}"),
+            Some((header::COOKIE, &admin_cookie)),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let detail: Value = serde_json::from_slice(&body)?;
+        assert_eq!(detail["id"], id);
+        assert_eq!(detail["stopAvailable"], expected);
+        assert_eq!(std::mem::take(&mut *calls.lock().unwrap()), [Method::GET]);
+    }
+    mode.store(0, Ordering::Relaxed);
 
     for (route, id, other_id) in [
         (START_ROUTE, START_ID, SECOND_CONTAINER_ID),

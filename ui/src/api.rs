@@ -208,6 +208,14 @@ pub(crate) async fn post_without_body<T: DeserializeOwned>(path: &str) -> Result
     json(&checked("POST", path, None, None).await?).await
 }
 
+pub(crate) async fn post_no_content(path: &str) -> Result<(), Error> {
+    let response = checked("POST", path, None, None).await?;
+    if response.status() != 204 {
+        return Err(Error::BadResponse);
+    }
+    Ok(())
+}
+
 pub(crate) async fn post<T: DeserializeOwned>(
     path: &str,
     data: &impl Serialize,
