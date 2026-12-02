@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
+mod digest;
 mod transfer;
 mod upload;
 
@@ -2029,6 +2030,7 @@ fn entry_read_view(
                 <div><dt>"逻辑大小"</dt><dd>{format!("{} 字节", file.size)}</dd></div>
             </dl>
             {entry_download_link(read, root, pending)}
+            {digest::view(read, file, root, pending)}
         }
         .into_any(),
         Some(Ok(EntryResult::Entries { .. })) => ().into_any(),
