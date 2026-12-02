@@ -1,4 +1,4 @@
-use std::{fmt, path::PathBuf, sync::Arc};
+use std::{fmt, net::SocketAddr, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -49,6 +49,7 @@ pub(crate) struct Generation {
     #[cfg(unix)]
     has_site_auth: bool,
     pub forward_sources: Vec<SourcePolicy>,
+    pub(crate) tcp_targets: Vec<Arc<[SocketAddr]>>,
     /// Live ssl.json certificate state (the renewal scheduler updates
     /// whichever generation is current).
     pub certs: Arc<crate::certs::SslState>,
@@ -105,6 +106,11 @@ impl Generation {
             has_site_auth,
             certs: config.certs,
             oidc: config.oidc,
+            tcp_targets: config
+                .tcp_forward
+                .iter()
+                .map(|rule| rule.targets.clone())
+                .collect(),
             forward_sources: config
                 .tcp_forward
                 .into_iter()
@@ -756,7 +762,7 @@ async fn serve_gateway(
                                 .tcp_forward
                                 .iter()
                                 .zip(&tcp_rules)
-                                .all(|(next, current)| next.same_startup(current))
+                                .all(|(next, current)| next.same_startup(current, directory_config))
                             && next.udp_forward.len() == udp_rules.len()
                             && next
                                 .udp_forward

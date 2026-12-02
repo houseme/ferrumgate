@@ -100,8 +100,8 @@ impl Module for L4 {
         let tcp_count = self.tcp.len();
         let state = self.state;
         let bans = self.bans;
-        let permits = move |slot: usize, ip| {
-            state.load().forward_sources[slot].permits(ip)
+        let permits = move |generation: &Generation, slot: usize, ip| {
+            generation.forward_sources[slot].permits(ip)
                 && bans
                     .as_ref()
                     .is_none_or(|table| !table.is_banned(ip, table.now()))
@@ -109,18 +109,24 @@ impl Module for L4 {
         for (index, (rule, socket)) in self.udp.into_iter().enumerate() {
             let slot = tcp_count + index;
             let permits = permits.clone();
+            let state = state.clone();
             let listen = socket.local_addr()?;
             let stats = counters("udp", listen);
             tracing::info!(%listen, "UDP forward ready");
-            forwarding.spawn(rule.serve(socket, drain.clone(), stats, move |ip| permits(slot, ip)));
+            forwarding.spawn(rule.serve(socket, drain.clone(), stats, move |ip| {
+                permits(&state.load(), slot, ip)
+            }));
         }
         for (index, (rule, listener)) in self.tcp.into_iter().enumerate() {
             let permits = permits.clone();
+            let state = state.clone();
             let listen = listener.local_addr()?;
             let stats = counters("tcp", listen);
             tracing::info!(%listen, "TCP forward ready");
-            forwarding
-                .spawn(rule.serve(listener, drain.clone(), stats, move |ip| permits(index, ip)));
+            forwarding.spawn(rule.serve(listener, drain.clone(), stats, move |ip| {
+                let generation = state.load();
+                permits(&generation, index, ip).then(|| generation.tcp_targets[index].clone())
+            }));
         }
         let metrics = self
             .metrics

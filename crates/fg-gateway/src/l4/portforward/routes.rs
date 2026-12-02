@@ -247,7 +247,7 @@ pub fn added_listeners(
 }
 
 /// Checks a saved replacement and reports whether its staged delta only
-/// changes source policy. The reload itself still checks the live startup
+/// changes source policy or TCP targets. The reload itself still checks the live startup
 /// configuration, which can differ from the previous saved file.
 pub fn check_rule_replacement(
     previous: FileConfig,
@@ -263,24 +263,25 @@ pub fn check_rule_replacement(
         {
             return Ok(false);
         }
-        let mut source_changed = false;
+        let mut live_policy_changed = false;
         for (before, after) in previous.rules.iter().zip(&candidate.rules) {
             if before == after {
                 continue;
             }
             if !before.enable
-                || before.access == after.access
                 || *before
                     != (Rule {
                         access: before.access.clone(),
+                        target_addresses: before.target_addresses.clone(),
+                        target_ports: before.target_ports.clone(),
                         ..after.clone()
                     })
             {
                 return Ok(false);
             }
-            source_changed = true;
+            live_policy_changed = true;
         }
-        if !source_changed {
+        if !live_policy_changed {
             return Ok(false);
         }
         let Ok((previous_tcp, previous_udp)) = checked_candidate(&previous) else {
@@ -291,7 +292,7 @@ pub fn check_rule_replacement(
             && tcp
                 .iter()
                 .zip(&previous_tcp)
-                .all(|(new, old)| new.same_startup(old))
+                .all(|(new, old)| new.same_startup(old, true))
             && udp
                 .iter()
                 .zip(&previous_udp)
@@ -832,7 +833,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_source_policy_replacement_is_eligible_for_live_reload() -> anyhow::Result<()> {
+    fn replacement_reloads_source_policy_and_tcp_only_targets() -> anyhow::Result<()> {
         let mut rule = base_rule("edge");
         rule["enable"] = true.into();
         rule["protocols"] = json!(["tcp", "udp"]);
@@ -851,7 +852,19 @@ mod tests {
         ));
         candidate.rules[0].listen_ports = original.rules[0].listen_ports.clone();
         candidate.rules[0].access.deny = vec!["invalid".into()];
-        assert!(check_rule_replacement(original, &candidate).is_err());
+        assert!(check_rule_replacement(original.clone(), &candidate).is_err());
+
+        let mut candidate = normalize(original.clone());
+        candidate.rules[0].target_addresses = vec!["127.0.0.1:19105".into()];
+        assert!(matches!(
+            check_rule_replacement(original.clone(), &candidate),
+            Ok(false)
+        ));
+
+        let mut tcp = normalize(original);
+        tcp.rules[0].protocols = vec![Protocol::Tcp];
+        candidate.rules[0].protocols = vec![Protocol::Tcp];
+        assert!(matches!(check_rule_replacement(tcp, &candidate), Ok(true)));
         Ok(())
     }
 

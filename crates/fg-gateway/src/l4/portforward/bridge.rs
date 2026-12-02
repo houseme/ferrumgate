@@ -297,8 +297,8 @@ mod tests {
         assert_eq!(rules.0.len(), 2);
         assert_eq!(rules.0[0].listen, "127.0.0.1:8000".parse().unwrap());
         assert_eq!(
-            rules.0[0].targets,
-            vec![
+            *rules.0[0].targets,
+            [
                 "10.0.0.1:90".parse().unwrap(),
                 "10.0.0.2:7000".parse().unwrap()
             ]
