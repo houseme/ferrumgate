@@ -1309,9 +1309,11 @@ impl Proxy {
                 response.map(|_| Either::Right(Either::Left(Full::default())))
             }
             AttemptOutcome::Served(mut response) if !response.status().is_informational() => {
+                let trailers = downstream_h2 && response.version() == Version::HTTP_2;
                 let gzip_length = if gzip_enabled
                     && matches!(template.method, Method::GET | Method::HEAD)
-                    && matches!(response.version(), Version::HTTP_10 | Version::HTTP_11)
+                    && (trailers
+                        || matches!(response.version(), Version::HTTP_10 | Version::HTTP_11))
                 {
                     compress::proxy_gzip_length(response.status(), response.headers())
                 } else {
@@ -1345,13 +1347,12 @@ impl Proxy {
                     if gzip_length.is_some() {
                         compress::add_proxy_gzip_vary(response.headers_mut());
                     }
-                    let trailers = downstream_h2 && response.version() == Version::HTTP_2;
                     let response = response.map(|body| DataBody::new(body, trailers));
                     if let Some(length) = gzip_length
                         && gzip_request
                         && response.body().size_hint().exact() == Some(length as u64)
                     {
-                        match gzip_proxy_response(response, length).await {
+                        match gzip_proxy_response(response, length, trailers).await {
                             Ok(encoded) => encoded,
                             Err(()) => gateway_error(StatusCode::BAD_GATEWAY),
                         }
@@ -1572,48 +1573,65 @@ async fn serve_oidc(
     }
 }
 
-async fn gzip_proxy_response(response: Response<DataBody>, length: usize) -> Result<Reply, ()> {
+async fn gzip_proxy_response(
+    response: Response<DataBody>,
+    length: usize,
+    trailers: bool,
+) -> Result<Reply, ()> {
     let Ok(permit) = PROXY_GZIP_WORKERS.try_acquire() else {
         return Ok(response.map(|body| Either::Left(Either::Left(body))));
     };
     let (mut parts, mut body) = response.into_parts();
     let mut prefix = Vec::with_capacity(length);
     let deadline = tokio::time::Instant::now() + PROXY_GZIP_BUDGET;
-    let prefetch = tokio::time::timeout_at(deadline, async {
-        while prefix.len() < length {
-            let data = body.frame().await.ok_or(())?.map_err(|_| ())?;
-            let data = data.into_data().map_err(|_| ())?;
+    let (complete, trailer) = tokio::time::timeout_at(deadline, async {
+        // A fixed-length HTTP/2 response can still carry trailing fields.
+        // Observe the end of the stream before changing the representation.
+        while prefix.len() < length || trailers {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok((false, None));
+            }
+            let Some(frame) = body.frame().await.transpose().map_err(|_| ())? else {
+                break;
+            };
+            let data = match frame.into_data() {
+                Ok(data) => data,
+                Err(frame) if trailers && frame.is_trailers() && prefix.len() == length => {
+                    return Ok((false, Some(frame)));
+                }
+                Err(_) => return Err(()),
+            };
             if data.len() > length - prefix.len() {
                 return Err(());
             }
             prefix.extend_from_slice(&data);
         }
-        Ok::<_, ()>(())
+        (prefix.len() == length).then_some((true, None)).ok_or(())
     })
-    .await;
+    .await
+    .unwrap_or(Ok((false, None)))?;
 
-    match prefetch {
-        Ok(Ok(())) => {}
-        Ok(Err(())) => return Err(()),
-        Err(_) if prefix.is_empty() => {
+    if !complete {
+        if prefix.is_empty() {
             return Ok(Response::from_parts(
                 parts,
                 Either::Left(Either::Left(body)),
             ));
         }
-        Err(_) => {
-            // Retain admission until the replay buffer enters Hyper's
-            // backpressure path, or until the downstream drops the body.
-            let prefix = futures_util::stream::once(async move {
-                let _permit = permit;
-                Ok(Frame::data(Bytes::from(prefix)))
-            });
-            let body = StreamBody::new(prefix.chain(BodyStream::new(body))).boxed_unsync();
-            return Ok(Response::from_parts(
-                parts,
-                Either::Left(Either::Right(body)),
-            ));
-        }
+        // Retain admission until the replay buffer enters Hyper's
+        // backpressure path, or until the downstream drops the body.
+        let prefix = futures_util::stream::once(async move {
+            let _permit = permit;
+            Ok(Frame::data(Bytes::from(prefix)))
+        });
+        let frames = prefix
+            .chain(futures_util::stream::iter(trailer.map(Ok)))
+            .chain(BodyStream::new(body));
+        let body = StreamBody::new(frames).boxed_unsync();
+        return Ok(Response::from_parts(
+            parts,
+            Either::Left(Either::Right(body)),
+        ));
     }
 
     let original = Bytes::from(prefix);

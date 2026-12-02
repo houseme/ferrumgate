@@ -239,6 +239,139 @@ async fn directory_proxy_gzip_preserves_identity_and_replays_delayed_bytes() -> 
 }
 
 #[tokio::test]
+async fn directory_proxy_gzip_h2_preserves_trailers_and_identity() -> Result<()> {
+    use std::sync::Arc;
+
+    use hyper::{Request, Response, body::Bytes};
+    use tokio::sync::Semaphore;
+
+    use crate::common::{Ca, Origin};
+
+    let public = Bytes::from("A public HTTP/2 fixture.\n".repeat(40));
+    let encoded = Bytes::from(gzip_compress(&public)?);
+    let release = Arc::new(Semaphore::new(0));
+    let upstream = Origin::spawn({
+        let public = public.clone();
+        let release = release.clone();
+        move |io| {
+            let public = public.clone();
+            let release = release.clone();
+            async move {
+                let mut connection = h2::server::handshake(io).await?;
+                while let Some(stream) = connection.accept().await {
+                    let (request, mut respond) = stream?;
+                    let public = public.clone();
+                    let release = release.clone();
+                    tokio::spawn(async move {
+                        let path = request.uri().path();
+                        let has_tail = matches!(path, "/trailer" | "/late-trailer");
+                        let response = Response::builder()
+                            .header(
+                                header::CONTENT_TYPE,
+                                if path == "/grpc" {
+                                    "application/grpc"
+                                } else {
+                                    "text/plain"
+                                },
+                            )
+                            .header(header::CONTENT_LENGTH, public.len())
+                            .header(header::ETAG, "\"fixture\"")
+                            .body(())
+                            .unwrap();
+                        let mut tx = respond.send_response(response, false)?;
+                        tx.send_data(public, !has_tail)?;
+                        if path == "/late-trailer" {
+                            release.acquire().await.unwrap().forget();
+                        }
+                        if has_tail {
+                            let mut fields = hyper::HeaderMap::new();
+                            fields.insert("x-fixture-tail", "intact".parse().unwrap());
+                            tx.send_trailers(fields)?;
+                        }
+                        Ok::<_, h2::Error>(())
+                    });
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+        }
+    })
+    .await?;
+    let ca = Ca::new()?;
+    let identity = ca.identity("proxy.test")?;
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join("ssl.json"),
+        serde_json::to_vec(&json!({"certs":[{
+            "key":"fixture", "enable":true, "source":"upload", "remark":"proxy-compression",
+            "certPem":identity.cert.pem(), "keyPem":identity.key.serialize_pem()
+        }]}))?,
+    )?;
+    std::fs::write(
+        directory.path().join("webservice.json"),
+        serde_json::to_vec(&json!({
+            "settings":{"enable":true},
+            "listeners":[{"key":"edge", "enable":true, "listenIp":"127.0.0.1", "port":0,
+                "tls":true, "sites":[{"domains":["proxy.test"], "siteType":"proxy",
+                "targets":[format!("http://{}", upstream.addr)], "upstreamH2c":true,
+                "compression":{"enabled":true}}]}]
+        }))?,
+    )?;
+    let gateway = Gateway::spawn_directory(directory).await?;
+    let tls = ca.connect(gateway.addr, "proxy.test", b"h2").await?;
+    let (sender, connection) = timeout(DEADLINE, h2::client::handshake(tls)).await??;
+    tokio::spawn(connection);
+
+    for (path, requested, compressed) in [
+        ("/", "gzip", true),
+        ("/", "gzip;q=0, *", false),
+        ("/trailer", "gzip", false),
+        ("/late-trailer", "gzip", false),
+        ("/grpc", "gzip", false),
+    ] {
+        let mut sender = timeout(DEADLINE, sender.clone().ready()).await??;
+        let request = Request::builder()
+            .uri(format!("https://proxy.test{path}"))
+            .header(header::ACCEPT_ENCODING, requested)
+            .body(())?;
+        let (response, _) = sender.send_request(request, true)?;
+        let response = timeout(DEADLINE, response).await??;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        if compressed {
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
+            assert_eq!(response.headers()[header::ETAG], "W/\"fixture\"");
+        } else {
+            assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+            assert_eq!(response.headers()[header::ETAG], "\"fixture\"");
+        }
+        let expected = if compressed { &encoded } else { &public };
+        assert_eq!(
+            response.headers()[header::CONTENT_LENGTH]
+                .to_str()?
+                .parse::<usize>()?,
+            expected.len()
+        );
+        let mut body = response.into_body();
+        let mut payload = Vec::new();
+        while let Some(chunk) = timeout(DEADLINE, body.data()).await? {
+            let chunk = chunk?;
+            body.flow_control().release_capacity(chunk.len())?;
+            payload.extend_from_slice(&chunk);
+            if path == "/late-trailer" {
+                release.add_permits(1);
+            }
+        }
+        assert_eq!(payload.as_slice(), expected.as_ref(), "{path}");
+        let trailers = timeout(DEADLINE, body.trailers()).await??;
+        if matches!(path, "/trailer" | "/late-trailer") {
+            assert_eq!(trailers.unwrap()["x-fixture-tail"], "intact");
+        } else {
+            assert!(trailers.is_none(), "{path}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn directory_fixed_text_gzip_respects_variants_and_bypasses() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let public = "A public fixture served without request interpolation.\n".repeat(20);
