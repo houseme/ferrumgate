@@ -307,6 +307,15 @@ pub fn required<'a>(method: &Method, path: &'a str) -> Access<'a> {
     {
         return Access::SessionOnly;
     }
+    if *method == Method::POST
+        && module == "storage"
+        && tail
+            .strip_prefix("mounts/")
+            .and_then(|item| item.split_once('/'))
+            .is_some_and(|(key, action)| !key.is_empty() && action == "webdav-list-child")
+    {
+        return Access::SessionOnly;
+    }
     if module == "waf"
         && tail
             .strip_prefix("instances/")

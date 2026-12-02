@@ -9,6 +9,7 @@
 //! - `POST /api/storage/mounts/{key}/test`
 //! - `POST /api/storage/mounts/{key}/webdav-check` (fixed HTTPS collection check)
 //! - `POST /api/storage/mounts/{key}/webdav-list` (read-only fixed HTTPS collection members)
+//! - `POST /api/storage/mounts/{key}/webdav-list-child` (read-only members of one child collection)
 //! - `POST /api/storage/mounts/test`
 //! - `POST /api/storage/mounts-delete`
 //! - `PUT /api/storage/mounts-enable`
@@ -47,9 +48,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-use fg_admin::RouteModels;
-use fg_admin::{ApiRouter, StreamPolicy};
+use fg_admin::{ApiJson, ApiRouter, RouteModels, StreamPolicy};
 use fg_core::settings::Settings;
 use hyper::body::{Body as HttpBody, Frame};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
@@ -82,12 +81,12 @@ pub(crate) fn mount_admin(
         (
             "/api/storage/mounts/{key}/webdav-check",
             "Check an enabled read-only mount's configured HTTPS WebDAV collection",
-            WebDavRootOperation::Check,
+            WebDavOperation::Check,
         ),
         (
             "/api/storage/mounts/{key}/webdav-list",
             "List direct members of an enabled read-only mount's configured HTTPS WebDAV root",
-            WebDavRootOperation::List,
+            WebDavOperation::List(None),
         ),
     ] {
         let remote = manager.clone();
@@ -98,11 +97,38 @@ pub(crate) fn mount_admin(
             path,
             description,
             1,
-            move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| {
-                managed_webdav_root(remote, remote_budget, outbound, path, uri, body, operation)
+            move |path: Result<Path<String>, PathRejection>, uri: Uri, body: Bytes| async move {
+                if uri.query().is_some() || !body.is_empty() {
+                    return bad_request("WebDAV check accepts only the configured mount key");
+                }
+                managed_webdav(remote, remote_budget, outbound, path, operation).await
             },
         );
     }
+    let remote = manager.clone();
+    let remote_budget = budget.clone();
+    let router = router.modeled_upload_route(
+        Method::POST,
+        "/api/storage/mounts/{key}/webdav-list-child",
+        "List direct members of one named child directory within a read-only HTTPS WebDAV mount",
+        1024,
+        RouteModels::default().request::<WebDavChild>(),
+        move |path: Result<Path<String>, PathRejection>,
+              uri: Uri,
+              ApiJson(child): ApiJson<WebDavChild>| async move {
+            if uri.query().is_some() || !crate::fs::webdav::valid_managed_child_name(&child.name) {
+                return bad_request("WebDAV child listing requires one valid directory name");
+            }
+            managed_webdav(
+                remote,
+                remote_budget,
+                outbound,
+                path,
+                WebDavOperation::List(Some(child.name)),
+            )
+            .await
+        },
+    );
     #[cfg(unix)]
     let router = {
         use fg_admin::ApiJson;
@@ -584,20 +610,24 @@ async fn managed_test_mount(
     }
 }
 
-#[derive(Clone, Copy)]
-enum WebDavRootOperation {
-    Check,
-    List,
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WebDavChild {
+    name: String,
 }
 
-async fn managed_webdav_root(
+#[derive(Clone)]
+enum WebDavOperation {
+    Check,
+    List(Option<String>),
+}
+
+async fn managed_webdav(
     manager: Arc<StorageManager>,
     budget: Arc<Semaphore>,
     outbound: Option<watch::Receiver<Arc<Settings>>>,
     path: Result<Path<String>, PathRejection>,
-    uri: Uri,
-    body: Bytes,
-    operation: WebDavRootOperation,
+    operation: WebDavOperation,
 ) -> Response {
     use std::time::Duration;
 
@@ -605,9 +635,6 @@ async fn managed_webdav_root(
         Ok(key) => key,
         Err(response) => return response,
     };
-    if uri.query().is_some() || !body.is_empty() {
-        return bad_request("WebDAV check accepts only the configured mount key");
-    }
     let (mount, max_entries) = match manager.managed_webdav_mount(&key) {
         Ok(mount) => mount,
         Err(error) => return fs_error_response(error),
@@ -630,14 +657,15 @@ async fn managed_webdav_root(
         return managed_busy();
     };
     let request = async {
-        use crate::fs::webdav::{check_managed_root, list_managed_root};
-        match operation {
-            WebDavRootOperation::Check => {
+        use crate::fs::webdav::{check_managed_root, list_managed_collection};
+        match &operation {
+            WebDavOperation::Check => {
                 check_managed_root(&mount).await?;
                 Ok(json!({"ok": true, "kind": "webdav", "readOnly": true}))
             }
-            WebDavRootOperation::List => {
-                let entries = list_managed_root(&mount, max_entries).await?;
+            WebDavOperation::List(child) => {
+                let entries =
+                    list_managed_collection(&mount, child.as_deref(), max_entries).await?;
                 Ok(json!({"kind": "webdav", "readOnly": true, "entries": entries}))
             }
         }
@@ -650,8 +678,9 @@ async fn managed_webdav_root(
             Ok(Err(error)) => fs_error_response(error),
             Err(_) => {
                 let message = match operation {
-                    WebDavRootOperation::Check => "WebDAV root check timed out",
-                    WebDavRootOperation::List => "WebDAV root listing timed out",
+                    WebDavOperation::Check => "WebDAV root check timed out",
+                    WebDavOperation::List(None) => "WebDAV root listing timed out",
+                    WebDavOperation::List(Some(_)) => "WebDAV child listing timed out",
                 };
                 fg_admin::ApiError::new(StatusCode::GATEWAY_TIMEOUT, message).into_response()
             }

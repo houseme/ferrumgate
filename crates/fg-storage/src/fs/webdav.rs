@@ -77,7 +77,7 @@ pub(crate) struct ManagedDavEntry {
 
 /// Checks the one configured HTTPS collection without opening a general remote filesystem.
 pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
-    let (target, xml) = managed_root_propfind(mount, "0", PROPFIND_BODY).await?;
+    let (target, xml) = managed_propfind(mount, None, "0", PROPFIND_BODY).await?;
     let collection = extract_first_element(&xml, "multistatus").is_some_and(|multistatus| {
         extract_all_elements(&multistatus, "response")
             .iter()
@@ -86,17 +86,29 @@ pub(crate) async fn check_managed_root(mount: &Mount) -> Result<(), FsError> {
     collection.then_some(()).ok_or_else(check_failed)
 }
 
-/// Lists only the directly addressed members of the configured HTTPS root.
-pub(crate) async fn list_managed_root(
+/// Lists direct members of the configured HTTPS root or one of its child collections.
+pub(crate) async fn list_managed_collection(
     mount: &Mount,
+    child: Option<&str>,
     max_entries: usize,
 ) -> Result<Vec<ManagedDavEntry>, FsError> {
-    let (target, xml) = managed_root_propfind(mount, "1", MANAGED_LIST_BODY).await?;
+    let (target, xml) = managed_propfind(mount, child, "1", MANAGED_LIST_BODY).await?;
     parse_managed_list(&xml, &target, max_entries.min(MANAGED_LIST_LIMIT))
 }
 
-async fn managed_root_propfind(
+pub(crate) fn valid_managed_child_name(name: &str) -> bool {
+    // Keep aliases for dot segments and filesystem-specific path syntax out of requests.
+    !name.is_empty()
+        && name.len() <= MANAGED_MEMBER_NAME_LIMIT
+        && name.trim() == name
+        && !name.ends_with('.')
+        && !name.contains(['/', '\\', '%', '?', '#', ':'])
+        && !name.chars().any(char::is_control)
+}
+
+async fn managed_propfind(
     mount: &Mount,
+    child: Option<&str>,
     depth: &'static str,
     body: &'static str,
 ) -> Result<(Url, String), FsError> {
@@ -110,6 +122,14 @@ async fn managed_root_propfind(
     }
     if !target.path().ends_with('/') {
         target.set_path(&format!("{}/", target.path()));
+    }
+    if let Some(child) = child {
+        target
+            .path_segments_mut()
+            .map_err(|_| invalid_check_url())?
+            .pop_if_empty()
+            .push(child)
+            .push("");
     }
     let pem = mount.webdav_check_ca_pem.as_ref().ok_or_else(|| {
         FsError::Unsupported("WebDAV check requires an explicitly trusted CA".into())
